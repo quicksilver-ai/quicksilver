@@ -66,6 +66,7 @@ pub const FingerprintMatch = struct {
     expected: [64]u8,
     inputs: [32]u8,
     sort_lists: bool,
+    builds: bool,
     section: *const manifest.LockSection,
 };
 
@@ -104,6 +105,7 @@ pub fn checkFingerprint(
             .expected = hit.expected,
             .inputs = hit.inputs,
             .sort_lists = hit.sort_lists,
+            .builds = hit.builds,
             .section = sec,
         };
     }

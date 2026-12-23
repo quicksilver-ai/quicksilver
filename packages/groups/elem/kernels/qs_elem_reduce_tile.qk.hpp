@@ -618,7 +618,9 @@ kernel void qs_cum_axis_bf16(
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
                 val = is_max ? qs_fmax_mlx_ge(excl_local, carry) : (carry + excl_local);
             }
-            out[base + size_t(k) * stride] = bfloat16_t(val);
+            out[base + size_t(k) * stride] = is_max
+                ? as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(val))
+                : bfloat16_t(val);
         }
         carry = is_max ? qs_fmax_mlx_ge(scratch[255], carry) : (carry + scratch[255]);
         threadgroup_barrier(mem_flags::mem_threadgroup);

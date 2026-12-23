@@ -70,7 +70,8 @@ typedef long               qs_i64;
 
 #define QS_DEVICE          inline
 #define QS_FORCEINLINE     __attribute__((always_inline))
-#define QS_FUNC            static inline
+#define QS_UNUSED          __attribute__((unused))
+#define QS_FUNC            static inline QS_UNUSED
 #define QS_STATIC_CONSTEXPR static constexpr constant
 #define QS_KERNEL          extern "C" kernel void
 #define QS_GLOBAL_PTR(T)       device T*
@@ -228,6 +229,11 @@ typedef unsigned long long qs_u64;
 typedef long long          qs_i64;
 
 #define QS_FORCEINLINE         __attribute__((always_inline))
+#if defined(__clang__) || defined(__GNUC__)
+#define QS_UNUSED              __attribute__((unused))
+#else
+#define QS_UNUSED
+#endif
 #define QS_STATIC_CONSTEXPR    static constexpr
 #define QS_METAL_ATTRS
 #define QS_METAL_PASS_ATTRS
@@ -303,14 +309,14 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #elif defined(__NVPTX__)
 #if defined(__CUDA__)
 #define QS_DEVICE             __attribute__((device)) inline
-#define QS_FUNC               __attribute__((device)) static inline
+#define QS_FUNC               __attribute__((device)) static inline QS_UNUSED
 #define QS_EXTERN_DEVICE      extern "C" __attribute__((device))
 #define QS_KERNEL             extern "C" __attribute__((global)) void
 #define QS_SHARED_PTR(T)      T*
 #define QS_SHARED(T, name, N) __attribute__((shared)) T name[N]
 #else
 #define QS_DEVICE             inline
-#define QS_FUNC               static inline
+#define QS_FUNC               static inline QS_UNUSED
 #define QS_EXTERN_DEVICE      extern "C"
 #define QS_KERNEL             extern "C" __attribute__((nvptx_kernel)) void
 #define QS_SHARED_PTR(T)      __attribute__((address_space(3))) T*
@@ -385,7 +391,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 
 #elif defined(__HIP__) && defined(__AMDGCN__)
 #define QS_DEVICE             __attribute__((device)) inline
-#define QS_FUNC               __attribute__((device)) static inline
+#define QS_FUNC               __attribute__((device)) static inline QS_UNUSED
 #define QS_EXTERN_DEVICE      extern "C" __attribute__((device))
 #define QS_KERNEL             extern "C" __attribute__((global)) void
 #define QS_SHARED_PTR(T)      T*
@@ -869,6 +875,57 @@ QS_FUNC QS_FORCEINLINE qs_u16 qs_fmin_mlx_lt_f16_bits(qs_u16 ua, qs_u16 ub) {
     if (qs_isnan_f16_bits(ub)) return ub;
     return (qs_f16_bits_to_order_key(ua) < qs_f16_bits_to_order_key(ub)) ? ua : ub;
 }
+// Native bf16 bitwise max/min matching Stock MLX 0.33.0 binary_ops.h Maximum<bfloat> /
+// Minimum<bfloat>: preserves NaN input bits (`a` first, then `b`) with zero float->bfloat
+// fptrunc and selects `b` on == ties (including +-0).
+QS_FUNC QS_FORCEINLINE qs_u16 qs_qnan_bf16_bits() {
+    return 0x7FC0u;
+}
+QS_FUNC QS_FORCEINLINE bool qs_isnan_bf16_bits(qs_u16 u) {
+    return (u & 0x7FFFu) > 0x7F80u;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_bf16_bits_to_order_key(qs_u16 u) {
+    if ((u & 0x7FFFu) == 0u) return 0x8000u;
+    return ((u & 0x8000u) != 0u) ? (qs_u16)(~u) : (qs_u16)(u ^ 0x8000u);
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmax_mlx_gt_bf16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_bf16_bits(ua)) return ua;
+    if (qs_isnan_bf16_bits(ub)) return ub;
+    return (qs_bf16_bits_to_order_key(ua) > qs_bf16_bits_to_order_key(ub)) ? ua : ub;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmin_mlx_lt_bf16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_bf16_bits(ua)) return ua;
+    if (qs_isnan_bf16_bits(ub)) return ub;
+    return (qs_bf16_bits_to_order_key(ua) < qs_bf16_bits_to_order_key(ub)) ? ua : ub;
+}
+#if defined(__METAL_VERSION__)
+// Metal native `bfloat` max/min matching Stock MLX 0.33.0 `vv_Maximumbfloat16` / `vv_Minimumbfloat16`:
+// under non-fast math (`precise` / `mlx_stock` / `mlx_safe`), emits native `fcmp ogt/olt bfloat` +
+// `select bfloat` with zero `fptrunc float to bfloat`, matching Stock MLX bit-for-bit on every GPU
+// (both M5 native-BF16 and pre-native-BF16 Paravirtual). Under `QS_FAST_MATH`, falls back to the
+// bitwise integer-order helper so `-fno-signed-zeros`/`-ffinite-math-only` cannot fold NaN or +-0.
+QS_FUNC QS_FORCEINLINE bfloat qs_fmax_mlx_gt_bf16(bfloat x, bfloat y) {
+#if defined(QS_FAST_MATH)
+    return as_type<bfloat>(qs_fmax_mlx_gt_bf16_bits(as_type<qs_u16>(x), as_type<qs_u16>(y)));
+#else
+    return (bool(metal::isnan(x)) | bool(x > y)) ? x : y;
+#endif
+}
+QS_FUNC QS_FORCEINLINE bfloat qs_fmin_mlx_lt_bf16(bfloat x, bfloat y) {
+#if defined(QS_FAST_MATH)
+    return as_type<bfloat>(qs_fmin_mlx_lt_bf16_bits(as_type<qs_u16>(x), as_type<qs_u16>(y)));
+#else
+    return (bool(metal::isnan(x)) | bool(x < y)) ? x : y;
+#endif
+}
+#endif
+// Canonical bf16 store for float-accumulated MLX ordering ops (reduce max/min, cummax):
+// emits literal 0x7FC0 on NaN and bitwise RNE otherwise (zero runtime float->bfloat fptrunc),
+// matching Stock MLX 0.33.0's literal 0xR7FC0 across native-BF16 and Paravirtual GPUs.
+QS_FUNC QS_FORCEINLINE qs_u16 qs_f32_to_bf16_mlx_qnan_bits(float v) {
+    if (qs_isnan_f32(v)) return qs_qnan_bf16_bits();
+    return qs_f32_to_bf16_rne(v).bits;
+}
 // Deterministic 32-lane SIMD max/min (lane 0 output) matching MLX NaN propagation
 // and strict lowest-lane-wins ±0 tie-breaking via ascending-stride shuffle-down.
 QS_FUNC QS_FORCEINLINE float qs_simd32_max_mlx_f32(float v) {
@@ -1194,9 +1251,9 @@ QS_FUNC QS_FORCEINLINE QsRingDstPos qs_ring_dst_pos(qs_i32 write_start, qs_u32 m
 
 // Single-owner 16x16 HINT4L group-16 lookup table (int8 weights indexed by (m4 << 4) | nibble).
 #if defined(__METAL_VERSION__)
-constant int8_t qs_hint4_lut_g16[256] = {
+QS_UNUSED constant int8_t qs_hint4_lut_g16[256] = {
 #else
-static constexpr qs_i8 qs_hint4_lut_g16[256] = {
+QS_UNUSED static constexpr qs_i8 qs_hint4_lut_g16[256] = {
 #endif
      -36,  -27,  -21,  -16,  -12,   -9,   -5,   -2,    2,    5,    9,   12,   16,   21,   27,   36,
      -42,  -32,  -25,  -19,  -14,  -10,   -6,   -2,    2,    6,   10,   14,   19,   25,   32,   42,
@@ -1262,7 +1319,153 @@ QS_FUNC QS_FORCEINLINE qs_u8 qs_fmt_f32_to_fp8_e4m3(float x) {
     return (qs_u8)(sign | (rounded - 960u));
 }
 
+// Single-owner OCP FP8 E5M2 (1 sign, 5 exp bias=15, 2 mant, Inf/NaN) -> f32.
+// Bit-exact with `packages/quickformats/src/codecs/float_fp8.zig:decodeFp8E5M2`.
+QS_FUNC QS_FORCEINLINE float qs_fmt_fp8_e5m2_to_f32(qs_u8 bits) {
+    const qs_u32 sign = ((qs_u32)(bits & 0x80u)) << 24u;
+    const qs_u32 exp = (qs_u32)((bits >> 2u) & 0x1Fu);
+    const qs_u32 mant = (qs_u32)(bits & 0x03u);
+    if (exp == 0x1Fu) {
+        if (mant == 0u) return qs_bits_to_f32(sign | 0x7f800000u);
+        return qs_bits_to_f32(0x7fc00000u);
+    }
+    if (exp == 0u) {
+        const float s = (sign != 0u) ? -1.0f : 1.0f;
+        return s * ((float)mant * qs_bits_to_f32(0x37800000u)); // 2^-16
+    }
+    const qs_u32 f32_exp = (exp + 112u) << 23u;
+    return qs_bits_to_f32(sign | f32_exp | (mant << 21u));
+}
+
+// Single-owner OCP FP4 E2M1 (bit 3 = sign, bits 0..2 = {0, 0.5, 1, 1.5, 2, 3, 4, 6}) -> f32.
+// Preserves -0.0 for code 0x8; matches MLX fp4.h and quickformats `ocp_mx.E2M1_LUT`.
+QS_FUNC QS_FORCEINLINE float qs_fmt_e2m1_to_f32(qs_u8 nib) {
 #if defined(__METAL_VERSION__)
+    const float v = float(as_type<half>(ushort((nib & 0x7u) << 9))) * 16384.0f;
+    return (nib & 0x8u) ? -v : v;
+#else
+    const qs_u32 sign = ((qs_u32)(nib & 0x08u)) << 28u;
+    const qs_u32 m = (qs_u32)(nib & 0x07u);
+    qs_u32 mag_bits = 0x00000000u;
+    switch (m) {
+        case 0u: mag_bits = 0x00000000u; break; // 0.0
+        case 1u: mag_bits = 0x3f000000u; break; // 0.5
+        case 2u: mag_bits = 0x3f800000u; break; // 1.0
+        case 3u: mag_bits = 0x3fc00000u; break; // 1.5
+        case 4u: mag_bits = 0x40000000u; break; // 2.0
+        case 5u: mag_bits = 0x40400000u; break; // 3.0
+        case 6u: mag_bits = 0x40800000u; break; // 4.0
+        default: mag_bits = 0x40c00000u; break; // 6.0
+    }
+    return qs_bits_to_f32(sign | mag_bits);
+#endif
+}
+
+// Single-owner OCP FP4 E2M1 encode: exact RNE (ties to even code index), -0.0 -> 0x8,
+// any NaN -> 0x7 (matches MLX fp4.h:7-34 and quickformats `ocp_mx.encodeE2M1`).
+// Uses integer magnitude comparisons so behavior is bit-identical across precise, mlx_safe, and fast.
+QS_FUNC QS_FORCEINLINE qs_u8 qs_fmt_f32_to_e2m1(float x) {
+    const qs_u32 bits = qs_f32_to_bits(x);
+    const qs_u32 mag = bits & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u) return 0x7u;
+    const qs_u32 sign = (bits >> 28u) & 0x8u;
+    qs_u32 code;
+    if (mag <= 0x3E800000u) {        // <= 0.25f
+        code = 0u;
+    } else if (mag < 0x3F400000u) {  // < 0.75f
+        code = 1u;
+    } else if (mag <= 0x3FA00000u) { // <= 1.25f
+        code = 2u;
+    } else if (mag < 0x3FE00000u) {  // < 1.75f
+        code = 3u;
+    } else if (mag <= 0x40200000u) { // <= 2.5f
+        code = 4u;
+    } else if (mag < 0x40600000u) {  // < 3.5f
+        code = 5u;
+    } else if (mag <= 0x40A00000u) { // <= 5.0f
+        code = 6u;
+    } else {
+        code = 7u;
+    }
+    return (qs_u8)(sign | code);
+}
+
+// Single-owner UE8M0 scale decode: exact MLX convention
+// (`0 -> 2^-127 [0x00400000]`, `255 -> +qNaN [0x7FC00000]`, else `e << 23`).
+// On Metal GPU FP32 ALUs, multiplying by `e8m0 == 0` flushes to +-0.0 via hardware DAZ/FTZ,
+// matching stock MLX 0.33.0 and the CPU parity twin (`ftzMulF32(decodeE8M0(e), v)`).
+QS_FUNC QS_FORCEINLINE float qs_fmt_e8m0_to_f32(qs_u8 e8m0) {
+    const qs_u32 e = (qs_u32)e8m0;
+    return qs_bits_to_f32(e == 0u ? 0x00400000u : (e == 0xFFu ? 0x7FC00000u : (e << 23u)));
+}
+
+// Single-owner UE8M0 scale selection (`ceil(log2(raw)) + 127` clamped to `[0..254]`,
+// non-finite -> `0xFF`, `raw <= 0` -> `0x00`). Matches MLX `fp8.h` `mx_scale_round_up`
+// and quickformats `common.chooseE8M0`.
+QS_FUNC QS_FORCEINLINE qs_u8 qs_fmt_choose_e8m0(float raw) {
+    const qs_u32 bits = qs_f32_to_bits(raw);
+    const qs_u32 mag = bits & 0x7FFFFFFFu;
+    if (mag >= 0x7F800000u) return 0xFFu; // NaN or +-Inf
+    if ((bits & 0x80000000u) != 0u || mag == 0u) return 0u; // <= 0.0f
+    if (mag >= 0x7F000000u) return 254u; // >= 2^127 (finite)
+    if (mag < 0x00800000u) {
+        return (mag <= 0x00400000u) ? 0u : 1u;
+    }
+    const qs_u32 e = mag >> 23u;
+    const qs_u32 m = mag & 0x007FFFFFu;
+    if (m == 0u) return (qs_u8)e;
+    return (qs_u8)((e + 1u < 254u) ? (e + 1u) : 254u);
+}
+
+// Exact division `v / 2^(exp_u8 - 127)` without subnormal flushing across `exp_u8 in [0..254]`.
+QS_FUNC QS_FORCEINLINE float qs_fmt_div_by_e8m0(float v, qs_u8 exp_u8) {
+    if (exp_u8 == 0xFFu) return qs_bits_to_f32(0x7FC00000u);
+    if (exp_u8 == 0u) {
+        return v * qs_bits_to_f32(254u << 23u); // * 2^+127
+    }
+    if (exp_u8 == 254u) {
+        return (v * qs_bits_to_f32(1u << 23u)) * 0.5f; // * 2^-126 * 0.5 = * 2^-127
+    }
+    return v * qs_bits_to_f32((254u - (qs_u32)exp_u8) << 23u);
+}
+
+// Single-owner OCP MXFP4 scaled nibble decoder (E2M1 * UE8M0).
+QS_FUNC QS_FORCEINLINE float qs_fmt_mxfp4_scale_nib_f32(qs_u8 nib, qs_u8 e8m0) {
+    return qs_fmt_e2m1_to_f32(nib) * qs_fmt_e8m0_to_f32(e8m0);
+}
+
+// Single-owner OCP MXFP4 17-byte block element decoder (16B interleaved nibbles + u8 e8m0 at [16]).
+QS_FUNC QS_FORCEINLINE float qs_fmt_mxfp4_elem_to_f32(
+    QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr,
+    qs_u32 elem_in_blk
+) {
+    const qs_u8 packed = blk_ptr[elem_in_blk >> 1u];
+    const qs_u8 nib = ((elem_in_blk & 1u) == 0u) ? (qs_u8)(packed & 0x0Fu) : (qs_u8)((packed >> 4u) & 0x0Fu);
+    return qs_fmt_mxfp4_scale_nib_f32(nib, blk_ptr[16u]);
+}
+
+// Single-owner NAX INT8 MXFP4 inline scale-fold decoder (`4 * 0.5 * 2^(e8m0-127) = 2^(e8m0-126)`),
+// paired with `sx = x_scale * 0.25f`:
+// - `e8m0 == 0`      -> `0.0f` (matches Metal FP32 DAZ/FTZ and stock MLX 0.33.0)
+// - `e8m0 in 1..253` -> `2^(e8m0 - 126)` (normal, exact)
+// - `e8m0 == 254`    -> refused at weight admission (#922 PD5); `(254+1)<<23 = 0x7F800000` (`+inf`)
+// - `e8m0 == 255`    -> `+qNaN` (`0x7fc00000u`)
+// Two-select branchless form: `(254u + 1u) << 23u` already yields `+inf` (`0x7F800000u`), avoiding
+// a 3-way switch in LLVM AIR inside the NAX INT8 GEMV inner loop.
+QS_FUNC QS_FORCEINLINE float qs_fmt_mxfp4_e8m0_to_sw_x4(qs_u8 e8m0) {
+    const qs_u32 normal = ((qs_u32)e8m0 + 1u) << 23u;
+    const qs_u32 bits = (e8m0 == 0u) ? 0x00000000u
+                      : ((e8m0 == 255u) ? 0x7FC00000u : normal);
+    return qs_bits_to_f32(bits);
+}
+
+#if defined(__METAL_VERSION__)
+// Metal pairwise E2M1 decode of nibbles `j` and `j+4` of `w`, scaled by 2^-14.
+QS_FUNC QS_FORCEINLINE float2 qs_fmt_e2m1x2_x2m14(qs_u32 w, int j) {
+    const qs_u32 v = w >> (4 * j);
+    return float2(as_type<half2>(((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12)));
+}
+
 // Metal pairwise OCP FP8 E4M3FN decode from bits [7:0] and [23:16] of `w`, each scaled by 2^-8.
 QS_FUNC QS_FORCEINLINE half2 qs_fmt_fp8_e4m3x2_to_half2_x2m8(qs_u32 w) {
     const qs_u32 v = w & 0x007F007Fu;
@@ -1320,6 +1523,77 @@ QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_decode_elem(
 ) {
     const float d = qs_gguf_q8_0_read_scale(blk_ptr);
     return qs_gguf_q8_0_decode_val((qs_i8)blk_ptr[2u + elem_in_blk], d);
+}
+
+// Single-owner GGUF Q4_K (144-byte super-block: f16 d, f16 dmin, 12B packed 6-bit scales/mins, 128B nibbles).
+struct QsGgufQ4KHeader {
+    float d;
+    float dmin;
+    qs_u32 w0;
+    qs_u32 w1;
+    qs_u32 w2;
+};
+
+struct QsGgufQ4KChunkScales {
+    float s0;
+    float m0;
+    float s1;
+    float m1;
+};
+
+struct QsGgufQ4KPair {
+    float lo;
+    float hi;
+};
+
+QS_FUNC QS_FORCEINLINE QsGgufQ4KHeader qs_gguf_q4_k_read_header(QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr) {
+    QS_GLOBAL_CONST_PTR(qs_u32) hdr = (QS_GLOBAL_CONST_PTR(qs_u32))blk_ptr;
+    const qs_u32 dd = hdr[0];
+    const qs_u32 w0 = hdr[1];
+    const qs_u32 w1 = hdr[2];
+    const qs_u32 w2 = hdr[3];
+    QsGgufQ4KHeader out;
+    out.d = qs_fmt_f16_bits_to_f32((qs_u16)(dd & 0xFFFFu));
+    out.dmin = qs_fmt_f16_bits_to_f32((qs_u16)(dd >> 16u));
+    out.w0 = w0;
+    out.w1 = w1;
+    out.w2 = w2;
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE QsGgufQ4KChunkScales qs_gguf_q4_k_chunk_scales_lo(QsGgufQ4KHeader h, qs_u32 c) {
+    const qs_u32 sh0 = (c * 2u) * 8u;
+    const qs_u32 sh1 = sh0 + 8u;
+    QsGgufQ4KChunkScales out;
+    out.s0 = h.d * (float)((h.w0 >> sh0) & 63u);
+    out.m0 = h.dmin * (float)((h.w1 >> sh0) & 63u);
+    out.s1 = h.d * (float)((h.w0 >> sh1) & 63u);
+    out.m1 = h.dmin * (float)((h.w1 >> sh1) & 63u);
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE QsGgufQ4KChunkScales qs_gguf_q4_k_chunk_scales_hi(QsGgufQ4KHeader h, qs_u32 c) {
+    const qs_u32 sh0 = (c * 2u) * 8u;
+    const qs_u32 sh1 = sh0 + 8u;
+    const qs_u32 b2_0 = (h.w2 >> sh0) & 0xFFu;
+    const qs_u32 b2_1 = (h.w2 >> sh1) & 0xFFu;
+    const qs_u32 sc0 = (b2_0 & 0x0Fu) | (((h.w0 >> (sh0 + 6u)) & 0x03u) << 4u);
+    const qs_u32 mn0 = (b2_0 >> 4u) | (((h.w1 >> (sh0 + 6u)) & 0x03u) << 4u);
+    const qs_u32 sc1 = (b2_1 & 0x0Fu) | (((h.w0 >> (sh1 + 6u)) & 0x03u) << 4u);
+    const qs_u32 mn1 = (b2_1 >> 4u) | (((h.w1 >> (sh1 + 6u)) & 0x03u) << 4u);
+    QsGgufQ4KChunkScales out;
+    out.s0 = h.d * (float)sc0;
+    out.m0 = h.dmin * (float)mn0;
+    out.s1 = h.d * (float)sc1;
+    out.m1 = h.dmin * (float)mn1;
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE QsGgufQ4KPair qs_gguf_q4_k_decode_pair(qs_u8 qbyte, QsGgufQ4KChunkScales sm) {
+    QsGgufQ4KPair out;
+    out.lo = sm.s0 * (float)(qbyte & 0x0Fu) - sm.m0;
+    out.hi = sm.s1 * (float)((qbyte >> 4u) & 0x0Fu) - sm.m1;
+    return out;
 }
 
 // Single-owner Q8_1 F32 activation quantization thresholds and helpers (#1120 / #922).
@@ -1383,9 +1657,9 @@ QS_FUNC QS_FORCEINLINE float qs_q8_1_f32_compute_sum(float d, float sum_q) {
 
 // Single-owner 16x16 HINT4M group-32 lookup table (int8 weights indexed by (m4 << 4) | nibble).
 #if defined(__METAL_VERSION__)
-constant int8_t qs_hint4_lut_g32[256] = {
+QS_UNUSED constant int8_t qs_hint4_lut_g32[256] = {
 #else
-static constexpr qs_i8 qs_hint4_lut_g32[256] = {
+QS_UNUSED static constexpr qs_i8 qs_hint4_lut_g32[256] = {
 #endif
      -56,  -42,  -33,  -26,  -19,  -13,   -8,   -3,    3,    8,   13,   19,   26,   33,   42,   56,
      -61,  -46,  -36,  -28,  -21,  -15,   -9,   -3,    3,    9,   15,   21,   28,   36,   46,   61,
@@ -1407,9 +1681,9 @@ static constexpr qs_i8 qs_hint4_lut_g32[256] = {
 
 // Exact OCP MXFP4 E2M1 x 2 integer table (lossless int8 mapping; paired with 0.5 * e8m0 scale).
 #if defined(__METAL_VERSION__)
-constant int8_t qs_mxfp4_e2m1_x2_i8[16] = {
+QS_UNUSED constant int8_t qs_mxfp4_e2m1_x2_i8[16] = {
 #else
-static constexpr qs_i8 qs_mxfp4_e2m1_x2_i8[16] = {
+QS_UNUSED static constexpr qs_i8 qs_mxfp4_e2m1_x2_i8[16] = {
 #endif
     0, 1, 2, 3, 4, 6, 8, 12,
     0, -1, -2, -3, -4, -6, -8, -12
@@ -1421,9 +1695,9 @@ static constexpr qs_i8 qs_mxfp4_e2m1_x2_i8[16] = {
 //   high byte (bits 8..15) = (uint8_t)qs_mxfp4_e2m1_x2_i8[hi]
 // Decodes both nibbles of a packed MXFP4 byte in one lookup with zero shift/mask ALU.
 #if defined(__METAL_VERSION__)
-constant ushort qs_mxfp4_byte_to_i8x2[256] = {
+QS_UNUSED constant ushort qs_mxfp4_byte_to_i8x2[256] = {
 #else
-static constexpr qs_u16 qs_mxfp4_byte_to_i8x2[256] = {
+QS_UNUSED static constexpr qs_u16 qs_mxfp4_byte_to_i8x2[256] = {
 #endif
     0x0000u, 0x0001u, 0x0002u, 0x0003u, 0x0004u, 0x0006u, 0x0008u, 0x000Cu, 0x0000u, 0x00FFu, 0x00FEu, 0x00FDu, 0x00FCu, 0x00FAu, 0x00F8u, 0x00F4u,
     0x0100u, 0x0101u, 0x0102u, 0x0103u, 0x0104u, 0x0106u, 0x0108u, 0x010Cu, 0x0100u, 0x01FFu, 0x01FEu, 0x01FDu, 0x01FCu, 0x01FAu, 0x01F8u, 0x01F4u,

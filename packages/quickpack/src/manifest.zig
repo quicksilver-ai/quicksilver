@@ -1634,11 +1634,11 @@ pub fn validateQpkPathsSection(raw: []const u8, section: []const u8) error{Inval
 
 fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []const u8) [
     blk: {
-        @setEvalBranchQuota(200_000);
+        @setEvalBranchQuota(1_000_000);
         break :blk validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
     }
 ][]const u8 {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(1_000_000);
     const n = validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
     var out: [n][]const u8 = undefined;
     var idx: usize = 0;
@@ -3156,6 +3156,7 @@ pub const LockSection = struct {
         expected: [64]u8,
         inputs: [32]u8,
         sort_lists: bool,
+        builds: bool,
     };
 
     /// Pure read-only `"qpk-resolution-v4"` fingerprint check for `self` relative to `project_dir_fd`
@@ -3182,6 +3183,7 @@ pub const LockSection = struct {
                         .expected = candidate,
                         .inputs = inputs,
                         .sort_lists = sort_lists,
+                        .builds = builds,
                     };
                 }
             }

@@ -93,7 +93,7 @@ Every ABI requirement below is a source-reading observation against the external
   - **Zig High-Level API** (`src/root.zig`, `src/types.zig`, `src/device.zig`, `src/arena.zig`, `src/buffer.zig`, `src/encoder.zig`, `src/custom_kernel.zig`, `src/ops.zig`, `src/mlx_bridge.zig`):
     - `Tensor` descriptor (`buf`, `byte_offset`, `shape[8]`, `strides[8]`, `ndim`, `dtype`, `inline_data` for `<= 4096 B`). Zero-copy view ops (`reshape`, `sliceContiguous`, `subview`).
     - `CustomKernel` (100% MLX `metal_kernel` MSL compatibility: prelude + header + template instantiation + `shape`/`strides`/`ndim` + Metal attribute auto-scan + PSO caching).
-  - **Foundation MSL Ops** (`src/metal/qs_prelude.h`, `src/metal/qs_ops.metal`):
+  - **Foundation MSL Ops** (`src/metal/qs_prelude.h` [replaced by `packages/mlx_stock_metal/jit/utils_preamble.metal` in #1060], `src/metal/qs_ops.metal`):
     - `qs_embed_take` (bf16/f16/f32 gather `[V, H]` by `ids [M]`)
     - `qs_embed_take_tile` (fused gather + replicate `hc_count` streams `[M, H] -> [M, hc*H]` for Qwen4 Seg 0)
     - `qs_rms_norm` (FP32 accumulation RMSNorm bf16/f16/f32)

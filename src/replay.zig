@@ -339,7 +339,6 @@ pub const ReplayGraph = struct {
     baked_cmds: std.ArrayListUnmanaged(hal.ReplayCmd) = .empty,
     baked_binds: std.ArrayListUnmanaged(hal.ReplayBind) = .empty,
     baked_vt: ?*const hal.VTable = null,
-    baked_last_max_tg: u32 = 1024,
     baked_valid: bool = false,
     /// Single-owner alias contract recorded by `scheduleConcurrentGraph*` so `checkLive` /
     /// `replayWithMode` fails closed if live `patch_tensors` (including post-schedule direct or
@@ -449,7 +448,6 @@ pub const ReplayGraph = struct {
             });
         }
         self.baked_vt = vt;
-        self.baked_last_max_tg = self.cmds.items[self.cmds.items.len - 1].pso.max_tg_threads;
         self.baked_valid = true;
     }
 
@@ -795,7 +793,6 @@ pub const ReplayGraph = struct {
                         @intCast(patch_tensors.len),
                         mode_u8,
                     );
-                    enc.current_max_tg = self.baked_last_max_tg;
                     enc.dispatch_count += @intCast(self.baked_cmds.items.len);
                     return;
                 }

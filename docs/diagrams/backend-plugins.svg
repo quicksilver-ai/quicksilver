@@ -114,7 +114,7 @@
   <rect x="508" y="638" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
   <text x="524" y="663" class="box-title">Check the ABI version and size</text>
   <text x="524" y="684" class="box-sub">must equal QS_BACKEND_ABI_VERSION</text>
-  <text x="524" y="702" class="box-desc">Then the written size must equal sizeof(QsBackendVTable)</text>
+  <text x="524" y="702" class="box-desc">Written size must equal sizeof(QsBackendVTable)</text>
   <line x1="700" y1="712" x2="700" y2="730" class="arrow-indigo" marker-end="url(#ah-indigo)" />
 
   <rect x="508" y="732" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />

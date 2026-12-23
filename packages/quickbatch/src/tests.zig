@@ -23,234 +23,6 @@ const qc = @import("quickcache");
 const c_abi = qb.c_abi;
 const Handle = qb.Handle;
 
-// ── 1. Radix Prefix Cache Tests ──────────────────────────────────────────────
-
-test "quickbatch.radix_cache: compressed insert, mid-edge split, handle stability, and SSM checkpoints" {
-    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
-    defer cache.deinit();
-
-    // Insert a 3-page compressed edge [1..12] -> pages [10, 11, 12] with SSM handle 0xA001.
-    const p1 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    const ins1 = try cache.insertPrefixWithSsm(&p1, &.{ 10, 11, 12 }, 0xA001);
-    try std.testing.expect(ins1.leaf_node.isValid());
-    try std.testing.expectEqual(@as(u32, 3), ins1.inserted_pages);
-    try std.testing.expectEqual(@as(u32, 0), ins1.reused_pages);
-    try std.testing.expectEqual(@as(u64, 3072), ins1.inserted_bytes);
-    try std.testing.expectEqual(@as(usize, 1), cache.aliveNodeCount());
-
-    // Pin p1 BEFORE splitting to verify existing leaf handle & pin handle stay valid across mid-edge split.
-    const pin1 = try cache.pinChain(ins1.leaf_node);
-    try std.testing.expect(pin1.isValid());
-    try std.testing.expectEqual(@as(u64, 3072), cache.evictableBytes());
-    try std.testing.expectEqual(@as(u64, 0), cache.reclaimableBytes());
-    try std.testing.expectEqual(@as(u64, 3072), cache.pinnedBytes());
-
-    // Insert diverging p2 sharing page 0 [1,2,3,4], diverging at page 1 [90,91,92,93].
-    // Must split p1's compressed edge into prefix([1..4], page 10) -> suffix([5..12], pages [11, 12])
-    // AND inherit p1's pin_count onto the newly created prefix parent!
-    const p2 = [_]i32{ 1, 2, 3, 4, 90, 91, 92, 93 };
-    const ins2 = try cache.insertPrefixWithSsm(&p2, &.{ 999, 20 }, 0xB002);
-    try std.testing.expectEqual(@as(u32, 1), ins2.reused_pages);
-    try std.testing.expectEqual(@as(u32, 1), ins2.inserted_pages);
-    try std.testing.expectEqual(@as(usize, 3), cache.aliveNodeCount());
-    try std.testing.expectEqual(@as(usize, 4), cache.cachedPageCount());
-
-    // Only p2's new unpinned leaf (page 20, 1024 bytes) is reclaimable; p1's prefix+suffix remain pinned!
-    try std.testing.expectEqual(@as(u64, 4096), cache.evictableBytes());
-    try std.testing.expectEqual(@as(u64, 1024), cache.reclaimableBytes());
-    try std.testing.expectEqual(@as(u64, 3072), cache.pinnedBytes());
-
-    // Match p2: must reuse original page 10 (NOT 999) + page 20, and restore SSM 0xB002.
-    var matched: [4]u32 = undefined;
-    const m2 = cache.matchPrefix(&p2, &matched);
-    try std.testing.expectEqual(@as(u32, 2), m2.matched_pages);
-    try std.testing.expectEqual(@as(u32, 8), m2.matched_tokens);
-    try std.testing.expectEqual(@as(u8, 1), m2.exact_node_boundary);
-    try std.testing.expectEqual(@as(u64, 0xB002), m2.ssm_checkpoint_id);
-    try std.testing.expectEqualSlices(u32, &.{ 10, 20 }, matched[0..2]);
-
-    // Match p1: still returns [10, 11, 12] and SSM 0xA001.
-    const m1 = cache.matchPrefix(&p1, &matched);
-    try std.testing.expectEqual(@as(u32, 3), m1.matched_pages);
-    try std.testing.expectEqual(@as(u64, 0xA001), m1.ssm_checkpoint_id);
-    try std.testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, matched[0..3]);
-
-    // Unpinning original `pin1` (still valid across split!) must unpin BOTH suffix AND split prefix!
-    try cache.unpinChain(pin1);
-    try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytes());
-    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
-    try std.testing.expectEqual(@as(usize, 0), cache.activePinCount());
-}
-
-test "quickbatch.radix_cache: mid-edge pinMatch splits so unmatched suffix stays reclaimable" {
-    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 2048, 0, .attention_only);
-    defer cache.deinit();
-
-    // 3-page compressed edge [1..12] -> pages [1, 2, 3].
-    const long_seq = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    _ = try cache.insertPrefix(&long_seq, &.{ 1, 2, 3 });
-
-    // Query shares only first page [1,2,3,4], diverges on page 2.
-    const query = [_]i32{ 1, 2, 3, 4, 77, 78, 79, 80 };
-    var out_pages: [4]u32 = undefined;
-    const m = cache.matchPrefix(&query, &out_pages);
-    try std.testing.expectEqual(@as(u32, 1), m.matched_pages);
-    try std.testing.expectEqual(@as(u8, 0), m.exact_node_boundary);
-    try std.testing.expectEqual(@as(u32, 1), m.edge_matched_pages);
-    try std.testing.expectEqual(@as(u32, 1), out_pages[0]);
-
-    // Prompt-aware reclaimable bytes must withhold ONLY the 1 matched page (2048 B), leaving 4096 B!
-    try std.testing.expectEqual(@as(u64, 6144), cache.reclaimableBytes());
-    try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytesFor(&query));
-
-    // `pinMatch` splits the edge and pins ONLY page 1; pages 2 and 3 remain reclaimable!
-    const pin = try cache.pinMatch(m);
-    try std.testing.expect(pin.isValid());
-    try std.testing.expectEqual(@as(u64, 2048), cache.pinnedBytes());
-    try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytes());
-
-    // Trim all reclaimable bytes: must evict pages 3 and 2 (tail-first) and keep pinned page 1.
-    var freed: [4]u32 = undefined;
-    const tr = cache.trimCollect(std.math.maxInt(u64), &freed);
-    try std.testing.expectEqual(@as(u64, 4096), tr.freed_bytes);
-    try std.testing.expectEqual(@as(u32, 2), tr.freed_pages);
-    try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, freed[0..2]);
-    try std.testing.expectEqual(@as(usize, 1), cache.cachedPageCount());
-    try std.testing.expectEqual(@as(u64, 0), cache.reclaimableBytes());
-
-    try cache.unpinChain(pin);
-    try std.testing.expectEqual(@as(u64, 2048), cache.trim(std.math.maxInt(u64)));
-    try std.testing.expectEqual(@as(usize, 0), cache.cachedPageCount());
-}
-
-test "quickbatch.radix_cache: deterministic LRU order, partial leaf tail-trim, and reclaimableFor" {
-    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0, .attention_only);
-    defer cache.deinit();
-
-    const a = [_]i32{ 1, 2, 3, 4, 5, 6 }; // 3 pages -> [10, 11, 12], older tick
-    const b = [_]i32{ 9, 10, 11, 12 }; // 2 pages -> [20, 21], newer tick
-    _ = try cache.insertPrefix(&a, &.{ 10, 11, 12 });
-    _ = try cache.insertPrefix(&b, &.{ 20, 21 });
-
-    // `reclaimableBytesFor(a)` must exclude all 3000 bytes of `a`, crediting only `b` (2000 bytes).
-    try std.testing.expectEqual(@as(u64, 5000), cache.evictableBytes());
-    try std.testing.expectEqual(@as(u64, 5000), cache.reclaimableBytes());
-    try std.testing.expectEqual(@as(u64, 2000), cache.reclaimableBytesFor(&a));
-    try std.testing.expectEqual(@as(u64, 3000), cache.reclaimableBytesFor(&b));
-
-    // Touch `a` so `b` becomes the LRU victim!
-    var tmp: [4]u32 = undefined;
-    _ = cache.matchPrefix(&a, &tmp);
-
-    // Partial trim of 1000 bytes must tail-shrink `b` (evicting page 21 only, keeping page 20).
-    var freed: [4]u32 = undefined;
-    const t1 = cache.trimCollect(1000, &freed);
-    try std.testing.expectEqual(@as(u64, 1000), t1.freed_bytes);
-    try std.testing.expectEqual(@as(u32, 1), t1.freed_pages);
-    try std.testing.expectEqual(@as(u32, 0), t1.evicted_nodes);
-    try std.testing.expectEqual(@as(u32, 21), freed[0]);
-    try std.testing.expectEqual(@as(usize, 4), cache.cachedPageCount());
-
-    // Prefix [9, 10] of `b` still hits page 20!
-    const mb = cache.matchPrefix(&b, &tmp);
-    try std.testing.expectEqual(@as(u32, 1), mb.matched_pages);
-    try std.testing.expectEqual(@as(u32, 20), tmp[0]);
-
-    // Now `b` was touched more recently than `a`, so next trim evicts `a` first (pages 12, 11, 10).
-    const t2 = cache.trimCollect(2500, &freed);
-    try std.testing.expectEqual(@as(u64, 3000), t2.freed_bytes);
-    try std.testing.expectEqual(@as(u32, 3), t2.freed_pages);
-    try std.testing.expectEqual(@as(u32, 1), t2.evicted_nodes);
-    try std.testing.expectEqualSlices(u32, &.{ 12, 11, 10 }, freed[0..3]);
-}
-
-test "quickbatch.radix_cache (#389): stale evicted node handle cannot pin or corrupt reused live node" {
-    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0, .attention_only);
-    defer cache.deinit();
-
-    const a = [_]i32{ 1, 2 };
-    const b = [_]i32{ 9, 10 };
-    const ins_a = try cache.insertPrefix(&a, &.{10});
-    var tmp: [2]u32 = undefined;
-    const match_a = cache.matchPrefix(&a, &tmp);
-
-    // Evict node A, freeing slot 0 in `SlotTable(Node)`.
-    try std.testing.expectEqual(@as(u64, 1000), cache.trim(1000));
-
-    // Insert node B, reusing table slot 0 at a bumped generation.
-    const ins_b = try cache.insertPrefix(&b, &.{20});
-    try std.testing.expectEqual(ins_a.leaf_node.slot, ins_b.leaf_node.slot);
-    try std.testing.expect(ins_a.leaf_node.generation != ins_b.leaf_node.generation);
-    try std.testing.expect(!Handle.eql(ins_a.leaf_node, ins_b.leaf_node));
-
-    // Pin live node B.
-    const pin_b = try cache.pinChain(ins_b.leaf_node);
-    try std.testing.expectEqual(@as(u64, 1000), cache.pinnedBytes());
-
-    // Stale handles from evicted node A and cross-domain handles (node -> unpinChain, pin -> pinChain)
-    // must all fail with `StaleHandle` without disturbing B.
-    try std.testing.expectError(error.StaleHandle, cache.pinChain(ins_a.leaf_node));
-    try std.testing.expectError(error.StaleHandle, cache.pinMatch(match_a));
-    try std.testing.expectError(error.StaleHandle, cache.unpinChain(ins_a.leaf_node));
-    try std.testing.expectError(error.StaleHandle, cache.unpinChain(ins_b.leaf_node));
-    try std.testing.expectError(error.StaleHandle, cache.pinChain(pin_b));
-    try std.testing.expectError(error.StaleHandle, cache.pinChain(Handle.invalid));
-    try std.testing.expectError(error.StaleHandle, cache.unpinChain(Handle.invalid));
-    try std.testing.expectEqual(@as(u64, 1000), cache.pinnedBytes());
-    try std.testing.expectEqual(@as(u32, 1), cache.nodePinCount(ins_b.leaf_node));
-
-    // Cleanly unpin B.
-    try cache.unpinChain(pin_b);
-    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
-    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
-}
-
-test "quickbatch.radix_cache (#388): double unpinChain refuses stale pin handle and preserves sibling ancestor pin" {
-    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0, .attention_only);
-    defer cache.deinit();
-
-    // Shared parent P=[1,2] (page 10) with two sibling leaves A=[3,4] (page 20) and B=[9,9] (page 30).
-    const sA = [_]i32{ 1, 2, 3, 4 };
-    const sB = [_]i32{ 1, 2, 9, 9 };
-    const insA = try cache.insertPrefix(&sA, &.{ 10, 20 });
-    const insB = try cache.insertPrefix(&sB, &.{ 10, 30 });
-
-    // Holder 1 pins and unpins A.
-    const pinA = try cache.pinChain(insA.leaf_node);
-    try cache.unpinChain(pinA);
-
-    // Holder 2 pins B (pins B + shared parent P -> 2000 pinned, 1000 reclaimable for A).
-    const pinB = try cache.pinChain(insB.leaf_node);
-    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
-    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
-
-    // Stale second unpin of A MUST fail with `StaleHandle` and MUST NOT touch shared parent P!
-    try std.testing.expectError(error.StaleHandle, cache.unpinChain(pinA));
-    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
-    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
-
-    // Trim must evict ONLY unpinned A (page 20), NEVER shared parent P (page 10) or B (page 30)!
-    var freed: [4]u32 = undefined;
-    const tr = cache.trimCollect(std.math.maxInt(u64), &freed);
-    try std.testing.expectEqual(@as(u32, 1), tr.freed_pages);
-    try std.testing.expectEqual(@as(u32, 20), freed[0]);
-    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
-
-    // Two concurrent pin holders on the same leaf get distinct pin handles; unpinning one twice
-    // cannot release the other holder's pin.
-    const pinB2 = try cache.pinChain(insB.leaf_node);
-    try std.testing.expect(!Handle.eql(pinB, pinB2));
-    try std.testing.expectEqual(@as(u32, 2), cache.nodePinCount(insB.leaf_node));
-    try cache.unpinChain(pinB);
-    try std.testing.expectError(error.StaleHandle, cache.unpinChain(pinB));
-    try std.testing.expectEqual(@as(u32, 1), cache.nodePinCount(insB.leaf_node));
-    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
-
-    try cache.unpinChain(pinB2);
-    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
-    try std.testing.expectEqual(@as(u64, 2000), cache.reclaimableBytes());
-}
-
 // ── 2. Slot Pool & KV/SSM Page Manager Tests ─────────────────────────────────
 
 test "quickbatch.slot_pool: strict lifecycle, speculative rollback, SSM restore, and O(1) compaction" {
@@ -285,8 +57,8 @@ test "quickbatch.slot_pool: strict lifecycle, speculative rollback, SSM restore,
     try pool.appendDecodedTokens(s0, &.{ 50, 51, 52 }, 0x2222); // pos 7 (2 pages)
     try pool.appendDecodedTokens(s0, &.{ 53, 54, 55 }, 0x3333); // pos 10 (3 pages)
     const slot0 = try pool.getConst(s0);
-    try std.testing.expectEqual(@as(u32, 10), slot0.kv_len);
-    try std.testing.expectEqual(@as(usize, 3), slot0.pageTable().len);
+    try std.testing.expectEqual(@as(u32, 10), try pool.kvLen(s0));
+    try std.testing.expectEqual(@as(usize, 3), (try pool.pageTable(s0)).len);
     try std.testing.expectEqual(@as(u32, 13), pool.freePageCount());
 
     // Speculative rejection: reject last 3 tokens (kv_len 10 -> 7, pages 3 -> 2, SSM -> 0x2222).
@@ -474,8 +246,8 @@ test "quickbatch.scheduler: Bill.fitsAfterEviction credits ONLY reclaimable and 
     }));
 
     // Clean up and verify 100% page conservation.
-    try std.testing.expect(sched.cancel(3));
-    _ = sched.evictFromCache(std.math.maxInt(u64));
+    try std.testing.expect(try sched.cancel(3));
+    _ = try sched.evictFromCache(std.math.maxInt(u64));
     const st = sched.stats();
     try std.testing.expectEqual(@as(u32, 6), st.free_pages);
     try std.testing.expectEqual(@as(u32, 0), st.cached_pages);
@@ -502,7 +274,7 @@ test "quickbatch.scheduler (#406): stale slot handle rejected even after cancel 
     try std.testing.expect(stale_h.isValid());
 
     // Cancel request 42, then submit a brand new request reusing request_id = 42 (and slot 0!).
-    try std.testing.expect(sched.cancel(42));
+    try std.testing.expect(try sched.cancel(42));
     try sched.submit(.{ .request_id = 42, .prompt_tokens = &p, .max_new_tokens = 4 });
     const plan2 = try sched.planNextStep();
     const live_h = plan2.items[0].slot_handle;
@@ -628,9 +400,9 @@ test "quickbatch.scheduler: priority, anti-starvation aging, and exclusive non-H
     try std.testing.expect(sched.slotForRequest(2) == null); // held for exclusivity
 
     // Cancel all three and test priority + anti-starvation aging.
-    try std.testing.expect(sched.cancel(1));
-    try std.testing.expect(sched.cancel(2));
-    try std.testing.expect(sched.cancel(3));
+    try std.testing.expect(try sched.cancel(1));
+    try std.testing.expect(try sched.cancel(2));
+    try std.testing.expect(try sched.cancel(3));
 
     // Fill both slots with active requests, then queue a background request.
     try sched.submit(.{ .request_id = 10, .prompt_tokens = &p, .max_new_tokens = 10 });
@@ -653,7 +425,7 @@ test "quickbatch.scheduler: priority, anti-starvation aging, and exclusive non-H
     // Now a fresh HIGH-priority request arrives, and slot 10 finishes freeing 1 slot.
     // Because Req 20 (background) exceeded `starvation_age_steps`, anti-starvation admits Req 20!
     try sched.submit(.{ .request_id = 21, .prompt_tokens = &p, .max_new_tokens = 2, .priority = .high });
-    try std.testing.expect(sched.cancel(10));
+    try std.testing.expect(try sched.cancel(10));
     _ = try sched.planNextStep();
     try std.testing.expect(sched.slotForRequest(20) != null);
     try std.testing.expect(sched.slotForRequest(21) == null);
@@ -713,11 +485,11 @@ test "quickbatch.scheduler: B=64 saturated batch packing, deterministic order, c
 
     // Cancel 10 active decoding requests + 2 pending requests, plus duplicate/unknown cancel idempotence.
     for (1..11) |rid| {
-        try std.testing.expect(sched.cancel(@intCast(rid)));
+        try std.testing.expect(try sched.cancel(@intCast(rid)));
     }
-    try std.testing.expect(!sched.cancel(1)); // idempotent
-    try std.testing.expect(sched.cancel(65)); // pending
-    try std.testing.expect(sched.cancel(66)); // pending
+    try std.testing.expect(!(try sched.cancel(1))); // idempotent
+    try std.testing.expect(try sched.cancel(65)); // pending
+    try std.testing.expect(try sched.cancel(66)); // pending
     try std.testing.expectEqual(@as(usize, 54), sched.activeSlotCount());
     try std.testing.expectEqual(@as(usize, 4), sched.pendingCount());
 
@@ -744,7 +516,7 @@ test "quickbatch.scheduler: B=64 saturated batch packing, deterministic order, c
     try std.testing.expectEqual(@as(usize, 0), sched.pendingCount());
 
     // Evict entire radix cache and assert ZERO leaked KV pages and ZERO leaked memory bytes!
-    _ = sched.evictFromCache(std.math.maxInt(u64));
+    _ = try sched.evictFromCache(std.math.maxInt(u64));
     const st = sched.stats();
     try std.testing.expectEqual(@as(u32, 512), st.free_pages);
     try std.testing.expectEqual(@as(u32, 0), st.cached_pages);
@@ -767,7 +539,6 @@ test "quickbatch.c_abi: cabi_error auditExports, auditNonExportModule, and audit
     try std.testing.expect(report.getter_found);
     try std.testing.expectEqual(c_abi.exported_symbols.len, report.export_count);
 
-    try cabi_error.auditNonExportModule(@embedFile("radix_cache.zig"));
     try cabi_error.auditNonExportModule(@embedFile("slot_pool.zig"));
     try cabi_error.auditNonExportModule(@embedFile("scheduler.zig"));
     try cabi_error.auditNonExportModule(@embedFile("root.zig"));
@@ -1011,8 +782,8 @@ test "quickbatch (#306 P60, M37): real bytes_per_page binds bills and effective 
         .bytes_per_page = 1024,
         .state_kinds = .unset,
     }));
-    try std.testing.expectError(qb.radix_cache.Error.InvalidConfig, qb.RadixPrefixCache.init(a, 4, 0, .attention_only));
-    try std.testing.expectError(qb.radix_cache.Error.InvalidConfig, qb.RadixPrefixCache.init(a, 4, 1024, .unset));
+    try std.testing.expectError(qc.radix_cache.Error.InvalidConfig, qc.RadixPrefixCache.init(a, 4, 0, .attention_only));
+    try std.testing.expectError(qc.radix_cache.Error.InvalidConfig, qc.RadixPrefixCache.init(a, 4, 1024, .unset));
     try std.testing.expectError(qb.scheduler.Error.InvalidConfig, qb.Scheduler.init(a, .{
         .max_batch_size = 4,
         .total_kv_pages = 8,
@@ -1136,7 +907,6 @@ const ToyHybridModel = struct {
                 .idle => break,
                 .prefill_chunk => {
                     const item = plan.items[0];
-                    const slot = try sched.slot_pool.getConst(item.slot_handle);
                     if (!restored) {
                         restored = true;
                         out_restore_kv.* = item.kv_len;
@@ -1160,7 +930,7 @@ const ToyHybridModel = struct {
                     const cp_h = try self.saveCheckpoint(alloc, end, ssm);
                     try sched.commitPrefill(item.slot_handle, item.token_count, cp_h);
                     // Populate newly allocated physical KV pages for [start..end).
-                    const pages = slot.pageTable();
+                    const pages = try sched.slot_pool.pageTable(item.slot_handle);
                     for (start..end) |pos| {
                         const pid = pages[pos / 4];
                         page_kv[pid][pos % 4] = kvEntry(@intCast(pos), prompt[pos]);
@@ -1168,7 +938,6 @@ const ToyHybridModel = struct {
                 },
                 .decode_batch => {
                     const item = plan.items[0];
-                    const slot = try sched.slot_pool.getConst(item.slot_handle);
                     if (!restored) {
                         restored = true;
                         out_restore_kv.* = item.kv_len;
@@ -1184,7 +953,7 @@ const ToyHybridModel = struct {
                     }
                     // Gather KV from physical pages for 0..item.kv_len.
                     var kv_flat: [64]u64 = undefined;
-                    const pages = slot.pageTable();
+                    const pages = try sched.slot_pool.pageTable(item.slot_handle);
                     for (0..item.kv_len) |pos| {
                         kv_flat[pos] = page_kv[pages[pos / 4]][pos % 4];
                     }
@@ -1198,8 +967,7 @@ const ToyHybridModel = struct {
                     const cp_h = try self.saveCheckpoint(alloc, ssm_pos, ssm);
                     const finished = try sched.commitDecode(item.slot_handle, &.{next}, false, cp_h);
                     if (!finished) {
-                        const updated = try sched.slot_pool.getConst(item.slot_handle);
-                        const pid = updated.pageTable()[write_pos / 4];
+                        const pid = (try sched.slot_pool.pageTable(item.slot_handle))[write_pos / 4];
                         page_kv[pid][write_pos % 4] = kvEntry(write_pos, next);
                     }
                 },
@@ -1283,8 +1051,8 @@ test "quickbatch (#1023): hybrid rollback clamps KV length and pages to survivin
     // Append 4 tokens with no intermediate checkpoint at pos 10, then a checkpoint at pos 12.
     try pool.appendDecodedTokens(h, &.{ 9, 10 }, 0);
     try pool.appendDecodedTokens(h, &.{ 11, 12 }, 0x2222);
-    try std.testing.expectEqual(@as(u32, 12), (try pool.getConst(h)).kv_len);
-    try std.testing.expectEqual(@as(usize, 3), (try pool.getConst(h)).pageTable().len);
+    try std.testing.expectEqual(@as(u32, 12), try pool.kvLen(h));
+    try std.testing.expectEqual(@as(usize, 3), (try pool.pageTable(h)).len);
 
     // Roll back to target_kv_len = 10: latest surviving SSM checkpoint is at pos 8.
     // Both KV length and recurrent checkpoint position MUST restore to 8 (not KV=10, SSM=8)!
@@ -1296,40 +1064,40 @@ test "quickbatch (#1023): hybrid rollback clamps KV length and pages to survivin
     try std.testing.expectEqual(@as(u32, 1), rb.freed_pages);
 
     const s = try pool.getConst(h);
-    try std.testing.expectEqual(@as(u32, 8), s.kv_len);
-    try std.testing.expectEqual(@as(usize, 2), s.pageTable().len);
+    try std.testing.expectEqual(@as(u32, 8), try pool.kvLen(h));
+    try std.testing.expectEqual(@as(usize, 2), (try pool.pageTable(h)).len);
     try std.testing.expectEqual(@as(usize, 8), s.tokenHistory().len);
-    try std.testing.expectEqual(@as(u64, 0x1111), s.ssm_state_handle);
+    try std.testing.expectEqual(@as(u64, 0x1111), try pool.ssmStateHandle(h));
 
     try pool.releaseImmediate(h);
 }
 
 test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss, unpinned suffix, and C ABI v3 parity" {
     // 1. Pure restorePoint policy (zero quickbatch types in signature).
-    const cps = [_]qb.RecurrentCheckpoint{
+    const cps = [_]qc.RecurrentCheckpoint{
         .{ .token_pos = 4, .state_handle = 0x11 },
         .{ .token_pos = 8, .state_handle = 0 }, // zero handle ignored
         .{ .token_pos = 12, .state_handle = 0x33 },
     };
-    const kv_rp = qb.restorePoint(.attention_only, 10, &cps);
+    const kv_rp = qc.restorePoint(.attention_only, 10, &cps);
     try std.testing.expectEqual(@as(u32, 10), kv_rp.token_pos);
     try std.testing.expectEqual(@as(u64, 0), kv_rp.recurrent_handle);
 
-    const hyb_mid = qb.restorePoint(.hybrid, 10, &cps);
+    const hyb_mid = qc.restorePoint(.hybrid, 10, &cps);
     try std.testing.expectEqual(@as(u32, 4), hyb_mid.token_pos);
     try std.testing.expectEqual(@as(u64, 0x11), hyb_mid.recurrent_handle);
 
-    const hyb_exact = qb.restorePoint(.hybrid, 12, &cps);
+    const hyb_exact = qc.restorePoint(.hybrid, 12, &cps);
     try std.testing.expectEqual(@as(u32, 12), hyb_exact.token_pos);
     try std.testing.expectEqual(@as(u64, 0x33), hyb_exact.recurrent_handle);
 
-    const hyb_before = qb.restorePoint(.hybrid, 3, &cps);
+    const hyb_before = qc.restorePoint(.hybrid, 3, &cps);
     try std.testing.expectEqual(@as(u32, 0), hyb_before.token_pos);
     try std.testing.expectEqual(@as(u64, 0), hyb_before.recurrent_handle);
 
     // 2. Hybrid prefix hit BEFORE the first SSM checkpoint -> restores 0 (never KV-ahead-of-SSM),
     //    and un-restored suffix stays unpinned & reclaimable.
-    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
+    var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
     defer cache.deinit();
 
     const p_root = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // 2 pages, checkpoint at token 8 only
@@ -1404,54 +1172,14 @@ test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss,
     try std.testing.expectEqual(@as(u64, 0xA001), cm.ssm_checkpoint_id);
 }
 
-test "quickbatch (#1023): unrelated SSM entry in cache must never alter another prefix's restore position" {
-    const p12 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    const unrelated = [_]i32{ 91, 92, 93, 94 };
-
-    // Attention-only cache: 12-token prefix restores 12 tokens BOTH alone AND next to an unrelated SSM=77 entry.
-    var cache_alone = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .attention_only);
-    defer cache_alone.deinit();
-    _ = try cache_alone.insertPrefix(&p12, &.{ 10, 11, 12 });
-    var out_a: [4]u32 = undefined;
-    const m_alone = cache_alone.matchPrefix(&p12, &out_a);
-
-    // Attention-only cache: attempting to insert an unrelated SSM=77 entry is refused with InvalidConfig,
-    // and the existing 12-token prefix still restores all 12 tokens unchanged.
-    var cache_with_ssm = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .attention_only);
-    defer cache_with_ssm.deinit();
-    _ = try cache_with_ssm.insertPrefix(&p12, &.{ 10, 11, 12 });
-    try std.testing.expectError(qb.radix_cache.Error.InvalidConfig, cache_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77));
-    var out_b: [4]u32 = undefined;
-    const m_with_ssm = cache_with_ssm.matchPrefix(&p12, &out_b);
-
-    try std.testing.expectEqual(@as(u32, 12), m_alone.matched_tokens);
-    try std.testing.expectEqual(m_alone.matched_tokens, m_with_ssm.matched_tokens);
-    try std.testing.expectEqual(m_alone.matched_pages, m_with_ssm.matched_pages);
-
-    // Hybrid cache: uncheckpointed 12-token prefix restores 0 tokens BOTH alone AND next to SSM=77.
-    var hyb_alone = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
-    defer hyb_alone.deinit();
-    _ = try hyb_alone.insertPrefix(&p12, &.{ 10, 11, 12 });
-    const mh_alone = hyb_alone.matchPrefix(&p12, &out_a);
-
-    var hyb_with_ssm = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
-    defer hyb_with_ssm.deinit();
-    _ = try hyb_with_ssm.insertPrefix(&p12, &.{ 10, 11, 12 });
-    _ = try hyb_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77);
-    const mh_with_ssm = hyb_with_ssm.matchPrefix(&p12, &out_b);
-
-    try std.testing.expectEqual(@as(u32, 0), mh_alone.matched_tokens);
-    try std.testing.expectEqual(mh_alone.matched_tokens, mh_with_ssm.matched_tokens);
-}
-
 test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry points; hybrid attachPrefixPages refuses ssm=0" {
     const a = std.testing.allocator;
     const p4 = [_]i32{ 1, 2, 3, 4 };
 
     // 1. attention_only refuses non-zero SSM id on all 4 entry points (+ Scheduler + C ABI).
-    var cache = try qb.RadixPrefixCache.initWithConfig(a, 4, 1024, 0, .attention_only);
+    var cache = try qc.RadixPrefixCache.initWithConfig(a, 4, 1024, 0, .attention_only);
     defer cache.deinit();
-    try std.testing.expectError(qb.radix_cache.Error.InvalidConfig, cache.insertPrefixWithSsm(&p4, &.{10}, 77));
+    try std.testing.expectError(qc.radix_cache.Error.InvalidConfig, cache.insertPrefixWithSsm(&p4, &.{10}, 77));
     try std.testing.expectEqual(@as(usize, 0), cache.cachedPageCount());
 
     var pool = try qb.SlotPool.init(a, .{
@@ -1463,22 +1191,29 @@ test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry
     });
     defer pool.deinit();
 
-    const pid = try pool.allocPage();
-    defer pool.releasePage(pid) catch {};
+    // Commit one real full page into the pool's ledger (no anonymous allocPage, P04).
+    const seed_h = try pool.acquire(99, &p4, 4, 1, 0);
+    try pool.advancePrefill(seed_h, 4, 0);
+    var seed_pids: [1]u32 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), try pool.ledger.retainCommittedPages(try pool.seqHandle(seed_h), 4, &seed_pids));
+    const pid = seed_pids[0];
+    defer pool.ledger.releaseRadixPage(pid) catch {};
+    try pool.releaseImmediate(seed_h);
+
     const h = try pool.acquire(1, &p4, 8, 1, 0);
     // Entry point 2: attachPrefixPages with ssm != 0 on attention_only -> InvalidConfig (atomic).
     try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, pool.attachPrefixPages(h, &.{pid}, 4, Handle.invalid, 0xA001));
-    try std.testing.expectEqual(@as(u32, 0), (try pool.getConst(h)).kv_len);
+    try std.testing.expectEqual(@as(u32, 0), try pool.kvLen(h));
     try std.testing.expectEqual(@as(u32, 1), pool.pageRefCount(pid));
     // Entry point 3: advancePrefill with ssm != 0 on attention_only -> InvalidConfig (atomic).
     try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, pool.advancePrefill(h, 4, 0xC001));
-    try std.testing.expectEqual(@as(u32, 0), (try pool.getConst(h)).kv_len);
+    try std.testing.expectEqual(@as(u32, 0), try pool.kvLen(h));
     // Valid attention_only prefill (ssm == 0), then transition to decoding.
     try pool.advancePrefill(h, 4, 0);
     try pool.transition(h, .decoding);
     // Entry point 4: appendDecodedTokens with ssm != 0 on attention_only -> InvalidConfig (atomic).
     try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, pool.appendDecodedTokens(h, &.{5}, 0xD001));
-    try std.testing.expectEqual(@as(u32, 4), (try pool.getConst(h)).kv_len);
+    try std.testing.expectEqual(@as(u32, 4), try pool.kvLen(h));
     try pool.releaseImmediate(h);
 
     // Scheduler commitPrefill / commitDecode map InvalidConfig (never InvalidPhase) on attention_only.
@@ -1499,7 +1234,7 @@ test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry
     try sched.commitPrefill(sh, 4, 0);
     const dec = try sched.planNextStep();
     try std.testing.expectError(qb.scheduler.Error.InvalidConfig, sched.commitDecode(dec.items[0].slot_handle, &.{9}, false, 0x66));
-    try std.testing.expect(sched.cancel(1));
+    try std.testing.expect(try sched.cancel(1));
 
     // C ABI maps attention_only non-zero SSM id to QB_ERR_INVALID_ARG.
     const rc = c_abi.qb_radix_create(4, 1024, 0, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
@@ -1526,16 +1261,255 @@ test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry
         .state_kinds = .hybrid,
     });
     defer hpool.deinit();
-    const hpid = try hpool.allocPage();
-    defer hpool.releasePage(hpid) catch {};
+    const hseed = try hpool.acquire(98, &p4, 4, 1, 0);
+    try hpool.advancePrefill(hseed, 4, 0xBEEF);
+    var hseed_pids: [1]u32 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), try hpool.ledger.retainCommittedPages(try hpool.seqHandle(hseed), 4, &hseed_pids));
+    const hpid = hseed_pids[0];
+    defer hpool.ledger.releaseRadixPage(hpid) catch {};
+    try hpool.releaseImmediate(hseed);
+
     const hh = try hpool.acquire(2, &p4, 8, 1, 0);
     try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, hpool.attachPrefixPages(hh, &.{hpid}, 4, Handle.invalid, 0));
-    try std.testing.expectEqual(@as(u32, 0), (try hpool.getConst(hh)).kv_len);
+    try std.testing.expectEqual(@as(u32, 0), try hpool.kvLen(hh));
     try std.testing.expectEqual(@as(u32, 1), hpool.pageRefCount(hpid));
     try hpool.releaseImmediate(hh);
 
-    // 3. Single owner of StateKinds / restorePoint across quickbatch and quickcache (#409 Step 2A).
-    try std.testing.expect(qb.StateKinds == qc.StateKinds);
-    try std.testing.expect(qb.RecurrentCheckpoint == qc.RecurrentCheckpoint);
-    try std.testing.expect(qb.RestorePoint == qc.RestorePoint);
+    // 3. Single owner of StateKinds / RecurrentCheckpoint across quickbatch.slot_pool and quickcache (#409 Step 2A/2B).
+    try std.testing.expect(qb.slot_pool.StateKinds == qc.StateKinds);
+    try std.testing.expect(qb.slot_pool.SsmCheckpoint == qc.RecurrentCheckpoint);
+}
+
+test "quickbatch (#409 Step 2B): no compatibility re-exports of radix_cache or restore_point remain" {
+    try std.testing.expect(!@hasDecl(qb, "radix_cache"));
+    try std.testing.expect(!@hasDecl(qb, "RadixPrefixCache"));
+    try std.testing.expect(!@hasDecl(qb, "PrefixMatch"));
+    try std.testing.expect(!@hasDecl(qb, "InsertResult"));
+    try std.testing.expect(!@hasDecl(qb, "TrimResult"));
+    try std.testing.expect(!@hasDecl(qb, "RadixStats"));
+    try std.testing.expect(!@hasDecl(qb, "PeekResult"));
+    try std.testing.expect(!@hasDecl(qb, "restore_point"));
+    try std.testing.expect(!@hasDecl(qb, "restorePoint"));
+    try std.testing.expect(!@hasDecl(qb, "StateKinds"));
+    try std.testing.expect(!@hasDecl(qb, "RecurrentCheckpoint"));
+    try std.testing.expect(!@hasDecl(qb, "RestorePoint"));
+}
+
+test "quickbatch (#409 Step 3): Slot and SlotPool carry zero duplicate KV/page-allocator fields" {
+    try std.testing.expect(!@hasField(qb.Slot, "kv_len"));
+    try std.testing.expect(!@hasField(qb.Slot, "kv_pages"));
+    try std.testing.expect(!@hasField(qb.Slot, "ssm_checkpoints"));
+    try std.testing.expect(!@hasField(qb.Slot, "ssm_state_handle"));
+    try std.testing.expect(!@hasField(qb.SlotPool, "free_page_stack"));
+    try std.testing.expect(!@hasField(qb.SlotPool, "free_page_top"));
+    try std.testing.expect(!@hasField(qb.SlotPool, "page_refcounts"));
+    try std.testing.expect(!@hasDecl(qb.SlotPool, "allocPage"));
+    try std.testing.expect(!@hasDecl(qb.SlotPool, "retainPage"));
+    try std.testing.expect(!@hasDecl(qb.SlotPool, "releasePage"));
+}
+
+test "quickbatch (#409 Step 3, B10/B11): shared Ledger across Scheduler, SlotPool, RadixPrefixCache, and external leases" {
+    const a = std.testing.allocator;
+    var ledger = try qc.Ledger.init(a, .{
+        .max_slots = 4,
+        .num_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer ledger.deinit();
+    try ledger.bindQueue(42);
+
+    // Config drift against shared ledger is refused.
+    try std.testing.expectError(qb.scheduler.Error.InvalidConfig, qb.Scheduler.initWithLedger(a, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 16,
+        .page_size = 8, // mismatch vs ledger's 4
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    }, &ledger));
+    try std.testing.expectError(qb.scheduler.Error.InvalidConfig, qb.Scheduler.initWithLedger(a, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .hybrid, // mismatch vs ledger's attention_only
+    }, &ledger));
+
+    {
+        var sched = try qb.Scheduler.initWithLedger(a, .{
+            .max_batch_size = 4,
+            .total_kv_pages = 16,
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .max_prefill_chunk_tokens = 64,
+            .interleave_prefill_chunk_tokens = 64,
+            .state_kinds = .attention_only,
+        }, &ledger);
+        defer sched.deinit();
+
+        const p1 = [_]i32{ 10, 20, 30, 40, 50, 60, 70, 80 }; // 2 full pages
+        try sched.submit(.{ .request_id = 1, .prompt_tokens = &p1, .max_new_tokens = 2 });
+        const pre1 = try sched.planNextStep();
+        const sh1 = pre1.items[0].slot_handle;
+        const seq1 = try sched.slot_pool.seqHandle(sh1);
+
+        // Drive prefill externally through Ledger.bind + complete (as KvPool + Step.bindKv do).
+        const tok1 = try ledger.bind(42, &.{.{ .seq = seq1, .append = 8, .tokens = &p1 }}, .{});
+        try ledger.complete(tok1, .ok);
+        try sched.commitPrefill(sh1, 8, 0);
+
+        // No double-append; pages match ledger; radix holds 1 radix_ref per full page (B11).
+        try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(seq1));
+        const pages1 = try sched.slot_pool.pageTable(sh1);
+        try std.testing.expectEqual(@as(usize, 2), pages1.len);
+        const pid0 = pages1[0];
+        const pid1 = pages1[1];
+        try std.testing.expectEqual(@as(u32, 1), try ledger.pageRadixRefs(pid0));
+        try std.testing.expectEqual(@as(u32, 2), try ledger.pageRefs(pid0)); // seq1 + radix
+        try std.testing.expectEqual(@as(u32, 1), try ledger.pageRadixRefs(pid1));
+
+        // Borrowed shared ledger: commitDecode WITHOUT an external executor lease MUST fail
+        // with InvalidPhase and leave seqLen unchanged (host never fabricates a GPU commit).
+        const dec1 = try sched.planNextStep();
+        try std.testing.expectError(qb.scheduler.Error.InvalidPhase, sched.commitDecode(dec1.items[0].slot_handle, &.{90}, true, 0));
+        try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(seq1));
+
+        // Drive decode token 90 externally through Ledger.bind(42, ...) + complete, then commitDecode.
+        const tok_dec1 = try ledger.bind(42, &.{.{ .seq = seq1, .append = 1, .tokens = &.{90} }}, .{});
+        try ledger.complete(tok_dec1, .ok);
+        try std.testing.expect(try sched.commitDecode(dec1.items[0].slot_handle, &.{90}, true, 0));
+        try std.testing.expectEqual(@as(u32, 1), try ledger.pageRefs(pid0));
+        try std.testing.expectEqual(@as(u32, 1), try ledger.pageRadixRefs(pid0));
+        try std.testing.expectEqual(@as(u32, 14), ledger.stats().free_pages);
+
+        // Request 2 restores p1 from radix via Ledger.attachPrefixWithCheckpoint -> refs == 2.
+        const p2 = [_]i32{ 10, 20, 30, 40, 50, 60, 70, 80, 91, 92, 93, 94 };
+        try sched.submit(.{ .request_id = 2, .prompt_tokens = &p2, .max_new_tokens = 2 });
+        const pre2 = try sched.planNextStep();
+        const sh2 = pre2.items[0].slot_handle;
+        const seq2 = try sched.slot_pool.seqHandle(sh2);
+        try std.testing.expectEqual(@as(u32, 8), pre2.items[0].kv_len);
+        try std.testing.expectEqual(@as(u32, 2), try ledger.pageRefs(pid0));
+
+        // Hold an external read-only lease pinning pid0/pid1, end seq2 via cancel (B07), then
+        // evict radix cache -> pid0/pid1 MUST transition to `.draining` (never freed while pinned!).
+        const pin_tok = try ledger.bind(42, &.{.{ .seq = seq2, .append = 0 }}, .{});
+        try std.testing.expect(try sched.cancel(2));
+        _ = try sched.evictFromCache(std.math.maxInt(u64));
+        try std.testing.expectEqual(@as(u32, 0), try ledger.pageRadixRefs(pid0));
+        try std.testing.expectEqual(qc.PageState.draining, try ledger.pageState(pid0));
+        try std.testing.expectEqual(@as(u32, 14), ledger.stats().free_pages);
+
+        // Complete the pinned lease -> draining pages return cleanly to free_pages!
+        try ledger.complete(pin_tok, .ok);
+        try std.testing.expectEqual(qc.PageState.free, try ledger.pageState(pid0));
+        try std.testing.expectEqual(@as(u32, 16), ledger.stats().free_pages);
+    }
+
+    // After Scheduler.deinit on a borrowed Ledger, 100% of pages and slots are free and clean.
+    try std.testing.expectEqual(@as(u32, 16), ledger.stats().free_pages);
+    try std.testing.expectEqual(@as(u32, 0), ledger.stats().live_slots);
+    try std.testing.expectEqual(@as(u32, 0), ledger.stats().radix_pages);
+}
+
+test "quickbatch (#409 Step 3, B08/B09): owner-thread refusal and ledger.end failure leaves slot intact" {
+    const a = std.testing.allocator;
+    var ledger = try qc.Ledger.init(a, .{
+        .max_slots = 4,
+        .num_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer ledger.deinit();
+
+    var sched = try qb.Scheduler.initWithLedger(a, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+        .state_kinds = .attention_only,
+    }, &ledger);
+    defer sched.deinit();
+
+    const p = [_]i32{ 1, 2, 3, 4 };
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = &p, .max_new_tokens = 4 });
+    const plan = try sched.planNextStep();
+    const sh = plan.items[0].slot_handle;
+    const seq = try sched.slot_pool.seqHandle(sh);
+
+    // B09: cross-thread mutators on both Scheduler and SlotPool fail with WrongThread without mutating state.
+    const Probe = struct {
+        sched: *qb.Scheduler,
+        sh: Handle,
+        submit_wrong: bool = false,
+        cancel_wrong: bool = false,
+        evict_wrong: bool = false,
+        pool_release_wrong: bool = false,
+        fn run(self: *@This()) void {
+            const p_other = [_]i32{ 5, 6, 7, 8 };
+            self.submit_wrong = (self.sched.submit(.{ .request_id = 99, .prompt_tokens = &p_other, .max_new_tokens = 2 }) == error.WrongThread);
+            self.cancel_wrong = (self.sched.cancel(1) == error.WrongThread);
+            self.evict_wrong = (self.sched.evictFromCache(1024) == error.WrongThread);
+            self.pool_release_wrong = (self.sched.slot_pool.releaseImmediate(self.sh) == error.WrongThread);
+        }
+    };
+    var probe: Probe = .{ .sched = &sched, .sh = sh };
+    const th = try std.Thread.spawn(.{}, Probe.run, .{&probe});
+    th.join();
+    try std.testing.expect(probe.submit_wrong);
+    try std.testing.expect(probe.cancel_wrong);
+    try std.testing.expect(probe.evict_wrong);
+    try std.testing.expect(probe.pool_release_wrong);
+    // Slot 1 is still active and untouched after failed wrong-thread cancel/release.
+    try std.testing.expectEqual(@as(usize, 1), sched.activeSlotCount());
+    try std.testing.expect(sched.slotForRequest(1) != null);
+
+    // B08: if ledger.end fails (e.g. sequence was already ended externally -> StaleHandle),
+    // releaseImmediate / cancel propagates the error instead of swallowing it and intentionally
+    // keeps the slot intact (caller must not break ledger ownership; deinit reclaims on teardown).
+    _ = try ledger.end(seq, 0, null);
+    try std.testing.expectError(qb.scheduler.Error.StaleHandle, sched.cancel(1));
+    try std.testing.expectEqual(@as(usize, 1), sched.activeSlotCount());
+    try std.testing.expect(sched.slotForRequest(1) != null);
+}
+
+test "quickbatch (#409 Step 3): borrowed unbound ledger refuses host commit and never claims queue 1" {
+    const a = std.testing.allocator;
+    var ledger = try qc.Ledger.init(a, .{
+        .max_slots = 2,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer ledger.deinit();
+
+    var pool = try qb.SlotPool.initWithLedger(a, .{
+        .max_slots = 2,
+        .total_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    }, &ledger);
+    defer pool.deinit();
+
+    const p = [_]i32{ 1, 2, 3, 4 };
+    const h = try pool.acquire(1, &p, 4, 1, 0);
+    // Host advancePrefill without an executor commit on a borrowed ledger MUST fail cleanly
+    // and MUST NOT bind queue 1 on the shared ledger.
+    try std.testing.expectError(qb.slot_pool.Error.InvalidTransition, pool.advancePrefill(h, 4, 0));
+    try std.testing.expectEqual(@as(u32, 0), try pool.kvLen(h));
+    try ledger.bindQueue(2);
+
+    // Once the real executor binds & completes on queue 2, advancePrefill succeeds.
+    const seq = try pool.seqHandle(h);
+    const tok = try ledger.bind(2, &.{.{ .seq = seq, .append = 4, .tokens = &p }}, .{});
+    try ledger.complete(tok, .ok);
+    try pool.advancePrefill(h, 4, 0);
+    try std.testing.expectEqual(@as(u32, 4), try pool.kvLen(h));
+    try pool.releaseImmediate(h);
 }

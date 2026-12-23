@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `SlotPool` — Continuous Batching Slot Pool, KV Page Allocator & SSM Checkpoint Manager.
+//! `SlotPool` — Continuous Batching Slot Pool backed by a shared `*quickcache.Ledger`.
 //!
 //! Manages request slots for `B=1..64` (or configurable) continuous batching with:
 //! - Generation-tagged `qslifecycle.Handle`s backed by a growable `SlotTable(Slot)`: releasing a
@@ -9,25 +9,30 @@
 //!   retires that table index and grows the table without reducing `max_slots` live capacity.
 //! - Strict slot lifecycle state machine: `free -> prefilling -> decoding -> finishing -> free`
 //!   (plus `prefilling -> finishing` on cancellation or 0-token completion).
-//! - Per-slot token history, KV sequence length, physical KV page table, and SSM/GDN checkpoint
-//!   handles for hybrid attention + linear-attention / state-space architectures.
-//! - Ref-counted physical KV page pool (`allocPage` / `retainPage` / `releasePage`) so prefix
-//!   pages shared between `RadixPrefixCache` and multiple active slots never double-free or leak.
-//! - Speculative decode rejection rollback (`rollbackTo` / `rewindSpeculative`) that truncates
-//!   token history, releases excess KV pages, and restores the latest valid SSM/GDN checkpoint.
+//! - Single-owner KV & recurrent state validity (#409 Step 3, #225): all KV sequence lengths,
+//!   physical page tables, page refcounts, and SSM/GDN checkpoints live exclusively in the shared
+//!   `*quickcache.Ledger` (no duplicate `kv_len`, `kv_pages`, page allocator, or `ssm_checkpoints`
+//!   on `Slot` or `SlotPool`).
+//! - Owner-thread enforcement (`B09`): every mutator checks `ledger.checkOwnerThread()`.
+//! - Failure-safe teardown (`B08`): `release` ends the sequence in `ledger` BEFORE removing or
+//!   retiring slot state and propagates ledger errors without swallowing them.
 //! - O(1) dense active-slot compaction (`activeSlots`, `prefillingSlots`, `decodingSlots`) via
 //!   index-tracked swap-remove storing full `Handle`s so `B=1..64` batched forwards pack cleanly.
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
-const restore_point = @import("quickcache").restore_point;
+const quickcache = @import("quickcache");
+const restore_point = quickcache.restore_point;
 
 const Allocator = std.mem.Allocator;
 pub const Handle = lifecycle.Handle;
 const SlotTable = lifecycle.SlotTable;
 pub const StateKinds = restore_point.StateKinds;
+pub const Ledger = quickcache.Ledger;
+pub const SeqHandle = quickcache.SeqHandle;
 
 pub const INVALID_POS: u16 = std.math.maxInt(u16);
+const DEFAULT_HOST_QUEUE_ID: u64 = 1;
 
 pub const Error = error{
     InvalidConfig,
@@ -38,6 +43,8 @@ pub const Error = error{
     OutOfKvPages,
     InvalidRollback,
     DoubleFree,
+    WrongThread,
+    ActiveLease,
     OutOfMemory,
 };
 
@@ -86,6 +93,8 @@ pub const SlotPoolStats = extern struct {
 
 pub const Slot = struct {
     handle: Handle = Handle.invalid,
+    /// Authoritative sequence handle inside the shared `*quickcache.Ledger`.
+    seq: SeqHandle = SeqHandle.invalid,
     request_id: u64 = 0,
     phase: SlotPhase = .free,
     priority: u8 = 1,
@@ -94,24 +103,19 @@ pub const Slot = struct {
     prefilled_tokens: u32 = 0,
     generated_tokens: u32 = 0,
     max_new_tokens: u32 = 0,
-    kv_len: u32 = 0,
     cached_prefix_tokens: u32 = 0,
     shared_prefix_pages: u32 = 0,
     /// Per-holder radix pin handle owned by this slot (`Handle.invalid` when unpinned).
     prefix_pin: Handle = Handle.invalid,
-    ssm_state_handle: u64 = 0,
     reserved_bytes: u64 = 0,
     enqueued_step: u64 = 0,
     /// Dense indices into `SlotPool`'s O(1) compacted arrays.
     active_pos: u16 = INVALID_POS,
     phase_pos: u16 = INVALID_POS,
 
-    /// Per-slot token history (prompt tokens followed by accepted generated tokens).
+    /// Request token buffer (full prompt tokens followed by accepted generated tokens).
+    /// Committed KV length, physical pages, and recurrent checkpoints live solely in `Ledger`.
     tokens: std.ArrayListUnmanaged(i32) = .empty,
-    /// Physical KV page IDs held by this slot (each page holds a refcount in `SlotPool`).
-    kv_pages: std.ArrayListUnmanaged(u32) = .empty,
-    /// Ordered SSM/GDN state checkpoints recorded along the sequence for fast rollback.
-    ssm_checkpoints: std.ArrayListUnmanaged(SsmCheckpoint) = .empty,
 
     pub fn remainingPrefill(self: *const Slot) u32 {
         return self.prompt_len -| self.prefilled_tokens;
@@ -125,38 +129,8 @@ pub const Slot = struct {
         return self.tokens.items;
     }
 
-    pub fn pageTable(self: *const Slot) []const u32 {
-        return self.kv_pages.items;
-    }
-
-    /// Return the SSM/GDN checkpoint handle recorded at exact `token_pos`, or 0 if none exists.
-    pub fn ssmHandleAt(self: *const Slot, token_pos: u32) u64 {
-        for (self.ssm_checkpoints.items) |cp| {
-            if (cp.token_pos == token_pos) return cp.state_handle;
-        }
-        return 0;
-    }
-
-    pub fn info(self: *const Slot) SlotInfo {
-        return .{
-            .slot_handle = self.handle,
-            .request_id = self.request_id,
-            .ssm_state_handle = self.ssm_state_handle,
-            .prompt_len = self.prompt_len,
-            .prefilled_tokens = self.prefilled_tokens,
-            .generated_tokens = self.generated_tokens,
-            .max_new_tokens = self.max_new_tokens,
-            .kv_len = self.kv_len,
-            .kv_page_count = @intCast(self.kv_pages.items.len),
-            .phase = @intFromEnum(self.phase),
-            .priority = self.priority,
-        };
-    }
-
     fn deinitBuffers(self: *Slot, allocator: Allocator) void {
         self.tokens.deinit(allocator);
-        self.kv_pages.deinit(allocator);
-        self.ssm_checkpoints.deinit(allocator);
     }
 };
 
@@ -170,9 +144,32 @@ pub const SlotPoolConfig = struct {
     state_kinds: StateKinds,
 };
 
+fn mapLedgerErr(err: quickcache.Error) Error {
+    return switch (err) {
+        error.InvalidConfig, error.InvalidArgument, error.TokenMismatch, error.SequenceTooLong => Error.InvalidConfig,
+        error.StaleHandle => Error.StaleHandle,
+        error.InvalidPage => Error.InvalidPage,
+        error.InvalidState, error.InvalidLease, error.DuplicateSequence, error.WrongQueue => Error.InvalidTransition,
+        error.ActiveLease => Error.ActiveLease,
+        error.PoolExhausted => Error.PoolExhausted,
+        error.OutOfPages => Error.OutOfKvPages,
+        error.InvalidRewind => Error.InvalidRollback,
+        error.WrongThread => Error.WrongThread,
+        error.OutOfMemory => Error.OutOfMemory,
+    };
+}
+
 pub const SlotPool = struct {
     allocator: Allocator,
     cfg: SlotPoolConfig,
+    /// Single authoritative host KV/recurrent ledger (owned when created via `init`,
+    /// borrowed when created via `initWithLedger`).
+    ledger: *Ledger,
+    owns_ledger: bool,
+    /// True ONLY when this pool (or its owning standalone `Scheduler.init`) owns an internal
+    /// host-only `Ledger`; false on any externally borrowed shared ledger (`initWithLedger`),
+    /// where only the GPU executor may bind/commit KV writes.
+    allow_host_commit: bool,
     slots: SlotTable(Slot) = .{},
 
     // O(1) dense compacted active/phase slot handle arrays (bounded by `cfg.max_slots`).
@@ -183,11 +180,6 @@ pub const SlotPool = struct {
     decoding_slots: []Handle,
     decoding_count: usize = 0,
 
-    // Ref-counted physical KV page pool.
-    free_page_stack: []u32,
-    free_page_top: usize,
-    page_refcounts: []u32,
-
     pub fn init(allocator: Allocator, cfg: SlotPoolConfig) Error!SlotPool {
         if (cfg.max_slots == 0 or cfg.max_slots >= INVALID_POS or
             cfg.total_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0 or
@@ -196,9 +188,46 @@ pub const SlotPool = struct {
             return Error.InvalidConfig;
         }
 
-        const n_slots: usize = cfg.max_slots;
-        const n_pages: usize = cfg.total_pages;
+        const owned_ledger = allocator.create(Ledger) catch return Error.OutOfMemory;
+        errdefer allocator.destroy(owned_ledger);
 
+        owned_ledger.* = Ledger.init(allocator, .{
+            .max_slots = cfg.max_slots,
+            .num_pages = cfg.total_pages,
+            .page_size = cfg.page_size,
+            .bytes_per_page = cfg.bytes_per_page,
+            .state_kinds = cfg.state_kinds,
+        }) catch |err| return mapLedgerErr(err);
+        errdefer owned_ledger.deinit();
+
+        var pool = try initWithLedger(allocator, cfg, owned_ledger);
+        pool.owns_ledger = true;
+        pool.allow_host_commit = true;
+        return pool;
+    }
+
+    /// Initialize a `SlotPool` borrowing an externally owned `*quickcache.Ledger` (`#409` Step 3).
+    /// Refuses any configuration drift against `ledger.config()` (`Error.InvalidConfig`) and
+    /// checks owner-thread affinity (`Error.WrongThread`).
+    pub fn initWithLedger(allocator: Allocator, cfg: SlotPoolConfig, ledger: *Ledger) Error!SlotPool {
+        if (cfg.max_slots == 0 or cfg.max_slots >= INVALID_POS or
+            cfg.total_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0 or
+            !cfg.state_kinds.isValid())
+        {
+            return Error.InvalidConfig;
+        }
+        ledger.checkOwnerThread() catch return Error.WrongThread;
+        const lcfg = ledger.config();
+        if (cfg.max_slots > lcfg.max_slots or
+            cfg.total_pages != lcfg.num_pages or
+            cfg.page_size != lcfg.page_size or
+            cfg.bytes_per_page != lcfg.bytes_per_page or
+            cfg.state_kinds != lcfg.state_kinds)
+        {
+            return Error.InvalidConfig;
+        }
+
+        const n_slots: usize = cfg.max_slots;
         const active_slots = allocator.alloc(Handle, n_slots) catch return Error.OutOfMemory;
         errdefer allocator.free(active_slots);
         const prefilling_slots = allocator.alloc(Handle, n_slots) catch return Error.OutOfMemory;
@@ -206,77 +235,97 @@ pub const SlotPool = struct {
         const decoding_slots = allocator.alloc(Handle, n_slots) catch return Error.OutOfMemory;
         errdefer allocator.free(decoding_slots);
 
-        const free_page_stack = allocator.alloc(u32, n_pages) catch return Error.OutOfMemory;
-        errdefer allocator.free(free_page_stack);
-        for (0..n_pages) |i| {
-            free_page_stack[i] = @intCast(n_pages - 1 - i);
-        }
-
-        const page_refcounts = allocator.alloc(u32, n_pages) catch return Error.OutOfMemory;
-        @memset(page_refcounts, 0);
-
         return .{
             .allocator = allocator,
             .cfg = cfg,
+            .ledger = ledger,
+            .owns_ledger = false,
+            .allow_host_commit = false,
             .active_slots = active_slots,
             .prefilling_slots = prefilling_slots,
             .decoding_slots = decoding_slots,
-            .free_page_stack = free_page_stack,
-            .free_page_top = n_pages,
-            .page_refcounts = page_refcounts,
         };
     }
 
     pub fn deinit(self: *SlotPool) void {
         var it = self.slots.liveIterator();
         while (it.next()) |entry| {
+            if (entry.value.seq.isValid()) {
+                _ = self.ledger.end(entry.value.seq, 0, null) catch {};
+            }
             entry.value.deinitBuffers(self.allocator);
         }
         self.slots.deinit(self.allocator);
         self.allocator.free(self.active_slots);
         self.allocator.free(self.prefilling_slots);
         self.allocator.free(self.decoding_slots);
-        self.allocator.free(self.free_page_stack);
-        self.allocator.free(self.page_refcounts);
-    }
-
-    // ── Physical KV Page Management (Ref-Counted, O(1)) ──────────────────────
-
-    pub fn allocPage(self: *SlotPool) Error!u32 {
-        if (self.free_page_top == 0) return Error.OutOfKvPages;
-        self.free_page_top -= 1;
-        const pid = self.free_page_stack[self.free_page_top];
-        self.page_refcounts[pid] = 1;
-        return pid;
-    }
-
-    pub fn retainPage(self: *SlotPool, page_id: u32) Error!void {
-        if (page_id >= self.cfg.total_pages) return Error.InvalidPage;
-        if (self.page_refcounts[page_id] == 0) return Error.InvalidPage;
-        self.page_refcounts[page_id] += 1;
-    }
-
-    pub fn releasePage(self: *SlotPool, page_id: u32) Error!void {
-        if (page_id >= self.cfg.total_pages) return Error.InvalidPage;
-        if (self.page_refcounts[page_id] == 0) return Error.DoubleFree;
-        self.page_refcounts[page_id] -= 1;
-        if (self.page_refcounts[page_id] == 0) {
-            self.free_page_stack[self.free_page_top] = page_id;
-            self.free_page_top += 1;
+        if (self.owns_ledger) {
+            self.ledger.deinit();
+            self.allocator.destroy(self.ledger);
         }
     }
 
+    // ── Authoritative Ledger-Backed KV & Page Readers ────────────────────────
+
+    pub fn seqHandle(self: *const SlotPool, handle: Handle) Error!SeqHandle {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        return s.seq;
+    }
+
+    pub fn kvLen(self: *const SlotPool, handle: Handle) Error!u32 {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        return self.ledger.seqLen(s.seq) catch |err| return mapLedgerErr(err);
+    }
+
+    pub fn pageTable(self: *const SlotPool, handle: Handle) Error![]const u32 {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        return self.ledger.seqPages(s.seq) catch |err| return mapLedgerErr(err);
+    }
+
+    pub fn ssmStateHandle(self: *const SlotPool, handle: Handle) Error!u64 {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        return self.ledger.seqRecurrentHandle(s.seq) catch |err| return mapLedgerErr(err);
+    }
+
+    pub fn ssmHandleAt(self: *const SlotPool, handle: Handle, token_pos: u32) Error!u64 {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        return self.ledger.seqRecurrentHandleAt(s.seq, token_pos) catch |err| return mapLedgerErr(err);
+    }
+
+    pub fn slotInfo(self: *const SlotPool, handle: Handle) Error!SlotInfo {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        const klen = self.ledger.seqLen(s.seq) catch |err| return mapLedgerErr(err);
+        const pages = self.ledger.seqPages(s.seq) catch |err| return mapLedgerErr(err);
+        const ssm_h = self.ledger.seqRecurrentHandle(s.seq) catch |err| return mapLedgerErr(err);
+        return .{
+            .slot_handle = s.handle,
+            .request_id = s.request_id,
+            .ssm_state_handle = ssm_h,
+            .prompt_len = s.prompt_len,
+            .prefilled_tokens = s.prefilled_tokens,
+            .generated_tokens = s.generated_tokens,
+            .max_new_tokens = s.max_new_tokens,
+            .kv_len = klen,
+            .kv_page_count = @intCast(pages.len),
+            .phase = @intFromEnum(s.phase),
+            .priority = s.priority,
+        };
+    }
+
     pub fn pageRefCount(self: *const SlotPool, page_id: u32) u32 {
-        if (page_id >= self.cfg.total_pages) return 0;
-        return self.page_refcounts[page_id];
+        return self.ledger.pageRefs(page_id) catch 0;
+    }
+
+    pub fn radixPageRefCount(self: *const SlotPool, page_id: u32) u32 {
+        return self.ledger.pageRadixRefs(page_id) catch 0;
     }
 
     pub fn freePageCount(self: *const SlotPool) u32 {
-        return @intCast(self.free_page_top);
+        return self.ledger.stats().free_pages;
     }
 
     pub fn usedPageCount(self: *const SlotPool) u32 {
-        return self.cfg.total_pages - @as(u32, @intCast(self.free_page_top));
+        return self.cfg.total_pages -| self.freePageCount();
     }
 
     pub fn pagesForTokens(self: *const SlotPool, num_tokens: u32) u32 {
@@ -326,6 +375,21 @@ pub const SlotPool = struct {
         s.phase_pos = INVALID_POS;
     }
 
+    fn appendCommittedToOwnedLedger(self: *SlotPool, seq: SeqHandle, tokens: []const i32) Error!void {
+        std.debug.assert(self.allow_host_commit);
+        if (tokens.len == 0) return;
+        const tok = self.ledger.bind(
+            DEFAULT_HOST_QUEUE_ID,
+            &.{.{
+                .seq = seq,
+                .append = @intCast(tokens.len),
+                .tokens = tokens,
+            }},
+            .{},
+        ) catch |err| return mapLedgerErr(err);
+        self.ledger.complete(tok, .ok) catch |err| return mapLedgerErr(err);
+    }
+
     // ── Slot Lifecycle (`free -> prefilling -> decoding -> finishing -> free`) ─
 
     pub fn acquire(
@@ -336,6 +400,7 @@ pub const SlotPool = struct {
         priority: u8,
         flags: u8,
     ) Error!Handle {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         if (prompt_tokens.len == 0) return Error.InvalidConfig;
         if (self.active_count >= self.cfg.max_slots) return Error.PoolExhausted;
 
@@ -343,7 +408,11 @@ pub const SlotPool = struct {
         errdefer tokens_copy.deinit(self.allocator);
         tokens_copy.appendSlice(self.allocator, prompt_tokens) catch return Error.OutOfMemory;
 
+        const seq = self.ledger.open() catch |err| return mapLedgerErr(err);
+        errdefer _ = self.ledger.end(seq, 0, null) catch {};
+
         const handle = self.slots.acquire(self.allocator, .{
+            .seq = seq,
             .request_id = request_id,
             .phase = .prefilling,
             .priority = priority,
@@ -374,6 +443,7 @@ pub const SlotPool = struct {
     /// - `decoding   -> finishing`
     /// (`free -> prefilling` happens only via `acquire`; `finishing -> free` only via `release`.)
     pub fn transition(self: *SlotPool, handle: Handle, new_phase: SlotPhase) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase == new_phase) return;
 
@@ -401,13 +471,40 @@ pub const SlotPool = struct {
         }
     }
 
-    /// Release a `.finishing` slot, releasing all held physical KV page refs and retiring its handle.
+    /// Release a `.finishing` slot. Ends the authoritative sequence in `self.ledger` FIRST and
+    /// propagates any ledger error before modifying or retiring slot state (`#409` B08).
+    /// Failing closed intentionally keeps the slot intact if an external caller broke ownership
+    /// (e.g. double-ended `s.seq`); `deinit` reclaims remaining slot buffers on teardown.
     pub fn release(self: *SlotPool, handle: Handle) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .finishing) return Error.InvalidTransition;
 
-        for (s.kv_pages.items) |pid| {
-            self.releasePage(pid) catch {};
+        _ = self.ledger.end(s.seq, 0, null) catch |err| return mapLedgerErr(err);
+
+        self.removeFromActive(s);
+        s.deinitBuffers(self.allocator);
+        s.* = .{};
+
+        std.debug.assert(self.slots.retire(handle));
+    }
+
+    /// Transition an active slot to `.finishing` (if not already) and release it cleanly.
+    /// Ends the sequence in `self.ledger` BEFORE transitioning/retiring slot state so a failing
+    /// `ledger.end` leaves the slot untouched (`#409` B08).
+    pub fn releaseImmediate(self: *SlotPool, handle: Handle) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        const phase = s.phase;
+        if (phase == .free) return Error.InvalidTransition;
+
+        _ = self.ledger.end(s.seq, 0, null) catch |err| return mapLedgerErr(err);
+
+        switch (phase) {
+            .prefilling => self.removeFromPhaseList(self.prefilling_slots, &self.prefilling_count, s),
+            .decoding => self.removeFromPhaseList(self.decoding_slots, &self.decoding_count, s),
+            .finishing => {},
+            .free => unreachable,
         }
         self.removeFromActive(s);
         s.deinitBuffers(self.allocator);
@@ -416,21 +513,10 @@ pub const SlotPool = struct {
         std.debug.assert(self.slots.retire(handle));
     }
 
-    /// Transition an active slot to `.finishing` (if not already) and immediately release it.
-    pub fn releaseImmediate(self: *SlotPool, handle: Handle) Error!void {
-        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
-        const phase = s.phase;
-        if (phase == .free) return Error.InvalidTransition;
-        if (phase != .finishing) {
-            try self.transition(handle, .finishing);
-        }
-        try self.release(handle);
-    }
+    // ── Prefix Attach, Prefill, Decode & Unified Rollback (Ledger-Backed) ────
 
-    // ── Prefix Attach, Page Growth, Token History & SSM Checkpoints ──────────
-
-    /// Attach restored prefix KV pages from `RadixPrefixCache` to a freshly-acquired `.prefilling` slot.
-    /// Increments refcounts on every attached page in `SlotPool` atomically.
+    /// Attach restored prefix KV pages from `RadixPrefixCache` to a freshly-acquired `.prefilling`
+    /// slot via `Ledger.attachPrefixWithCheckpoint` (token-verified, atomic refcount update).
     pub fn attachPrefixPages(
         self: *SlotPool,
         handle: Handle,
@@ -439,9 +525,11 @@ pub const SlotPool = struct {
         prefix_pin: Handle,
         ssm_checkpoint_handle: u64,
     ) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
-        if (s.kv_pages.items.len > 0 or cached_tokens > s.prompt_len) return Error.InvalidConfig;
+        const cur_pages = self.ledger.seqPages(s.seq) catch |err| return mapLedgerErr(err);
+        if (cur_pages.len > 0 or cached_tokens > s.prompt_len) return Error.InvalidConfig;
         if (!self.cfg.state_kinds.hasRecurrent() and ssm_checkpoint_handle != 0) {
             return Error.InvalidConfig;
         }
@@ -449,146 +537,116 @@ pub const SlotPool = struct {
             return Error.InvalidConfig;
         }
 
-        s.kv_pages.ensureUnusedCapacity(self.allocator, cached_pages.len) catch return Error.OutOfMemory;
-        if (ssm_checkpoint_handle != 0) {
-            s.ssm_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+        const cp: ?SsmCheckpoint = if (ssm_checkpoint_handle != 0)
+            .{ .token_pos = cached_tokens, .state_handle = ssm_checkpoint_handle }
+        else
+            null;
+
+        const rp = self.ledger.attachPrefixWithCheckpoint(
+            s.seq,
+            cached_pages,
+            s.tokens.items[0..cached_tokens],
+            cp,
+        ) catch |err| return mapLedgerErr(err);
+
+        if (cached_tokens > 0 and rp.token_pos != cached_tokens) {
+            return Error.InvalidConfig;
         }
-        var retained: usize = 0;
-        errdefer for (0..retained) |i| {
-            self.releasePage(cached_pages[i]) catch {};
-        };
-        for (cached_pages) |pid| {
-            try self.retainPage(pid);
-            retained += 1;
-        }
-        s.kv_pages.appendSliceAssumeCapacity(cached_pages);
+
         s.shared_prefix_pages = @intCast(cached_pages.len);
         s.prefix_pin = prefix_pin;
-        s.cached_prefix_tokens = cached_tokens;
-        s.prefilled_tokens = cached_tokens;
-        s.kv_len = cached_tokens;
-
-        if (ssm_checkpoint_handle != 0) {
-            s.ssm_state_handle = ssm_checkpoint_handle;
-            self.recordSsmCheckpoint(handle, cached_tokens, ssm_checkpoint_handle) catch unreachable;
-        }
+        s.cached_prefix_tokens = rp.token_pos;
+        s.prefilled_tokens = rp.token_pos;
     }
 
-    /// Ensure the slot owns enough physical KV pages to hold `target_kv_len` tokens.
-    /// Atomic on `OutOfKvPages` or `OutOfMemory`.
-    pub fn ensurePagesForLen(self: *SlotPool, handle: Handle, target_kv_len: u32) Error!u32 {
-        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
-        if (s.phase == .free) return Error.InvalidTransition;
-
-        const need_pages = self.pagesForTokens(target_kv_len);
-        const cur_pages: u32 = @intCast(s.kv_pages.items.len);
-        if (need_pages <= cur_pages) return 0;
-
-        const delta = need_pages - cur_pages;
-        if (self.free_page_top < delta) return Error.OutOfKvPages;
-
-        s.kv_pages.ensureUnusedCapacity(self.allocator, delta) catch return Error.OutOfMemory;
-        var added: u32 = 0;
-        errdefer for (0..added) |_| {
-            const popped = s.kv_pages.pop().?;
-            self.releasePage(popped) catch {};
-        };
-        while (added < delta) : (added += 1) {
-            const pid = try self.allocPage();
-            s.kv_pages.appendAssumeCapacity(pid);
-        }
-        return delta;
-    }
-
-    /// Record (or update) an SSM/GDN checkpoint handle at `token_pos`.
-    pub fn recordSsmCheckpoint(self: *SlotPool, handle: Handle, token_pos: u32, state_handle: u64) Error!void {
-        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
-        if (s.phase == .free) return Error.InvalidTransition;
-        if (!self.cfg.state_kinds.hasRecurrent() and state_handle != 0) return Error.InvalidConfig;
-
-        s.ssm_state_handle = state_handle;
-        if (state_handle == 0) return;
-
-        // Replace existing checkpoint at same position, or append in monotonic `token_pos` order.
-        var i: usize = s.ssm_checkpoints.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (s.ssm_checkpoints.items[i].token_pos == token_pos) {
-                s.ssm_checkpoints.items[i].state_handle = state_handle;
-                return;
-            }
-            if (s.ssm_checkpoints.items[i].token_pos < token_pos) {
-                s.ssm_checkpoints.insert(self.allocator, i + 1, .{
-                    .token_pos = token_pos,
-                    .state_handle = state_handle,
-                }) catch return Error.OutOfMemory;
-                return;
-            }
-        }
-        s.ssm_checkpoints.insert(self.allocator, 0, .{
-            .token_pos = token_pos,
-            .state_handle = state_handle,
-        }) catch return Error.OutOfMemory;
-    }
-
-    /// Advance prefill progress by `tokens_processed`, allocating KV pages as needed.
+    /// Advance prefill progress by `tokens_processed`, committing newly prefilled tokens into the
+    /// shared `*quickcache.Ledger` (or accepting an already-committed shared-ledger lease) and
+    /// recording any SSM checkpoint handle.
     pub fn advancePrefill(self: *SlotPool, handle: Handle, tokens_processed: u32, ssm_handle: u64) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
         if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
+        const cur_len = self.ledger.seqLen(s.seq) catch |err| return mapLedgerErr(err);
         const new_pre = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
-        _ = try self.ensurePagesForLen(handle, new_pre);
-        s.prefilled_tokens = new_pre;
-        s.kv_len = new_pre;
-        if (ssm_handle != 0) {
-            try self.recordSsmCheckpoint(handle, new_pre, ssm_handle);
+
+        if (cur_len < new_pre) {
+            // Borrowed shared ledger: only the GPU executor may bind/commit KV writes; host
+            // callers must never fabricate a queue id or advance `len` past GPU-written KV.
+            if (!self.allow_host_commit) return Error.InvalidTransition;
+            try self.appendCommittedToOwnedLedger(s.seq, s.tokens.items[cur_len..new_pre]);
+        } else if (cur_len == new_pre) {
+            // Shared-ledger path: external executor already bound + completed this chunk.
+            const ledger_toks = self.ledger.seqTokens(s.seq) catch |err| return mapLedgerErr(err);
+            if (!std.mem.eql(i32, ledger_toks[0..new_pre], s.tokens.items[0..new_pre])) {
+                return Error.InvalidConfig;
+            }
+        } else {
+            return Error.InvalidTransition;
         }
+
+        if (ssm_handle != 0) {
+            self.ledger.recordRecurrentCheckpoint(s.seq, new_pre, ssm_handle) catch |err| return mapLedgerErr(err);
+        }
+        s.prefilled_tokens = new_pre;
     }
 
-    /// Append decoded tokens to a `.decoding` slot, growing its KV page table and recording any SSM handle.
+    /// Append decoded tokens to a `.decoding` slot, committing them into the shared
+    /// `*quickcache.Ledger` (or accepting an already-committed shared-ledger lease) and recording
+    /// any SSM checkpoint handle.
     pub fn appendDecodedTokens(
         self: *SlotPool,
         handle: Handle,
         new_tokens: []const i32,
         ssm_handle: u64,
     ) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidTransition;
         if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
-        const target_kv_len = s.kv_len +| @as(u32, @intCast(new_tokens.len));
-        // Reserve CPU buffers before allocating physical KV pages so OOM is atomic.
+        const expected_prev = s.prompt_len +| s.generated_tokens;
+        const expected_new = expected_prev +| @as(u32, @intCast(new_tokens.len));
+        const cur_len = self.ledger.seqLen(s.seq) catch |err| return mapLedgerErr(err);
+
+        // Reserve CPU token buffer before mutating the ledger so OOM is atomic.
         s.tokens.ensureUnusedCapacity(self.allocator, new_tokens.len) catch return Error.OutOfMemory;
-        if (ssm_handle != 0) {
-            s.ssm_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+
+        if (cur_len == expected_prev) {
+            // Borrowed shared ledger: only the GPU executor may bind/commit KV writes.
+            if (!self.allow_host_commit) {
+                if (new_tokens.len > 0) return Error.InvalidTransition;
+            } else {
+                try self.appendCommittedToOwnedLedger(s.seq, new_tokens);
+            }
+        } else if (cur_len == expected_new) {
+            // Shared-ledger path: external executor already bound + completed these tokens.
+            const ledger_toks = self.ledger.seqTokens(s.seq) catch |err| return mapLedgerErr(err);
+            if (!std.mem.eql(i32, ledger_toks[expected_prev..expected_new], new_tokens)) {
+                return Error.InvalidConfig;
+            }
+        } else {
+            return Error.InvalidTransition;
         }
-        _ = try self.ensurePagesForLen(handle, target_kv_len);
+
+        if (ssm_handle != 0) {
+            self.ledger.recordRecurrentCheckpoint(s.seq, expected_new, ssm_handle) catch |err| return mapLedgerErr(err);
+        }
         s.tokens.appendSliceAssumeCapacity(new_tokens);
-        s.kv_len = target_kv_len;
         s.generated_tokens +|= @intCast(new_tokens.len);
-        if (ssm_handle != 0) {
-            self.recordSsmCheckpoint(handle, target_kv_len, ssm_handle) catch unreachable;
-        }
     }
 
-    /// Roll back / truncate a slot's KV length, token history, page table, and SSM checkpoints
-    /// via `restore_point.restorePoint` so KV and recurrent state always land at the same position
-    /// (used on speculative decode rejection or partial prefill rewind).
+    /// Roll back / truncate a slot's KV length, page table, token history, and SSM checkpoints
+    /// via `Ledger.rewind` (which delegates to `restore_point.restorePoint` so KV and recurrent
+    /// state always land at the exact same position).
     pub fn rollbackTo(self: *SlotPool, handle: Handle, target_kv_len: u32) Error!RollbackResult {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling and s.phase != .decoding) return Error.InvalidTransition;
-        if (target_kv_len > s.kv_len) return Error.InvalidRollback;
 
-        const rp = restore_point.restorePoint(
-            self.cfg.state_kinds,
-            target_kv_len,
-            s.ssm_checkpoints.items,
-        );
-        const restored_pos = rp.token_pos;
-
-        const rewound = s.kv_len - restored_pos;
-        s.kv_len = restored_pos;
+        const rw = self.ledger.rewind(s.seq, target_kv_len) catch |err| return mapLedgerErr(err);
+        const restored_pos = rw.new_len;
 
         if (restored_pos >= s.prompt_len) {
             s.generated_tokens = restored_pos - s.prompt_len;
@@ -611,14 +669,7 @@ pub const SlotPool = struct {
             }
         }
 
-        // Release excess trailing physical KV pages.
         const keep_pages = self.pagesForTokens(restored_pos);
-        var freed_pages: u32 = 0;
-        while (s.kv_pages.items.len > keep_pages) {
-            const pid = s.kv_pages.pop().?;
-            self.releasePage(pid) catch {};
-            freed_pages += 1;
-        }
         if (s.shared_prefix_pages > keep_pages) {
             s.shared_prefix_pages = keep_pages;
         }
@@ -626,29 +677,23 @@ pub const SlotPool = struct {
             s.cached_prefix_tokens = restored_pos;
         }
 
-        // Truncate SSM checkpoints past `restored_pos` and install the unified handle.
-        while (s.ssm_checkpoints.items.len > 0 and
-            s.ssm_checkpoints.items[s.ssm_checkpoints.items.len - 1].token_pos > restored_pos)
-        {
-            _ = s.ssm_checkpoints.pop();
-        }
-        s.ssm_state_handle = rp.recurrent_handle;
-
         return .{
             .new_kv_len = restored_pos,
-            .rewound_tokens = rewound,
-            .freed_pages = freed_pages,
-            .checkpoint_pos = if (rp.recurrent_handle != 0) restored_pos else 0,
-            .restored_ssm_handle = rp.recurrent_handle,
+            .rewound_tokens = rw.rewound_tokens,
+            .freed_pages = rw.freed_pages,
+            .checkpoint_pos = if (rw.recurrent_handle != 0) restored_pos else 0,
+            .restored_ssm_handle = rw.recurrent_handle,
         };
     }
 
     /// Convenience speculative-decode rejection rewind: drops `rejected_tokens` from the end
     /// of a `.decoding` slot (clamped at `prompt_len` so prompt KV is never corrupted).
     pub fn rewindSpeculative(self: *SlotPool, handle: Handle, rejected_tokens: u32) Error!RollbackResult {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidTransition;
-        const target = @max(s.prompt_len, s.kv_len -| rejected_tokens);
+        const cur_len = self.ledger.seqLen(s.seq) catch |err| return mapLedgerErr(err);
+        const target = @max(s.prompt_len, cur_len -| rejected_tokens);
         return self.rollbackTo(handle, target);
     }
 
@@ -677,7 +722,7 @@ pub const SlotPool = struct {
             .prefilling_slots = @intCast(self.prefilling_count),
             .decoding_slots = @intCast(self.decoding_count),
             .total_pages = self.cfg.total_pages,
-            .free_pages = @intCast(self.free_page_top),
+            .free_pages = self.freePageCount(),
             .page_size = self.cfg.page_size,
         };
     }

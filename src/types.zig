@@ -59,9 +59,11 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Single-owner re-exports from `src/backend/math_mode.zig` (#520 MM-1).
+/// Single-owner re-exports from `src/backend/math_mode.zig` (#520 MM-1 / #919).
 pub const MathMode = math_mode.MathMode;
 pub const MathOrder = math_mode.MathOrder;
+pub const MathCaller = math_mode.MathCaller;
+pub const resolveMode = math_mode.resolveMode;
 
 var g_math_order_override: std.atomic.Value(i8) = .init(-1);
 

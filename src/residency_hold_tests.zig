@@ -5742,3 +5742,540 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     _ = try ledger.end(seq, 0, null);
     try ledger.close();
 }
+
+test "runtime lifetime #777 (D2): Context.id is strictly monotonic and non-zero" {
+    const id1 = qs.Context.nextId();
+    const id2 = qs.Context.nextId();
+    const id3 = qs.Context.nextId();
+    try std.testing.expect(id1 != 0);
+    try std.testing.expect(id2 > id1);
+    try std.testing.expect(id3 > id2);
+
+    var dev_vt = FakeBackend.vt_with_handler;
+    const DevMock = struct {
+        fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+            out_info.* = .{
+                .max_buffer_bytes = 64 * 1024 * 1024,
+                .has_unified_memory = true,
+            };
+            return @ptrFromInt(0x3000);
+        }
+        fn devRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+    };
+    dev_vt.deviceInitDefault = DevMock.devInit;
+    dev_vt.deviceRelease = DevMock.devRelease;
+    dev_vt.streamCreate = DevMock.streamCreate;
+    dev_vt.streamRelease = DevMock.streamRelease;
+
+    const facts = try sharedFakeFacts();
+    var c1 = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+    defer c1.deinit();
+    var c2 = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+    defer c2.deinit();
+    try std.testing.expect(c1.id > id3);
+    try std.testing.expect(c2.id > c1.id);
+}
+
+test "runtime lifetime #777 (D2/T4): SlabPool.acquireImpl pins heap core and HoldContext across flush unlock" {
+    FakeBackend.reset();
+    const dev: qs.Device = .{
+        .vt = &FakeBackend.vt_with_handler,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal },
+        .env = try qs.config.snapshot(),
+        .facts = try sharedFakeFacts(),
+    };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    const hc = try createQueueHc(stream);
+    defer hc.destroy();
+
+    const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+
+    var active_bytes: std.atomic.Value(usize) = .init(32 * 1024 * 1024);
+    var mem_limit: std.atomic.Value(usize) = .init(16 * 1024 * 1024);
+    const FlushCtx = struct {
+        pool: *qs.pool.SlabPool,
+        flush_called: bool = false,
+        poisoned_in_flush: bool = true,
+        fn onFlush(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.flush_called = true;
+            // Trigger teardown while acquireImpl has unlocked `self.mu`.
+            // With #777 D2 (`checked_out += 1` held across unlock), deinit marks `closed`
+            // without freeing/poisoning `pool`; without it, `pool` is destroyed mid-call!
+            self.pool.deinit();
+            self.poisoned_in_flush = self.pool.isPoisonedForTest();
+        }
+    };
+    var fctx: FlushCtx = .{ .pool = pool };
+    pool.setBackpressure(&active_bytes, &mem_limit, @ptrCast(&fctx), FlushCtx.onFlush);
+
+    // 16 MiB miss triggers backpressure -> flush_fn -> pool.deinit() while unlocked.
+    try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(16 * 1024 * 1024));
+    try std.testing.expect(fctx.flush_called);
+    try std.testing.expect(!fctx.poisoned_in_flush);
+    // After acquireImpl unwinds, decrements checked_out to 0, unlocks, and destroys core:
+    try std.testing.expect(pool.isPoisonedForTest());
+}
+
+test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown, B1 dtor deadlock-free, re-entrancy & ns bench" {
+    FakeBackend.reset();
+    // Ensure no stale global runtime exists at entry.
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+
+    const makeHeadlessCtx = struct {
+        fn build() !qs.Context {
+            var dev_vt = FakeBackend.vt_with_handler;
+            const DevMock = struct {
+                fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+                    out_info.* = .{
+                        .max_buffer_bytes = 64 * 1024 * 1024,
+                        .recommended_working_set_bytes = 64 * 1024 * 1024,
+                        .has_unified_memory = true,
+                    };
+                    return @ptrFromInt(0x3000);
+                }
+                fn devRelease(_: *anyopaque) void {}
+                fn streamCreate(_: *anyopaque) Error!*anyopaque {
+                    return @ptrFromInt(0x3100);
+                }
+                fn streamRelease(_: *anyopaque) void {}
+            };
+            dev_vt.deviceInitDefault = DevMock.devInit;
+            dev_vt.deviceRelease = DevMock.devRelease;
+            dev_vt.streamCreate = DevMock.streamCreate;
+            dev_vt.streamRelease = DevMock.streamRelease;
+            // Leak-free static vtable copy so Context.dev.vt stays valid across the Runtime's life.
+            const S = struct {
+                var vt: hal.VTable = undefined;
+                var inited: bool = false;
+            };
+            if (!S.inited) {
+                S.vt = dev_vt;
+                S.inited = true;
+            }
+            const facts = try sharedFakeFacts();
+            return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
+        }
+    }.build;
+
+    // 1. Self-reentrancy guard: initBackend & shutdownWithGlobalRegistry refuse Busy while holding a RuntimeLease.
+    {
+        const rt = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        try std.testing.expect(rt.ctx.id != 0);
+        {
+            const lease = qs.mlx.acquireRuntimeLeaseNoWaitForTest() orelse return error.TestUnexpectedResult;
+            defer lease.release();
+            // Nested re-entrant lease succeeds with 0 atomics and returns same Runtime.
+            const nested = qs.mlx.acquireRuntimeLeaseExistingForTest() orelse return error.TestUnexpectedResult;
+            defer nested.release();
+            try std.testing.expectEqual(lease.rt, nested.rt);
+            try std.testing.expectError(Error.Busy, qs.mlx.initBackend(.metal));
+            try std.testing.expectError(Error.Busy, qs.mlx.shutdownWithGlobalRegistry());
+        }
+        qs.mlx.shutdown();
+        try std.testing.expect(qs.mlx.acquireRuntimeLeaseNoWaitForTest() == null);
+    }
+
+    // 2. B1 deadlock proof: user `.managed_payload` dtor calling mlx_clear_cache, mlx_get_cache_memory,
+    //    and mlx_synchronize during teardown completes cleanly with zero deadlock.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        var backing: [16]f32 = @splat(1.0);
+        const DtorState = struct {
+            called: std.atomic.Value(u32) = .init(0),
+            fn run(raw: ?*anyopaque) callconv(.c) void {
+                const st: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = qs.mlx.mlx_clear_cache();
+                var cache_b: usize = 0;
+                _ = qs.mlx.mlx_get_cache_memory(&cache_b);
+                _ = qs.mlx.mlx_synchronize(.{});
+                _ = st.called.fetchAdd(1, .acq_rel);
+            }
+        };
+        var ds: DtorState = .{};
+        const shape = [_]c_int{16};
+        const arr = qs.mlx.qsArrayFromHostMmap(&backing, &shape, 1, .float32, @ptrCast(&ds), DtorState.run);
+        try std.testing.expect(arr.ctx != null);
+        // Drop array: runs invokeManagedDtor inside enterNoBlockSection(); must not deadlock.
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(@as(u32, 1), ds.called.load(.acquire));
+        qs.mlx.shutdown();
+    }
+
+    // 3. T1 concurrent stress: 4 reader threads hammer RuntimeOwner APIs while main cycles install/shutdown 30x.
+    //    Destroyed Runtimes are poisoned with 0xDD in test builds, so any UAF traps immediately.
+    {
+        var stop: std.atomic.Value(bool) = .init(false);
+        var reads: std.atomic.Value(u64) = .init(0);
+        const Worker = struct {
+            fn run(stop_f: *std.atomic.Value(bool), count: *std.atomic.Value(u64)) void {
+                while (!stop_f.load(.acquire)) {
+                    _ = qs.mlx.mlx_clear_cache();
+                    var cb: usize = 0;
+                    _ = qs.mlx.mlx_get_cache_memory(&cb);
+                    _ = qs.mlx.mlx_synchronize(.{});
+                    if (qs.mlx.acquireRuntimeLeaseNoWaitForTest()) |l| {
+                        _ = l.rt.ctx.id;
+                        l.release();
+                    }
+                    if (qs.mlx.acquireRuntimeLeaseExistingForTest()) |l| {
+                        _ = l.rt.ctx.id;
+                        l.release();
+                    }
+                    _ = count.fetchAdd(1, .monotonic);
+                }
+            }
+        };
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*th| {
+            th.* = try std.Thread.spawn(.{}, Worker.run, .{ &stop, &reads });
+        }
+        for (0..30) |_| {
+            _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+            std.Thread.yield() catch {};
+            qs.mlx.shutdown();
+        }
+        stop.store(true, .release);
+        for (&threads) |*th| th.join();
+        try std.testing.expect(reads.load(.monotonic) > 0);
+    }
+
+    // 4. D6 RuntimeLease host microbenchmark (uncontended root vs nested TLS re-entrancy).
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        defer qs.mlx.shutdown();
+        const N: u64 = 1_000_000;
+        const io = std.testing.io;
+        const t0 = std.Io.Clock.awake.now(io);
+        var sink: u64 = 0;
+        for (0..N) |_| {
+            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+            sink +%= l.rt.ctx.id;
+            l.release();
+        }
+        const t1 = std.Io.Clock.awake.now(io);
+        const root_ns = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / @as(f64, @floatFromInt(N));
+
+        const outer = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+        defer outer.release();
+        const t2 = std.Io.Clock.awake.now(io);
+        for (0..N) |_| {
+            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+            sink +%= l.rt.ctx.id;
+            l.release();
+        }
+        const t3 = std.Io.Clock.awake.now(io);
+        const nested_ns = @as(f64, @floatFromInt(t2.durationTo(t3).nanoseconds)) / @as(f64, @floatFromInt(N));
+        try std.testing.expect(sink != 0);
+        std.debug.print("[#777 D6 bench] RuntimeLease root={d:.2} ns/op, nested={d:.2} ns/op ({d} iters)\n", .{ root_ns, nested_ns, N });
+    }
+}
+
+fn makeHeadlessCtx777() !qs.Context {
+    var dev_vt = FakeBackend.vt_with_handler;
+    const DevMock = struct {
+        fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+            out_info.* = .{
+                .max_buffer_bytes = 64 * 1024 * 1024,
+                .has_unified_memory = true,
+            };
+            return @ptrFromInt(0x3000);
+        }
+        fn devRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+    };
+    dev_vt.deviceInitDefault = DevMock.devInit;
+    dev_vt.deviceRelease = DevMock.devRelease;
+    dev_vt.streamCreate = DevMock.streamCreate;
+    dev_vt.streamRelease = DevMock.streamRelease;
+    const S = struct {
+        var vt: hal.VTable = undefined;
+        var inited: bool = false;
+    };
+    if (!S.inited) {
+        S.vt = dev_vt;
+        S.inited = true;
+    }
+    const facts = try sharedFakeFacts();
+    return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
+}
+
+test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph survive shutdown with open_cv wake and zero UAF" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+
+    // 1. T4a: Same-thread NativeDirectSession open across shutdown -> commitAsync fails closed
+    //    with UnsupportedOperation, tls_session is unwound, and deinit() is safe with zero UAF.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+        try std.testing.expect(qs.mlx.currentSession() != null);
+
+        qs.mlx.shutdown();
+
+        // While stale session is still on TLS, queries return safe defaults and ops fail closed.
+        try std.testing.expect(!ds.isConcurrent());
+        const vals = [_]f32{ 1.0, 2.0 };
+        const shape = [_]c_int{2};
+        const stale_arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+        try std.testing.expect(stale_arr.ctx == null);
+        try std.testing.expectError(Error.UnsupportedOperation, ds.commitAsync());
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+
+    // 2. T4b: Cross-thread open_cv wake during shutdown (B3 deadlock proof):
+    //    Main opens NativeDirectSession; Thread B blocks in NativeDirectSession.begin() on open_cv;
+    //    Main calls shutdown() -> Thread B wakes with UnsupportedOperation, shutdown completes cleanly!
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+
+        const Waiter = struct {
+            entered: std.atomic.Value(bool) = .init(false),
+            err_got: ?Error = null,
+            fn run(self: *@This()) void {
+                self.entered.store(true, .release);
+                var ds2 = qs.mlx.NativeDirectSession.init();
+                defer ds2.deinit();
+                ds2.begin(null) catch |e| {
+                    self.err_got = e;
+                    return;
+                };
+                _ = ds2.commitAsync() catch {};
+            }
+        };
+        var w: Waiter = .{};
+        var th = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+        while (!w.entered.load(.acquire)) std.Thread.yield() catch {};
+        // Give Thread B a brief moment to enter `openExternalLocked` -> `open_cv`.
+        var k: usize = 0;
+        while (k < 200) : (k += 1) std.Thread.yield() catch {};
+
+        qs.mlx.shutdown();
+        th.join();
+        // Either Thread B observed `shutting_down` inside `open_cv` (UnsupportedOperation) or
+        // raced `acquireOrInit` after teardown. Under no circumstance may it deadlock.
+        if (w.err_got) |e| {
+            try std.testing.expect(e == Error.UnsupportedOperation or e == Error.BackendUnavailable or e == Error.NoMetalDevice);
+        }
+        ds.deinit();
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+
+    // 3. T3: NativeGraph open capture across shutdown -> finalizeCapture pops tls_session,
+    //    cleans up CaptureState with zero leak, and returns UnsupportedOperation cleanly.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(64 * 1024, 16 * 1024);
+        try std.testing.expect(qs.mlx.currentSession() != null);
+
+        qs.mlx.shutdown();
+
+        try std.testing.expectError(Error.UnsupportedOperation, ng.finalizeCapture(&.{}));
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+}
+
+test "residency #777 D3: wrapBorrowedTensor, fromArenaTensor, and const_arena retain owner holds and enforce immutability" {
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    var ctx = try makeHeadlessCtx777();
+    defer ctx.deinit();
+
+    // 1. wrapBorrowedTensor fails closed when t.owner == null.
+    {
+        const raw_t = try qs.Tensor.initContiguous(@ptrFromInt(0x9000), 0, null, &.{4}, .float32);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx.wrapBorrowedTensor(raw_t));
+    }
+
+    // 2. wrapBorrowedTensor retains owner hold across source Arena.deinit() and refuses custom writes.
+    {
+        var arena = try ctx.createArena(4096);
+        const t = try arena.allocTensor(&.{8}, .float32);
+        const owner = t.owner.?;
+        const base_refs = owner.refCount();
+        const arr = try qs.mlx.wrapBorrowedTensor(t);
+        try std.testing.expectEqual(base_refs + 1, owner.refCount());
+
+        // Read-only borrowed tensor must be refused for custom writes (`ImmutableBuffer`).
+        try std.testing.expectError(Error.ImmutableBuffer, qs.mlx.validateCustomWriteInputsForTest(&.{arr}, 0b0001, false));
+
+        // Dropping the source Arena while `arr` lives must keep `ArenaCore` alive until `mlx_array_free`.
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        arena.deinit();
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    }
+
+    // 3. fromArenaTensor retains owner hold across Arena.deinit() and permits custom writes (read_only = false).
+    {
+        var arena = try ctx.createArena(4096);
+        const t = try arena.allocTensor(&.{8}, .float32);
+        const owner = t.owner.?;
+        const arr = try qs.mlx.fromArenaTensor(t);
+        try std.testing.expectEqual(@as(u32, 2), owner.refCount());
+
+        // Mutable borrowed arena tensor is allowed for custom writes.
+        try qs.mlx.validateCustomWriteInputsForTest(&.{arr}, 0b0001, false);
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        arena.deinit();
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    }
+
+    // 4. Capture `const_arena` constant retains `const_arena.ownerHold()` across `abortCapture()`.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(64 * 1024, 16 * 1024);
+
+        const vals = [_]f32{ 1.5, 2.5, 3.5, 4.5 };
+        const shape = [_]c_int{4};
+        const c_arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+        try std.testing.expect(c_arr.ctx != null);
+        const ct = qs.mlx.arrayTensorForTest(c_arr).?;
+        const c_owner = ct.owner.?;
+        try std.testing.expectEqual(@as(u32, 2), c_owner.refCount());
+        // `const_arena` constants are immutable (`read_only = true`).
+        try std.testing.expectError(Error.ImmutableBuffer, qs.mlx.validateCustomWriteInputsForTest(&.{c_arr}, 0b0001, false));
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        ng.abortCapture();
+        // `cap_arena` (1 buf) released by `abortCapture`, while `const_arena` stays alive for `c_arr`!
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), c_owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(c_arr);
+        try std.testing.expectEqual(rel_before + 2, FakeBackend.g_buf_releases.load(.acquire));
+    }
+}
+
+test "residency #777 D4/T6: custom ActiveSession isolation without RuntimeOwner init and 0-byte managed_payload safety" {
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    // Ensure global RuntimeOwner is strictly uninitialized before entering the custom session.
+    try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+
+    var ctx = try makeHeadlessCtx777();
+    defer ctx.deinit();
+    var dummy_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+    var sess: qs.mlx.ActiveSession = .{
+        .ctx = &ctx,
+        .arena = null,
+        .enc = &dummy_enc,
+        .record_only = false,
+        .owner_rt_id = 0,
+    };
+    const prev = qs.mlx.beginSession(&sess);
+    defer qs.mlx.endSession(prev);
+
+    // 1. Custom ActiveSession (sess.arena == null) allocates standalone buffers across all 3 size
+    //    tiers (<= 256B, <= 4KiB, >= 64KiB) WITHOUT ever initializing RuntimeOwner!
+    {
+        const tiny_vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+        const tiny_sh = [_]c_int{4};
+        const a_tiny = qs.mlx.mlx_array_new_data(&tiny_vals, &tiny_sh, 1, .float32);
+        try std.testing.expect(a_tiny.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_tiny);
+
+        const med_vals = try std.testing.allocator.alloc(f32, 256);
+        defer std.testing.allocator.free(med_vals);
+        @memset(med_vals, 2.0);
+        const med_sh = [_]c_int{256};
+        const a_med = qs.mlx.mlx_array_new_data(med_vals.ptr, &med_sh, 1, .float32);
+        try std.testing.expect(a_med.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_med);
+
+        const big_vals = try std.testing.allocator.alloc(f32, 20000);
+        defer std.testing.allocator.free(big_vals);
+        @memset(big_vals, 3.0);
+        const big_sh = [_]c_int{20000};
+        const a_big = qs.mlx.mlx_array_new_data(big_vals.ptr, &big_sh, 1, .float32);
+        try std.testing.expect(a_big.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_big);
+
+        // Device queries and array_eval stay isolated on `sess.ctx`.
+        try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), qs.mlx.maxBufferLength());
+        try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_array_eval(a_tiny));
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+    }
+
+    // 2. 0-byte mlx_array_new_data_managed_payload: succeeds with data == null and non-null sentinel,
+    //    skips wrapHostRange (mtlBuf == null, 0 buffer releases), calls dtor(payload) once on free,
+    //    and rejects negative shape dims.
+    {
+        const Dtor = struct {
+            var calls: std.atomic.Value(u32) = .init(0);
+            fn run(p: ?*anyopaque) callconv(.c) void {
+                if (p != null) _ = calls.fetchAdd(1, .acq_rel);
+            }
+        };
+        Dtor.calls.store(0, .release);
+        var sentinel_payload: u8 = 0x5A;
+
+        // Negative dim must be refused.
+        const bad_sh = [_]c_int{ -1, 4 };
+        const bad_arr = qs.mlx.mlx_array_new_data_managed_payload(null, &bad_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(bad_arr.ctx == null);
+
+        // 0-byte with data == null.
+        const zero_sh = [_]c_int{ 0, 4 };
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const z_null = qs.mlx.mlx_array_new_data_managed_payload(null, &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_null.ctx != null);
+        try std.testing.expectEqual(@as(usize, 0), qs.mlx.mlx_array_nbytes(z_null));
+        try std.testing.expect(qs.mlx.arrayTensorForTest(z_null).?.mtlBuf() == null);
+        _ = qs.mlx.mlx_array_free(z_null);
+        try std.testing.expectEqual(@as(u32, 1), Dtor.calls.load(.acquire));
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+        // 0-byte with non-null sentinel pointer (must NOT call wrapHostRange on unmapped address!).
+        const z_sent = qs.mlx.mlx_array_new_data_managed_payload(@ptrFromInt(0x100), &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_sent.ctx != null);
+        try std.testing.expect(qs.mlx.arrayTensorForTest(z_sent).?.mtlBuf() == null);
+        _ = qs.mlx.mlx_array_free(z_sent);
+        try std.testing.expectEqual(@as(u32, 2), Dtor.calls.load(.acquire));
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+        // 0-byte qsArrayFromHostMmap with data == null also succeeds and runs dtor.
+        const z_mmap = qs.mlx.qsArrayFromHostMmap(null, &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_mmap.ctx != null);
+        _ = qs.mlx.mlx_array_free(z_mmap);
+        try std.testing.expectEqual(@as(u32, 3), Dtor.calls.load(.acquire));
+    }
+
+    // Confirm global RuntimeOwner was NEVER touched during the entire custom session!
+    try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+}

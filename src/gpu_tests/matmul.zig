@@ -623,7 +623,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemvWideBatchedMlx(
+        try qs.ops.gemvWideBatchedMlx(
             ctx.dev,
             &ctx.pipelines,
             &enc,
@@ -1349,7 +1349,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.bf16GemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small.tensor, b_small.tensor, y_bad.tensor, 2, @intCast(M_u), @intCast(N_u), @intCast(K_u), @intCast(K_u), @intCast(K_u), 1024, 0, @intCast(M_u * N_u)),
+            qs.ops.gemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small.tensor, b_small.tensor, y_bad.tensor, 2, @intCast(M_u), @intCast(N_u), @intCast(K_u), @intCast(K_u), @intCast(K_u), 1024, 0, @intCast(M_u * N_u)),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
@@ -1367,7 +1367,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ops.bf16GemvWideBatchedMlx(
+        try qs.ops.gemvWideBatchedMlx(
             ctx.dev,
             &ctx.pipelines,
             &enc_ok,
@@ -1746,7 +1746,8 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
     const empty_c = m.mlx_array_new();
     defer _ = m.mlx_array_free(empty_c);
 
-    // 1) qs_matmul_gen_f32: mlx_matmul, mlx_addmm with empty c + non-zero beta (has_c=0 guard), and mlx_addmm (has_c=1)
+    // 1) qs_matmul_gen_f32: mlx_addmm with empty c + alpha != 1 + beta != 0 (has_c=0 guard) and with c (has_c=1).
+    // Both bypass the stock f32 steel/gemv_wide fast path (which handles mlx_matmul: c==null && alpha==1).
     {
         const a_raw_op = try case.mlxInput("a_f32_raw", .float32, &.{ d.B, d.K, d.M }, .{
             .layout = .packed_no_contract,
@@ -1771,24 +1772,18 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
 
-        var out_mm = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_mm);
         var out_noc = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_noc);
         var out_add = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_add);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_mm, a_view, b_view, s));
         // empty c + beta != 0 guards `if (p.has_c != 0u)` against adding `beta * a[o_idx]`.
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.37, -1.25, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 1.37, -0.63, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mm));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
-        try elemSlice5ExpectShape(out_mm, &sh_c);
         try elemSlice5ExpectShape(out_noc, &sh_c);
         try elemSlice5ExpectShape(out_add, &sh_c);
 
-        const mm_ptr = m.mlx_array_data_float32(out_mm).?;
         const noc_ptr = m.mlx_array_data_float32(out_noc).?;
         const add_ptr = m.mlx_array_data_float32(out_add).?;
         for (0..B) |bi| {
@@ -1802,7 +1797,6 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
                     }
                     const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
                     const idx = (bi * M + mi) * N + ni;
-                    try elemSlice5ExpectF32Bits(acc, mm_ptr[idx]);
                     try elemSlice5ExpectF32Bits(acc * @as(f32, 1.37), noc_ptr[idx]);
                     try elemSlice5ExpectF32Bits(@mulAdd(f32, @as(f32, -0.63), c_f32[idx], acc * @as(f32, 1.37)), add_ptr[idx]);
                 }
@@ -2570,6 +2564,120 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                         for (0..K) |j| acc = @mulAdd(f32, left_ref[(l * M + mi) * K + j], right_ref[(r * N + ni) * K + j], acc);
                         try elemSlice5ExpectF32Bits(acc, out_ptr[oidx]);
                     }
+                }
+            }
+        }
+        try case.finish();
+    }
+}
+
+test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32GemvWide or f32MatmulMN declines" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const cases = [_]struct { B: i32, M: i32, K: i32, N: i32, shared_b: bool }{
+        // f32GemvWide declines (rows=32 > 12), f32MatmulMN takes steel_gemm_fused.
+        .{ .B = 2, .M = 16, .K = 8, .N = 8, .shared_b = true },
+        // f32GemvWide declines (K=6 not multiple of 4), f32MatmulMN folds B=2,M=1 -> eff_m=2.
+        .{ .B = 2, .M = 1, .K = 6, .N = 8, .shared_b = true },
+        // Both f32GemvWide (K=6) and f32MatmulMN (non-shared b, M=1) decline -> qs_matmul_gen_f32.
+        .{ .B = 2, .M = 1, .K = 6, .N = 8, .shared_b = false },
+    };
+    inline for (cases, 0..) |tc, ci| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5790_0001 + @as(u64, ci) });
+        defer case.deinit();
+
+        const b_batches_i32: i32 = if (tc.shared_b) 1 else tc.B;
+        const d = try case.dimsAllow(
+            .{ .B = tc.B, .M = tc.M, .K = tc.K, .K2 = 2 * tc.K, .N = tc.N, .BB = b_batches_i32 },
+            comptime switch (ci) {
+                0 => .{ .one = &.{.BB}, .equal = &.{ .{ .M, .K2 }, .{ .K, .N } } },
+                1 => .{ .one = &.{ .M, .BB }, .equal = &.{.{ .M, .BB }} },
+                else => .{ .one = &.{.M}, .equal = &.{.{ .B, .BB }} },
+            },
+        );
+        const B: usize = @intCast(d.B);
+        const M: usize = @intCast(d.M);
+        const K: usize = @intCast(d.K);
+        const K2: usize = @intCast(d.K2);
+        const N: usize = @intCast(d.N);
+        const b_batches: usize = @intCast(d.BB);
+
+        const a_buf = try std.testing.allocator.alloc(f32, B * M * K2);
+        defer std.testing.allocator.free(a_buf);
+        for (0..B) |bi| {
+            for (0..M) |mi| {
+                for (0..K2) |ki| {
+                    const idx = (bi * M + mi) * K2 + ki;
+                    // Distinct small integers per batch/row/col so any wrong batch stride fails immediately.
+                    a_buf[idx] = if (ki % 2 == 0)
+                        @floatFromInt(@as(i32, @intCast(((bi + 1) * 7 + mi * 3 + (ki / 2)) % 11)) - 5)
+                    else
+                        999.0;
+                }
+            }
+        }
+        const b_buf = try std.testing.allocator.alloc(f32, b_batches * N * K);
+        defer std.testing.allocator.free(b_buf);
+        for (0..b_batches) |bi| {
+            for (0..N) |ni| {
+                for (0..K) |ki| {
+                    const idx = (bi * N + ni) * K + ki;
+                    b_buf[idx] = @floatFromInt(@as(i32, @intCast(((bi + 2) * 5 + ni * 2 + ki) % 7)) - 3);
+                }
+            }
+        }
+
+        const a_raw_op = try case.mlxInput("a_raw", .float32, &.{ d.B, d.M, d.K2 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = a_buf },
+        });
+        const a_raw = a_raw_op.mlx_arr.?;
+        var a_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(
+            &a_view,
+            a_raw,
+            &[_]c_int{ 0, 0, 0 },
+            3,
+            &[_]c_int{ d.B, d.M, d.K2 },
+            3,
+            &[_]c_int{ 1, 1, 2 },
+            3,
+            s,
+        ));
+
+        const b_raw_op = try case.mlxInput("b_raw", .float32, &.{ d.BB, d.N, d.K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = b_buf },
+        });
+        const b_raw = b_raw_op.mlx_arr.?;
+        var b_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&b_t, b_raw, &[_]c_int{ 0, 2, 1 }, 3, s));
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out, a_view, b_t, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+
+        const got = m.mlx_array_data_float32(out).?;
+        for (0..B) |bi| {
+            const b_bi: usize = if (tc.shared_b) 0 else bi;
+            for (0..M) |mi| {
+                for (0..N) |ni| {
+                    var acc: f32 = 0.0;
+                    for (0..K) |ki| {
+                        const av = a_buf[(bi * M + mi) * K2 + 2 * ki];
+                        const bv = b_buf[(b_bi * N + ni) * K + ki];
+                        acc += av * bv;
+                    }
+                    const oidx = (bi * M + mi) * N + ni;
+                    try std.testing.expectEqual(acc, got[oidx]);
                 }
             }
         }

@@ -14,7 +14,7 @@ const hal = qs.backend;
 /// Counting mock HAL backend that records kernel compilations, bound pipeline names,
 /// and dispatch counts across all backends without touching GPU hardware.
 const CountingMock = struct {
-    const MAX_KERNELS = 64;
+    const MAX_KERNELS = 256;
     const MAX_BOUND = 64;
     const KERNEL_TAG_BASE: usize = 0x100000;
 
@@ -23,6 +23,8 @@ const CountingMock = struct {
     var dispatch_calls: usize = 0;
     var mock_max_threads_per_block: u32 = 1024;
     var last_block_dims: [3]u32 = .{ 0, 0, 0 };
+    var last_bytes_slot2: [64]u8 = @splat(0);
+    var last_bytes_slot2_len: usize = 0;
 
     var kernel_names: [MAX_KERNELS][]const u8 = @splat("");
     var kernel_count: usize = 0;
@@ -44,6 +46,8 @@ const CountingMock = struct {
         dispatch_calls = 0;
         mock_max_threads_per_block = 1024;
         last_block_dims = .{ 0, 0, 0 };
+        last_bytes_slot2 = @splat(0);
+        last_bytes_slot2_len = 0;
         kernel_count = 0;
         bound_count = 0;
         last_bound_name = "";
@@ -57,6 +61,8 @@ const CountingMock = struct {
         set_kernel_calls = 0;
         dispatch_calls = 0;
         last_block_dims = .{ 0, 0, 0 };
+        last_bytes_slot2 = @splat(0);
+        last_bytes_slot2_len = 0;
         bound_count = 0;
         dispatched_count = 0;
         bound_bufs = @splat(null);
@@ -152,7 +158,17 @@ const CountingMock = struct {
             bound_buf_offsets[index] = offset;
         }
     }
-    fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+    fn encSetBytes(_: *anyopaque, ptr: *const anyopaque, len: usize, index: u32) void {
+        if (index == 2 and len <= last_bytes_slot2.len) {
+            const src: [*]const u8 = @ptrCast(ptr);
+            @memcpy(last_bytes_slot2[0..len], src[0..len]);
+            last_bytes_slot2_len = len;
+        }
+    }
+    fn lastReduceParamsOp() u32 {
+        std.debug.assert(last_bytes_slot2_len >= 16);
+        return std.mem.readInt(u32, last_bytes_slot2[12..16], .little);
+    }
     fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
     fn encBarrier(_: *anyopaque) void {}
     fn encLaunchBlocks(_: *anyopaque, _: [3]u32, block_dims: [3]u32) void {
@@ -582,7 +598,7 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
     const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
 
     for (std.enums.values(qs.ext.llm.RmsNormResidualRoute)) |route| {
-            const bk: hal.BackendKind = switch (route) {
+        const bk: hal.BackendKind = switch (route) {
             .metal => .metal,
         };
         const vt = CountingMock.makeVTable(bk);
@@ -1503,7 +1519,6 @@ fn expectDispatchedInList(dispatched: []const []const u8, allowed: []const [:0]c
     }
 }
 
-
 const expectAllInKernelList = expectDispatchedInList;
 
 fn makeNamedNaxDev(vt: *const hal.VTable, dev_name: []const u8, supports_nax: bool) qs.Error!qs.Device {
@@ -1563,7 +1578,7 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_dot_product_mlx_contract.kernels.get(.metal));
     }
 
-    // 2. bf16GemvWideBatchedMlx: dtype, canUse checks, ld < K, raw-stride OOB, alias, batch==0.
+    // 2. gemvWideBatchedMlx: dtype, canUse checks, ld < K, raw-stride OOB, alias, batch==0.
     {
         const a = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16);
         const b = makeBufTensor(0x20000, 0, &.{ 8, 64 }, .bfloat16);
@@ -1572,24 +1587,24 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         const a_bad_inner = makeStridedTensor(0x10000, 0, &.{ 2, 64 }, &.{ 128, 2 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidDType, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.gemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
         // batch == 0 returns cleanly with 0 dispatches.
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid broadcast batch_stride == 0 and strided transposed b succeed.
         const b_trans = makeStridedTensor(0x20000, 0, &.{ 64, 8 }, &.{ 1, 64 }, .bfloat16);
         const out_b2 = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemv_wide_batched_mlx_contract.kernels.get(.metal));
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.gemv_wide_batched_mlx_contract.kernels.get(.metal));
     }
 
     // 3. bf16GemvMlx: dtype, ld < cols, OOB mat_ld / batch_stride, non-unit vec inner stride, alias.
@@ -2208,23 +2223,23 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // 2. bf16GemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
+    // 2. gemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
     {
         const a = makeBufTensor(0x10000, 0, &.{ 2, 2, 64 }, .bfloat16);
         const b = makeBufTensor(0x20000, 0, &.{ 2, 8, 64 }, .bfloat16);
         const out = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         // a OOB only (a_batch_stride = 132 -> 260 > 256; remains 4-aligned for eligibility).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
         // b OOB only (b_batch_stride = 516 -> 1028 > 1024; remains 4-aligned for eligibility).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
         // out OOB only (out_batch_stride = 17 -> 33 > 32).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
@@ -2295,7 +2310,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         CountingMock.resetCounts();
         try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pl, out, 0.125, false, 0, 0));
         try std.testing.expectError(Error.InvalidDType, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4, 2, 4, 64 }, .float32), pm, pl, out, 0.125, false, 0, blocks));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 - 1 }, .bfloat16), pm, pl, out, 0.125, false, 0, blocks));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{4 * 2 * 4 * 64 - 1}, .bfloat16), pm, pl, out, 0.125, false, 0, blocks));
         try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, makeBufTensor(0x50000, 0, &.{31}, .float32), pl, out, 0.125, false, 0, blocks));
         try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pm, out, 0.125, false, 0, blocks));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -2308,7 +2323,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid larger partials (at_least) dispatch both stages.
-        const po_big = makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 + 32 }, .bfloat16);
+        const po_big = makeBufTensor(0x40000, 0, &.{4 * 2 * 4 * 64 + 32}, .bfloat16);
         CountingMock.resetCounts();
         try qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po_big, pm, pl, out, 0.125, false, 0, blocks);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
@@ -2414,7 +2429,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
             const qd = makeBufTensor(0x10000, 0, &.{ 1, 16, 4, d }, .bfloat16);
             const kd = makeBufTensor(0x20000, 0, &.{ 1, 2, 256, d }, .bfloat16);
             const vd = makeBufTensor(0x30000, 0, &.{ 1, 2, 256, d }, .bfloat16);
-            const pd = makeBufTensor(0x40000, 0, &.{ sm_elems * d + 16 }, .float32);
+            const pd = makeBufTensor(0x40000, 0, &.{sm_elems * d + 16}, .float32);
             const sd = makeBufTensor(0x50000, 0, &.{sm_elems + 8}, .float32);
             const md = makeBufTensor(0x60000, 0, &.{sm_elems + 8}, .float32);
             const od = makeBufTensor(0x70000, 0, &.{ 1, 16, 4, d }, .bfloat16);
@@ -3182,14 +3197,14 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
 
         const p32 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 32, .inner = 5, .all_reduce = false }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_looped, p32.kind);
-        try std.testing.expectEqual(@as(u32, 32), p32.tg_x);
+        try std.testing.expectEqual(@as(u32, 1024), p32.tg_x);
 
         const p256 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 256, .inner = 5, .all_reduce = false }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_looped, p256.kind);
 
         const p257_2p = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 257, .inner = 5, .all_reduce = false }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_2pass, p257_2p.kind);
-        try std.testing.expectEqual(@as(u32, 256), p257_2p.tg_x);
+        try std.testing.expectEqual(@as(u32, 1024), p257_2p.tg_x);
         try std.testing.expectEqual(@as(u32, 32), p257_2p.outer_blocks);
 
         // out_size / 32 == 1024 -> stays col_looped (not < 1024).
@@ -3272,20 +3287,22 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 0), a137.blocks);
         try std.testing.expectEqual(@as(u32, 137), a137.extra);
 
-        const a4096 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 4096, .inner = 1, .all_reduce = true }, 4);
+        const a4096_dims: qs.ops.ReduceAxisDims = .{ .outer = 1, .reduce_len = 4096, .inner = 1, .all_reduce = true };
+        const a4096 = qs.ops.stockMlxReducePlan(a4096_dims, 4);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_1pass, a4096.kind);
         try std.testing.expectEqual(@as(u32, 1024), a4096.tg_x);
         try std.testing.expectEqual(@as(u32, 1), a4096.blocks);
         try std.testing.expectEqual(@as(u32, 0), a4096.extra);
-        try std.testing.expectEqual(@as(u32, 0), a4096.scratchElems());
+        try std.testing.expectEqual(@as(u32, 0), a4096.scratchElems(a4096_dims));
 
-        const a5000 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 5000, .inner = 1, .all_reduce = true }, 2);
+        const a5000_dims: qs.ops.ReduceAxisDims = .{ .outer = 1, .reduce_len = 5000, .inner = 1, .all_reduce = true };
+        const a5000 = qs.ops.stockMlxReducePlan(a5000_dims, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a5000.kind);
         try std.testing.expectEqual(@as(u32, 128), a5000.outer_blocks);
         try std.testing.expectEqual(@as(u32, 40), a5000.chunk_len);
         try std.testing.expectEqual(@as(u32, 32), a5000.tg_x);
         try std.testing.expectEqual(@as(u32, 32), a5000.tg2);
-        try std.testing.expectEqual(@as(u32, 128), a5000.scratchElems());
+        try std.testing.expectEqual(@as(u32, 128), a5000.scratchElems(a5000_dims));
         const p2_5000 = a5000.pass2Params(5000, .mean);
         try std.testing.expectEqual(@as(u32, 7), p2_5000.plan_kind);
         try std.testing.expectEqual(@as(u32, 128), p2_5000.reduce_len);
@@ -3293,18 +3310,19 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 1), p2_5000.blocks);
         try std.testing.expectEqual(@as(u32, 0), p2_5000.extra);
 
-        const a_big_f32 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 16_777_217, .inner = 1, .all_reduce = true }, 4);
+        const a_big_dims: qs.ops.ReduceAxisDims = .{ .outer = 1, .reduce_len = 16_777_217, .inner = 1, .all_reduce = true };
+        const a_big_f32 = qs.ops.stockMlxReducePlan(a_big_dims, 4);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a_big_f32.kind);
         try std.testing.expectEqual(@as(u32, 4096), a_big_f32.outer_blocks);
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg_x);
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg2);
-        try std.testing.expectEqual(@as(u32, 4096), a_big_f32.scratchElems());
+        try std.testing.expectEqual(@as(u32, 4096), a_big_f32.scratchElems(a_big_dims));
         const p2_big = a_big_f32.pass2Params(16_777_217, .sum);
         try std.testing.expectEqual(@as(u32, 4096), p2_big.reduce_len);
         try std.testing.expectEqual(@as(u32, 16_777_217), p2_big.chunk_len);
     }
 
-    // Contract + multi-TG 2-pass dispatch check for all_2pass scratch enforcement.
+    // Contract + multi-TG 2-pass dispatch checks for all_2pass, col_2pass, bool all/any, and argmax.
     {
         const vt = CountingMock.makeVTable(.metal);
         const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
@@ -3336,5 +3354,248 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .mean, sc_ok, .mlx);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
         try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
+
+        // col_2pass BN=32 multi-TG scratch contract + 2-pass dispatch.
+        const col_src = makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .float32);
+        const col_dst = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .float32);
+        const col_sc_ok = makeBufTensor(0x30000, 0, &.{4096}, .float32);
+        const col_sc_short = makeBufTensor(0x30000, 0, &.{4095}, .float32);
+        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, col_src, col_dst, 1, .sum, .mlx));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, col_src, col_dst, 1, .sum, .mlx));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, col_src, col_dst, 1, .sum, col_sc_short, .mlx));
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, col_src, col_dst, 1, .mean, col_sc_ok, .mlx);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_col_f32, CountingMock.dispatchedPipelines());
+
+        // bool all/any routes under stockMlxReducePlan (all_2pass, col_2pass, col_looped).
+        const b_src = makeBufTensor(0x10000, 0, &.{5000}, .bool_);
+        const b_dst = makeBufTensor(0x20000, 0, &.{1}, .bool_);
+        const b_sc = makeBufTensor(0x30000, 0, &.{128}, .bool_);
+        try std.testing.expectEqual(@as(u32, 128), try qs.ops.reduceAxisScratchElems(dev, b_src, b_dst, 0, .all, .mlx));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, b_src, b_dst, 0, .all, .mlx));
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, b_src, b_dst, 0, .any, b_sc, .mlx);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .bool_row, CountingMock.dispatchedPipelines());
+
+        const bc_src = makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .bool_);
+        const bc_dst = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .bool_);
+        const bc_sc = makeBufTensor(0x30000, 0, &.{4096}, .bool_);
+        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, bc_src, bc_dst, 1, .all, .mlx));
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, bc_src, bc_dst, 1, .all, bc_sc, .mlx);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .bool_col, CountingMock.dispatchedPipelines());
+
+        // argmaxAxisWithScratch: 2-pass (248320 vocab row) + 1-pass (strided / small).
+        const am_big = makeBufTensor(0x10000, 0, &.{ 1, 248320 }, .bfloat16);
+        const am_dst = makeBufTensor(0x20000, 0, &.{1}, .uint32);
+        const am_sc_ok = makeBufTensor(0x30000, 0, &.{256}, .uint32);
+        const am_sc_short = makeBufTensor(0x30000, 0, &.{255}, .uint32);
+        const am_sc_alias = makeBufTensor(0x20000, 0, &.{256}, .uint32);
+        try std.testing.expectEqual(@as(u32, 256), try qs.ops.argmaxAxisScratchElems(dev, am_big, 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.argmaxAxis(dev, &cache, &enc, am_big, am_dst, 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.argmaxAxisWithScratch(dev, &cache, &enc, am_big, am_dst, 1, am_sc_short));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.argmaxAxisWithScratch(dev, &cache, &enc, am_big, am_dst, 1, am_sc_alias));
+        CountingMock.resetCounts();
+        try qs.ops.argmaxAxisWithScratch(dev, &cache, &enc, am_big, am_dst, 1, am_sc_ok);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.argmax_axis_contract), &qs.ops.argmax_axis_contract, .two_pass_bf16, CountingMock.dispatchedPipelines());
+
+        const am_small = makeBufTensor(0x10000, 0, &.{ 2, 64, 5 }, .float32);
+        const am_small_dst = makeBufTensor(0x20000, 0, &.{ 2, 5 }, .uint32);
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(dev, am_small, 1));
+        CountingMock.resetCounts();
+        try qs.ops.argmaxAxis(dev, &cache, &enc, am_small, am_small_dst, 1);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.argmax_axis_contract), &qs.ops.argmax_axis_contract, .one_pass_f32, CountingMock.dispatchedPipelines());
+
+        // reduceRowLooped3d: [33, 7, 300] f32 and [8, 16, 128] bf16 ({0, 2} non-contiguous row sum).
+        const nr_f32 = makeBufTensor(0x10000, 0, &.{ 33, 7, 300 }, .float32);
+        const nr_f32_dst = makeBufTensor(0x20000, 0, &.{7}, .float32);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceRowLooped3d(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 8, 16, 64 }, .float32), makeBufTensor(0x20000, 0, &.{16}, .float32)));
+        CountingMock.resetCounts();
+        try qs.ops.reduceRowLooped3d(dev, &cache, &enc, nr_f32, nr_f32_dst);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_row_looped_3d_contract), &qs.ops.reduce_row_looped_3d_contract, .f32, CountingMock.dispatchedPipelines());
+    }
+
+    // logsumexpLastDim contract + block (<= 4096) vs looped (> 4096) dispatch check across f32/bf16/f16.
+    {
+        CountingMock.resetAll();
+        const vt = CountingMock.makeVTable(.metal);
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+        var cache = qs.PipelineCache.init(std.testing.allocator);
+        defer cache.deinit();
+        var cb = try qs.CommandBuffer.begin(stream, true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+
+        const dts = [_]qs.DType{ .float32, .bfloat16, .float16 };
+        const block_routes = [_]qs.ops.LogsumexpLastDimRoute{ .block_f32, .block_bf16, .block_f16 };
+        const looped_routes = [_]qs.ops.LogsumexpLastDimRoute{ .looped_f32, .looped_bf16, .looped_f16 };
+        for (dts, block_routes, looped_routes) |dt, br, lr| {
+            const s_blk = makeBufTensor(0x10000, 0, &.{ 4, 4096 }, dt);
+            const s_loop = makeBufTensor(0x10000, 0, &.{ 4, 248320 }, dt);
+            const d_ok = makeBufTensor(0x20000, 0, &.{ 4, 1 }, dt);
+            const d_bad_shape = makeBufTensor(0x20000, 0, &.{ 3, 1 }, dt);
+            const d_bad_dt = makeBufTensor(0x20000, 0, &.{ 4, 1 }, .int32);
+            const s_strided = makeStridedTensor(0x10000, 0, &.{ 4, 64 }, &.{ 128, 1 }, dt);
+
+            try std.testing.expectError(Error.InvalidShape, qs.ops.logsumexpLastDim(dev, &cache, &enc, s_blk, d_bad_shape));
+            try std.testing.expectError(Error.InvalidDType, qs.ops.logsumexpLastDim(dev, &cache, &enc, s_blk, d_bad_dt));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.logsumexpLastDim(dev, &cache, &enc, s_strided, d_ok));
+
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache, &enc, s_blk, d_ok);
+            try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, br, CountingMock.dispatchedPipelines());
+
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache, &enc, s_loop, d_ok);
+            try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, lr, CountingMock.dispatchedPipelines());
+        }
+
+        // Single-owner mlxThreadgroupThreads: CPU mock test at max_threads_per_block=512 (and 2048
+        // array-cap guard) across all four MLX-order callers: logsumexp block, logsumexp looped,
+        // softmax MLX row, and RMSNorm MLX.
+        {
+            var cache_512 = qs.PipelineCache.init(std.testing.allocator);
+            defer cache_512.deinit();
+            CountingMock.resetAll();
+            CountingMock.mock_max_threads_per_block = 512;
+            defer CountingMock.mock_max_threads_per_block = 1024;
+
+            // 1. logsumexp block (axis_size <= pso_max * 4): clamped to 512 (2048 -> 512, 128 -> 32);
+            //    axis_size = 4096 > 512 * 4 automatically promotes to looped so tail elements aren't dropped.
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, .block_bf16, CountingMock.dispatchedPipelines());
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 128 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 32), CountingMock.last_block_dims[0]);
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, .looped_bf16, CountingMock.dispatchedPipelines());
+
+            // 2. logsumexp looped (axis_size > 4096): uses pso max 512
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 248320 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+
+            // 3. softmax MLX row at 512 limit: 2048 <= 4*512 takes block (op=0); 4096 > 4*512 and
+            //    8192 > 4*512 both take looped (op=1) so tail elements are never dropped.
+            try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 2048 }, .bfloat16), 1, true, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try std.testing.expectEqual(@as(u32, 0), CountingMock.lastReduceParamsOp());
+            try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4096 }, .bfloat16), 1, true, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try std.testing.expectEqual(@as(u32, 1), CountingMock.lastReduceParamsOp());
+            try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8192 }, .bfloat16), 1, true, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try std.testing.expectEqual(@as(u32, 1), CountingMock.lastReduceParamsOp());
+
+            // 4. RMSNorm MLX (both <= 4096 and > 4096): clamped to 512
+            try qs.ops.rmsNorm(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x40000, 0, &.{4096}, .bfloat16), makeBufTensor(0x80000, 0, &.{ 2, 4096 }, .bfloat16), 1e-5, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try qs.ops.rmsNorm(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16), makeBufTensor(0x40000, 0, &.{8192}, .bfloat16), makeBufTensor(0x80000, 0, &.{ 2, 8192 }, .bfloat16), 1e-5, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+
+            // 5. Reduction plans (all_2pass, row_chunk, argmax 1-pass) clamp cleanly to 512;
+            //    fixed BM=32xBN=32 col_2pass and fixed-BN=32 SDPA fail closed with ThreadgroupSizeExceeded.
+            {
+                try qs.ops.reduceAxis(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .float32), makeBufTensor(0x20000, 0, &.{2}, .float32), 1, .sum, .mlx);
+                try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+                const p512_big = qs.ops.stockMlxReducePlanWithLimit(.{ .outer = 1, .reduce_len = 32_000_000, .inner = 1, .all_reduce = true }, 4, 512);
+                try std.testing.expectEqual(@as(u32, 512), p512_big.tg_x);
+                try std.testing.expectEqual(@as(u32, 512), p512_big.tg2);
+                const p512_p2 = p512_big.pass2Params(32_000_000, .sum);
+                try std.testing.expectEqual(@as(u32, 2), p512_p2.blocks);
+                try std.testing.expectEqual(@as(u32, 0), p512_p2.extra);
+                try qs.ops.argmaxAxis(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .uint32), 1);
+                try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+                try qs.ops.argmaxAxisWithScratch(
+                    dev,
+                    &cache_512,
+                    &enc,
+                    makeBufTensor(0x10000, 0, &.{ 1, 20_000_000 }, .float32),
+                    makeBufTensor(0x20000, 0, &.{1}, .uint32),
+                    1,
+                    makeBufTensor(0x30000, 0, &.{8192}, .uint32),
+                );
+                try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.reduceAxisWithScratch(
+                    dev,
+                    &cache_512,
+                    &enc,
+                    makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .float32),
+                    makeBufTensor(0x20000, 0, &.{ 2, 64 }, .float32),
+                    1,
+                    .sum,
+                    makeBufTensor(0x30000, 0, &.{4096}, .float32),
+                    .mlx,
+                ));
+
+                const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+                const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+                const v_t = makeBufTensor(0x30000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+                const po = makeBufTensor(0x40000, 0, &.{ 4, 2, 4, 64 }, .bfloat16);
+                const pm = makeBufTensor(0x50000, 0, &.{ 4, 2, 4 }, .float32);
+                const pl = makeBufTensor(0x60000, 0, &.{ 4, 2, 4 }, .float32);
+                const out = makeBufTensor(0x70000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.denseSdpaBf16(dev, &cache_512, &enc, q, k, v_t, out, 0.125, false, 0));
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.denseSdpaMlx2PassBf16(dev, &cache_512, &enc, q, k, v_t, po, pm, pl, out, 0.125, false, 0, 4));
+            }
+
+            // 6. Host-side launch owner enforces pso.max_tg_threads for EVERY kernel on both
+            //    launchThreadgroups and launchThreads (even when grid_threads < tg_threads), and
+            //    fails closed when no pipeline is bound (current_max_tg == 0).
+            {
+                const ticket_512 = op_contract.mintTestTicket();
+                const pso_512: qs.Pipeline = .{
+                    .vt = &vt,
+                    .raw = @ptrFromInt(0x200000),
+                    .max_tg_threads = 512,
+                    .simd_width = 32,
+                    .static_tg_memory_bytes = null,
+                    .math_mode = .precise,
+                    .kernel_id = op_contract.kernelId("qs_test_limit_512"),
+                };
+                // Direct helper check independent of Encoder's own launch-owner guard.
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.mlxRequiredThreadgroupThreads(pso_512, 1024));
+                try std.testing.expectEqual(@as(u32, 512), try qs.ops.mlxRequiredThreadgroupThreads(pso_512, 512));
+
+                var cb_lim = try qs.CommandBuffer.begin(stream, true);
+                var enc_lim = try cb_lim.beginCompute();
+                // Fresh encoder before any bindPipeline starts with current_max_tg == 0 and fails closed.
+                try std.testing.expectEqual(@as(u32, 0), enc_lim.current_max_tg);
+                try std.testing.expectError(Error.FunctionNotFound, enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+                try enc_lim.bindPipeline(ticket_512, pso_512);
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 1024, 1, 1 }));
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreads(ticket_512, .{ 64, 1, 1 }, .{ 1024, 1, 1 }));
+                try enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 512, 1, 1 });
+                try enc_lim.launchThreads(ticket_512, .{ 64, 1, 1 }, .{ 512, 1, 1 });
+                enc_lim.invalidateCachedState();
+                // After invalidateCachedState(), current_max_tg == 0 fails closed.
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+                // Rebind and end(): end() resets current_max_tg back to 0.
+                try enc_lim.bindPipeline(ticket_512, pso_512);
+                try std.testing.expectEqual(@as(u32, 512), enc_lim.current_max_tg);
+                enc_lim.end();
+                try std.testing.expectEqual(@as(u32, 0), enc_lim.current_max_tg);
+            }
+
+            // 7. Larger PSO maximum (2048) never overruns kernel's fixed local_max[32]/local_sums[32] (1024).
+            var cache_2048 = qs.PipelineCache.init(std.testing.allocator);
+            defer cache_2048.deinit();
+            CountingMock.resetAll();
+            CountingMock.mock_max_threads_per_block = 2048;
+            try qs.ops.logsumexpLastDim(dev, &cache_2048, &enc, makeBufTensor(0x10000, 0, &.{ 2, 248320 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, qs.ops.MLX_LOCAL_REDUCE_MAX_THREADS), CountingMock.last_block_dims[0]);
+        }
     }
 }

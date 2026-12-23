@@ -86,6 +86,7 @@ jobs:
       - name: Populate or verify pinned stock MLX wheel
         run: |
           bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          python3 scripts/sync-mlx-stock-metal.py --check-only "$RUNNER_TEMP/mlx_metal.whl"
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
 
       - name: Upload verified stock MLX wheel artifact for macOS job
@@ -137,6 +138,8 @@ jobs:
           scripts/ci/run-test scripts/check-workflow-pipefail.rb
           scripts/ci/run-test scripts/test-check-kernel-owners.py
           scripts/ci/run-test scripts/check-kernel-owners.py
+          scripts/ci/run-test scripts/test-check-mlx-stock-metal.py
+          scripts/ci/run-test scripts/check-mlx-stock-metal.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
@@ -341,6 +344,7 @@ jobs:
       - name: Verify pinned stock MLX wheel offline
         run: |
           bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          scripts/ci/run-test scripts/sync-mlx-stock-metal.py --check-only "$RUNNER_TEMP/mlx_metal.whl"
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
           echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
@@ -572,6 +576,8 @@ jobs:
           scripts/ci/run-test scripts/check-workflow-pipefail.rb
           scripts/ci/run-test scripts/test-check-kernel-owners.py
           scripts/ci/run-test scripts/check-kernel-owners.py
+          scripts/ci/run-test scripts/test-check-mlx-stock-metal.py
+          scripts/ci/run-test scripts/check-mlx-stock-metal.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
