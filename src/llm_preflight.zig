@@ -50,15 +50,15 @@ pub fn opId(op: llm.Op) []const u8 {
 }
 
 pub fn mathOrderBit(order: qs.MathOrder) u8 {
-    return @as(u8, 1) << @intCast(@intFromEnum(order));
+    return @as(u8, 1) << @intCast(@backingInt(order));
 }
 
 pub fn weightFormatBit(wf: qs.ext.llm.QuantFormat) u16 {
-    return @as(u16, 1) << @intCast(@intFromEnum(wf));
+    return @as(u16, 1) << @intCast(@backingInt(wf));
 }
 
 pub fn stateModeBit(sm: llm.StateMode) u8 {
-    return @as(u8, 1) << @intCast(@intFromEnum(sm));
+    return @as(u8, 1) << @intCast(@backingInt(sm));
 }
 
 const DT_BF16: op_contract.DTypeSet = op_contract.DTypeSet.only(.bfloat16);
@@ -68,9 +68,9 @@ const MO_FAST: u8 = mathOrderBit(.fast_lossless);
 const WF_NONE: u16 = 0;
 const WF_METAL_LINEAR: u16 = weightFormatBit(.bf16_nt) | weightFormatBit(.bf16_nn) | weightFormatBit(.q4_g64_affine);
 const SM_NONE: u8 = stateModeBit(.none);
-// #409 step 1: raw paged KV launchers are test-only until a Ledger-backed GPU pool lands,
-// so built-in Metal .attention / .append_kv advertise contiguous KV only (never .paged_kv).
-const SM_KV: u8 = stateModeBit(.none) | stateModeBit(.contiguous_kv);
+// #225 Lane A: Ledger-backed KvPool + Step paged KV is live on Metal, so built-in
+// .attention / .append_kv advertise both contiguous and paged KV state modes.
+const SM_KV: u8 = stateModeBit(.none) | stateModeBit(.contiguous_kv) | stateModeBit(.paged_kv);
 const SM_RECURRENT: u8 = stateModeBit(.none) | stateModeBit(.recurrent);
 
 const BuiltinCapabilitySpec = struct {
