@@ -2045,8 +2045,9 @@ test "gpu: #1345 vendored bf16 sdpa_vector (D=64,96,128,256; 1-pass, 2-pass, gqa
             true,
         );
         defer ref.deinit(std.testing.allocator);
-        for (got, ref.want, ref.floors) |g_u16, w_f32, fl| {
+        for (got, ref.want, ref.floors) |g_u16, w_u16, fl| {
             const g_f32 = qs.bf16ToF32(g_u16);
+            const w_f32 = qs.bf16ToF32(w_u16);
             const tol = @max(fl, @abs(w_f32) * test_operands.BF16_2ULP_REL * 2.0 + 1e-2);
             try std.testing.expectApproxEqAbs(w_f32, g_f32, tol);
         }
@@ -2141,7 +2142,7 @@ test "gpu: #1345 vendored steel_attention_nax bf16 d64 and d128 aligned and unal
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try o1.expectEqual(u16, try o2.logical(u16));
+        try o2.expectEqual(u16, try o1.logical(u16));
 
         const ref = try computeSdpaRefBf16(
             std.testing.allocator,
