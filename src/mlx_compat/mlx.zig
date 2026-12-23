@@ -156,7 +156,7 @@ pub var op_count: std.atomic.Value(u64) = .init(0);
 
 var g_err_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_err_latched: std.atomic.Value(bool) = .init(false);
-var g_err_buf: [512]u8 = @splat(0);
+var g_err_buf: [1024]u8 = @splat(0);
 var g_err_len: usize = 0;
 var g_err_handler: mlx_error_handler_func = null;
 var g_err_handler_data: ?*anyopaque = null;
@@ -165,7 +165,7 @@ var g_latch_fault_rem: u64 = 0;
 var g_latch_fault_fired: bool = false;
 
 fn recordError(msg: []const u8) void {
-    var cur_buf: [512]u8 = undefined;
+    var cur_buf: [1024]u8 = undefined;
     const cur_n = @min(msg.len, cur_buf.len - 1);
     @memcpy(cur_buf[0..cur_n], msg[0..cur_n]);
     cur_buf[cur_n] = 0;
@@ -181,6 +181,22 @@ fn recordError(msg: []const u8) void {
     if (g_err_handler) |h| {
         h(@ptrCast(&cur_buf), g_err_handler_data);
     }
+}
+
+fn recordZigError(e: anyerror) void {
+    if (e == error.CommandBufferExecutionFailed) {
+        const detail = if (g_rt) |rt|
+            rt.ctx.dev.vt.lastError()
+        else
+            root.device.lastError();
+        if (detail.len > 0) {
+            var buf: [1024]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), detail }) catch @errorName(e);
+            recordError(msg);
+            return;
+        }
+    }
+    recordError(@errorName(e));
 }
 
 fn failErr(msg: []const u8) c_int {
@@ -229,7 +245,7 @@ pub fn takeError(buf: []u8) ?[]const u8 {
 
 pub fn dropLatchedErrorUnless(had_error: bool) void {
     if (!had_error and errorPending()) {
-        var tmp: [512]u8 = undefined;
+        var tmp: [1024]u8 = undefined;
         _ = takeError(&tmp);
     }
 }
@@ -693,6 +709,20 @@ pub fn setTestAfterFlushHookForTest(hook: ?TestAfterFlushHook) void {
 /// unlocks and before `signalEventCpuOwner` runs on a faulted epoch. Compiled only in tests.
 pub const TestAfterHandlerUnlockHook = *const fn () void;
 var g_test_after_handler_unlock_hook: ?TestAfterHandlerUnlockHook = null;
+var g_test_next_eager_wait_ev: if (builtin.is_test) ?ext.Event else void = if (builtin.is_test) null else {};
+var g_test_next_eager_wait_val: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+
+pub fn createSharedEventForTest() ext.Error!ext.Event {
+    if (comptime !builtin.is_test) @compileError("test-only hook");
+    const rt = try getRuntime();
+    return rt.ctx.dev.createSharedEvent();
+}
+
+pub fn armNextEagerWaitEventForTest(ev: ?ext.Event, value: u64) void {
+    if (comptime !builtin.is_test) @compileError("test-only hook");
+    g_test_next_eager_wait_ev = ev;
+    g_test_next_eager_wait_val = value;
+}
 
 pub fn setTestAfterHandlerUnlockHookForTest(hook: ?TestAfterHandlerUnlockHook) void {
     if (comptime !@import("builtin").is_test) @compileError("test-only hook");
@@ -1164,6 +1194,12 @@ const ActiveStream = struct {
         errdefer cb.release();
         // An MLX operation's wait blocks at once, as stock MLX's does. Native sessions keep the bounded spin.
         cb.wait_spin_ns = 0;
+        if (comptime builtin.is_test) {
+            if (g_test_next_eager_wait_ev) |ev| {
+                g_test_next_eager_wait_ev = null;
+                try cb.waitSharedEvent(ev, g_test_next_eager_wait_val);
+            }
+        }
 
         const use_concurrent = true;
         const enc = try cb.beginComputeConcurrent();
@@ -1554,7 +1590,7 @@ const ActiveStream = struct {
     /// Drains eager + inflight CBs to terminal + handled without swallowing wait failures.
     fn syncTerminalLocked(self: *ActiveStream) void {
         self.flushEagerLocked() catch |e| {
-            recordError(@errorName(e));
+            recordZigError(e);
         };
         self.prefill_early_kicked = false;
         self.drainAllInflightTerminalLocked();
@@ -1652,7 +1688,7 @@ const ActiveStream = struct {
                     if (wait_cb.wait()) |t| {
                         if (want_timing and ep == target_epoch) timing = t;
                     } else |e| {
-                        recordError(@errorName(e));
+                        recordZigError(e);
                         // Installed handler records fault + CPU-signal; waitUntilHandled guarantees terminal.
                     }
                 } else {
@@ -1700,7 +1736,7 @@ const ActiveStream = struct {
                     // Always flush any open eager CB before blocking so the GPU stays busy and
                     // `target_epoch` is committed if it belongs to this CB.
                     self.flushEagerLocked() catch |e| {
-                        recordError(@errorName(e));
+                        recordZigError(e);
                     };
                 },
                 .external => |e| {
@@ -1708,7 +1744,7 @@ const ActiveStream = struct {
                         if (e.thread == me) {
                             // Holder waiting on its own open external epoch: flush in session.
                             self.replaceExternalLocked(e.token, true) catch |err| {
-                                recordError(@errorName(err));
+                                recordZigError(err);
                             };
                             continue;
                         } else {
@@ -1736,7 +1772,7 @@ const ActiveStream = struct {
             timing = self.waitForEpochTerminalLocked(target_epoch, true);
         }
         if (self.isEpochFailed(target_epoch)) {
-            recordError("CommandBufferExecutionFailed");
+            recordZigError(ext.Error.CommandBufferExecutionFailed);
             return ext.Error.CommandBufferExecutionFailed;
         }
         return timing;
@@ -2687,7 +2723,7 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
         const wes = rb.snapshotWriteEpochs();
         if (g_rt) |rt| {
             rt.waitForEpochs(wes) catch |e| {
-                recordError(@errorName(e));
+                recordZigError(e);
                 return e;
             };
         }
@@ -2696,7 +2732,7 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
     const wes = rb.snapshotWriteEpochs();
     if (g_rt) |rt| {
         rt.waitForEpochs(wes) catch |e| {
-            recordError(@errorName(e));
+            recordZigError(e);
             return e;
         };
     }
@@ -2717,7 +2753,7 @@ fn ensureHostWritable(box: *ArrayBox) ext.Error!void {
             }
         }
         owner.waitForReuse() catch |e| {
-            recordError(@errorName(e));
+            recordZigError(e);
             return e;
         };
     }
@@ -4769,7 +4805,7 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
         for (vb.items.items) |a| {
             if (boxFromArr(a)) |box| {
                 box.materializeIfLazy() catch |e| {
-                    recordError(@errorName(e));
+                    recordZigError(e);
                     return -1;
                 };
             }
@@ -4778,7 +4814,7 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
     const rt = g_rt orelse return 0;
     const eps = vecWriteEpochs(vec) orelse return 0;
     rt.waitForEpochs(eps) catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     return 0;
@@ -4794,7 +4830,7 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
         for (vb.items.items) |a| {
             if (boxFromArr(a)) |box| {
                 box.materializeIfLazy() catch |e| {
-                    recordError(@errorName(e));
+                    recordZigError(e);
                     return -1;
                 };
             }
@@ -4803,7 +4839,7 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
     const rt = g_rt orelse return 0;
     const eps = vecWriteEpochs(vec) orelse return 0;
     rt.flushEpochs(eps) catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     return 0;
@@ -4816,7 +4852,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     const box = boxFromArr(arr) orelse return 0;
     if (box.storage == .empty) return 0;
     box.materializeIfLazy() catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     const rt = g_rt orelse return 0;
@@ -4828,7 +4864,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     if (!any) return 0;
     // Fact 2 ("E succeeded"): flush if needed, wait until handled, and refuse failed/aborted epochs (S07, D2).
     rt.waitForEpochs(wes) catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     return 0;
@@ -4840,7 +4876,7 @@ pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
     if (tls_session != null) return 0;
     if (g_rt) |rt| {
         rt.syncAllStreams() catch |e| {
-            recordError(@errorName(e));
+            recordZigError(e);
             return -1;
         };
     }
@@ -4944,7 +4980,7 @@ pub fn qsWideReserve(min_bytes: usize, sizes: ?[*]const usize, n: usize) callcon
         return 0;
     }
     const rt = getRuntime() catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     const res = rt.pool.wideReserveSet(min_bytes, sizes.?[0..n]);

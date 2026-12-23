@@ -32,6 +32,12 @@ _Static_assert(QS_MTL_FP_FUNCTIONS_PRECISE == (uint32_t)MTLMathFloatingPointFunc
 #include <string.h>
 
 static _Thread_local char g_qs_err[1024];
+static _Thread_local char g_qs_err_snap[1024];
+static _Thread_local uint64_t g_qs_err_gen_local = 0;
+static _Atomic uint64_t g_qs_err_gen_global = 0;
+static pthread_mutex_t g_qs_cmdbuf_err_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_qs_cmdbuf_err[1024];
+static uint64_t g_qs_cmdbuf_err_gen = 0;
 
 static void set_err(const char* msg) {
     if (msg == NULL) {
@@ -39,6 +45,7 @@ static void set_err(const char* msg) {
         return;
     }
     snprintf(g_qs_err, sizeof(g_qs_err), "%s", msg);
+    g_qs_err_gen_local = atomic_fetch_add_explicit(&g_qs_err_gen_global, 1ULL, memory_order_relaxed) + 1ULL;
 }
 
 static void set_err_ns(const char* prefix, NSError* err) {
@@ -47,6 +54,192 @@ static void set_err_ns(const char* prefix, NSError* err) {
     } else {
         snprintf(g_qs_err, sizeof(g_qs_err), "%s", prefix);
     }
+    g_qs_err_gen_local = atomic_fetch_add_explicit(&g_qs_err_gen_global, 1ULL, memory_order_relaxed) + 1ULL;
+}
+
+static const char* qs_mtl_cmdbuf_status_name(NSInteger st) {
+    switch (st) {
+        case MTLCommandBufferStatusNotEnqueued: return "NotEnqueued";
+        case MTLCommandBufferStatusEnqueued: return "Enqueued";
+        case MTLCommandBufferStatusCommitted: return "Committed";
+        case MTLCommandBufferStatusScheduled: return "Scheduled";
+        case MTLCommandBufferStatusCompleted: return "Completed";
+        case MTLCommandBufferStatusError: return "Error";
+        default: return "Unknown";
+    }
+}
+
+static const char* qs_mtl_cmdbuf_error_name(NSInteger code) {
+    switch (code) {
+        case MTLCommandBufferErrorNone: return "None";
+        case MTLCommandBufferErrorInternal: return "Internal";
+        case MTLCommandBufferErrorTimeout: return "Timeout";
+        case MTLCommandBufferErrorPageFault: return "PageFault";
+        case 4: return "AccessRevoked";
+        case MTLCommandBufferErrorNotPermitted: return "NotPermitted";
+        case MTLCommandBufferErrorOutOfMemory: return "OutOfMemory";
+        case MTLCommandBufferErrorInvalidResource: return "InvalidResource";
+        case MTLCommandBufferErrorMemoryless: return "Memoryless";
+        case MTLCommandBufferErrorDeviceRemoved: return "DeviceRemoved";
+        case MTLCommandBufferErrorStackOverflow: return "StackOverflow";
+        default: return "Unknown";
+    }
+}
+
+static const char* qs_mtl_encoder_error_state_name(NSInteger st) {
+    switch (st) {
+        case 0: return "Unknown";
+        case 1: return "Completed";
+        case 2: return "Affected";
+        case 3: return "Pending";
+        case 4: return "Faulted";
+        default: return "Unknown";
+    }
+}
+
+static size_t qs_append_cstr(char* out, size_t cap, size_t pos, const char* s) {
+    if (pos >= cap || s == NULL) return pos;
+    while (*s != '\0' && pos + 1 < cap) {
+        char ch = *s++;
+        if (ch == '\n' || ch == '\r') ch = ' ';
+        out[pos++] = ch;
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static void qs_format_cmdbuf_failure(id<MTLCommandBuffer> b, const char* site, char* out, size_t cap) {
+    if (cap == 0) return;
+    out[0] = '\0';
+    if (b == nil) {
+        snprintf(out, cap, "%s: status=-1(Nil)", site);
+        return;
+    }
+    const NSInteger st = (NSInteger)b.status;
+    int n = snprintf(out, cap, "%s: status=%ld(%s)", site, (long)st, qs_mtl_cmdbuf_status_name(st));
+    size_t pos = (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+
+    NSString* cb_label = b.label;
+    if (cb_label != nil && cb_label.length > 0 && pos + 1 < cap) {
+        pos = qs_append_cstr(out, cap, pos, " cb=\"");
+        pos = qs_append_cstr(out, cap, pos, cb_label.UTF8String);
+        pos = qs_append_cstr(out, cap, pos, "\"");
+    }
+
+    NSError* err = b.error;
+    if (err != nil && pos + 1 < cap) {
+        const char* dom = (err.domain != nil) ? err.domain.UTF8String : "unknown";
+        const NSInteger code = err.code;
+        const bool is_mtl = (err.domain != nil && [err.domain isEqualToString:MTLCommandBufferErrorDomain]);
+        if (is_mtl) {
+            n = snprintf(out + pos, cap - pos, " domain=%s code=%ld(%s)",
+                         dom, (long)code, qs_mtl_cmdbuf_error_name(code));
+        } else {
+            n = snprintf(out + pos, cap - pos, " domain=%s code=%ld", dom, (long)code);
+        }
+        if (n > 0) pos = (pos + (size_t)n < cap) ? (pos + (size_t)n) : (cap - 1);
+
+        NSString* desc = err.localizedDescription;
+        if (desc != nil && desc.length > 0 && pos + 1 < cap) {
+            pos = qs_append_cstr(out, cap, pos, " msg=\"");
+            pos = qs_append_cstr(out, cap, pos, desc.UTF8String);
+            pos = qs_append_cstr(out, cap, pos, "\"");
+        }
+
+        if (@available(macOS 11.0, *)) {
+            NSDictionary* ui = err.userInfo;
+            id enc_info_obj = (ui != nil) ? ui[MTLCommandBufferEncoderInfoErrorKey] : nil;
+            if ([enc_info_obj isKindOfClass:[NSArray class]]) {
+                NSArray<id<MTLCommandBufferEncoderInfo>>* infos = (NSArray<id<MTLCommandBufferEncoderInfo>>*)enc_info_obj;
+                if (infos.count > 0 && pos + 1 < cap) {
+                    pos = qs_append_cstr(out, cap, pos, " encoders=[");
+                    NSUInteger count = 0;
+                    for (id<MTLCommandBufferEncoderInfo> info in infos) {
+                        if (count >= 8) {
+                            pos = qs_append_cstr(out, cap, pos, ",...");
+                            break;
+                        }
+                        if (count > 0) pos = qs_append_cstr(out, cap, pos, ",");
+                        const char* elab = (info.label != nil && info.label.length > 0)
+                            ? info.label.UTF8String : "<unlabeled>";
+                        pos = qs_append_cstr(out, cap, pos, elab);
+                        pos = qs_append_cstr(out, cap, pos, "(");
+                        pos = qs_append_cstr(out, cap, pos, qs_mtl_encoder_error_state_name((NSInteger)info.errorState));
+                        pos = qs_append_cstr(out, cap, pos, ")");
+                        NSArray<NSString*>* signs = info.debugSignposts;
+                        if (signs != nil && signs.count > 0) {
+                            pos = qs_append_cstr(out, cap, pos, "{");
+                            NSUInteger sc = 0;
+                            for (NSString* sp in signs) {
+                                if (sc >= 4) break;
+                                if (sc > 0) pos = qs_append_cstr(out, cap, pos, ";");
+                                pos = qs_append_cstr(out, cap, pos, sp.UTF8String);
+                                sc++;
+                            }
+                            pos = qs_append_cstr(out, cap, pos, "}");
+                        }
+                        count++;
+                    }
+                    pos = qs_append_cstr(out, cap, pos, "]");
+                }
+            }
+        }
+    }
+
+    if (@available(macOS 11.0, *)) {
+        id<MTLLogContainer> logs = b.logs;
+        if (logs != nil && pos + 1 < cap) {
+            NSUInteger count = 0;
+            for (id<MTLFunctionLog> log in logs) {
+                if (count == 0) {
+                    pos = qs_append_cstr(out, cap, pos, " logs=[");
+                } else if (count >= 8) {
+                    pos = qs_append_cstr(out, cap, pos, ",...");
+                    break;
+                } else {
+                    pos = qs_append_cstr(out, cap, pos, ",");
+                }
+                const char* elab = (log.encoderLabel != nil && log.encoderLabel.length > 0)
+                    ? log.encoderLabel.UTF8String : NULL;
+                id<MTLFunctionLogDebugLocation> loc = log.debugLocation;
+                NSString* fn_ns = (loc != nil && loc.functionName != nil)
+                    ? loc.functionName
+                    : (log.function != nil ? log.function.name : nil);
+                const char* fn = (fn_ns != nil && fn_ns.length > 0) ? fn_ns.UTF8String : NULL;
+                if (elab != NULL) {
+                    pos = qs_append_cstr(out, cap, pos, "enc=");
+                    pos = qs_append_cstr(out, cap, pos, elab);
+                    if (fn != NULL) pos = qs_append_cstr(out, cap, pos, " ");
+                }
+                if (fn != NULL) {
+                    pos = qs_append_cstr(out, cap, pos, "fn=");
+                    pos = qs_append_cstr(out, cap, pos, fn);
+                    if (loc != nil && loc.line > 0 && pos + 1 < cap) {
+                        n = snprintf(out + pos, cap - pos, ":%lu", (unsigned long)loc.line);
+                        if (n > 0) pos = (pos + (size_t)n < cap) ? (pos + (size_t)n) : (cap - 1);
+                    }
+                } else if (elab == NULL) {
+                    pos = qs_append_cstr(out, cap, pos, "<log>");
+                }
+                count++;
+            }
+            if (count > 0) {
+                pos = qs_append_cstr(out, cap, pos, "]");
+            }
+        }
+    }
+}
+
+static void qs_record_cmdbuf_failure(id<MTLCommandBuffer> b, const char* site) {
+    char buf[1024];
+    qs_format_cmdbuf_failure(b, site, buf, sizeof(buf));
+    snprintf(g_qs_err, sizeof(g_qs_err), "%s", buf);
+    const uint64_t gen = atomic_fetch_add_explicit(&g_qs_err_gen_global, 1ULL, memory_order_relaxed) + 1ULL;
+    g_qs_err_gen_local = gen;
+    pthread_mutex_lock(&g_qs_cmdbuf_err_mu);
+    snprintf(g_qs_cmdbuf_err, sizeof(g_qs_cmdbuf_err), "%s", buf);
+    g_qs_cmdbuf_err_gen = gen;
+    pthread_mutex_unlock(&g_qs_cmdbuf_err_mu);
 }
 
 static MTLDataType fn_constant_type(uint8_t kind) {
@@ -185,7 +378,14 @@ static void* qs_make_pipeline(
 #pragma GCC poison newFunctionWithName newFunctionWithDescriptor newComputePipelineStateWithDescriptor newComputePipelineStateWithFunction
 
 QS_HIDDEN const char* qs_metal_last_error(void) {
-    return g_qs_err;
+    pthread_mutex_lock(&g_qs_cmdbuf_err_mu);
+    const uint64_t cb_gen = g_qs_cmdbuf_err_gen;
+    const bool use_cb = (cb_gen > g_qs_err_gen_local) && (g_qs_cmdbuf_err[0] != '\0');
+    if (use_cb) {
+        snprintf(g_qs_err_snap, sizeof(g_qs_err_snap), "%s", g_qs_cmdbuf_err);
+    }
+    pthread_mutex_unlock(&g_qs_cmdbuf_err_mu);
+    return use_cb ? g_qs_err_snap : g_qs_err;
 }
 
 QS_HIDDEN void* qs_device_default(void) {
@@ -721,7 +921,10 @@ QS_HIDDEN int qs_buffer_copy_to_host(void* queue, void* buf, void* dst, size_t l
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) return -1;
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            qs_record_cmdbuf_failure(cb, "Metal blit command buffer failed");
+            return -1;
+        }
         void* stg_ptr = [staging contents];
         if (stg_ptr == NULL) return -1;
         memcpy(dst, stg_ptr, len);
@@ -1666,7 +1869,7 @@ QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, 
             @autoreleasepool {
                 int status = qs_metal_map_cmdbuf_status((int)done_cb.status);
                 if (status != 0) {
-                    set_err_ns("Metal command buffer failed", done_cb.error);
+                    qs_record_cmdbuf_failure(done_cb, "Metal command buffer failed");
                 }
                 fn(ctx, status);
             }
@@ -1728,7 +1931,7 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s
         if (out_gpu_start_s != NULL) *out_gpu_start_s = b.GPUStartTime;
         if (out_gpu_end_s != NULL) *out_gpu_end_s = b.GPUEndTime;
         if (b.status != MTLCommandBufferStatusCompleted) {
-            set_err_ns("Metal command buffer failed", b.error);
+            qs_record_cmdbuf_failure(b, "Metal command buffer failed");
             rc = -1;
         }
     }

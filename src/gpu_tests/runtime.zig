@@ -2304,3 +2304,132 @@ test "gpu: #1244 a wait polls for its bound, then blocks" {
     try std.testing.expect(spun > 10 * ms);
     try std.testing.expect(spun < 150 * ms);
 }
+
+test "gpu: #1309 failed command buffer reports Metal status, NSError domain/code/msg, and leaves process usable" {
+    const Capture = struct {
+        buf: [1024]u8 = @splat(0),
+        len: usize = 0,
+        calls: usize = 0,
+
+        fn onErr(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            const s = std.mem.span(msg);
+            if (self.calls == 0) {
+                const n = @min(s.len, self.buf.len);
+                @memcpy(self.buf[0..n], s[0..n]);
+                self.len = n;
+            }
+            self.calls += 1;
+        }
+    };
+
+    const ok_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_1309_ok_k(
+        \\    device uint* out [[buffer(0)]],
+        \\    uint gid [[thread_position_in_grid]]) {
+        \\    if (gid == 0u) out[0] = 0xCAFEBABEu;
+        \\}
+    ;
+
+    // 1. Direct Context / CommandBuffer path: an unsignaled MTLSharedEvent wait times out in Metal
+    //    (deterministic MTLCommandBufferStatusError / MTLCommandBufferErrorTimeout on Apple Silicon
+    //    and Paravirtual GPUs without UB or GPU hang), surfacing status, domain, code, and msg.
+    {
+        var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer ctx.deinit();
+
+        const pso_ok = try ctx.pipelines.getOrCompile(ctx.dev, ok_msl, "qs_1309_ok_k", .precise);
+        var out_buf = try ctx.allocBuffer(256);
+        defer out_buf.deinit();
+        const out_u32 = out_buf.sliceAs(u32, 4).?;
+        @memset(out_u32[0..4], 0);
+
+        const tt = qs.op_contract.mintTestTicket();
+        var never_ev = try ctx.dev.createSharedEvent();
+        defer never_ev.deinit();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            cb.wait_spin_ns = 0;
+            try cb.waitSharedEvent(never_ev, 1);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(tt, pso_ok);
+            try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+            try enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            enc.end();
+            try std.testing.expectError(error.CommandBufferExecutionFailed, cb.commitAndWait());
+        }
+
+        const detail = qs.lastError();
+        try std.testing.expect(std.mem.indexOf(u8, detail, "status=5(Error)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, "domain=MTLCommandBufferErrorDomain") != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, "code=2(Timeout)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, "msg=\"") != null);
+
+        // Process & same Context remain usable immediately after a terminal GPU fault.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(tt, pso_ok);
+            try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+            try enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
+    }
+
+    // 2. MLX path: real failing Metal command buffer inside mlx_array_eval propagates Metal cause
+    //    into mlx's error handler & latched error text, and leaves the MLX runtime usable.
+    {
+        const m = qs.mlx;
+        var cap: Capture = .{};
+        m.mlx_set_error_handler(&Capture.onErr, &cap, null);
+        defer m.mlx_set_error_handler(null, null, null);
+        m.dropLatchedErrorUnless(false);
+
+        const s = m.mlx_default_gpu_stream_new();
+        defer _ = m.mlx_stream_free(s);
+        // Ensure any prior eager work is flushed before arming the next CB wait event.
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+
+        var never_ev = try m.createSharedEventForTest();
+        defer never_ev.deinit();
+        m.armNextEagerWaitEventForTest(never_ev, 1);
+        defer m.armNextEagerWaitEventForTest(null, 0);
+
+        const a = m.mlx_array_new_float(3.0);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_float(4.0);
+        defer _ = m.mlx_array_free(b);
+        var fail_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fail_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&fail_out, a, b, s));
+        try std.testing.expect(m.mlx_array_eval(fail_out) != 0);
+
+        try std.testing.expect(cap.calls >= 1);
+        const err_msg = cap.buf[0..cap.len];
+        try std.testing.expect(std.mem.indexOf(u8, err_msg, "CommandBufferExecutionFailed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_msg, "status=5(Error)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_msg, "domain=MTLCommandBufferErrorDomain") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_msg, "code=2(Timeout)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_msg, "msg=\"") != null);
+
+        var latched_buf: [1024]u8 = undefined;
+        const latched = m.takeError(&latched_buf) orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.indexOf(u8, latched, "status=5(Error)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, latched, "code=2(Timeout)") != null);
+
+        // MLX runtime stays usable immediately after the failed command buffer.
+        var ok_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ok_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&ok_out, a, b, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ok_out));
+        var val: f32 = 0.0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&val, ok_out));
+        try std.testing.expectEqual(@as(f32, 7.0), val);
+    }
+}

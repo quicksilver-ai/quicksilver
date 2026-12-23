@@ -243,6 +243,7 @@ const verify_c_impl = struct {
         if (comptime !is_macos) return Error.UnsupportedOperation;
         if (dst.len == 0) return;
         if (C.call(.qs_buffer_copy_to_host, .{ queue, buf, dst.ptr, dst.len }) != 0) {
+            logCmdBufFailure("metal.copyBufferToHostForVerify");
             return Error.CommandBufferExecutionFailed;
         }
     }
@@ -1020,15 +1021,30 @@ fn cmdCommitAsync(cmd: *anyopaque) Error!void {
     if (C.call(.qs_cmdbuf_commit, .{ cmd }) != 0) return Error.CommandBufferCommitFailed;
 }
 
+fn logCmdBufFailure(site: []const u8) void {
+    const detail = lastError();
+    if (detail.len > 0) {
+        std.log.warn("quicksilver: {s}: {s}", .{ site, detail });
+    } else {
+        std.log.warn("quicksilver: {s}: CommandBufferExecutionFailed", .{site});
+    }
+}
+
 fn cmdWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) {
+        logCmdBufFailure("metal.cmdWait");
+        return Error.CommandBufferExecutionFailed;
+    }
     return t;
 }
 
 fn cmdCommitAndWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) {
+        logCmdBufFailure("metal.cmdCommitAndWait");
+        return Error.CommandBufferExecutionFailed;
+    }
     return t;
 }
 
