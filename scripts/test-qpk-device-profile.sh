@@ -13,7 +13,7 @@ fi
 qd=$repo/packages/quickdevice
 fixtures=$qd/src/fixtures
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 if [[ -n ${QUICKDEVICE:-} ]]; then
   quickdevice_bin=$QUICKDEVICE
 elif [[ -x $repo/zig-out/bin/quickdevice ]]; then

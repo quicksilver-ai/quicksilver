@@ -7,7 +7,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+trap 'chmod -R u+rwx "$root" 2>/dev/null || true; rm -rf "$root"' EXIT
 cd "$root"
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0="url.file://$root/.insteadOf"
@@ -68,8 +68,8 @@ YAML
 "$qpk" lock
 cp quickpack.lock fresh.lock
 
-# Rewrite the complete v4 lock into a genuine legacy v1 lock: version 1 header,
-# no resolution digest, no v3/v4 fields, legacy required_by and v1 sha256.
+# Rewrite the complete v5 lock into a genuine legacy v1 lock: version 1 header,
+# no resolution digest, no v3/v4/v5 fields, legacy required_by and v1 sha256.
 qs_run_python_block python3 - <<'PY'
 import pathlib, re
 path = pathlib.Path("quickpack.lock")
@@ -78,7 +78,7 @@ m = re.search(r'^    packages:\n((?:      .*\n)+)', text, flags=re.M)
 assert m, text
 pkgs = "\n".join(line[4:] for line in m.group(1).splitlines()) + "\n"
 pkgs = re.sub(
-    r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\n",
+    r"^    (?:base_identity_sha256|source_sha256): .*\n",
     "",
     pkgs,
     flags=re.M,
@@ -90,7 +90,7 @@ pkgs = re.sub(
     flags=re.M,
 )
 pkgs, n_sha = re.subn(
-    r'^    sha256: "?sha256-tree-v2:([0-9a-f]{64})"?$',
+    r'^    prepared_sha256: "?sha256-tree-v2:([0-9a-f]{64})"?$',
     r"    sha256: \1",
     pkgs,
     flags=re.M,
@@ -144,10 +144,9 @@ newer_commit=$(git -C ../pin.git rev-parse v1.1.0)
     cat migrate.log >&2
     exit 1
 }
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 grep -Eq '^    resolution: "[0-9a-f]{64}"$' quickpack.lock
 grep -Eq '^        base_identity_sha256: "?qpk-base-inputs-v1:[0-9a-f]{64}"?$' quickpack.lock
-grep -Eq '^        sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
 grep -Eq '^        source_sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
 grep -Eq '^        prepared_sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
 grep -q '^        edges:$' quickpack.lock
@@ -201,13 +200,13 @@ for cmd_args in "install" "install --frozen" "install --offline" "verify" "remov
 done
 rm lock-inode
 "$qpk" lock >migrate-v2.log 2>&1 || { cat migrate-v2.log >&2; exit 1; }
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 grep -Fq "commit: $pin_commit" quickpack.lock
 "$qpk" install --frozen --offline
 "$qpk" verify > /dev/null 2>&1
 
 # Legacy v3 lockfile: install, --frozen, --offline, add, remove, verify all fail closed
-# with LegacyLockfile + hint `qpk lock`, while `qpk lock` migrates v3 -> v4 and preserves
+# with LegacyLockfile + hint `qpk lock`, while `qpk lock` migrates v3 -> v5 and preserves
 # the v3 commit pin (`$pin_commit` instead of `$newer_commit`).
 qs_run_python_block python3 - <<'PY'
 import pathlib, re
@@ -215,6 +214,7 @@ text = pathlib.Path("quickpack.lock").read_text("ascii")
 m = re.search(r'^    packages:\n((?:      .*\n)+)', text, flags=re.M)
 assert m, text
 pkgs = "\n".join(line[4:] for line in m.group(1).splitlines()) + "\n"
+pkgs = re.sub(r'^    prepared_sha256:', '    sha256:', pkgs, flags=re.M)
 pathlib.Path("quickpack.lock").write_text(
     'version: 3\nresolution: "0000000000000000000000000000000000000000000000000000000000000000"\npackages:\n' + pkgs,
     "ascii",
@@ -233,7 +233,7 @@ for cmd_args in "install" "install --frozen" "install --offline" "verify" "remov
 done
 rm lock-inode
 "$qpk" lock >migrate-v3.log 2>&1 || { cat migrate-v3.log >&2; exit 1; }
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 grep -Fq "commit: $pin_commit" quickpack.lock
 "$qpk" install --frozen --offline
 "$qpk" verify > /dev/null 2>&1
@@ -265,7 +265,7 @@ libs:
     path: two
 YAML
 "$qpk" install one
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 grep -q '^    resolution: null$' quickpack.lock
 if grep -Eq '^    resolution: "[0-9a-f]{64}"$' quickpack.lock || grep -q '^version: 1$' quickpack.lock || grep -q '^version: 2$' quickpack.lock || grep -q '^version: 3$' quickpack.lock; then
     echo "partial install did not emit a partial v4 lock" >&2
@@ -285,7 +285,7 @@ for mode in --frozen --offline; do
     cmp partial.lock quickpack.lock
 done
 "$qpk" install
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 grep -Eq '^    resolution: "[0-9a-f]{64}"$' quickpack.lock
 "$qpk" install --frozen --offline
 "$qpk" verify > /dev/null 2>&1

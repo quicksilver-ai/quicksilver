@@ -7,7 +7,7 @@ source "$repo/scripts/ci/test-lib.sh"
 qpk=$repo/zig-out/bin/qpk
 [[ -x $qpk ]] || { echo "Missing executable $qpk" >&2; exit 1; }
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 mkdir "$work/logs"
 logs=$work/logs
 cd "$work"
@@ -208,12 +208,13 @@ print("qpk-base-inputs-v1:" + h.hexdigest())
 PY
 )
 cat > quickpack.lock <<YAML
-version: 4
+version: 5
 sections:
   metal/macos/arm64:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "${RES_SHA}"
     packages:
       gpl:
@@ -223,7 +224,7 @@ sections:
         base_identity_sha256: "${GPL_BASE_ID}"
         commit: ${GPL_SHA}
         install_path: .quickpack/libs/gpl
-        sha256: ${TREE_SHA}
+        prepared_sha256: ${TREE_SHA}
         edges:
           - from: "root:locked-app"
             want: "rev:${GPL_SHA}"

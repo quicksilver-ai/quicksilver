@@ -189,7 +189,8 @@ pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: ?qs.ArenaMark,
-    cmd: qs.CommandBuffer,
+    /// Owned command buffer (private to `src/llm.zig`, enforced by `zigcheck` `KV-1`).
+    step_cmd: qs.CommandBuffer,
     enc: qs.Encoder,
     /// The process default order (`QUICKSILVER_MATH_ORDER` / `qs_ext_set_math_order`), read once
     /// here; every op of the step uses it.
@@ -197,7 +198,7 @@ pub const Step = struct {
     fusion_enabled: bool,
     pending: PendingOp,
     stats: FusionStats,
-    kv_lease: ?StepKvLease = null,
+    step_kv_lease: ?StepKvLease = null,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         return beginWithWait(ctx, scratch, null, 0);
@@ -224,13 +225,13 @@ pub const Step = struct {
             .ctx = ctx,
             .scratch = scratch,
             .mark = scratch.mark(),
-            .cmd = cmd,
+            .step_cmd = cmd,
             .enc = try cmd.beginCompute(),
             .order = ctx.dev.defaultOrder(),
             .fusion_enabled = false,
             .pending = .none,
             .stats = FusionStats.empty,
-            .kv_lease = null,
+            .step_kv_lease = null,
         };
     }
 
@@ -248,7 +249,7 @@ pub const Step = struct {
 
     /// Read-only lifecycle phase of this step's underlying command buffer.
     pub fn phase(self: *const Step) ?qs.encoder.Phase {
-        return self.cmd.phase();
+        return self.step_cmd.phase();
     }
 
     /// Bind a KV execution lease to this `Step` through `pool` (`#225` Lane A).
@@ -264,8 +265,8 @@ pub const Step = struct {
         items: []const kv.BindItem,
         opts: kv.BindOptions,
     ) (Error || kv.Error)!kv.KvLease {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
-        if (self.kv_lease != null) return kv.Error.ActiveLease;
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (self.step_kv_lease != null) return kv.Error.ActiveLease;
         if (pool.closed) return kv.Error.InvalidState;
         if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
 
@@ -282,7 +283,7 @@ pub const Step = struct {
             break :blk .{ .token = token, .view = lv, .tables = tables };
         };
 
-        self.kv_lease = .{
+        self.step_kv_lease = .{
             .pool = pool,
             .ledger = pool.ledger,
             .token = p1.token,
@@ -298,24 +299,24 @@ pub const Step = struct {
 
     /// Borrow read-only dispatch tables for this step's currently active KV lease, if any.
     pub fn kvLeaseView(self: *const Step) ?kv.LeaseView {
-        const kl = self.kv_lease orelse return null;
+        const kl = self.step_kv_lease orelse return null;
         return kl.ledger.leaseView(kl.token.id);
     }
 
     /// True while this step holds an uncompleted KV lease token.
     pub fn hasKvLease(self: *const Step) bool {
-        return self.kv_lease != null;
+        return self.step_kv_lease != null;
     }
 
     fn activeKvLease(self: *const Step, lease: kv.KvLease) Error!*const StepKvLease {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
-        const kl = &(self.kv_lease orelse return error.InvalidShape);
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        const kl = &(self.step_kv_lease orelse return error.InvalidShape);
         if (kl.token.id != lease.id or kl.pool != lease.pool) return error.InvalidShape;
         return kl;
     }
 
     fn completeKvLease(self: *Step, wait_res: ?(Error!qs.GpuTiming)) kv.Error!void {
-        const kl = self.kv_lease orelse return;
+        const kl = self.step_kv_lease orelse return;
         const res: kv.Error!void = if (wait_res) |wr| blk: {
             if (wr) |_| {
                 break :blk kl.ledger.complete(kl.token, .ok);
@@ -328,14 +329,14 @@ pub const Step = struct {
             }
         } else kl.ledger.complete(kl.token, .cancelled);
         try res;
-        self.kv_lease.?.tables.deinit();
-        self.kv_lease = null;
+        self.step_kv_lease.?.tables.deinit();
+        self.step_kv_lease = null;
     }
 
     fn abortRecording(self: *Step) void {
         self.pending = .none;
         self.enc.end();
-        self.cmd.release();
+        self.step_cmd.release();
         self.completeKvLease(null) catch |err| {
             if (std.debug.runtime_safety) {
                 std.debug.panic("llm.Step.abortRecording: KV lease cancel failed ({s})", .{@errorName(err)});
@@ -358,22 +359,22 @@ pub const Step = struct {
 
     /// Submit once. This step remains the owner of the completion handle.
     pub fn submit(self: *Step) Error!void {
-        if (self.cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
+        if (self.step_cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
         try self.flushPending();
         self.enc.end();
-        try self.cmd.commitAsync();
+        try self.step_cmd.commitAsync();
     }
 
     /// True if this step's underlying command buffer currently holds `h` (used by
     /// `DoubleBufferedScheduler` K20 cross-slot arena guard without exposing `Step.cmd`).
     pub fn hasHold(self: *const Step, h: *qs.Hold) bool {
-        return self.cmd.hasHold(h);
+        return self.step_cmd.hasHold(h);
     }
 
     /// Pre-check owner-thread affinity for any bound KV lease before `DoubleBufferedScheduler`
     /// pops an in-flight slot to wait on it.
     pub fn checkWaitOwner(self: *const Step) Error!void {
-        if (self.kv_lease) |kl| {
+        if (self.step_kv_lease) |kl| {
             kl.ledger.checkOwnerThread() catch return error.Busy;
         }
     }
@@ -384,16 +385,16 @@ pub const Step = struct {
     /// clears `mark = null` on the returned in-flight `Step` because `DoubleBufferedScheduler`
     /// owns its ping-pong arena's reset cadence on the next `beginRound()`.
     pub fn submitAndTakeForScheduler(self: *Step, signal_ev: ?qs.Event, signal_val: u64) Error!Step {
-        if (self.cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
+        if (self.step_cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
         try self.flushPending();
         self.enc.end();
         if (signal_ev) |ev| {
-            self.cmd.signalSharedEvent(ev, signal_val) catch |e| {
+            self.step_cmd.signalSharedEvent(ev, signal_val) catch |e| {
                 self.abortRecording();
                 return e;
             };
         }
-        self.cmd.commitAsync() catch |e| {
+        self.step_cmd.commitAsync() catch |e| {
             self.abortRecording();
             return e;
         };
@@ -401,26 +402,26 @@ pub const Step = struct {
             .ctx = self.ctx,
             .scratch = self.scratch,
             .mark = null,
-            .cmd = self.cmd.take(),
+            .step_cmd = self.step_cmd.take(),
             .enc = self.enc,
             .order = self.order,
             .fusion_enabled = self.fusion_enabled,
             .pending = .none,
             .stats = self.stats,
-            .kv_lease = self.kv_lease,
+            .step_kv_lease = self.step_kv_lease,
         };
         self.mark = null;
         self.pending = .none;
-        self.kv_lease = null;
+        self.step_kv_lease = null;
         return moved;
     }
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {
-        if (self.cmd.phase() != .committed) return error.CommandBufferExecutionFailed;
-        if (self.kv_lease) |kl| {
+        if (self.step_cmd.phase() != .committed) return error.CommandBufferExecutionFailed;
+        if (self.step_kv_lease) |kl| {
             kl.ledger.checkOwnerThread() catch return error.Busy;
         }
-        const wait_res = self.cmd.wait();
+        const wait_res = self.step_cmd.wait();
         self.completeKvLease(wait_res) catch |err| switch (err) {
             error.WrongThread => return error.Busy,
             else => {
@@ -435,17 +436,17 @@ pub const Step = struct {
     /// Checked teardown: drains any submitted command buffer, ends/releases the step's
     /// encoder and command buffer, completes any held KV lease on the owner thread, and
     /// restores the scratch arena mark. Returns `Error.Busy` (preserving `self.mark` and
-    /// `self.kv_lease`) if called off the ledger's owner thread or if another uncommitted
+    /// `self.step_kv_lease`) if called off the ledger's owner thread or if another uncommitted
     /// command buffer still holds `scratch`.
     pub fn finish(self: *Step) Error!void {
-        if (self.kv_lease) |kl| {
+        if (self.step_kv_lease) |kl| {
             kl.ledger.checkOwnerThread() catch return error.Busy;
         }
         self.pending = .none;
-        const was_committed = (self.cmd.phase() == .committed);
-        const wait_res: ?(Error!qs.GpuTiming) = if (was_committed) self.cmd.wait() else null;
+        const was_committed = (self.step_cmd.phase() == .committed);
+        const wait_res: ?(Error!qs.GpuTiming) = if (was_committed) self.step_cmd.wait() else null;
         self.enc.end();
-        self.cmd.release();
+        self.step_cmd.release();
         self.completeKvLease(wait_res) catch |err| switch (err) {
             error.WrongThread => return error.Busy,
             else => {
@@ -477,21 +478,21 @@ pub const Step = struct {
     }
 
     fn check(self: *Step, op: Op, x: Tensor) Error!void {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
         try dense(x);
         if (firstUnsupported(self.ctx.dev.vt.kind, self.order, &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
     }
 
     /// Zero-copy strided view of a tensor recorded in this step (no device work).
     pub fn view(self: *Step, t: Tensor, dims: []const i32) Error!Tensor {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
         try self.flushPending();
         return viewTensor(t, dims);
     }
 
     /// Zero-copy leading-dimension slice recorded in this step (no device work).
     pub fn slice(self: *Step, t: Tensor, start: usize, count: usize) Error!Tensor {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
         try self.flushPending();
         return sliceTensor(t, start, count);
     }

@@ -7839,18 +7839,22 @@ test "llm preflight: frozen KernelRegistry and DeviceProfile drive Metal, CUDA, 
             .{ .layer = 2, .op = .grouped_linear, .weight_format = .bf16_nt },
         }),
     );
-    // #409 step 1: paged launchers are test-only until a Ledger GPU pool backs them,
-    // so Metal preflight must refuse .paged_kv on .attention and .append_kv.
+    // #225 Lane A: Ledger-backed KvPool + Step paged KV is live on Metal,
+    // so Metal preflight accepts .paged_kv on .attention and .append_kv.
     for ([_]qs.MathOrder{ .mlx, .fast_lossless }) |ord| {
         for ([_]llm.Op{ .attention, .append_kv }) |kv_op| {
-            const paged_err = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, ord, &.{
-                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
-            })) orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, paged_err.reason);
-            const direct_err = llm.preflight(.metal, ord, &.{
-                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
-            }) orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, direct_err.reason);
+            try std.testing.expectEqual(
+                @as(?llm.PreflightError, null),
+                try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, ord, &.{
+                    .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+                }),
+            );
+            try std.testing.expectEqual(
+                @as(?llm.PreflightError, null),
+                llm.preflight(.metal, ord, &.{
+                    .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+                }),
+            );
         }
     }
     const metal_dt = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
@@ -8239,7 +8243,6 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     var total: usize = 0;
     var diff_a_count: usize = 0;
     var diff_b_count: usize = 0;
-    var diff_c_count: usize = 0;
     var newly_accepted: usize = 0;
     var unexpected_diff: usize = 0;
 
@@ -8294,20 +8297,6 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
                                 continue;
                             }
 
-                            // Diff (c): #409 step 1 dropped .paged_kv from built-in Metal .attention/.append_kv
-                            // because the raw paged launchers are test-only until a Ledger GPU pool backs them.
-                            const is_diff_c = be == .metal and
-                                (op == .attention or op == .append_kv) and
-                                dt == .bfloat16 and
-                                wf == null and
-                                sm == .paged_kv and
-                                old_r == null and
-                                new_r == .unsupported_state_mode;
-                            if (is_diff_c) {
-                                diff_c_count += 1;
-                                continue;
-                            }
-
                             unexpected_diff += 1;
                         }
                     }
@@ -8323,8 +8312,6 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     try std.testing.expectEqual(@as(usize, 6), diff_a_count);
     // Diff (b): 11 unimplemented CUDA ops * 12 dtypes * 4 weight_formats * 4 state_modes = 2112 tuples.
     try std.testing.expectEqual(@as(usize, 2112), diff_b_count);
-    // Diff (c): 2 Metal KV ops (.attention, .append_kv) * 2 math orders * 1 dtype (bf16) * 1 wf (null) * 1 sm (.paged_kv) = 4 tuples.
-    try std.testing.expectEqual(@as(usize, 4), diff_c_count);
 }
 
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
@@ -8403,22 +8390,24 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .attention => {
-                        // Two public launchers on Metal (#409 step 1 moved pagedGqaAttentionForTest to test-only):
-                        // 1. Migrated dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
-                        // 2. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
+                        // Public Metal attention paths (#225 Lane A):
+                        // 1. Dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
+                        // 2. Named unmigrated launcher exception: `ops.sdpa` (bfloat16).
+                        // 3. Ledger-backed paged GQA attention via `qs.kv.KvPool` + `Step.pagedAttention` (`src/kv/kernels.zig`).
                         try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
-                        // State modes: dense/contiguous KV only; paged_kv (test-only) and recurrent are forbidden.
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
+                        // State modes: dense, contiguous KV, and Ledger-backed paged KV; recurrent is forbidden.
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .append_kv => {
-                        // One public launcher on Metal (#409 step 1 moved ropePagedKvAppendForTest to test-only):
-                        // Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
+                        // Public Metal KV append paths (#225 Lane A):
+                        // 1. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
+                        // 2. Ledger-backed paged KV append via `qs.kv.KvPool` + `Step.{pagedAppend,ropePagedAppend}` (`src/kv/kernels.zig`).
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
                         try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .top_k => {
@@ -13716,6 +13705,81 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         var c_f32 = base;
         c_f32.dtype = .float32;
         try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
+    }
+
+    // MXFP8 (8-bit, group_size=32, bf16): NAX bm=32/64, non-NAX bm=16, qmv fast/slow, and fallbacks (#1337).
+    {
+        const mxfp_base: sr.GatherQmmCall = .{
+            .mode = .mxfp8,
+            .dtype = .bfloat16,
+            .bits = 8,
+            .group_size = 32,
+            .transpose = true,
+            .m = 1,
+            .b = 340,
+            .e = 8,
+            .n = 128,
+            .k = 256,
+            .sorted_indices = true,
+            .has_lhs_indices = false,
+            .has_rhs_indices = true,
+            .supports_nax = true,
+        };
+        const p32 = sr.routeGatherQmm(mxfp_base).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, p32.mode);
+        try std.testing.expect(p32.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized_nax, p32.unit);
+        try std.testing.expectEqual(.metal4_0, qs.metal_units.get(p32.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 32), p32.bm);
+        try std.testing.expect(p32.align_n);
+        try std.testing.expect(p32.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_32_bn_64", p32.kernel_name.slice());
+
+        var mxfp64 = mxfp_base;
+        mxfp64.b = 560;
+        mxfp64.n = 1024;
+        const p64 = sr.routeGatherQmm(mxfp64).rhs;
+        try std.testing.expectEqual(@as(i32, 64), p64.bm);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
+
+        var mxfp_nonax = mxfp_base;
+        mxfp_nonax.supports_nax = false;
+        mxfp_nonax.n = 80;
+        mxfp_nonax.k = 96;
+        const pn = sr.routeGatherQmm(mxfp_nonax).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pn.mode);
+        try std.testing.expect(!pn.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pn.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pn.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 16), pn.bm);
+        try std.testing.expectEqual(@as(i32, 32), pn.bn);
+        try std.testing.expectEqual(@as(i32, 32), pn.bk);
+        try std.testing.expect(!pn.align_n);
+        try std.testing.expect(pn.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_bfloat16_t_gs_32_b_8_hgs_0_t_1", pn.kernel_name.slice());
+
+        var mxfp_qmv_fast = mxfp_base;
+        mxfp_qmv_fast.sorted_indices = false;
+        const pqf = sr.routeGatherQmm(mxfp_qmv_fast).qmv;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pqf.mode);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pqf.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pqf.unit).metal_std);
+        try std.testing.expect(pqf.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_fast_bfloat16_t_gs_32_b_8_hgs_0", pqf.kernel_name.slice());
+
+        var mxfp_qmv_slow = mxfp_qmv_fast;
+        mxfp_qmv_slow.k = 128; // K % 256 != 0 -> slow gather_qmv
+        const pqs = sr.routeGatherQmm(mxfp_qmv_slow).qmv;
+        try std.testing.expect(!pqs.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_bfloat16_t_gs_32_b_8_hgs_0", pqs.kernel_name.slice());
+
+        var mxfp_bad_gs = mxfp_base;
+        mxfp_bad_gs.group_size = 64;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_gs) == .legacy_fallback);
+
+        var mxfp_bad_bits = mxfp_base;
+        mxfp_bad_bits.bits = 4;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_bits) == .legacy_fallback);
     }
 }
 

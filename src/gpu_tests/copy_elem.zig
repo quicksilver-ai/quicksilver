@@ -475,7 +475,7 @@ test "gpu: #667 qs_ops_copy cast all 7 dtype pairs bit-exact + guard tail" {
     const i32_as_u32: [u32_vals.len]i32 = @bitCast(u32_vals);
     const i32_f32_vals = [_]i32{ -16_777_219, -16_777_217, -16_777_216, -42, -1, 0, 1, 42, 16_777_216, 16_777_217, 16_777_219, 2_147_483_520 };
     const f32_i32_vals = [_]f32{ -123.75, -1.9, -0.5, -0.0, 0.0, 0.9, 1.01171875, 1.1, 42.75, 1_000_000.0 };
-    const i32_bf_vals = [_]i32{ -1024, -259, -257, -256, -13, -1, 0, 1, 13, 255, 256, 257, 258, 259, 511, 1024, 65536, 16_777_215 };
+    const i32_bf_vals = [_]i32{ -1_077_936_129, -1024, -259, -257, -256, -13, -1, 0, 1, 13, 255, 256, 257, 258, 259, 511, 1024, 65536, 16_777_215, 1_077_936_129 };
     const bf_i32_floats = [_]f32{ -128.0, -3.5, -0.5, -0.0, 0.0, 0.75, 1.5, 42.0, 1024.0 };
     var bf_i32_bits: [bf_i32_floats.len]u16 = undefined;
     for (bf_i32_floats, 0..) |fv, i| bf_i32_bits[i] = qs.f32ToBf16(fv);
@@ -537,7 +537,24 @@ test "gpu: #667 qs_ops_copy cast all 7 dtype pairs bit-exact + guard tail" {
     try bf16_from_f32.expectEqual(u16, &want_bf_f32);
 
     var want_bf_i32: [i32_bf_vals.len]u16 = undefined;
-    for (i32_bf_vals, 0..) |iv, i| want_bf_i32[i] = qs.f32ToBf16(@floatFromInt(iv));
+    for (i32_bf_vals, 0..) |iv, i| {
+        // Direct single-rounding IEEE-754 RNE i32 -> bf16 (via exact f64 significand; no f32 double rounding).
+        if (iv == 0) {
+            want_bf_i32[i] = 0;
+        } else {
+            const d64: f64 = @floatFromInt(iv);
+            const u64_bits: u64 = @bitCast(d64);
+            const sign: u16 = @intCast((u64_bits >> 63) & 1);
+            const exp64: i32 = @intCast((u64_bits >> 52) & 0x7ff);
+            const frac52: u64 = u64_bits & ((@as(u64, 1) << 52) - 1);
+            const exp_bf: u16 = @intCast(exp64 - 1023 + 127);
+            const top7: u16 = @intCast(frac52 >> 45);
+            const round_bit: u64 = (frac52 >> 44) & 1;
+            const sticky: u64 = frac52 & ((@as(u64, 1) << 44) - 1);
+            const inc: u16 = if (round_bit != 0 and (sticky != 0 or (top7 & 1) != 0)) 1 else 0;
+            want_bf_i32[i] = (sign << 15) | ((exp_bf << 7) + top7 + inc);
+        }
+    }
     try bf16_from_i32.expectEqual(u16, &want_bf_i32);
 
     var want_i32_bf: [bf_i32_floats.len]i32 = undefined;
