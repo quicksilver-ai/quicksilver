@@ -81,6 +81,19 @@ FORMS = {
     'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
     'cumprod_refusals': (1, (3, 3), None),
     'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
+    'f64_binary': (2, (2, 2), tuple(range(7))), 'f64_binary_bcast': (2, (2, 2), None),
+    'f64_binary_mixed': (2, (2, 2), (0, 1)), 'f64_binary_special': (0, (1, 1), (0, 1, 2)),
+    'f64_negative': (1, (2, 2), None), 'f64_linspace': (0, (1, 1), (0, 1, 2)),
+    'f64_zeros_like': (1, (2, 2), (0, 1, 2, 3)), 'f64_astype_from': (1, (2, 2), 'dtype'),
+    'f64_astype_to': (1, (2, 2), None), 'f64_gpu_to_f64': (1, (2, 2), None),
+    'f64_views': (2, (2, 2), tuple(range(20))), 'f64_scalars': (0, (0, 0), None),
+    'f64_load': (1, (2, 2), None),
+    'f64_gpu_refusals': (1, (2, 2), None), 'f64_device_refusals': (1, (2, 2), None),
+    'f64_full_pad': (1, (1, 1), (0, 1, 2)), 'f64_item_raw': (0, (0, 0), None),
+    'f64_meta': (1, (2, 2), None),
+    'f64_astype_oor': (0, (1, 1), 'dtype'), 'f64_astype_bf16_round': (0, (1, 1), None),
+    'f64_maxmin_tail': (0, (1, 1), (0, 1, 2, 3)),
+    'f64_power_layout': (2, (2, 3), tuple(range(7))), 'f64_tostring': (0, (0, 0), None),
     'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
@@ -190,7 +203,7 @@ FORMS.update({
     'ple_i64': (0, (1, 3), tuple(range(11))), 'argsort_ties': (1, (1, 1), None),
 })
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
-BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
+BUILT = [d for d in DTYPES if d != 'complex64']
 DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would read 023 as octal
 MAX_SEED, MAX_ELEMENTS = 2**31 - 1, 2**26
 
@@ -417,6 +430,116 @@ rows = load_table()
 ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
 load_host_dependent()
+
+
+def _mlx_zig_exported_bodies(mlx_zig_path=None):
+    src = (Path(mlx_zig_path) if mlx_zig_path is not None else (root/'src/mlx_compat/mlx.zig')).read_text()
+    ms = list(re.finditer(r'pub fn (mlx_\w+)\(', src))
+    bodies = {}
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(src)
+        bodies[m.group(1)] = src[m.start():end]
+    return bodies
+
+
+_VIEW_MARKERS = (
+    'makeViewBox', 'mlx_transpose_axes(', 'mlx_transpose(', 'mlx_reshape(',
+    'mlx_slice(', 'mlx_squeeze_axes(', 'mlx_expand_dims_axes(', 'mlx_broadcast_to(',
+    'mlx_as_strided(', 'mlx_flatten(', 'mlx_swapaxes(', 'mlx_moveaxis(', 'mlx_unflatten(',
+)
+_COMPUTE_MARKERS = (
+    'encode', 'ext.ops.', 'allocOutputBox', 'castBox', 'quantAdmit',
+    'mlx_sort_', 'mlx_concatenate_', 'mlx_sum_', 'mlx_mean_', 'mlx_logsumexp',
+    'mlx_cumprod_', 'mlx_softmax_', 'mlx_take_', 'mlx_gather', 'mlx_maximum',
+    'mlx_minimum', 'mlx_fast_', 'mlx_random_', 'mlx_matmul', 'mlx_addmm',
+    'mlx_topk', 'mlx_clip', 'mlx_median', 'mlx_repeat', 'mlx_tile',
+    'mlx_scatter', 'mlx_put_along', 'mlx_where', 'mlx_block_masked',
+    'mlx_quantized_matmul', 'mlx_dequantize', 'mlx_quantize', 'mlx_conv1d',
+    'mlx_segmented_mm', 'mlx_qqmm', 'mlx_cumsum', 'mlx_cummax', 'mlx_arg',
+    'LoadMapping',
+)
+
+
+def check_host_f64_ops(table_rows, tsv_path=None, mlx_zig_path=None, check_class_completeness=True):
+    """Cross-check `src/mlx_compat/host_f64_ops.tsv` against exports, view/meta/io classes, and `f64.*` parity rows."""
+    tsv_path = Path(tsv_path) if tsv_path is not None else (root/'src/mlx_compat/host_f64_ops.tsv')
+    if tsv_path.is_symlink() or not tsv_path.is_file():
+        sys.exit(f'{tsv_path}: must exist as a regular file')
+    raw = tsv_path.read_bytes()
+    if b'\r' in raw or not raw.endswith(b'\n'):
+        sys.exit(f'{tsv_path}: must use LF line endings and end with a newline')
+    data_lines = [l for l in raw.decode('utf-8').splitlines() if l and not l.startswith('#')]
+    if not data_lines or data_lines[0] != 'op\tcategory\tparity_gate':
+        sys.exit(f'{tsv_path}: header must be op\\tcategory\\tparity_gate')
+    internal_non_exports = {'mlx_pad_scalar', '_mlx_array_is_available', '_mlx_array_is_row_contiguous', 'mlx_array_data_raw'}
+    # Internal logicalBoxFromArr key -> public MLX-C export exercised by f64.* parity rows.
+    alias_to_export = {'mlx_pad_scalar': 'mlx_pad'}
+    seen = set()
+    categories = {}
+    f64_stream_ops = set()
+    required_f64_exports = set()
+    for line in data_lines[1:]:
+        cols = line.split('\t')
+        if len(cols) != 3 or any(not c for c in cols):
+            sys.exit(f'{tsv_path}: malformed row {line!r}')
+        op, cat, gate = cols
+        if op in seen:
+            sys.exit(f'{tsv_path}: duplicate op {op}')
+        seen.add(op)
+        categories[op] = cat
+        if op not in native and op not in internal_non_exports:
+            sys.exit(f'{tsv_path}: op {op} is not a native export in src/mlx_compat/exports.zig')
+        if gate not in {'host', 'f64', 'f64_stream'}:
+            sys.exit(f'{tsv_path}: unknown parity_gate {gate!r} for {op}')
+        if gate == 'host':
+            if op not in internal_non_exports:
+                sys.exit(f'{tsv_path}: exported op {op} cannot use parity_gate=host; require f64 or f64_stream parity row')
+            continue
+        mapped_op = alias_to_export.get(op, op)
+        required_f64_exports.add(mapped_op)
+        if gate == 'f64_stream':
+            f64_stream_ops.add(mapped_op)
+    if check_class_completeness:
+        bodies = _mlx_zig_exported_bodies(mlx_zig_path)
+        required_views = {
+            name for name in native
+            if any(k in bodies.get(name, '') for k in _VIEW_MARKERS)
+            and not any(k in bodies.get(name, '') for k in _COMPUTE_MARKERS)
+        }
+        required_meta_and_io = {
+            name for name in native
+            if name in {'mlx_array_dim', 'mlx_array_dtype', 'mlx_array_ndim', 'mlx_array_size',
+                        'mlx_array_itemsize', 'mlx_array_nbytes', 'mlx_array_shape',
+                        'mlx_array_strides', 'mlx_array_tostring', 'mlx_array_set_data', 'mlx_load'}
+            or name.startswith('mlx_array_item_')
+        }
+        missing_class = sorted((required_views | required_meta_and_io) - seen)
+        if missing_class:
+            sys.exit(f'{tsv_path}: view/meta/io ops missing from host_f64_ops.tsv: {missing_class}')
+        non_stream_views = sorted((required_views | {'mlx_load'}) - f64_stream_ops)
+        if non_stream_views:
+            sys.exit(f'{tsv_path}: view/io ops must use parity_gate=f64_stream: {non_stream_views}')
+        view_using_device_box = sorted(
+            name for name in required_views
+            if 'deviceBoxFromArr(' in bodies.get(name, '')
+        )
+        if view_using_device_box:
+            sys.exit(f'{tsv_path}: view ops must use logicalBoxFromArr, not deviceBoxFromArr: {view_using_device_box}')
+    f64_rows = [r for r in table_rows if r['id'].startswith('f64.')]
+    refusal_exports = set()
+    cpu_f64_exports = set()
+    for r in f64_rows:
+        if r['form'] == 'f64_gpu_refusals':
+            refusal_exports.update(r['exports'])
+        elif r['form'] != 'f64_device_refusals':
+            cpu_f64_exports.update(r['exports'])
+    missing_refusal = sorted(f64_stream_ops - refusal_exports)
+    if missing_refusal:
+        sys.exit(f'{tsv_path}: f64_stream ops missing from f64_gpu_refusals: {missing_refusal}')
+    covered_f64 = cpu_f64_exports | SCAFFOLD | {'mlx_array_data_float64'}
+    missing_cpu = sorted(required_f64_exports - covered_f64)
+    if missing_cpu:
+        sys.exit(f'{tsv_path}: host_f64_ops entries missing from CPU f64 parity rows: {missing_cpu}')
 
 
 def records(stream):
@@ -657,6 +780,26 @@ def selftest():
             else:
                 sys.exit(f'selftest parser {label}: accepted {label}')
 
+        # Negative checks for host_f64_ops.tsv parity & class-completeness cross-checks.
+        real_f64_tsv = (root/'src/mlx_compat/host_f64_ops.tsv').read_text()
+        dropped_moveaxis = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_moveaxis\t')) + '\n'
+        for label, body, expect in [
+            ('uncovered f64 op', real_f64_tsv + 'mlx_exp\tunary\tf64\n', 'missing from CPU f64 parity rows'),
+            ('uncovered data reader', real_f64_tsv + 'mlx_array_data_uint16\tdata\tf64\n', 'missing from CPU f64 parity rows'),
+            ('exported op using host gate', real_f64_tsv + 'mlx_exp\tunary\thost\n', 'cannot use parity_gate=host'),
+            ('missing view op', dropped_moveaxis, 'view/meta/io ops missing from host_f64_ops.tsv'),
+        ]:
+            fp = td/(label.replace(' ', '_') + '.tsv')
+            fp.write_bytes(body.encode())
+            try:
+                check_host_f64_ops(rows, fp)
+            except SystemExit as exc:
+                if expect not in str(exc):
+                    sys.exit(f'selftest host_f64_ops {label}: expected {expect!r}, got {str(exc)!r}')
+                print(f'selftest host_f64_ops {label}: caught: {exc}')
+            else:
+                sys.exit(f'selftest host_f64_ops {label}: accepted invalid table')
+
 
 def ledger_selftest():
     """Each ledger failure mode on fabricated results, without a GPU."""
@@ -721,6 +864,7 @@ if __name__ == '__main__':
             pass
         sys.exit(0)
     if sys.argv[1:] == ['--check']:
+        check_host_f64_ops(rows)
         # Exercise boundary conditions even in jobs without a GPU.
         require_coverage(244, 256)
         require_coverage(247, 260)
