@@ -22,7 +22,7 @@ import sys
 import tempfile
 
 binary = Path(sys.argv[1]).resolve(strict=True)
-install = ("install",)
+install = ("install", "--no-build")
 rollback = ("rollback",)
 data = "kernels/fixture/data"
 lock = Path("quickpack.lock")
@@ -420,7 +420,7 @@ def property_single_process(root):
         cid = f"prop-filtered-{fault.replace(':', '-')}"
         seed(root, cid)
         old_yaml = manifest_file.read_bytes()
-        run(("install", "fixture"), fault)
+        run(("install", "--no-build", "fixture"), fault)
         verify_invariants(cid, old_yaml, expect_prev_gen=True)
         cases += 1
 
@@ -889,7 +889,7 @@ def t7_publication_class(root):
     select_v1()
     # Second install captures prior generation (pinned to v1) into history slot.
     source.write_text("gen-two\n")
-    proc = start(("install",), extra_env=rt_env)
+    proc = start(("install", "--no-build"), extra_env=rt_env)
     out, _ = proc.communicate(timeout=30)
     require(proc.returncode == 0, f"T10 second install failed: rc={proc.returncode}\n{out}")
     # Update manifest toolchain.quicksilver to v2 and switch pin to v2.

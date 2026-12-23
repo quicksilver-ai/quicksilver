@@ -9287,13 +9287,13 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
     try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_sections);
     try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_triples.items.len);
 
-    // 6. Build permit qpk-build-v3 binds triple section_key + identity + build_cmd (§7.9).
+    // 6. Build permit qpk-build-v4 binds triple section_key + identity + build_cmd (user-global across projects, #1271).
     const no_patches: []const manifest.LockedPatch = &.{};
     const no_overlay: ?*const adapter.AdapterOverlay = null;
-    const p1 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
-    const p2 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build", "src1", "prep1", "id-commit-1", "cuda", "cuda/linux/x86_64", no_overlay, no_patches);
-    const p3 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build", "src1", "prep1", "id-commit-2", "metal", "metal/macos/arm64", no_overlay, no_patches);
-    const p4 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build -Dopt=1", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const p1 = approval.digest("/usr/bin:/bin", "pkg", "zig build", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const p2 = approval.digest("/usr/bin:/bin", "pkg", "zig build", "src1", "prep1", "id-commit-1", "cuda", "cuda/linux/x86_64", no_overlay, no_patches);
+    const p3 = approval.digest("/usr/bin:/bin", "pkg", "zig build", "src1", "prep1", "id-commit-2", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const p4 = approval.digest("/usr/bin:/bin", "pkg", "zig build -Dopt=1", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
     try std.testing.expect(!std.mem.eql(u8, &p1, &p2));
     try std.testing.expect(!std.mem.eql(u8, &p1, &p3));
     try std.testing.expect(!std.mem.eql(u8, &p1, &p4));

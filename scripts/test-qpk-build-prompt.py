@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""End-to-end CLI and PTY tests for #1271 default-build `qpk install` + first-time prompt.
+
+Verifies:
+  1. `qpk add` downloads and locks without running builds.
+  2. `qpk install --no-build` skips builds cleanly.
+  3. `qpk install` without a TTY and without a permit fails closed (`BuildApprovalRequired`).
+  4. Real PTY `qpk install`:
+     - empty Enter and `n` decline cleanly without saving a permit or running the build;
+     - `y` saves a user-global `qpk-build-v4` permit under `$QUICKPACK_HOME/approvals/`
+       and runs the build directly without `--allow-builds`.
+  5. A second project referencing the exact same pinned package + build command + target
+     reuses the user-global permit on non-TTY with zero prompt.
+  6. Modifying the source or build command revokes the permit (`BuildApprovalRequired`).
+  7. After a default-build `qpk install`, `qpk verify`, `qpk install --frozen`, and
+     `qpk install --offline` succeed without `--allow-builds`, while `--frozen --no-build`
+     fails with `ResolutionDrift`.
+  8. Non-backend (`kind: kernel`) built-library scanner policy (`fetcher.zig` + `scanner.zig` + `tools.zig`):
+     - approved build producing its single declared entrypoint shared library passes;
+     - (8a) a second native binary from the same build is refused (`unexpected-native-binary`);
+     - (8b) a prebuilt library at the declared path in the downloaded source is refused BEFORE
+       the build runs (both with a side-effecting build and with a no-op build);
+     - (8c) a symlink at the declared path is refused (`symlink-detected` / `PathEscape`);
+     - (8d) with `--no-build`, nothing is exempt (defense-in-depth alongside pre-build scan);
+     - (8e) a background child spawned in the build's process group is killed before post-build
+       scanning and tree hashing so it cannot drop an unscanned native binary afterwards;
+     - (8f) Ctrl-C (SIGINT) on a controlling PTY with `qpk` as foreground process group is
+       forwarded to the build's isolated process group, killing the build before `qpk` exits
+       with SIGINT status.
+"""
+
+import os
+import platform
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def run_no_tty(cmd, cwd, env):
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+
+
+def run_with_pty(cmd, cwd, env, send_on_prompt=b"y\n", timeout=60.0):
+    payloads = list(send_on_prompt) if isinstance(send_on_prompt, (list, tuple)) else [send_on_prompt]
+    master_fd, slave_fd = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+    finally:
+        os.close(slave_fd)
+
+    buf = bytearray()
+    sent_count = 0
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                raise TimeoutError(f"PTY timeout running {cmd}; output:\n{buf.decode('utf-8', 'replace')}")
+            rlist, _, _ = select.select([master_fd], [], [], min(0.2, remaining))
+            if rlist:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    buf.extend(chunk)
+                    prompts_seen = buf.count(b"Approve and run this build? [y/N]")
+                    while sent_count < len(payloads) and prompts_seen > sent_count:
+                        os.write(master_fd, payloads[sent_count])
+                        sent_count += 1
+                else:
+                    break
+            elif proc.poll() is not None:
+                while True:
+                    r2, _, _ = select.select([master_fd], [], [], 0.05)
+                    if not r2:
+                        break
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                break
+        rc = proc.wait(timeout=10)
+    finally:
+        os.close(master_fd)
+    return rc, buf.decode("utf-8", "replace"), sent_count
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: test-qpk-build-prompt.py <path-to-qpk>", file=sys.stderr)
+        return 2
+    qpk = os.path.abspath(sys.argv[1])
+    if not os.path.isfile(qpk):
+        print(f"missing qpk binary: {qpk}", file=sys.stderr)
+        return 2
+
+    work = Path(tempfile.mkdtemp(prefix="qpk-build-prompt-"))
+    try:
+        home = work / "qpk-home"
+        home.mkdir()
+        env = os.environ.copy()
+        env["QUICKPACK_HOME"] = str(home)
+        env.pop("QPK_DEVICE", None)
+
+        # Fixture 1: source-built lib package (writes build_marker.txt when built).
+        pkg = work / "builder_pkg"
+        pkg.mkdir()
+        (pkg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (pkg / "data.txt").write_text("v1\n")
+        (pkg / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: builder_pkg\n"
+            "  version: 0.1.0\n"
+            "  kind: lib\n"
+            "  license: MIT\n"
+        )
+
+        proj_a = work / "proj_a"
+        proj_a.mkdir()
+        r = run_no_tty([qpk, "init", "proj_a"], proj_a, env)
+        assert r.returncode == 0, f"init proj_a failed: {r.stderr}"
+
+        # 1. `qpk add` downloads and locks without running builds.
+        build_cmd = "printf built-v1 > build_marker.txt"
+        env_add = dict(env, QPK_DEVICE="apple-m4")
+        r = run_no_tty([qpk, "add", f"path:{pkg}", "--build", build_cmd, "--endpoint", "cpu"], proj_a, env_add)
+        assert r.returncode == 0, f"add failed: {r.stderr}"
+        marker_a = proj_a / ".quickpack" / "libs" / "builder_pkg" / "build_marker.txt"
+        assert not marker_a.exists(), "qpk add must not run builds"
+
+        # 2. `qpk install --no-build` skips builds cleanly without prompting.
+        r = run_no_tty([qpk, "install", "--no-build", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
+        assert r.returncode == 0, f"install --no-build failed: {r.stderr}"
+        assert not marker_a.exists(), "qpk install --no-build must not run builds"
+
+        # 3. Bare `qpk install` on non-TTY without permit fails closed.
+        r = run_no_tty([qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
+        assert r.returncode != 0, "non-TTY unapproved install unexpectedly succeeded"
+        assert "BuildApprovalRequired" in r.stderr, f"expected BuildApprovalRequired, got: {r.stderr}"
+        assert not marker_a.exists(), "failed install must not run build"
+
+        # 3b. stdin=PTY with stderr=pipe must also fail closed without prompting or hanging.
+        master_fd, slave_fd = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                cwd=proj_a,
+                env=env,
+                stdin=slave_fd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                close_fds=True,
+            )
+        finally:
+            os.close(slave_fd)
+        try:
+            _, err_pipe = proc.communicate(timeout=30)
+        finally:
+            os.close(master_fd)
+        assert proc.returncode != 0, "stdin=PTY + stderr=pipe unapproved install unexpectedly succeeded"
+        assert "Approve and run this build?" not in err_pipe, f"unexpected prompt on piped stderr: {err_pipe}"
+        assert "BuildApprovalRequired" in err_pipe, f"expected BuildApprovalRequired, got: {err_pipe}"
+        assert not marker_a.exists(), "piped-stderr install must not run build"
+
+        # 4a. Real PTY decline on `n` and empty Enter -> BuildApprovalRequired, no permit written.
+        for ans in (b"n\n", b"\n"):
+            rc, out, seen = run_with_pty(
+                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                proj_a,
+                env,
+                send_on_prompt=ans,
+            )
+            assert rc != 0, f"PTY decline ({ans!r}) unexpectedly succeeded: {out}"
+            assert seen == 1, f"expected 1 prompt on decline ({ans!r}), saw {seen}: {out}"
+            assert "builder_pkg" in out and "printf built-v1 > build_marker.txt" in out, out
+            assert not marker_a.exists(), "declined build must not execute"
+            approvals_dir = home / "approvals"
+            assert not approvals_dir.exists() or not any(approvals_dir.iterdir()), "declined build must not write permit"
+
+        # 4b. Real PTY `y` -> persists permit and runs build directly (no --allow-builds).
+        rc, out, seen = run_with_pty(
+            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            proj_a,
+            env,
+            send_on_prompt=b"y\n",
+        )
+        assert rc == 0, f"PTY approve failed rc={rc}:\n{out}"
+        assert seen == 1, f"expected 1 prompt on first-time approve, saw {seen}:\n{out}"
+        assert marker_a.exists() and marker_a.read_text() == "built-v1", "build marker missing after approved install"
+        permits = list((home / "approvals").iterdir())
+        assert len(permits) == 1, f"expected 1 permit file, got {permits}"
+
+        # 4c. YAML-decoded control escapes (\r, \b) in a build command must be visibly escaped
+        # in the TTY prompt so a package cannot spoof the displayed command line.
+        spoof_pkg = work / "spoof_pkg"
+        spoof_pkg.mkdir()
+        (spoof_pkg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (spoof_pkg / "data.txt").write_text("spoof\n")
+        (spoof_pkg / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: spoof_pkg\n"
+            "  version: 0.1.0\n"
+            "  kind: lib\n"
+            "  license: MIT\n"
+        )
+        proj_spoof = work / "proj_spoof"
+        proj_spoof.mkdir()
+        assert run_no_tty([qpk, "init", "proj_spoof"], proj_spoof, env).returncode == 0
+        (proj_spoof / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: proj_spoof\n"
+            "  version: 0.1.0\n"
+            "libs:\n"
+            "  spoof_pkg:\n"
+            "    source: path\n"
+            f"    path: {spoof_pkg}\n"
+            "    endpoints: [cpu]\n"
+            '    build: "printf OWNED > pwned.txt #\\r  command: true\\b\\b"\n'
+        )
+        rc, out, seen = run_with_pty(
+            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            proj_spoof,
+            env,
+            send_on_prompt=b"n\n",
+        )
+        assert rc != 0 and seen == 1, f"4c expected declined prompt: rc={rc} seen={seen}\n{out}"
+        cmd_lines = [ln for ln in out.splitlines() if ln.strip().startswith("command:")]
+        assert len(cmd_lines) == 1, f"4c expected 1 command line, got {cmd_lines!r} in:\n{out}"
+        assert "printf OWNED > pwned.txt #\\r  command: true\\b\\b" in cmd_lines[0], f"4c command not visibly escaped: {cmd_lines[0]!r}"
+        assert "\x08" not in cmd_lines[0], f"4c raw BS byte leaked to TTY: {cmd_lines[0]!r}"
+        assert not (proj_spoof / ".quickpack" / "libs" / "spoof_pkg" / "pwned.txt").exists()
+
+        # 7. Verify, frozen, and offline replay succeed without --allow-builds; --frozen --no-build fails.
+        r = run_no_tty([qpk, "verify", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
+        assert r.returncode == 0, f"verify after build failed: {r.stderr}"
+        r = run_no_tty([qpk, "install", "--frozen", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
+        assert r.returncode == 0, f"install --frozen after build failed: {r.stderr}"
+        r = run_no_tty([qpk, "install", "--offline", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
+        assert r.returncode == 0, f"install --offline after build failed: {r.stderr}"
+        r = run_no_tty([qpk, "install", "--frozen", "--no-build", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
+        assert r.returncode != 0 and "ResolutionDrift" in r.stderr, f"expected ResolutionDrift on --frozen --no-build: {r.stderr}"
+
+        # 5. Second project reuses the user-global qpk-build-v4 permit on non-TTY with ZERO prompt.
+        proj_b = work / "proj_b"
+        proj_b.mkdir()
+        r = run_no_tty([qpk, "init", "proj_b"], proj_b, env)
+        assert r.returncode == 0, f"init proj_b failed: {r.stderr}"
+        r = run_no_tty([qpk, "add", f"path:{pkg}", "--build", build_cmd, "--endpoint", "cpu"], proj_b, env_add)
+        assert r.returncode == 0, f"add in proj_b failed: {r.stderr}"
+        r = run_no_tty([qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"], proj_b, env)
+        assert r.returncode == 0, f"cross-project install failed without prompt: {r.stderr}"
+        marker_b = proj_b / ".quickpack" / "libs" / "builder_pkg" / "build_marker.txt"
+        assert marker_b.exists() and marker_b.read_text() == "built-v1", "proj_b did not run build"
+
+        # 6. Changing source or build command revokes the permit -> fails closed on non-TTY.
+        (pkg / "data.txt").write_text("v2\n")
+        r = run_no_tty([qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"], proj_b, env)
+        assert r.returncode != 0 and "BuildApprovalRequired" in r.stderr, f"expected BuildApprovalRequired after source change: {r.stderr}"
+        (pkg / "data.txt").write_text("v1\n")
+        # Restoring source works with existing permit; changing build command revokes it.
+        r = run_no_tty([qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"], proj_b, env)
+        assert r.returncode == 0, f"install with restored v1 source failed: {r.stderr}"
+        m_b = (proj_b / "quickpack.yaml").read_text()
+        (proj_b / "quickpack.yaml").write_text(m_b.replace("built-v1", "built-v2"))
+        r = run_no_tty([qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"], proj_b, env)
+        assert r.returncode != 0 and "BuildApprovalRequired" in r.stderr, f"expected BuildApprovalRequired after build command change: {r.stderr}"
+
+        # 8. Non-backend (kind: kernel) package building its declared shared library passes scanner.
+        # Require `zig cc` (or system cc) and NEVER silently skip block 8.
+        ext = ".dylib" if platform.system() == "Darwin" else ".so"
+        zig_bin = shutil.which("zig")
+        if zig_bin is not None:
+            cc_argv = [zig_bin, "cc"]
+            cc_cmd = f"{zig_bin} cc"
+        else:
+            cc_bin = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+            assert cc_bin is not None, "no C compiler found (`zig cc`, `cc`, `clang`, or `gcc` required for block 8)"
+            cc_argv = [cc_bin]
+            cc_cmd = cc_bin
+        kpkg = work / "kdemo"
+        kpkg.mkdir()
+        (kpkg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (kpkg / "kdemo.c").write_text("int kdemo_ping(void) { return 42; }\n")
+        shared_flag = "-dynamiclib" if platform.system() == "Darwin" else "-shared -fPIC"
+        (kpkg / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: kdemo\n"
+            "  version: 0.1.0\n"
+            "  kind: kernel\n"
+            "  license: MIT\n"
+            "entrypoints:\n"
+            "  default:\n"
+            f"    library: libkdemo{ext}\n"
+            "    symbol: kdemo_ping\n"
+            f"    build: {cc_cmd} {shared_flag} -o libkdemo{ext} kdemo.c\n"
+        )
+        proj_k = work / "proj_k"
+        proj_k.mkdir()
+        assert run_no_tty([qpk, "init", "proj_k"], proj_k, env).returncode == 0
+        r = run_no_tty([qpk, "add", f"path:{kpkg}", "--kind", "kernel", "--endpoint", "cpu"], proj_k, env_add)
+        assert r.returncode == 0, f"add kdemo failed: {r.stderr}"
+        rc, out, seen = run_with_pty(
+            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            proj_k,
+            env,
+            send_on_prompt=b"y\n",
+        )
+        assert rc == 0, f"kernel shared-lib build failed scanner/install rc={rc}:\n{out}"
+        assert seen == 1, f"expected 1 prompt for kdemo, saw {seen}:\n{out}"
+        assert (proj_k / ".quickpack" / "plugins" / f"libkdemo{ext}").exists(), "kernel shared lib not wired to .quickpack/plugins/"
+
+        # 8a. A second native binary from the same approved build is still refused.
+        kpkg_extra = work / "kdemo_extra"
+        kpkg_extra.mkdir()
+        (kpkg_extra / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (kpkg_extra / "kdemo.c").write_text("int kdemo_ping(void) { return 42; }\n")
+        (kpkg_extra / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: kdemo_extra\n"
+            "  version: 0.1.0\n"
+            "  kind: kernel\n"
+            "  license: MIT\n"
+            "entrypoints:\n"
+            "  default:\n"
+            f"    library: libkdemo{ext}\n"
+            "    symbol: kdemo_ping\n"
+            f"    build: {cc_cmd} {shared_flag} -o libkdemo{ext} kdemo.c && cp libkdemo{ext} libextra{ext}\n"
+        )
+        proj_k_extra = work / "proj_k_extra"
+        proj_k_extra.mkdir()
+        assert run_no_tty([qpk, "init", "proj_k_extra"], proj_k_extra, env).returncode == 0
+        r = run_no_tty([qpk, "add", f"path:{kpkg_extra}", "--kind", "kernel", "--endpoint", "cpu"], proj_k_extra, env_add)
+        assert r.returncode == 0, f"add kdemo_extra failed: {r.stderr}"
+        rc, out, seen = run_with_pty(
+            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            proj_k_extra,
+            env,
+            send_on_prompt=b"y\n",
+        )
+        assert rc != 0, f"8a second native binary unexpectedly passed:\n{out}"
+        assert seen == 1, f"8a expected 1 prompt, saw {seen}:\n{out}"
+        assert "unexpected-native-binary" in out and f"libextra{ext}" in out, f"8a missing finding:\n{out}"
+        assert not (proj_k_extra / ".quickpack" / "plugins" / f"libkdemo{ext}").exists(), "8a wired binary despite scan failure"
+
+        # 8b. A prebuilt library at the declared path in the downloaded source is refused BEFORE
+        # the build runs — both when the build has side effects and when the build is a no-op.
+        prebuilt_lib = work / f"prebuilt_libkdemo{ext}"
+        r_cc = subprocess.run([*cc_argv, *shared_flag.split(), "-o", str(prebuilt_lib), str(kpkg / "kdemo.c")], capture_output=True, text=True, timeout=60)
+        assert r_cc.returncode == 0, f"compile prebuilt fixture failed: {r_cc.stderr}"
+
+        build_marker_8b = work / "should_not_run_8b.marker"
+        for case_label, bcmd in (
+            ("side_effect", f"printf ran > {build_marker_8b}"),
+            ("noop", "true"),
+        ):
+            kpkg_pre = work / f"kdemo_pre_{case_label}"
+            kpkg_pre.mkdir()
+            (kpkg_pre / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+            shutil.copy2(prebuilt_lib, kpkg_pre / f"libkdemo{ext}")
+            (kpkg_pre / "quickpack.yaml").write_text(
+                "package:\n"
+                f"  name: kdemo_pre_{case_label}\n"
+                "  version: 0.1.0\n"
+                "  kind: kernel\n"
+                "  license: MIT\n"
+                "entrypoints:\n"
+                "  default:\n"
+                f"    library: libkdemo{ext}\n"
+                "    symbol: kdemo_ping\n"
+                f"    build: {bcmd}\n"
+            )
+            proj_pre = work / f"proj_pre_{case_label}"
+            proj_pre.mkdir()
+            assert run_no_tty([qpk, "init", f"proj_pre_{case_label}"], proj_pre, env).returncode == 0
+            # Refused on `qpk add`.
+            r_add = run_no_tty([qpk, "add", f"path:{kpkg_pre}", "--kind", "kernel", "--endpoint", "cpu"], proj_pre, env_add)
+            assert r_add.returncode != 0 and "unexpected-native-binary" in r_add.stderr, (
+                f"8b ({case_label}) qpk add unexpectedly accepted prebuilt lib: rc={r_add.returncode} err={r_add.stderr}"
+            )
+            # Also write quickpack.yaml directly and invoke `qpk install` (even on PTY) to prove
+            # pre-build scan blocks before prompting or executing the build command.
+            (proj_pre / "quickpack.yaml").write_text(
+                "package:\n"
+                f"  name: proj_pre_{case_label}\n"
+                "  version: 0.1.0\n"
+                "kernels:\n"
+                f"  kdemo_pre_{case_label}:\n"
+                "    source: path\n"
+                f"    path: {kpkg_pre}\n"
+                "    endpoints: [cpu]\n"
+            )
+            rc, out, seen = run_with_pty(
+                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                proj_pre,
+                env,
+                send_on_prompt=b"y\n",
+            )
+            assert rc != 0 and "unexpected-native-binary" in out, f"8b ({case_label}) install accepted prebuilt lib:\n{out}"
+            assert seen == 0, f"8b ({case_label}) prompted despite pre-build scan failure:\n{out}"
+            assert not build_marker_8b.exists(), f"8b ({case_label}) build ran despite pre-build scan failure"
+
+        # 8c. A symlink at the declared entrypoint path produced by an approved build is refused.
+        for sym_case, sym_cmd in (
+            ("in_tree", f"ln -s kdemo.c libkdemo{ext}"),
+            ("outside", f"ln -s {prebuilt_lib} libkdemo{ext}"),
+        ):
+            kpkg_sym = work / f"kdemo_sym_{sym_case}"
+            kpkg_sym.mkdir()
+            (kpkg_sym / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+            (kpkg_sym / "kdemo.c").write_text("int kdemo_ping(void) { return 42; }\n")
+            (kpkg_sym / "quickpack.yaml").write_text(
+                "package:\n"
+                f"  name: kdemo_sym_{sym_case}\n"
+                "  version: 0.1.0\n"
+                "  kind: kernel\n"
+                "  license: MIT\n"
+                "entrypoints:\n"
+                "  default:\n"
+                f"    library: libkdemo{ext}\n"
+                "    symbol: kdemo_ping\n"
+                f"    build: {sym_cmd}\n"
+            )
+            proj_sym = work / f"proj_sym_{sym_case}"
+            proj_sym.mkdir()
+            assert run_no_tty([qpk, "init", f"proj_sym_{sym_case}"], proj_sym, env).returncode == 0
+            r = run_no_tty([qpk, "add", f"path:{kpkg_sym}", "--kind", "kernel", "--endpoint", "cpu"], proj_sym, env_add)
+            assert r.returncode == 0, f"8c ({sym_case}) add failed: {r.stderr}"
+            rc, out, seen = run_with_pty(
+                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                proj_sym,
+                env,
+                send_on_prompt=b"y\n",
+            )
+            assert rc != 0, f"8c ({sym_case}) symlink at declared path unexpectedly passed:\n{out}"
+            assert seen == 1, f"8c ({sym_case}) expected 1 prompt, saw {seen}:\n{out}"
+            assert ("symlink-detected" in out or "PathEscape" in out), f"8c ({sym_case}) unexpected error:\n{out}"
+            assert not (proj_sym / ".quickpack" / "plugins" / f"libkdemo{ext}").exists(), "8c wired symlinked lib"
+
+        # 8d. Defense-in-depth: with `--no-build`, nothing is exempt (the pre-build scan already
+        # refuses prebuilt binaries before `--no-build` runs).
+        proj_nobuild = work / "proj_nobuild_pre"
+        proj_nobuild.mkdir()
+        assert run_no_tty([qpk, "init", "proj_nobuild_pre"], proj_nobuild, env).returncode == 0
+        (proj_nobuild / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: proj_nobuild_pre\n"
+            "  version: 0.1.0\n"
+            "kernels:\n"
+            "  kdemo_pre_noop:\n"
+            "    source: path\n"
+            f"    path: {work / 'kdemo_pre_noop'}\n"
+            "    endpoints: [cpu]\n"
+        )
+        r_nb = run_no_tty([qpk, "install", "--no-build", "--endpoint", "cpu", "--device", "apple-m4"], proj_nobuild, env)
+        assert r_nb.returncode != 0 and "unexpected-native-binary" in r_nb.stderr, (
+            f"8d --no-build unexpectedly exempted declared binary: rc={r_nb.returncode} err={r_nb.stderr}"
+        )
+        assert not (proj_nobuild / ".quickpack" / "plugins" / f"libkdemo{ext}").exists(), "8d wired binary under --no-build"
+
+        # 8e. A background child started in the build's process group is killed before post-build
+        # scanning and tree hashing so it cannot drop unscanned binaries after install returns.
+        kpkg_bg = work / "kdemo_bg"
+        kpkg_bg.mkdir()
+        (kpkg_bg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (kpkg_bg / "kdemo.c").write_text("int kdemo_ping(void) { return 42; }\n")
+        (kpkg_bg / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: kdemo_bg\n"
+            "  version: 0.1.0\n"
+            "  kind: kernel\n"
+            "  license: MIT\n"
+            "entrypoints:\n"
+            "  default:\n"
+            f"    library: libkdemo{ext}\n"
+            "    symbol: kdemo_ping\n"
+            f"    build: {cc_cmd} {shared_flag} -o libkdemo{ext} kdemo.c; ( sleep 1; cp libkdemo{ext} libextra{ext}; cp libkdemo{ext} extra_exe ) &\n"
+        )
+        proj_bg = work / "proj_bg"
+        proj_bg.mkdir()
+        assert run_no_tty([qpk, "init", "proj_bg"], proj_bg, env).returncode == 0
+        r = run_no_tty([qpk, "add", f"path:{kpkg_bg}", "--kind", "kernel", "--endpoint", "cpu"], proj_bg, env_add)
+        assert r.returncode == 0, f"8e add failed: {r.stderr}"
+        rc, out, seen = run_with_pty(
+            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            proj_bg,
+            env,
+            send_on_prompt=b"y\n",
+        )
+        assert rc == 0, f"8e install failed rc={rc}:\n{out}"
+        assert seen == 1, f"8e expected 1 prompt, saw {seen}:\n{out}"
+        time.sleep(1.5)
+        bg_dir = proj_bg / ".quickpack" / "kernels" / "kdemo_bg"
+        assert not (bg_dir / f"libextra{ext}").exists(), "8e background child survived and dropped libextra"
+        assert not (bg_dir / "extra_exe").exists(), "8e background child survived and dropped extra_exe"
+        r_ver = run_no_tty([qpk, "verify", "--endpoint", "cpu", "--device", "apple-m4"], proj_bg, env)
+        assert r_ver.returncode == 0, f"8e verify failed after background child kill: {r_ver.stderr}"
+
+        # 8f. Ctrl-C on a controlling PTY with qpk as the foreground process group must forward
+        # SIGINT to the build's isolated process group, kill the build, and exit with SIGINT.
+        # (run_with_pty cannot test this because its PTY is not the child's controlling terminal.)
+        kpkg_ctrlc = work / "kdemo_ctrlc"
+        kpkg_ctrlc.mkdir()
+        (kpkg_ctrlc / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (kpkg_ctrlc / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: kdemo_ctrlc\n"
+            "  version: 0.1.0\n"
+            "  kind: lib\n"
+            "  license: MIT\n"
+        )
+        ctrlc_marker = work / "ctrlc_late_marker"
+        proj_ctrlc = work / "proj_ctrlc"
+        proj_ctrlc.mkdir()
+        assert run_no_tty([qpk, "init", "proj_ctrlc"], proj_ctrlc, env).returncode == 0
+        r = run_no_tty(
+            [qpk, "add", f"path:{kpkg_ctrlc}", "--build", f"sleep 3; touch {ctrlc_marker}", "--endpoint", "cpu"],
+            proj_ctrlc,
+            env_add,
+        )
+        assert r.returncode == 0, f"8f add failed: {r.stderr}"
+
+        child_env = dict(env)
+        child_env.pop("QPK_DEVICE", None)
+        leader_pid, master_fd = pty.fork()
+        if leader_pid == 0:
+            os.chdir(proj_ctrlc)
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+            c_pid = os.fork()
+            if c_pid == 0:
+                os.setpgid(0, 0)
+                os.tcsetpgrp(0, os.getpid())
+                signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+                os.execve(
+                    qpk,
+                    [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                    child_env,
+                )
+            os.setpgid(c_pid, c_pid)
+            _, st = os.waitpid(c_pid, 0)
+            os.write(1, f"\n[qpk_wait_status={st}]\n".encode())
+            # Keep the session leader alive like an interactive shell until the test finishes
+            # checking the late marker (parent writes a byte / closes master_fd to release us).
+            select.select([0], [], [], 10.0)
+            os._exit(0)
+
+        pty_buf = bytearray()
+        approved_at = None
+        int_sent_at = None
+        wait_status = None
+        deadline = time.monotonic() + 40.0
+        try:
+            while time.monotonic() < deadline:
+                rlist, _, _ = select.select([master_fd], [], [], 0.1)
+                if rlist:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    pty_buf.extend(chunk)
+                if approved_at is None and b"[y/N]" in pty_buf:
+                    os.write(master_fd, b"y\n")
+                    approved_at = time.monotonic()
+                if approved_at is not None and int_sent_at is None and time.monotonic() - approved_at >= 0.8:
+                    os.write(master_fd, b"\x03")
+                    int_sent_at = time.monotonic()
+                if b"[qpk_wait_status=" in pty_buf:
+                    idx = pty_buf.index(b"[qpk_wait_status=") + len(b"[qpk_wait_status=")
+                    end = pty_buf.find(b"]", idx)
+                    if end != -1:
+                        wait_status = int(pty_buf[idx:end].decode())
+                        break
+
+            pty_text = pty_buf.decode("utf-8", errors="replace")
+            assert approved_at is not None, f"8f never saw approval prompt:\n{pty_text}"
+            assert int_sent_at is not None, f"8f never sent Ctrl-C:\n{pty_text}"
+            assert wait_status is not None, f"8f qpk did not exit after Ctrl-C:\n{pty_text}"
+            assert os.WIFSIGNALED(wait_status) and os.WTERMSIG(wait_status) == signal.SIGINT, (
+                f"8f expected SIGINT exit status, got raw wait status {wait_status}:\n{pty_text}"
+            )
+            # Wait past the 3s sleep while the session leader stays alive so any surviving
+            # build process would create the marker.
+            rem_sleep = (approved_at + 4.0) - time.monotonic()
+            if rem_sleep > 0:
+                time.sleep(rem_sleep)
+            assert not ctrlc_marker.exists(), "8f build process survived Ctrl-C and wrote late marker"
+        finally:
+            try:
+                os.write(master_fd, b"\n")
+            except OSError:
+                pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            os.waitpid(leader_pid, 0)
+
+        print("PASS test-qpk-build-prompt: all #1271 + scanner-policy checks passed")
+        return 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
