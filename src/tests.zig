@@ -3025,6 +3025,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         var fail_commit: bool = false;
         var fail_wait: bool = false;
         var event_counter: usize = 0;
+        var buf_counter: usize = 0;
 
         fn deviceInitDefault(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return @ptrFromInt(0x3000);
@@ -3035,7 +3036,8 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         }
         fn streamRelease(_: *anyopaque) void {}
         fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
-            return .{ .raw = @ptrFromInt(0x1000), .host_ptr = null, .len = len, .domain = domain };
+            buf_counter += 1;
+            return .{ .raw = @ptrFromInt(0x10000 + buf_counter * 0x10000), .host_ptr = null, .len = len, .domain = domain };
         }
         fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
             return @ptrFromInt(0x1100);
@@ -3194,20 +3196,24 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     var prof_sched: qs.quickdevice.DeviceProfile = .{};
     defer prof_sched.deinit(std.testing.allocator);
+    try prof_sched.setField(std.testing.allocator, .os, .macos, .host);
+    try prof_sched.setField(std.testing.allocator, .unified_memory, true, .host);
     try prof_sched.setField(std.testing.allocator, .page_size, 16384, .host);
     try prof_sched.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_sched.setField(std.testing.allocator, .total_memory_bytes, 64 * 1024 * 1024, .host);
     try prof_sched.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
     const facts_sched = try qs.device_facts.initForTest(&prof_sched);
     defer qs.device_facts.deinitForTest(facts_sched);
-    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_sched };
     const alloc = std.testing.allocator;
+    var ctx = try qs.Context.initForTest(alloc, &Mock.vtable, facts_sched);
+    defer ctx.deinit();
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
     //    commit -> overlapped acquire -> commit -> wait/retire both slots.
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3222,7 +3228,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         // Second acquisition before commit/abort MUST be rejected (prevents duplicate signal_value).
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
         // Reset while recording MUST be rejected.
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(dev));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(ctx.dev));
 
         // Abort releases reservation without advancing committed_timeline.
         try sched.abortRound(t0);
@@ -3235,29 +3241,28 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 0), t1.wait_value);
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
-
         // Stale aborted ticket t0 MUST be rejected.
-        var cb_stale = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_stale.release();
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_stale));
-        try std.testing.expect(cb_stale.raw != null);
+        var step_stale = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step_stale.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_stale));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_stale.phase());
+        try step_stale.finish();
 
         // Commit slot 1 -> committed_timeline advances to 1.
-        var cb1 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb1.release();
-        try sched.submitAsync(t1, &cb1);
-        try std.testing.expect(cb1.raw == null);
-        try std.testing.expect(!cb1.handle.isValid());
-        // R2-5 test 2a: errdefer release() on moved-from copy is a no-op; scheduler's in-flight CB stays committed.
-        cb1.release();
+        var step1 = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step1.deinit();
+        try sched.submitAsync(t1, &step1);
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step1.phase());
+        // R2-5 test 2a: defer deinit() on moved-from Step is a no-op; scheduler's in-flight Step stays committed.
+        step1.deinit();
         try std.testing.expectEqual(qs.encoder.Phase.committed, sched.inflight[1].?.phase().?);
         try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
 
         // Double commit of t1 MUST be rejected.
-        var cb_dup = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_dup.release();
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &cb_dup));
+        var step_dup = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step_dup.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &step_dup));
+        try step_dup.finish();
 
         // Overlapped acquisition on slot 0 while slot 1 is still in flight.
         const t2 = try sched.beginRound();
@@ -3269,18 +3274,19 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         // Forged repeated signal_value=1 MUST be rejected.
         var forged = t2;
         forged.signal_value = 1;
-        var cb_forged = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_forged.release();
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &cb_forged));
+        var step_forged = try qs.llm.Step.begin(&ctx, t2.arena);
+        defer step_forged.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &step_forged));
+        try step_forged.finish();
 
         // Commit slot 0 -> committed_timeline advances to 2.
-        var cb2 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb2.release();
-        try sched.submitAsync(t2, &cb2);
+        var step2 = try qs.llm.Step.beginWithWait(&ctx, t2.arena, t2.event, t2.wait_value);
+        defer step2.deinit();
+        try sched.submitAsync(t2, &step2);
         try std.testing.expectEqual(@as(u64, 2), sched.committed_timeline);
 
         // Reset while in-flight MUST be rejected.
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(dev));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(ctx.dev));
 
         _ = try sched.waitSlot(1);
         _ = try sched.waitSlot(0);
@@ -3304,35 +3310,34 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
-        var cb0 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb0.release();
+        var step0 = try qs.llm.Step.begin(&ctx, t0.arena);
+        defer step0.deinit();
         Mock.fail_wait = true;
         defer Mock.fail_wait = false;
-        try sched.submitAsync(t0, &cb0);
+        try sched.submitAsync(t0, &step0);
 
         try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, sched.waitSlot(0));
         try std.testing.expect(sched.poisoned);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
 
         Mock.fail_wait = false;
-        try sched.resetTimeline(dev);
+        try sched.resetTimeline(ctx.dev);
         try std.testing.expect(!sched.poisoned);
         try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
         try std.testing.expect(sched.event.raw != old_ev_raw);
 
         const t1 = try sched.beginRound();
-        var cb1 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb1.release();
-        try sched.submitAsync(t1, &cb1);
+        var step1 = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step1.deinit();
+        try sched.submitAsync(t1, &step1);
 
         const expected_recovery =
             "acquire\t0\t1\t0\t1\tnone\n" ++
@@ -3348,47 +3353,61 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
     }
 
-    // 4. K20 (#409): submitAsync MUST refuse a command buffer holding the other slot's scratch arena
+    // 4. K20 (#409): submitAsync MUST refuse a Step bound to or holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
         const t0 = try sched.beginRound();
         try std.testing.expectEqual(@as(u1, 0), t0.slot);
         try std.testing.expectEqual(&sched.arenas[0], t0.arena);
 
-        // Command buffer holding the OTHER slot's scratch arena (`arenas[1]`) MUST be refused at submitAsync.
-        var cb_wrong = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_wrong.release();
-        try cb_wrong.addHold(sched.arenas[1].ownerHold().?);
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_wrong));
-        try std.testing.expect(cb_wrong.raw != null);
+        // Step bound to the OTHER slot's scratch arena (`arenas[1]`) MUST be refused at submitAsync.
+        var step_wrong = try qs.llm.Step.begin(&ctx, &sched.arenas[1]);
+        defer step_wrong.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_wrong));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_wrong.phase());
         try std.testing.expectEqual(@as(?u1, 0), sched.recording_slot);
         try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
         try std.testing.expect(sched.inflight[0] == null);
+        try step_wrong.finish();
+
+        // K20 cross-slot hold: Step begun on `t0.arena` (`arenas[0]`) that reads a tensor allocated
+        // in `arenas[1]` passes `step.scratch == t0.arena` and MUST be refused by `step.hasHold(other_hold)`.
+        const x_other = try sched.arenas[1].allocTensor(&.{ 1, 8 }, .bfloat16);
+        var step_cross = try qs.llm.Step.begin(&ctx, t0.arena);
+        defer step_cross.deinit();
+        _ = try step_cross.rmsNorm(x_other, null, 1e-6);
+        try std.testing.expect(step_cross.hasHold(sched.arenas[1].ownerHold().?));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_cross));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_cross.phase());
+        try std.testing.expectEqual(@as(?u1, 0), sched.recording_slot);
+        try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
+        try std.testing.expect(sched.inflight[0] == null);
+        try step_cross.finish();
+        try t0.arena.reset();
+        try sched.arenas[1].reset();
 
         // Forged ticket.arena pointing to the other slot's arena MUST be refused by both abortRound and submitAsync.
         var t0_forged = t0;
         t0_forged.arena = &sched.arenas[1];
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.abortRound(t0_forged));
 
-        var cb_ok = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb_ok.release();
-        try cb_ok.addHold(t0.arena.ownerHold().?);
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0_forged, &cb_ok));
-        try std.testing.expect(cb_ok.raw != null);
+        var step_ok = try qs.llm.Step.begin(&ctx, t0.arena);
+        defer step_ok.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0_forged, &step_ok));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_ok.phase());
 
-        // Submitting cb_ok with the valid ticket (holding only t0.arena) succeeds cleanly.
-        try sched.submitAsync(t0, &cb_ok);
-        try std.testing.expect(cb_ok.raw == null);
+        // Submitting step_ok with the valid ticket (holding only t0.arena) succeeds cleanly.
+        try sched.submitAsync(t0, &step_ok);
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step_ok.phase());
         try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
         _ = try sched.waitSlot(0);
     }
@@ -6015,13 +6034,13 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         const used_before = scratch.used();
 
         var step = try qs.llm.Step.begin(&ctx, &scratch);
-        try std.testing.expectEqual(qs.encoder.Phase.encoding, step.cmd.phase().?);
+        try std.testing.expectEqual(qs.encoder.Phase.encoding, step.phase().?);
         try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, step.wait());
         _ = try scratch.allocTensor(&.{8}, .float32);
         try std.testing.expect(scratch.used() > used_before);
 
         try step.submit();
-        try std.testing.expectEqual(qs.encoder.Phase.committed, step.cmd.phase().?);
+        try std.testing.expectEqual(qs.encoder.Phase.committed, step.phase().?);
         try std.testing.expectError(qs.Error.CommandBufferCommitFailed, step.submit());
         try std.testing.expectError(qs.Error.EncoderBeginFailed, step.view(dummy_tensor, &.{4}));
         _ = try step.wait();
@@ -7713,7 +7732,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.add(x, r);
         Mock.fail_next_compile = true;
         try std.testing.expectError(qs.Error.PipelineCompileFailed, step.flushPending());
-        try std.testing.expect(step.cmd.phase() == null);
+        try std.testing.expect(step.phase() == null);
     }
 
     // 10. Layer 1 `Step.map`: single-owner fail-closed semantics + R6 shape validation on `.mul`/`.silu_mul`.
@@ -13697,6 +13716,158 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         var c_f32 = base;
         c_f32.dtype = .float32;
         try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
+    }
+}
+
+test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)" {
+    const sr = qs.mlx.stock_route;
+
+    // 1. gemv_wide: omlx.smoke.linear_f32 shape (M=2, N=8, K=64) -> nv2_kl32 on gen>=15, null on gen<15.
+    {
+        const base: sr.GemvWideF32Call = .{
+            .m = 2,
+            .n = 8,
+            .k = 64,
+            .batch = 1,
+            .mat_ld = 64,
+            .vec_ld = 64,
+            .mat_offset = 0,
+            .vec_offset = 0,
+            .mat_batch_stride = 0,
+            .vec_batch_stride = 0,
+            .arch_gen = 17,
+            .has_c = true,
+        };
+        const p = sr.routeGemvWideF32(base).?;
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv2_kl32", p.kernel_name.slice());
+        try std.testing.expect(p.do_axpby);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual([3]u32{ 1, 2, 1 }, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 4, 1 }, p.group_dims);
+        // fnConstants: index 0 = false (use_batch_ndim), index 1 = true (do_axpby).
+        try std.testing.expectEqual(@as(u32, 0), p.fnConstants().slice()[0].value);
+        try std.testing.expectEqual(@as(u32, 1), p.fnConstants().slice()[1].value);
+
+        // M=6, N=70 -> passes=2, nv=3, kl=16; M=10, N=80 -> passes=3, nv=4, kl=16.
+        var c6 = base;
+        c6.m = 6;
+        c6.n = 70;
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv3_kl16", sr.routeGemvWideF32(c6).?.kernel_name.slice());
+        var c10 = base;
+        c10.m = 10;
+        c10.n = 80;
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv4_kl16", sr.routeGemvWideF32(c10).?.kernel_name.slice());
+
+        // Rejections: arch_gen < 15, M > 12, K % 4 != 0, offset % 16 != 0, ld % 4 != 0.
+        var bad = base;
+        bad.arch_gen = 14;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.m = 13;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.k = 66;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.vec_offset = 4;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.mat_ld = 66;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+    }
+
+    // 2. gemv / gemv_t (`min(M, N) == 1`): both axpby=1 and axpby=0, M=1, N=1, M=N=1.
+    {
+        const cases = [_]struct {
+            call: sr.GemvF32Call,
+            name: []const u8,
+            is_b_mat: bool,
+            tmat: bool,
+        }{
+            .{ .call = .{ .m = 1, .n = 3, .k = 64, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm1_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 32, .k = 64, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 16, .k = 512, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 32, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 4096, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm8_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 3, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn1_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 64, .k = 256, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 512, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_t_float32_bm1_bn4_sm8_sn4_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 2048, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn16_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 32, .n = 1, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
+            .{ .call = .{ .m = 32, .n = 1, .k = 256, .batch = 1, .transpose_a = true, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 1, .k = 256, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm1_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
+        };
+        for (cases) |tc| {
+            const p = sr.routeGemvF32(tc.call).?;
+            try std.testing.expectEqualStrings(tc.name, p.kernel_name.slice());
+            try std.testing.expectEqual(tc.is_b_mat, p.is_b_matrix);
+            try std.testing.expectEqual(tc.tmat, p.transpose_mat);
+            try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        }
+    }
+
+    // 3. steel_gemm_fused{,_nax} & steel_gemm_splitk{,_nax} AddMM flags and Metal 3.2 non-NAX invariant.
+    {
+        const base: sr.MatmulF32Call = .{
+            .m = 32,
+            .n = 32,
+            .k = 64,
+            .batch_size_out = 1,
+            .transpose_a = false,
+            .transpose_b = false,
+            .supports_nax = true,
+            .arch_size = 's',
+            .has_c = true,
+            .alpha = 1.0,
+            .beta = 1.0,
+        };
+        // Fused alpha=1, beta=1 -> use_out_source=true, do_axpby=false.
+        const pf_eq = sr.routeMatmulF32(base).fused_nax;
+        try std.testing.expect(pf_eq.use_out_source);
+        try std.testing.expect(!pf_eq.do_axpby);
+
+        // Fused alpha=2.5, beta=0.5 -> use_out_source=true, do_axpby=true.
+        var c_ax = base;
+        c_ax.alpha = 2.5;
+        c_ax.beta = 0.5;
+        const pf_ax = sr.routeMatmulF32(c_ax).fused_nax;
+        try std.testing.expect(pf_ax.use_out_source);
+        try std.testing.expect(pf_ax.do_axpby);
+
+        // Fused alpha=0, beta=1 -> Stock matmul.cpp:249/423 sets use_out_source=false, do_axpby=false.
+        var c_a0b1 = base;
+        c_a0b1.alpha = 0.0;
+        c_a0b1.beta = 1.0;
+        const pf_a0b1 = sr.routeMatmulF32(c_a0b1).fused_nax;
+        try std.testing.expect(!pf_a0b1.use_out_source);
+        try std.testing.expect(!pf_a0b1.do_axpby);
+        var c_a0b1_nn = c_a0b1;
+        c_a0b1_nn.supports_nax = false;
+        const pf_a0b1_nn = sr.routeMatmulF32(c_a0b1_nn).fused;
+        try std.testing.expect(!pf_a0b1_nn.use_out_source);
+        try std.testing.expect(!pf_a0b1_nn.do_axpby);
+
+        // Split-K alpha=1, beta=1 -> do_axpby=true; alpha=1, beta=0 -> do_axpby=false.
+        var c_sk = base;
+        c_sk.k = 512;
+        try std.testing.expect(sr.routeMatmulF32(c_sk).splitk_nax.do_axpby);
+        c_sk.beta = 0.0;
+        try std.testing.expect(!sr.routeMatmulF32(c_sk).splitk_nax.do_axpby);
+
+        // Non-NAX invariant: both fused and splitk (including accum_unit) must be Metal 3.2.
+        for ([_]i32{ 64, 512 }) |k_val| {
+            var c_nn = base;
+            c_nn.supports_nax = false;
+            c_nn.k = k_val;
+            switch (sr.routeMatmulF32(c_nn)) {
+                .fused => |p| try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std),
+                .splitk => |p| {
+                    try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+                    try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+                },
+                else => return error.UnexpectedRoute,
+            }
+        }
     }
 }
 

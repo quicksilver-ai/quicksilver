@@ -1,6 +1,6 @@
 # Quicksilver Metal migration plan (history)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against e0e1752c on 2026-12-22. "We" is the Quicksilver maintainers. This is the original migration plan, not the current state. The plan was written in `docs/EPIC.md` on 2026-12-14. It moved into `docs/METAL-EPIC.md` on 2026-12-15 and was edited there until 2026-12-20. This page keeps that plan lightly edited. The edits replace arrows, em-dashes and repository names, remove wrong current-state claims and keep the qualification caveats.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against e0e1752c on 2026-12-22. "We" is the Quicksilver maintainers. We checked the GEMV, GEMM and ULP rows against f3ce14e3 on 2026-12-22. This is the original migration plan, not the current state. The plan was written in `docs/EPIC.md` on 2026-12-14. It moved into `docs/METAL-EPIC.md` on 2026-12-15 and was edited there until 2026-12-20. This page keeps that plan lightly edited. The edits replace arrows, em-dashes and repository names, remove wrong current-state claims and keep the qualification caveats.
 
 This page owns no live rule. The [Metal epic](METAL-EPIC.md) owns the current outcome, the promotion gates and the status. Read this page for the reasons behind the design and for the record of the original phase gates.
 
@@ -105,7 +105,7 @@ Every ABI requirement below is a source-reading observation against the external
     - `qs_dense_sdpa` (deterministic causal/tree dense GQA SDPA for short-context `< 2048` QSA)
   - **Verification Gate (Apple Silicon GPU host)**:
     - Headless `zig build test` (all CPU/metadata/signature-gen/arena tests pass without GPU).
-    - GPU `zig build gpu-test` target: compiles and executes both the foundation ops and a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This was a qualification target, not a pass. The plan claimed 0-ULP, bit-exact outputs. The 2026-12-17 commits for issue 239 (listed at the top of this page) withdrew the device claims as gate evidence. Commit [51b08a47](https://github.com/quicksilver-ai/quicksilver/commit/51b08a47) notes that the max-error oracles lack a NaN guard.
+    - GPU `zig build gpu-test` target: compiles and executes both the foundation ops and a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This was a qualification target, not a pass. The plan claimed bit-exact outputs (0 ULP). The 2026-12-17 commits for issue 239 (listed at the top of this page) withdrew the device claims as gate evidence. Commit [51b08a47](https://github.com/quicksilver-ai/quicksilver/commit/51b08a47) notes that the max-error oracles lack a NaN guard.
 
 ---
 
