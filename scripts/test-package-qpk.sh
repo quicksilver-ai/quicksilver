@@ -56,7 +56,7 @@ elif [ "$MODE" = "native" ]; then
   fi
 else
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qpk.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 # Build a restricted PATH directory with POSIX/coreutils tools but NO `file` binary.
 NO_FILE_BIN="$TMP/no-file-bin"

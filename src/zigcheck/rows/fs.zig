@@ -1113,6 +1113,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed home anchor",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "openHomeDir" },
+                .name = "typed",
+                .count = 1,
+                .reason = "single-owner QUICKPACK_HOME directory anchor for shared content-addressed store and global project (#1272)",
+                .remover = "none: audited typed home anchor",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "writeFileDurable" },
                 .name = "typed",
                 .count = 1,

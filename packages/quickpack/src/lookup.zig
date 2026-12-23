@@ -182,7 +182,7 @@ fn readOptionalProjectManifest(a: Allocator, proj_dir: *const store.Dir) LookupE
     };
 }
 
-fn readLockfileV4(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest.Lockfile {
+fn readLockfileV5(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest.Lockfile {
     const text = proj_dir.readRegular(manifest.LOCK_FILE, MAX_LOCKFILE_BYTES) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotInstalled => return error.LockfileMissing,
@@ -197,6 +197,7 @@ fn readLockfileV4(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
         .missing = .refuse,
         .legacy_v1 = .refuse,
         .earlier_v4 = .refuse,
+        .v4 = .refuse,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.LegacyLockfile => return error.LegacyLockfile,
@@ -354,7 +355,7 @@ pub fn resolveEntrypoint(
     }
     defer pkg_dir.close();
 
-    var lf_opt: ?manifest.Lockfile = readLockfileV4(a, &proj_dir) catch |err| switch (err) {
+    var lf_opt: ?manifest.Lockfile = readLockfileV5(a, &proj_dir) catch |err| switch (err) {
         error.LockfileMissing => null,
         else => return err,
     };
@@ -404,7 +405,7 @@ pub fn lockProvidedBackends(
     var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
     defer proj_dir.close();
 
-    var lf = try readLockfileV4(a, &proj_dir);
+    var lf = try readLockfileV5(a, &proj_dir);
     defer lf.deinit();
 
     return lf.providedBackendsUnionAlloc(a);
@@ -431,7 +432,7 @@ pub fn checkLock(
     var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
     defer proj_dir.close();
 
-    var lf = try readLockfileV4(a, &proj_dir);
+    var lf = try readLockfileV5(a, &proj_dir);
     defer lf.deinit();
 
     var m = (try readOptionalProjectManifest(a, &proj_dir)) orelse return error.ManifestMalformed;
@@ -1034,12 +1035,13 @@ test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay f
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj_p20/quickpack.lock",
         .data =
-        \\version: 4
+        \\version: 5
         \\sections:
         \\  cpu/macos/arm64:
         \\    backend: cpu
         \\    os: macos
         \\    arch: arm64
+        \\    build_mode: no-build
         \\    resolution: null
         \\    packages:
         \\      trans_pkg:
@@ -1051,7 +1053,7 @@ test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay f
             \\"
             \\        install_path: .quickpack/libs/trans_pkg
             \\        adapter: overlay
-            \\        sha256: "sha256-tree-v2:
+            \\        prepared_sha256: "sha256-tree-v2:
         ++ fake_sha ++
             \\"
             \\        edges:

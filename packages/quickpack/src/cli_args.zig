@@ -90,6 +90,9 @@ pub const CommandId = enum {
     rollback,
     gc,
     clean,
+    store_group,
+    store_gc,
+    store_path,
     script_shorthand,
 };
 
@@ -118,15 +121,45 @@ pub const TARGET_FLAGS = [_]Flag{
     .{ .name = "--device", .value = .required, .value_hint = "<dev>" },
 };
 
-const INSTALL_FLAGS = TARGET_FLAGS ++ [_]Flag{
+pub const GLOBAL_FLAGS = [_]Flag{
+    .{ .name = "--global", .short = "-g", .value = .none },
+};
+
+const TARGET_AND_GLOBAL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS;
+
+const INSTALL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--frozen", .value = .none },
     .{ .name = "--offline", .value = .none },
     .{ .name = "--allow-builds", .value = .none },
     .{ .name = "--no-build", .value = .none },
+    .{ .name = "--local", .value = .none },
+    .{ .name = "--rebuild", .value = .none },
 };
 
-const UPDATE_FLAGS = TARGET_FLAGS ++ [_]Flag{
+const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
+    .{ .name = "--local", .value = .none },
+};
+
+const UPDATE_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--no-build", .value = .none },
+    .{ .name = "--local", .value = .none },
+};
+
+const STORE_SUBS = [_]Spec{
+    .{
+        .id = .store_gc,
+        .name = "gc",
+        .flags = &.{
+            .{ .name = "--dry-run", .value = .none },
+            .{ .name = "--all", .value = .none },
+        },
+        .summary = "Sweep staging dirs, corrupted entries, and unreferenced shared-store entries",
+    },
+    .{
+        .id = .store_path,
+        .name = "path",
+        .summary = "Print the per-user shared store path ($QUICKPACK_HOME/store)",
+    },
 };
 
 const RUNTIME_INSTALL_FLAGS = [_]Flag{
@@ -282,20 +315,22 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .tree,
         .name = "tree",
+        .flags = &GLOBAL_FLAGS,
         .summary = "Show locked dependency edges and local paths",
     },
     .{
         .id = .why,
         .name = "why",
+        .flags = &GLOBAL_FLAGS,
         .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
         .summary = "Show all parents back to the project",
     },
     .{
         .id = .path,
         .name = "path",
-        .flags = &.{
+        .flags = &(GLOBAL_FLAGS ++ [_]Flag{
             .{ .name = "--from", .value = .required, .value_hint = "<parent>" },
-        },
+        }),
         .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
         .summary = "Print the selected local installation path",
     },
@@ -317,7 +352,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .add,
         .name = "add",
-        .flags = &.{
+        .flags = &(GLOBAL_FLAGS ++ [_]Flag{
             .{ .name = "--name", .value = .required, .value_hint = "<n>" },
             .{ .name = "--kind", .value = .required, .value_hint = "<k>" },
             .{ .name = "--subdir", .value = .required, .value_hint = "<p>" },
@@ -326,7 +361,9 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--build", .value = .required, .value_hint = "<cmd>" },
             .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
             .{ .name = "--no-install", .value = .none },
-        },
+            .{ .name = "--local", .value = .none },
+        }),
+        .conflicts = &.{.{ "--local", "--global" }},
         .positionals = .{ .names = &.{"<spec>"}, .min = 1, .max = 1 },
         .summary = "Add backend/weight/kernel/model/lib/asset & install",
         .extra_help = ADD_SPECS_HELP,
@@ -335,21 +372,22 @@ pub const COMMANDS = [_]Spec{
         .id = .remove,
         .name = "remove",
         .aliases = &.{"rm"},
-        .flags = &TARGET_FLAGS,
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
         .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
         .summary = "Remove dependency from quickpack.yaml",
     },
     .{
         .id = .approve,
         .name = "approve",
-        .flags = &TARGET_FLAGS,
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
         .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
         .summary = "Grant a local permit for these exact build inputs",
     },
     .{
         .id = .lock,
         .name = "lock",
-        .flags = &TARGET_FLAGS,
+        .flags = &LOCK_FLAGS,
+        .conflicts = &.{.{ "--local", "--global" }},
         .positionals = .{ .names = &.{"[name...]"}, .min = 0, .max = null },
         .summary = "Resolve manifest refs & SemVer ranges into immutable pins in quickpack.lock",
     },
@@ -358,7 +396,11 @@ pub const COMMANDS = [_]Spec{
         .name = "install",
         .aliases = &.{"i"},
         .flags = &INSTALL_FLAGS,
-        .conflicts = &.{.{ "--allow-builds", "--no-build" }},
+        .conflicts = &.{
+            .{ "--allow-builds", "--no-build" },
+            .{ "--local", "--global" },
+            .{ "--no-build", "--rebuild" },
+        },
         .positionals = .{ .names = &.{"[name|spec...]"}, .min = 0, .max = null },
         .summary = "Install dependencies into .quickpack/ & write quickpack.lock",
     },
@@ -366,6 +408,7 @@ pub const COMMANDS = [_]Spec{
         .id = .update,
         .name = "update",
         .flags = &UPDATE_FLAGS,
+        .conflicts = &.{.{ "--local", "--global" }},
         .positionals = .{ .names = &.{"[name...]"}, .min = 0, .max = null },
         .summary = "Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`)",
         .sub = &UPDATE_SUBS,
@@ -386,20 +429,20 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .resolve,
         .name = "resolve",
-        .flags = &TARGET_FLAGS,
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
         .positionals = .{ .names = &.{"[dep]"}, .min = 0, .max = 1 },
         .summary = "Resolve per-endpoint module entrypoint (library, symbol, build)",
     },
     .{
         .id = .verify,
         .name = "verify",
-        .flags = &TARGET_FLAGS,
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
         .summary = "Verify every installed file & locked patch in .quickpack/ against quickpack.lock",
     },
     .{
         .id = .scan,
         .name = "scan",
-        .flags = &TARGET_FLAGS,
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
         .positionals = .{ .names = &.{"[path...]"}, .min = 0, .max = null },
         .passthrough = .double_dash_positionals,
         .summary = "Paranoid static supply-chain security + license scan (default: .quickpack)",
@@ -407,7 +450,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .licenses,
         .name = "licenses",
-        .flags = &(TARGET_FLAGS ++ [_]Flag{
+        .flags = &(TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
             .{ .name = "--write-notices", .value = .optional_eq_only, .value_hint = "path" },
         }),
         .summary = "Audit SPDX licenses & attribution across installed packages for the target section",
@@ -415,7 +458,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .notices,
         .name = "notices",
-        .flags = &(TARGET_FLAGS ++ [_]Flag{
+        .flags = &(TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
             .{ .name = "--write", .value = .optional_eq_only, .value_hint = "path" },
         }),
         .summary = "Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle for the target section",
@@ -441,13 +484,13 @@ pub const COMMANDS = [_]Spec{
         .id = .list,
         .name = "list",
         .aliases = &.{ "ls", "status" },
-        .flags = &TARGET_FLAGS,
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
         .summary = "List configured entrypoints, dependencies, and scripts",
     },
     .{
         .id = .run,
         .name = "run",
-        .flags = &TARGET_FLAGS,
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
         .positionals = .{ .names = &.{"<script>"}, .min = 1, .max = 1 },
         .passthrough = .after_script,
         .summary = "Run a `scripts:` entry with .quickpack and endpoint env injected",
@@ -460,21 +503,29 @@ pub const COMMANDS = [_]Spec{
         .default_sub = "list",
     },
     .{
+        .id = .store_group,
+        .name = "store",
+        .summary = "Manage the per-user shared content-addressed package store",
+        .sub = &STORE_SUBS,
+    },
+    .{
         .id = .rollback,
         .name = "rollback",
+        .flags = &GLOBAL_FLAGS,
         .summary = "Restore the previous project installation offline",
     },
     .{
         .id = .gc,
         .name = "gc",
-        .flags = &.{
+        .flags = &(GLOBAL_FLAGS ++ [_]Flag{
             .{ .name = "--dry-run", .value = .none },
-        },
+        }),
         .summary = "Collect unreachable unpinned history",
     },
     .{
         .id = .clean,
         .name = "clean",
+        .flags = &GLOBAL_FLAGS,
         .summary = "Remove .quickpack/ local store",
     },
 };

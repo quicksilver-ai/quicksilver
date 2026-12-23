@@ -28,7 +28,8 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk add https://<host>/<file>[//subdir][#sha256=<hex>]` | Add a direct URL asset or archive/tarball subdir (always pin `#sha256=`) |
 | `qpk add path:<../local-pkg>[//subdir]` | Add a local package directory or monorepo subdir |
 | `qpk approve <name> [--endpoint <ep>] [--device <dev>]` | Review and record a local permit for that package's exact build inputs (stages inputs, runs no build) |
-| `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), run approved builds by default (prompting once `[y/N]` on an interactive TTY for unapproved versions, failing closed on non-TTY; `--no-build` skips builds; `--allow-builds` remains accepted), and write deterministic YAML `quickpack.lock` |
+| `qpk install [name\|spec...] [--endpoint <ep>] [--local] [--rebuild] [-g\|--global]` / `qpk i` | Fetch dependencies into `.quickpack/` (reusing verified entries from `$QUICKPACK_HOME/store/` via copy-on-write clone unless `--local`; `--rebuild` forces fresh builds; `-g`/`--global` targets `$QUICKPACK_HOME/global/`), run approved builds by default in an isolated scratch dir (prompting once `[y/N]` on an interactive TTY for unapproved versions, failing closed on non-TTY; `--no-build` skips builds; `--allow-builds` remains accepted), and write portable v5 YAML `quickpack.lock` (plus `.quickpack/.qpk-receipt` when any package was built) |
+| `qpk store <gc [--dry-run] [--all] \| path>` | Print `$QUICKPACK_HOME/store` path or garbage-collect orphaned staging dirs, corrupted entries, and unreferenced cached sources/builds |
 | `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
 | `qpk resolve [dep] [--endpoint <metal\|cuda\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
@@ -39,7 +40,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
 | `qpk remove <name>` / `qpk clean` | Remove a dependency or wipe `.quickpack/` |
 
-> **Concurrency**: Run one `qpk` command at a time per project and store; running two at once is unsupported. Crash recovery runs automatically before every command reads project state.
+> **Concurrency**: Run one `qpk` command at a time per project directory; shared-store operations under `$QUICKPACK_HOME/store/` are synchronized with `flock(2)` (`LOCK_SH` for installs/clones, `LOCK_EX` for `qpk store gc`). Crash recovery runs automatically before every command reads project state.
 
 ### Monorepo Subpaths (`//subdir` / `subdir:`) & npm-Like SemVer Ranges (`version:`)
 

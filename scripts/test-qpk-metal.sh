@@ -22,7 +22,7 @@ else
   dylib_ext=".so"
 fi
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 ZIG="${ZIG:-zig}"
 CC="${CC:-cc}"

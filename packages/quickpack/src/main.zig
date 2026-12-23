@@ -31,6 +31,8 @@ const cli_args = @import("cli_args.zig");
 const graph = @import("graph.zig");
 const patch_command = @import("patch_command.zig");
 const gc_mod = @import("gc.zig");
+const global_store = @import("global_store.zig");
+const receipt_mod = @import("receipt.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -79,6 +81,7 @@ const Ctx = struct {
     io: std.Io,
     env: *const std.process.Environ.Map,
     cli_env: CliEnv,
+    global_dir: ?[]const u8 = null,
 };
 
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
@@ -283,6 +286,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try runInstallWithGen(ctx, &gen, &m, proposed, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
+            .local_only = parsed.has("--local"),
             .positionals = &names,
             .inline_already_expanded = true,
         });
@@ -317,10 +321,10 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const triple = rc.triple();
     const rewriting_earlier_v4 = lock.earlier_v4_dropped_sections > 0;
     const sec_opt = lock.sectionFor(triple);
-    const dep_in_current = !rewriting_earlier_v4 and (lock.findEntry(dep_name) != null or
-        (sec_opt != null and sec_opt.?.findEntry(dep_name) != null));
-    // Whenever a lockfile exists and `quickpack.yaml` changes, re-resolve (or create) the
-    // current triple's section so its manifest fingerprint cannot go stale (#953).
+    const has_current_sec = !rewriting_earlier_v4 and !lock.isLegacy() and !lock.v4_lock and sec_opt != null;
+    // Whenever a lockfile exists and `quickpack.yaml` changes, update (or create) the
+    // current triple's section so its manifest fingerprint cannot go stale (#953) while
+    // preserving the section's existing `build_mode` (#1355).
     if (lock_read.bytes != null) {
         const inputs = try resolution.prepare(&m);
         const provided_backends = try m.providedBackendsAlloc(allocator);
@@ -329,10 +333,13 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
         _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
-            .remove_root = if (dep_in_current) dep_name else null,
-            .allow_resolution = rewriting_earlier_v4 or !dep_in_current,
+            .remove_root = if (has_current_sec) dep_name else null,
+            .preserve_section_build_mode = has_current_sec,
+            .allow_resolution = !has_current_sec,
             .target_triple = triple,
             .earlier_v4 = lock_policy.earlier_v4,
+            .v4_policy = lock_policy.v4,
+            .use_shared_store = true,
             .provided_backends = @ptrCast(provided_backends),
             .inputs_digest = inputs,
             .tool_env = ctx.cli_env.toolEnv(),
@@ -360,6 +367,8 @@ const InstallOptions = struct {
     offline: bool = false,
     no_build: bool = false,
     allow_builds: bool = false,
+    local_only: bool = false,
+    rebuild: bool = false,
     request: ?@import("approval.zig").Request = null,
     positionals: []const []const u8 = &.{},
     inline_already_expanded: bool = false,
@@ -374,6 +383,8 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .offline = parsed.has("--offline"),
         .no_build = parsed.has("--no-build"),
         .allow_builds = parsed.has("--allow-builds"),
+        .local_only = parsed.has("--local"),
+        .rebuild = parsed.has("--rebuild"),
         .positionals = parsed.positionals.items,
     });
 }
@@ -383,6 +394,7 @@ fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .mode = .lock,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
+        .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
     });
 }
@@ -393,6 +405,7 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
         .no_build = parsed.has("--no-build"),
+        .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
     });
 }
@@ -538,9 +551,13 @@ fn runInstallWithGen(
         effective_run_builds = fm.builds;
         switch (try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, offline)) {
             .warm => {
-                try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, fm.section, "qpk install");
-                std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
-                return;
+                if (!opts.rebuild) {
+                    try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, fm.section, "qpk install");
+                    std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
+                    return;
+                }
+                expected_fingerprint = fm.expected;
+                expected_section_key = fm.section.key;
             },
             .stage => {
                 if (offline) return error.StoreMiss;
@@ -574,6 +591,9 @@ fn runInstallWithGen(
             .request = if (request) |*r| r else null,
             .target_triple = triple,
             .earlier_v4 = lock_policy.earlier_v4,
+            .v4_policy = lock_policy.v4,
+            .use_shared_store = !opts.local_only,
+            .rebuild = opts.rebuild,
             .provided_backends = @ptrCast(provided_backends),
             .inputs_digest = inputs,
             .expected_fingerprint = expected_fingerprint,
@@ -982,6 +1002,15 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
+    var rec_opt: ?receipt_mod.Receipt = if (st_opt) |s|
+        receipt_mod.Receipt.readOptionalFromStoreFd(allocator, s.fd) catch |err| {
+            std.debug.print("qpk verify: FAIL invalid .quickpack/{s}: {s}\n", .{ receipt_mod.RECEIPT_FILE, @errorName(err) });
+            return err;
+        }
+    else
+        null;
+    defer if (rec_opt) |*r| r.deinit();
+
     var ok: usize = 0;
     for (active_sec.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
@@ -1012,7 +1041,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
             return err;
         };
-        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key);
+        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(allocator);
         switch (digest_out) {
             .match => {},
@@ -1157,8 +1186,9 @@ fn verifyEntryDigest(
     section_key: ?[]const u8,
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
+    rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
-    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key);
+    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
         .match => {},
@@ -1371,6 +1401,8 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     const notices_md = try manifest.generateNoticesForEntries(allocator, io, st, proj_name, proj_ver, entries);
     defer allocator.free(notices_md);
+    var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, st.fd);
+    defer rec.deinit();
     for (entries) |*e| {
         var opened_pkg = try st.openPackage(e.kind, e.name);
         defer opened_pkg.deinit(allocator);
@@ -1389,7 +1421,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 return error.IoFailed;
             },
         };
-        try verifyEntryDigest(allocator, "qpk notices", sel.section_key, e, pkg);
+        try verifyEntryDigest(allocator, "qpk notices", sel.section_key, e, pkg, &rec);
     }
 
     if (write_file) {
@@ -2533,6 +2565,11 @@ fn scanLockedEntries(
             return high;
         },
     };
+    var rec = receipt_mod.Receipt.readOptionalFromStoreFd(gpa, st.fd) catch |err| {
+        std.debug.print("[HIGH] .quickpack/{s} (invalid-receipt): generation receipt is malformed or unreadable ({s})\n", .{ receipt_mod.RECEIPT_FILE, @errorName(err) });
+        return err;
+    };
+    defer rec.deinit();
     for (entries) |*le| {
         var opened_pkg = try st.openPackage(le.kind, le.name);
         defer opened_pkg.deinit(gpa);
@@ -2556,7 +2593,7 @@ fn scanLockedEntries(
                 continue;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key);
+        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
         defer digest_out.deinit(gpa);
         switch (digest_out) {
             .match => {},
@@ -2847,15 +2884,34 @@ fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdTree(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    return graph.run(ctx.gpa, ctx.io, .tree, null, null, ctx.cli_env.targetEnv());
+    return graph.run(ctx.gpa, ctx.io, .tree, null, null, ctx.cli_env.targetEnv(), null);
 }
 
 fn cmdWhy(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return graph.run(ctx.gpa, ctx.io, .why, parsed.positional(0).?, null, ctx.cli_env.targetEnv());
+    return graph.run(ctx.gpa, ctx.io, .why, parsed.positional(0).?, null, ctx.cli_env.targetEnv(), null);
 }
 
 fn cmdPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return graph.run(ctx.gpa, ctx.io, .path, parsed.positional(0).?, parsed.get("--from"), ctx.cli_env.targetEnv());
+    return graph.run(ctx.gpa, ctx.io, .path, parsed.positional(0).?, parsed.get("--from"), ctx.cli_env.targetEnv(), ctx.global_dir);
+}
+
+fn cmdStorePath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    const p = try global_store.storeRootPath(ctx.gpa, ctx.cli_env.homeEnv());
+    defer ctx.gpa.free(p);
+    try std.Io.File.stdout().writeStreamingAll(ctx.io, p);
+    try std.Io.File.stdout().writeStreamingAll(ctx.io, "\n");
+}
+
+fn cmdStoreGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const dry_run = parsed.has("--dry-run");
+    const remove_all = parsed.has("--all");
+    const rep = try global_store.gcStore(ctx.gpa, ctx.cli_env.homeEnv(), dry_run, remove_all);
+    const verb = if (dry_run) "would remove" else "removed";
+    std.debug.print(
+        "qpk store gc: {s} {d} staging, {d} corrupted, {d} src (kept {d}), {d} built (kept {d})\n",
+        .{ verb, rep.staging_removed, rep.corrupted_removed, rep.src_removed, rep.src_kept, rep.built_removed, rep.built_kept },
+    );
 }
 
 fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) anyerror!void {
@@ -2995,9 +3051,64 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .rollback => cmdRollback,
         .gc => cmdGc,
         .clean => cmdClean,
+        .store_gc => cmdStoreGc,
+        .store_path => cmdStorePath,
         .script_shorthand => cmdRun,
-        .patch_group, .skill_group, .runtime_group => unreachable,
+        .patch_group, .skill_group, .runtime_group, .store_group => unreachable,
     };
+}
+
+fn enterGlobalProjectIfRequested(
+    ctx: *Ctx,
+    parsed: *cli_args.Parsed,
+    rewritten_specs: *std.ArrayListUnmanaged([]u8),
+) !?[]u8 {
+    if (parsed.spec.id == .skill_install) return null;
+    if (!parsed.has("--global")) return null;
+
+    const gpa = ctx.gpa;
+    // Resolve any relative local path specs against the caller's original CWD BEFORE chdir.
+    if (parsed.spec.id == .add or parsed.spec.id == .install) {
+        for (parsed.positionals.items) |*pos| {
+            const spec = pos.*;
+            const has_path_prefix = std.mem.startsWith(u8, spec, "path:");
+            const rest = if (has_path_prefix)
+                spec["path:".len..]
+            else if (std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../"))
+                spec
+            else
+                continue;
+            if (rest.len == 0 or rest[0] == '/') continue;
+            const split_idx = std.mem.indexOf(u8, rest, "//");
+            const path_part = if (split_idx) |idx| rest[0..idx] else rest;
+            const subdir_suffix = if (split_idx) |idx| rest[idx..] else "";
+            const cwd_abs = try std.process.currentPathAlloc(ctx.io, gpa);
+            defer gpa.free(cwd_abs);
+            const abs_path = try std.fs.path.resolve(gpa, &.{ cwd_abs, path_part });
+            defer gpa.free(abs_path);
+            const abs_spec = if (has_path_prefix)
+                try std.fmt.allocPrint(gpa, "path:{s}{s}", .{ abs_path, subdir_suffix })
+            else
+                try std.fmt.allocPrint(gpa, "{s}{s}", .{ abs_path, subdir_suffix });
+            errdefer gpa.free(abs_spec);
+            try rewritten_specs.append(gpa, abs_spec);
+            pos.* = abs_spec;
+        }
+    }
+
+    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding or installing inline specs.
+    const auto_init = parsed.spec.id == .add or (parsed.spec.id == .install and blk_in: {
+        for (parsed.positionals.items) |pos| {
+            if (manifest.looksLikeShorthandSpec(pos)) break :blk_in true;
+        }
+        break :blk_in false;
+    });
+    const gdir = try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), auto_init);
+    errdefer gpa.free(gdir);
+
+    try fsopen.changeDirPath(gpa, gdir);
+    ctx.global_dir = gdir;
+    return gdir;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -3055,6 +3166,13 @@ pub fn main(init: std.process.Init) !void {
             cli_args.printUsage(gpa, parsed.parent, parsed.spec);
             return;
         }
+        var rewritten_specs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (rewritten_specs.items) |s| gpa.free(s);
+            rewritten_specs.deinit(gpa);
+        }
+        const gdir_owned = try enterGlobalProjectIfRequested(&ctx, &parsed, &rewritten_specs);
+        defer if (gdir_owned) |g| gpa.free(g);
         const handler: Handler = handlerFor(parsed.spec.id);
         handler(&ctx, &parsed) catch |err| {
             if (err == error.UnknownTargetTriple) std.process.exit(2);
