@@ -1711,11 +1711,11 @@ test "gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_sca
         var a_h: [16]f32 = undefined;
         for (&a_h, 0..) |*v, i| v.* = @floatFromInt(i + 1);
         const a4 = (try case.mlxInput("g4_a", .float32, &.{ 2, 2, 2, 2 }, .{ .set = .{ .literal_f32 = &a_h } })).mlx_arr.?;
-        const i0 = (try case.mlxInput("g4_i0", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 0, 1 } } })).mlx_arr.?;
-        const i1 = (try case.mlxInput("g4_i1", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 1, 0 } } })).mlx_arr.?;
-        const i2 = (try case.mlxInput("g4_i2", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 1, 1 } } })).mlx_arr.?;
-        const i3 = (try case.mlxInput("g4_i3", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 0, 1 } } })).mlx_arr.?;
-        const iv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ i0, i1, i2, i3 }, 4);
+        const idx0 = (try case.mlxInput("g4_i0", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 0, 1 } } })).mlx_arr.?;
+        const idx1 = (try case.mlxInput("g4_i1", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 1, 0 } } })).mlx_arr.?;
+        const idx2 = (try case.mlxInput("g4_i2", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 1, 1 } } })).mlx_arr.?;
+        const idx3 = (try case.mlxInput("g4_i3", .int32, &.{2}, .{ .set = .{ .literal_i32 = &.{ 0, 1 } } })).mlx_arr.?;
+        const iv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ idx0, idx1, idx2, idx3 }, 4);
         defer _ = m.mlx_vector_array_free(iv);
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
