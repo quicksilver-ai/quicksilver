@@ -16313,3 +16313,67 @@ test "random keys: one sequence per thread, seeding one leaves the others alone"
     try std.testing.expectEqual(first, b[1]);
     try std.testing.expectEqual(expect_second, RandomSequence.next());
 }
+
+test "stock_fft: planFft covers Stockham, Rader, Bluestein, four-step pow2, and multi-upload Bluestein" {
+    const sf = qs.mlx.stock_fft;
+    const p64 = try sf.planFft(64);
+    try std.testing.expect(!p64.four_step);
+    try std.testing.expectEqual(@as(i32, 1), p64.rader_n);
+    try std.testing.expectEqual(@as(i32, -1), p64.bluestein_n);
+    try std.testing.expectEqual(@as(i32, 0), p64.stockham[2]); // radix 8 skipped for < 512
+    try std.testing.expectEqual(@as(i32, 3), p64.stockham[6]); // 4^3 = 64
+
+    const p512 = try sf.planFft(512);
+    try std.testing.expectEqual(@as(i32, 3), p512.stockham[2]); // 8^3 = 512
+
+    const p17 = try sf.planFft(17);
+    try std.testing.expect(!p17.four_step);
+    try std.testing.expectEqual(@as(i32, 17), p17.rader_n);
+    try std.testing.expectEqual(@as(i32, -1), p17.bluestein_n);
+    try std.testing.expectEqual(@as(i32, 2), p17.rader[6]); // 4^2 = 16
+
+    const p47 = try sf.planFft(47);
+    try std.testing.expect(!p47.four_step);
+    try std.testing.expectEqual(@as(i32, 128), p47.bluestein_n);
+
+    const p323 = try sf.planFft(323);
+    try std.testing.expect(!p323.four_step);
+    try std.testing.expectEqual(@as(i32, 1024), p323.bluestein_n);
+
+    const p8192 = try sf.planFft(8192);
+    try std.testing.expect(p8192.four_step);
+    try std.testing.expectEqual(@as(i32, -1), p8192.bluestein_n);
+    try std.testing.expectEqual(@as(i32, 128), p8192.n1);
+    try std.testing.expectEqual(@as(i32, 64), p8192.n2);
+
+    const p4099 = try sf.planFft(4099);
+    try std.testing.expect(p4099.four_step);
+    try std.testing.expectEqual(@as(i32, 16384), p4099.bluestein_n);
+
+    try std.testing.expectError(qs.Error.UnsupportedOperation, sf.planFft(4096 * 4096 * 2));
+}
+
+test "stock_fft: complex64 GPU array is refused by uint64/generic GPU ops (never runs uint64 kernel)" {
+    // Regression guard per #1369: complex64 uses an 8-byte `.uint64` carrier internally,
+    // so every generic/uint64 GPU op MUST refuse a complex64 array rather than silently
+    // dispatching a uint64 kernel.
+    const vals = [_][2]f32{ .{ 1.0, 2.0 }, .{ 3.0, 4.0 } };
+    const dims = [_]c_int{2};
+    const c_arr = qs.mlx.mlx_array_new_data(&vals, &dims, 1, .complex64);
+    try std.testing.expect(c_arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(c_arr);
+
+    const s = qs.mlx.mlx_default_gpu_stream_new();
+    var out = qs.mlx.mlx_array_new();
+    defer _ = qs.mlx.mlx_array_free(out);
+
+    try std.testing.expect(qs.mlx.mlx_add(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_bitwise_and(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_bitwise_xor(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_bitwise_invert(&out, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_left_shift(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_sum(&out, c_arr, false, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_argmax(&out, c_arr, false, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_maximum(&out, c_arr, c_arr, s) != 0);
+    qs.mlx.dropLatchedErrorUnless(false);
+}

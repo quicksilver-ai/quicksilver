@@ -298,7 +298,7 @@ pub const PrecompiledEntry = extern struct {
 /// Function-constant values for one pipeline, kept sorted by index with no duplicates, so equal
 /// sets have equal bytes. The empty set compiles exactly as `kernelCompile` does.
 pub const FnConstants = struct {
-    pub const capacity = 8;
+    pub const capacity = 24;
     pub const none: FnConstants = .{};
 
     items: [capacity]FnConstant = undefined,

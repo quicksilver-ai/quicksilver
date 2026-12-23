@@ -33,10 +33,22 @@ pub const stock_matmul_ext = @import("stock_matmul_ext.zig");
 pub const random_ext = @import("random_ext.zig");
 pub const ops_compositions = @import("ops_compositions.zig");
 pub const linalg = @import("linalg.zig");
+pub const stock_fft = @import("stock_fft.zig");
 pub const stock_binary = @import("stock_binary.zig");
 pub const stock_copy = @import("stock_copy.zig");
 
-// Forwarded #1369 exports (implementations in `random_ext.zig`, `ops_compositions.zig`, `linalg.zig`).
+pub const mlx_fft_norm = enum(c_int) {
+    backward = 0,
+    ortho = 1,
+    forward = 2,
+    _,
+};
+
+// Forwarded #1369 exports (implementations in `random_ext.zig`, `ops_compositions.zig`, `linalg.zig`, `stock_fft.zig`).
+pub fn mlx_fft_fftn(res: *mlx_array, a: mlx_array, n: ?[*]const c_int, n_num: usize, axes: ?[*]const c_int, axes_num: usize, norm: mlx_fft_norm, s: mlx_stream) callconv(.c) c_int { return stock_fft.mlx_fft_fftn(res, a, n, n_num, axes, axes_num, norm, s); }
+pub fn mlx_fft_ifftn(res: *mlx_array, a: mlx_array, n: ?[*]const c_int, n_num: usize, axes: ?[*]const c_int, axes_num: usize, norm: mlx_fft_norm, s: mlx_stream) callconv(.c) c_int { return stock_fft.mlx_fft_ifftn(res, a, n, n_num, axes, axes_num, norm, s); }
+pub fn mlx_fft_rfftn(res: *mlx_array, a: mlx_array, n: ?[*]const c_int, n_num: usize, axes: ?[*]const c_int, axes_num: usize, norm: mlx_fft_norm, s: mlx_stream) callconv(.c) c_int { return stock_fft.mlx_fft_rfftn(res, a, n, n_num, axes, axes_num, norm, s); }
+pub fn mlx_fft_irfftn(res: *mlx_array, a: mlx_array, n: ?[*]const c_int, n_num: usize, axes: ?[*]const c_int, axes_num: usize, norm: mlx_fft_norm, s: mlx_stream) callconv(.c) c_int { return stock_fft.mlx_fft_irfftn(res, a, n, n_num, axes, axes_num, norm, s); }
 pub fn mlx_random_multivariate_normal(res: *mlx_array, mean: mlx_array, cov: mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_multivariate_normal(res, mean, cov, shape, shape_num, dtype, key, s); }
 pub fn mlx_linalg_cholesky(res: *mlx_array, a: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_cholesky(res, a, upper, s); }
 pub fn mlx_linalg_cholesky_inv(res: *mlx_array, a: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_cholesky_inv(res, a, upper, s); }
@@ -2980,12 +2992,12 @@ const LazyInitSpec = struct {
 };
 
 /// Stock MLX 0.33.0 array layout flags (`mlx/array.h` / `mlx/backend/common/utils.h`).
-const LayoutFlags = struct {
+pub const LayoutFlags = struct {
     contiguous: bool = true,
     row_contiguous: bool = true,
     col_contiguous: bool = true,
 
-    fn forContiguous(dims: []const i32) LayoutFlags {
+    pub fn forContiguous(dims: []const i32) LayoutFlags {
         var total: usize = 1;
         var max_dim: usize = 0;
         for (dims) |d| {
@@ -3003,29 +3015,29 @@ const LayoutFlags = struct {
 
 /// Shape/stride/layout-only projection of an `ArrayBox` (carries ZERO dtype or buffer pointers;
 /// replaces `metaTensor()` so broadcasting and contiguity checks can never observe storage dtype).
-const TensorLayout = struct {
+pub const TensorLayout = struct {
     ndim: u8,
     shape: [ext.types.MAX_DIMS]i32,
     strides: [ext.types.MAX_DIMS]i64,
     data_size: usize,
     flags: LayoutFlags,
 
-    inline fn shapeSlice(self: *const TensorLayout) []const i32 {
+    pub inline fn shapeSlice(self: *const TensorLayout) []const i32 {
         return self.shape[0..self.ndim];
     }
 
-    inline fn stridesSlice(self: *const TensorLayout) []const i64 {
+    pub inline fn stridesSlice(self: *const TensorLayout) []const i64 {
         return self.strides[0..self.ndim];
     }
 
-    inline fn elemCount(self: TensorLayout) usize {
+    pub inline fn elemCount(self: TensorLayout) usize {
         if (self.ndim == 0) return 1;
         var count: usize = 1;
         for (0..self.ndim) |i| count *= @intCast(self.shape[i]);
         return count;
     }
 
-    inline fn isRowContiguous(self: TensorLayout) bool {
+    pub inline fn isRowContiguous(self: TensorLayout) bool {
         if (self.ndim == 0) return true;
         var expected: i64 = 1;
         var i: usize = self.ndim;
@@ -3082,7 +3094,7 @@ const TensorMeta = struct {
 
 /// Logical metadata projection (`LogicalBox.meta()`): exposes true `mlx_dtype` (including
 /// `.float64` and `.complex64`) with NO `ext.DType` field; width comes solely from `mlx_dtype_size`.
-const LogicalMeta = struct {
+pub const LogicalMeta = struct {
     dtype: mlx_dtype,
     ndim: u8,
     shape: [ext.types.MAX_DIMS]i32,
@@ -3090,30 +3102,30 @@ const LogicalMeta = struct {
     data_size: usize,
     flags: LayoutFlags,
 
-    inline fn shapeSlice(self: *const LogicalMeta) []const i32 {
+    pub inline fn shapeSlice(self: *const LogicalMeta) []const i32 {
         return self.shape[0..self.ndim];
     }
 
-    inline fn stridesSlice(self: *const LogicalMeta) []const i64 {
+    pub inline fn stridesSlice(self: *const LogicalMeta) []const i64 {
         return self.strides[0..self.ndim];
     }
 
-    inline fn elemCount(self: LogicalMeta) usize {
+    pub inline fn elemCount(self: LogicalMeta) usize {
         if (self.ndim == 0) return 1;
         var count: usize = 1;
         for (0..self.ndim) |i| count *= @intCast(self.shape[i]);
         return count;
     }
 
-    inline fn byteSize(self: LogicalMeta) usize {
+    pub inline fn byteSize(self: LogicalMeta) usize {
         return mlx_dtype_size(self.dtype);
     }
 
-    inline fn nbytes(self: LogicalMeta) usize {
+    pub inline fn nbytes(self: LogicalMeta) usize {
         return self.elemCount() * self.byteSize();
     }
 
-    inline fn isRowContiguous(self: LogicalMeta) bool {
+    pub inline fn isRowContiguous(self: LogicalMeta) bool {
         if (self.ndim == 0) return true;
         var expected: i64 = 1;
         var i: usize = self.ndim;
@@ -3126,7 +3138,7 @@ const LogicalMeta = struct {
         return true;
     }
 
-    inline fn layout(self: LogicalMeta) TensorLayout {
+    pub inline fn layout(self: LogicalMeta) TensorLayout {
         return .{
             .ndim = self.ndim,
             .shape = self.shape,
@@ -3140,7 +3152,7 @@ const LogicalMeta = struct {
 /// Opaque logical-dtype handle for ops listed in `host_f64_ops.tsv` (`logicalBoxFromArr`).
 /// Distinct type from `*ArrayBox` (device handle): carries `meta().dtype: mlx_dtype` and CANNOT
 /// be passed to `encodeOp*`, `castBox`, `gpuTensor`, or `outputTensor` without `asDevice(...)`.
-const LogicalBox = opaque {
+pub const LogicalBox = opaque {
     inline fn raw(self: *LogicalBox) *ArrayBox {
         return @ptrCast(@alignCast(self));
     }
@@ -3149,7 +3161,7 @@ const LogicalBox = opaque {
         return @ptrCast(@alignCast(self));
     }
 
-    inline fn meta(self: *const LogicalBox) LogicalMeta {
+    pub inline fn meta(self: *const LogicalBox) LogicalMeta {
         const b = self.rawConst();
         return .{
             .dtype = b.logical_dtype,
@@ -3161,12 +3173,20 @@ const LogicalBox = opaque {
         };
     }
 
-    inline fn layout(self: *const LogicalBox) TensorLayout {
+    pub inline fn layout(self: *const LogicalBox) TensorLayout {
         return self.rawConst().layout();
     }
 
-    inline fn isEmpty(self: *const LogicalBox) bool {
+    pub inline fn isEmpty(self: *const LogicalBox) bool {
         return self.rawConst().storage == .empty;
+    }
+
+    pub inline fn isHostOnlyBuf(self: *const LogicalBox) bool {
+        return self.rawConst().isHostOnlyBuf();
+    }
+
+    pub inline fn setOutputLayout(self: *LogicalBox, l: TensorLayout) void {
+        self.raw().setOutputLayout(l);
     }
 
     inline fn isWritable(self: *const LogicalBox, kind: WriteKind) bool {
@@ -3185,15 +3205,15 @@ const LogicalBox = opaque {
         return &self.rawConst().strides_u;
     }
 
-    inline fn retain(self: *LogicalBox) void {
+    pub inline fn retain(self: *LogicalBox) void {
         self.raw().retain();
     }
 
-    inline fn release(self: *LogicalBox) void {
+    pub inline fn release(self: *LogicalBox) void {
         self.raw().release();
     }
 
-    inline fn ensureHostReadable(self: *LogicalBox) ext.Error!void {
+    pub inline fn ensureHostReadable(self: *LogicalBox) ext.Error!void {
         return ensureHostReadableRaw(self.raw());
     }
 
@@ -3201,8 +3221,20 @@ const LogicalBox = opaque {
         return ensureHostWritableRaw(self.raw());
     }
 
-    inline fn hostPtrAfterEnsure(self: *const LogicalBox) ?[*]u8 {
+    pub inline fn hostPtrAfterEnsure(self: *const LogicalBox) ?[*]u8 {
         return self.rawConst().hostPtrAfterEnsure();
+    }
+
+    /// Unwrap ONLY for complex64-aware MLX Metal routes (`stock_fft.zig`).
+    /// Generic GPU ops MUST use `asDevice(...)`, which refuses `.complex64`.
+    pub inline fn asGpuComplexOrDevice(self: *LogicalBox) ext.Error!*ArrayBox {
+        const b = self.raw();
+        if (b.logical_dtype == .complex64) {
+            if (b.isHostOnlyBuf()) return ext.Error.InvalidDType;
+            return b;
+        }
+        _ = try toQsDType(b.logical_dtype);
+        return b;
     }
 
     inline fn asDevice(self: *LogicalBox, comptime op_name: []const u8) ?*ArrayBox {
@@ -3215,7 +3247,7 @@ const LogicalBox = opaque {
         }
     }
 
-    inline fn toArray(self: *LogicalBox) mlx_array {
+    pub inline fn toArray(self: *LogicalBox) mlx_array {
         return .{ .ctx = @ptrCast(self) };
     }
 };
@@ -3228,14 +3260,14 @@ fn recordUnsupportedDTypeError(comptime op_name: []const u8, dt: mlx_dtype) void
     }
 }
 
-const ContiguityCheck = struct {
+pub const ContiguityCheck = struct {
     no_broadcast_data_size: usize,
     row_contiguous: bool,
     col_contiguous: bool,
 };
 
 /// Stock MLX `check_contiguity` (`mlx/backend/common/utils.h:197-214`).
-fn checkContiguityLayout(shape: []const i32, strides: []const i64) ContiguityCheck {
+pub fn checkContiguityLayout(shape: []const i32, strides: []const i64) ContiguityCheck {
     var no_bsx: usize = 1;
     var f_stride: i64 = 1;
     var b_stride: i64 = 1;
@@ -3530,11 +3562,37 @@ pub const ArrayBox = struct {
                 if (self.storage != .empty) {
                     std.debug.assert(self._tensor_raw.dtype == .uint64);
                     std.debug.assert(self.mat_state.load(.acquire) == 0);
-                    std.debug.assert(self.storage == .host_buf or self.storage == .view_of);
                 }
             },
             else => unreachable,
         }
+    }
+
+    /// Retags a freshly allocated `.uint64` (8-byte/elem) box as logical `.complex64` with
+    /// the given layout (strides, data_size, flags).
+    fn retagAsComplex64WithLayout(self: *ArrayBox, l: TensorLayout) *LogicalBox {
+        std.debug.assert(self._tensor_raw.dtype == .uint64);
+        std.debug.assert(self.mat_state.load(.acquire) == 0);
+        self.logical_dtype = .complex64;
+        self._tensor_raw.ndim = l.ndim;
+        self._tensor_raw.shape = l.shape;
+        self.setOutputLayout(l);
+        self.assertDTypeInvariant();
+        return self.toLogical();
+    }
+
+    fn setLayoutForAlloc(self: *ArrayBox, l: TensorLayout) void {
+        self._tensor_raw.ndim = l.ndim;
+        self._tensor_raw.shape = l.shape;
+        self.setOutputLayout(l);
+    }
+
+    pub fn isHostOnlyBuf(self: *const ArrayBox) bool {
+        return self.rootBoxConst().storage == .host_buf;
+    }
+
+    inline fn ownerHold(self: *const ArrayBox) ?*ext.Hold {
+        return self._tensor_raw.owner;
     }
 
     /// A new output's strides, data_size and flags, as stock's `set_*_output_data` give them.
@@ -3826,6 +3884,18 @@ pub const ArrayBox = struct {
         _ = try toQsDType(self.logical_dtype);
         try self.materializeIfLazy();
         return self._tensor_raw;
+    }
+
+    /// Raw `ext.Tensor` (`.uint64` 8-byte carrier for `.complex64`) ONLY for complex64-aware
+    /// MLX Metal routes (`stock_fft.zig`). Generic ops MUST use `gpuTensor()` / `outputTensor()`.
+    pub inline fn gpuTensorAllowComplex64(self: *ArrayBox) ext.Error!ext.Tensor {
+        if (self.logical_dtype == .complex64) {
+            if (self.isHostOnlyBuf()) return ext.Error.InvalidDType;
+            std.debug.assert(self._tensor_raw.dtype == .uint64);
+            std.debug.assert(self.mat_state.load(.acquire) == 0);
+            return self._tensor_raw;
+        }
+        return self.gpuTensor();
     }
 
     inline fn outputTensor(self: *const ArrayBox) ext.Tensor {
@@ -4430,7 +4500,7 @@ fn makeLogicalViewWithOffset(
     vt.strides = new_layout.strides;
     if (toQsDType(logical_dtype)) |qs_dt| {
         vt.dtype = qs_dt;
-    } else |_| if (logical_dtype == .float64) {
+    } else |_| if (logical_dtype == .float64 or logical_dtype == .complex64) {
         vt.dtype = .uint64;
     }
     const stale_none = (!parent_needs_sync and hasNoBacking(vt) and !hasNoBacking(p._tensor_raw));
@@ -4544,6 +4614,78 @@ fn materializeQuantSlot(group: *LazyQuantGroup, slot: u8) ext.Error!*ArrayBox {
 
 pub inline fn isCpuStream(s: mlx_stream) bool {
     return s.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_stream_token));
+}
+
+pub fn makeComplexOrLogicalViewWithOffset(
+    parent: *LogicalBox,
+    new_layout: TensorLayout,
+    logical_dtype: mlx_dtype,
+    rel_byte_offset: usize,
+) ext.Error!*LogicalBox {
+    return makeLogicalViewWithOffset(parent, new_layout, logical_dtype, rel_byte_offset);
+}
+
+pub fn logicalBoxFromArrPub(a: mlx_array) ?*LogicalBox {
+    return logicalBoxFromArr("mlx_astype", a);
+}
+
+pub fn assignLogicalResultPub(res: *mlx_array, box: *LogicalBox) void {
+    assignLogicalResult(res, box);
+}
+
+pub fn arrFromLogicalPub(box: *LogicalBox) mlx_array {
+    return arrFromLogical(box);
+}
+
+pub fn allocGpuComplex64BoxWithLayout(layout: TensorLayout, gpu_only: bool) ext.Error!*LogicalBox {
+    const elem_cnt = layout.elemCount();
+    const box = if (layout.data_size == elem_cnt)
+        try allocBoxWithPolicy(layout.shapeSlice(), .uint64, gpu_only)
+    else blk: {
+        const ds_i32 = std.math.cast(i32, layout.data_size) orelse return ext.Error.InvalidShape;
+        break :blk try allocBoxWithPolicy(&.{ds_i32}, .uint64, gpu_only);
+    };
+    return box.retagAsComplex64WithLayout(layout);
+}
+
+pub fn allocGpuComplex64Box(dims: []const i32, gpu_only: bool) ext.Error!*LogicalBox {
+    const tmp = try ext.Tensor.initContiguous(null, 0, null, dims, .uint64);
+    return allocGpuComplex64BoxWithLayout(.{
+        .ndim = tmp.ndim,
+        .shape = tmp.shape,
+        .strides = tmp.strides,
+        .data_size = tmp.elemCount(),
+        .flags = LayoutFlags.forContiguous(dims),
+    }, gpu_only);
+}
+
+pub fn allocGpuDeviceBoxWithLayout(layout: TensorLayout, dt: ext.DType, gpu_only: bool) ext.Error!*LogicalBox {
+    const elem_cnt = layout.elemCount();
+    const box = if (layout.data_size == elem_cnt)
+        try allocBoxWithPolicy(layout.shapeSlice(), dt, gpu_only)
+    else blk: {
+        const ds_i32 = std.math.cast(i32, layout.data_size) orelse return ext.Error.InvalidShape;
+        break :blk try allocBoxWithPolicy(&.{ds_i32}, dt, gpu_only);
+    };
+    box.setLayoutForAlloc(layout);
+    return box.toLogical();
+}
+
+pub fn ensureGpuComplex64Box(src: *LogicalBox) ext.Error!*LogicalBox {
+    if (src.meta().dtype != .complex64) return ext.Error.InvalidDType;
+    if (!src.isHostOnlyBuf() or src.meta().data_size == 0) {
+        src.retain();
+        return src;
+    }
+    const out = try allocGpuComplex64BoxWithLayout(src.layout(), false);
+    errdefer out.release();
+    const nb = std.math.mul(usize, src.meta().data_size, 8) catch return ext.Error.OutOfMemory;
+    if (nb > 0) {
+        const sp = src.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
+        const dp = out.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
+        @memcpy(dp[0..nb], sp[0..nb]);
+    }
+    return out;
 }
 
 fn allocHostComplex64BoxWithLayout(layout: TensorLayout) ext.Error!*LogicalBox {
@@ -4696,6 +4838,7 @@ fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64) void {
 }
 
 fn copyHostComplex64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
+    try src.ensureHostReadable();
     const out = try allocHostComplex64Box(src.meta().shapeSlice());
     errdefer out.release();
     const total = src.meta().elemCount();
@@ -4800,7 +4943,18 @@ fn encodeOp(
     comptime body: anytype,
     args: anytype,
 ) ext.Error!void {
-    return encodeOpImpl(false, inputs, outputs, &.{}, &.{}, null, body, args);
+    return encodeOpImpl(false, false, inputs, outputs, &.{}, &.{}, null, body, args);
+}
+
+/// Complex64-aware variant of `encodeOp` ONLY for MLX Metal routes that explicitly dispatch
+/// `complex64` kernels (`stock_fft.zig`). Generic ops MUST use `encodeOp*` which refuses `.complex64`.
+pub fn encodeComplexOp(
+    inputs: []const *ArrayBox,
+    outputs: []const *ArrayBox,
+    comptime body: anytype,
+    args: anytype,
+) ext.Error!void {
+    return encodeOpImpl(false, true, inputs, outputs, &.{}, &.{}, null, body, args);
 }
 
 /// Allocates one output box (using `.timeline` when encoding into stream 0's timeline CB, or
@@ -4812,7 +4966,7 @@ fn encodeOpAlloc1(
     args: anytype,
 ) ext.Error!*ArrayBox {
     var outs: [1]*ArrayBox = undefined;
-    try encodeOpImpl(true, inputs, &.{}, &.{spec}, &outs, null, body, args);
+    try encodeOpImpl(true, false, inputs, &.{}, &.{spec}, &outs, null, body, args);
     return outs[0];
 }
 
@@ -4826,12 +4980,13 @@ fn encodeOpAllocN(
     args: anytype,
 ) ext.Error![N]*ArrayBox {
     var outs: [N]*ArrayBox = undefined;
-    try encodeOpImpl(true, inputs, &.{}, &specs, &outs, null, body, args);
+    try encodeOpImpl(true, false, inputs, &.{}, &specs, &outs, null, body, args);
     return outs;
 }
 
 fn encodeOpImpl(
     comptime has_alloc: bool,
+    comptime allow_complex64: bool,
     inputs: []const *ArrayBox,
     outputs: []const *ArrayBox,
     alloc_specs: []const OutputSpec,
@@ -4844,12 +4999,28 @@ fn encodeOpImpl(
         std.debug.assert(outputs.len == 0 and alloc_specs.len == alloc_out.len);
     }
     for (inputs) |ib| {
-        _ = toQsDType(ib.logical_dtype) catch return ext.Error.InvalidDType;
+        if (comptime allow_complex64) {
+            if (ib.logical_dtype == .complex64) {
+                if (ib.isHostOnlyBuf()) return ext.Error.InvalidDType;
+            } else {
+                _ = toQsDType(ib.logical_dtype) catch return ext.Error.InvalidDType;
+            }
+        } else {
+            _ = toQsDType(ib.logical_dtype) catch return ext.Error.InvalidDType;
+        }
         try ib.materializeIfLazy();
     }
     if (comptime !has_alloc) {
         for (outputs) |ob| {
-            _ = toQsDType(ob.logical_dtype) catch return ext.Error.InvalidDType;
+            if (comptime allow_complex64) {
+                if (ob.logical_dtype == .complex64) {
+                    if (ob.isHostOnlyBuf()) return ext.Error.InvalidDType;
+                } else {
+                    _ = toQsDType(ob.logical_dtype) catch return ext.Error.InvalidDType;
+                }
+            } else {
+                _ = toQsDType(ob.logical_dtype) catch return ext.Error.InvalidDType;
+            }
             try ob.materializeIfLazy();
         }
     }
@@ -6875,7 +7046,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     };
     if (tls_session) |sess| {
         if (sess.owner_rt_id == 0) {
-            if (box.raw().rootBox().outputTensor().owner) |owner| {
+            if (box.raw().rootBox().ownerHold()) |owner| {
                 owner.waitForReuse() catch |e| {
                     recordZigError(e);
                     return -1;
@@ -7381,11 +7552,17 @@ pub fn mlx_array_new_data(
             return arrFromLogical(box);
         }
         if (dtype == .complex64) {
-            const box = allocHostComplex64Box(dims[0..nd]) catch return .{ .ctx = null };
+            const box = allocGpuComplex64Box(dims[0..nd], false) catch
+                (allocHostComplex64Box(dims[0..nd]) catch return .{ .ctx = null });
             const nb = box.meta().nbytes();
             if (nb > 0) {
                 const src_p: [*]const u8 = @ptrCast(data.?);
-                @memcpy(box.hostPtrAfterEnsure().?[0..nb], src_p[0..nb]);
+                if (box.hostPtrAfterEnsure()) |hp| {
+                    @memcpy(hp[0..nb], src_p[0..nb]);
+                } else {
+                    box.release();
+                    return .{ .ctx = null };
+                }
             }
             return arrFromLogical(box);
         }
@@ -9885,7 +10062,10 @@ fn ensureContiguousBox(src: *ArrayBox) ext.Error!*ArrayBox {
 
 fn copyLogicalContiguous(src: *LogicalBox) ext.Error!*LogicalBox {
     if (src.meta().dtype == .float64) return copyHostF64Contiguous(src);
-    if (src.meta().dtype == .complex64) return copyHostComplex64Contiguous(src);
+    if (src.meta().dtype == .complex64) {
+        if (!src.isHostOnlyBuf()) return stock_fft.copyComplex64ContiguousGpu(src);
+        return copyHostComplex64Contiguous(src);
+    }
     const dev = src.asDevice("copy") orelse return ext.Error.InvalidDType;
     return (try copyBoxContiguous(dev)).toLogical();
 }
@@ -10647,7 +10827,6 @@ fn boxBufferBytes(box: *const LogicalBox) usize {
 pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_contiguous", a) orelse return -1;
     if (src.isEmpty()) return -1;
-    if (src.meta().dtype == .complex64 and !isCpuStream(s)) return failErr("[contiguous] complex64 is not supported on the GPU");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[contiguous] float64 is not supported on the GPU");
     const extra_bytes: usize = 16384;
     const in_buf_len = boxBufferBytes(src);
@@ -10665,7 +10844,14 @@ pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: m
 pub fn mlx_copy(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_copy", a) orelse return -1;
     if (src.isEmpty()) return -1;
-    if (src.meta().dtype == .complex64) return failErr("[copy] complex64 is not supported");
+    if (src.meta().dtype == .complex64) {
+        const out = if (isCpuStream(s))
+            (copyHostComplex64Contiguous(src) catch return -1)
+        else
+            (stock_fft.copyComplex64ContiguousGpu(src) catch return -1);
+        assignLogicalResult(res, out);
+        return 0;
+    }
     if (src.meta().dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[copy] float64 is not supported on the GPU");
         const out = copyHostF64PreserveLayout(src) catch return -1;
@@ -10697,7 +10883,6 @@ pub fn mlx_slice(
 ) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_slice", a) orelse return -1;
     if (src.isEmpty()) return -1;
-    if (src.meta().dtype == .complex64) return failErr("[slice] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     if (start_num != nd or stop_num != nd or strides_num != nd) return -1;
@@ -11191,7 +11376,7 @@ pub fn mlx_slice_update_inplace(
         }
     };
     const est_threads: u32 = @intCast(@min(total_elems, std.math.maxInt(u32)));
-    encodeOpImpl(false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch return -1), (dst_box.gpuTensor() catch return -1), out_byte_off, plan }) catch {
+    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch return -1), (dst_box.gpuTensor() catch return -1), out_byte_off, plan }) catch {
         return -1;
     };
     return 0;
@@ -12089,6 +12274,24 @@ pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtyp
         const out = allocHostF64Box(dims[0..shape_num]) catch return -1;
         const nb = out.meta().nbytes();
         if (nb > 0) @memset(out.hostPtrAfterEnsure().?[0..nb], 0);
+        assignLogicalResult(res, out);
+        return 0;
+    }
+    if (dtype == .complex64) {
+        var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        if (shape_num > 0) {
+            const sp = shape orelse return -1;
+            for (0..shape_num) |i| {
+                if (sp[i] < 0) return -1;
+                dims[i] = @intCast(sp[i]);
+            }
+        }
+        const out = if (isCpuStream(s)) blk: {
+            const b = allocHostComplex64Box(dims[0..shape_num]) catch return -1;
+            const nb = b.meta().nbytes();
+            if (nb > 0) @memset(b.hostPtrAfterEnsure().?[0..nb], 0);
+            break :blk b;
+        } else (stock_fft.allocZeroComplex64Gpu(dims[0..shape_num]) catch return -1);
         assignLogicalResult(res, out);
         return 0;
     }
@@ -13182,7 +13385,10 @@ pub fn mlx_pad(
 pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     const ab = logicalBoxFromArr("mlx_astype", a) orelse return -1;
     if (ab.isEmpty()) return -1;
-    if (ab.meta().dtype == .complex64 or dtype == .complex64) return failErr("[astype] complex64 is not supported");
+    if (ab.meta().dtype == .complex64 or dtype == .complex64) {
+        if (ab.meta().dtype == .complex64 and dtype == .complex64) return mlx_array_set(res, a);
+        return stock_fft.astypeComplex64(res, ab, dtype, s);
+    }
     const src_f64 = ab.meta().dtype == .float64;
     const dst_f64 = dtype == .float64;
     if (src_f64 or dst_f64) {
@@ -13451,16 +13657,16 @@ pub fn mlx_trunc(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 
 /// Stock returns the array itself: `positive` always, `conjugate` and `real` for input that is not complex.
 pub fn mlx_positive(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return mlx_array_set(res, a); }
-pub fn mlx_conjugate(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    if (mlx_array_dtype(a) == .complex64) return failErr("[conjugate] complex64 is not supported");
+pub fn mlx_conjugate(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Conjugate, s);
     return mlx_array_set(res, a);
 }
-pub fn mlx_real(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    if (mlx_array_dtype(a) == .complex64) return failErr("[real] complex64 is not supported");
+pub fn mlx_real(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Real, s);
     return mlx_array_set(res, a);
 }
 pub fn mlx_imag(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (mlx_array_dtype(a) == .complex64) return failErr("[imag] complex64 is not supported");
+    if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Imag, s);
     return mlx_zeros_like(res, a, s);
 }
 
@@ -14021,6 +14227,9 @@ pub fn mlx_subtract(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) 
     return runBinaryOpLogical("mlx_subtract", res, a, b, 1, false, s);
 }
 pub fn mlx_multiply(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) {
+        return stock_fft.multiplyComplex64(res, a, b, s);
+    }
     return runBinaryOpLogical("mlx_multiply", res, a, b, 2, false, s);
 }
 

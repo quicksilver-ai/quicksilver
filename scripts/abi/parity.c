@@ -8263,6 +8263,83 @@ static void f_fft_hadamard_refusals(const row *r) {
     emit_ints(r->id,refused,8);
     release(x); release(out); release(e); release(odd);
 }
+// FFT GPU parity (#1369): Stockham, Rader, fused Bluestein (+ twiddle table), four-step pow2,
+// multi-upload Bluestein, strided load, 2D/3D ND, norms, pad/truncate, and error refusals.
+static mlx_array make_fft_input(const row *r) {
+    note_input(r,r->dt);
+    size_t elems=1;
+    for(int i=0;i<r->rank;i++) elems*=(size_t)r->dims[i];
+    if(r->dt==MLX_COMPLEX64) {
+        float *buf=(float*)malloc((elems*2+2)*sizeof(float));
+        for(size_t i=0;i<elems*2;i++) {
+            uint32_t h=(uint32_t)(i*2654435761u+17u);
+            buf[i]=((float)(int32_t)(h%2001)-1000.0f)*0.001f;
+        }
+        mlx_array a=mlx_array_new_data(buf,r->dims,r->rank,MLX_COMPLEX64);
+        free(buf);
+        return a;
+    }
+    if(r->dt==MLX_INT32) {
+        int32_t *buf=(int32_t*)malloc((elems+1)*sizeof(int32_t));
+        for(size_t i=0;i<elems;i++) buf[i]=(int32_t)((i*13+5)%29)-14;
+        mlx_array a=mlx_array_new_data(buf,r->dims,r->rank,MLX_INT32);
+        free(buf);
+        return a;
+    }
+    float *buf=(float*)malloc((elems+1)*sizeof(float));
+    for(size_t i=0;i<elems;i++) {
+        uint32_t h=(uint32_t)(i*2654435761u+31u);
+        buf[i]=((float)(int32_t)(h%2001)-1000.0f)*0.001f;
+    }
+    mlx_array a=mlx_array_new_data(buf,r->dims,r->rank,MLX_FLOAT32);
+    free(buf);
+    return a;
+}
+static void f_fft_1369(const row *r) {
+    int p=r->param;
+    mlx_array x=make_fft_input(r);
+    if(p==26) {
+        mlx_array out=mlx_array_new(), sc=mlx_array_new_data((float[]){1.0f},NULL,0,MLX_FLOAT32);
+        int32_t refused[8];
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        refused[0]=mlx_fft_fftn(&out,sc,(int[]){1},1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s)!=0;
+        refused[1]=mlx_fft_fftn(&out,x,(int[]){2},1,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,s)!=0;
+        refused[2]=mlx_fft_fftn(&out,x,(int[]){0},1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s)!=0;
+        refused[3]=mlx_fft_fftn(&out,x,(int[]){2,2},2,(int[]){0,0},2,MLX_FFT_NORM_BACKWARD,s)!=0;
+        refused[4]=mlx_fft_fftn(&out,x,(int[]){2},1,(int[]){2},1,MLX_FFT_NORM_BACKWARD,s)!=0;
+        refused[5]=mlx_fft_ifftn(&out,x,(int[]){-1},1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s)!=0;
+        refused[6]=mlx_fft_rfftn(&out,x,(int[]){0},1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s)!=0;
+        refused[7]=mlx_fft_irfftn(&out,x,(int[]){0},1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s)!=0;
+        mlx_set_error_handler(report_error,NULL,NULL);
+        emit_ints(r->id,refused,8);
+        release(sc); release(out); release(x);
+        return;
+    }
+    int last=r->dims[r->rank-1];
+    if(p==0||p==7) RUN(mlx_fft_fftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==1) RUN(mlx_fft_fftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_ORTHO,s));
+    else if(p==2) RUN(mlx_fft_fftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_FORWARD,s));
+    else if(p==3) RUN(mlx_fft_fftn(&y,x,&r->dims[0],1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==4) RUN(mlx_fft_fftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==5) RUN(mlx_fft_fftn(&y,x,r->dims,3,(int[]){0,1,2},3,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==6) RUN(mlx_fft_fftn(&y,x,(int[]){4,16},2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==10) RUN(mlx_fft_ifftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==11) RUN(mlx_fft_ifftn(&y,x,r->dims,3,(int[]){0,1,2},3,MLX_FFT_NORM_ORTHO,s));
+    else if(p==12) RUN(mlx_fft_ifftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_FORWARD,s));
+    else if(p==13) RUN(mlx_fft_ifftn(&y,x,&r->dims[0],1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==15) RUN(mlx_fft_rfftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==16) RUN(mlx_fft_rfftn(&y,x,&r->dims[0],1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==17) RUN(mlx_fft_rfftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_ORTHO,s));
+    else if(p==18) RUN(mlx_fft_rfftn(&y,x,r->dims,3,(int[]){0,1,2},3,MLX_FFT_NORM_FORWARD,s));
+    else if(p==19) RUN(mlx_fft_rfftn(&y,x,(int[]){4,16},2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==20) { int n=(last-1)*2; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,s)); }
+    else if(p==21) { int n=(last-1)*2+1; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,s)); }
+    else if(p==22) { int n=(r->dims[0]-1)*2; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){0},1,MLX_FFT_NORM_BACKWARD,s)); }
+    else if(p==23) { int ns[2]={r->dims[0],(r->dims[1]-1)*2}; RUN(mlx_fft_irfftn(&y,x,ns,2,(int[]){0,1},2,MLX_FFT_NORM_ORTHO,s)); }
+    else if(p==24) { int ns[3]={r->dims[0],r->dims[1],(r->dims[2]-1)*2+1}; RUN(mlx_fft_irfftn(&y,x,ns,3,(int[]){0,1,2},3,MLX_FFT_NORM_FORWARD,s)); }
+    else if(p==25) RUN(mlx_fft_irfftn(&y,x,(int[]){4,24},2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,s));
+    release(x);
+}
 
 // Runtime invariants on both providers: asserts only. GPU names, handles and allocation counters
 // are process-specific; the compared rows are in cases.inc.
