@@ -6768,6 +6768,43 @@ static void f_nax(const row *r) {
     OK(mlx_metal_is_nax_available(&nax));
     emit_ints(r->id,(int32_t[]){nax},1);
 }
+typedef struct { int calls; char msg[512]; } capture_err_payload;
+static void noop_capture_dtor(void *data) { (void)data; }
+static void record_capture_err(const char *msg, void *data) {
+    capture_err_payload *p=(capture_err_payload *)data;
+    ++p->calls;
+    if (msg) {
+        // mlx-c's _mlx_error appends " at <file>:<line>" to the C++ exception string.
+        const char *at=strstr(msg," at ");
+        size_t n=at ? (size_t)(at-msg) : strlen(msg);
+        if (n>=sizeof(p->msg)) n=sizeof(p->msg)-1;
+        memcpy(p->msg,msg,n);
+        p->msg[n]='\0';
+    }
+}
+static void f_metal_capture(const row *r) {
+    capture_err_payload p_empty={0}, p_file={0};
+    OK(mlx_metal_set_metallib_path(""));
+    mlx_set_error_handler(record_capture_err,&p_empty,noop_capture_dtor);
+    int rc_empty=mlx_metal_start_capture("");
+    if (rc_empty==0) OK(mlx_metal_stop_capture());
+    mlx_set_error_handler(record_capture_err,&p_file,noop_capture_dtor);
+    int rc_file=mlx_metal_start_capture("/tmp/qs_parity_no_capture.gputrace");
+    mlx_set_error_handler(report_error,NULL,NULL);
+    OK(mlx_metal_stop_capture());
+    size_t n1=strlen(p_empty.msg), n2=strlen(p_file.msg);
+    unsigned char buf[4+512+1+512+1];
+    buf[0]=(unsigned char)(rc_empty!=0);
+    buf[1]=(unsigned char)p_empty.calls;
+    buf[2]=(unsigned char)(rc_file!=0);
+    buf[3]=(unsigned char)p_file.calls;
+    memcpy(buf+4,p_empty.msg,n1+1);
+    memcpy(buf+4+n1+1,p_file.msg,n2+1);
+    int total=(int)(4+n1+1+n2+1);
+    mlx_array a=mlx_array_new_data(buf,(int[]){total},1,MLX_UINT8);
+    emit(r->id,a);
+    release(a);
+}
 // mlx_set_*_limit returns the previous limit: set L1 (returns the default), set L2 (returns L1),
 // restore (returns L2). Both providers run on one device, so the defaults compare too.
 static void f_limits(const row *r) {

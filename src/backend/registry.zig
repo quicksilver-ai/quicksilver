@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 6`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 7`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -31,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 6;
+pub const QS_BACKEND_ABI_VERSION: u32 = 7;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -129,6 +129,8 @@ pub const QsBackendVTable = extern struct {
     device_init_default: ?*const fn (?*const QsBackendConfig, ?*QsBackendDeviceInfo, ?*?*anyopaque) callconv(.c) c_int,
     device_release: ?*const fn (?*anyopaque) callconv(.c) void,
     device_arch_name: ?*const fn (?*anyopaque, ?[*]u8, usize) callconv(.c) c_int,
+    capture_start: ?*const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) c_int,
+    capture_stop: ?*const fn (?*anyopaque) callconv(.c) void,
     stream_create: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
     stream_release: ?*const fn (?*anyopaque) callconv(.c) void,
 
@@ -191,6 +193,7 @@ pub const SlotShape = enum {
     device_init_default,
     void_1,
     device_arch_name,
+    capture_start,
     create_handle,
     void_2,
     buffer_alloc,
@@ -231,6 +234,8 @@ pub const SLOT_MAP = [_]SlotMapping{
     .{ .hal_name = "deviceInitDefault", .c_name = "device_init_default", .shape = .device_init_default },
     .{ .hal_name = "deviceRelease", .c_name = "device_release", .shape = .void_1 },
     .{ .hal_name = "deviceArchName", .c_name = "device_arch_name", .shape = .device_arch_name },
+    .{ .hal_name = "captureStart", .c_name = "capture_start", .shape = .capture_start },
+    .{ .hal_name = "captureStop", .c_name = "capture_stop", .shape = .void_1 },
     .{ .hal_name = "streamCreate", .c_name = "stream_create", .shape = .create_handle, .fail_err = Error.QueueCreateFailed },
     .{ .hal_name = "streamRelease", .c_name = "stream_release", .shape = .void_1 },
     .{ .hal_name = "residencyAdd", .c_name = "residency_add", .shape = .void_2 },
@@ -866,6 +871,11 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             const len: usize = @min(@as(usize, @intCast(n)), out.len - 1);
             return out[0..len];
         }
+        fn callCaptureStart(dev: *anyopaque, path: [:0]const u8) Error!void {
+            const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
+            if (f(dev, path.ptr) != 0) return Error.CaptureStartFailed;
+        }
         fn callCreateHandle(parent: *anyopaque) Error!*anyopaque {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
@@ -1070,6 +1080,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         .device_init_default => S.callDeviceInitDefault,
         .void_1 => S.callVoid1,
         .device_arch_name => S.callDeviceArchName,
+        .capture_start => S.callCaptureStart,
         .create_handle => S.callCreateHandle,
         .void_2 => S.callVoid2,
         .buffer_alloc => S.callBufferAlloc,
@@ -1199,6 +1210,12 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             }
             out_buf[n] = 0;
             return @intCast(@min(n, @as(usize, std.math.maxInt(c_int))));
+        }
+        fn callCaptureStart(d_opt: ?*anyopaque, path_opt: ?[*:0]const u8) callconv(.c) c_int {
+            const d = d_opt orelse return -1;
+            const path_slice: [:0]const u8 = if (path_opt) |p| std.mem.span(p) else "";
+            hal_fn(d, path_slice) catch return -1;
+            return 0;
         }
         fn callCreateHandle(parent_opt: ?*anyopaque, out_h_opt: ?*?*anyopaque) callconv(.c) c_int {
             const parent = parent_opt orelse return -1;
@@ -1408,6 +1425,7 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
         .device_init_default => S.callDeviceInitDefault,
         .void_1 => S.callVoid1,
         .device_arch_name => S.callDeviceArchName,
+        .capture_start => S.callCaptureStart,
         .create_handle => S.callCreateHandle,
         .void_2 => S.callVoid2,
         .buffer_alloc => S.callBufferAlloc,
@@ -1598,7 +1616,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             return failBackendLoad(
                 declared,
                 &local_diag,
-                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 6 (PluginAbiMismatch): ",
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 7 (PluginAbiMismatch): ",
                 path_z,
                 Error.PluginAbiMismatch,
             );

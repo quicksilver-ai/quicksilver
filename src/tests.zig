@@ -936,6 +936,8 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
             .residencyAdd = null,
@@ -1077,6 +1079,8 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
             .residencyAdd = null,
@@ -1829,6 +1833,8 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
             .deviceArchName = archName,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = noop1,
             .residencyAdd = resAdd,
@@ -2199,6 +2205,8 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = create1,
             .streamRelease = noop1,
             .residencyAdd = resAdd,
@@ -2469,12 +2477,15 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         fn lastErr() []const u8 {
             return "";
         }
+        fn capStart(_: *anyopaque, _: [:0]const u8) qs.Error!void {}
 
         const metal_vt: hal.VTable = .{
             .kind = .metal,
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
             .deviceArchName = archName,
+            .captureStart = capStart,
+            .captureStop = noop1,
             .streamCreate = create1,
             .streamRelease = noop1,
             .residencyAdd = noop2,
@@ -3113,6 +3124,8 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
             .residencyAdd = null,
@@ -5206,6 +5219,8 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .deviceInitDefault = devInit,
                 .deviceRelease = noopRel,
                 .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
                 .streamCreate = streamCreate,
                 .streamRelease = noopRel,
                 .residencyAdd = null,
@@ -5661,6 +5676,8 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = noop1,
             .residencyAdd = null,
@@ -6150,6 +6167,8 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = noop1,
             .residencyAdd = null,
@@ -7491,6 +7510,8 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = noop1,
             .residencyAdd = null,
@@ -9253,6 +9274,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = noop1,
             .residencyAdd = null,
@@ -9935,6 +9958,8 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = null,
@@ -10157,6 +10182,8 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = null,
@@ -10581,6 +10608,8 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = null,
@@ -10676,6 +10705,8 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = null,
@@ -10884,6 +10915,8 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls bac
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = null,
@@ -11024,6 +11057,8 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = null,
@@ -11136,6 +11171,8 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = resAdd,
@@ -11494,6 +11531,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .deviceInitDefault = undefined,
                 .deviceRelease = undefined,
                 .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
                 .streamCreate = undefined,
                 .streamRelease = undefined,
                 .residencyAdd = null,
@@ -11998,6 +12037,8 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
             .deviceInitDefault = undefined,
             .deviceRelease = undefined,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = undefined,
             .streamRelease = undefined,
             .residencyAdd = null,
@@ -16111,6 +16152,87 @@ test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary r
     // Fused binary ops reject non-float dtypes cleanly.
     try std.testing.expect(!sb.hasStockKernel(.fused_swiglu, .int32));
     try std.testing.expect(!sb.hasStockKernel(.fused_geglu, .bool_));
+}
+
+test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVTable C bridge" {
+    const hal = qs.backend;
+    const reg = hal.registry;
+    const Rec = struct {
+        var start_calls: usize = 0;
+        var stop_calls: usize = 0;
+        var last_dev: usize = 0;
+        var last_path_buf: [64]u8 = @splat(0);
+        var last_path_len: usize = 0;
+        var fail_start: bool = false;
+
+        fn reset() void {
+            start_calls = 0;
+            stop_calls = 0;
+            last_dev = 0;
+            last_path_buf = @splat(0);
+            last_path_len = 0;
+            fail_start = false;
+        }
+        fn capStart(dev: *anyopaque, path: [:0]const u8) qs.Error!void {
+            start_calls += 1;
+            last_dev = @intFromPtr(dev);
+            const n = @min(path.len, last_path_buf.len);
+            @memcpy(last_path_buf[0..n], path[0..n]);
+            last_path_len = n;
+            if (fail_start) return qs.Error.CaptureStartFailed;
+        }
+        fn capStop(dev: *anyopaque) void {
+            stop_calls += 1;
+            last_dev = @intFromPtr(dev);
+        }
+    };
+
+    const vt_src: hal.VTable = comptime blk: {
+        var v = hal.stubVTable(.metal);
+        v.captureStart = Rec.capStart;
+        v.captureStop = Rec.capStop;
+        break :blk v;
+    };
+    const exported = reg.exportZigVTable(&vt_src, "0.1.0");
+    try std.testing.expect(exported.capture_start != null);
+    try std.testing.expect(exported.capture_stop != null);
+
+    // Exported C wrapper guards null device and treats null path as "".
+    Rec.reset();
+    const dummy_dev: *anyopaque = @ptrFromInt(0x4242);
+    try std.testing.expectEqual(@as(c_int, -1), exported.capture_start.?(null, ""));
+    try std.testing.expectEqual(@as(usize, 0), Rec.start_calls);
+    try std.testing.expectEqual(@as(c_int, 0), exported.capture_start.?(dummy_dev, null));
+    try std.testing.expectEqual(@as(usize, 1), Rec.start_calls);
+    try std.testing.expectEqual(@as(usize, 0), Rec.last_path_len);
+
+    // Dynamic VTable trampoline forwards empty path, non-empty path, failure, and stop.
+    reg.registerCBridgeForTest(.metal, &exported);
+    defer reg.registerCBridgeForTest(.metal, null);
+    const dyn_vt = try hal.getVTable(.metal);
+
+    Rec.reset();
+    try dyn_vt.captureStart.?(dummy_dev, "");
+    try std.testing.expectEqual(@as(usize, 1), Rec.start_calls);
+    try std.testing.expectEqual(@as(usize, 0x4242), Rec.last_dev);
+    try std.testing.expectEqualStrings("", Rec.last_path_buf[0..Rec.last_path_len]);
+
+    try dyn_vt.captureStart.?(dummy_dev, "/tmp/trace.gputrace");
+    try std.testing.expectEqual(@as(usize, 2), Rec.start_calls);
+    try std.testing.expectEqualStrings("/tmp/trace.gputrace", Rec.last_path_buf[0..Rec.last_path_len]);
+
+    Rec.fail_start = true;
+    try std.testing.expectError(qs.Error.CaptureStartFailed, dyn_vt.captureStart.?(dummy_dev, ""));
+    try std.testing.expectEqual(@as(usize, 3), Rec.start_calls);
+
+    dyn_vt.captureStop.?(dummy_dev);
+    try std.testing.expectEqual(@as(usize, 1), Rec.stop_calls);
+    try std.testing.expectEqual(@as(usize, 0x4242), Rec.last_dev);
+
+    // mlx_metal_set_metallib_path is accepted with no effect (kernels are embedded).
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_metal_set_metallib_path(""));
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_metal_set_metallib_path("/tmp/ignored.metallib"));
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_metal_set_metallib_path(null));
 }
 
 test {

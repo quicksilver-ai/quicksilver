@@ -28,6 +28,7 @@ pub const Error = error{
     EncoderBeginFailed,
     CommandBufferCommitFailed,
     CommandBufferExecutionFailed,
+    CaptureStartFailed,
     SharedEventOpFailed,
     BufferSlotOverflow,
     ThreadgroupSizeExceeded,

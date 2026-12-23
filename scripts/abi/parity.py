@@ -150,7 +150,7 @@ FORMS = {
     'f64_power_layout': (2, (2, 3), tuple(range(7))), 'f64_tostring': (0, (0, 0), None),
     'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
-    'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
+    'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'metal_capture': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None), 'custom_kernel_exp': (1, (1, 1), None),
     'custom_bf16_precise_exp': (0, (1, 1), None), 'custom_bf16_math': (0, (1, 1), None),
     'compile_clear_cache_refusal': (0, (0, 0), None),

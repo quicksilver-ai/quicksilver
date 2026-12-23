@@ -41,9 +41,6 @@ mlx_linalg_solve	linalg::solve
 mlx_linalg_solve_triangular	linalg::solve_triangular
 mlx_linalg_svd	linalg::svd
 mlx_linalg_tri_inv	linalg::tri_inv
-mlx_metal_set_metallib_path	metal::set_metallib_path
-mlx_metal_start_capture	metal::start_capture
-mlx_metal_stop_capture	metal::stop_capture
 mlx_number_of_elements	number_of_elements
 mlx_pad_symmetric	pad
 mlx_random_multivariate_normal	random::multivariate_normal

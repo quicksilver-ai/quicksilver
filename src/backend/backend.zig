@@ -401,6 +401,8 @@ pub const VTable = struct {
     deviceInitDefault: *const fn (cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque,
     deviceRelease: *const fn (dev: *anyopaque) void,
     deviceArchName: ?*const fn (dev: *anyopaque, out: []u8) []const u8,
+    captureStart: ?*const fn (dev: *anyopaque, path: [:0]const u8) Error!void,
+    captureStop: ?*const fn (dev: *anyopaque) void,
     streamCreate: *const fn (dev: *anyopaque) Error!*anyopaque,
     streamRelease: *const fn (stream: *anyopaque) void,
 
@@ -874,6 +876,8 @@ pub fn stubVTable(kind: BackendKind) VTable {
         },
         .deviceRelease = &Stub.deviceRelease,
         .deviceArchName = null,
+        .captureStart = null,
+        .captureStop = null,
         .streamCreate = &Stub.streamCreate,
         .streamRelease = &Stub.streamRelease,
         .residencyAdd = null,
