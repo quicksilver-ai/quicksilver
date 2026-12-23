@@ -362,19 +362,338 @@ pub fn resolveLibraryPathAlloc(
     return std.mem.replaceOwned(u8, a, raw, backend_catalog.LIB_EXT_PLACEHOLDER, suffix);
 }
 
+// ── Build Commands & Per-OS Build Specs (#1274) ──────────────────────────────
+
+/// Borrowed view of a single resolved build command: either a direct argument vector
+/// (`.exec`, preferred; executed without a shell) or a legacy `/bin/sh -c` scalar string.
+pub const BuildCommandView = union(enum) {
+    shell: []const u8,
+    exec: []const []const u8,
+
+    pub fn eql(a: BuildCommandView, b: BuildCommandView) bool {
+        return switch (a) {
+            .shell => |sa| switch (b) {
+                .shell => |sb| std.mem.eql(u8, sa, sb),
+                .exec => false,
+            },
+            .exec => |aa| switch (b) {
+                .shell => false,
+                .exec => |ab| blk: {
+                    if (aa.len != ab.len) break :blk false;
+                    for (aa, ab) |x, y| {
+                        if (!std.mem.eql(u8, x, y)) break :blk false;
+                    }
+                    break :blk true;
+                },
+            },
+        };
+    }
+
+    /// Feeds the command into the single `command` slot of `qpk-build-v4` (#1274).
+    /// - `.shell`: hashed identically to legacy `hashField(h, cmd)` (zero permit churn).
+    /// - `.exec`: domain-tagged `"argv\x00"` + length-framed args inside one length-prefixed
+    ///   slot so `["a b"]`, `["a", "b"]`, and shell `"a b"` can never collide.
+    pub fn hashApprovalSlot(self: BuildCommandView, h: *std.crypto.hash.sha2.Sha256) void {
+        switch (self) {
+            .shell => |cmd| hashField(h, cmd),
+            .exec => |args| {
+                const tag = "argv\x00";
+                var total_len: u64 = tag.len + @sizeOf(u64);
+                for (args) |arg| total_len += @sizeOf(u64) + arg.len;
+                var total_le: [8]u8 = undefined;
+                std.mem.writeInt(u64, &total_le, total_len, .little);
+                h.update(&total_le);
+                h.update(tag);
+                var count_le: [8]u8 = undefined;
+                std.mem.writeInt(u64, &count_le, @intCast(args.len), .little);
+                h.update(&count_le);
+                for (args) |arg| hashField(h, arg);
+            },
+        }
+    }
+
+    pub fn writeDisplay(self: BuildCommandView, w: *std.Io.Writer) !void {
+        switch (self) {
+            .shell => |cmd| try w.writeAll(cmd),
+            .exec => |args| {
+                try w.writeByte('[');
+                for (args, 0..) |arg, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try qsyaml.writeScalar(w, arg);
+                }
+                try w.writeByte(']');
+            },
+        }
+    }
+};
+
+/// Owned single build command: either a legacy shell string or an explicit argument vector.
+pub const BuildCommand = union(enum) {
+    shell: []u8,
+    exec: [][]u8,
+
+    pub fn view(self: *const BuildCommand) BuildCommandView {
+        return switch (self.*) {
+            .shell => |s| .{ .shell = s },
+            .exec => |a| .{ .exec = a },
+        };
+    }
+
+    pub fn deinit(self: *BuildCommand, a: Allocator) void {
+        switch (self.*) {
+            .shell => |s| a.free(s),
+            .exec => |args| {
+                for (args) |arg| a.free(arg);
+                a.free(args);
+            },
+        }
+    }
+
+    pub fn clone(self: *const BuildCommand, a: Allocator) Allocator.Error!BuildCommand {
+        return switch (self.*) {
+            .shell => |s| .{ .shell = try a.dupe(u8, s) },
+            .exec => |args| blk: {
+                const out = try a.alloc([]u8, args.len);
+                var n: usize = 0;
+                errdefer {
+                    for (out[0..n]) |item| a.free(item);
+                    a.free(out);
+                }
+                for (args) |arg| {
+                    out[n] = try a.dupe(u8, arg);
+                    n += 1;
+                }
+                break :blk .{ .exec = out };
+            },
+        };
+    }
+
+    pub fn parseFromNode(a: Allocator, node: *const qsyaml.Node, key_name: []const u8) !BuildCommand {
+        switch (node.*) {
+            .scalar => {
+                const s = node.asString(key_name, null) catch return error.InvalidManifest;
+                if (s.len == 0) return error.InvalidManifest;
+                return .{ .shell = try a.dupe(u8, s) };
+            },
+            .list => {
+                const items = node.asList(key_name, null) catch return error.InvalidManifest;
+                if (items.len == 0) return error.InvalidManifest;
+                const out = try a.alloc([]u8, items.len);
+                var n: usize = 0;
+                errdefer {
+                    for (out[0..n]) |item| a.free(item);
+                    a.free(out);
+                }
+                for (items) |*item| {
+                    const arg = item.asString(key_name, null) catch return error.InvalidManifest;
+                    if (arg.len == 0) return error.InvalidManifest;
+                    out[n] = try a.dupe(u8, arg);
+                    n += 1;
+                }
+                return .{ .exec = out };
+            },
+            else => return error.InvalidManifest,
+        }
+    }
+
+    pub fn writeYamlInline(self: *const BuildCommand, w: *std.Io.Writer) !void {
+        switch (self.*) {
+            .shell => |s| try qsyaml.writeScalar(w, s),
+            .exec => |args| {
+                try w.writeByte('[');
+                for (args, 0..) |arg, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try qsyaml.writeScalar(w, arg);
+                }
+                try w.writeByte(']');
+            },
+        }
+    }
+
+    pub fn hashTagged(self: *const BuildCommand, h: *std.crypto.hash.sha2.Sha256, tag: []const u8) void {
+        switch (self.*) {
+            .shell => |s| hashTaggedBytes(h, tag, s),
+            .exec => |args| {
+                hashField(h, tag);
+                hashField(h, "argv");
+                var count_le: [8]u8 = undefined;
+                std.mem.writeInt(u64, &count_le, @intCast(args.len), .little);
+                h.update(&count_le);
+                for (args) |arg| hashField(h, arg);
+            },
+        }
+    }
+};
+
+/// Build specification accepted by `entrypoints.<ep>.build`, `dep.build`, and `scripts.build`:
+/// either a direct `BuildCommand` or a per-OS map with keys `macos`, `linux`, `default`.
+pub const BuildSpec = union(enum) {
+    direct: BuildCommand,
+    by_os: OsMap,
+
+    pub const OsMap = struct {
+        macos: ?BuildCommand = null,
+        linux: ?BuildCommand = null,
+        default: ?BuildCommand = null,
+    };
+
+    pub const OS_KEYS = [_][]const u8{ "macos", "linux", "default" };
+
+    pub fn fromShellAlloc(a: Allocator, cmd: []const u8) Allocator.Error!BuildSpec {
+        return .{ .direct = .{ .shell = try a.dupe(u8, cmd) } };
+    }
+
+    pub fn deinit(self: *BuildSpec, a: Allocator) void {
+        switch (self.*) {
+            .direct => |*c| c.deinit(a),
+            .by_os => |*m| {
+                if (m.macos) |*c| c.deinit(a);
+                if (m.linux) |*c| c.deinit(a);
+                if (m.default) |*c| c.deinit(a);
+            },
+        }
+    }
+
+    pub fn clone(self: *const BuildSpec, a: Allocator) Allocator.Error!BuildSpec {
+        return switch (self.*) {
+            .direct => |*c| .{ .direct = try c.clone(a) },
+            .by_os => |*m| blk: {
+                var out: OsMap = .{};
+                errdefer {
+                    if (out.macos) |*c| c.deinit(a);
+                    if (out.linux) |*c| c.deinit(a);
+                    if (out.default) |*c| c.deinit(a);
+                }
+                if (m.macos) |*c| out.macos = try c.clone(a);
+                if (m.linux) |*c| out.linux = try c.clone(a);
+                if (m.default) |*c| out.default = try c.clone(a);
+                break :blk .{ .by_os = out };
+            },
+        };
+    }
+
+    pub fn parseFromNode(a: Allocator, node: *const qsyaml.Node, key_name: []const u8) !BuildSpec {
+        switch (node.*) {
+            .scalar, .list => return .{ .direct = try BuildCommand.parseFromNode(a, node, key_name) },
+            .map => |*m| {
+                m.expectOnly(&OS_KEYS, null) catch return error.InvalidManifest;
+                if (m.count() == 0) return error.InvalidManifest;
+                var out: OsMap = .{};
+                errdefer {
+                    if (out.macos) |*c| c.deinit(a);
+                    if (out.linux) |*c| c.deinit(a);
+                    if (out.default) |*c| c.deinit(a);
+                }
+                if (m.get("macos")) |n| out.macos = try BuildCommand.parseFromNode(a, n, "macos");
+                if (m.get("linux")) |n| out.linux = try BuildCommand.parseFromNode(a, n, "linux");
+                if (m.get("default")) |n| out.default = try BuildCommand.parseFromNode(a, n, "default");
+                return .{ .by_os = out };
+            },
+            else => return error.InvalidManifest,
+        }
+    }
+
+    pub fn resolveForOs(self: *const BuildSpec, os_name: []const u8) ?BuildCommandView {
+        return switch (self.*) {
+            .direct => |*c| c.view(),
+            .by_os => |*m| blk: {
+                if (std.mem.eql(u8, os_name, "macos")) {
+                    if (m.macos) |*c| break :blk c.view();
+                } else if (std.mem.eql(u8, os_name, "linux")) {
+                    if (m.linux) |*c| break :blk c.view();
+                }
+                if (m.default) |*c| break :blk c.view();
+                break :blk null;
+            },
+        };
+    }
+
+    pub fn legacyShell(self: *const BuildSpec) ?[]const u8 {
+        return switch (self.*) {
+            .direct => |c| switch (c) {
+                .shell => |s| s,
+                .exec => null,
+            },
+            .by_os => null,
+        };
+    }
+
+    pub fn writeYamlField(self: *const BuildSpec, w: *std.Io.Writer, indent: []const u8, key: []const u8) !void {
+        switch (self.*) {
+            .direct => |*c| {
+                try w.writeAll(indent);
+                try qsyaml.writeScalar(w, key);
+                try w.writeAll(": ");
+                try c.writeYamlInline(w);
+                try w.writeByte('\n');
+            },
+            .by_os => |*m| {
+                try w.writeAll(indent);
+                try qsyaml.writeScalar(w, key);
+                try w.writeAll(":\n");
+                if (m.default) |*c| {
+                    try w.print("{s}  default: ", .{indent});
+                    try c.writeYamlInline(w);
+                    try w.writeByte('\n');
+                }
+                if (m.linux) |*c| {
+                    try w.print("{s}  linux: ", .{indent});
+                    try c.writeYamlInline(w);
+                    try w.writeByte('\n');
+                }
+                if (m.macos) |*c| {
+                    try w.print("{s}  macos: ", .{indent});
+                    try c.writeYamlInline(w);
+                    try w.writeByte('\n');
+                }
+            },
+        }
+    }
+
+    pub fn hashTagged(self: *const BuildSpec, h: *std.crypto.hash.sha2.Sha256, tag: []const u8) void {
+        switch (self.*) {
+            .direct => |*c| c.hashTagged(h, tag),
+            .by_os => |*m| {
+                hashField(h, tag);
+                hashField(h, "by_os");
+                if (m.default) |*c| c.hashTagged(h, "default");
+                if (m.linux) |*c| c.hashTagged(h, "linux");
+                if (m.macos) |*c| c.hashTagged(h, "macos");
+                hashField(h, "end");
+            },
+        }
+    }
+};
+
+pub const BuildContext = enum {
+    install,
+    local,
+};
+
+pub const BuildResolveInput = struct {
+    mode: BuildContext,
+    dep: ?*const DepSpec = null,
+    pkg: ?*const Manifest = null,
+    endpoint: []const u8,
+    target_os: []const u8,
+    has_build_zig: bool = false,
+};
+
+pub const IMPLICIT_ZIG_BUILD_ARGV = [_][]const u8{ "zig", "build" };
+
 // ── Per-Endpoint Module Entrypoints ──────────────────────────────────────────
 
 pub const EntrypointSpec = struct {
     library: []u8,
     symbol: ?[]u8 = null,
     shutdown_symbol: ?[]u8 = null,
-    build: ?[]u8 = null,
+    build: ?BuildSpec = null,
 
     pub fn deinit(self: *EntrypointSpec, a: Allocator) void {
         a.free(self.library);
         if (self.symbol) |s| a.free(s);
         if (self.shutdown_symbol) |s| a.free(s);
-        if (self.build) |b| a.free(b);
+        if (self.build) |*b| b.deinit(a);
     }
 
     pub fn clone(self: *const EntrypointSpec, a: Allocator) !EntrypointSpec {
@@ -384,7 +703,7 @@ pub const EntrypointSpec = struct {
         errdefer if (sym_d) |s| a.free(s);
         const shut_d = if (self.shutdown_symbol) |s| try a.dupe(u8, s) else null;
         errdefer if (shut_d) |s| a.free(s);
-        const build_d = if (self.build) |b| try a.dupe(u8, b) else null;
+        const build_d = if (self.build) |*b| try b.clone(a) else null;
         return .{
             .library = lib_d,
             .symbol = sym_d,
@@ -405,7 +724,7 @@ pub const EntrypointSpec = struct {
         errdefer if (sym_d) |s| a.free(s);
         const shut_d = if (self.shutdown_symbol) |s| try a.dupe(u8, s) else null;
         errdefer if (shut_d) |s| a.free(s);
-        const build_d = if (self.build) |b| try a.dupe(u8, b) else null;
+        const build_d = if (self.build) |*b| try b.clone(a) else null;
         return .{
             .library = lib_d,
             .symbol = sym_d,
@@ -434,12 +753,10 @@ pub fn resolveEntrypointFromMap(map: *const EntrypointMap, endpoint: []const u8)
     return map.get("default");
 }
 
-/// Resolves only an endpoint-specific match by iteratively stripping the last `'-'` segment
-/// (e.g. `"a-b-c"` -> `"a-b"` -> `"a"`), excluding `"default"` unless `endpoint` is literally `"default"`.
-pub fn resolveSpecificEntrypointFromMap(map: *const EntrypointMap, endpoint: []const u8) ?EntrypointSpec {
+pub fn resolveSpecificEntrypointPtrFromMap(map: *const EntrypointMap, endpoint: []const u8) ?*const EntrypointSpec {
     var cur = endpoint;
     while (cur.len > 0) {
-        if (map.get(cur)) |spec| return spec;
+        if (map.getPtr(cur)) |spec| return spec;
         if (std.mem.lastIndexOfScalar(u8, cur, '-')) |dash| {
             cur = cur[0..dash];
         } else {
@@ -447,6 +764,88 @@ pub fn resolveSpecificEntrypointFromMap(map: *const EntrypointMap, endpoint: []c
         }
     }
     return null;
+}
+
+/// Resolves only an endpoint-specific match by iteratively stripping the last `'-'` segment
+/// (e.g. `"a-b-c"` -> `"a-b"` -> `"a"`), excluding `"default"` unless `endpoint` is literally `"default"`.
+pub fn resolveSpecificEntrypointFromMap(map: *const EntrypointMap, endpoint: []const u8) ?EntrypointSpec {
+    return if (resolveSpecificEntrypointPtrFromMap(map, endpoint)) |p| p.* else null;
+}
+
+pub const ResolvedDepEntrypointPtr = struct {
+    spec: *const EntrypointSpec,
+    source: ResolvedDepEntrypoint.Source,
+};
+
+pub fn resolveDepEntrypointPtrWithSource(
+    dep_opt: ?*const DepSpec,
+    pkg_opt: ?*const Manifest,
+    endpoint: []const u8,
+) ?ResolvedDepEntrypointPtr {
+    if (dep_opt) |dep| {
+        if (resolveSpecificEntrypointPtrFromMap(&dep.entrypoints, endpoint)) |spec| {
+            return .{ .spec = spec, .source = .consumer_specific };
+        }
+    }
+    if (pkg_opt) |pkg| {
+        if (resolveSpecificEntrypointPtrFromMap(&pkg.entrypoints, endpoint)) |spec| {
+            return .{ .spec = spec, .source = .package_specific };
+        }
+    }
+    if (dep_opt) |dep| {
+        if (dep.entrypoints.getPtr("default")) |spec| {
+            return .{ .spec = spec, .source = .consumer_default };
+        }
+    }
+    if (pkg_opt) |pkg| {
+        if (pkg.entrypoints.getPtr("default")) |spec| {
+            return .{ .spec = spec, .source = .package_default };
+        }
+    }
+    return null;
+}
+
+/// Single owner for build-command resolution across `qpk install` and `qpk build` / `qpk run build` (#1274):
+/// - `.install`: preserves canonical `#786` consumer/package entrypoint precedence, resolving
+///   each `BuildSpec` for `target_os`, and never executes a third-party package's `scripts.build`
+///   or implicit `build.zig`.
+/// - `.local`: `entrypoints.<ep>.build` -> `entrypoints.default.build` -> `scripts.build` ->
+///   implicit `["zig", "build"]` when `has_build_zig` is true.
+pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
+    switch (input.mode) {
+        .install => {
+            const dep_cmd: ?BuildCommandView = if (input.dep) |dep|
+                if (dep.build_cmd) |*bc| bc.resolveForOs(input.target_os) else null
+            else
+                null;
+            const resolved = resolveDepEntrypointPtrWithSource(input.dep, input.pkg, input.endpoint) orelse
+                return dep_cmd;
+            const ep_cmd: ?BuildCommandView = if (resolved.spec.build) |*b| b.resolveForOs(input.target_os) else null;
+            return switch (resolved.source) {
+                .consumer_specific, .package_specific, .consumer_default => ep_cmd orelse dep_cmd,
+                .package_default => dep_cmd orelse ep_cmd,
+            };
+        },
+        .local => {
+            if (input.pkg) |pkg| {
+                if (resolveSpecificEntrypointPtrFromMap(&pkg.entrypoints, input.endpoint)) |spec| {
+                    if (spec.build) |*b| {
+                        if (b.resolveForOs(input.target_os)) |cmd| return cmd;
+                    }
+                }
+                if (pkg.entrypoints.getPtr("default")) |spec| {
+                    if (spec.build) |*b| {
+                        if (b.resolveForOs(input.target_os)) |cmd| return cmd;
+                    }
+                }
+                if (pkg.build_script) |*bs| {
+                    if (bs.resolveForOs(input.target_os)) |cmd| return cmd;
+                }
+            }
+            if (input.has_build_zig) return .{ .exec = &IMPLICIT_ZIG_BUILD_ARGV };
+            return null;
+        },
+    }
 }
 
 pub const ResolvedDepEntrypoint = struct {
@@ -537,7 +936,14 @@ pub fn parseEntrypointsMap(a: Allocator, src_map: *const qsyaml.Map, dst: *Entry
         if (shut_opt) |sh| {
             if (!isSafeCIdent(sh)) return error.InvalidEntrypoint;
         }
-        const build_opt = ep_tbl.getOptionalString("build", null) catch return error.InvalidEntrypoint;
+        const build_d: ?BuildSpec = if (ep_tbl.get("build")) |bnode|
+            BuildSpec.parseFromNode(a, bnode, "build") catch return error.InvalidEntrypoint
+        else
+            null;
+        errdefer if (build_d) |*b| {
+            var tmp_b = b.*;
+            tmp_b.deinit(a);
+        };
         _ = ep_tbl.getOptionalString("target", null) catch return error.InvalidEntrypoint;
         _ = ep_tbl.getOptionalString("arch", null) catch return error.InvalidEntrypoint;
 
@@ -549,8 +955,6 @@ pub fn parseEntrypointsMap(a: Allocator, src_map: *const qsyaml.Map, dst: *Entry
         errdefer if (sym_d) |s| a.free(s);
         const shut_d = if (shut_opt) |sh| try a.dupe(u8, sh) else null;
         errdefer if (shut_d) |s| a.free(s);
-        const build_d = if (build_opt) |bc| try a.dupe(u8, bc) else null;
-        errdefer if (build_d) |b| a.free(b);
 
         try dst.put(a, ep_key, .{
             .library = lib_d,
@@ -603,10 +1007,10 @@ pub fn writeSortedEntrypoints(
             try qsyaml.writeScalar(w, sh);
             try w.writeByte('\n');
         }
-        if (spec.build) |bc| {
-            try w.print("{s}    build: ", .{base_indent});
-            try qsyaml.writeScalar(w, bc);
-            try w.writeByte('\n');
+        if (spec.build) |*bc| {
+            const sub_indent = try std.fmt.allocPrint(allocator, "{s}    ", .{base_indent});
+            defer allocator.free(sub_indent);
+            try bc.writeYamlField(w, sub_indent, "build");
         }
     }
 }
@@ -751,7 +1155,7 @@ pub const DepSpec = struct {
     rev: ?[]u8 = null,
     ref_from_default: bool = false,
     sha256: ?[]u8 = null,
-    build_cmd: ?[]u8 = null,
+    build_cmd: ?BuildSpec = null,
     archive_limits: ?DepLimits = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
@@ -769,7 +1173,7 @@ pub const DepSpec = struct {
         if (self.version) |s| a.free(s);
         if (self.rev) |s| a.free(s);
         if (self.sha256) |s| a.free(s);
-        if (self.build_cmd) |s| a.free(s);
+        if (self.build_cmd) |*b| b.deinit(a);
         for (self.endpoints.items) |ep| a.free(ep);
         self.endpoints.deinit(a);
         if (self.adapter_recipe) |r| a.free(r);
@@ -797,7 +1201,7 @@ pub const DepSpec = struct {
         if (self.version) |s| out.version = try a.dupe(u8, s);
         if (self.rev) |s| out.rev = try a.dupe(u8, s);
         if (self.sha256) |s| out.sha256 = try a.dupe(u8, s);
-        if (self.build_cmd) |s| out.build_cmd = try a.dupe(u8, s);
+        if (self.build_cmd) |*b| out.build_cmd = try b.clone(a);
         for (self.endpoints.items) |ep| {
             const d = try a.dupe(u8, ep);
             errdefer a.free(d);
@@ -902,6 +1306,7 @@ pub const Manifest = struct {
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
     scripts: std.ArrayListUnmanaged(ScriptEntry) = .empty,
+    build_script: ?BuildSpec = null,
     deps: std.ArrayListUnmanaged(DepSpec) = .empty,
 
     pub fn initDefault(allocator: Allocator, pkg_name: []const u8) !Manifest {
@@ -927,6 +1332,7 @@ pub const Manifest = struct {
         deinitEntrypointMap(&self.entrypoints, a);
         for (self.scripts.items) |*s| s.deinit(a);
         self.scripts.deinit(a);
+        if (self.build_script) |*bs| bs.deinit(a);
         for (self.deps.items) |*d| d.deinit(a);
         self.deps.deinit(a);
     }
@@ -1130,6 +1536,11 @@ pub const Manifest = struct {
         if (root_map.getOptionalMap("scripts", null) catch return error.InvalidManifest) |sc| {
             var it = sc.entries.iterator();
             while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "build")) {
+                    if (m.build_script) |*old| old.deinit(allocator);
+                    m.build_script = try BuildSpec.parseFromNode(allocator, kv.value_ptr, "build");
+                    continue;
+                }
                 const cmd = kv.value_ptr.asString(kv.key_ptr.*, null) catch return error.InvalidManifest;
                 const sn = try allocator.dupe(u8, kv.key_ptr.*);
                 errdefer allocator.free(sn);
@@ -1236,7 +1647,7 @@ pub const Manifest = struct {
             try writeSortedEntrypoints(w, allocator, &self.entrypoints, "");
         }
 
-        if (self.scripts.items.len > 0) {
+        if (self.scripts.items.len > 0 or self.build_script != null) {
             const order = try allocator.alloc(usize, self.scripts.items.len);
             defer allocator.free(order);
             for (order, 0..) |*slot, i| slot.* = i;
@@ -1247,13 +1658,21 @@ pub const Manifest = struct {
             }.lessThan);
 
             try w.writeAll("\nscripts:\n");
+            var emitted_build = self.build_script == null;
             for (order) |si| {
                 const s = self.scripts.items[si];
+                if (!emitted_build and std.mem.lessThan(u8, "build", s.name)) {
+                    try self.build_script.?.writeYamlField(w, "  ", "build");
+                    emitted_build = true;
+                }
                 try w.writeAll("  ");
                 try qsyaml.writeScalar(w, s.name);
                 try w.writeAll(": ");
                 try qsyaml.writeScalar(w, s.cmd);
                 try w.writeByte('\n');
+            }
+            if (!emitted_build) {
+                try self.build_script.?.writeYamlField(w, "  ", "build");
             }
         }
 
@@ -1315,10 +1734,8 @@ pub const Manifest = struct {
                     try qsyaml.writeScalar(w, h);
                     try w.writeByte('\n');
                 }
-                if (d.build_cmd) |bc| {
-                    try w.writeAll("    build: ");
-                    try qsyaml.writeScalar(w, bc);
-                    try w.writeByte('\n');
+                if (d.build_cmd) |*bc| {
+                    try bc.writeYamlField(w, "    ", "build");
                 }
                 if (d.archive_limits) |limits| {
                     try w.writeAll("    limits:\n");
@@ -1464,7 +1881,11 @@ fn parseDepFromMap(
     const explicit_rev = entries.getOptionalString("rev", null) catch return error.InvalidVersion;
     try applyExplicitSelectors(a, &dep.version, &dep.rev, &dep.ref_from_default, explicit_version, explicit_tag, explicit_rev);
     if (entries.getOptionalString("sha256", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.sha256, s);
-    if (entries.getOptionalString("build", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.build_cmd, s);
+    if (entries.get("build")) |bnode| {
+        const parsed_build = try BuildSpec.parseFromNode(a, bnode, "build");
+        if (dep.build_cmd) |*old| old.deinit(a);
+        dep.build_cmd = parsed_build;
+    }
     if (entries.getOptionalMap("limits", null) catch return error.InvalidLimits) |lim_map| {
         dep.archive_limits = try parseDepLimitsFromMap(lim_map);
     }
@@ -1781,7 +2202,7 @@ pub fn parseShorthandSpec(
             errdefer a.free(symbol);
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         }
-        dep.build_cmd = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        dep.build_cmd = .{ .direct = .{ .shell = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name}) } };
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -2410,7 +2831,7 @@ fn hashEntrypointMap(
         hashField(h, spec.library);
         if (spec.symbol) |v| hashTaggedBytes(h, "symbol", v);
         if (spec.shutdown_symbol) |v| hashTaggedBytes(h, "shutdown_symbol", v);
-        if (spec.build) |v| hashTaggedBytes(h, "build", v);
+        if (spec.build) |*v| v.hashTagged(h, "build");
         hashField(h, "end");
     }
 }
@@ -2453,7 +2874,7 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
     }
     if (dep.subdir) |sd| hashTaggedBytes(&h, "subdir", sd);
     if (dep.sha256) |s| hashTaggedBytes(&h, "sha256", s);
-    if (dep.build_cmd) |bc| hashTaggedBytes(&h, "build", bc);
+    if (dep.build_cmd) |*bc| bc.hashTagged(&h, "build");
 
     if (dep.archive_limits) |lim| {
         if (lim.entries) |n| hashTaggedU64(&h, "limits.entries", n);
@@ -4145,5 +4566,42 @@ test "error-path: validatePackageName" {
             defer m.deinit();
         }
     }.runCheck, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: BuildCommand.parseFromNode, BuildCommand.clone, BuildSpec.parseFromNode, BuildSpec.clone, BuildSpec.fromShellAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+
+    var ok_doc = try qsyaml.parse(gpa, "build:\n  macos: [\"zig\", \"build\", \"-Dmetal\"]\n  linux: \"zig build -Dcuda\"\n  default: [\"zig\", \"build\"]\n", .{});
+    defer ok_doc.deinit();
+    const ok_node = ok_doc.root.map.get("build").?;
+
+    var bad_empty_list = try qsyaml.parse(gpa, "build: []\n", .{});
+    defer bad_empty_list.deinit();
+    try std.testing.expectError(error.InvalidManifest, BuildCommand.parseFromNode(gpa, bad_empty_list.root.map.get("build").?, "build"));
+
+    var bad_os_doc = try qsyaml.parse(gpa, "build:\n  windows: [\"zig\", \"build\"]\n", .{});
+    defer bad_os_doc.deinit();
+    try std.testing.expectError(error.InvalidManifest, BuildSpec.parseFromNode(gpa, bad_os_doc.root.map.get("build").?, "build"));
+
+    var argv_doc = try qsyaml.parse(gpa, "cmd: [\"zig\", \"build\"]\n", .{});
+    defer argv_doc.deinit();
+    const argv_node = argv_doc.root.map.get("cmd").?;
+
+    const runs = try qsgate.run(struct {
+        fn runAll(a: Allocator, bnode: *const qsyaml.Node, anode: *const qsyaml.Node) !void {
+            var cmd = try BuildCommand.parseFromNode(a, anode, "cmd");
+            defer cmd.deinit(a);
+            var cmd2 = try BuildCommand.clone(&cmd, a);
+            defer cmd2.deinit(a);
+            var spec = try BuildSpec.parseFromNode(a, bnode, "build");
+            defer spec.deinit(a);
+            var spec2 = try BuildSpec.clone(&spec, a);
+            defer spec2.deinit(a);
+            var sh = try BuildSpec.fromShellAlloc(a, "zig build");
+            defer sh.deinit(a);
+        }
+    }.runAll, .{ ok_node, argv_node });
     try std.testing.expect(runs >= 2);
 }

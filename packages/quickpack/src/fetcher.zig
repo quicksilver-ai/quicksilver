@@ -1599,28 +1599,6 @@ fn matchesAnyPattern(patterns: []const []u8, path: []const u8) bool {
     return false;
 }
 
-/// Selects the build command to execute for `dep` on `active_endpoint` using
-/// the canonical dependency entrypoint selector (`manifest.resolveDepEntrypointWithSource`):
-/// - Consumer-selected entrypoints (`consumer_specific`, `consumer_default`) and
-///   package endpoint-specific entrypoints (`package_specific`) use the selected
-///   entrypoint's `.build`, falling back to `dep.build_cmd`.
-/// - When only the package `default` entrypoint matches (`package_default`),
-///   consumer-level `dep.build_cmd` takes precedence over the package's generic
-///   `default.build`.
-/// - When no entrypoint matches, `dep.build_cmd` is used.
-pub fn selectBuildCommand(
-    dep: *const manifest.DepSpec,
-    pkg_manifest: ?*const manifest.Manifest,
-    active_endpoint: []const u8,
-) ?[]const u8 {
-    const resolved = manifest.resolveDepEntrypointWithSource(dep, pkg_manifest, active_endpoint) orelse
-        return dep.build_cmd;
-    return switch (resolved.source) {
-        .consumer_specific, .package_specific, .consumer_default => resolved.spec.build orelse dep.build_cmd,
-        .package_default => dep.build_cmd orelse resolved.spec.build,
-    };
-}
-
 /// Resolved built-library expectation for an approved build, with both path suffix and
 /// expected binary format derived from the single `manifest.sharedLibTargetForOs(target_os)` call.
 pub const ExpectedBuiltLibrary = struct {
@@ -3273,7 +3251,13 @@ pub fn installDepWithOptions(
         try scanPackage(allocator, install_rel, dep.name, null);
     }
 
-    const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
+    const effective_build = manifest.resolveBuildCommand(.{
+        .mode = .install,
+        .dep = dep,
+        .pkg = effective_pkg_manifest,
+        .endpoint = active_endpoint,
+        .target_os = options.target_triple.os,
+    });
     const prepared = if (cloned_prepared_tree)
         options.locked_prepared_sha256.?
     else if (wrote_adapter_files or applied_patches.items.len > 0)
@@ -3336,22 +3320,27 @@ pub fn installDepWithOptions(
         );
         defer allocator.free(fallback_sec);
         const sec_key = options.section_key orelse fallback_sec;
-        // Single build-key owner (#1271 + #1272): exact `qpk-build-v4` digest.
-        const token = approval.digest(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
+        // Single build-key owner (#1271 + #1272 + #1274): exact `qpk-build-v4` digest.
+        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
         computed_build_key = token;
+
+        var cmd_disp_aw: std.Io.Writer.Allocating = .init(allocator);
+        defer cmd_disp_aw.deinit();
+        bcmd.writeDisplay(&cmd_disp_aw.writer) catch return FetchError.IoFailed;
+        const bcmd_display = cmd_disp_aw.written();
 
         if (options.request != null or (options.enforce_approval and options.run_builds)) {
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
                     request.digest = token;
-                    std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd, &token });
+                    std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd_display, &token });
                 }
             } else {
                 const prompt_info: ?approval.PromptInfo = if (options.prompt_approval) .{
                     .name = slot_name,
                     .section_key = sec_key,
                     .source_digest = &pre_digest,
-                    .command = bcmd,
+                    .command = bcmd_display,
                 } else null;
                 approval.ensureApproved(allocator, io, options.home_env, token, prompt_info) catch |err| switch (err) {
                     error.OutOfMemory => return FetchError.OutOfMemory,
@@ -3429,14 +3418,24 @@ pub fn installDepWithOptions(
                     var it = ov.env.iterator();
                     while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
                 }
-                try tools.runVoid(allocator, io, .build_dep, .{
-                    .cwd = .{ .path = build_work },
-                    .build_cmd = bcmd,
-                    .build_home = home,
-                    .ceiling_dir = parentDirOf(build_work),
-                    .extra_env = extra_env.items,
-                    .env_lookup = options.tool_env,
-                });
+                switch (bcmd) {
+                    .shell => |cmd_str| try tools.runVoid(allocator, io, .build_dep, .{
+                        .cwd = .{ .path = build_work },
+                        .build_cmd = cmd_str,
+                        .build_home = home,
+                        .ceiling_dir = parentDirOf(build_work),
+                        .extra_env = extra_env.items,
+                        .env_lookup = options.tool_env,
+                    }),
+                    .exec => |exec_slice| try tools.runVoid(allocator, io, .build_dep_argv, .{
+                        .cwd = .{ .path = build_work },
+                        .build_argv = exec_slice,
+                        .build_home = home,
+                        .ceiling_dir = parentDirOf(build_work),
+                        .extra_env = extra_env.items,
+                        .env_lookup = options.tool_env,
+                    }),
+                }
 
                 try admitTree(allocator, build_work);
                 {
