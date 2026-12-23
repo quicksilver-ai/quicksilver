@@ -2538,9 +2538,45 @@ test "gpu: #777 T3+T4 NativeGraph replay/finalize and NativeDirectSession fail c
 
         try m.initBackend(.metal);
 
-        // Open capture finalizeCapture must fail closed and unwind tls_session.
+        // Open capture bindDynamic and finalizeCapture must both fail closed on rt_id mismatch.
+        try std.testing.expectError(qs.Error.UnsupportedOperation, ng2.bindDynamic(tmpl));
         try std.testing.expectError(qs.Error.UnsupportedOperation, ng2.finalizeCapture(&.{sum}));
         try std.testing.expect(m.currentSession() == null);
+    }
+
+    // Open capture bindDynamic must also fail closed after shutdown() (no active Runtime).
+    {
+        const tmpl = m.mlx_array_new_data(&vals, &sh, 1, .float32);
+        defer _ = m.mlx_array_free(tmpl);
+        var ng3 = m.NativeGraph.init(std.testing.allocator);
+        defer ng3.deinit();
+        try ng3.beginCaptureDefault();
+        m.shutdown();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, ng3.bindDynamic(tmpl));
+        ng3.abortCapture();
+        try std.testing.expect(m.currentSession() == null);
+        try m.initBackend(.metal);
+    }
+
+    // Managed payload destructor calling shutdown() on Metal must return cleanly (no Debug assert/deadlock).
+    {
+        const backing = try std.testing.allocator.alignedAlloc(f32, .fromByteUnits(16384), 4096);
+        defer std.testing.allocator.free(backing);
+        @memset(backing, 1.0);
+        const Dtor = struct {
+            called: std.atomic.Value(u32) = .init(0),
+            fn run(raw: ?*anyopaque) callconv(.c) void {
+                const st: *@This() = @ptrCast(@alignCast(raw.?));
+                m.shutdown();
+                _ = st.called.fetchAdd(1, .acq_rel);
+            }
+        };
+        var d: Dtor = .{};
+        const msh = [_]c_int{4096};
+        const marr = m.mlx_array_new_data_managed_payload(backing.ptr, &msh, 1, .float32, @ptrCast(&d), Dtor.run);
+        try std.testing.expect(marr.ctx != null);
+        _ = m.mlx_array_free(marr);
+        try std.testing.expectEqual(@as(u32, 1), d.called.load(.acquire));
     }
 
     // Finalized ng1 from the old Runtime must fail closed on every replay entry point.

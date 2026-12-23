@@ -2446,10 +2446,7 @@ const RuntimeOwner = struct {
             if (comptime @import("builtin").mode == .debug) std.debug.assert(tls_in_plugin_deinit == 0);
             return;
         }
-        if (tls_rt_lease_depth > 0 or tls_no_runtime_block > 0) {
-            if (comptime @import("builtin").mode == .debug) std.debug.assert(tls_rt_lease_depth == 0 and tls_no_runtime_block == 0);
-            return;
-        }
+        if (tls_rt_lease_depth > 0 or tls_no_runtime_block > 0) return;
 
         _ = std.c.pthread_mutex_lock(&g_rt_owner.lifecycle_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_rt_owner.lifecycle_mu);
@@ -4933,7 +4930,7 @@ pub const NativeDirectSession = struct {
 
         const sess = std.heap.c_allocator.create(ActiveSession) catch return ext.Error.OutOfMemory;
         sess.* = .{
-            .ctx = &rt.ctx,
+            .ctx = undefined, // Always resolved dynamically via `resolveSessionRuntime` / `activeContext` while `owner_rt_id != 0`.
             .arena = arena,
             .enc = undefined, // Always resolved dynamically via `resolveSessionRuntime` while `owner_rt_id != 0`.
             .record_only = false,
@@ -5218,7 +5215,7 @@ pub const NativeGraph = struct {
 
         const const_ar_ptr: *ext.Arena = &cs.const_arena.?;
         cs.session = .{
-            .ctx = &rt.ctx,
+            .ctx = undefined, // Always resolved dynamically via `resolveSessionRuntime` / `activeContext` / `RuntimeOwner` while `owner_rt_id != 0`.
             .arena = &cs.cap_arena,
             .const_arena = const_ar_ptr,
             .enc = &cs.rec_enc,
@@ -5239,6 +5236,9 @@ pub const NativeGraph = struct {
     /// after capture completes.
     pub fn bindDynamic(self: *NativeGraph, template: mlx_array) ext.Error!mlx_array {
         const cs = self.cap_state orelse return ext.Error.UnsupportedOperation;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (self.rt_id == 0 or lease.rt.ctx.id != self.rt_id) return ext.Error.UnsupportedOperation;
         const src = deviceBoxFromArr("bind_dynamic", template) orelse return ext.Error.InvalidShape;
         if (src.storage == .empty) return ext.Error.InvalidShape;
         const st = try src.gpuTensor();
@@ -5273,7 +5273,7 @@ pub const NativeGraph = struct {
             return ext.Error.OutOfMemory;
         };
         proxy.* = .{
-            .hold = ext.Hold.init(ArrayBox.dropHold, cs.session.ctx.holdContext()),
+            .hold = ext.Hold.init(ArrayBox.dropHold, lease.rt.ctx.holdContext()),
             .has_hold = true,
             ._tensor_raw = t,
             .storage = .arena_ref,
