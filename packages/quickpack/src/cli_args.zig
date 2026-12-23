@@ -64,6 +64,7 @@ pub const CommandId = enum {
     init,
     add,
     remove,
+    uninstall,
     approve,
     lock,
     install,
@@ -131,12 +132,18 @@ pub const GLOBAL_FLAGS = [_]Flag{
 const TARGET_AND_GLOBAL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS;
 
 const INSTALL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
+    .{ .name = "--weight", .value = .required, .value_hint = "<name>" },
     .{ .name = "--frozen", .value = .none },
     .{ .name = "--offline", .value = .none },
     .{ .name = "--allow-builds", .value = .none },
     .{ .name = "--no-build", .value = .none },
     .{ .name = "--local", .value = .none },
     .{ .name = "--rebuild", .value = .none },
+};
+
+const REMOVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
+    .{ .name = "--weight", .value = .required, .value_hint = "<name>" },
+    .{ .name = "--keep-cache", .value = .none },
 };
 
 const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
@@ -375,9 +382,15 @@ pub const COMMANDS = [_]Spec{
         .id = .remove,
         .name = "remove",
         .aliases = &.{"rm"},
-        .flags = &TARGET_AND_GLOBAL_FLAGS,
-        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
-        .summary = "Remove dependency from quickpack.yaml",
+        .flags = &REMOVE_FLAGS,
+        .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
+        .summary = "Remove dependency from quickpack.yaml (or --weight <name> to uninstall a weight pack)",
+    },
+    .{
+        .id = .uninstall,
+        .name = "uninstall",
+        .flags = &REMOVE_FLAGS,
+        .summary = "Uninstall an installed weight pack (--weight <name>) without editing quickpack.yaml",
     },
     .{
         .id = .approve,
@@ -403,6 +416,7 @@ pub const COMMANDS = [_]Spec{
             .{ "--allow-builds", "--no-build" },
             .{ "--local", "--global" },
             .{ "--no-build", "--rebuild" },
+            .{ "--weight", "--frozen" },
         },
         .positionals = .{ .names = &.{"[name|spec...]"}, .min = 0, .max = null },
         .summary = "Install dependencies into .quickpack/ & write quickpack.lock",
@@ -1252,7 +1266,15 @@ fn testLeafSpec(allocator: std.mem.Allocator, spec: *const Spec) !void {
     for (spec.conflicts) |pair| {
         var toks: std.ArrayListUnmanaged([]const u8) = .empty;
         defer toks.deinit(allocator);
-        try toks.appendSlice(allocator, &.{ pair[0], pair[1] });
+        for (pair) |flag_name| {
+            try toks.append(allocator, flag_name);
+            for (spec.flags) |f| {
+                if (std.mem.eql(u8, f.name, flag_name) and f.value == .required) {
+                    try toks.append(allocator, "val");
+                    break;
+                }
+            }
+        }
         try toks.appendSlice(allocator, min_pos.items);
         var diag: Diagnostic = .{};
         try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));

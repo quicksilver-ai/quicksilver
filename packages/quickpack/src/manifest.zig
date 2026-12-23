@@ -32,10 +32,11 @@ pub const PACKAGE_KEYS = [_][]const u8{
 pub const TOOLCHAIN_KEYS = [_][]const u8{ "quicksilver", "repo", "sha256" };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
-    "kind",    "source",  "repo",        "url",                "path",
-    "subdir",  "version", "tag",         "rev",                "sha256",
-    "build",   "limits",  "endpoints",   "target",             "adapter",
-    "patches", "files",   "entrypoints", "endpoint_overrides",
+    "kind",               "source",  "repo",     "url",   "path",
+    "subdir",             "version", "tag",      "rev",   "sha256",
+    "build",              "limits",  "optional", "size",  "endpoints",
+    "target",             "adapter", "patches",  "files", "entrypoints",
+    "endpoint_overrides",
 };
 pub const PATCH_MAP_KEYS = [_][]const u8{ "path", "src", "replace" };
 pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
@@ -1157,6 +1158,8 @@ pub const DepSpec = struct {
     sha256: ?[]u8 = null,
     build_cmd: ?BuildSpec = null,
     archive_limits: ?DepLimits = null,
+    optional: bool = false,
+    size: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
     adapter_overlay: ?adapter.AdapterOverlay = null,
@@ -1174,6 +1177,7 @@ pub const DepSpec = struct {
         if (self.rev) |s| a.free(s);
         if (self.sha256) |s| a.free(s);
         if (self.build_cmd) |*b| b.deinit(a);
+        if (self.size) |s| a.free(s);
         for (self.endpoints.items) |ep| a.free(ep);
         self.endpoints.deinit(a);
         if (self.adapter_recipe) |r| a.free(r);
@@ -1192,8 +1196,10 @@ pub const DepSpec = struct {
             .source = self.source,
             .ref_from_default = self.ref_from_default,
             .archive_limits = self.archive_limits,
+            .optional = self.optional,
         };
         errdefer out.deinit(a);
+        if (self.size) |s| out.size = try a.dupe(u8, s);
         if (self.repo) |s| out.repo = try a.dupe(u8, s);
         if (self.url) |s| out.url = try a.dupe(u8, s);
         if (self.path) |s| out.path = try a.dupe(u8, s);
@@ -1266,7 +1272,92 @@ pub const DepSpec = struct {
         if (self.adapter_recipe) |rec| return .{ .recipe_path = rec };
         return .none;
     }
+
+    /// Formats a human-readable source URI for display in pickers and diagnostics
+    /// (e.g. `hf://org/model@rev`, `github:owner/repo//sub@v1`, `path:../weights`).
+    pub fn formatSourceDisplayAlloc(self: *const DepSpec, a: Allocator) Allocator.Error![]u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(a);
+        switch (self.source) {
+            .hf => {
+                try buf.appendSlice(a, "hf://");
+                try buf.appendSlice(a, self.repo orelse self.url orelse self.name);
+            },
+            .github => {
+                try buf.appendSlice(a, "github:");
+                try buf.appendSlice(a, self.repo orelse self.url orelse self.name);
+            },
+            .git => {
+                try buf.appendSlice(a, "git:");
+                try buf.appendSlice(a, self.url orelse self.repo orelse self.name);
+            },
+            .url => {
+                try buf.appendSlice(a, self.url orelse self.name);
+            },
+            .path => {
+                try buf.appendSlice(a, "path:");
+                try buf.appendSlice(a, self.path orelse self.name);
+            },
+        }
+        if (self.subdir) |sd| {
+            try buf.appendSlice(a, "//");
+            try buf.appendSlice(a, sd);
+        }
+        if (self.version) |ver| {
+            try buf.append(a, '@');
+            try buf.appendSlice(a, ver);
+        } else if (self.rev) |rv| {
+            if (!self.ref_from_default) {
+                try buf.append(a, '@');
+                try buf.appendSlice(a, rv);
+            }
+        }
+        return buf.toOwnedSlice(a);
+    }
 };
+
+/// Formats a byte count into a human-readable IEC size string (e.g. `24 GiB`, `1.5 GiB`, `512 MiB`, `64 B`).
+pub fn formatHumanSizeAlloc(a: Allocator, bytes: u64) Allocator.Error![]u8 {
+    const units = [_]struct { scale: u64, label: []const u8 }{
+        .{ .scale = 1024 * 1024 * 1024 * 1024, .label = "TiB" },
+        .{ .scale = 1024 * 1024 * 1024, .label = "GiB" },
+        .{ .scale = 1024 * 1024, .label = "MiB" },
+        .{ .scale = 1024, .label = "KiB" },
+    };
+    for (units) |u| {
+        if (bytes >= u.scale) {
+            if (bytes % u.scale == 0) {
+                return std.fmt.allocPrint(a, "{d} {s}", .{ bytes / u.scale, u.label });
+            }
+            const tenths: u128 = (@as(u128, bytes) * 10 + @as(u128, u.scale) / 2) / @as(u128, u.scale);
+            const whole: u64 = @intCast(tenths / 10);
+            const frac: u64 = @intCast(tenths % 10);
+            if (frac == 0) {
+                return std.fmt.allocPrint(a, "{d} {s}", .{ whole, u.label });
+            }
+            return std.fmt.allocPrint(a, "{d}.{d} {s}", .{ whole, frac, u.label });
+        }
+    }
+    return std.fmt.allocPrint(a, "{d} B", .{bytes});
+}
+
+fn isValidSizeDisplay(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    var has_non_space = false;
+    for (s) |c| {
+        if (c < 0x20 or c >= 0x7f) return false;
+        if (c != ' ') has_non_space = true;
+    }
+    return has_non_space;
+}
+
+fn isPlainAsciiDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
 
 pub const ScriptEntry = struct {
     name: []u8,
@@ -1742,6 +1833,14 @@ pub const Manifest = struct {
                     if (limits.entries) |n| try w.print("      entries: {d}\n", .{n});
                     if (limits.bytes) |n| try w.print("      bytes: {d}\n", .{n});
                 }
+                if (d.optional) {
+                    try w.writeAll("    optional: true\n");
+                }
+                if (d.size) |sz| {
+                    try w.writeAll("    size: ");
+                    try qsyaml.writeScalar(w, sz);
+                    try w.writeByte('\n');
+                }
                 if (d.endpoints.items.len > 0) {
                     try w.writeAll("    endpoints:\n");
                     try writeStringList(w, allocator, d.endpoints.items, sort_lists);
@@ -1888,6 +1987,37 @@ fn parseDepFromMap(
     }
     if (entries.getOptionalMap("limits", null) catch return error.InvalidLimits) |lim_map| {
         dep.archive_limits = try parseDepLimitsFromMap(lim_map);
+    }
+    if (entries.getOptionalBool("optional", null) catch return error.InvalidManifest) |opt_v| {
+        if (opt_v and dep.kind != .weight) {
+            std.debug.print("qpk: 'optional: true' is only supported on weights dependencies (got '{s}' on '{s}')\n", .{
+                dep.kind.sectionPrefix(),
+                name,
+            });
+            return error.InvalidManifest;
+        }
+        dep.optional = opt_v;
+    }
+    if (entries.get("size")) |sz_node| {
+        if (!sz_node.isNull()) {
+            switch (sz_node.*) {
+                .scalar => |sc| {
+                    if (sc.style == .plain and isPlainAsciiDigits(sc.text)) {
+                        const bytes = sz_node.asInt(u64, "size", null) catch return error.InvalidManifest;
+                        if (bytes == 0) return error.InvalidManifest;
+                        const formatted = try formatHumanSizeAlloc(a, bytes);
+                        if (dep.size) |old| a.free(old);
+                        dep.size = formatted;
+                    } else {
+                        const sz_str = sz_node.asString("size", null) catch return error.InvalidManifest;
+                        const trimmed = std.mem.trim(u8, sz_str, " ");
+                        if (!isValidSizeDisplay(trimmed)) return error.InvalidManifest;
+                        try setOptDup(a, &dep.size, trimmed);
+                    }
+                },
+                else => return error.InvalidManifest,
+            }
+        }
     }
     if (entries.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |arr| {
         for (arr) |item| {
@@ -4603,5 +4733,81 @@ test "error-path: BuildCommand.parseFromNode, BuildCommand.clone, BuildSpec.pars
             defer sh.deinit(a);
         }
     }.runAll, .{ ok_node, argv_node });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: formatHumanSizeAlloc, DepSpec.formatSourceDisplayAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+
+    const s0 = try formatHumanSizeAlloc(gpa, 512);
+    defer gpa.free(s0);
+    try std.testing.expectEqualStrings("512 B", s0);
+    const s1 = try formatHumanSizeAlloc(gpa, 24 * 1024 * 1024 * 1024);
+    defer gpa.free(s1);
+    try std.testing.expectEqualStrings("24 GiB", s1);
+    const s2 = try formatHumanSizeAlloc(gpa, 1536 * 1024 * 1024);
+    defer gpa.free(s2);
+    try std.testing.expectEqualStrings("1.5 GiB", s2);
+
+    var m = try Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: weight-demo
+        \\  version: 0.1.0
+        \\weights:
+        \\  qwen-hint8:
+        \\    source: hf://org/qwen-hint8@abc123
+        \\    optional: true
+        \\    size: 24 GiB
+        \\  qwen-oq4e:
+        \\    source: hf://org/qwen-oq4e
+        \\    optional: true
+        \\    size: 16106127360
+        \\
+    );
+    defer m.deinit();
+    const w1 = m.findDepConst("qwen-hint8").?;
+    try std.testing.expect(w1.optional);
+    try std.testing.expectEqualStrings("24 GiB", w1.size.?);
+    const uri1 = try w1.formatSourceDisplayAlloc(gpa);
+    defer gpa.free(uri1);
+    try std.testing.expectEqualStrings("hf://org/qwen-hint8@abc123", uri1);
+
+    const w2 = m.findDepConst("qwen-oq4e").?;
+    try std.testing.expect(w2.optional);
+    try std.testing.expectEqualStrings("15 GiB", w2.size.?);
+
+    // Non-weight optional: true is rejected.
+    try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa,
+        \\libs:
+        \\  foo:
+        \\    source: path:./foo
+        \\    optional: true
+        \\
+    ));
+    // Zero / empty / control-char sizes are rejected.
+    try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa,
+        \\weights:
+        \\  w:
+        \\    source: path:./w
+        \\    size: 0
+        \\
+    ));
+    try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa,
+        \\weights:
+        \\  w:
+        \\    source: path:./w
+        \\    size: ""
+        \\
+    ));
+
+    const runs = try qsgate.run(struct {
+        fn runAll(a: Allocator, dep: *const DepSpec) !void {
+            const h = try formatHumanSizeAlloc(a, 1024 * 1024 * 256);
+            a.free(h);
+            const u = try dep.formatSourceDisplayAlloc(a);
+            a.free(u);
+        }
+    }.runAll, .{w1});
     try std.testing.expect(runs >= 2);
 }

@@ -13210,3 +13210,264 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     try std.testing.expectEqualStrings("-Doptimize=ReleaseFast", parsed.passthrough.items[0]);
     try std.testing.expectEqualStrings("extra arg", parsed.passthrough.items[1]);
 }
+
+test "quickpack (#1456): optional weights skipped by default, selective install --weight (root & model), uninstall + store reclaim" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cli_args = @import("cli_args.zig");
+    const global_store = @import("global_store.zig");
+    const resolution = @import("resolution.zig");
+
+    // 0. CLI parsing for `qpk install --weight`, `qpk uninstall --weight`, and `qpk remove --weight`.
+    {
+        const ispec = cli_args.lookupCommand("install").?;
+        var p1 = try cli_args.parseDispatch(a, ispec, &.{ "--weight", "qwen4-hint8", "--endpoint", "cpu" }, null);
+        defer p1.deinit(a);
+        try std.testing.expectEqualStrings("qwen4-hint8", p1.get("--weight").?);
+        try std.testing.expectError(error.InvalidArgs, cli_args.parseDispatch(a, ispec, &.{ "--weight", "qwen4-hint8", "--frozen" }, null));
+
+        const uspec = cli_args.lookupCommand("uninstall").?;
+        var p2 = try cli_args.parseDispatch(a, uspec, &.{ "--weight", "qwen4-hint8", "--keep-cache" }, null);
+        defer p2.deinit(a);
+        try std.testing.expectEqualStrings("qwen4-hint8", p2.get("--weight").?);
+        try std.testing.expect(p2.has("--keep-cache"));
+
+        const rspec = cli_args.lookupCommand("remove").?;
+        var p3 = try cli_args.parseDispatch(a, rspec, &.{ "--weight", "qwen4-hint8" }, null);
+        defer p3.deinit(a);
+        try std.testing.expectEqualStrings("qwen4-hint8", p3.get("--weight").?);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    // Source fixtures: core_lib, req_w, opt_a, opt_b, model_w, and my_model (which declares optional model_w).
+    try tmp.dir.createDirPath(io, "src/core_lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/core_lib/lib.txt", .data = "core\n" });
+    try tmp.dir.createDirPath(io, "src/req_w");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/req_w/weights.bin", .data = "required-weights\n" });
+    try tmp.dir.createDirPath(io, "src/opt_a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/opt_a/weights.bin", .data = "optional-a-weights\n" });
+    try tmp.dir.createDirPath(io, "src/opt_b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/opt_b/weights.bin", .data = "optional-b-weights\n" });
+    try tmp.dir.createDirPath(io, "src/model_w");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model_w/weights.bin", .data = "model-optional-weights\n" });
+    try tmp.dir.createDirPath(io, "src/my_model");
+
+    const model_w_abs = try std.fmt.allocPrint(a, "{s}/src/model_w", .{tmp_abs});
+    defer a.free(model_w_abs);
+    const model_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: my_model
+        \\  kind: model
+        \\  version: 0.1.0
+        \\weights:
+        \\  model_w:
+        \\    source: path
+        \\    path: {s}
+        \\    optional: true
+        \\    size: 12 GiB
+        \\
+    , .{model_w_abs});
+    defer a.free(model_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/my_model/quickpack.yaml", .data = model_yaml });
+
+    try tmp.dir.createDirPath(io, "proj");
+    const proj_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: opt-weight-app
+        \\  version: 0.1.0
+        \\libs:
+        \\  core_lib:
+        \\    source: path
+        \\    path: {s}/src/core_lib
+        \\models:
+        \\  my_model:
+        \\    source: path
+        \\    path: {s}/src/my_model
+        \\weights:
+        \\  req_w:
+        \\    source: path
+        \\    path: {s}/src/req_w
+        \\  opt_a:
+        \\    source: path
+        \\    path: {s}/src/opt_a
+        \\    optional: true
+        \\    size: 24 GiB
+        \\  opt_b:
+        \\    source: path
+        \\    path: {s}/src/opt_b
+        \\    optional: true
+        \\    size: 16106127360
+        \\
+    , .{ tmp_abs, tmp_abs, tmp_abs, tmp_abs, tmp_abs });
+    defer a.free(proj_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = proj_yaml });
+
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-home", .{tmp_abs});
+    defer a.free(qpk_home);
+    const home_env: @import("runtime.zig").HomeEnv = .{ .quickpack_home = qpk_home };
+    const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+
+    const orig_cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(orig_cwd);
+    const proj_abs = try std.fmt.allocPrint(a, "{s}/proj", .{tmp_abs});
+    defer a.free(proj_abs);
+    try fsopen.changeDirPath(a, proj_abs);
+    defer fsopen.changeDirPath(a, orig_cwd) catch {};
+
+    var m = try manifest.Manifest.parseFromYaml(a, proj_yaml);
+    defer m.deinit();
+    const inputs = try resolution.prepare(&m);
+
+    // 1. Default full install skips opt_a, opt_b, and model_w; installs core_lib, req_w, my_model.
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    _ = try fetcher.installTransactional(a, io, &m, &lf, &.{}, "cpu", .{
+        .allow_resolution = true,
+        .target_triple = triple,
+        .use_shared_store = true,
+        .inputs_digest = inputs,
+        .home_env = home_env,
+    });
+    const sec1 = lf.sectionFor(triple).?;
+    try std.testing.expect(sec1.resolution != null);
+    try std.testing.expect(sec1.findEntry("core_lib") != null);
+    try std.testing.expect(sec1.findEntry("req_w") != null);
+    try std.testing.expect(sec1.findEntry("my_model") != null);
+    try std.testing.expect(sec1.findEntry("opt_a") == null);
+    try std.testing.expect(sec1.findEntry("opt_b") == null);
+    try std.testing.expect(sec1.findEntry("model_w") == null);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ".quickpack/weights/opt_a/weights.bin", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ".quickpack/weights/model_w/weights.bin", .{}));
+
+    // Frozen fingerprint + preflight pass with optional weights absent.
+    const fp1 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp1.section, &m, triple, fp1.expected, false, home_env));
+
+    // 2. Selective install: root optional weight `opt_a` and model-declared optional weight `model_w`.
+    try std.testing.expectError(error.UnknownDependency, fetcher.resolveDeclaredWeightForInstall(a, io, &m, &lf, triple, "no_such_weight"));
+    try std.testing.expectError(error.InvalidKind, fetcher.resolveDeclaredWeightForInstall(a, io, &m, &lf, triple, "core_lib"));
+
+    {
+        var rw_a = try fetcher.resolveDeclaredWeightForInstall(a, io, &m, &lf, triple, "opt_a");
+        defer rw_a.deinit(a);
+        try std.testing.expect(!rw_a.is_transitive);
+        _ = try fetcher.installTransactional(a, io, &m, &lf, &.{}, "cpu", .{
+            .allow_resolution = true,
+            .install_weight = rw_a.asSelected(),
+            .preserve_section_build_mode = true,
+            .target_triple = triple,
+            .use_shared_store = true,
+            .inputs_digest = inputs,
+            .home_env = home_env,
+        });
+    }
+    {
+        var rw_m = try fetcher.resolveDeclaredWeightForInstall(a, io, &m, &lf, triple, "model_w");
+        defer rw_m.deinit(a);
+        try std.testing.expect(rw_m.is_transitive);
+        try std.testing.expectEqualStrings("my_model", rw_m.requester_from);
+        _ = try fetcher.installTransactional(a, io, &m, &lf, &.{}, "cpu", .{
+            .allow_resolution = true,
+            .install_weight = rw_m.asSelected(),
+            .preserve_section_build_mode = true,
+            .target_triple = triple,
+            .use_shared_store = true,
+            .inputs_digest = inputs,
+            .home_env = home_env,
+        });
+    }
+
+    const sec2 = lf.sectionFor(triple).?;
+    try std.testing.expect(sec2.resolution != null);
+    try std.testing.expect(sec2.findEntry("opt_a") != null);
+    try std.testing.expect(sec2.findEntry("model_w") != null);
+    try std.testing.expect(sec2.findEntry("opt_b") == null);
+    _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/weights/opt_a/weights.bin", .{});
+    _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/weights/model_w/weights.bin", .{});
+
+    const fp2 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp2.section, &m, triple, fp2.expected, false, home_env));
+
+    // Re-running plain full `qpk install` preserves already-locked optional weights and still skips `opt_b`.
+    _ = try fetcher.installTransactional(a, io, &m, &lf, &.{}, "cpu", .{
+        .allow_resolution = false,
+        .target_triple = triple,
+        .use_shared_store = true,
+        .inputs_digest = inputs,
+        .home_env = home_env,
+    });
+    const sec3 = lf.sectionFor(triple).?;
+    try std.testing.expect(sec3.findEntry("opt_a") != null);
+    try std.testing.expect(sec3.findEntry("model_w") != null);
+    try std.testing.expect(sec3.findEntry("opt_b") == null);
+
+    // 3. Uninstall `model_w`: removes .quickpack/weights/model_w + lock entry, keeps manifests intact,
+    //    purges history clones, and reclaims `$QUICKPACK_HOME/store/src/<model_w_sha>` while keeping `opt_a`.
+    const model_w_raw = sec3.findEntry("model_w").?.prepared_sha256.?;
+    const model_w_hex: [64]u8 = model_w_raw[manifest.TREE_DIGEST_PREFIX.len..][0..64].*;
+    const opt_a_raw = sec3.findEntry("opt_a").?.prepared_sha256.?;
+    const opt_a_hex: [64]u8 = opt_a_raw[manifest.TREE_DIGEST_PREFIX.len..][0..64].*;
+
+    _ = try fetcher.installTransactional(a, io, &m, &lf, &.{}, "cpu", .{
+        .remove_weight = "model_w",
+        .preserve_section_build_mode = true,
+        .allow_resolution = false,
+        .target_triple = triple,
+        .use_shared_store = true,
+        .inputs_digest = inputs,
+        .home_env = home_env,
+    });
+    _ = try fetcher.purgeWeightHistoryClones(a, "model_w");
+    const rec_m = try global_store.tryReclaimSrcIfUnreferenced(a, home_env, &model_w_hex);
+    try std.testing.expectEqual(global_store.ReclaimOutcome.reclaimed, rec_m);
+    const rec_a = try global_store.tryReclaimSrcIfUnreferenced(a, home_env, &opt_a_hex);
+    try std.testing.expectEqual(global_store.ReclaimOutcome.still_referenced, rec_a);
+
+    const sec4 = lf.sectionFor(triple).?;
+    try std.testing.expect(sec4.resolution != null);
+    try std.testing.expect(sec4.findEntry("model_w") == null);
+    try std.testing.expect(sec4.findEntry("opt_a") != null);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ".quickpack/weights/model_w/weights.bin", .{}));
+    _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/weights/opt_a/weights.bin", .{});
+
+    // Manifests still contain their `optional: true` catalog intact, and frozen verification passes.
+    const fp4 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp4.section, &m, triple, fp4.expected, false, home_env));
+
+    // 4. Project containing ONLY optional weights installs cleanly with 0 packages (no UnsupportedEndpoint).
+    try tmp.dir.createDirPath(io, "only_opt");
+    const only_opt_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: weights-catalog
+        \\  version: 0.1.0
+        \\weights:
+        \\  opt_a:
+        \\    source: path
+        \\    path: {s}/src/opt_a
+        \\    optional: true
+        \\
+    , .{tmp_abs});
+    defer a.free(only_opt_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = "only_opt/quickpack.yaml", .data = only_opt_yaml });
+    const only_opt_abs = try std.fmt.allocPrint(a, "{s}/only_opt", .{tmp_abs});
+    defer a.free(only_opt_abs);
+    try fsopen.changeDirPath(a, only_opt_abs);
+    var m_only = try manifest.Manifest.parseFromYaml(a, only_opt_yaml);
+    defer m_only.deinit();
+    var lf_only = manifest.Lockfile.init(a);
+    defer lf_only.deinit();
+    const only_inputs = try resolution.prepare(&m_only);
+    const n_only = try fetcher.installTransactional(a, io, &m_only, &lf_only, &.{}, "cpu", .{
+        .allow_resolution = true,
+        .target_triple = triple,
+        .use_shared_store = true,
+        .inputs_digest = only_inputs,
+        .home_env = home_env,
+    });
+    try std.testing.expectEqual(@as(usize, 0), n_only);
+    try std.testing.expect(lf_only.sectionFor(triple).?.resolution != null);
+}

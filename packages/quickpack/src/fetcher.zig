@@ -404,6 +404,14 @@ pub fn resolveGitRefFromListing(
 pub const baseIdentityDigest = manifest.baseIdentityDigest;
 pub const baseIdentitySha256 = manifest.baseIdentitySha256;
 
+pub const SelectedWeight = struct {
+    dep: *const manifest.DepSpec,
+    /// `"root:<project>"` for root-declared weights, or `<model_slot_name>` for model-declared weights.
+    requester_from: []const u8,
+    requester_slot_key: [32]u8 = @splat(0),
+    is_transitive: bool = false,
+};
+
 pub const InstallOptions = struct {
     /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
@@ -435,6 +443,14 @@ pub const InstallOptions = struct {
     request: ?*approval.Request = null,
     enforce_approval: bool = false,
     remove_root: ?[]const u8 = null,
+    /// Optional weight explicitly selected via `qpk install --weight <name>` (#1456).
+    install_weight: ?SelectedWeight = null,
+    /// Internal: when an `install_weight` escalates to a full walk, walk all required roots
+    /// plus `install_weight` instead of partial retention.
+    install_weight_full_walk: bool = false,
+    /// Optional weight explicitly uninstalled via `qpk uninstall --weight <name>` (#1456).
+    /// Drops `.quickpack/weights/<name>` and its lock entry without touching `quickpack.yaml`.
+    remove_weight: ?[]const u8 = null,
     /// When true (filtered operations and `qpk remove`), preserve the existing section's
     /// `build_mode` instead of resetting it from current run flags (#1355).
     preserve_section_build_mode: bool = false,
@@ -3741,6 +3757,36 @@ fn detachRoots(a: Allocator, lf: *manifest.Lockfile, project: []const u8, filter
     }
 }
 
+/// Detaches a single weight slot `weight_name` (whether root-requested or model-requested)
+/// and any edges that become unreachable from the project root.
+fn detachWeight(a: Allocator, lf: *manifest.Lockfile, project: []const u8, weight_name: []const u8) Allocator.Error!void {
+    const root_from = try manifest.formatRootFromAlloc(a, project);
+    defer a.free(root_from);
+    var keep: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer keep.deinit(a);
+    try keep.put(a, root_from, {});
+    var at: usize = 0;
+    while (at < keep.count()) : (at += 1) {
+        const parent = keep.keys()[at];
+        for (lf.entries.items) |*e| {
+            if (e.kind == .weight and std.mem.eql(u8, e.name, weight_name)) continue;
+            if (e.hasRequester(parent)) try keep.put(a, e.name, {});
+        }
+    }
+    for (lf.entries.items) |*e| {
+        const is_target = e.kind == .weight and std.mem.eql(u8, e.name, weight_name);
+        var i = e.edges.items.len;
+        while (i != 0) {
+            i -= 1;
+            const parent = e.edges.items[i].from;
+            if (is_target or !keep.contains(parent)) {
+                var removed = e.edges.orderedRemove(i);
+                removed.deinit(lf.allocator);
+            }
+        }
+    }
+}
+
 const CommitList = std.ArrayListUnmanaged([]u8);
 const CommitMap = std.StringHashMapUnmanaged(CommitList);
 
@@ -4195,13 +4241,39 @@ const GraphResolver = struct {
         std.debug.print("  - '{s}' requires '{s}'\n", .{ manifest.displayFrom(new_requester), new_want });
     }
 
+    fn snapshotHasOptionalDep(self: *const GraphResolver, dep: *const manifest.DepSpec, requester_from: []const u8) bool {
+        if (self.snapshot.isLegacy()) return false;
+        for (self.snapshot.entries.items) |*e| {
+            if (e.kind != dep.kind) continue;
+            if (!std.mem.eql(u8, manifest.packageBaseName(e.name), dep.name)) continue;
+            if (e.hasRequester(requester_from)) return true;
+        }
+        return false;
+    }
+
     fn retainOthers(self: *GraphResolver) FetchError!void {
         const a = self.allocator;
-        if (self.walk_filter.len == 0) return;
+        const is_partial_weight = self.options.install_weight != null and !self.options.install_weight_full_walk;
+        if (self.walk_filter.len == 0 and !is_partial_weight) return;
         const cloned = try self.snapshot.clone(a);
         self.walk_lock.deinit();
         self.walk_lock = cloned;
-        try detachRoots(a, &self.walk_lock, self.root_manifest.name, self.walk_filter);
+        if (is_partial_weight) {
+            const sw = self.options.install_weight.?;
+            for (self.walk_lock.entries.items) |*e| {
+                if (e.kind != .weight or !std.mem.eql(u8, e.name, sw.dep.name)) continue;
+                var i = e.edges.items.len;
+                while (i != 0) {
+                    i -= 1;
+                    if (std.mem.eql(u8, e.edges.items[i].from, sw.requester_from)) {
+                        var removed = e.edges.orderedRemove(i);
+                        removed.deinit(self.walk_lock.allocator);
+                    }
+                }
+            }
+        } else {
+            try detachRoots(a, &self.walk_lock, self.root_manifest.name, self.walk_filter);
+        }
         for (self.walk_lock.entries.items) |*e| {
             if (e.edges.items.len == 0) continue;
             const base_id = e.base_identity_sha256 orelse {
@@ -4476,6 +4548,13 @@ const GraphResolver = struct {
             const parent = frame.parent;
             const parent_sk = frame.parent_slot_key;
             frame.next += 1;
+            if (child.optional) {
+                const explicitly_selected = if (self.options.install_weight) |sw|
+                    sw.is_transitive and std.mem.eql(u8, sw.requester_from, parent) and std.mem.eql(u8, sw.dep.name, child.name)
+                else
+                    false;
+                if (!explicitly_selected and !self.snapshotHasOptionalDep(child, parent)) continue;
+            }
             try self.visitDep(child, parent, parent_sk, true);
         }
     }
@@ -4620,7 +4699,7 @@ const GraphResolver = struct {
 
         const slot_key_hex_arr = std.fmt.bytesToHex(slot_key, .lower);
         const slot_key_hex: []const u8 = &slot_key_hex_arr;
-        const use_walk_cache = allow_res and !self.options.run_builds and self.options.request == null;
+        const use_walk_cache = allow_res and !self.options.run_builds and self.options.request == null and self.options.install_weight == null;
 
         // Extract locked `prepared_sha256` / `source_sha256` from the snapshot for the exact
         // same `(slot_key, kind, source)` so `installDepWithOptions` can reuse `store/src/`
@@ -4896,14 +4975,38 @@ const GraphResolver = struct {
     fn runSingleWalk(self: *GraphResolver) FetchError!void {
         const a = self.allocator;
         self.clearWalkState();
-        if (self.walk_filter.len > 0) try self.retainOthers();
+        const is_partial_weight = self.options.install_weight != null and !self.options.install_weight_full_walk;
+        if (self.walk_filter.len > 0 or is_partial_weight) try self.retainOthers();
+
+        if (is_partial_weight) {
+            const sw = self.options.install_weight.?;
+            if (!sw.dep.matchesEndpoint(self.active_endpoint)) {
+                reportUnsupportedEndpoint(sw.dep, self.active_endpoint);
+                reportUnsupportedEndpointHint();
+                return FetchError.UnsupportedEndpoint;
+            }
+            try self.visitDep(sw.dep, sw.requester_from, sw.requester_slot_key, sw.is_transitive);
+            if (self.needs_escalation) return;
+            std.mem.reverse(Frame, self.frames.items);
+            try self.drain();
+            return;
+        }
 
         const root_from = try manifest.formatRootFromAlloc(a, self.root_manifest.name);
         defer a.free(root_from);
 
         var endpoint_matched: usize = 0;
+        var required_root_count: usize = 0;
         for (self.root_manifest.deps.items) |*d| {
             if (self.walk_filter.len > 0 and !selected(self.walk_filter, d.name)) continue;
+            if (self.walk_filter.len == 0 and d.optional) {
+                const explicitly_selected = if (self.options.install_weight) |sw|
+                    !sw.is_transitive and std.mem.eql(u8, sw.dep.name, d.name)
+                else
+                    false;
+                if (!explicitly_selected and !self.snapshotHasOptionalDep(d, root_from)) continue;
+            }
+            if (!d.optional) required_root_count += 1;
             if (!d.matchesEndpoint(self.active_endpoint)) {
                 reportUnsupportedEndpoint(d, self.active_endpoint);
                 if (self.walk_filter.len > 0) {
@@ -4916,8 +5019,8 @@ const GraphResolver = struct {
             try self.visitDep(d, root_from, ROOT_SLOT_KEY, false);
             if (self.needs_escalation) return;
         }
-        if (self.walk_filter.len == 0 and self.options.remove_root == null and
-            self.root_manifest.deps.items.len > 0 and endpoint_matched == 0)
+        if (self.walk_filter.len == 0 and self.options.remove_root == null and self.options.remove_weight == null and
+            required_root_count > 0 and endpoint_matched == 0)
         {
             std.debug.print("qpk: no dependency in this project supports active endpoint '{s}' (allowed endpoints: ", .{self.active_endpoint});
             printUniqueAllowedEndpoints(self.root_manifest.deps.items);
@@ -6603,6 +6706,504 @@ fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const
     return before - lf.entries.items.len;
 }
 
+fn pruneWeight(a: Allocator, lf: *manifest.Lockfile, project: []const u8, weight_name: []const u8, stage: []const u8) !usize {
+    try detachWeight(a, lf, project, weight_name);
+    var opened_st = try store.Store.openRoot(a, stage);
+    defer opened_st.deinit(a);
+    const stage_st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+    for (lf.entries.items) |*e| {
+        if (e.edges.items.len == 0) {
+            if (!manifest.isSafeName(e.name)) return error.InvalidPath;
+            if (stage_st) |st| {
+                var opened_kind = try st.openKind(e.kind);
+                defer opened_kind.deinit(a);
+                switch (opened_kind) {
+                    .ok => |*kd| {
+                        _ = fsopen.removeTreeAt(a, kd.fd, e.name) catch |err| switch (err) {
+                            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                            fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                            else => return error.IoFailed,
+                        };
+                    },
+                    .missing => {},
+                    .wrong_type => return error.PathEscape,
+                    .unreadable => return error.IoFailed,
+                }
+            }
+        }
+    }
+    const before = lf.entries.items.len;
+    lf.pruneUnvisited();
+    return before - lf.entries.items.len;
+}
+
+/// Copies the live `.quickpack/` store into `stage` using native CoW cloning (`clonefile`/`FICLONE`)
+/// for package directories while preserving any top-level `runtime` symlink and optionally skipping
+/// `weights/<skip_weight>` so multi-GiB weight installs/uninstalls avoid full byte copies.
+fn cloneStoreToStage(
+    a: Allocator,
+    io: std.Io,
+    dst_stage: []const u8,
+    skip_weight: ?[]const u8,
+) !void {
+    var dst_dir = fsopen.makeDirBeneath(a, fsopen.CWD, dst_stage, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+        else => return error.IoFailed,
+    };
+    defer dst_dir.close();
+
+    var opened_live = try store.Store.openOptional(a, ".", .live);
+    defer opened_live.deinit(a);
+    const live_st = switch (opened_live) {
+        .ok => |*s| s,
+        .missing => return,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+
+    var it = fsopen.iterate(a, live_st.fd) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer it.deinit();
+    while (it.next() catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    }) |ent| {
+        switch (ent.kind) {
+            .symlink, .file => {
+                const src_p = try std.fmt.allocPrint(a, "{s}/{s}", .{ live_st.root_path, ent.name });
+                defer a.free(src_p);
+                const dst_p = try std.fmt.allocPrint(a, "{s}/{s}", .{ dst_stage, ent.name });
+                defer a.free(dst_p);
+                try tools.runVoid(a, io, .copy_fs, .{
+                    .copy_mode = .no_deref,
+                    .copy_src = src_p,
+                    .copy_dst = dst_p,
+                });
+            },
+            .directory => {
+                var sub_src = fsopen.openDirBeneath(a, live_st.fd, ent.name) catch |err| switch (err) {
+                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                    fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                    else => return error.IoFailed,
+                };
+                defer sub_src.close();
+                var sub_dst = fsopen.createAndOpenDirAt(a, dst_dir.fd, ent.name, 0o755) catch |err| switch (err) {
+                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                    fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                    else => return error.IoFailed,
+                };
+                defer sub_dst.close();
+                if (skip_weight != null and std.mem.eql(u8, ent.name, manifest.DepKind.weight.sectionPrefix())) {
+                    var wit = fsopen.iterate(a, sub_src.fd) catch |err| switch (err) {
+                        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.IoFailed,
+                    };
+                    defer wit.deinit();
+                    while (wit.next() catch |err| switch (err) {
+                        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.IoFailed,
+                    }) |went| {
+                        if (std.mem.eql(u8, went.name, skip_weight.?)) continue;
+                        if (went.kind == .directory) {
+                            var w_src = fsopen.openDirBeneath(a, sub_src.fd, went.name) catch |err| switch (err) {
+                                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                                else => return error.IoFailed,
+                            };
+                            defer w_src.close();
+                            var w_dst = fsopen.createAndOpenDirAt(a, sub_dst.fd, went.name, 0o755) catch |err| switch (err) {
+                                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                                else => return error.IoFailed,
+                            };
+                            defer w_dst.close();
+                            _ = fsopen.cloneOrCopyTreeAt(a, w_src.fd, w_dst.fd, .{ .preserve_relative_symlinks = true }) catch |err| switch (err) {
+                                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                                else => return error.IoFailed,
+                            };
+                        } else {
+                            const src_p = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ live_st.root_path, ent.name, went.name });
+                            defer a.free(src_p);
+                            const dst_p = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dst_stage, ent.name, went.name });
+                            defer a.free(dst_p);
+                            try tools.runVoid(a, io, .copy_fs, .{
+                                .copy_mode = .no_deref,
+                                .copy_src = src_p,
+                                .copy_dst = dst_p,
+                            });
+                        }
+                    }
+                } else {
+                    _ = fsopen.cloneOrCopyTreeAt(a, sub_src.fd, sub_dst.fd, .{ .preserve_relative_symlinks = true }) catch |err| switch (err) {
+                        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                        else => return error.IoFailed,
+                    };
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+/// Purges `.qpk-history/` generation snapshots that still hold a clone of `weights/<weight_name>`
+/// so APFS `clonefile` blocks are actually freed on `qpk uninstall --weight <name>`.
+/// Clears `.quickpack/.qpk-previous` if it pointed into a purged slot so history stays consistent.
+pub fn purgeWeightHistoryClones(a: Allocator, weight_name: []const u8) !usize {
+    if (!manifest.isSafeName(weight_name)) return error.InvalidName;
+    const h_stat = fsopen.statOptional(a, fsopen.CWD, history, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+        else => return error.IoFailed,
+    };
+    if (h_stat == null) return 0;
+
+    var hist_dir = fsopen.openDir(a, fsopen.CWD, history, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+        else => return error.IoFailed,
+    };
+    defer hist_dir.close();
+
+    var to_purge: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (to_purge.items) |s| a.free(s);
+        to_purge.deinit(a);
+    }
+    const weight_sub = try std.fmt.allocPrint(a, "store/weights/{s}", .{weight_name});
+    defer a.free(weight_sub);
+
+    {
+        var it = fsopen.iterate(a, hist_dir.fd) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer it.deinit();
+        while (it.next() catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        }) |ent| {
+            if (ent.kind != .directory) continue;
+            if (!std.mem.startsWith(u8, ent.name, "qpk-")) continue;
+            var slot_dir = fsopen.openDirBeneath(a, hist_dir.fd, ent.name) catch |err| switch (err) {
+                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                else => return error.IoFailed,
+            };
+            defer slot_dir.close();
+            const has_weight = fsopen.statAnyOptional(a, slot_dir.fd, weight_sub, .{
+                .source = .walk,
+                .max_bytes = 0,
+            }) catch |err| switch (err) {
+                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                else => return error.IoFailed,
+            };
+            if (has_weight != null) {
+                try to_purge.append(a, try a.dupe(u8, ent.name));
+            }
+        }
+    }
+    if (to_purge.items.len == 0) return 0;
+
+    // Clear `.quickpack/.qpk-previous` whenever any history slot is purged so rollback/gc
+    // cannot follow a dangling predecessor chain.
+    var opened_live = try store.Store.openOptional(a, ".", .live);
+    defer opened_live.deinit(a);
+    if (opened_live == .ok) {
+        const prev_opt = fsopen.statOptional(a, opened_live.ok.fd, ".qpk-previous", .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .file) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+            else => return error.IoFailed,
+        };
+        if (prev_opt != null) {
+            try unlinkatWithWritableParent(opened_live.ok.fd, ".qpk-previous", false);
+        }
+    }
+
+    var removed: usize = 0;
+    for (to_purge.items) |slot_name| {
+        try activation.trashSlot(a, hist_dir.fd, slot_name, hist_dir.fd);
+        removed += 1;
+    }
+    _ = try activation.sweepTrash(a, hist_dir.fd);
+    return removed;
+}
+
+pub const ResolvedDeclaredWeight = struct {
+    dep: manifest.DepSpec,
+    requester_from: []u8,
+    requester_slot_key: [32]u8,
+    is_transitive: bool,
+
+    pub fn deinit(self: *ResolvedDeclaredWeight, a: Allocator) void {
+        self.dep.deinit(a);
+        a.free(self.requester_from);
+    }
+
+    pub fn asSelected(self: *const ResolvedDeclaredWeight) SelectedWeight {
+        return .{
+            .dep = &self.dep,
+            .requester_from = self.requester_from,
+            .requester_slot_key = self.requester_slot_key,
+            .is_transitive = self.is_transitive,
+        };
+    }
+};
+
+fn collectInstalledModelSlotNames(a: Allocator, st: *const store.Store) ![][]u8 {
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    var opened_kind = try st.openKind(.model);
+    defer opened_kind.deinit(a);
+    const kind_dir = switch (opened_kind) {
+        .ok => |*d| d,
+        .missing => return names.toOwnedSlice(a),
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+    var it = kind_dir.iterate() catch return error.IoFailed;
+    defer it.deinit();
+    while (it.next() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    }) |ent| {
+        if (ent.kind != .directory) continue;
+        if (!manifest.isSafeName(ent.name)) continue;
+        const dup_name = try a.dupe(u8, ent.name);
+        errdefer a.free(dup_name);
+        try names.append(a, dup_name);
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    return names.toOwnedSlice(a);
+}
+
+/// Returns the installed model slot name that requires `weight_name` with `optional: false`,
+/// or `null` if no installed model requires it.
+pub fn findRequiredWeightOwnerInModels(
+    a: Allocator,
+    io: std.Io,
+    lf: *const manifest.Lockfile,
+    weight_name: []const u8,
+) !?[]u8 {
+    var opened_st = try store.Store.openOptional(a, ".", .live);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return null,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+    const model_names = try collectInstalledModelSlotNames(a, st);
+    defer {
+        for (model_names) |n| a.free(n);
+        a.free(model_names);
+    }
+    for (model_names) |slot_name| {
+        var opened_pkg = try st.openPackage(.model, slot_name);
+        defer opened_pkg.deinit(a);
+        const pkg_dir = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => continue,
+            .wrong_type => return error.PathEscape,
+            .unreadable => return error.IoFailed,
+        };
+        const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
+        var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+        defer if (model_m_opt) |*mm| mm.deinit();
+        if (model_m_opt) |*mm| {
+            if (mm.findDepConst(weight_name)) |wd| {
+                if (wd.kind == .weight and !wd.optional) {
+                    return try a.dupe(u8, slot_name);
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolves `--weight <weight_name>` from root `quickpack.yaml` first, else from installed
+/// model packages under `.quickpack/models/`. Fails closed on non-weight kinds, conflicting
+/// model declarations, unknown weight names, or unlocked parent models.
+pub fn resolveDeclaredWeightForInstall(
+    a: Allocator,
+    io: std.Io,
+    m: *const manifest.Manifest,
+    lf: *const manifest.Lockfile,
+    triple: manifest.TargetTriple,
+    weight_name: []const u8,
+) !ResolvedDeclaredWeight {
+    if (m.findDepConst(weight_name)) |dep| {
+        if (dep.kind != .weight) {
+            std.debug.print("qpk install --weight: '{s}' is declared as '{s}', not a weight\n", .{
+                weight_name,
+                dep.kind.sectionPrefix(),
+            });
+            return error.InvalidKind;
+        }
+        var cloned = try dep.clone(a);
+        errdefer cloned.deinit(a);
+        const root_from = try manifest.formatRootFromAlloc(a, m.name);
+        return .{
+            .dep = cloned,
+            .requester_from = root_from,
+            .requester_slot_key = @splat(0),
+            .is_transitive = false,
+        };
+    }
+
+    var available: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (available.items) |n| a.free(n);
+        available.deinit(a);
+    }
+    for (m.deps.items) |*d| {
+        if (d.kind == .weight) {
+            try manifest.appendUniqueOwnedStr(a, &available, d.name);
+        }
+    }
+
+    var matched_dep: ?manifest.DepSpec = null;
+    errdefer if (matched_dep) |*d| d.deinit(a);
+    var matched_model: ?[]u8 = null;
+    errdefer if (matched_model) |s| a.free(s);
+    var matched_base_id: ?[]u8 = null;
+    defer if (matched_base_id) |s| a.free(s);
+    var matched_want: ?[]u8 = null;
+    defer if (matched_want) |s| a.free(s);
+
+    var opened_st = try store.Store.openOptional(a, ".", .live);
+    defer opened_st.deinit(a);
+    const st_opt: ?*const store.Store = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+
+    if (st_opt) |st| {
+        const model_names = try collectInstalledModelSlotNames(a, st);
+        defer {
+            for (model_names) |n| a.free(n);
+            a.free(model_names);
+        }
+        for (model_names) |slot_name| {
+            var opened_pkg = try st.openPackage(.model, slot_name);
+            defer opened_pkg.deinit(a);
+            const pkg_dir = switch (opened_pkg) {
+                .ok => |*d| d,
+                .missing => continue,
+                .wrong_type => return error.PathEscape,
+                .unreadable => return error.IoFailed,
+            };
+            const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
+            var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+            defer if (model_m_opt) |*mm| mm.deinit();
+            if (model_m_opt) |*mm| {
+                for (mm.deps.items) |*cd| {
+                    if (cd.kind == .weight) {
+                        try manifest.appendUniqueOwnedStr(a, &available, cd.name);
+                    }
+                }
+                if (mm.findDepConst(weight_name)) |cd| {
+                    if (cd.kind != .weight) continue;
+                    const base_id = try manifest.baseIdentitySha256(a, cd);
+                    errdefer a.free(base_id);
+                    const want = try manifest.formatEdgeWantAlloc(a, cd);
+                    errdefer a.free(want);
+                    if (matched_dep == null) {
+                        matched_dep = try cd.clone(a);
+                        matched_model = try a.dupe(u8, slot_name);
+                        matched_base_id = base_id;
+                        matched_want = want;
+                    } else {
+                        const same = std.mem.eql(u8, matched_base_id.?, base_id) and std.mem.eql(u8, matched_want.?, want);
+                        a.free(base_id);
+                        a.free(want);
+                        if (!same) {
+                            std.debug.print(
+                                "qpk install --weight: weight '{s}' is declared with conflicting specs by installed models '{s}' and '{s}'\n",
+                                .{ weight_name, matched_model.?, slot_name },
+                            );
+                            return error.DuplicateDependency;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (matched_dep == null) {
+        manifest.sortOwnedStrings(available.items);
+        if (available.items.len == 0) {
+            std.debug.print("qpk install --weight: unknown weight '{s}' (no weights declared in {s} or .quickpack/models/)\n", .{
+                weight_name,
+                manifest.MANIFEST_FILE,
+            });
+        } else {
+            std.debug.print("qpk install --weight: unknown weight '{s}' (available: ", .{weight_name});
+            for (available.items, 0..) |name, idx| {
+                if (idx > 0) std.debug.print(", ", .{});
+                std.debug.print("{s}", .{name});
+            }
+            std.debug.print(")\n", .{});
+        }
+        return error.UnknownDependency;
+    }
+
+    const sec = lf.sectionFor(triple) orelse {
+        std.debug.print("qpk install --weight: installed model '{s}' is not locked in {s}; run `qpk install` first\n", .{
+            matched_model.?,
+            manifest.LOCK_FILE,
+        });
+        return error.IncompleteLockfile;
+    };
+    const model_entry = sec.findEntry(matched_model.?) orelse {
+        std.debug.print("qpk install --weight: installed model '{s}' is not locked in {s}; run `qpk install` first\n", .{
+            matched_model.?,
+            manifest.LOCK_FILE,
+        });
+        return error.IncompleteLockfile;
+    };
+    const model_sk = model_entry.slotKey() orelse return error.LegacyLockfile;
+
+    const dep_out = matched_dep.?;
+    matched_dep = null;
+    const req_out = matched_model.?;
+    matched_model = null;
+    return .{
+        .dep = dep_out,
+        .requester_from = req_out,
+        .requester_slot_key = model_sk,
+        .is_transitive = true,
+    };
+}
+
 fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, stage) catch return error.IoFailed;
@@ -6722,12 +7323,14 @@ pub fn installTransactional(
     // from the target section's entries), a filtered write (`add`/`update`/`remove`)
     // also starts from a clean stage and does a full walk keeping the target section's
     // pins (#953 R3).
+    const is_weight_install = options.install_weight != null;
+    const is_weight_remove = options.remove_weight != null;
     const full_rewrite = lf.isLegacy() or was_v4_rewrite or lf.earlier_v4_dropped_sections > 0;
-    const cross_section_store = (filter.len != 0 or options.remove_root != null) and
+    const cross_section_store = (filter.len != 0 or options.remove_root != null or is_weight_install or is_weight_remove) and
         !try liveStoreMatchesTargetSection(a, working_lock.entries.items, triple.os);
-    const use_clean_remove = options.remove_root != null and cross_section_store;
-    const effective_filter: []const []const u8 = if ((full_rewrite or cross_section_store) and options.remove_root == null) &.{} else filter;
-    const is_partial = effective_filter.len != 0 and options.remove_root == null;
+    const use_clean_remove = (options.remove_root != null or is_weight_remove) and cross_section_store;
+    const effective_filter: []const []const u8 = if ((full_rewrite or cross_section_store) and options.remove_root == null and !is_weight_remove) &.{} else filter;
+    const is_partial = (effective_filter.len != 0 or (is_weight_install and !full_rewrite and !cross_section_store)) and options.remove_root == null and !is_weight_remove;
 
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
@@ -6735,12 +7338,16 @@ pub fn installTransactional(
     defer a.free(live_runtime);
     var stage_receipt = receipt_mod.Receipt.init(allocator);
     defer stage_receipt.deinit();
-    if (is_partial or (options.remove_root != null and !use_clean_remove)) {
-        try tools.runVoid(a, io, .copy_fs, .{
-            .copy_mode = .recursive_no_deref,
-            .copy_src = manifest.STORE_DIR,
-            .copy_dst = stage,
-        });
+    if (is_partial or ((options.remove_root != null or is_weight_remove) and !use_clean_remove)) {
+        if (is_weight_install or is_weight_remove) {
+            try cloneStoreToStage(a, io, stage, options.remove_weight);
+        } else {
+            try tools.runVoid(a, io, .copy_fs, .{
+                .copy_mode = .recursive_no_deref,
+                .copy_src = manifest.STORE_DIR,
+                .copy_dst = stage,
+            });
+        }
         // Preserve existing per-generation receipt entries for unvisited built packages.
         var opened_live_rec = try store.Store.openOptional(a, ".", .live);
         defer opened_live_rec.deinit(a);
@@ -6798,6 +7405,9 @@ pub fn installTransactional(
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
     opts.any_ran_build = &any_ran_build_flag;
     opts.explicit_allow_builds = section_mode.allowsBuilds();
+    if (is_weight_install and !is_partial) {
+        opts.install_weight_full_walk = true;
+    }
     if (use_clean_remove and preserve_mode and section_mode == .build) {
         opts.run_builds = true;
     }
@@ -6812,8 +7422,14 @@ pub fn installTransactional(
 
     const count = if (options.remove_root != null and !use_clean_remove)
         try pruneStore(a, io, &working_lock, m.name, &.{options.remove_root.?}, stage)
+    else if (is_weight_remove and !use_clean_remove)
+        try pruneWeight(a, &working_lock, m.name, options.remove_weight.?, stage)
     else blk_run: {
-        const upd_filter: []const []const u8 = if (opts.allow_update and options.remove_root == null) filter else &.{};
+        if (is_weight_remove) {
+            try detachWeight(a, &working_lock, m.name, options.remove_weight.?);
+            working_lock.pruneUnvisited();
+        }
+        const upd_filter: []const []const u8 = if (opts.allow_update and options.remove_root == null and !is_weight_remove) filter else &.{};
         const res = try runGraphResolution(allocator, io, m, &working_lock, effective_filter, upd_filter, endpoint, opts);
         const build_escalation = !did_full_walk and section_mode == .no_build and any_ran_build_flag;
         if (!res.escalate and !build_escalation) break :blk_run res.installed_count;
@@ -6832,6 +7448,7 @@ pub fn installTransactional(
             opts.explicit_allow_builds = true;
         }
         did_full_walk = true;
+        if (is_weight_install) opts.install_weight_full_walk = true;
         stage_receipt.deinit();
         stage_receipt = receipt_mod.Receipt.init(allocator);
         for (rebuilt_refreshes.items) |*rr| rr.deinit(allocator);
@@ -6842,7 +7459,7 @@ pub fn installTransactional(
     };
     if (did_full_walk) {
         working_lock.pruneUnvisited();
-    } else if (options.remove_root == null) {
+    } else if (options.remove_root == null and !is_weight_remove) {
         _ = try pruneStore(a, io, &working_lock, m.name, &.{}, stage);
     }
 
@@ -6939,6 +7556,7 @@ pub fn installTransactional(
         var probe_opts = opts;
         probe_opts.explicit_allow_builds = section_mode.allowsBuilds();
         break :blk for (m.deps.items) |*d| {
+            if (d.optional) continue;
             if (!d.matchesEndpoint(endpoint)) continue;
             const e = working_lock.findEntry(d.name) orelse break false;
             const redge = e.rootEdge() orelse break false;
@@ -8654,5 +9272,55 @@ test "error-path: verifyBuiltSharedLibrary, selectExpectedBuiltLibraryAlloc" {
             }
         }
     }.runCheck, .{ pkg_rel, dep_sel });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: purgeWeightHistoryClones, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(error.InvalidName, purgeWeightHistoryClones(gpa, "../escape"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const stage_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/stage", .{&tmp.sub_path});
+    defer gpa.free(stage_rel);
+
+    var m = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: ep-weight
+        \\  version: 0.1.0
+        \\weights:
+        \\  w1:
+        \\    source: path:./w1
+        \\    optional: true
+        \\
+    );
+    defer m.deinit();
+
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, io_in: std.Io, man: *const manifest.Manifest, lock: *const manifest.Lockfile, tr: manifest.TargetTriple, stg: []const u8) !void {
+            _ = try purgeWeightHistoryClones(a, "nonexistent-weight");
+            var lf_copy = try lock.clone(a);
+            defer lf_copy.deinit();
+            try detachWeight(a, &lf_copy, "ep-weight", "w1");
+            _ = try pruneWeight(a, &lf_copy, "ep-weight", "w1", stg);
+            try cloneStoreToStage(a, io_in, stg, "w1");
+            var opened_st = try store.Store.openOptional(a, ".", .live);
+            defer opened_st.deinit(a);
+            if (opened_st == .ok) {
+                const slots = try collectInstalledModelSlotNames(a, &opened_st.ok);
+                for (slots) |s| a.free(s);
+                a.free(slots);
+            }
+            if (try findRequiredWeightOwnerInModels(a, io_in, lock, "w1")) |owner| a.free(owner);
+            var rw = try resolveDeclaredWeightForInstall(a, io_in, man, lock, tr, "w1");
+            rw.deinit(a);
+        }
+    }.runCheck, .{ io, &m, &lf, triple, stage_rel });
     try std.testing.expect(runs >= 2);
 }
