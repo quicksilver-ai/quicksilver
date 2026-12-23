@@ -341,6 +341,10 @@ fn implSetFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) 
     return 0;
 }
 
+fn implSetMemoryBudget(budget_bytes: u64) u64 {
+    return qs.device_facts.setProcessExternalBudget(budget_bytes);
+}
+
 // ── Always-Exported C ABI (`qs_*`, `qs_backend_*`, `qs_ext_*`) ───────────────
 
 pub export fn qs_abi_version() callconv(.c) u32 {
@@ -381,6 +385,10 @@ pub export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
 
 pub export fn qs_ext_set_math_order(order: c_int) callconv(.c) c_int {
     return Err.callStatus("qs_ext_set_math_order", mapStatus, implSetMathOrder, .{order});
+}
+
+pub export fn qs_ext_set_memory_budget(budget_bytes: u64) callconv(.c) u64 {
+    return Err.callValue(u64, implSetMemoryBudget, .{budget_bytes});
 }
 
 pub export fn qs_ext_get_math_order() callconv(.c) c_int {
@@ -489,6 +497,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_ext_last_error",
     "qs_ext_set_math_order",
     "qs_ext_get_math_order",
+    "qs_ext_set_memory_budget",
     "qs_mlx_prewarm_pool",
     "qs_mlx_commit_residency",
     "qs_mlx_set_stream_cb_dispatches",
@@ -518,6 +527,7 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_ext_last_error",
     "qs_ext_set_math_order",
     "qs_ext_get_math_order",
+    "qs_ext_set_memory_budget",
     "qs_mlx_prewarm_pool",
     "qs_mlx_commit_residency",
     "qs_mlx_set_stream_cb_dispatches",
@@ -584,6 +594,7 @@ pub const infallible_symbols = [_][]const u8{
     "qs_abi_version",
     "qs_version_string",
     "qs_mlx_commit_residency",
+    "qs_ext_set_memory_budget",
     "qs_ext_arena_destroy",
     "qs_ext_graph_destroy",
 };

@@ -217,7 +217,7 @@ pub const Context = struct {
             stream.vt.residencyCommit,
             try dev.ledger(),
         );
-        return .{
+        var ctx: Context = .{
             .id = Context.nextId(),
             .allocator = allocator,
             .dev = dev,
@@ -227,6 +227,11 @@ pub const Context = struct {
             .hold_ctx = hold_ctx,
             .queue_id = qid,
         };
+        const ext_budget = device_facts.processExternalBudget();
+        if (ext_budget > 0) {
+            _ = ctx.applyMemoryBudget(ext_budget);
+        }
+        return ctx;
     }
 
     pub fn deinit(self: *Context) void {

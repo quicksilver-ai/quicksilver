@@ -2039,3 +2039,135 @@ test "#1028 (review #1 & #3): WrapCache host-OOM leaks 0 lease bytes; small Slab
         try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     }
 }
+
+test "#1028 (follow-up): process external budget narrows Context before load and WrapCache retires sub-spans without double-count" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferAlloc = WeightsCloseSpy.bufAlloc;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+
+    // 1. Pre-load narrowing: setProcessExternalBudget(2*PG) narrows fresh Context on 16*PG device
+    //    via Context.initFromDeviceAndStream -> Context.applyMemoryBudget BEFORE any load/alloc.
+    {
+        _ = qs.device_facts.setProcessExternalBudget(2 * PG);
+        defer _ = qs.device_facts.setProcessExternalBudget(0);
+
+        var prof = try makeUnifiedProfile(alloc, PG, 64 * PG, null, 16 * PG);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * PG },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+        defer ctx.deinit();
+
+        try std.testing.expectEqual(@as(u64, 2 * PG), ctx.holdContext().effectiveAllocLimitBytes());
+        // Over-budget allocation (3*PG > 2*PG external budget) refuses BEFORE backend bufferAlloc!
+        const allocs_before = spy.alloc_calls;
+        try std.testing.expectError(Error.OutOfMemory, ctx.allocBuffer(3 * PG));
+        try std.testing.expectEqual(allocs_before, spy.alloc_calls);
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+
+        // Clearing budget restores full 16*PG device ceiling.
+        try std.testing.expectEqual(@as(u64, 16 * PG), ctx.applyMemoryBudget(0));
+        var ok_buf = try ctx.allocBuffer(3 * PG);
+        defer ok_buf.deinit();
+        try std.testing.expectEqual(allocs_before + 1, spy.alloc_calls);
+        try std.testing.expectEqual(@as(u64, 13 * PG), ctx.postWeightMemoryBudget(0));
+    }
+
+    // 2. Later #2: WrapCache enclosing span transfers retired sub-span leases (zero double-count
+    //    near ceiling). Ceiling = 4*PG: wrap [0..2*PG), then enclosing [0..4*PG) MUST succeed!
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 64 * PG, null, 4 * PG);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * PG },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+        var ctx_closed = false;
+        defer if (!ctx_closed) ctx.deinit();
+
+        const host_mem = try alloc.alignedAlloc(u8, .fromByteUnits(PG), 4 * PG);
+        defer alloc.free(host_mem);
+        @memset(host_mem, 0);
+
+        _ = try ctx.wraps.wrapExternal(dev, host_mem.ptr, 2 * PG);
+        try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+
+        // Enclosing 4*PG wrap retires [0..2*PG) and leases only the net 2*PG delta,
+        // succeeding right at the 4*PG ceiling with reserved == 4*PG (not 6*PG!).
+        _ = try ctx.wraps.wrapExternal(dev, host_mem.ptr, 4 * PG);
+        try std.testing.expectEqual(@as(u64, 4 * PG), facts.ledger.reservedBytes());
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.allocHeadroom());
+
+        ctx.deinit();
+        ctx_closed = true;
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    }
+
+    // 3. Partial invalidateRange after retiring a sub-span must keep the still-live retired
+    //    sub-span's lease accounted (never failing open to 0 bytes).
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 64 * PG, null, 8 * PG);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * PG },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+        var ctx_closed = false;
+        defer if (!ctx_closed) ctx.deinit();
+
+        const host_mem = try alloc.alignedAlloc(u8, .fromByteUnits(PG), 4 * PG);
+        defer alloc.free(host_mem);
+        @memset(host_mem, 0);
+
+        _ = try ctx.wraps.wrapExternal(dev, host_mem.ptr, 2 * PG);
+        try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+
+        _ = try ctx.wraps.wrapExternal(dev, host_mem.ptr, 4 * PG);
+        try std.testing.expectEqual(@as(u64, 4 * PG), facts.ledger.reservedBytes());
+
+        // Evict only the enclosing [0..4*PG) span via non-overlapping tail [2*PG..4*PG):
+        // the retired [0..2*PG) MTLBuffer stays alive, so reserved must remain 2*PG (not 0).
+        ctx.wraps.invalidateRange(host_mem.ptr + 2 * PG, 2 * PG);
+        try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+
+        ctx.deinit();
+        ctx_closed = true;
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    }
+}

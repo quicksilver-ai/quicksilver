@@ -4693,3 +4693,205 @@ test "#1413: source gate forbids bare mode mutations outside FakeEngineState.set
     }
     try std.testing.expectEqual(@as(usize, 2), count);
 }
+
+test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE calling table.open" {
+    const gpa = std.testing.allocator;
+
+    const Spy = struct {
+        var open_calls: usize = 0;
+
+        fn probe(_: qe.Str, _: qe.Str, out: *qe.Verdict) callconv(.c) bool {
+            out.* = qe.Verdict.ok;
+            return true;
+        }
+        fn loadBytes(_: *const qe.Open, bytes: *u64) callconv(.c) qe.Verdict {
+            bytes.* = 16 * 1024 * 1024;
+            return qe.Verdict.ok;
+        }
+        fn open(_: *const qe.Open, _: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+            open_calls += 1;
+            out.* = qe.Verdict.refuse(.failed, "should not be reached");
+            return null;
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn submit(_: *anyopaque, _: u64, _: *const qe.Request, _: qe.Sink) callconv(.c) qe.Verdict {
+            return qe.Verdict.ok;
+        }
+        fn cancel(_: *anyopaque, _: u64) callconv(.c) void {}
+        fn status(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+            out.* = .{};
+        }
+        fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn reportJson(_: *anyopaque, _: qe.Report, out: *qe.Str) callconv(.c) void {
+            out.* = .{};
+        }
+        fn trim(_: *anyopaque, _: u64) callconv(.c) u64 {
+            return 0;
+        }
+
+        const table: qe.Engine = .{
+            .size = @sizeOf(qe.Engine),
+            .version = qe.version,
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .submit = submit,
+            .cancel = cancel,
+            .step = null,
+            .status = status,
+            .memory = memory,
+            .report_json = reportJson,
+            .trim = trim,
+            .media_rows = null,
+            .embed = null,
+            .decide = null,
+            .tokenize = null,
+            .token_bytes = null,
+            .chat_template = null,
+            .render = null,
+            .admission = null,
+            .context_for = null,
+        };
+    };
+    Spy.open_calls = 0;
+
+    var v: qe.Verdict = .{};
+    try std.testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.open(gpa, &Spy.table, .{
+            .model_dir = "/models/oversized",
+            .memory_budget = 8 * 1024 * 1024, // 8 MiB < 16 MiB load_bytes
+        }, 0, &v),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Spy.open_calls);
+    try std.testing.expect(std.mem.indexOf(u8, qe.items(u8, v.why), "load_bytes") != null);
+}
+
+test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE table.open and resets on error/close" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return;
+
+    const gpa = std.testing.allocator;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "model");
+    const model_dir = try std.fmt.allocPrint(gpa, "{s}/model", .{root});
+    defer gpa.free(model_dir);
+
+    const c_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <stddef.h>
+        \\#include <string.h>
+        \\typedef struct {{ const char* ptr; size_t len; }} Str;
+        \\typedef struct {{ uint8_t code; Str why; }} Verdict;
+        \\static int g_dummy_handle = 1;
+        \\static uint64_t g_cur_budget = 0;
+        \\static uint64_t g_seen_in_open = 0;
+        \\static uint64_t g_set_calls = 0;
+        \\uint64_t qs_ext_set_memory_budget(uint64_t budget) {{
+        \\    g_cur_budget = budget;
+        \\    g_set_calls += 1;
+        \\    return budget;
+        \\}}
+        \\uint64_t fake_cur_budget(void) {{ return g_cur_budget; }}
+        \\uint64_t fake_seen_in_open(void) {{ return g_seen_in_open; }}
+        \\uint64_t fake_set_calls(void) {{ return g_set_calls; }}
+        \\static Verdict fake_load_bytes(const void* o, uint64_t* out_bytes) {{
+        \\    (void)o;
+        \\    if (out_bytes) *out_bytes = 0;
+        \\    Verdict v = {{0, {{NULL, 0}}}};
+        \\    return v;
+        \\}}
+        \\static void* fake_open(const void* o, void* info, Verdict* out) {{
+        \\    (void)o; (void)info;
+        \\    g_seen_in_open = g_cur_budget;
+        \\    if (g_cur_budget < (16ull * 1024ull * 1024ull)) {{
+        \\        static const char msg[] = "weight alloc exceeds narrowed budget";
+        \\        if (out) {{
+        \\            out->code = 4;
+        \\            out->why.ptr = msg;
+        \\            out->why.len = sizeof(msg) - 1;
+        \\        }}
+        \\        return NULL;
+        \\    }}
+        \\    return &g_dummy_handle;
+        \\}}
+        \\static void fake_close(void* h) {{ (void)h; }}
+        \\static void fake_noop(void) {{}}
+        \\typedef struct {{
+        \\    uint32_t size;
+        \\    uint32_t version;
+        \\    void* slots[24];
+        \\}} FakeEngine;
+        \\const FakeEngine qs_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = {d}u,
+        \\    .slots = {{
+        \\        (void*)fake_noop,
+        \\        (void*)fake_load_bytes,
+        \\        (void*)fake_open,
+        \\        (void*)fake_close,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        NULL,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\    }},
+        \\}};
+    , .{ @sizeOf(qe.Engine), qe.version });
+    defer gpa.free(c_src);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "budget_engine.c", .data = c_src });
+    const src_path = try std.fmt.allocPrint(gpa, "{s}/budget_engine.c", .{root});
+    defer gpa.free(src_path);
+    const lib_path = try std.fmt.allocPrint(gpa, "{s}/libfake_budget_engine{s}", .{ root, suffix });
+    defer gpa.free(lib_path);
+
+    const res = try std.process.run(gpa, std.testing.io, .{
+        .argv = &.{ "cc", "-shared", "-fPIC", "-O2", src_path, "-o", lib_path },
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try std.testing.expect(switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    });
+
+    // 1. Tight budget (8 MiB < 16 MiB): qs_ext_set_memory_budget(8 MiB) runs BEFORE table.open;
+    //    table.open refuses and errdefer resets qs_ext_set_memory_budget(0).
+    var v: qe.Verdict = .{};
+    try std.testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, lib_path, .{
+            .model_dir = model_dir,
+            .memory_budget = 8 * 1024 * 1024,
+        }, 0, &v),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, qe.items(u8, v.why), "narrowed budget") != null);
+
+    var probe_lib = try std.DynLib.open(lib_path);
+    const get_cur = probe_lib.lookup(*const fn () callconv(.c) u64, "fake_cur_budget").?;
+    const get_seen = probe_lib.lookup(*const fn () callconv(.c) u64, "fake_seen_in_open").?;
+    const get_calls = probe_lib.lookup(*const fn () callconv(.c) u64, "fake_set_calls").?;
+    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), get_seen());
+    try std.testing.expectEqual(@as(u64, 0), get_cur());
+    try std.testing.expectEqual(@as(u64, 2), get_calls());
+
+    // 2. Fitting budget (16 MiB): openDynamic passes 16 MiB BEFORE table.open, stays armed while
+    //    host is open, and host.close() resets budget back to 0.
+    var host = try qs.EngineHost.openDynamic(gpa, lib_path, .{
+        .model_dir = model_dir,
+        .memory_budget = 16 * 1024 * 1024,
+    }, 0, &v);
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_seen());
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_cur());
+    host.close();
+    try std.testing.expectEqual(@as(u64, 0), get_cur());
+    try std.testing.expectEqual(@as(u64, 4), get_calls());
+}
