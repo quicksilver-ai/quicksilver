@@ -3706,6 +3706,28 @@ pub const ArrayBox = struct {
         spec.deinit();
     }
 
+    /// Available logical bytes from this view's base to the end of its root allocation
+    /// (walks `.view_of` chains, matching Stock MLX's `array.data_size() * itemsize` minus offset).
+    fn backingAvailBytes(self: *const ArrayBox) u64 {
+        var cur: *const ArrayBox = self;
+        var rel_off: u64 = 0;
+        var depth: u32 = 0;
+        while (cur.storage == .view_of) : (depth += 1) {
+            if (depth >= 64) return 0;
+            rel_off = std.math.add(u64, rel_off, cur.storage.view_of.rel_byte_offset) catch return 0;
+            cur = cur.storage.view_of.parent;
+        }
+        const m = cur.meta();
+        const elem_bytes: u64 = m.dtype.byteSize();
+        var elems: u64 = 1;
+        for (0..m.ndim) |i| {
+            const dim = std.math.cast(u64, m.shape[i]) orelse return 0;
+            elems = std.math.mul(u64, elems, dim) catch return 0;
+        }
+        const root_bytes = std.math.mul(u64, elems, elem_bytes) catch return 0;
+        return if (root_bytes >= rel_off) root_bytes - rel_off else 0;
+    }
+
     inline fn gpuTensor(self: *ArrayBox) ext.Error!ext.Tensor {
         _ = try toQsDType(self.logical_dtype);
         try self.materializeIfLazy();
@@ -20082,10 +20104,10 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const sb_raw = optionalDeviceBox("sdpa", sinks) catch return failErr("mlx_fast_sdpa: invalid sinks array");
     const has_sinks = (sb_raw != null);
     if (sb_raw) |sb| {
-        if ((work_dt == .float16 or work_dt == .float32) and dtype_rules.promote(sb.meta().dtype, work_dt) != work_dt) {
+        // Stock MLX fast.cpp:955-964: sinks must be 1-D with exact size HQ and promote to output dtype.
+        if (dtype_rules.promote(sb.meta().dtype, work_dt) != work_dt) {
             return failErr("[scaled_dot_product_attention] Type of sinks must promote to output type.");
         }
-        // Stock MLX fast.cpp:959-964: sinks must be 1-D with exact size HQ (kernels index sinks[hq]).
         if (sb.meta().ndim != 1 or sb.meta().shape[0] != @as(i32, @intCast(HQ))) {
             return failErr("mlx_fast_sdpa: sinks must be 1-D with size HQ");
         }
@@ -20101,12 +20123,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     defer ac_sdpa.release();
     const ctx_sdpa = ac_sdpa.ctx;
 
-    // Head dimensions > 256 with window_size or sinks remain refused until #1420 (#1395 contract).
-    if (D > 256 and (window_size >= 0 or has_sinks)) {
-        return failErr("mlx_fast_sdpa: head dim > 256 with window_size or sinks is not supported");
-    }
-
-    // Head dimensions > 256 for float16 and float32 (#1395): follow Stock MLX's dtype-neutral
+    // Head dimensions > 256 for float16 and float32 (#1395, #1420): follow Stock MLX's dtype-neutral
     // `stockSdpaChoice` directly in the native query dtype (no f16 -> f32 cast detour).
     if (D > 256 and raw_dt != .bfloat16) {
         const native_dt: ext.DType = if (raw_dt == .float16) .float16 else .float32;
@@ -20128,12 +20145,16 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             .V_D = D,
             .dtype = native_dt,
         };
-        const kernel_n = ext.ops.sdpaMlxKernel(ctx_sdpa.dev.info, shape_n, is_causal, has_mask_arr, force_fused) orelse
+        const mapped_n = ext.ops.sdpaMlxMapWithOpts(ctx_sdpa.dev.info, shape_n, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused) orelse
             return failErr("mlx_fast_sdpa: unsupported SDPA shape");
+        const kernel_n = switch (mapped_n) {
+            .available => |k| k,
+            .unavailable => |u| u.fallback orelse return failErr("mlx_fast_sdpa: unsupported SDPA shape"),
+        };
         const rc_n: c_int = if (kernel_n == .blocked_d512)
             runBlockedSdpaD512Mlx(res, qb_n, kb_n_c, vb_n_c, scale)
         else
-            runUnfusedSdpaMlx(res, qb_n, kb_n_c, vb_n_c, scale, is_causal, -1, if (has_mask_arr) mb_raw else null, null);
+            runUnfusedSdpaMlx(res, qb_n, kb_n_c, vb_n_c, scale, is_causal, window_size, if (has_mask_arr) mb_raw else null, if (has_sinks) sb_raw else null);
         if (rc_n != 0) return rc_n;
         if (native_dt != raw_dt) {
             const out_box = deviceBoxFromArr("sdpa_d512_out", res.*) orelse return failErr("mlx_fast_sdpa: missing output box");
@@ -20226,7 +20247,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 .layout = if (supports_strided_qo) denseLayout(qb.meta().shapeSlice(), &o_transposed_strides) else null,
             };
             const has_extra = has_mask_arr or has_sinks or window_size > 0;
-            const out: *ArrayBox = if (kernel == .full_nax_stock) blk_nax_stock: {
+            const out: *ArrayBox = if (kernel == .full_nax_stock or kernel == .full_steel) blk_nax_stock: {
                 var m_ready_opt: ?*ArrayBox = null;
                 defer if (m_ready_opt) |mr| mr.release();
                 var m_strides = [3]i64{ 0, 0, 0 };
@@ -20238,7 +20259,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                     } else (castBox(mb, .bfloat16) catch return failErr("mlx_fast_sdpa: failed to cast mask to bfloat16"));
                     defer m_typed.release();
 
-                    // Stock MLX `steel_attention_nax.h` loads mask rows with unit inner stride (`kL` stride == 1).
+                    // Stock MLX `steel_attention*.h` loads mask rows with unit inner stride (`kL` stride == 1).
                     // Materialize broadcast-along-SK, non-unit-inner-stride, or negative-stride masks to [B, HQ, SQ, SK].
                     const m_meta0 = m_typed.meta();
                     const m_nd0 = m_meta0.ndim;
@@ -20296,9 +20317,29 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 const mt_opt: ?ext.Tensor = if (m_ready_opt) |mr| (mr.gpuTensor() catch return -1) else null;
                 const st_opt: ?ext.Tensor = if (s_ready_opt) |sr| (sr.gpuTensor() catch return -1) else null;
 
+                if (kernel == .full_steel) {
+                    const RunnerSdpaMlxFullSteel = struct {
+                        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, cfg: ext.mlx_sdpa_stock.FullSteelParams, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, ms: [3]i64, so: ?ext.Tensor, sc: f32, caus: bool, win: i32) ext.Error!void {
+                            return ext.ops.mlx_abi.sdpaMlxBf16FullSteel(ctx.dev, &ctx.pipelines, enc, cfg, qt, kt, vt, outs[0].outputTensor(), mo, ms, so, sc, caus, win);
+                        }
+                    };
+                    break :blk_nax_stock encodeOpAlloc1(nax_ins[0..n_ins], sdpa_spec, RunnerSdpaMlxFullSteel.run, .{
+                        kernel.full_steel,
+                        (qb.gpuTensor() catch return failErr("mlx_fast_sdpa: failed to resolve queries GPU tensor")),
+                        (kb.gpuTensor() catch return failErr("mlx_fast_sdpa: failed to resolve keys GPU tensor")),
+                        (vb.gpuTensor() catch return failErr("mlx_fast_sdpa: failed to resolve values GPU tensor")),
+                        mt_opt,
+                        m_strides,
+                        st_opt,
+                        scale,
+                        is_causal,
+                        @as(i32, @intCast(window_size)),
+                    }) catch return failErr("mlx_fast_sdpa: Steel full SDPA dispatch failed");
+                }
+
                 const RunnerSdpaMlxFullNaxStock = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, ms: [3]i64, so: ?ext.Tensor, sc: f32, caus: bool, win: i32) ext.Error!void {
-                        return ext.ops.mlx_abi.sdpaMlxBf16FullNaxStock(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, outs[0].outputTensor(), mo, ms, so, sc, caus, win);
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, ms: [3]i64, so: ?ext.Tensor, sc: f32, caus: bool, win: i32, k_ab: u64, v_ab: u64) ext.Error!void {
+                        return ext.ops.mlx_abi.sdpaMlxBf16FullNaxStockWithBacking(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, outs[0].outputTensor(), mo, ms, so, sc, caus, win, k_ab, v_ab);
                     }
                 };
                 break :blk_nax_stock encodeOpAlloc1(nax_ins[0..n_ins], sdpa_spec, RunnerSdpaMlxFullNaxStock.run, .{
@@ -20311,6 +20352,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                     scale,
                     is_causal,
                     @as(i32, @intCast(window_size)),
+                    kb.backingAvailBytes(),
+                    vb.backingAvailBytes(),
                 }) catch return failErr("mlx_fast_sdpa: NAX full SDPA dispatch failed");
             } else if (has_extra and (kernel == .vector or kernel == .two_pass)) blk_vec_extra: {
                 // Match Stock MLX: materialize K/V to contiguous when B > 1 has a nonstandard batch stride.
