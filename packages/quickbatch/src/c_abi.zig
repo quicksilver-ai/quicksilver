@@ -107,7 +107,6 @@ pub const exported_symbols: []const []const u8 = &.{
 pub const infallible_symbols: []const []const u8 = &.{
     "qb_version",
     "qb_version_string",
-    "qb_ledger_destroy",
     "qb_radix_destroy",
     "qb_slot_pool_destroy",
     "qb_scheduler_config_default",
@@ -287,7 +286,34 @@ fn fromLedgerErr(err: quickcache.Error) ApiError {
     };
 }
 
-fn asLedger(raw: ?*QbLedger) ApiError!*Ledger {
+const LedgerBox = struct {
+    ledger: Ledger,
+    borrowers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+
+const SlotPoolBox = struct {
+    pool: SlotPool,
+    borrowed_ledger: ?*LedgerBox = null,
+};
+
+const SchedulerBox = struct {
+    sched: Scheduler,
+    borrowed_ledger: ?*LedgerBox = null,
+};
+
+pub fn unwrapLedgerForTest(raw: *QbLedger) *Ledger {
+    if (comptime !@import("builtin").is_test) @compileError("unwrapLedgerForTest is test-only");
+    const box: *LedgerBox = @ptrCast(@alignCast(raw));
+    return &box.ledger;
+}
+
+pub fn unwrapSlotPoolForTest(raw: *QbSlotPool) *SlotPool {
+    if (comptime !@import("builtin").is_test) @compileError("unwrapSlotPoolForTest is test-only");
+    const box: *SlotPoolBox = @ptrCast(@alignCast(raw));
+    return &box.pool;
+}
+
+fn asLedgerBox(raw: ?*QbLedger) ApiError!*LedgerBox {
     const p = raw orelse return error.InvalidArg;
     return @ptrCast(@alignCast(p));
 }
@@ -302,24 +328,34 @@ fn asRadixConst(raw: ?*const QbRadixCache) ApiError!*const RadixPrefixCache {
     return @ptrCast(@alignCast(p));
 }
 
-fn asSlotPool(raw: ?*QbSlotPool) ApiError!*SlotPool {
+fn asSlotPoolBox(raw: ?*QbSlotPool) ApiError!*SlotPoolBox {
     const p = raw orelse return error.InvalidArg;
     return @ptrCast(@alignCast(p));
 }
 
+fn asSlotPool(raw: ?*QbSlotPool) ApiError!*SlotPool {
+    return &(try asSlotPoolBox(raw)).pool;
+}
+
 fn asSlotPoolConst(raw: ?*const QbSlotPool) ApiError!*const SlotPool {
+    const p = raw orelse return error.InvalidArg;
+    const box: *const SlotPoolBox = @ptrCast(@alignCast(p));
+    return &box.pool;
+}
+
+fn asSchedulerBox(raw: ?*QbScheduler) ApiError!*SchedulerBox {
     const p = raw orelse return error.InvalidArg;
     return @ptrCast(@alignCast(p));
 }
 
 fn asScheduler(raw: ?*QbScheduler) ApiError!*Scheduler {
-    const p = raw orelse return error.InvalidArg;
-    return @ptrCast(@alignCast(p));
+    return &(try asSchedulerBox(raw)).sched;
 }
 
 fn asSchedulerConst(raw: ?*const QbScheduler) ApiError!*const Scheduler {
     const p = raw orelse return error.InvalidArg;
-    return @ptrCast(@alignCast(p));
+    const box: *const SchedulerBox = @ptrCast(@alignCast(p));
+    return &box.sched;
 }
 
 fn decodePriority(raw: u8) ApiError!sched_mod.Priority {
@@ -375,25 +411,49 @@ fn ledgerCreateImpl(
         );
         return error.InvalidArg;
     };
-    const ptr = std.heap.c_allocator.create(Ledger) catch return error.OutOfMemory;
-    ptr.* = Ledger.init(std.heap.c_allocator, .{
-        .max_slots = max_slots,
-        .num_pages = num_pages,
-        .page_size = page_size,
-        .bytes_per_page = bytes_per_page,
-        .state_kinds = state_kinds,
-        .enforce_owner_thread = true,
-    }) catch |err| {
-        std.heap.c_allocator.destroy(ptr);
-        return fromLedgerErr(err);
+    const box = std.heap.c_allocator.create(LedgerBox) catch return error.OutOfMemory;
+    box.* = .{
+        .ledger = Ledger.init(std.heap.c_allocator, .{
+            .max_slots = max_slots,
+            .num_pages = num_pages,
+            .page_size = page_size,
+            .bytes_per_page = bytes_per_page,
+            .state_kinds = state_kinds,
+            .enforce_owner_thread = true,
+        }) catch |err| {
+            std.heap.c_allocator.destroy(box);
+            return fromLedgerErr(err);
+        },
     };
-    return @ptrCast(ptr);
+    return @ptrCast(box);
 }
 
-fn ledgerDestroyImpl(handle: ?*QbLedger) void {
-    const ledger = asLedger(handle) catch return;
-    ledger.deinit();
-    std.heap.c_allocator.destroy(ledger);
+fn ledgerDestroyImpl(handle: ?*QbLedger) ApiError!c_int {
+    const raw = handle orelse return QB_OK;
+    const box: *LedgerBox = @ptrCast(@alignCast(raw));
+    box.ledger.checkOwnerThread() catch {
+        Err.setFmt("qb_ledger_destroy: must be called on the ledger's creator thread", .{});
+        return error.InvalidState;
+    };
+    const live_borrowers = box.borrowers.load(.acquire);
+    if (live_borrowers > 0) {
+        Err.setFmt(
+            "qb_ledger_destroy: cannot destroy ledger while {d} borrower(s) are still live; destroy all borrowing slot pools and schedulers first",
+            .{live_borrowers},
+        );
+        return error.InvalidState;
+    }
+    const active_leases = box.ledger.activeLeaseCount();
+    if (active_leases > 0) {
+        Err.setFmt(
+            "qb_ledger_destroy: cannot destroy ledger while {d} lease(s) are still active",
+            .{active_leases},
+        );
+        return error.InvalidState;
+    }
+    box.ledger.deinit();
+    std.heap.c_allocator.destroy(box);
+    return QB_OK;
 }
 
 fn radixCreateImpl(page_size: u32, bytes_per_page: u64, max_bytes: u64, raw_state_kinds: u32) ApiError!*QbRadixCache {
@@ -520,44 +580,55 @@ fn slotPoolCreateImpl(
         );
         return error.InvalidArg;
     };
-    const ptr = std.heap.c_allocator.create(SlotPool) catch return error.OutOfMemory;
-    ptr.* = SlotPool.init(std.heap.c_allocator, .{
-        .max_slots = max_slots,
-        .total_pages = total_pages,
-        .page_size = page_size,
-        .bytes_per_page = bytes_per_page,
-        .state_kinds = state_kinds,
-    }) catch |err| {
-        std.heap.c_allocator.destroy(ptr);
-        return fromSlotErr(err);
+    const box = std.heap.c_allocator.create(SlotPoolBox) catch return error.OutOfMemory;
+    box.* = .{
+        .pool = SlotPool.init(std.heap.c_allocator, .{
+            .max_slots = max_slots,
+            .total_pages = total_pages,
+            .page_size = page_size,
+            .bytes_per_page = bytes_per_page,
+            .state_kinds = state_kinds,
+        }) catch |err| {
+            std.heap.c_allocator.destroy(box);
+            return fromSlotErr(err);
+        },
+        .borrowed_ledger = null,
     };
-    return @ptrCast(ptr);
+    return @ptrCast(box);
 }
 
 fn slotPoolCreateWithLedgerImpl(
     ledger_ptr: ?*QbLedger,
     max_slots: u16,
 ) ApiError!*QbSlotPool {
-    const ledger = try asLedger(ledger_ptr);
-    const lcfg = ledger.config();
-    const ptr = std.heap.c_allocator.create(SlotPool) catch return error.OutOfMemory;
-    ptr.* = SlotPool.initWithLedger(std.heap.c_allocator, .{
-        .max_slots = max_slots,
-        .total_pages = lcfg.num_pages,
-        .page_size = lcfg.page_size,
-        .bytes_per_page = lcfg.bytes_per_page,
-        .state_kinds = lcfg.state_kinds,
-    }, ledger) catch |err| {
-        std.heap.c_allocator.destroy(ptr);
-        return fromSlotErr(err);
+    const ledger_box = try asLedgerBox(ledger_ptr);
+    const lcfg = ledger_box.ledger.config();
+    const box = std.heap.c_allocator.create(SlotPoolBox) catch return error.OutOfMemory;
+    box.* = .{
+        .pool = SlotPool.initWithLedger(std.heap.c_allocator, .{
+            .max_slots = max_slots,
+            .total_pages = lcfg.num_pages,
+            .page_size = lcfg.page_size,
+            .bytes_per_page = lcfg.bytes_per_page,
+            .state_kinds = lcfg.state_kinds,
+        }, &ledger_box.ledger) catch |err| {
+            std.heap.c_allocator.destroy(box);
+            return fromSlotErr(err);
+        },
+        .borrowed_ledger = ledger_box,
     };
-    return @ptrCast(ptr);
+    _ = ledger_box.borrowers.fetchAdd(1, .acq_rel);
+    return @ptrCast(box);
 }
 
 fn slotPoolDestroyImpl(handle: ?*QbSlotPool) void {
-    const pool = asSlotPool(handle) catch return;
-    pool.deinit();
-    std.heap.c_allocator.destroy(pool);
+    const box = asSlotPoolBox(handle) catch return;
+    box.pool.deinit();
+    if (box.borrowed_ledger) |lb| {
+        const prev = lb.borrowers.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+    }
+    std.heap.c_allocator.destroy(box);
 }
 
 fn slotAcquireImpl(
@@ -702,12 +773,15 @@ fn schedulerCreateImpl(cfg_ptr: ?*const QbSchedulerConfig) ApiError!*QbScheduler
         );
         return error.InvalidArg;
     }
-    const ptr = std.heap.c_allocator.create(Scheduler) catch return error.OutOfMemory;
-    ptr.* = Scheduler.init(std.heap.c_allocator, cfg) catch |err| {
-        std.heap.c_allocator.destroy(ptr);
-        return fromSchedErr(err);
+    const box = std.heap.c_allocator.create(SchedulerBox) catch return error.OutOfMemory;
+    box.* = .{
+        .sched = Scheduler.init(std.heap.c_allocator, cfg) catch |err| {
+            std.heap.c_allocator.destroy(box);
+            return fromSchedErr(err);
+        },
+        .borrowed_ledger = null,
     };
-    return @ptrCast(ptr);
+    return @ptrCast(box);
 }
 
 fn schedulerCreateWithLedgerImpl(
@@ -715,7 +789,7 @@ fn schedulerCreateWithLedgerImpl(
     ledger_ptr: ?*QbLedger,
 ) ApiError!*QbScheduler {
     const p = cfg_ptr orelse return error.InvalidArg;
-    const ledger = try asLedger(ledger_ptr);
+    const ledger_box = try asLedgerBox(ledger_ptr);
     const cfg: QbSchedulerConfig = p.*;
     if (cfg.abi_version != QB_ABI_VERSION) {
         Err.setFmt(
@@ -731,18 +805,26 @@ fn schedulerCreateWithLedgerImpl(
         );
         return error.InvalidArg;
     }
-    const ptr = std.heap.c_allocator.create(Scheduler) catch return error.OutOfMemory;
-    ptr.* = Scheduler.initWithLedger(std.heap.c_allocator, cfg, ledger) catch |err| {
-        std.heap.c_allocator.destroy(ptr);
-        return fromSchedErr(err);
+    const box = std.heap.c_allocator.create(SchedulerBox) catch return error.OutOfMemory;
+    box.* = .{
+        .sched = Scheduler.initWithLedger(std.heap.c_allocator, cfg, &ledger_box.ledger) catch |err| {
+            std.heap.c_allocator.destroy(box);
+            return fromSchedErr(err);
+        },
+        .borrowed_ledger = ledger_box,
     };
-    return @ptrCast(ptr);
+    _ = ledger_box.borrowers.fetchAdd(1, .acq_rel);
+    return @ptrCast(box);
 }
 
 fn schedulerDestroyImpl(handle: ?*QbScheduler) void {
-    const sched = asScheduler(handle) catch return;
-    sched.deinit();
-    std.heap.c_allocator.destroy(sched);
+    const box = asSchedulerBox(handle) catch return;
+    box.sched.deinit();
+    if (box.borrowed_ledger) |lb| {
+        const prev = lb.borrowers.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+    }
+    std.heap.c_allocator.destroy(box);
 }
 
 fn schedulerCheckAdmissionImpl(
@@ -891,8 +973,8 @@ pub export fn qb_ledger_create(
     });
 }
 
-pub export fn qb_ledger_destroy(handle: ?*QbLedger) callconv(.c) void {
-    Err.callValue(void, ledgerDestroyImpl, .{handle});
+pub export fn qb_ledger_destroy(handle: ?*QbLedger) callconv(.c) c_int {
+    return Err.callStatus("qb_ledger_destroy", mapApiErr, ledgerDestroyImpl, .{handle});
 }
 
 // ── Radix Prefix Cache Exports (`qb_radix_*`) ────────────────────────────────

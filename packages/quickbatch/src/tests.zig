@@ -1516,15 +1516,18 @@ test "quickbatch (#409 Step 3): borrowed unbound ledger refuses host commit and 
 }
 
 test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and ABI v4 qb_radix_trim" {
-    // 1. qb_ledger_create validates state_kinds & config; qb_ledger_destroy(null) is a no-op.
-    c_abi.qb_ledger_destroy(null);
+    // 1. qb_ledger_create validates state_kinds & config; qb_ledger_destroy(null) returns QB_OK.
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_ledger_destroy(null));
     try std.testing.expectEqual(@as(?*c_abi.QbLedger, null), c_abi.qb_ledger_create(4, 16, 4, 1024, 0));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "invalid state_kinds") != null);
     try std.testing.expectEqual(@as(?*c_abi.QbLedger, null), c_abi.qb_ledger_create(4, 0, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY));
     try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
 
     const led = c_abi.qb_ledger_create(4, 16, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
-    defer c_abi.qb_ledger_destroy(led);
+    var led_destroyed = false;
+    defer if (!led_destroyed) {
+        _ = c_abi.qb_ledger_destroy(led);
+    };
     try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     // 2. qb_slot_pool_create_with_ledger refuses null ledger and max_slots > ledger.max_slots.
@@ -1550,8 +1553,9 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, led));
     cfg.total_kv_pages = 16;
 
-    // 4. Shared QbLedger across C-ABI slot pool and scheduler shares one underlying slot/page table
-    //    and survives destroying both borrowing handles.
+    // 4. Shared QbLedger across C-ABI slot pool and scheduler shares one underlying slot/page table,
+    //    refuses premature qb_ledger_destroy while any borrower is live (zero UAF), and survives
+    //    destroying both borrowing handles.
     const sp = c_abi.qb_slot_pool_create_with_ledger(led, 2) orelse return error.TestUnexpectedResult;
     const sched = c_abi.qb_scheduler_create_with_ledger(&cfg, led) orelse return error.TestUnexpectedResult;
 
@@ -1561,10 +1565,15 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     // Borrowed shared ledger refuses unbacked host commit (allow_host_commit = false).
     try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, c_abi.qb_slot_advance_prefill(sp, sh_sp, 4, 0));
 
+    // Premature qb_ledger_destroy while sp + sched borrow led MUST fail closed with QB_ERR_INVALID_STATE
+    // and non-empty qb_last_error(), leaving led alive and all borrowers intact.
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, c_abi.qb_ledger_destroy(led));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "borrower(s) are still live") != null);
+
     // Commit a 4-token (1-page) lease on the shared ledger, then verify BOTH C-ABI borrowers
     // (`sp` and `sched`) observe the same live page count and `advance_prefill` accepts it.
-    const raw_led: *qc.Ledger = @ptrCast(@alignCast(led));
-    const sp_zig: *qb.SlotPool = @ptrCast(@alignCast(sp));
+    const raw_led = c_abi.unwrapLedgerForTest(led);
+    const sp_zig = c_abi.unwrapSlotPoolForTest(sp);
     try std.testing.expectEqual(@as(u32, 1), raw_led.stats().live_slots);
     try raw_led.bindQueue(2);
     const seq = try sp_zig.seqHandle(qb.Handle.fromU64(sh_sp));
@@ -1584,10 +1593,45 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_stats(sched, &sstats));
     try std.testing.expectEqual(@as(u32, 16), sstats.free_pages);
 
-    // Destroy both borrowers; shared ledger remains valid until qb_ledger_destroy(led).
+    // Destroy scheduler only; sp still borrows led so qb_ledger_destroy MUST still refuse!
     c_abi.qb_scheduler_destroy(sched);
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, c_abi.qb_ledger_destroy(led));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_pool_stats(sp, &spstats));
+    try std.testing.expectEqual(@as(u32, 16), spstats.free_pages);
+
+    // Destroy final borrower; shared ledger remains valid until qb_ledger_destroy(led) succeeds.
     c_abi.qb_slot_pool_destroy(sp);
     try std.testing.expectEqual(@as(u32, 16), raw_led.stats().free_pages);
+
+    // Off-owner-thread create_with_ledger and qb_ledger_destroy MUST fail closed and leave led intact.
+    const ThreadProbe = struct {
+        led: *c_abi.QbLedger,
+        cfg: c_abi.QbSchedulerConfig,
+        sp_null: bool = false,
+        sched_null: bool = false,
+        destroy_rc: c_int = 0,
+        err_nonempty: bool = false,
+
+        fn run(self: *@This()) void {
+            self.sp_null = (c_abi.qb_slot_pool_create_with_ledger(self.led, 2) == null);
+            self.sched_null = (c_abi.qb_scheduler_create_with_ledger(&self.cfg, self.led) == null);
+            self.destroy_rc = c_abi.qb_ledger_destroy(self.led);
+            self.err_nonempty = (std.mem.span(c_abi.qb_last_error()).len > 0);
+        }
+    };
+    var tprobe: ThreadProbe = .{ .led = led, .cfg = cfg };
+    const th = try std.Thread.spawn(.{}, ThreadProbe.run, .{&tprobe});
+    th.join();
+    try std.testing.expect(tprobe.sp_null);
+    try std.testing.expect(tprobe.sched_null);
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, tprobe.destroy_rc);
+    try std.testing.expect(tprobe.err_nonempty);
+    try std.testing.expectEqual(@as(u32, 16), raw_led.stats().free_pages);
+
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_ledger_destroy(led));
+    led_destroyed = true;
+    try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     // 5. ABI v4 qb_radix_trim returns QbTrimResult (freed_bytes/pages/nodes) without out_freed_pages.
     const rc = c_abi.qb_radix_create(4, 1024, 0, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;

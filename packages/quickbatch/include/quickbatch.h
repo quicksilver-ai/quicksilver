@@ -269,6 +269,15 @@ uint32_t    qb_version(QbVersion* out_ver);
 const char* qb_version_string(void);
 
 // ── Shared KV Ledger API (`qb_ledger_*`) ─────────────────────────────────────
+// A `QbLedger` is bound to the OS thread that created it (`enforce_owner_thread = true`);
+// the C ABI has no thread-handoff call. Every `qb_slot_pool_create_with_ledger`,
+// `qb_scheduler_create_with_ledger`, borrower mutation, and `qb_ledger_destroy` call must
+// run on that creator thread.
+//
+// Lifetime: all borrowing `QbSlotPool` and `QbScheduler` handles must be destroyed before
+// `qb_ledger_destroy`. Calling `qb_ledger_destroy` while borrowers remain live (or from a
+// non-owner thread, or while leases are active) returns `QB_ERR_INVALID_STATE`, sets
+// `qb_last_error()`, and leaves the ledger alive. Passing `NULL` is a no-op returning `QB_OK`.
 
 QbLedger* qb_ledger_create(
     uint16_t max_slots,
@@ -277,7 +286,7 @@ QbLedger* qb_ledger_create(
     uint64_t bytes_per_page,
     uint32_t state_kinds
 );
-void qb_ledger_destroy(QbLedger* handle);
+int32_t qb_ledger_destroy(QbLedger* handle);
 
 // ── Radix Prefix Cache API (`qb_radix_*`) ────────────────────────────────────
 
