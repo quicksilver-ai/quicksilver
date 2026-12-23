@@ -459,6 +459,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_steel_attention_nax_bf16.metal",
         "packages/groups/ops/kernels/qs_mlx_dequantize.metal",
         "packages/groups/ops/kernels/qs_mlx_fp_dequantize.metal",
+        "packages/groups/ops/kernels/qs_mlx_quantize.metal",
+        "packages/groups/ops/kernels/qs_mlx_fp_quantize.metal",
         "packages/groups/ops/kernels/qs_mlx_arg_reduce.metal",
         "packages/groups/ops/kernels/qs_mlx_rms_norm.metal",
         "packages/groups/ops/kernels/qs_mlx_layer_norm.metal",

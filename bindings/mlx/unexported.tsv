@@ -11,9 +11,6 @@ mlx_argmin	argmin
 mlx_argmin_axis	argmin
 mlx_argpartition	argpartition
 mlx_argsort	argsort
-mlx_atleast_1d	atleast_1d
-mlx_atleast_2d	atleast_2d
-mlx_atleast_3d	atleast_3d
 mlx_bartlett	bartlett
 mlx_blackman	blackman
 mlx_concatenate	concatenate
@@ -36,9 +33,6 @@ mlx_cummin_axis	cummin
 mlx_degrees	degrees
 mlx_device_info_get_keys	src/stream.cpp
 mlx_device_tostring	src/dtype_bridge.cpp
-mlx_diag	diag
-mlx_diagonal	diagonal
-mlx_diff	diff
 mlx_disable_compile	src/compile.cpp
 mlx_divmod	divmod
 mlx_einsum	einsum
@@ -64,9 +58,6 @@ mlx_fft_ifftshift	fft::ifftshift
 mlx_fft_irfftn	fft::irfftn
 mlx_fft_rfftfreq	src/overloads.cpp
 mlx_fft_rfftn	fft::rfftn
-mlx_flip	flip
-mlx_flip_axes	flip
-mlx_flip_axis	flip
 mlx_full_like	full_like
 mlx_get_array_buffer_size	get_array_buffer_size
 mlx_get_memory_limit	get_memory_limit
@@ -81,9 +72,6 @@ mlx_io_reader_new	src/io.cpp
 mlx_io_writer_free	src/io.cpp
 mlx_io_writer_new	src/io.cpp
 mlx_isclose	isclose
-mlx_isinf	isinf
-mlx_isneginf	isneginf
-mlx_isposinf	isposinf
 mlx_kron	kron
 mlx_linalg_cholesky	linalg::cholesky
 mlx_linalg_cholesky_inv	linalg::cholesky_inv
@@ -112,13 +100,9 @@ mlx_log10	log10
 mlx_logcumsumexp	logcumsumexp
 mlx_logcumsumexp_axis	logcumsumexp
 mlx_logical_xor	logical_xor
-mlx_matrix_transpose	matrix_transpose
-mlx_median	median
-mlx_median_axis	median
 mlx_metal_set_metallib_path	metal::set_metallib_path
 mlx_metal_start_capture	metal::start_capture
 mlx_metal_stop_capture	metal::stop_capture
-mlx_nan_to_num	nan_to_num
 mlx_number_of_elements	number_of_elements
 mlx_pad_symmetric	pad
 mlx_partition	partition
@@ -149,9 +133,6 @@ mlx_synchronize_thread_local	src/stream.cpp
 mlx_tan	tan
 mlx_tensordot	tensordot
 mlx_tensordot_axis	tensordot
-mlx_trace	trace
-mlx_trace_axes	trace
-mlx_tri	tri
 mlx_trunc	trunc
 mlx_unique	unique
 mlx_unstack	unstack
