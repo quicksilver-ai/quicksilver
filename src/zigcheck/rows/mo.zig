@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `mo` (MO-1, MO-2: math-order pin, #562) and its tests.
+//! Row family `mo` (MO-1, MO-2, MO-3: math-order pin & mlx_abi twin guard, #562 / #919) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -111,6 +111,24 @@ pub const rows = [_]Row{
         },
         .include_tests = false,
         .rule = .{ .no_literal_launch_size = .{ .forbidden_value = 1024 } },
+    },
+    // #919: inside `mlx.zig`, any call/reference to a function in `ops`, `mlx_mxfp`, `mlx_nax_gemm`,
+    // or `mlx_nax_sdpa` that has a twin in `pub const mlx_abi = struct { ... }` must go through
+    // `.mlx_abi.<fn>` so no `mlx_*` export silently falls back to native math modes.
+    .{
+        .id = "MO-3",
+        .added_by = "mlx-stock",
+        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .include_tests = false,
+        .rule = .{ .require_twin_namespace = .{
+            .twin_namespace = "mlx_abi",
+            .modules = &.{
+                .{ .path = "src/ops.zig", .receivers = &.{"ops"} },
+                .{ .path = "src/mlx_mxfp.zig", .receivers = &.{"mlx_mxfp"} },
+                .{ .path = "src/mlx_nax_gemm.zig", .receivers = &.{"mlx_nax_gemm"} },
+                .{ .path = "src/mlx_nax_sdpa.zig", .receivers = &.{"mlx_nax_sdpa"} },
+            },
+        } },
     },
 };
 
@@ -231,5 +249,111 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
             defer rep.deinit(a);
             try std.testing.expect(!hasFindingId(&rep, "TG-1"));
         }
+    }
+}
+
+test "live row MO-3 (#919): mlx.zig must call .mlx_abi twins instead of native ops/mlx_* functions" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const hasFindingId = th.hasFindingId;
+    const findLiveRow = th.findLiveRow;
+    const a = std.testing.allocator;
+
+    const row3 = findLiveRow("MO-3") orelse return error.MissingMo3Row;
+    const single3 = [_]zc.Row{row3};
+
+    const ops_stub =
+        \\pub fn sigmoid() void {}
+        \\pub fn reduceAxisScratchElems() usize { return 0; }
+        \\pub const mlx_abi = struct {
+        \\    pub fn sigmoid() void {}
+        \\};
+        \\
+    ;
+    const mxfp_stub =
+        \\pub const Mode = enum { mxfp8 };
+        \\pub fn quant() void {}
+        \\pub const mlx_abi = struct {
+        \\    pub fn quant() void {}
+        \\};
+        \\
+    ;
+    const gemm_stub =
+        \\pub fn bf16GemmMlxNax() void {}
+        \\pub const mlx_abi = struct {
+        \\    pub fn bf16GemmMlxNax() void {}
+        \\};
+        \\
+    ;
+    const sdpa_stub =
+        \\pub fn fullSdpaMlxNax() void {}
+        \\pub const mlx_abi = struct {
+        \\    pub fn fullSdpaMlxNax() void {}
+        \\};
+        \\
+    ;
+
+    const runCase = struct {
+        fn run(alloc: std.mem.Allocator, rows_in: []const zc.Row, mlx_src: []const u8) !zc.Report {
+            var rep: zc.Report = .{};
+            errdefer rep.deinit(alloc);
+            var st = try zc.rules.RunState.init(alloc, rows_in, NO_ALLOW);
+            defer st.deinit(alloc);
+            try zc.rules.checkBytes(alloc, "src/ops.zig", ops_stub, rows_in, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "src/mlx_mxfp.zig", mxfp_stub, rows_in, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "src/mlx_nax_gemm.zig", gemm_stub, rows_in, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "src/mlx_nax_sdpa.zig", sdpa_stub, rows_in, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "src/mlx_compat/mlx.zig", mlx_src, rows_in, NO_ALLOW, &st, &rep);
+            try st.finalize(alloc, rows_in, NO_ALLOW, &rep);
+            return rep;
+        }
+    }.run;
+
+    // Positive: .mlx_abi calls, non-twin helpers/types, and test blocks pass cleanly.
+    {
+        const ok_src =
+            \\fn ok() void {
+            \\    ext.ops.mlx_abi.sigmoid();
+            \\    _ = ext.ops.reduceAxisScratchElems();
+            \\    root.mlx_mxfp.mlx_abi.quant();
+            \\    _ = root.mlx_mxfp.Mode.mxfp8;
+            \\    root.mlx_nax_gemm.mlx_abi.bf16GemmMlxNax();
+            \\    root.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax();
+            \\}
+            \\test "test block exempt" {
+            \\    ext.ops.sigmoid();
+            \\}
+            \\
+        ;
+        var rep = try runCase(a, &single3, ok_src);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // Negative: direct native call or @field bypass on each of the 4 modules is refused by MO-3.
+    const bad_cases = [_][]const u8{
+        "fn bad() void { ext.ops.sigmoid(); }\n",
+        "fn bad() void { root.mlx_mxfp.quant(); }\n",
+        "fn bad() void { root.mlx_nax_gemm.bf16GemmMlxNax(); }\n",
+        "fn bad() void { root.mlx_nax_sdpa.fullSdpaMlxNax(); }\n",
+        "fn bad() void { @field(ext.ops, \"sigmoid\")(); }\n",
+    };
+    for (bad_cases) |bad_src| {
+        var rep = try runCase(a, &single3, bad_src);
+        defer rep.deinit(a);
+        try std.testing.expect(hasFindingId(&rep, "MO-3"));
+    }
+
+    // Fail-closed: missing twin module triggers ZC-SCOPE.
+    {
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single3, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", "fn ok() void {}\n", &single3, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single3, NO_ALLOW, &rep);
+        try std.testing.expect(hasFindingId(&rep, "ZC-SCOPE"));
     }
 }

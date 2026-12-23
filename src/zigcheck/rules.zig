@@ -14,6 +14,7 @@ const root = @import("root.zig");
 const walk = @import("walk.zig");
 const ast = @import("ast.zig");
 const ep1 = @import("ep1.zig");
+const twin_ns = @import("twin_ns.zig");
 
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
@@ -135,6 +136,7 @@ pub const RunState = struct {
     allow_hits: [][]u32,
     computed_hits: []u32,
     ep1_state: ep1.State,
+    twin_ns_state: twin_ns.State,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -207,6 +209,9 @@ pub const RunState = struct {
         var ep1_state = try ep1.State.init(allocator, rows.len);
         errdefer ep1_state.deinit(allocator);
 
+        var twin_ns_state = try twin_ns.State.init(allocator, rows);
+        errdefer twin_ns_state.deinit(allocator);
+
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
@@ -216,6 +221,7 @@ pub const RunState = struct {
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
             .ep1_state = ep1_state,
+            .twin_ns_state = twin_ns_state,
         };
     }
 
@@ -233,6 +239,7 @@ pub const RunState = struct {
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
         self.ep1_state.deinit(allocator);
+        self.twin_ns_state.deinit(allocator);
     }
 
     /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls
@@ -325,6 +332,7 @@ pub const RunState = struct {
             }
         }
         try ep1.finalize(allocator, rows, &self.ep1_state, report, null);
+        try twin_ns.finalize(allocator, rows, &self.twin_ns_state, report);
     }
 };
 
@@ -4282,6 +4290,7 @@ pub fn checkBytes(
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
             .no_literal_launch_size => has_no_literal_launch_size_rule = true,
+            .require_twin_namespace => {},
             .error_path_coverage => has_ep1_rule = true,
         }
     }
@@ -4343,6 +4352,7 @@ pub fn checkBytes(
     if (has_ep1_rule) {
         try ep1.checkFile(allocator, scratch, rel_path, &tree, rows, &state.ep1_state, report);
     }
+    try twin_ns.checkFile(allocator, scratch, rel_path, &tree, rows, &state.twin_ns_state);
 }
 
 fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {
