@@ -113,6 +113,99 @@ pub fn isValidCppIdent(name: []const u8) bool {
     return !RESERVED_CPP_IDENTIFIERS.has(name);
 }
 
+pub const MAX_SMEM_BYTES: u32 = 32768;
+pub const MAX_SMEM_DECLS: usize = 16;
+
+/// Metal system attribute profile emitted for a `MapCore` device entrypoint.
+pub const MetalAttrProfile = enum {
+    /// Full 6 attributes (`QS_METAL_ATTRS`: tgid3, tid3, tflat, lsize3, lane, sgi).
+    full,
+    /// Minimal 3 attributes (`QS_METAL_MIN_ATTRS`: tgid3, lane, sgi).
+    minimal,
+    /// Minimal + hardware flat threadgroup index (`QS_METAL_MIN_TIDX_ATTRS`: tgid3, tflat, lane, sgi).
+    minimal_tidx,
+};
+
+/// Closed element-type vocabulary for `MapCore.smem_decls` typed threadgroup/shared arrays.
+pub const SmemElemType = enum {
+    u8,
+    i8,
+    u16,
+    f16,
+    bf16,
+    u32,
+    i32,
+    f32,
+    atomic_u32,
+
+    pub fn byteSize(self: SmemElemType) u32 {
+        return switch (self) {
+            .u8, .i8 => 1,
+            .u16, .f16, .bf16 => 2,
+            .u32, .i32, .f32, .atomic_u32 => 4,
+        };
+    }
+
+    pub fn byteAlign(self: SmemElemType) u32 {
+        return self.byteSize();
+    }
+
+    pub fn cppTypeName(self: SmemElemType) []const u8 {
+        return switch (self) {
+            .u8 => "qs_u8",
+            .i8 => "qs_i8",
+            .u16 => "qs_u16",
+            .f16 => "qs_native_f16",
+            .bf16 => "qs_native_bf16",
+            .u32 => "qs_u32",
+            .i32 => "qs_i32",
+            .f32 => "float",
+            .atomic_u32 => "qs_atomic_u32",
+        };
+    }
+};
+
+/// One typed static threadgroup/shared array declared in `QS_KERNEL` and passed to `Core::run(...)`.
+/// Zero defaults: omitting any field is a Zig compile error.
+pub const SmemArrayDecl = struct {
+    name: []const u8,
+    elem_type: SmemElemType,
+    count: u32,
+
+    pub fn byteSize(self: SmemArrayDecl) u64 {
+        return @as(u64, self.count) * @as(u64, self.elem_type.byteSize());
+    }
+};
+
+/// Single-owner fail-closed validator for `MapCore.smem_decls`.
+/// Returns `null` when valid, or a human-readable refusal reason on any violation.
+pub fn validateSmemDecls(decls: []const SmemArrayDecl) ?[]const u8 {
+    if (decls.len > MAX_SMEM_DECLS) {
+        return "MapCore smem_decls exceeds MAX_SMEM_DECLS (16)";
+    }
+    var total_bytes: u64 = 0;
+    for (decls, 0..) |d, i| {
+        if (d.count == 0) {
+            return "MapCore smem_decls entry count must be > 0";
+        }
+        if (!isValidCppIdent(d.name)) {
+            return "MapCore smem_decls entry name must be a valid unreserved C++ identifier";
+        }
+        for (decls[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, d.name)) {
+                return "MapCore smem_decls contains duplicate array name";
+            }
+        }
+        const a: u64 = d.elem_type.byteAlign();
+        total_bytes = (total_bytes + a - 1) & ~(a - 1);
+        total_bytes += d.byteSize();
+        if (total_bytes > MAX_SMEM_BYTES) {
+            return "MapCore smem_decls aligned total exceeds 32768 bytes";
+        }
+    }
+    return null;
+}
+
 pub const BackendMask = struct {
     metal: bool,
     cuda: bool,

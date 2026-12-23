@@ -892,9 +892,21 @@ pub fn emitDeviceKernelBody(
         );
     }
 
-    const use_minimal_metal_attrs = (root == .matmul) or (root == .map and root.map.minimal_metal_attrs);
-    const metal_attrs = if (use_minimal_metal_attrs) "QS_METAL_MIN_ATTRS" else "QS_METAL_ATTRS";
-    const metal_pass_attrs = if (use_minimal_metal_attrs) "QS_METAL_MIN_PASS_ATTRS" else "QS_METAL_PASS_ATTRS";
+    const metal_attr_profile: c.MetalAttrProfile = switch (root) {
+        .matmul => .minimal,
+        .map => |m| m.metal_attrs,
+        else => .full,
+    };
+    const metal_attrs = switch (metal_attr_profile) {
+        .full => "QS_METAL_ATTRS",
+        .minimal => "QS_METAL_MIN_ATTRS",
+        .minimal_tidx => "QS_METAL_MIN_TIDX_ATTRS",
+    };
+    const metal_pass_attrs = switch (metal_attr_profile) {
+        .full => "QS_METAL_PASS_ATTRS",
+        .minimal => "QS_METAL_MIN_PASS_ATTRS",
+        .minimal_tidx => "QS_METAL_MIN_TIDX_PASS_ATTRS",
+    };
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
         rid,
         rid,
@@ -919,6 +931,26 @@ pub fn emitDeviceKernelBody(
                 "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s}, qs__tg_smem {s});\n",
             .{ core_sym, rid, be_name, core_sym, rid, be_name, params_expr, metal_pass_attrs },
         );
+    } else if (root == .map and root.map.smem_decls.len > 0) {
+        if (root.map.smem_bytes > 0) return error.ConflictingSmemSpecs;
+        if (c.validateSmemDecls(root.map.smem_decls) != null) return error.InvalidSmemDecls;
+        for (root.map.smem_decls) |decl| {
+            try w.print("    QS_SHARED({s}, qs__tg_{s}, {d}u);\n", .{
+                decl.elem_type.cppTypeName(),
+                decl.name,
+                decl.count,
+            });
+        }
+        try w.print("    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s}", .{
+            core_sym,
+            rid,
+            be_name,
+            params_expr,
+        });
+        for (root.map.smem_decls) |decl| {
+            try w.print(", qs__tg_{s}", .{decl.name});
+        }
+        try w.print(" {s});\n", .{metal_pass_attrs});
     } else if (root == .map and root.map.smem_bytes > 0) {
         try w.print(
             "    QS_SHARED(qs_u8, qs__tg_smem, {d}u) __attribute__((aligned(16)));\n" ++
@@ -1192,7 +1224,7 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__") == null);
     }
 
-    // 4. MapCore.minimal_metal_attrs switches emitted Metal attributes cleanly.
+    // 4. MapCore.metal_attrs switches emitted Metal attributes cleanly (full, minimal, minimal_tidx).
     {
         const min_root = graphs.graph_qwen4_lin01_rotate_k2048.single;
         const min_abi = comptime params.deriveRootAbiLayout(min_root, .metal);
@@ -1207,5 +1239,44 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         defer std.testing.allocator.free(full_body);
         try std.testing.expect(std.mem.indexOf(u8, full_body, "QS_METAL_MIN_ATTRS") == null);
         try std.testing.expect(std.mem.indexOf(u8, full_body, "QS_METAL_ATTRS") != null);
+
+        var tidx_root = graphs.graph_smoke_map_identity.single;
+        tidx_root.map.metal_attrs = .minimal_tidx;
+        const tidx_decls = [_]c.SmemArrayDecl{
+            .{ .name = "sg_cnt", .elem_type = .atomic_u32, .count = 4096 },
+            .{ .name = "sort_cnt", .elem_type = .u32, .count = 256 },
+            .{ .name = "warp_e", .elem_type = .f32, .count = 8 },
+            .{ .name = "buf_bf16", .elem_type = .bf16, .count = 16 },
+            .{ .name = "buf_f16", .elem_type = .f16, .count = 16 },
+        };
+        tidx_root.map.smem_decls = &tidx_decls;
+        const tidx_body = try emitDeviceKernelBody(std.testing.allocator, tidx_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(tidx_body);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_METAL_MIN_TIDX_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_METAL_MIN_TIDX_PASS_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_atomic_u32, qs__tg_sg_cnt, 4096u);") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_u32, qs__tg_sort_cnt, 256u);") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(float, qs__tg_warp_e, 8u);") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_bf16, qs__tg_buf_bf16, 16u);") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_f16, qs__tg_buf_f16, 16u);") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "qs__tg_smem") == null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, ", qs__tg_sg_cnt, qs__tg_sort_cnt, qs__tg_warp_e, qs__tg_buf_bf16, qs__tg_buf_f16 QS_METAL_MIN_TIDX_PASS_ATTRS);") != null);
+
+        // Conflicting smem_bytes + smem_decls fails closed in codegen as well as tree.validateGraph.
+        var bad_conflict = tidx_root;
+        bad_conflict.map.smem_bytes = 64;
+        try std.testing.expectError(
+            error.ConflictingSmemSpecs,
+            emitDeviceKernelBody(std.testing.allocator, bad_conflict, full_abi, .fast_lossless, .metal),
+        );
+
+        // Invalid smem_decls (zero count) fails closed in codegen as well as tree.validateGraph.
+        var bad_decls = tidx_root;
+        const zero_decl = [_]c.SmemArrayDecl{.{ .name = "empty_arr", .elem_type = .u32, .count = 0 }};
+        bad_decls.map.smem_decls = &zero_decl;
+        try std.testing.expectError(
+            error.InvalidSmemDecls,
+            emitDeviceKernelBody(std.testing.allocator, bad_decls, full_abi, .fast_lossless, .metal),
+        );
     }
 }
