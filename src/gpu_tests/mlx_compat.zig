@@ -5299,3 +5299,218 @@ test "gpu: MLX operations commit by stock MLX's rule, and a dispatch override re
     try std.testing.expectEqual(small, try commitsOfChainedAdds(246, .float32, 64, false));
     try std.testing.expectEqual(large, try commitsOfChainedAdds(6, .uint8, 16 << 20, false));
 }
+
+test "gpu: #1313 mlx_quantize reads bf16/f16/f32 directly (exact 2/4/6/8-bit and peak memory near stock)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const null_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(null_arr);
+
+    const ROWS: usize = 3;
+    const COLS: usize = 128;
+    const dtypes = [_]m.mlx_dtype{ .bfloat16, .float16, .float32 };
+    const bits_list = [_]u32{ 2, 4, 6, 8 };
+    const gs_list = [_]u32{ 32, 64, 128 };
+
+    // Deterministic test matrix covering all-zero, constant non-zero, negative-dominant, and positive-dominant groups.
+    var base_f32: [ROWS * COLS]f32 = undefined;
+    for (0..ROWS) |r| {
+        for (0..COLS) |c| {
+            const idx = r * COLS + c;
+            base_f32[idx] = switch (r) {
+                0 => if (c < 32) 0.0 else if (c < 64) 1.25 else @as(f32, @floatFromInt(@as(i32, @intCast(c)) - 96)) * 0.125,
+                1 => -3.5 + @as(f32, @floatFromInt(c)) * 0.04,
+                else => -0.75 + @as(f32, @floatFromInt(c)) * 0.05,
+            };
+        }
+    }
+
+    {
+        const ctx = try m.getContext();
+        var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1313_0001 });
+        defer case.deinit();
+
+        for (dtypes) |dt| {
+            var w_f32: [ROWS * COLS]f32 = undefined;
+            var w_bf16: [ROWS * COLS]u16 = undefined;
+            var w_f16: [ROWS * COLS]u16 = undefined;
+            for (0..ROWS * COLS) |i| {
+                switch (dt) {
+                    .bfloat16 => {
+                        const b = qs.f32ToBf16(base_f32[i]);
+                        w_bf16[i] = b;
+                        w_f32[i] = @bitCast(@as(u32, b) << 16);
+                    },
+                    .float16 => {
+                        const h: f16 = @floatCast(base_f32[i]);
+                        w_f16[i] = @bitCast(h);
+                        w_f32[i] = @floatCast(h);
+                    },
+                    .float32 => w_f32[i] = base_f32[i],
+                    else => unreachable,
+                }
+            }
+            const w_arr = (switch (dt) {
+                .bfloat16 => try case.mlxInput("w_bf16", .bfloat16, &.{ ROWS, COLS }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_bf16 } }),
+                .float16 => try case.mlxInput("w_f16", .float16, &.{ ROWS, COLS }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_f16 } }),
+                .float32 => try case.mlxInput("w_f32", .float32, &.{ ROWS, COLS }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &w_f32 } }),
+                else => unreachable,
+            }).mlx_arr.?;
+
+            for (gs_list) |gs| {
+                const ng: usize = COLS / gs;
+                for (bits_list) |bits| {
+                    const words_per_row: usize = (COLS * bits) / 32;
+                    var ref_wq: [ROWS * 32]u32 = @splat(0);
+                    var ref_sc_f32: [ROWS * 4]f32 = @splat(0);
+                    var ref_bi_f32: [ROWS * 4]f32 = @splat(0);
+                    const n_bins: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
+                    const eps: f32 = 1e-7;
+
+                    for (0..ROWS) |r| {
+                        var q_out_idx: usize = r * words_per_row;
+                        for (0..ng) |g| {
+                            const base = r * COLS + g * gs;
+                            var w_min: f32 = std.math.inf(f32);
+                            var w_max: f32 = -std.math.inf(f32);
+                            for (0..gs) |i| {
+                                const v = w_f32[base + i];
+                                if (v < w_min) w_min = v;
+                                if (v > w_max) w_max = v;
+                            }
+                            var scale = @max((w_max - w_min) / n_bins, eps);
+                            const side = @abs(w_min) > @abs(w_max);
+                            if (!side) scale = -scale;
+                            const edge = if (side) w_min else w_max;
+                            const q0 = @round(edge / scale);
+                            const at_zero = (q0 == 0.0);
+                            scale = if (at_zero) scale else (edge / q0);
+                            const bias: f32 = if (at_zero) 0.0 else edge;
+                            ref_sc_f32[r * ng + g] = scale;
+                            ref_bi_f32[r * ng + g] = bias;
+
+                            var packed_w: u32 = 0;
+                            var bit_off: u32 = 0;
+                            for (0..gs) |i| {
+                                const v = w_f32[base + i];
+                                const q: u32 = @intFromFloat(std.math.clamp(@round((v - bias) / scale), 0.0, n_bins));
+                                packed_w |= q << @intCast(bit_off);
+                                bit_off += bits;
+                                if (bit_off >= 32) {
+                                    ref_wq[q_out_idx] = packed_w;
+                                    q_out_idx += 1;
+                                    bit_off -= 32;
+                                    packed_w = if (bit_off == 0) 0 else (q >> @intCast(bits - bit_off));
+                                }
+                            }
+                        }
+                    }
+
+                    var qvec = m.mlx_vector_array_new();
+                    defer _ = m.mlx_vector_array_free(qvec);
+                    try std.testing.expectEqual(
+                        @as(c_int, 0),
+                        m.mlx_quantize(
+                            &qvec,
+                            w_arr,
+                            .{ .value = @intCast(gs), .has_value = true },
+                            .{ .value = @intCast(bits), .has_value = true },
+                            "affine",
+                            null_arr,
+                            s,
+                        ),
+                    );
+                    var wq_arr = m.mlx_array_new();
+                    var sc_arr = m.mlx_array_new();
+                    var bi_arr = m.mlx_array_new();
+                    defer {
+                        _ = m.mlx_array_free(wq_arr);
+                        _ = m.mlx_array_free(sc_arr);
+                        _ = m.mlx_array_free(bi_arr);
+                    }
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq_arr, qvec, 0));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc_arr, qvec, 1));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&bi_arr, qvec, 2));
+
+                    const got_wq = try elemSlice4aEvalAndRead(u32, wq_arr, ROWS * words_per_row);
+                    try std.testing.expectEqualSlices(u32, ref_wq[0 .. ROWS * words_per_row], got_wq);
+
+                    switch (dt) {
+                        .bfloat16 => {
+                            const got_sc = try elemSlice4aEvalAndRead(u16, sc_arr, ROWS * ng);
+                            const got_bi = try elemSlice4aEvalAndRead(u16, bi_arr, ROWS * ng);
+                            for (0..ROWS * ng) |idx| {
+                                try std.testing.expectEqual(qs.f32ToBf16(ref_sc_f32[idx]), got_sc[idx]);
+                                try std.testing.expectEqual(qs.f32ToBf16(ref_bi_f32[idx]), got_bi[idx]);
+                            }
+                        },
+                        .float16 => {
+                            const got_sc = try elemSlice4aEvalAndRead(u16, sc_arr, ROWS * ng);
+                            const got_bi = try elemSlice4aEvalAndRead(u16, bi_arr, ROWS * ng);
+                            for (0..ROWS * ng) |idx| {
+                                const want_sc: u16 = @bitCast(@as(f16, @floatCast(ref_sc_f32[idx])));
+                                const want_bi: u16 = @bitCast(@as(f16, @floatCast(ref_bi_f32[idx])));
+                                try std.testing.expectEqual(want_sc, got_sc[idx]);
+                                try std.testing.expectEqual(want_bi, got_bi[idx]);
+                            }
+                        },
+                        .float32 => {
+                            const got_sc = try elemSlice4aEvalAndRead(f32, sc_arr, ROWS * ng);
+                            const got_bi = try elemSlice4aEvalAndRead(f32, bi_arr, ROWS * ng);
+                            for (0..ROWS * ng) |idx| {
+                                try std.testing.expectEqual(@as(u32, @bitCast(ref_sc_f32[idx])), @as(u32, @bitCast(got_sc[idx])));
+                                try std.testing.expectEqual(@as(u32, @bitCast(ref_bi_f32[idx])), @as(u32, @bitCast(got_bi[idx])));
+                            }
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+        }
+        try case.finish();
+    }
+
+    // Peak-memory ceiling on the 248320 x 2048 bf16 6-bit case (#1313):
+    // Before this fix, upcasting w to f32 spiked peak_mlx to 3,390 MiB vs stock MLX's 1,365 MiB.
+    {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        _ = m.mlx_clear_cache();
+        _ = m.mlx_reset_peak_memory();
+
+        const N: c_int = 248320;
+        const K: c_int = 2048;
+        const w_sh = [_]c_int{ N, K };
+        var w_big = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w_big);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_big, &w_sh, 2, .bfloat16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(w_big));
+
+        var qvec = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(qvec);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_quantize(&qvec, w_big, .{ .value = 64, .has_value = true }, .{ .value = 6, .has_value = true }, "affine", null_arr, s),
+        );
+        var wq = m.mlx_array_new();
+        var sc = m.mlx_array_new();
+        var bi = m.mlx_array_new();
+        defer {
+            _ = m.mlx_array_free(wq);
+            _ = m.mlx_array_free(sc);
+            _ = m.mlx_array_free(bi);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq, qvec, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc, qvec, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&bi, qvec, 2));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(wq));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sc));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bi));
+
+        var peak_bytes: usize = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_peak_memory(&peak_bytes));
+        // w (970 MiB) + w_q (364 MiB) + scales (15.1 MiB) + biases (15.1 MiB) ~= 1,365 MiB.
+        // Ceiling of 1,600 MiB fails immediately if any full-matrix f32 upcast (+1,940 MiB) returns.
+        try std.testing.expect(peak_bytes < 1600 * 1024 * 1024);
+    }
+}

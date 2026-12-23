@@ -109,8 +109,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
     // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
     // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
-    // put_along_axis, and 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}).
-    try std.testing.expectEqual(@as(usize, 153), total_entries);
+    // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
+    // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313).
+    try std.testing.expectEqual(@as(usize, 155), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);
