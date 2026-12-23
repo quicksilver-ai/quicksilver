@@ -932,4 +932,16 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t7_publication_class(root)
     finally:
         os.chdir(original)
+        for cur, dirs, files in os.walk(root):
+            try:
+                os.chmod(cur, 0o700)
+            except OSError:
+                pass
+            for fn in files:
+                p = Path(cur) / fn
+                if not p.is_symlink():
+                    try:
+                        os.chmod(p, 0o600)
+                    except OSError:
+                        pass
 PY

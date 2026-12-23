@@ -4,6 +4,7 @@ import importlib.util
 import io
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -89,6 +90,80 @@ class FakeArray:
 
     def __init__(self, value):
         self.value = value
+
+
+class InStep(unittest.TestCase):
+    def pair(self, stock_calls, our_calls, pack=lambda v: (FakeArray(v), 7), unpack=lambda r: r[0].value):
+        """Runs both sides; each call is (name, function of one array). Returns the two records and the last values."""
+        errors, records, last = [], {}, {}
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            path = f"{d}/s"
+            ready = threading.Event()
+
+            def side(name, serve, calls):
+                try:
+                    if serve:
+                        ready.set()
+                    out = io.StringIO()
+                    for _ in range(200):
+                        try:
+                            peer = opdiff.Peer(path, serve)
+                            break
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            ready.wait(0.01)
+                            threading.Event().wait(0.01)
+                    mx = SimpleNamespace(array=FakeArray, eval=lambda x: None)
+                    rec = opdiff.Recorder(mx, None, out, peer)
+                    rec.digest = lambda a: f"h{a.value}"
+                    rec.data = lambda a: str(a.value).encode()
+                    rec.from_data = lambda like, data: FakeArray(int(data))
+                    rec.phase = "prefill0"
+                    value = FakeArray(1)
+                    for fn_name, fn in calls:
+                        value = FakeArray(unpack(rec.wrap(fn_name, lambda a, fn=fn: pack(fn(a.value)))(value)))
+                    records[name] = [line.split("\t") for line in out.getvalue().splitlines()]
+                    last[name] = value.value
+                except Exception as e:
+                    errors.append(e)
+                finally:
+                    with contextlib.suppress(Exception):
+                        peer.sock.close()
+
+            threads = [
+                threading.Thread(target=side, args=("stock", True, stock_calls)),
+                threading.Thread(target=side, args=("ours", False, our_calls)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(20)
+        return records, last, errors
+
+    def test_finds_every_wrong_call_in_one_run(self):
+        stock = [("a", lambda v: v + 1), ("b", lambda v: v * 2), ("c", lambda v: v + 5)]
+        ours = [("a", lambda v: v + 9), ("b", lambda v: v * 2), ("c", lambda v: v + 6)]
+        records, last, errors = self.pair(stock, ours)
+        self.assertEqual(errors, [])
+        calls, comparable, wrong, unequal, split = opdiff.compare(records["stock"], records["ours"])
+        self.assertEqual((calls, comparable, unequal, split), (3, 3, None, None))
+        self.assertEqual([key[0] for key in wrong], ["a", "c"])
+        self.assertEqual(last, {"stock": 9, "ours": 9})
+
+    def test_replaces_each_wrong_output_of_a_call_with_its_own(self):
+        # Three outputs, nested; ours has the first right and the other two wrong.
+        records, last, errors = self.pair(
+            [("a", lambda v: (10, 20, 30))],
+            [("a", lambda v: (10, 21, 31))],
+            pack=lambda v: (FakeArray(v[0]), [FakeArray(v[1]), FakeArray(v[2])]),
+            unpack=lambda r: (r[0].value, r[1][0].value, r[1][1].value),
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(last, {"stock": (10, 20, 30), "ours": (10, 20, 30)})
+        self.assertEqual(len(opdiff.compare(records["stock"], records["ours"])[2]), 1)
+
+    def test_another_call_stops_the_run(self):
+        errors = self.pair([("a", lambda v: v)], [("b", lambda v: v)])[2]
+        self.assertTrue(any("stock calls 0 a" in str(e) for e in errors), errors)
 
 
 class Recording(unittest.TestCase):

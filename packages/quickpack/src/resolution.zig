@@ -8,6 +8,7 @@ const fetcher = @import("fetcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const receipt_mod = @import("receipt.zig");
 const Allocator = std.mem.Allocator;
 
 /// Parse the project lock bytes already recovered and read by `Generation.open` or `Generation.openScanView`.
@@ -205,6 +206,11 @@ pub fn preflight(
             return error.IoFailed;
         },
     };
+    var rec_opt: ?receipt_mod.Receipt = if (st_opt) |st|
+        try receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd)
+    else
+        null;
+    defer if (rec_opt) |*r| r.deinit();
     for (sec.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
         for (e.patches.items) |patch| {
@@ -250,7 +256,7 @@ pub fn preflight(
                 return error.IoFailed;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key);
+        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
