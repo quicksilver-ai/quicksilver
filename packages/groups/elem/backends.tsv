@@ -22,3 +22,4 @@ kernels/qs_mlx_reduce_sum_prod.metal	metal	mlx_safe
 kernels/qs_mlx_reduce_minmax.metal	metal	mlx_safe
 kernels/qs_mlx_reduce_bool.metal	metal	mlx_safe
 kernels/qs_mlx_sort.metal	metal	mlx_safe
+kernels/qs_mlx_compiled_act.metal	metal	mlx_safe

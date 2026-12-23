@@ -34,6 +34,7 @@ pub const stock_binary = @import("stock_binary.zig");
 pub const stock_copy = @import("stock_copy.zig");
 pub const stock_reduce = @import("stock_reduce.zig");
 pub const stock_sort = @import("stock_sort.zig");
+pub const compile_fuse = @import("compile_fuse.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -2837,6 +2838,7 @@ const LazyInitSpec = struct {
             scale_box: ?*ArrayBox = null,
         },
         quant_out: struct { group: *LazyQuantGroup, slot: u8 },
+        compile_node: struct { tape: *CompileTape, node_idx: u16 },
     },
 
     fn deinit(self: *LazyInitSpec) void {
@@ -2853,6 +2855,7 @@ const LazyInitSpec = struct {
                 if (n.scale_box) |b| b.release();
             },
             .quant_out => |q| q.group.release(),
+            .compile_node => |c| c.tape.release(),
         }
         std.heap.c_allocator.destroy(self);
     }
@@ -3645,6 +3648,40 @@ pub const ArrayBox = struct {
         self.mat_state.store(0, .release);
     }
 
+    fn bindLazyToReal(self: *ArrayBox, real_box: *ArrayBox) ext.Error!void {
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+        if (self.mat_state.load(.acquire) == 0) {
+            _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+            real_box.release();
+            return;
+        }
+        const spec = switch (self.storage) {
+            .lazy_init => |s| s,
+            else => {
+                _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+                real_box.release();
+                return;
+            },
+        };
+        const real_t = real_box._tensor_raw;
+        const rebound = if (real_t.mtlBuf()) |buf|
+            self._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
+        else if (real_t.inlineBytes()) |ib|
+            self._tensor_raw.withInline(ib)
+        else
+            self._tensor_raw.clearBacking();
+        self._tensor_raw = rebound catch |err| {
+            _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+            real_box.release();
+            return err;
+        };
+        self.storage = .{ .view_of = .{ .parent = real_box, .rel_byte_offset = 0 } };
+        self.mat_state.store(0, .release);
+        _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
+        _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        spec.deinit();
+    }
+
     inline fn gpuTensor(self: *ArrayBox) ext.Error!ext.Tensor {
         _ = try toQsDType(self.logical_dtype);
         try self.materializeIfLazy();
@@ -4296,6 +4333,7 @@ fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ex
         else
             materializeRandomNormal(dims, dt, n.key, n.loc, n.scale),
         .quant_out => |q| materializeQuantSlot(q.group, q.slot),
+        .compile_node => |c| materializeCompileNode(c.tape, c.node_idx),
     };
 }
 
@@ -6878,8 +6916,7 @@ pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
     if (box.isEmpty()) return failErr("[tostring] the array handle is empty");
     box.ensureHostReadable() catch return -1;
     const nothing = [_]u8{0};
-    const base: [*]const u8 = box.hostPtrAfterEnsure() orelse if (box.meta().elemCount() == 0) &nothing else
-        return failErr("[tostring] the array has no host-readable storage");
+    const base: [*]const u8 = box.hostPtrAfterEnsure() orelse if (box.meta().elemCount() == 0) &nothing else return failErr("[tostring] the array has no host-readable storage");
     const gpa = std.heap.c_allocator;
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(gpa);
@@ -7701,24 +7738,374 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) callconv(.c) c_int {
     return 0;
 }
 
-// Closures & compile (eager auto-pipelined execution executes closures directly on ActiveStream)
+// Closures & compile (#1351: elementwise chain fusion into prebuilt kernels inside `mlx_compile`)
 const ClosureFn = *const fn (*mlx_vector_array, mlx_vector_array, ?*anyopaque) callconv(.c) c_int;
 const ClosureBox = struct {
     refcount: std.atomic.Value(u32) = .init(1),
     fun: ClosureFn,
     payload: ?*anyopaque,
     dtor: ?*const fn (?*anyopaque) callconv(.c) void,
+    compiled_inner: ?*ClosureBox = null,
+    shapeless: bool = false,
 
     fn retain(self: *ClosureBox) void {
         _ = self.refcount.fetchAdd(1, .monotonic);
     }
     fn release(self: *ClosureBox) void {
         if (self.refcount.fetchSub(1, .acq_rel) == 1) {
-            if (self.dtor) |d| d(self.payload);
+            if (self.compiled_inner) |inner| {
+                inner.release();
+            } else if (self.dtor) |d| {
+                d(self.payload);
+            }
             std.heap.c_allocator.destroy(self);
         }
     }
 };
+
+const MAX_CLOSURE_ARGS: usize = 32;
+
+const RecordedCompileNode = struct {
+    meta_node: compile_fuse.TapeNode,
+    raw_a: *ArrayBox,
+    raw_b: ?*ArrayBox = null,
+    out_box: *ArrayBox,
+    force_float: bool = false,
+};
+
+const CompileTape = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    closure_arg_ptrs: [MAX_CLOSURE_ARGS]usize = @splat(0),
+    closure_arg_len: usize = 0,
+    ext_inputs: [compile_fuse.MAX_TAPE_INPUTS]*ArrayBox = undefined,
+    ext_input_dtypes: [compile_fuse.MAX_TAPE_INPUTS]ext.DType = undefined,
+    ext_input_len: usize = 0,
+    nodes: [compile_fuse.MAX_TAPE_NODES]RecordedCompileNode = undefined,
+    node_len: usize = 0,
+    counted_unfused: bool = false,
+    torn_down: bool = false,
+
+    fn retain(self: *CompileTape) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *CompileTape) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.releaseOwnedBoxes();
+        std.heap.c_allocator.destroy(self);
+    }
+
+    fn releaseOwnedBoxes(self: *CompileTape) void {
+        if (self.torn_down) return;
+        self.torn_down = true;
+        var i: usize = self.node_len;
+        while (i > 0) {
+            i -= 1;
+            self.nodes[i].raw_a.release();
+            if (self.nodes[i].raw_b) |rb| rb.release();
+            self.nodes[i].out_box.release();
+        }
+        for (self.ext_inputs[0..self.ext_input_len]) |inp| {
+            inp.release();
+        }
+        self.node_len = 0;
+        self.ext_input_len = 0;
+    }
+
+    fn isClosureArg(self: *const CompileTape, box: *const ArrayBox) bool {
+        const p = @intFromPtr(box);
+        for (self.closure_arg_ptrs[0..self.closure_arg_len]) |a| {
+            if (a == p) return true;
+        }
+        return false;
+    }
+
+    fn findNode(self: *const CompileTape, box: *const ArrayBox) ?u16 {
+        for (self.nodes[0..self.node_len], 0..) |n, i| {
+            if (n.out_box == box) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn internInput(self: *CompileTape, box: *ArrayBox) ?u16 {
+        for (self.ext_inputs[0..self.ext_input_len], 0..) |existing, i| {
+            if (existing == box) return @intCast(i);
+        }
+        if (self.ext_input_len >= compile_fuse.MAX_TAPE_INPUTS) return null;
+        const id: u16 = @intCast(self.ext_input_len);
+        box.retain();
+        self.ext_inputs[self.ext_input_len] = box;
+        self.ext_input_dtypes[self.ext_input_len] = box.meta().dtype;
+        self.ext_input_len += 1;
+        return id;
+    }
+};
+
+threadlocal var tls_compile_scope: ?*CompileTape = null;
+
+fn tryReadConstScalarBits(box: *const ArrayBox, target_dt: ext.DType) ?u32 {
+    if (box.meta().ndim != 0) return null;
+    if (box.mat_state.load(.acquire) != 0) return null;
+    if (box.hasWriteEpochInActiveRuntime()) return null;
+    const src_dt = box.meta().dtype;
+    const ptr = box.hostPtrAfterEnsure() orelse return null;
+    if (src_dt == target_dt) {
+        return switch (target_dt) {
+            .bfloat16, .float16 => std.mem.readInt(u16, ptr[0..2], .little),
+            .float32 => std.mem.readInt(u32, ptr[0..4], .little),
+            else => null,
+        };
+    }
+    const val_f32: f32 = switch (src_dt) {
+        .float32 => @bitCast(std.mem.readInt(u32, ptr[0..4], .little)),
+        .float16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, ptr[0..2], .little)))),
+        .bfloat16 => compile_fuse.bf16ToF32(std.mem.readInt(u16, ptr[0..2], .little)),
+        .int32 => @floatFromInt(std.mem.readInt(i32, ptr[0..4], .little)),
+        .int64 => @floatFromInt(std.mem.readInt(i64, ptr[0..8], .little)),
+        .int16 => @floatFromInt(std.mem.readInt(i16, ptr[0..2], .little)),
+        .int8 => @floatFromInt(@as(i8, @bitCast(ptr[0]))),
+        .uint32 => @floatFromInt(std.mem.readInt(u32, ptr[0..4], .little)),
+        .uint64 => @floatFromInt(std.mem.readInt(u64, ptr[0..8], .little)),
+        .uint16 => @floatFromInt(std.mem.readInt(u16, ptr[0..2], .little)),
+        .uint8 => @floatFromInt(ptr[0]),
+        .bool_ => if (ptr[0] != 0) 1.0 else 0.0,
+    };
+    return compile_fuse.f32ToDTypeBits(target_dt, val_f32);
+}
+
+fn boxRootIsTape(box: *const ArrayBox, tape: *const CompileTape) bool {
+    var cur = box;
+    while (true) {
+        switch (cur.storage) {
+            .view_of => |v| cur = v.parent,
+            .lazy_init => |spec| return spec.op == .compile_node and spec.op.compile_node.tape == tape,
+            else => return false,
+        }
+    }
+}
+
+fn classifyOperand(tape: *CompileTape, box: *ArrayBox, target_dt: ext.DType) ?compile_fuse.Operand {
+    if (tape.findNode(box)) |node_idx| {
+        return .{ .node = node_idx };
+    }
+    // If `box` is a view (e.g. slice) of a recorded node in this tape, materialize it first so
+    // it has a real GPU buffer and becomes a normal external input for subsequent ops.
+    if (box.mat_state.load(.acquire) != 0 and boxRootIsTape(box, tape)) {
+        box.materializeIfLazy() catch return null;
+    }
+    if (!tape.isClosureArg(box)) {
+        if (tryReadConstScalarBits(box, target_dt)) |bits| {
+            return .{ .scalar_bits = bits };
+        }
+    }
+    const id = tape.internInput(box) orelse return null;
+    return .{ .input = id };
+}
+
+fn bindLazyBoxToReal(lazy_box: *ArrayBox, real_box: *ArrayBox) ext.Error!void {
+    return lazy_box.bindLazyToReal(real_box);
+}
+
+fn replayCompileNode(n: RecordedCompileNode) ext.Error!*ArrayBox {
+    var out_arr = mlx_array_new();
+    const s = mlx_default_gpu_stream_new();
+    const a_arr = arrFromBox(n.raw_a);
+    const rc: c_int = switch (n.meta_node.op) {
+        .sigmoid => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "sigmoid", "Sigmoid", .float_only, &out_arr, a_arr, true),
+        .tanh => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "tanh", "Tanh", .float_only, &out_arr, a_arr, true),
+        .erf => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "erf", "Erf", .float_only, &out_arr, a_arr, true),
+        .exp => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "exp", "Exp", .float_only, &out_arr, a_arr, true),
+        .negative => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "negative", "Negative", .float_and_int, &out_arr, a_arr, false),
+        .square => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "square", "Square", .float_and_int, &out_arr, a_arr, false),
+        .stop_gradient => mlx_stop_gradient(&out_arr, a_arr, s),
+        .add => runBinaryOpEager("add", &out_arr, a_arr, arrFromBox(n.raw_b.?), 0, n.force_float),
+        .subtract => runBinaryOpEager("subtract", &out_arr, a_arr, arrFromBox(n.raw_b.?), 1, n.force_float),
+        .multiply => runBinaryOpEager("multiply", &out_arr, a_arr, arrFromBox(n.raw_b.?), 2, n.force_float),
+        .divide => runBinaryOpEager("divide", &out_arr, a_arr, arrFromBox(n.raw_b.?), 3, n.force_float),
+        .maximum => runBinaryOpEager("maximum", &out_arr, a_arr, arrFromBox(n.raw_b.?), 5, n.force_float),
+        .minimum => runBinaryOpEager("minimum", &out_arr, a_arr, arrFromBox(n.raw_b.?), 6, n.force_float),
+        .logaddexp => runBinaryOpEager("logaddexp", &out_arr, a_arr, arrFromBox(n.raw_b.?), 7, n.force_float),
+        .power => runBinaryOpEager("power", &out_arr, a_arr, arrFromBox(n.raw_b.?), 8, n.force_float),
+    };
+    if (rc != 0) return ext.Error.InvalidShape;
+    const box = deviceBoxFromArr("replayCompileNode", out_arr) orelse return ext.Error.InvalidShape;
+    return box;
+}
+
+fn materializeCompileNode(tape: *CompileTape, target_idx: u16) ext.Error!*ArrayBox {
+    const saved = tls_compile_scope;
+    tls_compile_scope = null;
+    defer tls_compile_scope = saved;
+
+    if (!tape.counted_unfused) {
+        tape.counted_unfused = true;
+        compile_fuse.recordUnfused();
+    }
+
+    var i: usize = 0;
+    while (i < target_idx) : (i += 1) {
+        if (tape.nodes[i].out_box.mat_state.load(.acquire) != 0) {
+            const real_box = try replayCompileNode(tape.nodes[i]);
+            try bindLazyBoxToReal(tape.nodes[i].out_box, real_box);
+        }
+    }
+    return replayCompileNode(tape.nodes[target_idx]);
+}
+
+fn dispatchFusedChain(tape: *const CompileTape, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
+    var out_arr = mlx_array_new();
+    const in0 = tape.ext_inputs[m.in0];
+    const rc: c_int = switch (m.kind) {
+        .silu => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_silu", "FusedSilu", .float_only, &out_arr, arrFromBox(in0), true),
+        .gelu => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu", "FusedGelu", .float_only, &out_arr, arrFromBox(in0), true),
+        .gelu_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx", "FusedGeluApprox", .float_only, &out_arr, arrFromBox(in0), true),
+        .gelu_approx_plain => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx_plain", "FusedGeluApproxPlain", .float_only, &out_arr, arrFromBox(in0), true),
+        .gelu_fast_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_fast_approx", "FusedGeluFastApprox", .float_only, &out_arr, arrFromBox(in0), true),
+        .swiglu, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => blk: {
+            const in1 = tape.ext_inputs[m.in1.?];
+            const bin_op = m.kind.stockBinaryOp().?;
+            break :blk runStockBinaryDirect(&out_arr, in0, in1, m.dtype, bin_op);
+        },
+    };
+    if (rc != 0) return ext.Error.InvalidShape;
+    return deviceBoxFromArr("dispatchFusedChain", out_arr) orelse ext.Error.InvalidShape;
+}
+
+fn finishCompileTape(tape: *CompileTape, closure_rc: c_int) c_int {
+    defer tape.releaseOwnedBoxes();
+    if (tape.node_len == 0) return closure_rc;
+
+    // Count internal tape references to each node's `out_box`: 1 for `nodes[i].out_box` itself
+    // plus every later node `j > i` whose `raw_a` or `raw_b` points to `nodes[i].out_box`.
+    var internal_refs: [compile_fuse.MAX_TAPE_NODES]u32 = @splat(0);
+    for (0..tape.node_len) |i| {
+        internal_refs[i] = 1;
+    }
+    for (0..tape.node_len) |j| {
+        if (tape.findNode(tape.nodes[j].raw_a)) |k| internal_refs[k] += 1;
+        if (tape.nodes[j].raw_b) |rb| {
+            if (tape.findNode(rb)) |k| internal_refs[k] += 1;
+        }
+    }
+
+    var live_indices: [compile_fuse.MAX_TAPE_NODES]u16 = undefined;
+    var live_count: usize = 0;
+    for (0..tape.node_len) |i| {
+        const ob = tape.nodes[i].out_box;
+        if (ob.mat_state.load(.acquire) != 0 and ob.refCount() > internal_refs[i]) {
+            live_indices[live_count] = @intCast(i);
+            live_count += 1;
+        }
+    }
+
+    if (live_count == 0) return closure_rc;
+
+    if (closure_rc == 0 and live_count == 1) {
+        var meta_nodes: [compile_fuse.MAX_TAPE_NODES]compile_fuse.TapeNode = undefined;
+        for (0..tape.node_len) |i| meta_nodes[i] = tape.nodes[i].meta_node;
+        const root_idx = live_indices[0];
+        if (compile_fuse.matchChain(
+            meta_nodes[0..tape.node_len],
+            root_idx,
+            tape.ext_input_dtypes[0..tape.ext_input_len],
+        )) |matched| {
+            if (dispatchFusedChain(tape, matched)) |real_box| {
+                bindLazyBoxToReal(tape.nodes[root_idx].out_box, real_box) catch return -1;
+                compile_fuse.recordFused(matched.kind);
+                return 0;
+            } else |_| {}
+        }
+    }
+
+    // Eager fallback: materialize every unmaterialized node up to the highest live index.
+    if (!tape.counted_unfused) {
+        tape.counted_unfused = true;
+        compile_fuse.recordUnfused();
+    }
+    const max_live = live_indices[live_count - 1];
+    for (0..@as(usize, max_live) + 1) |i| {
+        if (tape.nodes[i].out_box.mat_state.load(.acquire) != 0) {
+            const real_box = replayCompileNode(tape.nodes[i]) catch return if (closure_rc != 0) closure_rc else -1;
+            bindLazyBoxToReal(tape.nodes[i].out_box, real_box) catch return if (closure_rc != 0) closure_rc else -1;
+        }
+    }
+    return closure_rc;
+}
+
+fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array) ?c_int {
+    const tape = tls_compile_scope orelse return null;
+    if (tape.node_len >= compile_fuse.MAX_TAPE_NODES) return null;
+    const ab = deviceBoxFromArr("compile_unary", a) orelse return null;
+    if (ab.storage == .empty) return null;
+    const dt = ab.meta().dtype;
+    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
+    if (ab.meta().elemCount() == 0) return null;
+    if (op == .stop_gradient and !ab.meta().isRowContiguous()) return null;
+
+    const lhs_op = classifyOperand(tape, ab, dt) orelse return null;
+    const idx: u16 = @intCast(tape.node_len);
+
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return -1;
+    tape.retain();
+    spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
+    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dt, spec) catch {
+        spec.deinit();
+        return -1;
+    };
+    ab.retain();
+    out_box.retain();
+    tape.nodes[idx] = .{
+        .meta_node = .{ .op = op, .dtype = dt, .lhs = lhs_op, .rhs = null },
+        .raw_a = ab,
+        .raw_b = null,
+        .out_box = out_box,
+    };
+    tape.node_len += 1;
+    assignResult(res, out_box);
+    return 0;
+}
+
+fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_array, a: mlx_array, b: mlx_array) ?c_int {
+    const tape = tls_compile_scope orelse return null;
+    if (tape.node_len >= compile_fuse.MAX_TAPE_NODES) return null;
+    const ab = deviceBoxFromArr("compile_binary", a) orelse return null;
+    const bb = deviceBoxFromArr("compile_binary", b) orelse return null;
+    if (ab.storage == .empty or bb.storage == .empty) return null;
+
+    var dt = dtype_rules.promote(ab.meta().dtype, bb.meta().dtype);
+    if (force_float and !isFloatDType(dt)) dt = .float32;
+    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
+
+    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return null;
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch return null;
+    const total = std.math.cast(u32, out_tmp.elemCount()) orelse return null;
+    if (total == 0) return null;
+
+    const lhs_op = classifyOperand(tape, ab, dt) orelse return null;
+    const rhs_op = classifyOperand(tape, bb, dt) orelse return null;
+    const idx: u16 = @intCast(tape.node_len);
+
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return -1;
+    tape.retain();
+    spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
+    const out_box = makeLazyInitBox(bc.shape[0..bc.ndim], dt, spec) catch {
+        spec.deinit();
+        return -1;
+    };
+    ab.retain();
+    bb.retain();
+    out_box.retain();
+    tape.nodes[idx] = .{
+        .meta_node = .{ .op = op, .dtype = dt, .lhs = lhs_op, .rhs = rhs_op },
+        .raw_a = ab,
+        .raw_b = bb,
+        .out_box = out_box,
+        .force_float = force_float,
+    };
+    tape.node_len += 1;
+    assignResult(res, out_box);
+    return 0;
+}
 
 pub fn mlx_closure_new_func_payload(
     fun: ClosureFn,
@@ -7738,15 +8125,48 @@ pub fn mlx_closure_free(cls: mlx_closure) callconv(.c) c_int {
 
 pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) callconv(.c) c_int {
     const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse return -1));
-    return cb.fun(res, input, cb.payload);
+    const inner = cb.compiled_inner orelse return cb.fun(res, input, cb.payload);
+
+    // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
+    // inline into the active outer tape so the entire chain fuses into one kernel.
+    if (tls_compile_scope != null) {
+        return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
+    }
+
+    const tape = std.heap.c_allocator.create(CompileTape) catch {
+        return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
+    };
+    tape.* = .{};
+    defer tape.release();
+
+    if (input.ctx) |vctx| {
+        const vec: *VecArrayBox = @ptrCast(@alignCast(vctx));
+        const n = @min(vec.items.items.len, MAX_CLOSURE_ARGS);
+        for (0..n) |i| {
+            tape.closure_arg_ptrs[i] = @intFromPtr(vec.items.items[i].ctx);
+        }
+        tape.closure_arg_len = n;
+    }
+
+    tls_compile_scope = tape;
+    const rc = mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
+    tls_compile_scope = null;
+    return finishCompileTape(tape, rc);
 }
 
 pub fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) callconv(.c) c_int {
-    _ = shapeless;
-    const cb: *ClosureBox = @ptrCast(@alignCast(fun.ctx orelse return -1));
-    cb.retain();
+    const inner: *ClosureBox = @ptrCast(@alignCast(fun.ctx orelse return -1));
+    const wrapper = std.heap.c_allocator.create(ClosureBox) catch return -1;
+    inner.retain();
+    wrapper.* = .{
+        .fun = inner.fun,
+        .payload = inner.payload,
+        .dtor = null,
+        .compiled_inner = inner,
+        .shapeless = shapeless,
+    };
     if (res.ctx != null) _ = mlx_closure_free(res.*);
-    res.* = fun;
+    res.* = .{ .ctx = @ptrCast(wrapper) };
     return 0;
 }
 
@@ -11902,6 +12322,10 @@ fn needsLargeIndex(m: TensorMeta) bool {
 }
 
 fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, comptime domain: StockUnaryDomain, res: *mlx_array, a: mlx_array, require_float: bool) c_int {
+    return runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, op_name, stock_op, domain, res, a, require_float);
+}
+
+fn runStockUnaryUnit(comptime unit: root.metal_units.UnitId, comptime math_mode: root.MathMode, comptime op_name: []const u8, comptime stock_op: []const u8, comptime domain: StockUnaryDomain, res: *mlx_array, a: mlx_array, require_float: bool) c_int {
     const ab_raw = deviceBoxFromArr(op_name, a) orelse return -1;
     if (ab_raw.storage == .empty) return -1;
     const target_dt: ext.DType = if (require_float and !isFloatDType(ab_raw.meta().dtype)) .float32 else ab_raw.meta().dtype;
@@ -11928,9 +12352,9 @@ fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, co
                     const pso = try ctx.pipelines.getOrCompileStaticFc(
                         ctx.dev,
                         .msl,
-                        root.metal_units.get(.kg_elem_unary_mlx).source,
+                        root.metal_units.get(unit).source,
                         nm,
-                        .mlx_stock,
+                        math_mode,
                         &.none,
                     );
                     enc.setPipeline(pso);
@@ -11959,9 +12383,9 @@ fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, co
                 const pso = try ctx.pipelines.getOrCompileStaticFc(
                     ctx.dev,
                     .msl,
-                    root.metal_units.get(.kg_elem_unary_mlx).source,
+                    root.metal_units.get(unit).source,
                     nm,
-                    .mlx_stock,
+                    math_mode,
                     &.none,
                 );
                 enc.setPipeline(pso);
@@ -12027,9 +12451,9 @@ fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, co
             const pso = try ctx.pipelines.getOrCompileStaticFc(
                 ctx.dev,
                 .msl,
-                root.metal_units.get(.kg_elem_unary_mlx).source,
+                root.metal_units.get(unit).source,
                 nm,
-                .mlx_stock,
+                math_mode,
                 &.none,
             );
             enc.setPipeline(pso);
@@ -12053,18 +12477,36 @@ fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, co
     return 0;
 }
 
-pub fn mlx_exp(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("exp", "Exp", .float_only, res, a, true); }
-pub fn mlx_log(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("log", "Log", .float_only, res, a, true); }
-pub fn mlx_log1p(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("log1p", "Log1p", .float_only, res, a, true); }
-pub fn mlx_tanh(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("tanh", "Tanh", .float_only, res, a, true); }
+pub fn mlx_exp(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileUnary(.exp, res, a)) |rc| return rc;
+    }
+    return runStockUnary("exp", "Exp", .float_only, res, a, true);
+}
+pub fn mlx_log(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("log", "Log", .float_only, res, a, true);
+}
+pub fn mlx_log1p(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("log1p", "Log1p", .float_only, res, a, true);
+}
+pub fn mlx_tanh(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileUnary(.tanh, res, a)) |rc| return rc;
+    }
+    return runStockUnary("tanh", "Tanh", .float_only, res, a, true);
+}
 pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("abs", a) orelse return -1;
     if (ab.storage == .empty) return -1;
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     return runStockUnary("abs", "Abs", .float_and_int, res, a, false);
 }
-pub fn mlx_sqrt(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("sqrt", "Sqrt", .float_only, res, a, true); }
-pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("rsqrt", "Rsqrt", .float_only, res, a, true); }
+pub fn mlx_sqrt(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("sqrt", "Sqrt", .float_only, res, a, true);
+}
+pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("rsqrt", "Rsqrt", .float_only, res, a, true);
+}
 pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("sign", a) orelse return -1;
     if (ab.storage == .empty) return -1;
@@ -12104,14 +12546,24 @@ pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
     }
     const dev = ab.asDevice("negative") orelse return -1;
     if (dev.meta().dtype == .bool_) return failErr("[negative] Not supported for bool, use logical_not instead.");
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileUnary(.negative, res, a)) |rc| return rc;
+    }
     return runStockUnary("negative", "Negative", .float_and_int, res, a, false);
 }
-pub fn mlx_cos(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("cos", "Cos", .float_only, res, a, true); }
-pub fn mlx_sin(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("sin", "Sin", .float_only, res, a, true); }
+pub fn mlx_cos(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("cos", "Cos", .float_only, res, a, true);
+}
+pub fn mlx_sin(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("sin", "Sin", .float_only, res, a, true);
+}
 pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("square", a) orelse return -1;
     if (ab.storage == .empty) return -1;
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileUnary(.square, res, a)) |rc| return rc;
+    }
     return runStockUnary("square", "Square", .float_and_int, res, a, false);
 }
 pub fn mlx_floor(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -12126,11 +12578,22 @@ pub fn mlx_ceil(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
     if (!isFloatDType(ab.meta().dtype)) return mlx_copy(res, a, s);
     return runStockUnary("ceil", "Ceil", .float_only, res, a, true);
 }
-pub fn mlx_log2(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("log2", "Log2", .float_only, res, a, true); }
-pub fn mlx_erf(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("erf", "Erf", .float_only, res, a, true); }
-pub fn mlx_expm1(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("expm1", "Expm1", .float_only, res, a, true); }
+pub fn mlx_log2(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("log2", "Log2", .float_only, res, a, true);
+}
+pub fn mlx_erf(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileUnary(.erf, res, a)) |rc| return rc;
+    }
+    return runStockUnary("erf", "Erf", .float_only, res, a, true);
+}
+pub fn mlx_expm1(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("expm1", "Expm1", .float_only, res, a, true);
+}
 /// Stock's erfinv: computed in float for every float dtype (unary_ops.h:170); integers give float32.
-pub fn mlx_erfinv(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("erfinv", "ErfInv", .float_only, res, a, true); }
+pub fn mlx_erfinv(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runStockUnary("erfinv", "ErfInv", .float_only, res, a, true);
+}
 
 /// Stock's bitwise_invert: integers are inverted in their own dtype, bool is logical_not, and
 /// floats are refused.
@@ -12160,6 +12623,9 @@ pub fn mlx_stop_gradient(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(
     if (src.isEmpty()) return -1;
     if (src.meta().dtype == .complex64) return failErr("[stop_gradient] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[stop_gradient] float64 is not supported on the GPU");
+    if (tls_compile_scope != null and src.meta().dtype != .float64) {
+        if (tryRecordCompileUnary(.stop_gradient, res, a)) |rc| return rc;
+    }
     const view = makeLogicalView(src, src.layout()) catch return -1;
     assignLogicalResult(res, view);
     return 0;
@@ -12227,6 +12693,9 @@ pub fn mlx_logical_not(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c
 }
 
 pub fn mlx_sigmoid(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileUnary(.sigmoid, res, a)) |rc| return rc;
+    }
     return runStockUnary("sigmoid", "Sigmoid", .float_only, res, a, true);
 }
 
@@ -12289,7 +12758,64 @@ pub fn checkBinaryOpDType(op: u32, dt: ext.DType) ext.Error!void {
     }
 }
 
+fn compileTapeOpFromBinaryCode(op: u32) ?compile_fuse.TapeOp {
+    return switch (op) {
+        0 => .add,
+        1 => .subtract,
+        2 => .multiply,
+        3 => .divide,
+        5 => .maximum,
+        6 => .minimum,
+        7 => .logaddexp,
+        8 => .power,
+        else => null,
+    };
+}
+
+fn runStockBinaryDirect(
+    res: *mlx_array,
+    ab: *ArrayBox,
+    bb: *ArrayBox,
+    dt: ext.DType,
+    bin_op: stock_binary.BinaryOp,
+) c_int {
+    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch return -1;
+    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
+    if (total == 0) {
+        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], dt) catch return -1;
+        assignResult(res, out_empty);
+        return 0;
+    }
+    const plan = stock_binary.planBinary(
+        bin_op,
+        dt,
+        bc.ndim,
+        bc.shape[0..bc.ndim],
+        bc.a_strides[0..bc.ndim],
+        bc.b_strides[0..bc.ndim],
+        total,
+    ) orelse return -1;
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
+            return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
+        }
+    };
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
+    assignResult(res, out);
+    return 0;
+}
+
 fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool) c_int {
+    if (tls_compile_scope != null) {
+        if (compileTapeOpFromBinaryCode(op)) |tape_op| {
+            if (tryRecordCompileBinary(tape_op, force_float, res, a, b)) |rc| return rc;
+        }
+    }
+    return runBinaryOpEager(op_name, res, a, b, op, force_float);
+}
+
+fn runBinaryOpEager(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool) c_int {
     const ab_raw = deviceBoxFromArr(op_name, a) orelse return -1;
     const bb_raw = deviceBoxFromArr(op_name, b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
@@ -12308,33 +12834,8 @@ fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: m
     const bb = castBox(bb_raw, dt) catch return -1;
     defer bb.release();
 
-    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch return -1;
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
-    if (total == 0) {
-        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], dt) catch return -1;
-        assignResult(res, out_empty);
-        return 0;
-    }
-
     const bin_op = stock_binary.BinaryOp.fromBinaryCode(op) orelse return -1;
-    const plan = stock_binary.planBinary(
-        bin_op,
-        dt,
-        bc.ndim,
-        bc.shape[0..bc.ndim],
-        bc.a_strides[0..bc.ndim],
-        bc.b_strides[0..bc.ndim],
-        total,
-    ) orelse return -1;
-    const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
-            return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
-        }
-    };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
-    assignResult(res, out);
-    return 0;
+    return runStockBinaryDirect(res, ab, bb, dt, bin_op);
 }
 
 const HostF64BinaryMode = enum {
@@ -12625,9 +13126,15 @@ fn runBinaryOpLogical(comptime op_name: []const u8, res: *mlx_array, a: mlx_arra
     return runBinaryOp(op_name, res, a, b, op, force_float);
 }
 
-pub fn mlx_add(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_add", res, a, b, 0, false, s); }
-pub fn mlx_subtract(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_subtract", res, a, b, 1, false, s); }
-pub fn mlx_multiply(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_multiply", res, a, b, 2, false, s); }
+pub fn mlx_add(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    return runBinaryOpLogical("mlx_add", res, a, b, 0, false, s);
+}
+pub fn mlx_subtract(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    return runBinaryOpLogical("mlx_subtract", res, a, b, 1, false, s);
+}
+pub fn mlx_multiply(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    return runBinaryOpLogical("mlx_multiply", res, a, b, 2, false, s);
+}
 
 /// Stock's outer (ops.cpp): outer product of two 1-D arrays via reshape(a, (M, 1)) * b.
 pub fn mlx_outer(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -12641,18 +13148,42 @@ pub fn mlx_outer(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) cal
     if (mlx_reshape(&a_col, a, &a_shape, 2, s) != 0) return -1;
     return mlx_multiply(res, a_col, b, s);
 }
-pub fn mlx_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_divide", res, a, b, 3, true, s); }
-pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("floor_divide", res, a, b, 4, false); }
-pub fn mlx_maximum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_maximum", res, a, b, 5, false, s); }
-pub fn mlx_minimum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_minimum", res, a, b, 6, false, s); }
-pub fn mlx_logaddexp(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("logaddexp", res, a, b, 7, true); }
-pub fn mlx_power(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_power", res, a, b, 8, false, s); }
-pub fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("remainder", res, a, b, 9, false); }
-pub fn mlx_bitwise_and(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("bitwise_and", res, a, b, 10, false); }
-pub fn mlx_bitwise_xor(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("bitwise_xor", res, a, b, 11, false); }
-pub fn mlx_bitwise_or(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("bitwise_or", res, a, b, 14, false); }
-pub fn mlx_left_shift(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("left_shift", res, a, b, 12, false); }
-pub fn mlx_right_shift(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("right_shift", res, a, b, 13, false); }
+pub fn mlx_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    return runBinaryOpLogical("mlx_divide", res, a, b, 3, true, s);
+}
+pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("floor_divide", res, a, b, 4, false);
+}
+pub fn mlx_maximum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    return runBinaryOpLogical("mlx_maximum", res, a, b, 5, false, s);
+}
+pub fn mlx_minimum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    return runBinaryOpLogical("mlx_minimum", res, a, b, 6, false, s);
+}
+pub fn mlx_logaddexp(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("logaddexp", res, a, b, 7, true);
+}
+pub fn mlx_power(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    return runBinaryOpLogical("mlx_power", res, a, b, 8, false, s);
+}
+pub fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("remainder", res, a, b, 9, false);
+}
+pub fn mlx_bitwise_and(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("bitwise_and", res, a, b, 10, false);
+}
+pub fn mlx_bitwise_xor(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("bitwise_xor", res, a, b, 11, false);
+}
+pub fn mlx_bitwise_or(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("bitwise_or", res, a, b, 14, false);
+}
+pub fn mlx_left_shift(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("left_shift", res, a, b, 12, false);
+}
+pub fn mlx_right_shift(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runBinaryOp("right_shift", res, a, b, 13, false);
+}
 
 fn runCompareOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
     const ab_raw = deviceBoxFromArr(op_name, a) orelse return -1;
@@ -12695,12 +13226,24 @@ fn runCompareOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: 
     return 0;
 }
 
-pub fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp("equal", res, a, b, 0); }
-pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp("greater", res, a, b, 1); }
-pub fn mlx_greater_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp("greater_equal", res, a, b, 2); }
-pub fn mlx_less(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp("less", res, a, b, 3); }
-pub fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp("less_equal", res, a, b, 4); }
-pub fn mlx_not_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp("not_equal", res, a, b, 5); }
+pub fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runCompareOp("equal", res, a, b, 0);
+}
+pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runCompareOp("greater", res, a, b, 1);
+}
+pub fn mlx_greater_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runCompareOp("greater_equal", res, a, b, 2);
+}
+pub fn mlx_less(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runCompareOp("less", res, a, b, 3);
+}
+pub fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runCompareOp("less_equal", res, a, b, 4);
+}
+pub fn mlx_not_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runCompareOp("not_equal", res, a, b, 5);
+}
 
 pub fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("array_equal", a) orelse return -1;
@@ -12754,8 +13297,12 @@ fn runLogicalOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
     return 0;
 }
 
-pub fn mlx_logical_and(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runLogicalOp(res, a, b, 0); }
-pub fn mlx_logical_or(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runLogicalOp(res, a, b, 1); }
+pub fn mlx_logical_and(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runLogicalOp(res, a, b, 0);
+}
+pub fn mlx_logical_or(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    return runLogicalOp(res, a, b, 1);
+}
 
 pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, _: mlx_stream) callconv(.c) c_int {
     const cb_raw = deviceBoxFromArr("where", condition) orelse return -1;
@@ -13765,9 +14312,18 @@ pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_
     if (out_nd > ext.types.MAX_DIMS) return -1;
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var pos: usize = 0;
-    for (0..ax) |i| { out_dims[pos] = tbl.meta().shape[i]; pos += 1; }
-    for (0..id_c.meta().ndim) |i| { out_dims[pos] = id_c.meta().shape[i]; pos += 1; }
-    for (ax + 1..nd) |i| { out_dims[pos] = tbl.meta().shape[i]; pos += 1; }
+    for (0..ax) |i| {
+        out_dims[pos] = tbl.meta().shape[i];
+        pos += 1;
+    }
+    for (0..id_c.meta().ndim) |i| {
+        out_dims[pos] = id_c.meta().shape[i];
+        pos += 1;
+    }
+    for (ax + 1..nd) |i| {
+        out_dims[pos] = tbl.meta().shape[i];
+        pos += 1;
+    }
 
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..out_nd], tbl.meta().dtype) catch return -1;
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
@@ -18441,11 +18997,20 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const st = if (sink_box) |sb| (sb.gpuTensor() catch return failErr("mlx_fast_sdpa: failed to resolve sinks GPU tensor")) else (qb.gpuTensor() catch return failErr("mlx_fast_sdpa: failed to resolve queries GPU tensor"));
     var ins_buf: [5]*ArrayBox = undefined;
     var n_ins: usize = 0;
-    ins_buf[n_ins] = qb; n_ins += 1;
-    ins_buf[n_ins] = kb; n_ins += 1;
-    ins_buf[n_ins] = vb; n_ins += 1;
-    if (mask_box) |m| { ins_buf[n_ins] = m; n_ins += 1; }
-    if (sink_box) |sb| { ins_buf[n_ins] = sb; n_ins += 1; }
+    ins_buf[n_ins] = qb;
+    n_ins += 1;
+    ins_buf[n_ins] = kb;
+    n_ins += 1;
+    ins_buf[n_ins] = vb;
+    n_ins += 1;
+    if (mask_box) |m| {
+        ins_buf[n_ins] = m;
+        n_ins += 1;
+    }
+    if (sink_box) |sb| {
+        ins_buf[n_ins] = sb;
+        n_ins += 1;
+    }
 
     // Match Stock MLX `scaled_dot_product_attention.cpp:1934-1936`: use 2-pass vector attention
     // for masked/sinks BF16 SDPA when `SQ <= 8` and `SK >= 1024` (Max/Ultra) or `HKV < HQ && SK >= 4096`.
@@ -18642,7 +19207,7 @@ pub fn mlx_random_bits(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, dims[0..shape_num], dt) catch return -1;
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
     const out: *ArrayBox = if (total > 0) blk: {
-        const params: QsRandomParams = .{ .total = total, .mode = 0, .dt = @intFromEnum(dt), .flags = 0 };
+        const params: QsRandomParams = .{ .total = total, .mode = 0, .dt = @backingInt(dt), .flags = 0 };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
@@ -18771,7 +19336,7 @@ fn materializeRandomUniform(
     const hi_c = try materializeUniformBoundBox(high, dims, dt, 2, &flags);
     defer hi_c.release();
 
-    const params: QsRandomParams = .{ .total = total, .mode = 1, .dt = @intFromEnum(dt), .flags = flags };
+    const params: QsRandomParams = .{ .total = total, .mode = 1, .dt = @backingInt(dt), .flags = flags };
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, lot: ext.Tensor, hit: ext.Tensor, p: QsRandomParams) ext.Error!void {
             const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
@@ -18834,7 +19399,7 @@ fn materializeRandomNormal(
     const params: QsRandomParams = .{
         .total = total,
         .mode = 2,
-        .dt = @intFromEnum(dt),
+        .dt = @backingInt(dt),
         .flags = if (has_loc) 1 else 0,
         .loc = loc_t,
         .scale = applied_scale_t,
@@ -18928,7 +19493,7 @@ fn normalSamplesF32FromKeyBox(res: *mlx_array, dims: []const i32, kb: *ArrayBox)
     const out_tmp = try ext.Tensor.initContiguous(null, 0, null, dims, .float32);
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return ext.Error.InvalidShape;
     const out: *ArrayBox = if (total > 0) blk: {
-        const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @intFromEnum(ext.DType.float32), .flags = 0, .loc = 0.0, .scale = 1.0 };
+        const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @backingInt(ext.DType.float32), .flags = 0, .loc = 0.0, .scale = 1.0 };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
@@ -19168,7 +19733,7 @@ pub fn mlx_random_randint(
         var flags: u32 = 0;
         if (lo_c.meta().elemCount() == 1) flags |= 1;
         if (hi_c.meta().elemCount() == 1) flags |= 2;
-        const params: QsRandomParams = .{ .total = total, .mode = 3, .dt = @intFromEnum(dt), .flags = flags };
+        const params: QsRandomParams = .{ .total = total, .mode = 3, .dt = @backingInt(dt), .flags = flags };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, lot: ext.Tensor, hit: ext.Tensor, p: QsRandomParams) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
@@ -19617,7 +20182,7 @@ pub fn mlx_fast_metal_kernel_apply(
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
-    const mm_val: c_int = @intFromEnum(desc.math_mode);
+    const mm_val: c_int = @backingInt(desc.math_mode);
     h.update(std.mem.asBytes(&mm_val));
     for (cfg.templates.items) |ta| {
         h.update(ta.name);
@@ -19632,7 +20197,7 @@ pub fn mlx_fast_metal_kernel_apply(
                 h.update(&tag_b);
             },
             .dtype => |dt| {
-                const tag_b = [_]u8{ 3, @intFromEnum(dt) };
+                const tag_b = [_]u8{ 3, @backingInt(dt) };
                 h.update(&tag_b);
             },
         }
@@ -19641,11 +20206,11 @@ pub fn mlx_fast_metal_kernel_apply(
         const is_w = root.op_contract.isWriteInputSlot(write_inputs, i);
         const flags: u8 = (@as(u8, @intFromBool(in_t.ndim == 0)) << 1) |
             @as(u8, @intFromBool(!is_w and in_t.ndim > 0 and in_t.elemCount() < ext.custom_kernel.MAX_CONSTANT_ARRAY_SIZE));
-        const b2 = [_]u8{ @intFromEnum(in_t.dtype), flags };
+        const b2 = [_]u8{ @backingInt(in_t.dtype), flags };
         h.update(&b2);
     }
     for (out_specs[0..n_alloc]) |os| {
-        const b1 = [_]u8{@intFromEnum(os.dt)};
+        const b1 = [_]u8{@backingInt(os.dt)};
         h.update(&b1);
     }
     const spec_key = h.final();
