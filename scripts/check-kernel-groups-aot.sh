@@ -808,32 +808,45 @@ def collect_ir(root):
                 stack.append(callee)
     return "\n".join(out)
 
-# (kernel_name, min_0x7fc0_literals, max_fptrunc_to_bfloat)
+# Per-kernel AIR invariants:
+# - Binary bf16 max/min (ops 5 & 6): native bfloat `fcmp ogt bfloat` AND `fcmp olt bfloat`
+#   present independently (each op checked separately, so reverting either op 5 or op 6 fails)
+#   plus capped `fptrunc ... to bfloat` (only non-max/min arithmetic ops cast from float).
+# - Reduce bf16 max/min & cummax: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
 rules = {
     "qs_elem_unary_binary.qk.hpp": [
-        ("qs_bin_bf16", 3, 4),
-        ("qs_bin_bf16_bcast_v8", 2, 7),
+        ("qs_bin_bf16", {"ogt": 1, "olt": 1, "max_fp": 4}),
+        ("qs_bin_bf16_bcast_v8", {"ogt": 2, "olt": 2, "max_fp": 7}),
     ],
     "qs_elem_reduce_tile.qk.hpp": [
-        ("qs_cum_axis_bf16", 1, 4),
+        ("qs_cum_axis_bf16", {"qnan": 1, "max_fp": 4}),
     ],
     "qs_ops_norm_reduce.qk.hpp": [
-        ("qs_reduce_axis_small_bf16", 2, 1),
-        ("qs_reduce_axis_bf16", 2, 3),
+        ("qs_reduce_axis_small_bf16", {"qnan": 2, "max_fp": 1}),
+        ("qs_reduce_axis_bf16", {"qnan": 2, "max_fp": 3}),
     ],
 }[src]
-for name, min_qnan, max_fp in rules:
+for name, req in rules:
     body = collect_ir(name)
     if body is None:
         sys.exit(f"[kg-aot] FAIL #1190 AIR check: missing @{name} in {src}")
-    qnan_hits = sum(1 for l in body.splitlines() if ("0xR7FC0" in l or "32704" in l))
-    fp_hits = sum(1 for l in body.splitlines() if ("fptrunc" in l and "to bfloat" in l))
-    if qnan_hits < min_qnan or fp_hits > max_fp:
+    lines = body.splitlines()
+    qnan_hits = sum(1 for l in lines if ("0xR7FC0" in l or "32704" in l))
+    ogt_hits = sum(1 for l in lines if "fcmp ogt bfloat" in l)
+    olt_hits = sum(1 for l in lines if "fcmp olt bfloat" in l)
+    fp_hits = sum(1 for l in lines if ("fptrunc" in l and "to bfloat" in l))
+    if ("qnan" in req and qnan_hits < req["qnan"]) or \
+       ("ogt" in req and ogt_hits < req["ogt"]) or \
+       ("olt" in req and olt_hits < req["olt"]) or \
+       fp_hits > req["max_fp"]:
         sys.exit(
-            f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits} (need >={min_qnan}), "
-            f"fptrunc_to_bfloat={fp_hits} (need <={max_fp})"
+            f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits}, "
+            f"ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits}, req={req}"
         )
-    print(f"[kg-aot] verified #1190 bf16 NaN AIR @{name} (0x7FC0_refs={qnan_hits}, fptrunc_to_bfloat={fp_hits})")
+    print(
+        f"[kg-aot] verified #1190 bf16 NaN AIR @{name} "
+        f"(0x7FC0_refs={qnan_hits}, ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits})"
+    )
 PY
                 ;;
         esac
