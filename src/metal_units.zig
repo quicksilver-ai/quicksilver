@@ -17,6 +17,7 @@ const kg_attn_msl = @import("quickgroup_attn_msl");
 const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 const kg_gather_msl = @import("quickgroup_gather_msl");
+const kg_ops_steel_msl = @import("quickgroup_ops_steel_msl");
 
 /// Single-owner math-mode and Metal-std definitions re-exported from `src/backend/math_mode.zig`.
 pub const MetalStd = math_mode.MetalStd;
@@ -77,6 +78,12 @@ pub const UnitId = enum {
     kg_gather_quantized_nax,
     kg_gather_quantized_qmm,
     kg_gather_quantized_qmm_nax,
+    kg_gather_quantized_qmm_f32,
+    kg_gather_quantized_qmv_f32,
+    kg_gather_quantized_qmm_f32_nax,
+    kg_ops_steel_gemm_f32,
+    kg_ops_steel_gemm_f32_nax,
+    kg_ops_steel_gemm_splitk_f32_nax,
 };
 
 pub const Unit = struct {
@@ -450,6 +457,48 @@ pub const static_units = [_]Unit{
         .id = .kg_gather_quantized_qmm_nax,
         .name = "qs_mlx_quantized_qmm_nax.metal",
         .source = kg_gather_msl.qs_mlx_quantized_qmm_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_gather_quantized_qmm_f32,
+        .name = "qs_mlx_quantized_qmm_f32.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_qmm_f32,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized_qmv_f32,
+        .name = "qs_mlx_quantized_qmv_f32.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_qmv_f32,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized_qmm_f32_nax,
+        .name = "qs_mlx_quantized_qmm_f32_nax.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_qmm_f32_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_f32,
+        .name = "qs_mlx_steel_gemm_f32.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_f32,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_f32_nax,
+        .name = "qs_mlx_steel_gemm_f32_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_f32_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_splitk_f32_nax,
+        .name = "qs_mlx_steel_gemm_splitk_f32_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_splitk_f32_nax,
         .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
     },

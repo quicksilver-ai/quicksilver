@@ -28,5 +28,6 @@ scripts/ci/run-test scripts/test-qpk-boundary.sh "$qpk"
 scripts/ci/run-test scripts/test-qpk-optional-read-class.sh "$qpk"
 scripts/ci/run-test scripts/test-package-qpk.sh
 scripts/ci/run-test scripts/test-qpk-unknown-device-prompt.py "$qpk"
+scripts/ci/run-test scripts/test-qpk-build-prompt.py "$qpk"
 scripts/ci/run-test scripts/test-qpk-sources.py
 python3 packages/quickpack/src/gc_test.py "$qpk"

@@ -914,12 +914,25 @@ fn rmsNormRoute(dev: Device, x: Tensor, order: MathOrder) Error!RmsNormRoute {
 /// block/looped reduction kernels (`local_sums[32]`, `local_max[32]`, `local_normalizer[32]`).
 pub const MLX_LOCAL_REDUCE_MAX_THREADS: u32 = 32 * 32;
 
+/// Fixed threadgroup size (`BN = 32` simdgroups × `32` lanes) required by MLX-order SDPA kernels.
+pub const SDPA_MLX_THREADS: u32 = 32 * 32;
+
+/// Single owner for fixed-threadgroup MLX-order launches (e.g. `BN = 32` SDPA kernels that cannot
+/// clamp below `required` without dropping K/V blocks): fails closed with `ThreadgroupSizeExceeded`
+/// if the pipeline's hardware limit is below `required`.
+pub fn mlxRequiredThreadgroupThreads(pso: Pipeline, required: u32) Error!u32 {
+    if (required == 0 or required > pso.maxTotalThreadsPerThreadgroup()) {
+        return Error.ThreadgroupSizeExceeded;
+    }
+    return required;
+}
+
 /// Single owner of MLX-order 1-D threadgroup sizing (`N_READS`-element-per-thread block vs looped
 /// kernels, matching Stock MLX `normalization.cpp`, `softmax.cpp`, and `logsumexp.cpp`).
-/// Rounds to SIMD groups, never exceeds `pso.maxTotalThreadsPerThreadgroup()`, and never exceeds
+/// Rounds to SIMD groups, never exceeds `pso_max_threads`, and never exceeds
 /// `kernel_array_max_threads` so a larger PSO maximum cannot overrun fixed threadgroup arrays.
-pub fn mlxThreadgroupThreads(
-    pso: Pipeline,
+pub fn mlxThreadgroupThreadsWithMax(
+    pso_max_threads: u32,
     axis_len: u32,
     n_reads: u32,
     looped_limit: u32,
@@ -928,12 +941,31 @@ pub fn mlxThreadgroupThreads(
 ) u32 {
     const sw: u32 = @max(simd_width, 1);
     const array_cap: u32 = @max((kernel_array_max_threads / sw) * sw, sw);
-    const pso_cap: u32 = @max((pso.maxTotalThreadsPerThreadgroup() / sw) * sw, sw);
+    const pso_cap: u32 = @max((pso_max_threads / sw) * sw, sw);
     const cap: u32 = @min(pso_cap, array_cap);
     if (axis_len > looped_limit) return cap;
     const needed = ceilDiv(axis_len, @max(n_reads, 1));
     const simd_rounded = @max(ceilDiv(needed, sw) * sw, sw);
     return @min(simd_rounded, cap);
+}
+
+/// Pipeline-bound convenience wrapper over `mlxThreadgroupThreadsWithMax`.
+pub fn mlxThreadgroupThreads(
+    pso: Pipeline,
+    axis_len: u32,
+    n_reads: u32,
+    looped_limit: u32,
+    simd_width: u32,
+    kernel_array_max_threads: u32,
+) u32 {
+    return mlxThreadgroupThreadsWithMax(
+        pso.maxTotalThreadsPerThreadgroup(),
+        axis_len,
+        n_reads,
+        looped_limit,
+        simd_width,
+        kernel_array_max_threads,
+    );
 }
 
 fn dispatchRmsNormMetal(
@@ -1071,6 +1103,14 @@ pub const BF16_GEMV_WIDE_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
     "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
     "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
+};
+
+const F32_GEMV_WIDE_KERNELS = [_][:0]const u8{
+    "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
+    "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
 };
 
 pub const BF16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
@@ -1279,8 +1319,15 @@ fn bf16DotProductMlxWithCaller(
     }
 }
 
-/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1413-1468`) eligibility predicate for BF16 NT matmuls.
-pub fn canUseBf16GemvWideMlx(
+/// Vectors one register tile holds in stock's `gemv_wide_config`: 5 for bf16, 4 for f32.
+fn gemvWideTileCap(dtype: types.DType) u32 {
+    return if (dtype == .float32) 4 else 5;
+}
+
+/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1472-1533`) eligibility predicate for bf16 and f32 NT matmuls,
+/// without its GPU generation check.
+pub fn canUseGemvWideMlx(
+    dtype: types.DType,
     M: u32,
     N: u32,
     K: u32,
@@ -1291,24 +1338,26 @@ pub fn canUseBf16GemvWideMlx(
     a_batch_stride: i64,
     b_batch_stride: i64,
 ) bool {
-    if (M < 2 or M > 15 or N <= 1 or K == 0 or (K % 4) != 0) return false;
-    if ((a_byte_offset & 7) != 0 or (b_byte_offset & 7) != 0) return false;
+    if (dtype != .bfloat16 and dtype != .float32) return false;
+    if (M < 2 or M > 3 * gemvWideTileCap(dtype) or N <= 1 or K == 0 or (K % 4) != 0) return false;
+    const vec4_bytes = 4 * dtype.byteSize();
+    if (a_byte_offset % vec4_bytes != 0 or b_byte_offset % vec4_bytes != 0) return false;
     if ((a_ld & 3) != 0 or (b_ld & 3) != 0) return false;
     if (@rem(a_batch_stride, 4) != 0 or @rem(b_batch_stride, 4) != 0) return false;
     return true;
 }
 
-pub const Bf16GemvWideArg = enum(u8) {
+pub const GemvWideArg = enum(u8) {
     a = 0,
     b = 1,
     out = 2,
 };
 
-pub const Bf16GemvWideRoute = enum(u8) {
+pub const GemvWideRoute = enum(u8) {
     metal = 0,
 };
 
-pub const Bf16GemvWideScalars = struct {
+pub const GemvWideScalars = struct {
     batch: u32,
     M: u32,
     N: u32,
@@ -1320,7 +1369,7 @@ pub const Bf16GemvWideScalars = struct {
     out_batch_stride: i64,
 };
 
-pub const Bf16GemvWideDims = struct {
+pub const GemvWideDims = struct {
     batch: u32,
     M: u32,
     N: u32,
@@ -1329,10 +1378,10 @@ pub const Bf16GemvWideDims = struct {
     b_ld: u32,
 };
 
-fn bf16GemvWideBatchedMlxDims(
-    facts: *const op_contract.Facts(Bf16GemvWideArg),
-    s: Bf16GemvWideScalars,
-) op_contract.Error!op_contract.Need(Bf16GemvWideArg, Bf16GemvWideDims) {
+fn gemvWideBatchedMlxDims(
+    facts: *const op_contract.Facts(GemvWideArg),
+    s: GemvWideScalars,
+) op_contract.Error!op_contract.Need(GemvWideArg, GemvWideDims) {
     const af = facts.get(.a) orelse return error.InvalidShape;
     const bf = facts.get(.b) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
@@ -1343,7 +1392,8 @@ fn bf16GemvWideBatchedMlxDims(
             .elems = .init(.{ .a = 0, .b = 0, .out = 0 }),
         };
     }
-    if (!canUseBf16GemvWideMlx(
+    if (!canUseGemvWideMlx(
+        af.dtype,
         s.M,
         s.N,
         s.K,
@@ -1380,18 +1430,18 @@ fn bf16GemvWideBatchedMlxDims(
     };
 }
 
-pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
-    Bf16GemvWideArg,
-    Bf16GemvWideRoute,
-    Bf16GemvWideScalars,
-    Bf16GemvWideDims,
+pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
+    GemvWideArg,
+    GemvWideRoute,
+    GemvWideScalars,
+    GemvWideDims,
 ) = .{
     .args = .init(.{
         .a = .{
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
             .dtype_as = null,
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
@@ -1401,8 +1451,8 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1411,27 +1461,27 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
         },
     }),
     .kernels = .init(.{
-        .metal = &BF16_GEMV_WIDE_KERNELS,
+        .metal = &(BF16_GEMV_WIDE_KERNELS ++ F32_GEMV_WIDE_KERNELS),
     }),
-    .dims = bf16GemvWideBatchedMlxDims,
+    .dims = gemvWideBatchedMlxDims,
 };
 
-fn bf16GemvWideBatchedMlxRoute(dev: Device) Error!Bf16GemvWideRoute {
+fn gemvWideBatchedMlxRoute(dev: Device) Error!GemvWideRoute {
     return switch (dev.vt.kind) {
         .metal => .metal,
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
 }
 
-fn dispatchBf16GemvWideBatchedMlxMetal(
+fn dispatchGemvWideBatchedMlxMetal(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1441,27 +1491,35 @@ fn dispatchBf16GemvWideBatchedMlxMetal(
     a_batch_stride: i64,
     b_batch_stride: i64,
     out_batch_stride: i64,
-    v: op_contract.Validated(Bf16GemvWideRoute, Bf16GemvWideDims),
+    v: op_contract.Validated(GemvWideRoute, GemvWideDims),
     caller: MathCaller,
 ) Error!void {
     if (v.dims.batch == 0) return;
     const M = v.dims.M;
     const N = v.dims.N;
     const K = v.dims.K;
-    const passes: u32 = ceilDiv(M, 5);
+    const f32_in = a.dtype == .float32;
+    const passes: u32 = ceilDiv(M, gemvWideTileCap(a.dtype));
     const vecs_per_tg: u32 = ceilDiv(M, passes);
     const vocab_wide = N >= 65536;
     const full_simd = (passes == 1) or (N <= 64);
     const k_lanes: u32 = if (full_simd) 32 else 16;
     const grid_x: u32 = if (vocab_wide) 1 else passes;
 
-    const fn_name: [:0]const u8 = if (k_lanes == 32) switch (vecs_per_tg) {
+    // `k_lanes == 16` requires two passes or more, where `ceilDiv(M, passes) >= 3` always.
+    const fn_name: [:0]const u8 = if (f32_in) (if (k_lanes == 32) switch (vecs_per_tg) {
+        2 => "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
+        3 => "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
+        else => "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
+    } else switch (vecs_per_tg) {
+        3 => "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
+        else => "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
+    }) else if (k_lanes == 32) switch (vecs_per_tg) {
         2 => "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
     } else switch (vecs_per_tg) {
-        // `k_lanes == 16` requires `passes >= 2` (`M >= 6`), where `ceilDiv(M, passes) >= 3` always.
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
@@ -1487,9 +1545,9 @@ fn dispatchBf16GemvWideBatchedMlxMetal(
     try enc.launchThreadgroups(ticket, .{ grid_x, ceilDiv(N, 4), v.dims.batch }, .{ 32, k_lanes / 8, 1 });
 }
 
-/// Exact Stock MLX 0.33.0 BF16 `gemv_wide` (`matmul.cpp:1470-1559`, `gemv.h:782-965`)
-/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15, N > 1, K % 4 == 0`).
-pub fn bf16GemvWideBatchedMlx(
+/// Exact Stock MLX 0.33.0 `gemv_wide` for bf16 and f32 (`matmul.cpp:1535-1625`, `gemv.h:782-965`)
+/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15` for bf16 and 12 for f32, `N > 1, K % 4 == 0`).
+pub fn gemvWideBatchedMlx(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1506,10 +1564,10 @@ pub fn bf16GemvWideBatchedMlx(
     b_batch_stride: i64,
     out_batch_stride: i64,
 ) Error!void {
-    return bf16GemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .native);
+    return gemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .native);
 }
 
-fn bf16GemvWideBatchedMlxWithCaller(
+fn gemvWideBatchedMlxWithCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1527,13 +1585,13 @@ fn bf16GemvWideBatchedMlxWithCaller(
     out_batch_stride: i64,
     caller: MathCaller,
 ) Error!void {
-    const r = try bf16GemvWideBatchedMlxRoute(dev);
-    const facts: op_contract.Facts(Bf16GemvWideArg) = .init(.{
+    const r = try gemvWideBatchedMlxRoute(dev);
+    const facts: op_contract.Facts(GemvWideArg) = .init(.{
         .a = a.facts(),
         .b = b.facts(),
         .out = out.facts(),
     });
-    const scalars: Bf16GemvWideScalars = .{
+    const scalars: GemvWideScalars = .{
         .batch = batch,
         .M = M,
         .N = N,
@@ -1544,9 +1602,9 @@ fn bf16GemvWideBatchedMlxWithCaller(
         .b_batch_stride = b_batch_stride,
         .out_batch_stride = out_batch_stride,
     };
-    const v = try op_contract.validate(&bf16_gemv_wide_batched_mlx_contract, r, &facts, scalars);
+    const v = try op_contract.validate(&gemv_wide_batched_mlx_contract, r, &facts, scalars);
     switch (v.route) {
-        .metal => try dispatchBf16GemvWideBatchedMlxMetal(
+        .metal => try dispatchGemvWideBatchedMlxMetal(
             dev,
             cache,
             enc,
@@ -2054,7 +2112,7 @@ fn bf16GemmNtRoute(
     if (is_mlx) {
         if (M == 1 and N == 1) return .mlx_dot;
         if (M >= 2 and M <= 15 and N > 1 and
-            canUseBf16GemvWideMlx(M, N, K, op_contract.byteOffset(x.facts()), op_contract.byteOffset(w_nk.facts()), K, K, 0, 0))
+            canUseGemvWideMlx(.bfloat16, M, N, K, op_contract.byteOffset(x.facts()), op_contract.byteOffset(w_nk.facts()), K, K, 0, 0))
         {
             return .mlx_gemv_wide;
         }
@@ -2163,7 +2221,7 @@ fn bf16GemmNtWithCaller(
     const v = try op_contract.validate(&bf16_gemm_nt_contract, r, &facts, {});
     switch (v.route) {
         .mlx_dot => try bf16DotProductMlxWithCaller(dev, cache, enc, x, w_nk, y, v.dims.K, caller),
-        .mlx_gemv_wide => try bf16GemvWideBatchedMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.M, v.dims.N, v.dims.K, v.dims.K, v.dims.K, 0, 0, 0, caller),
+        .mlx_gemv_wide => try gemvWideBatchedMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.M, v.dims.N, v.dims.K, v.dims.K, v.dims.K, 0, 0, 0, caller),
         .mlx_gemv_n1 => try bf16GemvMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false, caller),
         .mlx_gemv_m1 => try bf16GemvMlxWithCaller(dev, cache, enc, w_nk, x, y, 1, v.dims.K, v.dims.N, v.dims.K, 0, 0, 0, false, caller),
         .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNaxWithCaller(dev, cache, enc, x, w_nk, y, null, true, order, caller),
@@ -5480,7 +5538,8 @@ fn dispatchDenseSdpaKernel(
     try enc.setTensorReadOnly(v, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x, 1, 1 });
 }
 
 fn dispatchDenseSdpaMetal(
@@ -5751,7 +5810,8 @@ fn dispatchDenseSdpa2PassMetal(
     try enc.setTensorReadOnly(partial_l, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x2 = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x2, 1, 1 });
 }
 
 /// Exact MathOrder.mlx 2-pass GQA SDPA (`qs_dense_sdpa_mlx_2pass_1_bf16` + `qs_dense_sdpa_mlx_2pass_2_bf16`),
@@ -7210,6 +7270,9 @@ pub const StockMlxReducePlan = struct {
     }
 
     pub fn pass2Params(self: StockMlxReducePlan, orig_reduce_len: u32, op: ReduceOp) QsMlxReduceParams {
+        const stride: u32 = self.tg2 * 4;
+        const p2_blocks: u32 = if (stride > 0) self.outer_blocks / stride else 0;
+        const p2_extra: u32 = self.outer_blocks - p2_blocks * stride;
         return .{
             .outer = 1,
             .reduce_len = self.outer_blocks,
@@ -7218,8 +7281,8 @@ pub const StockMlxReducePlan = struct {
             .plan_kind = @intFromEnum(StockMlxReduceKind.all_1pass),
             .outer_blocks = 1,
             .chunk_len = orig_reduce_len,
-            .blocks = 1,
-            .extra = 0,
+            .blocks = p2_blocks,
+            .extra = p2_extra,
             .tg2 = 0,
         };
     }
@@ -7242,10 +7305,11 @@ pub const StockMlxReducePlan = struct {
 
 /// Single owner of Stock MLX 0.33.0 reduction dispatch (`mlx/backend/metal/reduce.cpp`):
 /// computes the exact reduction kernel kind, threadgroup width (`tg_x`), outer block split,
-/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans.
+/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans,
+/// bounded by `pso_max_threads` for scalable 1D/row plans.
 /// Both `reduceAxisRoute` and `dispatchReduceAxisMetal` query this owner; the Metal kernels
 /// consume the plan verbatim and never re-decide Stock MLX thresholds.
-pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+pub fn stockMlxReducePlanWithLimit(dims: ReduceAxisDims, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
     const r = dims.reduce_len;
     if (r == 1) {
         return .{
@@ -7285,7 +7349,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         if (r > 256 and (out_size / 32) < 1024) {
             return .{
                 .kind = .col_2pass,
-                .tg_x = 1024,
+                .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
                 .outer_blocks = 32,
                 .chunk_len = r,
                 .blocks = 0,
@@ -7295,7 +7359,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         return .{
             .kind = .col_looped,
-            .tg_x = 1024,
+            .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
             .outer_blocks = 1,
             .chunk_len = r,
             .blocks = 0,
@@ -7306,8 +7370,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
 
     if (dims.all_reduce) {
         if (r <= 4096) {
-            const reads = ceilDiv(r, 4);
-            const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+            const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             const stride: u32 = tg_x * 4;
             const blocks: u32 = r / stride;
             return .{
@@ -7322,10 +7385,10 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         const n_rows: u32 = if (@as(u64, r) * @as(u64, elem_bytes) <= (@as(u64, 1) << 26)) 128 else 4096;
         const row_size = ceilDiv(r, n_rows);
-        const reads = ceilDiv(row_size, 4);
-        const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+        const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, row_size, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         const stride: u32 = tg_x * 4;
         const blocks: u32 = row_size / stride;
+        const tg2: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, n_rows, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         return .{
             .kind = .all_2pass,
             .tg_x = tg_x,
@@ -7333,7 +7396,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
             .chunk_len = row_size,
             .blocks = blocks,
             .extra = row_size - blocks * stride,
-            .tg2 = if (n_rows == 128) 32 else 1024,
+            .tg2 = tg2,
         };
     }
 
@@ -7352,11 +7415,9 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
     const tg_x: u32 = if (r <= 512)
         32
     else if (r <= 1024)
-        128
-    else blk: {
-        const reads = ceilDiv(r, 4);
-        break :blk @min(@as(u32, 1024), ceilDiv(reads, 32) * 32);
-    };
+        mlxThreadgroupThreadsWithMax(pso_max_threads, 512, 4, std.math.maxInt(u32), 32, 128)
+    else
+        mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
     const stride: u32 = tg_x * 4;
     const blocks: u32 = r / stride;
     return .{
@@ -7368,6 +7429,11 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         .extra = r - blocks * stride,
         .tg2 = 0,
     };
+}
+
+/// Route-level and test wrapper for `stockMlxReducePlanWithLimit` at the default 1024-thread cap.
+pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+    return stockMlxReducePlanWithLimit(dims, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
 }
 
 fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: ReduceOp, order: MathOrder) Error!ReduceAxisRoute {
@@ -7450,18 +7516,19 @@ fn dispatchReduceAxisMetal(
         },
         .mlx_col_bf16, .mlx_col_f32 => {
             const is_bf16 = v.route == .mlx_col_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_col_bf16" else "qs_reduce_axis_mlx_col_f32";
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .col_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const p1 = plan.toParams(v.dims, .sum);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(sc, 1);
                 try enc.setValue(QsMlxReduceParams, &p1, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
                 if (enc.recorder == null) enc.memoryBarrierBuffers();
 
                 const p2 = plan.colPass2Params(v.dims, op);
@@ -7469,15 +7536,16 @@ fn dispatchReduceAxisMetal(
                 try enc.setTensorReadOnly(sc, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &p2, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const mlx_params = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else {
                 const mlx_params = plan.toParams(v.dims, op);
                 try enc.bindPipeline(ticket, pso);
@@ -7489,9 +7557,9 @@ fn dispatchReduceAxisMetal(
         },
         .mlx_row_bf16, .mlx_row_f32 => {
             const is_bf16 = v.route == .mlx_row_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .all_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
                 const p1 = plan.toParams(v.dims, .sum);
@@ -7518,8 +7586,8 @@ fn dispatchReduceAxisMetal(
             }
         },
         .bool_row => {
-            const plan = stockMlxReducePlan(v.dims, 1);
             const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_row", caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .all_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
                 const p1 = plan.toParams(v.dims, op);
@@ -7547,17 +7615,18 @@ fn dispatchReduceAxisMetal(
             }
         },
         .bool_col => {
-            const plan = stockMlxReducePlan(v.dims, 1);
             const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_col", caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .col_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const p1 = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(sc, 1);
                 try enc.setValue(QsMlxReduceParams, &p1, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
                 if (enc.recorder == null) enc.memoryBarrierBuffers();
 
                 const p2 = plan.colPass2Params(v.dims, op);
@@ -7565,15 +7634,16 @@ fn dispatchReduceAxisMetal(
                 try enc.setTensorReadOnly(sc, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &p2, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const mlx_params = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_longcolumn) {
                 const mlx_params = plan.toParams(v.dims, op);
                 try enc.bindPipeline(ticket, pso);
@@ -7749,13 +7819,17 @@ fn argmaxUseTwoPass(dims: ArgmaxAxisDims) bool {
     return dims.inner == 1 and dims.outer > 0 and dims.outer <= 16 and dims.reduce_len > 4096;
 }
 
-fn argmaxPlan(reduce_len: u32, elem_bytes: u32) StockMlxReducePlan {
-    return stockMlxReducePlan(.{
+fn argmaxPlanWithLimit(reduce_len: u32, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
+    return stockMlxReducePlanWithLimit(.{
         .outer = 1,
         .reduce_len = reduce_len,
         .inner = 1,
         .all_reduce = true,
-    }, elem_bytes);
+    }, elem_bytes, pso_max_threads);
+}
+
+fn argmaxPlan(reduce_len: u32, elem_bytes: u32) StockMlxReducePlan {
+    return argmaxPlanWithLimit(reduce_len, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
 }
 
 fn argmaxAxisDims(
@@ -7964,7 +8038,6 @@ fn argmaxAxisWithScratchWithCaller(
     switch (v.route) {
         .two_pass_bf16, .two_pass_f32, .two_pass_i32 => {
             const sc = scratch_opt orelse return Error.InvalidShape;
-            const plan = argmaxPlan(v.dims.reduce_len, reduceElemBytes(src.dtype));
             const p1_name: [:0]const u8 = switch (v.route) {
                 .two_pass_bf16 => "qs_argmax_axis_p1_bf16",
                 .two_pass_f32 => "qs_argmax_axis_p1_f32",
@@ -7974,6 +8047,8 @@ fn argmaxAxisWithScratchWithCaller(
             const p2_name: [:0]const u8 = if (v.route == .two_pass_i32) "qs_argmax_axis_p2_i32" else "qs_argmax_axis_p2_f32";
             const pso1 = try getGroupOpsNormReducePso(dev, cache, p1_name, caller);
             const pso2 = try getGroupOpsNormReducePso(dev, cache, p2_name, caller);
+            const plan = argmaxPlanWithLimit(v.dims.reduce_len, reduceElemBytes(src.dtype), pso1.maxTotalThreadsPerThreadgroup());
+            const tg2 = mlxThreadgroupThreads(pso2, plan.outer_blocks, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             const ap: QsArgmaxParams = .{
                 .outer = v.dims.outer,
                 .reduce_len = v.dims.reduce_len,
@@ -7994,7 +8069,7 @@ fn argmaxAxisWithScratchWithCaller(
             try enc.setTensorReadOnly(sc, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsArgmaxParams, &ap, 2);
-            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ plan.tg2, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ tg2, 1, 1 });
         },
         .one_pass_bf16, .one_pass_f32, .one_pass_i32 => {
             const fn_name: [:0]const u8 = switch (v.route) {
@@ -8004,10 +8079,10 @@ fn argmaxAxisWithScratchWithCaller(
                 else => unreachable,
             };
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
-            const tg_x: u32 = if (v.dims.inner == 1) blk: {
-                const reads = ceilDiv(v.dims.reduce_len, 4);
-                break :blk @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
-            } else 256;
+            const tg_x: u32 = if (v.dims.inner == 1)
+                mlxThreadgroupThreads(pso, v.dims.reduce_len, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS)
+            else
+                256;
             const stride: u32 = tg_x * 4;
             const blocks: u32 = if (v.dims.inner == 1) v.dims.reduce_len / stride else 0;
             const extra: u32 = if (v.dims.inner == 1) v.dims.reduce_len - blocks * stride else v.dims.reduce_len;
@@ -8158,12 +8233,14 @@ fn reduceRowLooped3dWithCaller(
     });
     const v = try op_contract.validate(&reduce_row_looped_3d_contract, r, &facts, {});
     const is_bf16 = v.route == .bf16;
-    const plan = stockMlxReducePlan(.{
+    const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    const plan = stockMlxReducePlanWithLimit(.{
         .outer = v.dims.kept,
         .reduce_len = v.dims.row_len,
         .inner = 1,
         .all_reduce = false,
-    }, if (is_bf16) 2 else 4);
+    }, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
     const mlx_params: QsMlxReduceParams = .{
         .outer = v.dims.kept,
         .reduce_len = v.dims.row_len,
@@ -8176,8 +8253,6 @@ fn reduceRowLooped3dWithCaller(
         .extra = plan.extra,
         .tg2 = 0,
     };
-    const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
-    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -8503,11 +8578,15 @@ fn dispatchSoftmaxAxisMetal(
                 if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
                 caller,
             );
+            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+            var mlx_params = params;
+            // Force looped path whenever one N_READS=4 block pass cannot cover reduce_len
+            // (matches the kernel's `p.op == 0u && R <= 4u * lsize` guard).
+            mlx_params.op = if (v.dims.reduce_len > tg_x * 4) 1 else 0;
             try enc.bindPipeline(ticket, pso_mlx);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
-            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+            try enc.setValue(QsReduceParams, &mlx_params, 2);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {
@@ -9488,7 +9567,7 @@ pub const mlx_abi = struct {
     ) Error!void {
         return bf16DotProductMlxWithCaller(dev, cache, enc, a, b, out, K, .mlx_abi);
     }
-    pub fn bf16GemvWideBatchedMlx(
+    pub fn gemvWideBatchedMlx(
         dev: Device,
         cache: *PipelineCache,
         enc: *Encoder,
@@ -9505,7 +9584,7 @@ pub const mlx_abi = struct {
         b_batch_stride: i64,
         out_batch_stride: i64,
     ) Error!void {
-        return bf16GemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .mlx_abi);
+        return gemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .mlx_abi);
     }
     pub fn bf16GemvMlx(
         dev: Device,

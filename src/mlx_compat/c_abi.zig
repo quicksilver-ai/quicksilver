@@ -116,9 +116,9 @@ fn implBackendName(kind_u: u8) AbiError![*:0]const u8 {
 }
 
 fn implShutdown() AbiError!c_int {
-    // T01 unified shutdown sequence under `g_mu`: registry CAS (`Busy` leaves everything
-    // untouched) -> Runtime stream/handler quiesce -> plugin `deinit_fn` content teardown ->
-    // Runtime destroy, so no in-flight GPU CB can read plugin userdata freed by `deinit_fn`.
+    // T01 unified shutdown sequence under `RuntimeOwner`: registry CAS (`Busy` leaves everything
+    // untouched) -> drain active RuntimeLease readers -> Runtime stream/handler quiesce -> plugin
+    // `deinit_fn` content teardown -> Runtime destroy.
     mlx.shutdownWithGlobalRegistry() catch |err| {
         Err.setFmtIfEmpty("qs_ext_shutdown: {s}", .{@errorName(err)});
         return error.Failed;
@@ -153,15 +153,11 @@ fn implArenaCreate(capacity_bytes: usize) AbiError!*anyopaque {
         Err.set("qs_ext_arena_create: capacity_bytes must be > 0");
         return error.InvalidArg;
     }
-    const ctx = mlx.getContext() catch |err| {
-        Err.setFmtIfEmpty("qs_ext_arena_create: {s}", .{@errorName(err)});
-        return error.Failed;
-    };
     const a = std.heap.c_allocator.create(ext.Arena) catch {
         Err.set("qs_ext_arena_create: out of memory");
         return error.OutOfMemory;
     };
-    a.* = ctx.createArena(capacity_bytes) catch |err| {
+    a.* = mlx.createArenaInActiveContext(capacity_bytes) catch |err| {
         std.heap.c_allocator.destroy(a);
         Err.setFmtIfEmpty("qs_ext_arena_create: {s}", .{@errorName(err)});
         return error.Failed;

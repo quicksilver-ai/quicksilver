@@ -61,6 +61,7 @@ pub const Phase = enum(u8) {
 
 const HandlerPayload = struct {
     hold_ctx: *HoldContext,
+    vt: ?*const hal.VTable = null,
     user_fn: ?hal.CmdCompletedFn,
     user_ctx: ?*anyopaque,
     holds: HoldList,
@@ -273,8 +274,19 @@ fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c)
     const r = payload.ready.swap(0, .acq_rel);
     if (r != 1) @panic("quicksilver: completion trampoline fired before payload ready or twice");
     const hc = payload.hold_ctx;
+    const vt = payload.vt;
     const user_fn = payload.user_fn;
     const user_ctx = payload.user_ctx;
+    if (status != 0) {
+        if (vt) |v| {
+            const detail = v.lastError();
+            if (detail.len > 0) {
+                std.log.warn("quicksilver: command buffer completion failed (status={d}): {s}", .{ status, detail });
+            } else {
+                std.log.warn("quicksilver: command buffer completion failed (status={d})", .{status});
+            }
+        }
+    }
 
     runCompletionSequence(&payload.holds, hc, user_fn, user_ctx, status, payload);
 
@@ -805,6 +817,7 @@ pub const CommandBuffer = struct {
         if (need_cap_wait) hc.retain();
         defer if (need_cap_wait) hc.unref();
 
+        payload.vt = self.vt;
         payload.ready.store(1, .release);
         const host_id = g_payload_pool.registerId(payload) catch |e| {
             self.abortFailedCommit(raw, payload, hc, null);
@@ -903,7 +916,7 @@ pub const Encoder = struct {
     raw: ?*anyopaque,
     handle: Handle = Handle.invalid,
     enc_handle: Handle = Handle.invalid,
-    current_max_tg: u32 = types.DEFAULT_MAX_THREADGROUP_THREADS,
+    current_max_tg: u32 = 0,
     dispatch_count: u32 = 0,
     // Per-encoder caches (always fresh on `beginCompute*`; never carried across encoders).
     last_pso_raw: ?*anyopaque = null,
@@ -1013,6 +1026,7 @@ pub const Encoder = struct {
 
     pub fn invalidateCachedState(self: *Encoder) void {
         self.last_pso_raw = null;
+        self.current_max_tg = 0;
         self.bound_kernel_id = 0;
         self.bound_written_slots = null;
         self.bound_inline_mask = 0;
@@ -1554,6 +1568,8 @@ pub const Encoder = struct {
         try self.verifyLive(true);
         try self.checkCustomKernelDispatchAllowed();
         if (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0) return Error.InvalidShape;
+        const req_tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
+        if (req_tg_total == 0 or req_tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
         const cx = @min(tg_threads[0], grid_threads[0]);
         const cy = @min(tg_threads[1], grid_threads[1]);
         const cz = @min(tg_threads[2], grid_threads[2]);
@@ -1578,6 +1594,7 @@ pub const Encoder = struct {
     }
 
     pub fn end(self: *Encoder) void {
+        self.current_max_tg = 0;
         self.bound_kernel_id = 0;
         self.bound_written_slots = null;
         self.bound_inline_mask = 0;

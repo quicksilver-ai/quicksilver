@@ -125,7 +125,8 @@ kernels:
         lock = work / "quickpack.lock"
         pkg = work / ".quickpack/kernels/fixture"
         target = ("--endpoint", "cpu")
-        run("default-deny", "qpk", "install", *target)
+        run("unapproved-non-tty-deny", "qpk", "install", *target, reject=True)
+        run("default-deny", "qpk", "install", *target, "--no-build")
         first = snapshot("first", "first\n", False)
         (work / ".quickpack").rename(work / "cold-backup")
         miss = "".join(run("offline-miss", "qpk", "install", *target, "--offline", reject=True))
