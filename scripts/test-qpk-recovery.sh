@@ -253,6 +253,7 @@ def p08_add_and_remove_manifest_after_commit(root):
     all_crashes = (
         "crash:locked", "crash:staged", "crash:draft", "crash:pending",
         "crash:exchanged", "crash:published", "crash:before-manifest",
+        "enospc:manifest-write",
     )
     for point in all_crashes:
         seed(root, f"p08-add-{point.replace(':', '-')}")
@@ -262,7 +263,7 @@ def p08_add_and_remove_manifest_after_commit(root):
         run(("add", "path:upstream2", "--name", "extra"), point)
         require(manifest_file.read_bytes() == before_yaml,
                 f"qpk add mutated quickpack.yaml on {point}")
-        if point in ("crash:published", "crash:before-manifest"):
+        if point in ("crash:published", "crash:before-manifest", "enospc:manifest-write"):
             # Lock committed with extra, manifest still lacks it: --frozen refuses, install repairs.
             proc = start(("install", "--frozen"))
             out, _ = proc.communicate(timeout=30)
@@ -910,13 +911,59 @@ def t7_publication_class(root):
     print("PASS T10-rollback-restored-pin-and-manifest-warning", flush=True)
 
 
+def t15_enospc_gc_and_clean(root):
+    # Create 3 generations so the oldest slot is unreachable by `.qpk-previous` chain
+    # (live -> gen2 -> gen1? Actually rollback chain keeps ancestors; create a branch via
+    # rollback + new install so gen2 becomes unreachable and eligible for `qpk gc`).
+    seed(root, "t15-enospc-gc-clean")
+    patch.write_text("gen1\n")
+    run(install)
+    patch.write_text("gen2\n")
+    run(install)
+    # Roll back to gen1 and install gen3 so gen2 is now an unreachable history slot.
+    run(rollback)
+    patch.write_text("gen3\n")
+    run(install)
+    snap_before_gc = live()
+    hist_dir = Path(".qpk-history")
+    slots_before = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
+    require(len(slots_before) >= 2, f"expected >=2 history slots before gc, got {slots_before}")
+
+    # 1. ENOSPC during `qpk gc` delete preserves live store, history, and passes `qpk verify`.
+    run(("gc",), "enospc:gc-delete")
+    consistent(snap_before_gc)
+    slots_after_fail = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
+    require(slots_after_fail == slots_before,
+            f"enospc:gc-delete altered history slots: {slots_before} -> {slots_after_fail}")
+    run(("verify",))
+
+    # Re-running `qpk gc` cleanly succeeds and removes the unreachable slot.
+    run(("gc",))
+    consistent(snap_before_gc)
+    slots_after_gc = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
+    require(len(slots_after_gc) < len(slots_before),
+            f"clean qpk gc did not remove unreachable slot: {slots_before} -> {slots_after_gc}")
+    run(("verify",))
+    print("PASS t15-enospc-gc-delete", flush=True)
+
+    # 2. ENOSPC during `qpk clean` preserves live `.quickpack/` intact and passes `qpk verify`.
+    run(("clean",), "enospc:clean")
+    consistent(snap_before_gc)
+    run(("verify",))
+
+    # Re-running `qpk clean` removes `.quickpack/` cleanly.
+    run(("clean",))
+    require(not Path(".quickpack").exists(), "qpk clean did not remove .quickpack")
+    print("PASS t15-enospc-clean", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
     try:
         for args in (install, rollback):
             if args == install:
-                for fault in ("crash:locked", "crash:staged", "enospc:stage"):
+                for fault in ("crash:locked", "crash:staged", "enospc:stage", "enospc:copy-extract"):
                     inject(root, args, fault)
             for fault in ("crash:draft", "crash:pending", "crash:exchanged",
                           "crash:published", "enospc:draft", "enospc:publish",
@@ -930,6 +977,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         property_single_process(root)
         t6_optional_read_recovery(root)
         t7_publication_class(root)
+        t15_enospc_gc_and_clean(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

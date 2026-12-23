@@ -6727,6 +6727,8 @@ pub fn installTransactional(
         return count;
     }
 
+    try checkpoint("enospc:copy-extract");
+
     // Prune receipt entries for removed, unvisited, or no-longer-built packages and write
     // `stage/.qpk-receipt` BEFORE `verifyGenerationEntries` so every built package is verified
     // against the receipt and non-built packages carry no stale receipt entry.
