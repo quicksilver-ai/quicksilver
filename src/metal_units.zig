@@ -86,11 +86,14 @@ pub const UnitId = enum {
     kg_ops_steel_gemm_splitk_f32_nax,
 };
 
+pub const HeaderInput = kg_llm.HeaderInput;
+
 pub const Unit = struct {
     id: ?UnitId = null,
     name: []const u8,
     fn_name: ?[:0]const u8 = null,
     entries: []const [:0]const u8 = &.{},
+    headers: []const HeaderInput = &.{},
     source: []const u8,
     modes: []const MathMode,
     metal_std: MetalStd,
@@ -342,6 +345,7 @@ pub const static_units = [_]Unit{
         .id = .kg_llm_core,
         .name = "qs_llm_core.qk.hpp",
         .entries = &kg_llm.CORE_ENTRIES,
+        .headers = kg_llm.CORE_HEADERS,
         .source = kg_llm.CORE_MSL,
         .modes = &.{llmUnitMathMode(true, kg_llm.CORE_MATH_MODE)},
         .metal_std = .metal3_2,
@@ -350,6 +354,7 @@ pub const static_units = [_]Unit{
         .id = .kg_llm_argmax_partials,
         .name = "qs_llm_argmax_partials.qk.hpp",
         .entries = &kg_llm.ARGMAX_PARTIALS_ENTRIES,
+        .headers = kg_llm.ARGMAX_PARTIALS_HEADERS,
         .source = kg_llm.ARGMAX_PARTIALS_MSL,
         .modes = &.{llmUnitMathMode(true, kg_llm.ARGMAX_PARTIALS_MATH_MODE)},
         .metal_std = .metal3_2,
@@ -358,6 +363,7 @@ pub const static_units = [_]Unit{
         .id = .kg_llm_transcendental,
         .name = "qs_llm_transcendental.qk.hpp",
         .entries = &kg_llm.TRANSCENDENTAL_ENTRIES,
+        .headers = kg_llm.TRANSCENDENTAL_HEADERS,
         .source = kg_llm.TRANSCENDENTAL_MSL,
         .modes = &.{llmUnitMathMode(true, kg_llm.TRANSCENDENTAL_MATH_MODE)},
         .metal_std = .metal3_2,

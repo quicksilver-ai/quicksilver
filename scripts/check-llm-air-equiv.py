@@ -13,6 +13,11 @@ Single-owner architecture (#1297):
       3. Normalize AIR using only the approved normalizations below.
       4. Compare emitted entry points, compile flags, `!air.kernel` metadata, and normalized AIR.
   - Baselines predating the `dump-metal-units` build step are refused with no fallback.
+  - Intentional AIR, flag, or entry-point changes must be declared via commit trailer (#1340):
+      AIR-Change: <unit_id> #<issue>
+      AIR-Change: header:<repo-relative-path> #<issue>  (covers only units including that header)
+    Undeclared changes, declared units/headers with no AIR/flag/entry change, unmodified headers,
+    missing/invalid issue numbers, and wildcards all fail closed. No skip flag or env var exists.
 
 Allowed AIR normalization (exact, nothing else):
   1. Fold `qs_bf16 { bits }` struct-field GEPs into plain `bfloat` element GEPs.
@@ -27,6 +32,7 @@ NOT normalized (strictly enforced):
 """
 
 import argparse
+import dataclasses
 import difflib
 import hashlib
 import json
@@ -157,6 +163,30 @@ def _validate_unit_record(
     entries = unit.get("entries")
     if not isinstance(entries, list) or any(not isinstance(e, str) or not e.strip() for e in entries):
         raise BaselineError(f"{label}: unit {name!r} missing valid string list 'entries'")
+
+    if "headers" in unit:
+        headers = unit.get("headers")
+        if not isinstance(headers, list):
+            raise BaselineError(f"{label}: unit {name!r} has invalid 'headers' (expected list)")
+        for hi, h in enumerate(headers):
+            if not isinstance(h, dict):
+                raise BaselineError(f"{label}: unit {name!r} headers[{hi}] is not a JSON object")
+            h_path = h.get("path")
+            if (
+                not isinstance(h_path, str)
+                or not h_path.strip()
+                or "\x00" in h_path
+                or "\\" in h_path
+                or h_path.startswith("/")
+                or h_path.startswith("./")
+                or h_path.endswith("/")
+                or ".." in h_path.split("/")
+                or any(ch in h_path for ch in "*?[]")
+            ):
+                raise BaselineError(f"{label}: unit {name!r} headers[{hi}] has invalid 'path' {h_path!r}")
+            h_sha = h.get("sha256")
+            if not isinstance(h_sha, str) or not _SHA256_HEX_RE.fullmatch(h_sha):
+                raise BaselineError(f"{label}: unit {name!r} headers[{hi}] missing valid 64-hex 'sha256'")
 
     modes = unit.get("modes")
     if not isinstance(modes, list) or not modes:
@@ -589,6 +619,159 @@ def format_mode_flags(std_flag: str, mode_rec: dict) -> str:
     return f"mode={mode_rec['mode']} std={std_flag} flags={' '.join(mode_rec['cli_flags'])}"
 
 
+_TRAILER_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):(.*)$")
+_ISSUE_FOOTER_RE = re.compile(r"^(?:Closes|Fixes|Resolves|Part\s+of|Refs?)\s+#[1-9][0-9]*\b.*$", re.I)
+_ISSUE_NUM_RE = re.compile(r"^#[1-9][0-9]*$")
+_UNIT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_WILDCARD_WORDS = frozenset({"*", "all", "any", "none"})
+
+
+@dataclasses.dataclass
+class AirChangeDecl:
+    kind: str  # "unit" or "header"
+    target: str
+    issue: str
+    commit: str
+    raw: str
+    used: bool = False
+
+    def display(self) -> str:
+        prefix = "header:" if self.kind == "header" else ""
+        return f"{prefix}{self.target} {self.issue}"
+
+
+def extract_air_change_trailers(repo_root: str, rev_range: str) -> list[tuple[str, str]]:
+    """Extract raw `(commit_sha, value)` pairs for `AIR-Change:` trailers in `rev_range`."""
+    res = subprocess.run(
+        ["git", "-C", repo_root, "log", "--format=%H%x1f%B%x1e", rev_range],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise BaselineError(f"cannot read commit trailers for {rev_range!r}: {detail}")
+
+    out: list[tuple[str, str]] = []
+    for raw_rec in res.stdout.split("\x1e"):
+        rec = raw_rec.strip("\r\n")
+        if not rec or "\x1f" not in rec:
+            continue
+        sha, body = rec.split("\x1f", 1)
+        sha = sha.strip()
+        paragraphs = [p for p in re.split(r"\r?\n[ \t]*\r?\n", body.strip()) if p.strip()]
+        if len(paragraphs) < 2:
+            continue
+        last_lines = [ln.rstrip("\r") for ln in paragraphs[-1].splitlines() if ln.strip()]
+        if not last_lines:
+            continue
+
+        # A final paragraph is a trailer block iff every line is a trailer (`Key: val`),
+        # an RFC-822 continuation of a trailer, or a standard GitHub issue footer (`Closes #N`).
+        unfolded: list[tuple[str, str]] = []
+        is_trailer_block = True
+        for line in last_lines:
+            if line[0] in (" ", "\t"):
+                if not unfolded:
+                    is_trailer_block = False
+                    break
+                prev_key, prev_val = unfolded[-1]
+                unfolded[-1] = (prev_key, f"{prev_val} {line.strip()}".strip())
+                continue
+            m = _TRAILER_LINE_RE.match(line)
+            if m:
+                unfolded.append((m.group(1), m.group(2).strip()))
+            elif _ISSUE_FOOTER_RE.match(line):
+                continue
+            else:
+                is_trailer_block = False
+                break
+
+        if not is_trailer_block:
+            continue
+        for key, val in unfolded:
+            if key.lower() == "air-change":
+                out.append((sha, val))
+    return out
+
+
+def parse_air_change_trailers(
+    raw_trailers: list[tuple[str, str]],
+    known_unit_keys: set[str],
+) -> tuple[list[AirChangeDecl], list[str]]:
+    decls: list[AirChangeDecl] = []
+    errors: list[str] = []
+    for sha, val in raw_trailers:
+        short = sha[:12]
+        parts = val.split()
+        if len(parts) != 2:
+            errors.append(
+                f"invalid AIR-Change trailer in commit {short}: {val!r}; "
+                f"expected 'AIR-Change: <unit_id> #<issue>' or 'AIR-Change: header:<path> #<issue>'"
+            )
+            continue
+        target, issue = parts
+        if not _ISSUE_NUM_RE.fullmatch(issue):
+            errors.append(
+                f"AIR-Change trailer in commit {short} has missing or invalid issue number {issue!r} "
+                f"({val!r}; expected #<issue>)"
+            )
+            continue
+        if any(ch in target for ch in "*?[]") or target.lower() in _WILDCARD_WORDS:
+            errors.append(
+                f"wildcards are forbidden in AIR-Change trailer (commit {short}: {val!r})"
+            )
+            continue
+        if target.startswith("header:"):
+            hdr_path = target[len("header:") :]
+            if (
+                not hdr_path
+                or "\x00" in hdr_path
+                or "\\" in hdr_path
+                or hdr_path.startswith("/")
+                or hdr_path.startswith("./")
+                or hdr_path.endswith("/")
+                or ".." in hdr_path.split("/")
+                or hdr_path.lower() in _WILDCARD_WORDS
+            ):
+                errors.append(
+                    f"invalid header path in AIR-Change trailer (commit {short}: {val!r})"
+                )
+                continue
+            decls.append(AirChangeDecl(kind="header", target=hdr_path, issue=issue, commit=sha, raw=val))
+        else:
+            if not _UNIT_ID_RE.fullmatch(target) or target not in known_unit_keys:
+                errors.append(
+                    f"unknown unit_id {target!r} in AIR-Change trailer (commit {short}: {val!r}; "
+                    f"checked units: {sorted(known_unit_keys)})"
+                )
+                continue
+            decls.append(AirChangeDecl(kind="unit", target=target, issue=issue, commit=sha, raw=val))
+    return decls, errors
+
+
+def git_changed_paths_since(repo_root: str, baseline_sha: str, include_worktree: bool) -> set[str]:
+    changed: set[str] = set()
+    cmds = [["git", "-C", repo_root, "diff", "--name-only", baseline_sha, "HEAD"]]
+    if include_worktree:
+        cmds.append(["git", "-C", repo_root, "diff", "--name-only", baseline_sha])
+    for cmd in cmds:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise BaselineError(f"cannot compute git diff against {baseline_sha[:12]}: {detail}")
+        for line in res.stdout.splitlines():
+            p = line.strip()
+            if p:
+                changed.add(p)
+    return changed
+
+
+def unit_header_map(unit: dict | None) -> dict[str, str]:
+    if not unit or "headers" not in unit:
+        return {}
+    return {h["path"]: h["sha256"] for h in unit["headers"]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -607,6 +790,10 @@ def main() -> int:
     ap.add_argument(
         "--candidate-dump",
         help="pre-generated candidate metal_units_dump directory (skips candidate zig build)",
+    )
+    ap.add_argument(
+        "--trailer-range",
+        help="git commit range (<base>..<head>) for reading AIR-Change trailers when using --baseline-dump",
     )
     ap.add_argument(
         "--unit",
@@ -631,6 +818,9 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="qs-air-equiv.") as tmp:
         try:
+            if args.trailer_range and not args.baseline_dump:
+                raise BaselineError("--trailer-range may only be used together with --baseline-dump")
+
             if args.candidate_dump:
                 cand_dump = load_unit_dump(args.candidate_dump, "candidate dump")
                 cand_desc = str(Path(args.candidate_dump).resolve())
@@ -639,6 +829,7 @@ def main() -> int:
                 cand_dump = build_unit_dump(args.repo_root, cand_prefix, "candidate")
                 cand_desc = f"build({os.path.realpath(args.repo_root)})"
 
+            baseline_sha: str | None = None
             if args.baseline_dump:
                 base_dump = load_unit_dump(args.baseline_dump, "baseline dump")
                 baseline_desc = str(Path(args.baseline_dump).resolve())
@@ -685,6 +876,28 @@ def main() -> int:
 
             if not selected_plan:
                 raise BaselineError("no units selected from build dump")
+
+            selected_unit_keys = {u_key for u_key, _ in selected_plan}
+            trailer_rev_range: str | None = None
+            if baseline_sha is not None:
+                trailer_rev_range = f"{baseline_sha}..HEAD"
+            elif args.trailer_range:
+                trailer_rev_range = args.trailer_range
+
+            raw_trailers: list[tuple[str, str]] = []
+            if trailer_rev_range is not None:
+                raw_trailers = extract_air_change_trailers(args.repo_root, trailer_rev_range)
+            decls, trailer_errs = parse_air_change_trailers(raw_trailers, selected_unit_keys)
+            if trailer_errs:
+                raise BaselineError("\n".join(trailer_errs))
+
+            git_changed_paths: set[str] | None = None
+            if baseline_sha is not None:
+                git_changed_paths = git_changed_paths_since(
+                    args.repo_root,
+                    baseline_sha,
+                    include_worktree=not bool(args.candidate_dump),
+                )
         except BaselineError as exc:
             print(f"[FAIL] {exc}", file=sys.stderr)
             return 1
@@ -700,140 +913,259 @@ def main() -> int:
             if not run_negative_fixtures(tmp, neg_std, neg_flags):
                 return 1
 
+        # Build header membership and modification status across selected units.
+        unit_headers: dict[str, set[str]] = {}
+        header_to_units: dict[str, set[str]] = {}
+        modified_headers: set[str] = set()
+        for u_key, _ in selected_plan:
+            base_u = base_units.get(u_key)
+            cand_u = cand_units.get(u_key)
+            b_hdrs = unit_header_map(base_u)
+            c_hdrs = unit_header_map(cand_u)
+            all_hdrs = set(b_hdrs) | set(c_hdrs)
+            unit_headers[u_key] = all_hdrs
+            for h_path in all_hdrs:
+                header_to_units.setdefault(h_path, set()).add(u_key)
+                if h_path in b_hdrs and h_path in c_hdrs:
+                    if b_hdrs[h_path] != c_hdrs[h_path]:
+                        modified_headers.add(h_path)
+                elif base_u is not None and "headers" in base_u and cand_u is not None and "headers" in cand_u:
+                    # Header was added to or removed from the unit's include set.
+                    modified_headers.add(h_path)
+                elif git_changed_paths is not None and h_path in git_changed_paths:
+                    modified_headers.add(h_path)
+
         all_ok = True
+        declared_summary: list[tuple[str, list[AirChangeDecl], list[str]]] = []
+
         for u_key, explicit_entries in selected_plan:
             base_u = base_units.get(u_key)
             cand_u = cand_units.get(u_key)
+
+            hard_fail_lines: list[str] = []
+            change_reasons: list[str] = []
+            change_lines: list[str] = []
+            pass_lines: list[str] = []
+
             if base_u is None:
-                all_ok = False
-                print(f"[FAIL] {u_key}: unit present in candidate dump but missing from baseline dump")
-                continue
-            if cand_u is None:
-                all_ok = False
-                print(f"[FAIL] {u_key}: unit present in baseline dump but missing from candidate dump")
-                continue
-
-            disp = unit_display_name(cand_u)
-            base_entries = list(base_u["entries"])
-            cand_entries = list(cand_u["entries"])
-            if not base_entries:
-                all_ok = False
-                print(f"[FAIL] {disp}: baseline unit dump has no declared entries")
-            if not cand_entries:
-                all_ok = False
-                print(f"[FAIL] {disp}: candidate unit dump has no declared entries")
-            if base_entries != cand_entries:
-                all_ok = False
-                print(f"[FAIL] {disp}: emitted entry-point list mismatch:")
-                print(f"  baseline:  {base_entries}")
-                print(f"  candidate: {cand_entries}")
-
-            if explicit_entries is not None:
-                entries_to_check = explicit_entries
-                for fn_name in explicit_entries:
-                    if fn_name not in base_entries:
-                        all_ok = False
-                        print(f"[FAIL] {disp}:{fn_name}: entry missing from baseline emitted entries {base_entries}")
-                    if fn_name not in cand_entries:
-                        all_ok = False
-                        print(f"[FAIL] {disp}:{fn_name}: entry missing from candidate emitted entries {cand_entries}")
+                change_reasons.append("unit added")
+                change_lines.append(f"{u_key}: unit present in candidate dump but missing from baseline dump")
+            elif cand_u is None:
+                change_reasons.append("unit removed")
+                change_lines.append(f"{u_key}: unit present in baseline dump but missing from candidate dump")
             else:
-                entries_to_check = list(dict.fromkeys([*base_entries, *cand_entries]))
-                if not entries_to_check:
-                    continue
+                disp = unit_display_name(cand_u)
+                base_entries = list(base_u["entries"])
+                cand_entries = list(cand_u["entries"])
+                if not base_entries:
+                    hard_fail_lines.append(f"[FAIL] {disp}: baseline unit dump has no declared entries")
+                if not cand_entries:
+                    hard_fail_lines.append(f"[FAIL] {disp}: candidate unit dump has no declared entries")
+                if base_entries and cand_entries and base_entries != cand_entries:
+                    change_reasons.append("entries changed")
+                    change_lines.append(f"{disp}: emitted entry-point list mismatch:")
+                    change_lines.append(f"  baseline:  {base_entries}")
+                    change_lines.append(f"  candidate: {cand_entries}")
 
-            base_modes = list(base_u["modes"])
-            cand_modes = list(cand_u["modes"])
-            if len(base_modes) != len(cand_modes):
-                all_ok = False
-                print(f"[FAIL] {disp}: mode count mismatch (baseline={len(base_modes)}, candidate={len(cand_modes)})")
+                if explicit_entries is not None:
+                    entries_to_check = explicit_entries
+                    for fn_name in explicit_entries:
+                        if fn_name not in base_entries:
+                            hard_fail_lines.append(
+                                f"[FAIL] {disp}:{fn_name}: entry missing from baseline emitted entries {base_entries}"
+                            )
+                        if fn_name not in cand_entries:
+                            hard_fail_lines.append(
+                                f"[FAIL] {disp}:{fn_name}: entry missing from candidate emitted entries {cand_entries}"
+                            )
+                else:
+                    entries_to_check = list(dict.fromkeys([*base_entries, *cand_entries]))
 
-            if base_u["std_flag"] != cand_u["std_flag"]:
-                all_ok = False
-                print(
-                    f"[FAIL] {disp}: emitted std_flag mismatch "
-                    f"(baseline={base_u['std_flag']!r}, candidate={cand_u['std_flag']!r})"
-                )
-            base_std_flags = std_flags_for_unit(args.metal_std, base_u["std_flag"])
-            cand_std_flags = std_flags_for_unit(args.metal_std, cand_u["std_flag"])
-
-            mode_pairs = list(zip(base_modes, cand_modes))
-            base_src_path = base_dump["dir"] / base_u["source_file"]
-            cand_src_path = cand_dump["dir"] / cand_u["source_file"]
-
-            compiled_pairs: list[tuple[str, str, dict, dict, str, str]] = []
-            for mode_idx, (bm, cm) in enumerate(mode_pairs):
-                if bm["mode"] != cm["mode"] or bm["cli_flags"] != cm["cli_flags"]:
-                    all_ok = False
-                    print(f"[FAIL] {disp}: emitted compile-option mismatch:")
-                    print(f"  baseline:  {format_mode_flags(base_u['std_flag'], bm)}")
-                    print(f"  candidate: {format_mode_flags(cand_u['std_flag'], cm)}")
-
-                for std_idx, (b_std, c_std) in enumerate(zip(base_std_flags, cand_std_flags)):
-                    try:
-                        base_ll = compile_file_to_air_ll(
-                            base_src_path,
-                            tmp,
-                            f"base_{u_key}_m{mode_idx}_s{std_idx}",
-                            b_std,
-                            bm["cli_flags"],
+                if entries_to_check:
+                    base_modes = list(base_u["modes"])
+                    cand_modes = list(cand_u["modes"])
+                    if len(base_modes) != len(cand_modes):
+                        change_reasons.append(f"mode count changed ({len(base_modes)}->{len(cand_modes)})")
+                        change_lines.append(
+                            f"{disp}: mode count mismatch (baseline={len(base_modes)}, candidate={len(cand_modes)})"
                         )
-                        cand_ll = compile_file_to_air_ll(
-                            cand_src_path,
-                            tmp,
-                            f"cand_{u_key}_m{mode_idx}_s{std_idx}",
-                            c_std,
-                            cm["cli_flags"],
+
+                    if base_u["std_flag"] != cand_u["std_flag"]:
+                        change_reasons.append(f"std_flag changed ({base_u['std_flag']}->{cand_u['std_flag']})")
+                        change_lines.append(
+                            f"{disp}: emitted std_flag mismatch "
+                            f"(baseline={base_u['std_flag']!r}, candidate={cand_u['std_flag']!r})"
                         )
-                    except RuntimeError as exc:
-                        print(f"[FAIL] {exc}", file=sys.stderr)
-                        return 1
-                    compiled_pairs.append((b_std, c_std, bm, cm, base_ll, cand_ll))
+                    base_std_flags = std_flags_for_unit(args.metal_std, base_u["std_flag"])
+                    cand_std_flags = std_flags_for_unit(args.metal_std, cand_u["std_flag"])
 
-            for fn_name in entries_to_check:
-                ok = True
-                diff: list[str] = []
-                n_base = 0
-                n_cand = 0
-                missing_err: str | None = None
-                std_labels: list[str] = []
-                mode_labels: list[str] = []
+                    mode_pairs = list(zip(base_modes, cand_modes))
+                    base_src_path = base_dump["dir"] / base_u["source_file"]
+                    cand_src_path = cand_dump["dir"] / cand_u["source_file"]
 
-                for b_std, c_std, bm, cm, base_ll, cand_ll in compiled_pairs:
-                    std_labels.append(c_std.removeprefix("-std="))
-                    mode_labels.append(cm["mode"])
-                    try:
-                        ok_s, diff_s, nb_s, nc_s = compare_kernel(base_ll, cand_ll, fn_name)
-                    except KeyError as exc:
-                        ok = False
-                        missing_err = str(exc)
-                        break
-                    if n_base == 0:
-                        n_base, n_cand = nb_s, nc_s
-                    if not ok_s and ok:
-                        ok = False
-                        diff = diff_s
-                        n_base, n_cand = nb_s, nc_s
+                    compiled_pairs: list[tuple[str, str, dict, dict, str, str]] = []
+                    for mode_idx, (bm, cm) in enumerate(mode_pairs):
+                        if bm["mode"] != cm["mode"] or bm["cli_flags"] != cm["cli_flags"]:
+                            change_reasons.append(f"compile options changed ({bm['mode']}->{cm['mode']})")
+                            change_lines.append(f"{disp}: emitted compile-option mismatch:")
+                            change_lines.append(f"  baseline:  {format_mode_flags(base_u['std_flag'], bm)}")
+                            change_lines.append(f"  candidate: {format_mode_flags(cand_u['std_flag'], cm)}")
 
-                if missing_err is not None:
-                    all_ok = False
-                    print(f"[FAIL] {disp}:{fn_name} ({missing_err})")
-                elif ok:
-                    std_label = "+".join(dict.fromkeys(std_labels))
-                    mode_label = "+".join(dict.fromkeys(mode_labels))
-                    flags_str = " ".join(cand_modes[0]["cli_flags"])
-                    print(
-                        f"[PASS] {disp}:{fn_name} "
-                        f"(AIR+attrs+!air.kernel identical {std_label}, mode={mode_label}, "
-                        f"flags=[{flags_str}], {n_base} IR lines, unit={cand_u['name']})"
+                        for std_idx, (b_std, c_std) in enumerate(zip(base_std_flags, cand_std_flags)):
+                            try:
+                                base_ll = compile_file_to_air_ll(
+                                    base_src_path,
+                                    tmp,
+                                    f"base_{u_key}_m{mode_idx}_s{std_idx}",
+                                    b_std,
+                                    bm["cli_flags"],
+                                )
+                                cand_ll = compile_file_to_air_ll(
+                                    cand_src_path,
+                                    tmp,
+                                    f"cand_{u_key}_m{mode_idx}_s{std_idx}",
+                                    c_std,
+                                    cm["cli_flags"],
+                                )
+                            except RuntimeError as exc:
+                                print(f"[FAIL] {exc}", file=sys.stderr)
+                                return 1
+                            compiled_pairs.append((b_std, c_std, bm, cm, base_ll, cand_ll))
+
+                    for fn_name in entries_to_check:
+                        ok = True
+                        diff: list[str] = []
+                        n_base = 0
+                        n_cand = 0
+                        missing_err: str | None = None
+                        std_labels: list[str] = []
+                        mode_labels: list[str] = []
+
+                        for b_std, c_std, bm, cm, base_ll, cand_ll in compiled_pairs:
+                            std_labels.append(c_std.removeprefix("-std="))
+                            mode_labels.append(cm["mode"])
+                            try:
+                                ok_s, diff_s, nb_s, nc_s = compare_kernel(base_ll, cand_ll, fn_name)
+                            except KeyError as exc:
+                                ok = False
+                                missing_err = str(exc)
+                                break
+                            if n_base == 0:
+                                n_base, n_cand = nb_s, nc_s
+                            if not ok_s and ok:
+                                ok = False
+                                diff = diff_s
+                                n_base, n_cand = nb_s, nc_s
+
+                        if missing_err is not None:
+                            in_base = fn_name in base_entries
+                            in_cand = fn_name in cand_entries
+                            if in_base != in_cand:
+                                kind_lbl = "removed" if in_base else "added"
+                                change_reasons.append(f"{fn_name} ({kind_lbl})")
+                                change_lines.append(f"{disp}:{fn_name} ({missing_err})")
+                            else:
+                                hard_fail_lines.append(f"[FAIL] {disp}:{fn_name} ({missing_err})")
+                        elif ok:
+                            std_label = "+".join(dict.fromkeys(std_labels))
+                            mode_label = "+".join(dict.fromkeys(mode_labels))
+                            flags_str = " ".join(cand_modes[0]["cli_flags"])
+                            pass_lines.append(
+                                f"[PASS] {disp}:{fn_name} "
+                                f"(AIR+attrs+!air.kernel identical {std_label}, mode={mode_label}, "
+                                f"flags=[{flags_str}], {n_base} IR lines, unit={cand_u['name']})"
+                            )
+                        else:
+                            change_reasons.append(f"{fn_name} (diff={len(diff)} lines)")
+                            change_lines.append(
+                                f"{disp}:{fn_name} (baseline={n_base}, candidate={n_cand}, diff={len(diff)} lines)"
+                            )
+                            for line in diff[:80]:
+                                change_lines.append("  " + line)
+                            if len(diff) > 80:
+                                change_lines.append(f"  ... ({len(diff) - 80} more diff lines)")
+
+            for line in pass_lines:
+                print(line)
+
+            if hard_fail_lines:
+                all_ok = False
+                for line in hard_fail_lines:
+                    print(line)
+
+            if change_reasons:
+                covering = [
+                    d
+                    for d in decls
+                    if (d.kind == "unit" and d.target == u_key)
+                    or (
+                        d.kind == "header"
+                        and d.target in unit_headers.get(u_key, set())
+                        and d.target in modified_headers
                     )
+                ]
+                if covering and not hard_fail_lines:
+                    for d in covering:
+                        d.used = True
+                    issues_str = ", ".join(dict.fromkeys(d.issue for d in covering))
+                    via_str = ", ".join(dict.fromkeys(d.display() for d in covering))
+                    print(f"[DECLARED] {u_key} ({issues_str}; via {via_str})")
+                    for line in change_lines:
+                        if line.startswith("  "):
+                            print(line)
+                        else:
+                            print(f"[DECLARED] {line}")
+                    declared_summary.append((u_key, covering, change_reasons))
                 else:
                     all_ok = False
-                    print(f"[FAIL] {disp}:{fn_name} (baseline={n_base}, candidate={n_cand}, diff={len(diff)} lines)")
-                    for line in diff[:80]:
-                        print("  " + line)
-                    if len(diff) > 80:
-                        print(f"  ... ({len(diff) - 80} more diff lines)")
+                    for line in change_lines:
+                        if line.startswith("  "):
+                            print(line)
+                        else:
+                            print(f"[FAIL] {line}")
+                    if not covering:
+                        print(f"[FAIL] {u_key}: undeclared AIR/flag/entry change. If intentional, add commit trailer:")
+                        print(f"  AIR-Change: {u_key} #<issue>")
+                        mod_unit_hdrs = sorted(unit_headers.get(u_key, set()) & modified_headers)
+                        for h_path in mod_unit_hdrs:
+                            print(f"  (or for shared header change: AIR-Change: header:{h_path} #<issue>)")
+
+        # Fail closed on any unused, unknown-header, or unmodified-header AIR-Change trailer.
+        for d in decls:
+            short = d.commit[:12]
+            if d.kind == "unit":
+                if not d.used:
+                    all_ok = False
+                    print(
+                        f"[FAIL] AIR-Change: {d.display()} (commit {short}): "
+                        f"declared unit has no AIR, flag, or entry-point change"
+                    )
+            else:
+                if d.target not in header_to_units:
+                    all_ok = False
+                    print(
+                        f"[FAIL] AIR-Change: {d.display()} (commit {short}): "
+                        f"header is not included by any checked unit"
+                    )
+                elif d.target not in modified_headers:
+                    all_ok = False
+                    print(
+                        f"[FAIL] AIR-Change: {d.display()} (commit {short}): "
+                        f"header was not modified between baseline and candidate"
+                    )
+                elif not d.used:
+                    all_ok = False
+                    print(
+                        f"[FAIL] AIR-Change: {d.display()} (commit {short}): "
+                        f"declared header produced no AIR, flag, or entry-point change in any including unit"
+                    )
+
+        if declared_summary:
+            print("Declared AIR changes (reviewer verdict must name these units):")
+            for u_key, covering, reasons in declared_summary:
+                issues_str = ", ".join(dict.fromkeys(d.issue for d in covering))
+                via_str = ", ".join(dict.fromkeys(d.display() for d in covering))
+                print(f"  - {u_key} ({issues_str}; via {via_str}): {', '.join(reasons)}")
 
     return 0 if all_ok else 1
 
