@@ -83,23 +83,10 @@ pub const rows = [_]Row{
         .scope = &.{"src/"},
         .owners = &.{
             .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreads" },
+            .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
             .{ .path = "src/ops.zig", .decl = "mlxRequiredThreadgroupThreads" },
         },
         .allow = &.{
-            .{
-                .site = .{ .path = "src/ops.zig", .decl = "stockMlxReducePlan" },
-                .name = "tg_x",
-                .count = 3,
-                .reason = "pending #1284 merge before migrating stockMlxReducePlan to mlxThreadgroupThreads",
-                .remover = "follow-up right after #1284 merges",
-            },
-            .{
-                .site = .{ .path = "src/ops.zig", .decl = "stockMlxReducePlan" },
-                .name = "tg2",
-                .count = 1,
-                .reason = "pending #1284 merge before migrating stockMlxReducePlan to mlxThreadgroupThreads",
-                .remover = "follow-up right after #1284 merges",
-            },
             .{
                 .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runCumAxis" },
                 .name = "tg_x",

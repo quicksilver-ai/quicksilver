@@ -458,7 +458,7 @@ pub const embed_take_tile_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(EmbedTakeTileArg.table),
+            .dtype_as = @backingInt(EmbedTakeTileArg.table),
             .layout = .init(.{
                 .vec16_bf16 = .row_contiguous,
                 .scalar_bf16 = .row_contiguous,
@@ -652,7 +652,7 @@ pub const take_axis_vec16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(TakeAxisVec16Arg.table),
+            .dtype_as = @backingInt(TakeAxisVec16Arg.table),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -798,7 +798,7 @@ pub const rms_norm_contract: op_contract.OpContract(
             .required = false,
             .rank = op_contract.Rank.exact(1),
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
-            .dtype_as = @intFromEnum(RmsNormArg.x),
+            .dtype_as = @backingInt(RmsNormArg.x),
             .layout = .init(.{
                 .metal_fast = .row_contiguous,
                 .metal_mlx = .row_contiguous,
@@ -812,14 +812,14 @@ pub const rms_norm_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
-            .dtype_as = @intFromEnum(RmsNormArg.x),
+            .dtype_as = @backingInt(RmsNormArg.x),
             .layout = .init(.{
                 .metal_fast = .row_contiguous,
                 .metal_mlx = .row_contiguous,
                 .cuda = .row_contiguous,
             }),
             .extent = .at_least,
-            .in_place_with = @intFromEnum(RmsNormArg.x),
+            .in_place_with = @backingInt(RmsNormArg.x),
         },
     }),
     .kernels = .init(.{
@@ -857,10 +857,10 @@ pub fn mlxRequiredThreadgroupThreads(pso: Pipeline, required: u32) Error!u32 {
 
 /// Single owner of MLX-order 1-D threadgroup sizing (`N_READS`-element-per-thread block vs looped
 /// kernels, matching Stock MLX `normalization.cpp`, `softmax.cpp`, and `logsumexp.cpp`).
-/// Rounds to SIMD groups, never exceeds `pso.maxTotalThreadsPerThreadgroup()`, and never exceeds
+/// Rounds to SIMD groups, never exceeds `pso_max_threads`, and never exceeds
 /// `kernel_array_max_threads` so a larger PSO maximum cannot overrun fixed threadgroup arrays.
-pub fn mlxThreadgroupThreads(
-    pso: Pipeline,
+pub fn mlxThreadgroupThreadsWithMax(
+    pso_max_threads: u32,
     axis_len: u32,
     n_reads: u32,
     looped_limit: u32,
@@ -869,12 +869,31 @@ pub fn mlxThreadgroupThreads(
 ) u32 {
     const sw: u32 = @max(simd_width, 1);
     const array_cap: u32 = @max((kernel_array_max_threads / sw) * sw, sw);
-    const pso_cap: u32 = @max((pso.maxTotalThreadsPerThreadgroup() / sw) * sw, sw);
+    const pso_cap: u32 = @max((pso_max_threads / sw) * sw, sw);
     const cap: u32 = @min(pso_cap, array_cap);
     if (axis_len > looped_limit) return cap;
     const needed = ceilDiv(axis_len, @max(n_reads, 1));
     const simd_rounded = @max(ceilDiv(needed, sw) * sw, sw);
     return @min(simd_rounded, cap);
+}
+
+/// Pipeline-bound convenience wrapper over `mlxThreadgroupThreadsWithMax`.
+pub fn mlxThreadgroupThreads(
+    pso: Pipeline,
+    axis_len: u32,
+    n_reads: u32,
+    looped_limit: u32,
+    simd_width: u32,
+    kernel_array_max_threads: u32,
+) u32 {
+    return mlxThreadgroupThreadsWithMax(
+        pso.maxTotalThreadsPerThreadgroup(),
+        axis_len,
+        n_reads,
+        looped_limit,
+        simd_width,
+        kernel_array_max_threads,
+    );
 }
 
 fn dispatchRmsNormMetal(
@@ -1119,7 +1138,7 @@ pub const bf16_dot_product_mlx_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16DotArg.a),
+            .dtype_as = @backingInt(Bf16DotArg.a),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1129,7 +1148,7 @@ pub const bf16_dot_product_mlx_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16DotArg.a),
+            .dtype_as = @backingInt(Bf16DotArg.a),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1314,7 +1333,7 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtype_as = @backingInt(Bf16GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1324,7 +1343,7 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtype_as = @backingInt(Bf16GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1549,7 +1568,7 @@ pub const bf16_gemv_mlx_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvArg.mat),
+            .dtype_as = @backingInt(Bf16GemvArg.mat),
             .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1559,7 +1578,7 @@ pub const bf16_gemv_mlx_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvArg.mat),
+            .dtype_as = @backingInt(Bf16GemvArg.mat),
             .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1821,7 +1840,7 @@ fn makeBf16GemmArgsContract(comptime Route: type) std.enums.EnumArray(Bf16GemmAr
             .required = true,
             .rank = op_contract.Rank.exact(2),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemmArg.x),
+            .dtype_as = @backingInt(Bf16GemmArg.x),
             .layout = rc_all,
             .extent = .exact,
             .in_place_with = null,
@@ -1831,7 +1850,7 @@ fn makeBf16GemmArgsContract(comptime Route: type) std.enums.EnumArray(Bf16GemmAr
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemmArg.x),
+            .dtype_as = @backingInt(Bf16GemmArg.x),
             .layout = rc_all,
             .extent = .at_least,
             .in_place_with = null,
@@ -2355,7 +2374,7 @@ fn makeQuantGemmArgsContract(comptime Route: type) std.enums.EnumArray(QuantGemm
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(QuantGemmArg.x),
+            .dtype_as = @backingInt(QuantGemmArg.x),
             .layout = rc_all,
             .extent = .at_least,
             .in_place_with = null,
@@ -2365,7 +2384,7 @@ fn makeQuantGemmArgsContract(comptime Route: type) std.enums.EnumArray(QuantGemm
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(QuantGemmArg.x),
+            .dtype_as = @backingInt(QuantGemmArg.x),
             .layout = rc_all,
             .extent = .at_least,
             .in_place_with = null,
@@ -2375,7 +2394,7 @@ fn makeQuantGemmArgsContract(comptime Route: type) std.enums.EnumArray(QuantGemm
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(QuantGemmArg.x),
+            .dtype_as = @backingInt(QuantGemmArg.x),
             .layout = rc_all,
             .extent = .at_least,
             .in_place_with = null,
@@ -2809,7 +2828,7 @@ pub const strided_slice_copy_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(StridedSliceCopyArg.src),
+            .dtype_as = @backingInt(StridedSliceCopyArg.src),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -2971,7 +2990,7 @@ pub const concat_axis2_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = DTYPE_124_BYTES,
-            .dtype_as = @intFromEnum(ConcatAxis2Arg.a),
+            .dtype_as = @backingInt(ConcatAxis2Arg.a),
             .layout = .init(.{ .vec16 = .row_contiguous, .scalar = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -2981,7 +3000,7 @@ pub const concat_axis2_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = DTYPE_124_BYTES,
-            .dtype_as = @intFromEnum(ConcatAxis2Arg.a),
+            .dtype_as = @backingInt(ConcatAxis2Arg.a),
             .layout = .init(.{ .vec16 = .row_contiguous, .scalar = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -3401,7 +3420,7 @@ pub const elemwise_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(ElemwiseBf16Arg.a),
+            .dtype_as = @backingInt(ElemwiseBf16Arg.a),
             .layout = .init(.{ .metal_v8 = .row_contiguous, .metal_scalar = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -3411,10 +3430,10 @@ pub const elemwise_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(ElemwiseBf16Arg.a),
+            .dtype_as = @backingInt(ElemwiseBf16Arg.a),
             .layout = .init(.{ .metal_v8 = .row_contiguous, .metal_scalar = .row_contiguous }),
             .extent = .exact,
-            .in_place_with = @intFromEnum(ElemwiseBf16Arg.a),
+            .in_place_with = @backingInt(ElemwiseBf16Arg.a),
         },
     }),
     .kernels = .init(.{
@@ -3486,7 +3505,7 @@ pub fn elemwiseBf16(
     });
     const v = try op_contract.validate(&elemwise_bf16_contract, r, &facts, {});
     switch (v.route) {
-        .metal_v8, .metal_scalar => try dispatchElemwiseBf16Metal(dev, cache, enc, a, b, out, @intFromEnum(op), v),
+        .metal_v8, .metal_scalar => try dispatchElemwiseBf16Metal(dev, cache, enc, a, b, out, @backingInt(op), v),
     }
 }
 
@@ -3589,7 +3608,7 @@ pub const elemwise_broadcast_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(ElemwiseBroadcastArg.a),
+            .dtype_as = @backingInt(ElemwiseBroadcastArg.a),
             .layout = .init(.{
                 .fast_bf16 = .row_contiguous,
                 .bcast_bf16 = .strided,
@@ -3603,14 +3622,14 @@ pub const elemwise_broadcast_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(ElemwiseBroadcastArg.a),
+            .dtype_as = @backingInt(ElemwiseBroadcastArg.a),
             .layout = .init(.{
                 .fast_bf16 = .row_contiguous,
                 .bcast_bf16 = .row_contiguous,
                 .bcast_f32 = .row_contiguous,
             }),
             .extent = .exact,
-            .in_place_with = @intFromEnum(ElemwiseBroadcastArg.a),
+            .in_place_with = @backingInt(ElemwiseBroadcastArg.a),
         },
     }),
     .kernels = .init(.{
@@ -3677,7 +3696,7 @@ fn dispatchElemwiseBroadcastMetal(
     const params: QsBcastElemParams = .{
         .total = v.dims.total,
         .ndim = v.dims.ndim,
-        .op = @intFromEnum(op),
+        .op = @backingInt(op),
         ._pad = 0,
         .shape = v.dims.shape,
         .a_strides = v.dims.a_strides,
@@ -4265,10 +4284,10 @@ pub const sigmoid_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(SigmoidArg.src),
+            .dtype_as = @backingInt(SigmoidArg.src),
             .layout = SIGMOID_LAYOUT_RC,
             .extent = .exact,
-            .in_place_with = @intFromEnum(SigmoidArg.src),
+            .in_place_with = @backingInt(SigmoidArg.src),
         },
     }),
     .kernels = .init(.{
@@ -4392,7 +4411,7 @@ pub const tile_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(TileBf16Arg.src),
+            .dtype_as = @backingInt(TileBf16Arg.src),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -4766,7 +4785,7 @@ pub const copy_strided_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = DTYPE_124_BYTES,
-            .dtype_as = @intFromEnum(CopyStridedArg.src),
+            .dtype_as = @backingInt(CopyStridedArg.src),
             .layout = COPY_STRIDED_DST_LAYOUT,
             .extent = .exact,
             .in_place_with = null,
@@ -5059,7 +5078,7 @@ pub const dense_sdpa_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5069,7 +5088,7 @@ pub const dense_sdpa_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5079,7 +5098,7 @@ pub const dense_sdpa_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -5264,7 +5283,7 @@ pub const dense_sdpa_mlx_2pass_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(DenseSdpa2PassArg.q),
+            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
             .layout = .init(.{ .metal = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5274,7 +5293,7 @@ pub const dense_sdpa_mlx_2pass_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(DenseSdpa2PassArg.q),
+            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
             .layout = .init(.{ .metal = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5284,7 +5303,7 @@ pub const dense_sdpa_mlx_2pass_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(DenseSdpa2PassArg.q),
+            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -5314,7 +5333,7 @@ pub const dense_sdpa_mlx_2pass_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(DenseSdpa2PassArg.q),
+            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -5491,7 +5510,7 @@ pub const flash_sdpa_prefill_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_nax = .inner_unit, .metal_portable = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5501,7 +5520,7 @@ pub const flash_sdpa_prefill_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_nax = .inner_unit, .metal_portable = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5511,7 +5530,7 @@ pub const flash_sdpa_prefill_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_nax = .row_contiguous, .metal_portable = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -5710,7 +5729,7 @@ pub const sdpa_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_decode = .inner_unit, .metal_prefill_nax = .inner_unit, .metal_prefill_portable = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5720,7 +5739,7 @@ pub const sdpa_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_decode = .inner_unit, .metal_prefill_nax = .inner_unit, .metal_prefill_portable = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5730,7 +5749,7 @@ pub const sdpa_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_decode = .row_contiguous, .metal_prefill_nax = .row_contiguous, .metal_prefill_portable = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -5935,7 +5954,7 @@ pub const sdpa_decode_mlx_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_split_nax = .inner_unit, .metal_two_pass = .inner_unit, .metal_vector = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5945,7 +5964,7 @@ pub const sdpa_decode_mlx_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_split_nax = .inner_unit, .metal_two_pass = .inner_unit, .metal_vector = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -5955,7 +5974,7 @@ pub const sdpa_decode_mlx_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(SdpaArg.q),
+            .dtype_as = @backingInt(SdpaArg.q),
             .layout = .init(.{ .metal_split_nax = .row_contiguous, .metal_two_pass = .row_contiguous, .metal_vector = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -6179,10 +6198,10 @@ pub const rope_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(RopeArg.x),
+            .dtype_as = @backingInt(RopeArg.x),
             .layout = ROPE_ROW_CONTIG,
             .extent = .exact,
-            .in_place_with = @intFromEnum(RopeArg.x),
+            .in_place_with = @backingInt(RopeArg.x),
         },
     }),
     .kernels = .init(.{
@@ -6226,10 +6245,10 @@ pub const rope_dynamic_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(RopeDynamicArg.x),
+            .dtype_as = @backingInt(RopeDynamicArg.x),
             .layout = ROPE_ROW_CONTIG,
             .extent = .exact,
-            .in_place_with = @intFromEnum(RopeDynamicArg.x),
+            .in_place_with = @backingInt(RopeDynamicArg.x),
         },
     }),
     .kernels = .init(.{
@@ -6570,7 +6589,7 @@ pub const reduce_axis_contract: op_contract.OpContract(
             .required = false,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .bool_ }),
-            .dtype_as = @intFromEnum(ReduceAxisArg.src),
+            .dtype_as = @backingInt(ReduceAxisArg.src),
             .layout = REDUCE_LAYOUT_RC,
             .extent = .at_least,
             .in_place_with = null,
@@ -6642,8 +6661,8 @@ pub const StockMlxReducePlan = struct {
             .outer = dims.outer,
             .reduce_len = dims.reduce_len,
             .inner = dims.inner,
-            .op = @intFromEnum(op),
-            .plan_kind = @intFromEnum(self.kind),
+            .op = @backingInt(op),
+            .plan_kind = @backingInt(self.kind),
             .outer_blocks = self.outer_blocks,
             .chunk_len = self.chunk_len,
             .blocks = self.blocks,
@@ -6653,16 +6672,19 @@ pub const StockMlxReducePlan = struct {
     }
 
     pub fn pass2Params(self: StockMlxReducePlan, orig_reduce_len: u32, op: ReduceOp) QsMlxReduceParams {
+        const stride: u32 = self.tg2 * 4;
+        const p2_blocks: u32 = if (stride > 0) self.outer_blocks / stride else 0;
+        const p2_extra: u32 = self.outer_blocks - p2_blocks * stride;
         return .{
             .outer = 1,
             .reduce_len = self.outer_blocks,
             .inner = 1,
-            .op = @intFromEnum(op),
-            .plan_kind = @intFromEnum(StockMlxReduceKind.all_1pass),
+            .op = @backingInt(op),
+            .plan_kind = @backingInt(StockMlxReduceKind.all_1pass),
             .outer_blocks = 1,
             .chunk_len = orig_reduce_len,
-            .blocks = 1,
-            .extra = 0,
+            .blocks = p2_blocks,
+            .extra = p2_extra,
             .tg2 = 0,
         };
     }
@@ -6672,8 +6694,8 @@ pub const StockMlxReducePlan = struct {
             .outer = dims.outer,
             .reduce_len = self.outer_blocks,
             .inner = dims.inner,
-            .op = @intFromEnum(op),
-            .plan_kind = @intFromEnum(StockMlxReduceKind.col_looped),
+            .op = @backingInt(op),
+            .plan_kind = @backingInt(StockMlxReduceKind.col_looped),
             .outer_blocks = 1,
             .chunk_len = dims.reduce_len,
             .blocks = 0,
@@ -6685,10 +6707,11 @@ pub const StockMlxReducePlan = struct {
 
 /// Single owner of Stock MLX 0.33.0 reduction dispatch (`mlx/backend/metal/reduce.cpp`):
 /// computes the exact reduction kernel kind, threadgroup width (`tg_x`), outer block split,
-/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans.
+/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans,
+/// bounded by `pso_max_threads` for scalable 1D/row plans.
 /// Both `reduceAxisRoute` and `dispatchReduceAxisMetal` query this owner; the Metal kernels
 /// consume the plan verbatim and never re-decide Stock MLX thresholds.
-pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+pub fn stockMlxReducePlanWithLimit(dims: ReduceAxisDims, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
     const r = dims.reduce_len;
     if (r == 1) {
         return .{
@@ -6728,7 +6751,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         if (r > 256 and (out_size / 32) < 1024) {
             return .{
                 .kind = .col_2pass,
-                .tg_x = 1024,
+                .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
                 .outer_blocks = 32,
                 .chunk_len = r,
                 .blocks = 0,
@@ -6738,7 +6761,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         return .{
             .kind = .col_looped,
-            .tg_x = 1024,
+            .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
             .outer_blocks = 1,
             .chunk_len = r,
             .blocks = 0,
@@ -6749,8 +6772,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
 
     if (dims.all_reduce) {
         if (r <= 4096) {
-            const reads = ceilDiv(r, 4);
-            const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+            const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             const stride: u32 = tg_x * 4;
             const blocks: u32 = r / stride;
             return .{
@@ -6765,10 +6787,10 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         const n_rows: u32 = if (@as(u64, r) * @as(u64, elem_bytes) <= (@as(u64, 1) << 26)) 128 else 4096;
         const row_size = ceilDiv(r, n_rows);
-        const reads = ceilDiv(row_size, 4);
-        const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+        const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, row_size, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         const stride: u32 = tg_x * 4;
         const blocks: u32 = row_size / stride;
+        const tg2: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, n_rows, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         return .{
             .kind = .all_2pass,
             .tg_x = tg_x,
@@ -6776,7 +6798,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
             .chunk_len = row_size,
             .blocks = blocks,
             .extra = row_size - blocks * stride,
-            .tg2 = if (n_rows == 128) 32 else 1024,
+            .tg2 = tg2,
         };
     }
 
@@ -6795,11 +6817,9 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
     const tg_x: u32 = if (r <= 512)
         32
     else if (r <= 1024)
-        128
-    else blk: {
-        const reads = ceilDiv(r, 4);
-        break :blk @min(@as(u32, 1024), ceilDiv(reads, 32) * 32);
-    };
+        mlxThreadgroupThreadsWithMax(pso_max_threads, 512, 4, std.math.maxInt(u32), 32, 128)
+    else
+        mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
     const stride: u32 = tg_x * 4;
     const blocks: u32 = r / stride;
     return .{
@@ -6811,6 +6831,11 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         .extra = r - blocks * stride,
         .tg2 = 0,
     };
+}
+
+/// Route-level and test wrapper for `stockMlxReducePlanWithLimit` at the default 1024-thread cap.
+pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+    return stockMlxReducePlanWithLimit(dims, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
 }
 
 fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: ReduceOp, order: MathOrder) Error!ReduceAxisRoute {
@@ -6872,7 +6897,7 @@ fn dispatchReduceAxisMetal(
         .outer = v.dims.outer,
         .reduce_len = v.dims.reduce_len,
         .inner = v.dims.inner,
-        .op = @intFromEnum(op),
+        .op = @backingInt(op),
     };
     const ticket = v.ticket();
     switch (v.route) {
@@ -6892,18 +6917,19 @@ fn dispatchReduceAxisMetal(
         },
         .mlx_col_bf16, .mlx_col_f32 => {
             const is_bf16 = v.route == .mlx_col_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_col_bf16" else "qs_reduce_axis_mlx_col_f32";
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .col_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const p1 = plan.toParams(v.dims, .sum);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(sc, 1);
                 try enc.setValue(QsMlxReduceParams, &p1, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
                 if (enc.recorder == null) enc.memoryBarrierBuffers();
 
                 const p2 = plan.colPass2Params(v.dims, op);
@@ -6911,15 +6937,16 @@ fn dispatchReduceAxisMetal(
                 try enc.setTensorReadOnly(sc, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &p2, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const mlx_params = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else {
                 const mlx_params = plan.toParams(v.dims, op);
                 try enc.bindPipeline(ticket, pso);
@@ -6931,9 +6958,9 @@ fn dispatchReduceAxisMetal(
         },
         .mlx_row_bf16, .mlx_row_f32 => {
             const is_bf16 = v.route == .mlx_row_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .all_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
                 const p1 = plan.toParams(v.dims, .sum);
@@ -6960,8 +6987,8 @@ fn dispatchReduceAxisMetal(
             }
         },
         .bool_row => {
-            const plan = stockMlxReducePlan(v.dims, 1);
             const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_row");
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .all_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
                 const p1 = plan.toParams(v.dims, op);
@@ -6989,17 +7016,18 @@ fn dispatchReduceAxisMetal(
             }
         },
         .bool_col => {
-            const plan = stockMlxReducePlan(v.dims, 1);
             const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_col");
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .col_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const p1 = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(sc, 1);
                 try enc.setValue(QsMlxReduceParams, &p1, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
                 if (enc.recorder == null) enc.memoryBarrierBuffers();
 
                 const p2 = plan.colPass2Params(v.dims, op);
@@ -7007,15 +7035,16 @@ fn dispatchReduceAxisMetal(
                 try enc.setTensorReadOnly(sc, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &p2, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const mlx_params = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_longcolumn) {
                 const mlx_params = plan.toParams(v.dims, op);
                 try enc.bindPipeline(ticket, pso);
@@ -7176,13 +7205,17 @@ fn argmaxUseTwoPass(dims: ArgmaxAxisDims) bool {
     return dims.inner == 1 and dims.outer > 0 and dims.outer <= 16 and dims.reduce_len > 4096;
 }
 
-fn argmaxPlan(reduce_len: u32, elem_bytes: u32) StockMlxReducePlan {
-    return stockMlxReducePlan(.{
+fn argmaxPlanWithLimit(reduce_len: u32, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
+    return stockMlxReducePlanWithLimit(.{
         .outer = 1,
         .reduce_len = reduce_len,
         .inner = 1,
         .all_reduce = true,
-    }, elem_bytes);
+    }, elem_bytes, pso_max_threads);
+}
+
+fn argmaxPlan(reduce_len: u32, elem_bytes: u32) StockMlxReducePlan {
+    return argmaxPlanWithLimit(reduce_len, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
 }
 
 fn argmaxAxisDims(
@@ -7378,7 +7411,6 @@ pub fn argmaxAxisWithScratch(
     switch (v.route) {
         .two_pass_bf16, .two_pass_f32, .two_pass_i32 => {
             const sc = scratch_opt orelse return Error.InvalidShape;
-            const plan = argmaxPlan(v.dims.reduce_len, reduceElemBytes(src.dtype));
             const p1_name: [:0]const u8 = switch (v.route) {
                 .two_pass_bf16 => "qs_argmax_axis_p1_bf16",
                 .two_pass_f32 => "qs_argmax_axis_p1_f32",
@@ -7388,6 +7420,8 @@ pub fn argmaxAxisWithScratch(
             const p2_name: [:0]const u8 = if (v.route == .two_pass_i32) "qs_argmax_axis_p2_i32" else "qs_argmax_axis_p2_f32";
             const pso1 = try getGroupOpsNormReducePso(dev, cache, p1_name);
             const pso2 = try getGroupOpsNormReducePso(dev, cache, p2_name);
+            const plan = argmaxPlanWithLimit(v.dims.reduce_len, reduceElemBytes(src.dtype), pso1.maxTotalThreadsPerThreadgroup());
+            const tg2 = mlxThreadgroupThreads(pso2, plan.outer_blocks, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             const ap: QsArgmaxParams = .{
                 .outer = v.dims.outer,
                 .reduce_len = v.dims.reduce_len,
@@ -7408,7 +7442,7 @@ pub fn argmaxAxisWithScratch(
             try enc.setTensorReadOnly(sc, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsArgmaxParams, &ap, 2);
-            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ plan.tg2, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ tg2, 1, 1 });
         },
         .one_pass_bf16, .one_pass_f32, .one_pass_i32 => {
             const fn_name: [:0]const u8 = switch (v.route) {
@@ -7418,10 +7452,10 @@ pub fn argmaxAxisWithScratch(
                 else => unreachable,
             };
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
-            const tg_x: u32 = if (v.dims.inner == 1) blk: {
-                const reads = ceilDiv(v.dims.reduce_len, 4);
-                break :blk @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
-            } else 256;
+            const tg_x: u32 = if (v.dims.inner == 1)
+                mlxThreadgroupThreads(pso, v.dims.reduce_len, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS)
+            else
+                256;
             const stride: u32 = tg_x * 4;
             const blocks: u32 = if (v.dims.inner == 1) v.dims.reduce_len / stride else 0;
             const extra: u32 = if (v.dims.inner == 1) v.dims.reduce_len - blocks * stride else v.dims.reduce_len;
@@ -7525,7 +7559,7 @@ pub const reduce_row_looped_3d_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(ReduceRowLooped3dArg.src),
+            .dtype_as = @backingInt(ReduceRowLooped3dArg.src),
             .layout = REDUCE_ROW_LOOPED_3D_LAYOUT,
             .extent = .at_least,
             .in_place_with = null,
@@ -7561,26 +7595,26 @@ pub fn reduceRowLooped3d(
     });
     const v = try op_contract.validate(&reduce_row_looped_3d_contract, r, &facts, {});
     const is_bf16 = v.route == .bf16;
-    const plan = stockMlxReducePlan(.{
+    const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+    const plan = stockMlxReducePlanWithLimit(.{
         .outer = v.dims.kept,
         .reduce_len = v.dims.row_len,
         .inner = 1,
         .all_reduce = false,
-    }, if (is_bf16) 2 else 4);
+    }, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
     const mlx_params: QsMlxReduceParams = .{
         .outer = v.dims.kept,
         .reduce_len = v.dims.row_len,
         .inner = 1,
         .op = 0,
-        .plan_kind = @intFromEnum(StockMlxReduceKind.row_looped_nr),
+        .plan_kind = @backingInt(StockMlxReduceKind.row_looped_nr),
         .outer_blocks = v.dims.non_row,
         .chunk_len = v.dims.row_stride,
         .blocks = plan.blocks,
         .extra = plan.extra,
         .tg2 = 0,
     };
-    const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
-    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -7655,7 +7689,7 @@ pub const logsumexp_last_dim_contract: op_contract.OpContract(LogsumexpLastDimAr
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 }),
-            .dtype_as = @intFromEnum(LogsumexpLastDimArg.src),
+            .dtype_as = @backingInt(LogsumexpLastDimArg.src),
             .layout = .init(.{
                 .block_f32 = .row_contiguous,
                 .block_bf16 = .row_contiguous,
@@ -8077,7 +8111,7 @@ pub const slice_update_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
             .dtypes = DTYPE_124_BYTES,
-            .dtype_as = @intFromEnum(SliceUpdateArg.dst),
+            .dtype_as = @backingInt(SliceUpdateArg.dst),
             .layout = .init(.{ .vec16 = .inner_unit, .scalar = .strided }),
             .extent = .exact,
             .in_place_with = null,
@@ -8258,7 +8292,7 @@ pub const slice_update_inplace_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
             .dtypes = DTYPE_124_BYTES,
-            .dtype_as = @intFromEnum(SliceUpdateArg.dst),
+            .dtype_as = @backingInt(SliceUpdateArg.dst),
             .layout = .init(.{ .kv_append = .inner_unit, .generic = .strided }),
             .extent = .exact,
             .in_place_with = null,
@@ -8429,7 +8463,7 @@ pub const kv_append_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(KvAppendArg.src),
+            .dtype_as = @backingInt(KvAppendArg.src),
             .layout = .init(.{ .metal = .inner_unit }),
             .extent = .exact,
             .in_place_with = null,
@@ -8562,7 +8596,7 @@ pub const kv_append_pair_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(KvAppendPairArg.k_src),
+            .dtype_as = @backingInt(KvAppendPairArg.k_src),
             .layout = KV_PAIR_INNER_UNIT,
             .extent = .exact,
             .in_place_with = null,
@@ -8572,7 +8606,7 @@ pub const kv_append_pair_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(KvAppendPairArg.k_src),
+            .dtype_as = @backingInt(KvAppendPairArg.k_src),
             .layout = KV_PAIR_INNER_UNIT,
             .extent = .exact,
             .in_place_with = null,
@@ -8582,7 +8616,7 @@ pub const kv_append_pair_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(KvAppendPairArg.k_src),
+            .dtype_as = @backingInt(KvAppendPairArg.k_src),
             .layout = KV_PAIR_INNER_UNIT,
             .extent = .exact,
             .in_place_with = null,

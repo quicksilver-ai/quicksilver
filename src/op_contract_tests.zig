@@ -598,7 +598,7 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
     const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
 
     for (std.enums.values(qs.ext.llm.RmsNormResidualRoute)) |route| {
-            const bk: hal.BackendKind = switch (route) {
+        const bk: hal.BackendKind = switch (route) {
             .metal => .metal,
         };
         const vt = CountingMock.makeVTable(bk);
@@ -1519,7 +1519,6 @@ fn expectDispatchedInList(dispatched: []const []const u8, allowed: []const [:0]c
     }
 }
 
-
 const expectAllInKernelList = expectDispatchedInList;
 
 fn makeNamedNaxDev(vt: *const hal.VTable, dev_name: []const u8, supports_nax: bool) qs.Error!qs.Device {
@@ -2311,7 +2310,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         CountingMock.resetCounts();
         try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pl, out, 0.125, false, 0, 0));
         try std.testing.expectError(Error.InvalidDType, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4, 2, 4, 64 }, .float32), pm, pl, out, 0.125, false, 0, blocks));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 - 1 }, .bfloat16), pm, pl, out, 0.125, false, 0, blocks));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{4 * 2 * 4 * 64 - 1}, .bfloat16), pm, pl, out, 0.125, false, 0, blocks));
         try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, makeBufTensor(0x50000, 0, &.{31}, .float32), pl, out, 0.125, false, 0, blocks));
         try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pm, out, 0.125, false, 0, blocks));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -2324,7 +2323,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid larger partials (at_least) dispatch both stages.
-        const po_big = makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 + 32 }, .bfloat16);
+        const po_big = makeBufTensor(0x40000, 0, &.{4 * 2 * 4 * 64 + 32}, .bfloat16);
         CountingMock.resetCounts();
         try qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po_big, pm, pl, out, 0.125, false, 0, blocks);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
@@ -2430,7 +2429,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
             const qd = makeBufTensor(0x10000, 0, &.{ 1, 16, 4, d }, .bfloat16);
             const kd = makeBufTensor(0x20000, 0, &.{ 1, 2, 256, d }, .bfloat16);
             const vd = makeBufTensor(0x30000, 0, &.{ 1, 2, 256, d }, .bfloat16);
-            const pd = makeBufTensor(0x40000, 0, &.{ sm_elems * d + 16 }, .float32);
+            const pd = makeBufTensor(0x40000, 0, &.{sm_elems * d + 16}, .float32);
             const sd = makeBufTensor(0x50000, 0, &.{sm_elems + 8}, .float32);
             const md = makeBufTensor(0x60000, 0, &.{sm_elems + 8}, .float32);
             const od = makeBufTensor(0x70000, 0, &.{ 1, 16, 4, d }, .bfloat16);
@@ -3506,8 +3505,41 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
             try qs.ops.rmsNorm(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16), makeBufTensor(0x40000, 0, &.{8192}, .bfloat16), makeBufTensor(0x80000, 0, &.{ 2, 8192 }, .bfloat16), 1e-5, .mlx);
             try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
 
-            // 5. Fixed-BN=32 SDPA MLX kernels cannot silently clamp below 1024; fail closed with ThreadgroupSizeExceeded.
+            // 5. Reduction plans (all_2pass, row_chunk, argmax 1-pass) clamp cleanly to 512;
+            //    fixed BM=32xBN=32 col_2pass and fixed-BN=32 SDPA fail closed with ThreadgroupSizeExceeded.
             {
+                try qs.ops.reduceAxis(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .float32), makeBufTensor(0x20000, 0, &.{2}, .float32), 1, .sum, .mlx);
+                try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+                const p512_big = qs.ops.stockMlxReducePlanWithLimit(.{ .outer = 1, .reduce_len = 32_000_000, .inner = 1, .all_reduce = true }, 4, 512);
+                try std.testing.expectEqual(@as(u32, 512), p512_big.tg_x);
+                try std.testing.expectEqual(@as(u32, 512), p512_big.tg2);
+                const p512_p2 = p512_big.pass2Params(32_000_000, .sum);
+                try std.testing.expectEqual(@as(u32, 2), p512_p2.blocks);
+                try std.testing.expectEqual(@as(u32, 0), p512_p2.extra);
+                try qs.ops.argmaxAxis(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .uint32), 1);
+                try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+                try qs.ops.argmaxAxisWithScratch(
+                    dev,
+                    &cache_512,
+                    &enc,
+                    makeBufTensor(0x10000, 0, &.{ 1, 20_000_000 }, .float32),
+                    makeBufTensor(0x20000, 0, &.{1}, .uint32),
+                    1,
+                    makeBufTensor(0x30000, 0, &.{8192}, .uint32),
+                );
+                try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.reduceAxisWithScratch(
+                    dev,
+                    &cache_512,
+                    &enc,
+                    makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .float32),
+                    makeBufTensor(0x20000, 0, &.{ 2, 64 }, .float32),
+                    1,
+                    .sum,
+                    makeBufTensor(0x30000, 0, &.{4096}, .float32),
+                    .mlx,
+                ));
+
                 const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
                 const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
                 const v_t = makeBufTensor(0x30000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
