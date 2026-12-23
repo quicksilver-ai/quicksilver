@@ -12,6 +12,7 @@
 script	runners	when	owner	reason
 scripts/abi/check-coverage-tsv.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/check-model.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/abi/test-callscan.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-check-model.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-mlx-abi-gates.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-opdiff.py	ci:ci.yml:macos-gpu	always	metal	-

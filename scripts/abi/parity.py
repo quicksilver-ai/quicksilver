@@ -255,7 +255,7 @@ FORMS.update({
     'gather_qmm_canary': (2, (3, 3), (128,)), 'gather_qmm_routes': (2, (3, 3), (1024, 2048)),
     'sdpa_gqa8_causal': (3, (4, 4), (1, 4, 6, 12, 64, 512)),
     'sdpa_gqa8_nocausal': (3, (4, 4), (6, 12)),
-    'sdpa_gqa8_masked': (4, (4, 4), (1,)),
+    'sdpa_gqa8_masked': (4, (4, 4), (1, 6, 12)),
     'conv1d_dw_k4': (2, (3, 3), (1, 3)),
     'sdpa_gqa8_fused_refusal': (3, (4, 4), (32,)),
     'argpartition_last': (1, ANY, (8, 512)), 'put_along_axis_perm': (1, (1, 1), None),
