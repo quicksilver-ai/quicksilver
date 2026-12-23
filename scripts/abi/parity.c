@@ -3848,6 +3848,7 @@ static void f_runtime_text(const row *r) {
     OK(mlx_get_array_buffer_size(&v,vb)); PUT("%d;",v>0);
     OK(mlx_vector_array_free(va)); OK(mlx_vector_array_free(vb)); release(a); release(b);
     bool cuda=true; OK(mlx_cuda_is_available(&cuda)); PUT("%d;",cuda);
+    mlx_vector_string archs=mlx_vector_string_new(); OK(mlx_cuda_get_arch_list(&archs)); PUT("%zu;",mlx_vector_string_size(archs)); OK(mlx_vector_string_free(archs));
     mlx_fast_cuda_kernel_config c=mlx_fast_cuda_kernel_config_new();
     PUT("%d",mlx_fast_cuda_kernel_config_set_grid(c,1,1,1)|mlx_fast_cuda_kernel_config_set_thread_group(c,1,1,1)|
         mlx_fast_cuda_kernel_config_set_init_value(c,0)|mlx_fast_cuda_kernel_config_set_verbose(c,false)|
