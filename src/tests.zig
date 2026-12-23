@@ -14093,6 +14093,144 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
     }
 }
 
+test "mlx_sdpa_stock (#1345 PR 2): Layer-1 visibleKeys, 2-pass blocks, split, NAX/Steel, unfused" {
+    const stock = qs.mlx_sdpa_stock;
+
+    // visible_keys (`scaled_dot_product_attention.cpp:694-700`)
+    try std.testing.expectEqual(@as(u32, 4096), stock.visibleKeys(4096, 1, -1, false));
+    try std.testing.expectEqual(@as(u32, 512), stock.visibleKeys(4096, 1, 256, false));
+    try std.testing.expectEqual(@as(u32, 259), stock.visibleKeys(4096, 4, 256, true));
+    try std.testing.expectEqual(@as(u32, 515), stock.visibleKeys(4096, 4, 256, false));
+
+    // Max ('s'), Ultra ('d'), Base ('g'), and Paravirtual (0)
+    try std.testing.expectEqual(@as(u32, 64), stock.stockSdpa2PassBlocks('s', 4, 4099));
+    try std.testing.expectEqual(@as(u32, 128), stock.stockSdpa2PassBlocks('s', 5, 4099));
+    try std.testing.expectEqual(@as(u32, 256), stock.stockSdpa2PassBlocks('s', 8, 16384));
+    try std.testing.expectEqual(@as(u32, 128), stock.stockSdpa2PassBlocks('d', 2, 4099));
+    try std.testing.expectEqual(@as(u32, 512), stock.stockSdpa2PassBlocks('d', 6, 16384));
+    try std.testing.expectEqual(@as(u32, 32), stock.stockSdpa2PassBlocks('g', 3, 4099));
+    try std.testing.expectEqual(@as(u32, 64), stock.stockSdpa2PassBlocks(0, 12, 4099));
+    try std.testing.expectEqual(@as(u32, 32), stock.stockSdpa2PassBlocks(0, 2, 4099));
+
+    const base_m5_max = stock.StockSdpaCall{
+        .dtype = .float16,
+        .B = 1,
+        .HQ = 24,
+        .HKV = 8,
+        .SQ = 1,
+        .SK = 512,
+        .D = 128,
+        .is_causal = true,
+        .has_arr_mask = false,
+        .has_sinks = false,
+        .window_size = -1,
+        .force_fused = false,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+    };
+
+    // Llama 3.2 1-pass & 2-pass
+    try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).vector_1pass, std.meta.activeTag(stock.chooseStockSdpa(base_m5_max)));
+    try std.testing.expect(!stock.chooseStockSdpa(base_m5_max).vector_1pass.csl);
+    {
+        var c = base_m5_max;
+        c.SK = 4099;
+        const ch = stock.chooseStockSdpa(c);
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).vector_2pass, std.meta.activeTag(ch));
+        try std.testing.expectEqual(@as(u32, 64), ch.vector_2pass.blocks);
+    }
+    // Windowed SK=4096, w=256 -> n_keys=512 < 1024 -> 1-pass!
+    {
+        var c = base_m5_max;
+        c.HQ = 2;
+        c.HKV = 2;
+        c.SK = 4096;
+        c.window_size = 256;
+        c.is_causal = false;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).vector_1pass, std.meta.activeTag(stock.chooseStockSdpa(c)));
+    }
+    // Paravirtual (arch_size=0) SQ=3, gqa=4 -> blocks=64 (NOT 128!)
+    {
+        var c = base_m5_max;
+        c.HQ = 8;
+        c.HKV = 2;
+        c.SQ = 3;
+        c.SK = 4099;
+        c.supports_nax = false;
+        c.arch_gen = 0;
+        c.arch_size = 0;
+        const ch = stock.chooseStockSdpa(c);
+        try std.testing.expectEqual(@as(u32, 64), ch.vector_2pass.blocks);
+        try std.testing.expect(ch.vector_2pass.csl);
+    }
+    // Split NAX on M5, split Steel on non-NAX HKV>1, unfused on non-NAX HKV==1
+    {
+        var c = base_m5_max;
+        c.HQ = 16;
+        c.HKV = 2;
+        c.SQ = 6;
+        c.SK = 256;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).split_nax, std.meta.activeTag(stock.chooseStockSdpa(c)));
+        c.supports_nax = false;
+        c.arch_gen = 16;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).split_steel, std.meta.activeTag(stock.chooseStockSdpa(c)));
+        c.HQ = 8;
+        c.HKV = 1;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).unfused, std.meta.activeTag(stock.chooseStockSdpa(c)));
+    }
+    // Sinks with SQ*gqa > 32 -> unfused (never vector!)
+    {
+        var c = base_m5_max;
+        c.HQ = 16;
+        c.HKV = 2;
+        c.SQ = 6;
+        c.SK = 64;
+        c.has_sinks = true;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).unfused, std.meta.activeTag(stock.chooseStockSdpa(c)));
+    }
+    // Masked prefill SQ=16 -> full_nax on M5, full_steel on non-NAX
+    {
+        var c = base_m5_max;
+        c.SQ = 16;
+        c.SK = 64;
+        c.is_causal = false;
+        c.has_arr_mask = true;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).full_nax, std.meta.activeTag(stock.chooseStockSdpa(c)));
+        c.supports_nax = false;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).full_steel, std.meta.activeTag(stock.chooseStockSdpa(c)));
+    }
+    // D=72 prefill -> full_steel even on NAX; D=192 -> unfused; D=256 f16 SQ=512 BH=8 -> full_nax, f32 SQ=512 -> unfused
+    {
+        var c = base_m5_max;
+        c.SQ = 41;
+        c.SK = 67;
+        c.D = 72;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).full_steel, std.meta.activeTag(stock.chooseStockSdpa(c)));
+        c.D = 192;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).unfused, std.meta.activeTag(stock.chooseStockSdpa(c)));
+        c.D = 256;
+        c.HQ = 8;
+        c.HKV = 2;
+        c.SQ = 512;
+        c.SK = 512;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).full_nax, std.meta.activeTag(stock.chooseStockSdpa(c)));
+        c.dtype = .float32;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).unfused, std.meta.activeTag(stock.chooseStockSdpa(c)));
+        c.SQ = 1024;
+        c.SK = 1024;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).full_nax, std.meta.activeTag(stock.chooseStockSdpa(c)));
+    }
+    // force_fused with SQ > SK causal -> refuse_force_fused
+    {
+        var c = base_m5_max;
+        c.SQ = 32;
+        c.SK = 16;
+        c.force_fused = true;
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaChoice).refuse_force_fused, std.meta.activeTag(stock.chooseStockSdpa(c)));
+    }
+}
+
 test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");

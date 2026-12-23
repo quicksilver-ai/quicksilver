@@ -1973,3 +1973,92 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX rout
         }
     }
 }
+
+test "gpu: #1345 PR 2 float16 and float32 SDPA zero-cast proof and mask/sinks dtype promotion" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+
+    const m = qs.mlx;
+    defer m.shutdown();
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    // 0. Positive control: prove castAnyDispatchCountForTest observes a real float16 -> float32 cast.
+    {
+        var ctrl = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1345_1FFF });
+        defer ctrl.deinit();
+        const before_ctrl = m.castAnyDispatchCountForTest();
+        const x16 = (try ctrl.mlxInput("x16", .float16, &.{4}, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        var x32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x32, x16, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x32));
+        try std.testing.expect(m.castAnyDispatchCountForTest() > before_ctrl);
+        try ctrl.finish();
+    }
+
+    // 1. Native float16 & float32 SDPA across 1-pass vector, 2-pass vector (Llama gqa=3 & Qwen2.5 gqa=7),
+    //    windowed decode, split attention, NAX prefill, and non-NAX Steel prefill (d72):
+    //    assert ZERO qs_cast_any and ZERO castBox dispatches!
+    const cast_any_before = m.castAnyDispatchCountForTest();
+    const cast_box_before = m.castBoxDispatchCountForTest();
+
+    const ShapeCase = struct { hq: i32, hkv: i32, sq: i32, sk: i32, d: i32, win: c_int, causal: bool };
+    const cases = [_]ShapeCase{
+        .{ .hq = 24, .hkv = 8, .sq = 1, .sk = 67, .d = 128, .win = -1, .causal = true }, // Llama 3.2 1-pass
+        .{ .hq = 24, .hkv = 8, .sq = 1, .sk = 4099, .d = 128, .win = -1, .causal = true }, // Llama 3.2 2-pass
+        .{ .hq = 28, .hkv = 4, .sq = 1, .sk = 4099, .d = 128, .win = -1, .causal = true }, // Qwen2.5 2-pass
+        .{ .hq = 6, .hkv = 3, .sq = 1, .sk = 4096, .d = 128, .win = 256, .causal = false }, // Windowed 1-pass
+        .{ .hq = 16, .hkv = 2, .sq = 6, .sk = 256, .d = 128, .win = -1, .causal = true }, // Split attention
+        .{ .hq = 6, .hkv = 3, .sq = 64, .sk = 141, .d = 128, .win = -1, .causal = true }, // Prefill NAX/Steel
+        .{ .hq = 6, .hkv = 3, .sq = 41, .sk = 67, .d = 72, .win = -1, .causal = true }, // Prefill non-NAX d72
+    };
+
+    for ([_]qs.DType{ .float16, .float32 }) |dt| {
+        for (cases, 0..) |sc, ci| {
+            var tc = try test_operands.Case.init(&ctx, std.testing.allocator, .{
+                .seed = 0x1345_2000 + @as(u64, ci) * 17 + @intFromEnum(dt),
+            });
+            defer tc.deinit();
+            const TdSpec = struct { B: i32, HQ: i32, HKV: i32, SQ: i32, SK: i32, D: i32 };
+            const spec: TdSpec = .{ .B = 1, .HQ = sc.hq, .HKV = sc.hkv, .SQ = sc.sq, .SK = sc.sk, .D = sc.d };
+            const td = if (sc.sq == 1)
+                try tc.dimsAllow(spec, .{ .one = &.{ .B, .SQ }, .equal = &.{.{ .B, .SQ }} })
+            else
+                try tc.dimsAllow(spec, .{ .one = &.{.B} });
+            const q = (try tc.mlxInput("q", dt, &.{ td.B, td.HQ, td.SQ, td.D }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+            const k = (try tc.mlxInput("k", dt, &.{ td.B, td.HKV, td.SK, td.D }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+            const v = (try tc.mlxInput("v", dt, &.{ td.B, td.HKV, td.SK, td.D }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(sc.d))));
+            const mode: [*:0]const u8 = if (sc.causal) "causal" else "";
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&out, q, k, v, scale, sc.win, mode, none, none, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+            try std.testing.expectEqual(if (dt == .float16) m.mlx_dtype.float16 else m.mlx_dtype.float32, m.mlx_array_dtype(out));
+            try tc.finish();
+        }
+    }
+
+    try std.testing.expectEqual(cast_any_before, m.castAnyDispatchCountForTest());
+    try std.testing.expectEqual(cast_box_before, m.castBoxDispatchCountForTest());
+
+    // 2. Promotion refusal: float16 queries must reject float32 mask and float32 sinks (Stock MLX fast.cpp:942-958).
+    {
+        var rc = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1345_3000 });
+        defer rc.deinit();
+        const rd = try rc.dimsAllow(.{ .B = 1, .HQ = 6, .HKV = 3, .SQ = 2, .SK = 16, .D = 64 }, .{ .one = &.{.B} });
+        const q = (try rc.mlxInput("q", .float16, &.{ rd.B, rd.HQ, rd.SQ, rd.D }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const k = (try rc.mlxInput("k", .float16, &.{ rd.B, rd.HKV, rd.SK, rd.D }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const v = (try rc.mlxInput("v", .float16, &.{ rd.B, rd.HKV, rd.SK, rd.D }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const m32 = (try rc.mlxInput("m32", .float32, &.{ rd.B, rd.HQ, rd.SQ, rd.SK }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const s32 = (try rc.mlxInput("s32", .float32, &.{rd.HQ}, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention_window(&out, q, k, v, 0.125, -1, "array", m32, none, false, s) != 0);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention_window(&out, q, k, v, 0.125, -1, "", none, s32, false, s) != 0);
+        try rc.finish();
+    }
+}

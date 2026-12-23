@@ -13,3 +13,9 @@ kernels/qs_mlx_steel_gemm_f32_nax.metal	metal	mlx_safe
 kernels/qs_mlx_steel_gemm_splitk_f32_nax.metal	metal	mlx_safe
 kernels/qs_mlx_gemv_f32.metal	metal	mlx_safe
 kernels/qs_mlx_rope.metal	metal	mlx_safe
+kernels/qs_mlx_sdpa_vector_f16.metal	metal	mlx_safe
+kernels/qs_mlx_sdpa_vector_f32.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_f16.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_f32.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_nax_f16.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_nax_f32.metal	metal	mlx_safe
