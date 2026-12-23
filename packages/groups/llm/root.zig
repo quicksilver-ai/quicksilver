@@ -35,6 +35,11 @@ pub const CORE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.Q
 pub const ARGMAX_PARTIALS_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, ARGMAX_PARTIALS_SOURCE);
 pub const TRANSCENDENTAL_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, TRANSCENDENTAL_SOURCE);
 
+pub const HeaderInput = common_header.HeaderInput;
+pub const CORE_HEADERS: []const HeaderInput = common_header.staticMslHeaders(CORE_SOURCE);
+pub const ARGMAX_PARTIALS_HEADERS: []const HeaderInput = common_header.staticMslHeaders(ARGMAX_PARTIALS_SOURCE);
+pub const TRANSCENDENTAL_HEADERS: []const HeaderInput = common_header.staticMslHeaders(TRANSCENDENTAL_SOURCE);
+
 pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_greedy_argmax_bf16",
     "qs_llm_greedy_argmax_f32",

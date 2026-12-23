@@ -1828,67 +1828,72 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
     const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
 
     inline for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |order| {
-        const mode = qs.math_mode.fromOrder(order);
+        const order_mode = qs.math_mode.fromOrder(order);
+        const mm_expected = qs.metal_units.primaryMode(.kg_ops_matmul);
         const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", order);
-        try std.testing.expectEqual(mode, p_mm.math_mode);
+        try std.testing.expectEqual(mm_expected, p_mm.math_mode);
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             kg_ops.MATMUL_MSL.ptr,
             kg_ops.MATMUL_MSL.len,
             m32_lv,
-            @intFromEnum(mode),
+            @intFromEnum(mm_expected),
         }));
 
         if (has_nax) {
-            const nax_ops_expected = qs.math_mode.resolveOrderMode(.native, order, qs.metal_units.primaryMode(.qs_nax_ops));
+            const ops_nax_expected = qs.metal_units.primaryMode(.qs_nax_ops);
             const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", order);
-            try std.testing.expectEqual(nax_ops_expected, p_nax.math_mode);
+            try std.testing.expectEqual(ops_nax_expected, p_nax.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 m40_lv,
-                @intFromEnum(nax_ops_expected),
+                @intFromEnum(ops_nax_expected),
             }));
 
+            const gemm_expected = qs.metal_units.primaryMode(.qs_mlx_nax_gemm_thin);
             const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16", order);
-            try std.testing.expectEqual(mode, p_thin.math_mode);
+            try std.testing.expectEqual(gemm_expected, p_thin.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
                 m40_lv,
-                @intFromEnum(mode),
+                @intFromEnum(gemm_expected),
             }));
 
+            const qmm_expected = qs.metal_units.primaryMode(.qs_mlx_nax_qmm);
             const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16", order);
-            try std.testing.expectEqual(mode, p_qmm.math_mode);
+            try std.testing.expectEqual(qmm_expected, p_qmm.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
                 m40_lv,
-                @intFromEnum(mode),
+                @intFromEnum(qmm_expected),
             }));
 
+            // Site 6 (`mlx_nax_qmm.naxOpsBundle`) moved to `.mlx_safe` (#520 MM-2b, M5 Ultra confirmed).
             const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", order);
-            try std.testing.expectEqual(nax_ops_expected, p_qmm_ops.math_mode);
+            try std.testing.expectEqual(ops_nax_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 m40_lv,
-                @intFromEnum(nax_ops_expected),
+                @intFromEnum(ops_nax_expected),
             }));
 
+            // Site 7 (`mlx_nax_sdpa`) stays order-dependent (#520 D5 exception).
             const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256", order);
-            try std.testing.expectEqual(mode, p_sdpa.math_mode);
+            try std.testing.expectEqual(order_mode, p_sdpa.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
                 m40_lv,
-                @intFromEnum(mode),
+                @intFromEnum(order_mode),
             }));
         }
     }
