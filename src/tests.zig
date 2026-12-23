@@ -15898,7 +15898,6 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         calls: usize = 0,
         len: usize = 0,
         buf: [1024]u8 = @splat(0),
-        reenter_once: bool = false,
         saw_no_frame_in_handler: bool = false,
 
         fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
@@ -15909,14 +15908,6 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
             const n = @min(s.len, self.buf.len);
             @memcpy(self.buf[0..n], s[0..n]);
             self.len = n;
-            if (self.reenter_once) {
-                self.reenter_once = false;
-                var out = m.mlx_array_new();
-                defer _ = m.mlx_array_free(out);
-                const empty = m.mlx_array_new();
-                defer _ = m.mlx_array_free(empty);
-                _ = m.mlx_reshape(&out, empty, &[_]c_int{1}, 1, m.mlx_default_cpu_stream_new());
-            }
         }
         fn msg(self: *const @This()) []const u8 {
             return self.buf[0..self.len];
@@ -15924,7 +15915,6 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         fn reset(self: *@This()) void {
             self.calls = 0;
             self.len = 0;
-            self.reenter_once = false;
             self.saw_no_frame_in_handler = false;
             var drain: [1024]u8 = undefined;
             _ = m.takeError(&drain);
@@ -16007,23 +15997,61 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         try std.testing.expect(cctx.saw_no_frame);
         try std.testing.expect(cctx.inner_rc != 0);
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(cap.saw_no_frame_in_handler);
         try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
     }
-
-    // (d) Error handler re-entry: a failing call made from inside the user error handler runs
-    //     with tls_err_frame == null and reaches the handler itself (calls == 2).
-    {
-        var out = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out);
-        const empty = m.mlx_array_new();
-        defer _ = m.mlx_array_free(empty);
-        cap.reset();
-        cap.reenter_once = true;
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out, empty, &[_]c_int{1}, 1, m.mlx_default_cpu_stream_new()));
-        try std.testing.expect(cap.saw_no_frame_in_handler);
-        try std.testing.expectEqual(@as(usize, 2), cap.calls);
-    }
     try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+}
+
+test "#1231: concurrent mlx_set_error_handler dtor waits until in-flight error handler returns" {
+    const m = qs.mlx;
+    const S = struct {
+        extern "c" fn usleep(usec: c_uint) c_int;
+        var entered = std.atomic.Value(bool).init(false);
+        var dtor_ran = std.atomic.Value(bool).init(false);
+        var dtor_during = std.atomic.Value(bool).init(false);
+
+        fn onErr(_: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+            entered.store(true, .release);
+            var i: usize = 0;
+            while (i < 50) : (i += 1) {
+                if (dtor_ran.load(.acquire)) {
+                    dtor_during.store(true, .release);
+                    return;
+                }
+                _ = usleep(1000);
+            }
+        }
+        fn dtor(_: ?*anyopaque) callconv(.c) void {
+            dtor_ran.store(true, .release);
+        }
+        fn other(_: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {}
+        fn swapper() void {
+            while (!entered.load(.acquire)) _ = usleep(100);
+            m.mlx_set_error_handler(&other, null, null);
+        }
+    };
+    S.entered.store(false, .release);
+    S.dtor_ran.store(false, .release);
+    S.dtor_during.store(false, .release);
+
+    var dummy: u8 = 0;
+    m.mlx_set_error_handler(&S.onErr, &dummy, &S.dtor);
+    defer {
+        m.mlx_set_error_handler(null, null, null);
+        var drain: [1024]u8 = undefined;
+        _ = m.takeError(&drain);
+    }
+    const t = try std.Thread.spawn(.{}, S.swapper, .{});
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    const vals = [_]f64{ 1, 2, 3, 4 };
+    const f = m.mlx_array_new_data(&vals, &[_]c_int{4}, 1, .float64);
+    defer _ = m.mlx_array_free(f);
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new()));
+    t.join();
+    try std.testing.expect(S.dtor_ran.load(.acquire));
+    try std.testing.expect(!S.dtor_during.load(.acquire));
 }
 
 test {

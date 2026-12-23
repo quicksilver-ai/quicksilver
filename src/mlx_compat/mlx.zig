@@ -259,24 +259,18 @@ fn commitGlobalError(msg: []const u8) void {
     @memcpy(cur_buf[0..cur_n], msg[0..cur_n]);
     cur_buf[cur_n] = 0;
 
-    var handler: mlx_error_handler_func = null;
-    var handler_data: ?*anyopaque = null;
-    {
-        _ = std.c.pthread_mutex_lock(&g_err_mu);
-        defer _ = std.c.pthread_mutex_unlock(&g_err_mu);
-        if (!g_err_latched.load(.acquire)) {
-            @memcpy(g_err_buf[0..cur_n], cur_buf[0..cur_n]);
-            g_err_buf[cur_n] = 0;
-            g_err_len = cur_n;
-            g_err_latched.store(true, .release);
-        }
-        handler = g_err_handler;
-        handler_data = g_err_handler_data;
+    _ = std.c.pthread_mutex_lock(&g_err_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_err_mu);
+    if (!g_err_latched.load(.acquire)) {
+        @memcpy(g_err_buf[0..cur_n], cur_buf[0..cur_n]);
+        g_err_buf[cur_n] = 0;
+        g_err_len = cur_n;
+        g_err_latched.store(true, .release);
     }
-    if (handler) |h| {
+    if (g_err_handler) |h| {
         const susp = SuspendedErrFrame.enter();
         defer susp.exit();
-        h(@ptrCast(&cur_buf), handler_data);
+        h(@ptrCast(&cur_buf), g_err_handler_data);
     }
 }
 
