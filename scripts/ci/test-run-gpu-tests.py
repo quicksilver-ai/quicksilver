@@ -534,6 +534,7 @@ class RunGpuTestsUnit(unittest.TestCase):
             "gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe",
             "gpu_tests.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode",
             "gpu_tests.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)",
+            "gpu_tests.residency.test.gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)",
         }
         self.assertTrue(
             expected_required.issubset(set(req_tests)),
