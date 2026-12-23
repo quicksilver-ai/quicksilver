@@ -3290,7 +3290,7 @@ fn resExpectTakenError(want: []const u8) !void {
     try std.testing.expectEqualStrings(want, qs.mlx.takeError(&buf) orelse return error.NoErrorLatched);
 }
 
-const res_slice_update_refusal = "ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant";
+const res_slice_update_refusal = "mlx_slice_update_inplace: ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant";
 const res_replay_refusal = "ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant";
 
 /// A writable float32 array holding `vals`: a copy of a host-made one, which is `.tiny_const`.
@@ -3400,7 +3400,7 @@ test "gpu: a loaded array's read-only file mapping is never written in place" {
     // No mutable host pointer is handed out for the mapping. The small host-made array takes host
     // writes through mlx_array_data_raw (its hold gate), as stock's arrays do.
     try std.testing.expect(m.mlx_array_data_raw(w) == null);
-    try resExpectTakenError("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
+    try resExpectTakenError("mlx_array_data_raw: ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
     const small_raw: [*]f32 = @ptrCast(@alignCast(m.mlx_array_data_raw(small) orelse return error.NoHostPointer));
     small_raw[0] = 7.0;
     try std.testing.expectEqualSlices(f32, &.{ 7.0, 2.0, 3.0, 4.0 }, m.mlx_array_data_float32(small).?[0..4]);

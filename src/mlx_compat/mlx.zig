@@ -262,7 +262,7 @@ fn finalizeErrFrame(op: []const u8, frame: *ErrFrame, fallback_if_empty: bool) v
     if (msg.len == 0) {
         if (!fallback_if_empty) return;
         msg = std.fmt.bufPrint(&fallback_buf, "{s}: failed", .{op}) catch op;
-    } else if (frame.prev == null and std.mem.indexOf(u8, msg, op) == null) {
+    } else if (frame.prev == null and op.len > 0 and std.mem.indexOf(u8, msg, op) == null) {
         msg = std.fmt.bufPrint(&fallback_buf, "{s}: {s}", .{ op, msg }) catch msg;
     }
     if (frame.prev) |parent| {
@@ -6377,7 +6377,13 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!RuntimeEpoch {
-        return self.replayIntoOpenStream(dynamic_inputs, out_arrays);
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        return self.replayIntoOpenStream(dynamic_inputs, out_arrays) catch |err| {
+            finalizeErrFrame("", &frame, false);
+            return err;
+        };
     }
 
     pub fn replayAndWait(
@@ -6385,7 +6391,13 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!ext.GpuTiming {
-        return self.replaySubmit(dynamic_inputs, out_arrays, true);
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        return self.replaySubmit(dynamic_inputs, out_arrays, true) catch |err| {
+            finalizeErrFrame("", &frame, false);
+            return err;
+        };
     }
 };
 
@@ -21712,7 +21724,14 @@ pub const slice_a_test = struct {
 
     pub fn sync(self: *EpochStream) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        try self.sync();
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        self.sync() catch |err| {
+            if (frame.len == 0) setZigErrorWithCause(err, "");
+            finalizeErrFrame("", &frame, true);
+            return err;
+        };
     }
 
     pub fn syncTerminal(self: *EpochStream) void {
@@ -21722,7 +21741,14 @@ pub const slice_a_test = struct {
 
     pub fn waitForEpoch(self: *EpochStream, ep: u64) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        try self.waitForEpoch(ep);
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        self.waitForEpoch(ep) catch |err| {
+            if (frame.len == 0) setZigErrorWithCause(err, "");
+            finalizeErrFrame("", &frame, true);
+            return err;
+        };
     }
 
     pub fn waitForEpochTerminal(self: *EpochStream, ep: u64) void {
