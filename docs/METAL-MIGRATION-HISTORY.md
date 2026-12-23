@@ -180,7 +180,8 @@ The risk register moved to [Metal safety rules in the code today](METAL-EPIC.md#
 | NAX | The Neural Accelerator matrix units of Apple M5 GPUs, used through Metal 4 ([ARCHITECTURE.md](ARCHITECTURE.md#terms)). |
 | MSL | Metal Shading Language, the language of the Metal kernels. |
 | BF16 | Brain floating point: a 16-bit float with the same 8-bit exponent as FP32. |
-| GEMV, GEMM | Matrix-vector multiply and matrix-matrix multiply. |
+| GEMV, GEMM | General matrix-vector multiply, and general matrix-matrix multiply ([KERNEL-GROUPS.md](KERNEL-GROUPS.md#terms)). |
+| ULP | Unit in the last place. 0 ULP means identical bits ([ARCHITECTURE.md](ARCHITECTURE.md#terms)). |
 | HINT4L, HINT8 | Hadamard-rotated block codecs for quantized weights, `hint4l_g16_h256` and `hint8_h256` ([hint.zig](../packages/quickformats/src/codecs/hint.zig)). HINT4L uses 4.5 bits per weight ([bit_alloc.zig](../packages/quickquant/src/bit_alloc.zig)). |
 | Website | The B=64 decode workload that the plan targets at 5,049 tok/s or more. The earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) describes it as web-app code generation. |
 | Hard TUI | A second B=64 decode workload in the same benchmark set. The plan does not describe it further. |
