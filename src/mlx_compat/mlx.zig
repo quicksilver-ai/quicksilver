@@ -14780,65 +14780,65 @@ pub fn mlx_quantized_matmul(
     out_dims[x_bf.meta().ndim - 1] = qd.n_dim;
     const out_spec: OutputSpec = .{ .dims = out_dims[0..x_bf.meta().ndim], .dt = .bfloat16 };
 
-    const out: *ArrayBox = if (qd.group_size == 64 and (qd.bits == 4 or qd.bits == 2)) blk_qmm: {
-        const ac_q = activeContext() catch return -1;
-        defer ac_q.release();
-        const ctx_q = ac_q.ctx;
-        const x_bf_t = x_bf.gpuTensor() catch return -1;
-        const wb_t = wb.gpuTensor() catch return -1;
-        const s_bf_t = s_bf.gpuTensor() catch return -1;
-        const b_bf_t = b_bf.gpuTensor() catch return -1;
-        const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
-            ctx_q.dev,
-            qd.x_rows,
-            qd.n_len,
-            qd.k_len,
-            qd.bits,
-            x_bf_t.byteOffset(),
-            wb_t.byteOffset(),
-            s_bf_t.byteOffset(),
-        );
-        if (qd.bits == 4) {
-            const Runner = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor) ext.Error!void {
-                    const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
-                    const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
-                    return ext.ops.mlx_abi.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc, abi_order);
+    const out: *ArrayBox = (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec, s) catch return -1) orelse
+        if (qd.group_size == 64 and (qd.bits == 4 or qd.bits == 2)) blk_qmm: {
+            const ac_q = activeContext() catch return -1;
+            defer ac_q.release();
+            const ctx_q = ac_q.ctx;
+            const x_bf_t = x_bf.gpuTensor() catch return -1;
+            const wb_t = wb.gpuTensor() catch return -1;
+            const s_bf_t = s_bf.gpuTensor() catch return -1;
+            const b_bf_t = b_bf.gpuTensor() catch return -1;
+            const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
+                ctx_q.dev,
+                qd.x_rows,
+                qd.n_len,
+                qd.k_len,
+                qd.bits,
+                x_bf_t.byteOffset(),
+                wb_t.byteOffset(),
+                s_bf_t.byteOffset(),
+            );
+            if (qd.bits == 4) {
+                const Runner = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor) ext.Error!void {
+                        const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
+                        const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+                        return ext.ops.mlx_abi.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc, abi_order);
+                    }
+                };
+                if (scratch_bytes > 0) {
+                    const s_len = std.math.cast(i32, scratch_bytes) orelse return -1;
+                    const s_dims = [_]i32{s_len};
+                    const outs = encodeOpAllocN(2, &.{ x_bf, wb, s_bf, b_bf }, .{
+                        .{ .dims = &s_dims, .dt = .uint8 },
+                        out_spec,
+                    }, Runner.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
+                    outs[0].release();
+                    break :blk_qmm outs[1];
                 }
-            };
-            if (scratch_bytes > 0) {
-                const s_len = std.math.cast(i32, scratch_bytes) orelse return -1;
-                const s_dims = [_]i32{s_len};
-                const outs = encodeOpAllocN(2, &.{ x_bf, wb, s_bf, b_bf }, .{
-                    .{ .dims = &s_dims, .dt = .uint8 },
-                    out_spec,
-                }, Runner.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-                outs[0].release();
-                break :blk_qmm outs[1];
-            }
-            break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, Runner.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-        } else {
-            const RunnerQ2 = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor) ext.Error!void {
-                    const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
-                    const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
-                    return ext.ops.mlx_abi.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc, abi_order);
+                break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, Runner.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
+            } else {
+                const RunnerQ2 = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor) ext.Error!void {
+                        const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
+                        const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+                        return ext.ops.mlx_abi.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc, abi_order);
+                    }
+                };
+                if (scratch_bytes > 0) {
+                    const s_len = std.math.cast(i32, scratch_bytes) orelse return -1;
+                    const s_dims = [_]i32{s_len};
+                    const outs = encodeOpAllocN(2, &.{ x_bf, wb, s_bf, b_bf }, .{
+                        .{ .dims = &s_dims, .dt = .uint8 },
+                        out_spec,
+                    }, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
+                    outs[0].release();
+                    break :blk_qmm outs[1];
                 }
-            };
-            if (scratch_bytes > 0) {
-                const s_len = std.math.cast(i32, scratch_bytes) orelse return -1;
-                const s_dims = [_]i32{s_len};
-                const outs = encodeOpAllocN(2, &.{ x_bf, wb, s_bf, b_bf }, .{
-                    .{ .dims = &s_dims, .dt = .uint8 },
-                    out_spec,
-                }, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-                outs[0].release();
-                break :blk_qmm outs[1];
+                break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
             }
-            break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-        }
-    } else (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec, s) catch return -1) orelse
-        (QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1);
+        } else (QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1);
     defer out.release();
 
     assignRetained(res, out);
@@ -14874,7 +14874,7 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
             .enable_tf32 = true,
             .arch_gen = root.capability.archGen(dev.info.observation),
             .arch_size = root.capability.archSuffix(dev.info.observation),
-            .gpu_cores = root.mlx_nax_qmm.gpuCoreCount(dev),
+            .gpu_cores = dev.info.gpuCoreCount(),
         })) {
             .stock => |p| p,
             .legacy_fallback => return null,
