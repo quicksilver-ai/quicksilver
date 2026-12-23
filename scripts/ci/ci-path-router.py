@@ -644,7 +644,7 @@ ZIG_SYMBOL_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"(?:gemm|gemv|matmul|addmm|splitk|steelaccum|segmented_mm|block_masked_mm|gather_mm|^mlx_outer$|dot_product|bf16dot|f16dot|f32dot|mlx_dot)", re.I), ("matmul",)),
     (re.compile(r"(?:norm_reduce|normreduce)", re.I), ("norm", "reduce")),
     (re.compile(r"(?:rms_norm|rmsnorm|layer_norm|layernorm|softmax|stocknorm|normparam)", re.I), ("norm",)),
-    (re.compile(r"(?:reduce|argmax|argmin|logsumexp|median|^mlx_(?:sum|prod|mean|max|min|var|std|all|any)(?:_axis|_axes)?$|sum_ax|prod_ax|mean_ax|var_ax|std_ax|all_ax|any_ax)", re.I), ("reduce",)),
+    (re.compile(r"(?:reduce|argmax|argmin|logsumexp|median|^mlx_(?:sum|prod|mean|max|min|var|std|all|any)(?:_axis|_axes)?$|(?:^|_)(?:sum|prod|mean|var|std|all|any)_ax)", re.I), ("reduce",)),
     (re.compile(r"(?:^|_)rope|fast_rope|rope_", re.I), ("rope",)),
     (re.compile(r"(?:conv1d|gated_delta|gdn_?step|gdn_)", re.I), ("llm_conv",)),
     (re.compile(r"(?:^mlx_(?:abs|add|subtract|multiply|divide|floor_divide|remainder|power|maximum|minimum|equal|not_equal|less|less_equal|greater|greater_equal|logical_|bitwise_|left_shift|right_shift|negative|exp|expm1|log|log2|log1p|sin|cos|tanh|sqrt|rsqrt|square|sigmoid|erf|erfinv|floor|ceil|round|sign|isnan|isfinite|clip|where|stop_gradient|logaddexp|array_equal)$|stock_binary|binaryop|unaryop|elem_unary|elem_binary)", re.I), ("elem_unary_binary",)),
@@ -875,19 +875,23 @@ def _analyze_zig_hub(
     base_sha: str,
     head_sha: str,
     known_imports: dict[str, tuple[str, ...]],
-) -> tuple[bool, set[str], str]:
-    """Return (ok, families, reason) for diff hunks in a Zig hub file."""
+    native_exports: set[str],
+    all_table_exports: set[str],
+) -> tuple[bool, set[str], set[str], set[str], str]:
+    """Return (ok, families, direct_exports, direct_gpu_filters, reason) for diff hunks in a Zig hub file."""
     diff_text = _git_diff_u0(repo, base_sha, head_sha, rel_path)
     if diff_text is None:
-        return False, set(), f"{rel_path}: diff unavailable"
+        return False, set(), set(), set(), f"{rel_path}: diff unavailable"
     hunks = _parse_hunk_ranges(diff_text)
     if not hunks:
-        return True, set(), ""
+        return True, set(), set(), set(), ""
     base_text = _git_show(repo, base_sha, rel_path) or ""
     head_text = _git_show(repo, head_sha, rel_path) or ""
     base_lines = base_text.splitlines()
     head_lines = head_text.splitlines()
     fams: set[str] = set()
+    direct_exps: set[str] = set()
+    direct_gpu: set[str] = set()
     import_re = re.compile(r'^\s*(?:pub\s+)?const\s+\w+\s*=\s*@import\("([^"]+)"\);')
     for os_, oc, ns, nc, del_lines, add_lines in hunks:
         # Pure comment/blank hunks are harmless.
@@ -909,7 +913,7 @@ def _analyze_zig_hub(
                     break
             if all_imp_ok:
                 continue
-        # Check enclosing declaration of both deleted (base) and added (head) lines.
+        # Check enclosing declaration of every non-trivial line in both deleted (base) and added (head) hunks.
         checks: list[tuple[list[str], int, int]] = []
         if oc > 0:
             checks.append((base_lines, os_, os_ + oc - 1))
@@ -924,20 +928,47 @@ def _analyze_zig_hub(
                         continue
                 syms = _enclosing_zig_decls(src_lines, ln_no)
                 if not syms:
-                    return False, set(), f"{rel_path}:{ln_no} outside recognized op declaration"
+                    return False, set(), set(), set(), f"{rel_path}:{ln_no} outside recognized op declaration"
                 key = tuple(syms)
                 if key in seen_syms:
                     continue
                 seen_syms.add(key)
+                # Direct native `mlx_*` export: put it straight into parity_exports (fail closed if it has no rows).
+                if syms[0] in native_exports:
+                    exp_sym = syms[0]
+                    if all_table_exports and exp_sym not in all_table_exports:
+                        return False, set(), set(), set(), f"{rel_path}:{ln_no} native export '{exp_sym}' has no parity rows (fail-closed)"
+                    direct_exps.add(exp_sym)
+                    exp_fams = EXPORT_TO_FAMILIES.get(exp_sym, set())
+                    if exp_fams:
+                        for ef in exp_fams:
+                            direct_gpu.update(FAMILIES[ef]["gpu_filters"])
+                    else:
+                        direct_gpu.add("gpu_tests.mlx_compat.test.")
+                    continue
+                # Internal `mlx_*` helper (e.g. `mlx_linspace_endpoint`, `mlx_fast_gated_delta_update`):
+                # fail closed unless a unique native export prefix matches with parity rows or a rule maps it cleanly.
+                if syms[0].startswith("mlx_"):
+                    prefix_matches = [e for e in native_exports if syms[0].startswith(e + "_")]
+                    if prefix_matches:
+                        best_exp = max(prefix_matches, key=len)
+                        if all_table_exports and best_exp not in all_table_exports:
+                            return False, set(), set(), set(), f"{rel_path}:{ln_no} export '{best_exp}' has no parity rows (fail-closed)"
+                        direct_exps.add(best_exp)
+                        for ef in EXPORT_TO_FAMILIES.get(best_exp, set()):
+                            direct_gpu.update(FAMILIES[ef]["gpu_filters"])
+                        direct_gpu.add("gpu_tests.mlx_compat.test.")
+                        continue
+                    return False, set(), set(), set(), f"{rel_path}:{ln_no} unmapped mlx helper '{syms[0]}' (fail-closed)"
                 mapped = None
                 for sym in syms:
                     mapped = _classify_zig_symbol(sym)
                     if mapped is not None:
                         break
                 if mapped is None:
-                    return False, set(), f"{rel_path}:{ln_no} in shared/unmapped declaration '{syms[0]}'"
+                    return False, set(), set(), set(), f"{rel_path}:{ln_no} in shared/unmapped declaration '{syms[0]}'"
                 fams.update(mapped)
-    return True, fams, ""
+    return True, fams, direct_exps, direct_gpu, ""
 
 
 def _analyze_exports_zig(
@@ -1461,10 +1492,14 @@ def _plan_pr_scopes(
                 if not ok:
                     return full(why)
             elif hp in ("src/ops.zig", "src/mlx_compat/mlx.zig", "src/mlx_compat/stock_route.zig"):
-                ok, fams, why = _analyze_zig_hub(repo, hp, left_sha, head_sha, OP_ZIG_EXACT)
+                ok, fams, direct_exps, direct_gpu, why = _analyze_zig_hub(
+                    repo, hp, left_sha, head_sha, OP_ZIG_EXACT, native_exports, all_table_exports
+                )
                 if not ok:
                     return full(why)
                 families.update(fams)
+                parity_exports.update(direct_exps)
+                gpu_filters.update(direct_gpu)
 
     # Expand all selected families into exports and GPU filters.
     for fam in sorted(families):

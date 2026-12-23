@@ -782,6 +782,91 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertTrue(mg["run_builds"])
         self.assertFalse(mg["batch_tree_verified"])
 
+    def test_17_edited_mlx_exports_go_straight_to_parity_exports_or_fail_closed(self) -> None:
+        # Regression test for PR #1436 review finding: editing mlx_maximum, mlx_minimum,
+        # mlx_cumsum_axis, mlx_cumprod_axis, mlx_linspace_endpoint, or an unmapped mlx_*
+        # helper in src/mlx_compat/mlx.zig MUST either include that exact export in
+        # parity_exports or fail closed to full (never misroute to another family).
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            env = _init_git_repo(repo)
+            (repo / "src" / "mlx_compat").mkdir(parents=True)
+            (repo / "scripts" / "abi").mkdir(parents=True)
+            (repo / "src" / "mlx_compat" / "exports.zig").write_text(
+                'pub const exports = .{\n'
+                '  "mlx_maximum",\n'
+                '  "mlx_minimum",\n'
+                '  "mlx_cumsum_axis",\n'
+                '  "mlx_cumprod_axis",\n'
+                '  "mlx_linspace",\n'
+                '  "mlx_no_rows_export",\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity-cases.tsv").write_text(
+                "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
+                "mlx_maximum\tmlx_maximum\tbinary\t-\tfloat32\t2x17\t1,2\n"
+                "mlx_minimum\tmlx_minimum\tbinary\t-\tfloat32\t2x17\t1,2\n"
+                "mlx_cumsum_axis\tmlx_cumsum_axis\tcumsum_axis\t-\tfloat32\t2x17\t1\n"
+                "mlx_cumprod_axis\tmlx_cumprod_axis\tcumprod_axis\t0\tfloat32\t2x17\t1\n"
+                "mlx_linspace\tmlx_linspace\tlinspace\t0\tfloat32\t17\t-\n",
+                encoding="utf-8",
+            )
+            base_mlx = (
+                "pub fn mlx_maximum() i32 { return 5; }\n"
+                "pub fn mlx_minimum() i32 { return 6; }\n"
+                "pub fn mlx_cumsum_axis() i32 { return 1; }\n"
+                "pub fn mlx_cumprod_axis() i32 { return 1; }\n"
+                "pub fn mlx_linspace_endpoint() i32 { return 1; }\n"
+                "pub fn mlx_fast_gated_delta_update() i32 { return 1; }\n"
+                "pub fn mlx_no_rows_export() i32 { return 1; }\n"
+            )
+            (repo / "src" / "mlx_compat" / "mlx.zig").write_text(base_mlx, encoding="utf-8")
+            base_sha = _commit_all(repo, "base", env)
+
+            # 1. Mutant in mlx_maximum (5 -> 6): MUST include mlx_maximum in parity_exports!
+            #    (Also check mlx_minimum, mlx_cumsum_axis, mlx_cumprod_axis, mlx_linspace_endpoint.)
+            for old_line, new_line, want_exp in [
+                ("pub fn mlx_maximum() i32 { return 5; }", "pub fn mlx_maximum() i32 { return 6; }", "mlx_maximum"),
+                ("pub fn mlx_minimum() i32 { return 6; }", "pub fn mlx_minimum() i32 { return 5; }", "mlx_minimum"),
+                ("pub fn mlx_cumsum_axis() i32 { return 1; }", "pub fn mlx_cumsum_axis() i32 { return 2; }", "mlx_cumsum_axis"),
+                ("pub fn mlx_cumprod_axis() i32 { return 1; }", "pub fn mlx_cumprod_axis() i32 { return 2; }", "mlx_cumprod_axis"),
+                ("pub fn mlx_linspace_endpoint() i32 { return 1; }", "pub fn mlx_linspace_endpoint() i32 { return 2; }", "mlx_linspace"),
+            ]:
+                with self.subTest(want_exp=want_exp):
+                    (repo / "src" / "mlx_compat" / "mlx.zig").write_text(
+                        base_mlx.replace(old_line, new_line, 1), encoding="utf-8"
+                    )
+                    head_sha = _commit_all(repo, f"edit {want_exp}", env)
+                    res = self._run(
+                        "--repo", str(repo), "--event", "pull_request",
+                        "--base", base_sha, "--head", head_sha, "--json",
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    plan = json.loads(res.stdout)
+                    self.assertEqual(plan["parity_scope"], "scoped", plan)
+                    self.assertIn(want_exp, plan["parity_exports"], plan)
+
+            # 2. Unmapped mlx_* helper (mlx_fast_gated_delta_update) and native export with 0 rows
+            #    (mlx_no_rows_export) MUST fail closed to full!
+            for old_line, new_line in [
+                ("pub fn mlx_fast_gated_delta_update() i32 { return 1; }", "pub fn mlx_fast_gated_delta_update() i32 { return 2; }"),
+                ("pub fn mlx_no_rows_export() i32 { return 1; }", "pub fn mlx_no_rows_export() i32 { return 2; }"),
+            ]:
+                with self.subTest(case=old_line):
+                    (repo / "src" / "mlx_compat" / "mlx.zig").write_text(
+                        base_mlx.replace(old_line, new_line, 1), encoding="utf-8"
+                    )
+                    head_sha = _commit_all(repo, "edit unmapped", env)
+                    res = self._run(
+                        "--repo", str(repo), "--event", "pull_request",
+                        "--base", base_sha, "--head", head_sha, "--json",
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    plan = json.loads(res.stdout)
+                    self.assertEqual(plan["parity_scope"], "full", plan)
+                    self.assertEqual(plan["gpu_test_scope"], "full", plan)
+
 
 if __name__ == "__main__":
     unittest.main()
