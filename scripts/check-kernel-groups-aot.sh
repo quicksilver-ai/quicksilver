@@ -784,7 +784,7 @@ if [ "$MODE" = "metal" ]; then
                 metal_mm_flags_for_mode "$KMM"
                 "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
                     -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
-                python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
+                qs_run_python_block python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
 import re, sys
 ir = open(sys.argv[1], "r", encoding="utf-8").read()
 src = sys.argv[2]
