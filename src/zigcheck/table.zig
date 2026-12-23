@@ -428,13 +428,6 @@ pub const computed_allow = [_]Allow{
         .remover = "ZC2 / c_abi_symbols",
     },
     .{
-        .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runReduceAxis" },
-        .name = "@enumFromInt",
-        .count = 1,
-        .reason = "maps bounded reduce op code (op <= 4) to ext.ops.ReduceOp",
-        .remover = "KA-3 launch-contract op enum",
-    },
-    .{
         .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
         .name = "@field",
         .count = 1,
