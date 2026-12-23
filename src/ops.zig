@@ -6335,6 +6335,7 @@ pub const StockSdpaChoice = enum(u8) {
     full_nax = 5,
     full_steel = 6,
     full_blocked_d512 = 7,
+    full_nax_pad96 = 8,
 
     pub fn unavailableMessage(self: StockSdpaChoice) []const u8 {
         return switch (self) {
@@ -6346,15 +6347,10 @@ pub const StockSdpaChoice = enum(u8) {
             .full_nax => "MLX chose full_nax, not available",
             .full_steel => "MLX chose full_steel, not available",
             .full_blocked_d512 => "MLX chose full_blocked_d512, not available",
+            .full_nax_pad96 => "MLX chose full_nax_pad96, not available",
         };
     }
 };
-
-fn deviceArchGen(info: device.DeviceInfo) u32 {
-    const g = info.gpuArchGen();
-    if (g != 0) return g;
-    return if (info.supportsNax()) 17 else 15;
-}
 
 /// 1-to-1 port of Stock MLX v0.33.0 `use_blocked_d512`
 /// (`mlx/backend/metal/scaled_dot_product_attention.cpp:21-36`).
@@ -6399,7 +6395,7 @@ pub fn use_split(
     const D = shape.D;
     const supported_head_dim = shape.V_D == D and
         (D == 64 or D == 72 or D == 80 or D == 96 or D == 128 or D == 192 or D == 256);
-    const max_vector_rows: u64 = if (deviceArchGen(info) < 15) 8 else 32;
+    const max_vector_rows: u64 = if (info.gpuArchGen() < 15) 8 else 32;
     const rows: u64 = @as(u64, shape.qL) * @as(u64, shape.H / shape.kvH);
     return supported_head_dim and shape.qL <= 8 and rows > max_vector_rows and rows <= 128 and
         (use_nax_split(info, D, shape.dtype, enable_tf32) or shape.kvH > 1) and
@@ -6619,6 +6615,14 @@ pub fn stockSdpaChoice(
     {
         return .full_nax;
     }
+    // Stock MLX `sdpa_full_self_attention_metal` D=72/80 NAX pad-to-96 branch
+    // (`scaled_dot_product_attention.cpp:474-477`, default `MLX_SDPA_PAD_HEAD_DIM`).
+    const pad_default = shape.qL >= 512 and shape.kL >= 512 and !do_causal and !has_arr_mask and !has_sinks;
+    if ((shape.D == 72 or shape.D == 80) and !output_logsumexp and info.supportsNax() and
+        (shape.dtype == .float16 or shape.dtype == .bfloat16) and pad_default)
+    {
+        return .full_nax_pad96;
+    }
     return .full_steel;
 }
 
@@ -6688,18 +6692,22 @@ pub fn sdpaMlxBf16Map(
     const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, false, -1, false, force_fused, false);
     if (info.backend != .metal and choice != .unfused) return null;
     const gqa_factor: u32 = HQ / HKV;
-    const forced_vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info, HQ, HKV, SK))
+    const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info, HQ, HKV, SK))
         .{ .two_pass = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa_factor, SQ, SK) }
     else
         .vector;
+    const split_fallback: SdpaMlxBf16Kernel = if (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32)
+        vector_fallback
+    else
+        .unfused;
 
     return switch (choice) {
         .unfused => .{ .available = .unfused },
         .split_nax => if (mlx_nax_sdpa.supportsSplitNax(D))
             .{ .available = .{ .split_nax = mlx_nax_sdpa.splitNaxBlocksForInfo(info, B, HQ, HKV, SQ, SK) } }
         else
-            recordUnavailableSdpaChoice(.split_nax, if (force_fused) forced_vector_fallback else .unfused),
-        .split_metal => recordUnavailableSdpaChoice(.split_metal, if (force_fused) forced_vector_fallback else .unfused),
+            recordUnavailableSdpaChoice(.split_nax, split_fallback),
+        .split_metal => recordUnavailableSdpaChoice(.split_metal, split_fallback),
         .vector_2pass => if (!has_mask_arr)
             .{ .available = .{ .two_pass = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa_factor, SQ, SK) } }
         else
@@ -6720,6 +6728,7 @@ pub fn sdpaMlxBf16Map(
             }
             break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_mask_arr) null else .generic);
         },
+        .full_nax_pad96 => recordUnavailableSdpaChoice(.full_nax_pad96, if (has_mask_arr) null else .generic),
         .full_steel => recordUnavailableSdpaChoice(.full_steel, if (has_mask_arr) null else .generic),
         .full_blocked_d512 => recordUnavailableSdpaChoice(.full_blocked_d512, .unfused),
     };
