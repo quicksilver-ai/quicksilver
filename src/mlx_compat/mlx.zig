@@ -2461,10 +2461,7 @@ const RuntimeOwner = struct {
             if (comptime @import("builtin").mode == .debug) std.debug.assert(tls_in_plugin_deinit == 0);
             return;
         }
-        if (tls_rt_lease_depth > 0 or tls_no_runtime_block > 0) {
-            if (comptime @import("builtin").mode == .debug) std.debug.assert(tls_rt_lease_depth == 0 and tls_no_runtime_block == 0);
-            return;
-        }
+        if (tls_rt_lease_depth > 0 or tls_no_runtime_block > 0) return;
 
         _ = std.c.pthread_mutex_lock(&g_rt_owner.lifecycle_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_rt_owner.lifecycle_mu);
@@ -4948,7 +4945,7 @@ pub const NativeDirectSession = struct {
 
         const sess = std.heap.c_allocator.create(ActiveSession) catch return ext.Error.OutOfMemory;
         sess.* = .{
-            .ctx = &rt.ctx,
+            .ctx = undefined, // Always resolved dynamically via `resolveSessionRuntime` / `activeContext` while `owner_rt_id != 0`.
             .arena = arena,
             .enc = undefined, // Always resolved dynamically via `resolveSessionRuntime` while `owner_rt_id != 0`.
             .record_only = false,
@@ -5233,7 +5230,7 @@ pub const NativeGraph = struct {
 
         const const_ar_ptr: *ext.Arena = &cs.const_arena.?;
         cs.session = .{
-            .ctx = &rt.ctx,
+            .ctx = undefined, // Always resolved dynamically via `resolveSessionRuntime` / `activeContext` / `RuntimeOwner` while `owner_rt_id != 0`.
             .arena = &cs.cap_arena,
             .const_arena = const_ar_ptr,
             .enc = &cs.rec_enc,
@@ -5254,6 +5251,9 @@ pub const NativeGraph = struct {
     /// after capture completes.
     pub fn bindDynamic(self: *NativeGraph, template: mlx_array) ext.Error!mlx_array {
         const cs = self.cap_state orelse return ext.Error.UnsupportedOperation;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (self.rt_id == 0 or lease.rt.ctx.id != self.rt_id) return ext.Error.UnsupportedOperation;
         const src = deviceBoxFromArr("bind_dynamic", template) orelse return ext.Error.InvalidShape;
         if (src.storage == .empty) return ext.Error.InvalidShape;
         const st = try src.gpuTensor();
@@ -5288,7 +5288,7 @@ pub const NativeGraph = struct {
             return ext.Error.OutOfMemory;
         };
         proxy.* = .{
-            .hold = ext.Hold.init(ArrayBox.dropHold, cs.session.ctx.holdContext()),
+            .hold = ext.Hold.init(ArrayBox.dropHold, lease.rt.ctx.holdContext()),
             .has_hold = true,
             ._tensor_raw = t,
             .storage = .arena_ref,
@@ -14727,17 +14727,18 @@ pub fn mlx_quantized_matmul(
         }
     }
     const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return -1;
-    if (qd.out_dtype == .float32) {
+    if (qd.out_dtype == .float32 or qd.out_dtype == .float16) {
+        const dt = qd.out_dtype;
         const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
         defer xb.release();
         var out_dims: [ext.types.MAX_DIMS]i32 = xb.meta().shape;
         const out_last = if (transpose) qd.n_dim else qd.k_dim;
         out_dims[xb.meta().ndim - 1] = out_last;
-        const out_spec: OutputSpec = .{ .dims = out_dims[0..xb.meta().ndim], .dt = .float32 };
+        const out_spec: OutputSpec = .{ .dims = out_dims[0..xb.meta().ndim], .dt = dt };
         if (qd.x_rows == 0 or out_last == 0) {
             var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
             for (0..xb.meta().ndim) |i| sh[i] = @intCast(out_dims[i]);
-            return mlx_zeros(res, &sh, xb.meta().ndim, .float32, s);
+            return mlx_zeros(res, &sh, xb.meta().ndim, if (dt == .float32) .float32 else .float16, s);
         }
         const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch return -1;
         defer wb.release();
@@ -14745,13 +14746,13 @@ pub fn mlx_quantized_matmul(
         defer sb.release();
         const bb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", biases).?) catch return -1;
         defer bb.release();
-        const x_f32 = castBox(xb, .float32) catch return -1;
-        defer x_f32.release();
-        const s_f32 = castBox(sb, .float32) catch return -1;
-        defer s_f32.release();
-        const b_f32 = castBox(bb, .float32) catch return -1;
-        defer b_f32.release();
-        const out = (qmmStock(qd, transpose, x_f32, wb, s_f32, b_f32, out_spec, s) catch return -1) orelse return -1;
+        const x_dt = castBox(xb, dt) catch return -1;
+        defer x_dt.release();
+        const s_dt = castBox(sb, dt) catch return -1;
+        defer s_dt.release();
+        const b_dt = castBox(bb, dt) catch return -1;
+        defer b_dt.release();
+        const out = (qmmStock(qd, transpose, x_dt, wb, s_dt, b_dt, out_spec, s) catch return -1) orelse return -1;
         assignResult(res, out);
         return 0;
     }
@@ -14900,10 +14901,10 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
         }
     };
     const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.x_rows, n_dim, k_dim };
-    if (plan.isQvmSplitK()) {
-        // quantized.cpp:890-945: pass 1 writes {split_k, M, N} float32 partials, pass 2 sums axis 0.
+    if (plan.usesExternalQvmSplitKReduce()) {
+        // quantized.cpp:873, 890-945: pass 1 writes {split_k, M, N} float32 partials, pass 2 sums axis 0.
         const inter_dims = [_]i32{ @intCast(plan.split_k), qd.x_rows_dim, n_dim };
-        const inter = try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, .{ .dims = &inter_dims, .dt = .float32 }, Runner.run, args);
+        const inter = try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, .{ .dims = &inter_dims, .dt = spec.dt }, Runner.run, args);
         defer inter.release();
         var summed = mlx_array_new();
         defer _ = mlx_array_free(summed);
@@ -14922,10 +14923,10 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
         out_box.retain();
         return out_box;
     }
-    const partial_bytes = try plan.scratchBytes(qd.x_rows, n_len);
-    if (partial_bytes == 0) return try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, spec, Runner.run, args);
-    const partial_dims = [_]i32{std.math.cast(i32, partial_bytes / @sizeOf(f32)) orelse return ext.Error.InvalidShape};
-    const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, args);
+    const partial_elems = try plan.scratchElems(qd.x_rows, n_len);
+    if (partial_elems == 0) return try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, spec, Runner.run, args);
+    const partial_dims = [_]i32{std.math.cast(i32, partial_elems) orelse return ext.Error.InvalidShape};
+    const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = plan.partialDType() }, spec }, Runner.run, args);
     outs[0].release();
     return outs[1];
 }

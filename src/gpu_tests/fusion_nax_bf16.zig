@@ -53,19 +53,11 @@ test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_na
         return err;
     };
 
-    const pso_prod_nt = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_bf16_gemm_nt_nax",
-        .msl_source = qs.ops.NAX_OPS_MSL,
-        .math_mode = .fast,
-    }) catch |err| {
+    const pso_prod_nt = ctx.pipelines.getOrCompileBundle(ctx.dev, qs.ops.naxOpBundle("qs_bf16_gemm_nt_nax", .fast_lossless, .native)) catch |err| {
         std.debug.print("[quicksilver] qs_bf16_gemm_nt_nax compile error: {s}\n", .{qs.lastError()});
         return err;
     };
-    const pso_prod_nn = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_bf16_gemm_nn_nax",
-        .msl_source = qs.ops.NAX_OPS_MSL,
-        .math_mode = .fast,
-    }) catch |err| {
+    const pso_prod_nn = ctx.pipelines.getOrCompileBundle(ctx.dev, qs.ops.naxOpBundle("qs_bf16_gemm_nn_nax", .fast_lossless, .native)) catch |err| {
         std.debug.print("[quicksilver] qs_bf16_gemm_nn_nax compile error: {s}\n", .{qs.lastError()});
         return err;
     };
@@ -315,11 +307,7 @@ test "nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 refer
         std.debug.print("[quicksilver] nax_bf16 Q2_G64 compile error: {s}\n", .{qs.lastError()});
         return err;
     };
-    const pso_prod_q4 = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_q4_g64_gemm_nax_bf16",
-        .msl_source = qs.ops.NAX_OPS_MSL,
-        .math_mode = .fast,
-    }) catch |err| {
+    const pso_prod_q4 = ctx.pipelines.getOrCompileBundle(ctx.dev, qs.ops.naxOpBundle("qs_q4_g64_gemm_nax_bf16", .fast_lossless, .native)) catch |err| {
         std.debug.print("[quicksilver] qs_q4_g64_gemm_nax_bf16 compile error: {s}\n", .{qs.lastError()});
         return err;
     };

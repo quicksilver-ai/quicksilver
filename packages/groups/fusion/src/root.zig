@@ -1868,3 +1868,26 @@ test "fusion Wave 2B: CPU reference oracle self-checks (MLA pack/unpack roundtri
         try std.testing.expectEqual(qs.f32ToBf16(scattered_f32[idx]), gathered[idx]);
     }
 }
+
+test "fusion #1335: granularity-gated CheckSig emits strict apply on .element and optional-checked apply on non-.element (Metal + CUDA)" {
+    const a = std.testing.allocator;
+    inline for ([_]contract.BackendKind{ .metal, .cuda }) |be| {
+        // .element graph (`smoke_map_scaled`) keeps strict scalar `HookT::apply` requirement.
+        const elem_root = graphs.graph_smoke_map_scaled.single;
+        const elem_abi = comptime params.deriveRootAbiLayout(elem_root, be);
+        const elem_hdr = try codegen.emitRootHeader(a, elem_root, elem_abi, .fast_lossless, be);
+        defer a.free(elem_hdr);
+        try std.testing.expect(std.mem.indexOf(u8, elem_hdr, "(granularity=.element)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, elem_hdr, "QS_STATIC_ASSERT(qs__sig_ok, \"bf16_elem_loader: HookT::apply signature mismatch vs matched TypePair\")") != null);
+        try std.testing.expect(std.mem.indexOf(u8, elem_hdr, "qs__has_apply") == null);
+
+        // .tile_2d graph (`map_hint8_to_bf16`) allows omitting `apply()` while checking signature if defined.
+        const tile_root = graphs.graph_map_hint8_to_bf16.single;
+        const tile_abi = comptime params.deriveRootAbiLayout(tile_root, be);
+        const tile_hdr = try codegen.emitRootHeader(a, tile_root, tile_abi, .fast_lossless, be);
+        defer a.free(tile_hdr);
+        try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "(granularity=.tile_2d)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "QS_STATIC_ASSERT(qs__complete, \"hint8_loader_16x16: non-element HookT must be a complete type\")") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "QS_STATIC_ASSERT(!qs__has_apply || qs__sig_ok, \"hint8_loader_16x16: non-element HookT::apply signature mismatch vs matched TypePair\")") != null);
+    }
+}
