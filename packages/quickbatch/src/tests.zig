@@ -619,8 +619,8 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
 test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale handles, and qb_last_error" {
     var ver: c_abi.QbVersion = .{};
     try std.testing.expectEqual(c_abi.QB_ABI_VERSION, c_abi.qb_version(&ver));
-    try std.testing.expectEqual(@as(u32, 3), ver.abi_version);
-    try std.testing.expectEqualStrings("0.3.0", std.mem.span(c_abi.qb_version_string()));
+    try std.testing.expectEqual(@as(u32, 4), ver.abi_version);
+    try std.testing.expectEqualStrings("0.4.0", std.mem.span(c_abi.qb_version_string()));
     try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     // Invalid state_kinds (0 or unknown) MUST be refused on radix/slot_pool create with clear diagnostic.
@@ -658,8 +658,9 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
 
     var trim_res: c_abi.QbTrimResult = .{};
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_trim(rc, 4096, &out_pages, 4, &trim_res));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_trim(rc, 4096, &trim_res));
     try std.testing.expectEqual(@as(u32, 2), trim_res.freed_pages);
+    try std.testing.expectEqual(@as(u64, 4096), trim_res.freed_bytes);
     try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     // Pinning evicted node handle MUST fail with QB_ERR_STALE_HANDLE.
@@ -674,7 +675,7 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     var sh: u64 = c_abi.QB_HANDLE_INVALID;
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 77, &toks, 8, 8, 1, 0, &sh));
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, sh, 8, 0xBEEF));
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, sh, @intFromEnum(qb.SlotPhase.decoding)));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, sh, @backingInt(qb.SlotPhase.decoding)));
     const gen_toks = [_]i32{ 50, 51, 52 };
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_append_tokens(sp, sh, &gen_toks, 3, 0xDEAD));
     var rb: c_abi.QbRollbackResult = .{};
@@ -705,12 +706,12 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     cfg.bytes_per_page = 4096;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "invalid state_kinds") != null);
-    // Old ABI v2 (or zeroed) caller must be refused with an explicit ABI mismatch diagnostic.
+    // Old ABI v3 (or zeroed) caller must be refused with an explicit ABI mismatch diagnostic.
     cfg.state_kinds = .hybrid;
-    cfg.abi_version = 2;
+    cfg.abi_version = 3;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "ABI version mismatch") != null);
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=4") != null);
     cfg.abi_version = c_abi.QB_ABI_VERSION;
     // bytes_per_page defaults to 0 and must be explicitly supplied (#306 P60).
     cfg.bytes_per_page = 0;
@@ -722,25 +723,25 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     var bill: c_abi.QbBill = .{};
-    try std.testing.expectEqual(@intFromEnum(qb.AdmissionVerdict.admit), c_abi.qb_scheduler_check_admission(sched, &toks, 8, 4, 0, 0, &bill));
+    try std.testing.expectEqual(@backingInt(qb.AdmissionVerdict.admit), c_abi.qb_scheduler_check_admission(sched, &toks, 8, 4, 0, 0, &bill));
     const req: c_abi.QbSubmitRequest = .{
         .request_id = 500,
         .prompt_tokens = &toks,
         .prompt_len = 8,
         .max_new_tokens = 2,
-        .priority = @intFromEnum(qb.Priority.high),
+        .priority = @backingInt(qb.Priority.high),
         .flags = qb.scheduler.SUBMIT_FLAG_SPECULATIVE,
     };
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_submit(sched, &req));
 
     var plan: c_abi.QbStepPlan = .{};
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
-    try std.testing.expectEqual(@as(u8, @intFromEnum(qb.StepKind.prefill_chunk)), plan.kind);
+    try std.testing.expectEqual(@as(u8, @backingInt(qb.StepKind.prefill_chunk)), plan.kind);
     const slot_h = plan.items[0].slot_handle.toU64();
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_prefill(sched, slot_h, 8, 0x1234));
 
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
-    try std.testing.expectEqual(@as(u8, @intFromEnum(qb.StepKind.decode_batch)), plan.kind);
+    try std.testing.expectEqual(@as(u8, @backingInt(qb.StepKind.decode_batch)), plan.kind);
     var finished: bool = false;
     const acc = [_]i32{ 90, 91 };
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_decode(sched, slot_h, &acc, 2, false, 0, &finished));
@@ -1247,7 +1248,7 @@ test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 1, &p4, 4, 4, 1, 0, &csh));
     try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_slot_advance_prefill(sp, csh, 4, 0xC001));
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, csh, 4, 0));
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, csh, @intFromEnum(qb.SlotPhase.decoding)));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, csh, @backingInt(qb.SlotPhase.decoding)));
     const tok5 = [_]i32{5};
     try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_slot_append_tokens(sp, csh, &tok5, 1, 0xD001));
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, csh));
@@ -1512,4 +1513,137 @@ test "quickbatch (#409 Step 3): borrowed unbound ledger refuses host commit and 
     try pool.advancePrefill(h, 4, 0);
     try std.testing.expectEqual(@as(u32, 4), try pool.kvLen(h));
     try pool.releaseImmediate(h);
+}
+
+test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and ABI v4 qb_radix_trim" {
+    // 1. qb_ledger_create validates state_kinds & config; qb_ledger_destroy(null) returns QB_OK.
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_ledger_destroy(null));
+    try std.testing.expectEqual(@as(?*c_abi.QbLedger, null), c_abi.qb_ledger_create(4, 16, 4, 1024, 0));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "invalid state_kinds") != null);
+    try std.testing.expectEqual(@as(?*c_abi.QbLedger, null), c_abi.qb_ledger_create(4, 0, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+
+    const led = c_abi.qb_ledger_create(4, 16, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
+    var led_destroyed = false;
+    defer if (!led_destroyed) {
+        _ = c_abi.qb_ledger_destroy(led);
+    };
+    try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
+
+    // 2. qb_slot_pool_create_with_ledger refuses null ledger and max_slots > ledger.max_slots.
+    try std.testing.expectEqual(@as(?*c_abi.QbSlotPool, null), c_abi.qb_slot_pool_create_with_ledger(null, 2));
+    try std.testing.expectEqual(@as(?*c_abi.QbSlotPool, null), c_abi.qb_slot_pool_create_with_ledger(led, 5));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+
+    // 3. qb_scheduler_create_with_ledger refuses null ledger, old ABI v3, and mismatched geometry.
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.max_batch_size = 2;
+    cfg.total_kv_pages = 16;
+    cfg.page_size = 4;
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+
+    try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, null));
+    cfg.abi_version = 3;
+    try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, led));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=4") != null);
+    cfg.abi_version = c_abi.QB_ABI_VERSION;
+    cfg.total_kv_pages = 32; // mismatch vs ledger's 16 pages
+    try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, led));
+    cfg.total_kv_pages = 16;
+
+    // 4. Shared QbLedger across C-ABI slot pool and scheduler shares one underlying slot/page table,
+    //    refuses premature qb_ledger_destroy while any borrower is live (zero UAF), and survives
+    //    destroying both borrowing handles.
+    const sp = c_abi.qb_slot_pool_create_with_ledger(led, 2) orelse return error.TestUnexpectedResult;
+    const sched = c_abi.qb_scheduler_create_with_ledger(&cfg, led) orelse return error.TestUnexpectedResult;
+
+    const p = [_]i32{ 1, 2, 3, 4 };
+    var sh_sp: u64 = c_abi.QB_HANDLE_INVALID;
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 10, &p, 4, 4, 1, 0, &sh_sp));
+    // Borrowed shared ledger refuses unbacked host commit (allow_host_commit = false).
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, c_abi.qb_slot_advance_prefill(sp, sh_sp, 4, 0));
+
+    // Premature qb_ledger_destroy while sp + sched borrow led MUST fail closed with QB_ERR_INVALID_STATE
+    // and non-empty qb_last_error(), leaving led alive and all borrowers intact.
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, c_abi.qb_ledger_destroy(led));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "borrower(s) are still live") != null);
+
+    // Commit a 4-token (1-page) lease on the shared ledger, then verify BOTH C-ABI borrowers
+    // (`sp` and `sched`) observe the same live page count and `advance_prefill` accepts it.
+    const raw_led = c_abi.unwrapLedgerForTest(led);
+    const sp_zig = c_abi.unwrapSlotPoolForTest(sp);
+    try std.testing.expectEqual(@as(u32, 1), raw_led.stats().live_slots);
+    try raw_led.bindQueue(2);
+    const seq = try sp_zig.seqHandle(qb.Handle.fromU64(sh_sp));
+    const tok = try raw_led.bind(2, &.{.{ .seq = seq, .append = 4, .tokens = &p }}, .{});
+    try raw_led.complete(tok, .ok);
+
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, sh_sp, 4, 0));
+    var spstats: c_abi.QbSlotPoolStats = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_pool_stats(sp, &spstats));
+    try std.testing.expectEqual(@as(u32, 15), spstats.free_pages);
+    var sstats: c_abi.QbSchedulerStats = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_stats(sched, &sstats));
+    try std.testing.expectEqual(@as(u32, 15), sstats.free_pages);
+
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, sh_sp));
+    try std.testing.expectEqual(@as(u32, 0), raw_led.stats().live_slots);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_stats(sched, &sstats));
+    try std.testing.expectEqual(@as(u32, 16), sstats.free_pages);
+
+    // Destroy scheduler only; sp still borrows led so qb_ledger_destroy MUST still refuse!
+    c_abi.qb_scheduler_destroy(sched);
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, c_abi.qb_ledger_destroy(led));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_pool_stats(sp, &spstats));
+    try std.testing.expectEqual(@as(u32, 16), spstats.free_pages);
+
+    // Destroy final borrower; shared ledger remains valid until qb_ledger_destroy(led) succeeds.
+    c_abi.qb_slot_pool_destroy(sp);
+    try std.testing.expectEqual(@as(u32, 16), raw_led.stats().free_pages);
+
+    // Off-owner-thread create_with_ledger and qb_ledger_destroy MUST fail closed and leave led intact.
+    const ThreadProbe = struct {
+        led: *c_abi.QbLedger,
+        cfg: c_abi.QbSchedulerConfig,
+        sp_null: bool = false,
+        sched_null: bool = false,
+        destroy_rc: c_int = 0,
+        err_nonempty: bool = false,
+
+        fn run(self: *@This()) void {
+            self.sp_null = (c_abi.qb_slot_pool_create_with_ledger(self.led, 2) == null);
+            self.sched_null = (c_abi.qb_scheduler_create_with_ledger(&self.cfg, self.led) == null);
+            self.destroy_rc = c_abi.qb_ledger_destroy(self.led);
+            self.err_nonempty = (std.mem.span(c_abi.qb_last_error()).len > 0);
+        }
+    };
+    var tprobe: ThreadProbe = .{ .led = led, .cfg = cfg };
+    const th = try std.Thread.spawn(.{}, ThreadProbe.run, .{&tprobe});
+    th.join();
+    try std.testing.expect(tprobe.sp_null);
+    try std.testing.expect(tprobe.sched_null);
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_STATE, tprobe.destroy_rc);
+    try std.testing.expect(tprobe.err_nonempty);
+    try std.testing.expectEqual(@as(u32, 16), raw_led.stats().free_pages);
+
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_ledger_destroy(led));
+    led_destroyed = true;
+    try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
+
+    // 5. ABI v4 qb_radix_trim returns QbTrimResult (freed_bytes/pages/nodes) without out_freed_pages.
+    const rc = c_abi.qb_radix_create(4, 1024, 0, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_radix_destroy(rc);
+    const pids = [_]u32{7};
+    var ins: c_abi.QbInsertResult = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_insert(rc, &p, 4, &pids, 1, 0, &ins));
+    var trim_res: c_abi.QbTrimResult = .{};
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_radix_trim(null, 1024, &trim_res));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_trim(rc, 1024, &trim_res));
+    try std.testing.expectEqual(@as(u64, 1024), trim_res.freed_bytes);
+    try std.testing.expectEqual(@as(u32, 1), trim_res.freed_pages);
+    try std.testing.expectEqual(@as(u32, 1), trim_res.evicted_nodes);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_trim(rc, 1024, null));
 }

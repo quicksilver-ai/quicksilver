@@ -12,6 +12,8 @@ const store = @import("store.zig");
 const target_context = @import("target_context.zig");
 const eq = std.mem.eql;
 
+const CaptureOutcome = enum { created, reused };
+
 fn capture(
     a: std.mem.Allocator,
     io: std.Io,
@@ -21,7 +23,7 @@ fn capture(
     name: []const u8,
     target: []const u8,
     path: []const u8,
-) !void {
+) !CaptureOutcome {
     const policy = lock_reader.policyFor(.patch_edit);
     var lock = try lock_reader.readFromGeneration(a, gen, policy);
     defer lock.deinit();
@@ -112,12 +114,20 @@ fn capture(
         else => return error.IoFailed,
     };
     defer parent_dir.close();
-    if (fsopen.statNoFollow(a, parent_dir.fd, leaf)) |_| {
-        return error.PathAlreadyExists;
-    } else |err| switch (err) {
-        fsopen.Error.NotFound => {},
+    const existing = fsopen.statOptional(a, parent_dir.fd, leaf, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
         fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidPath,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotRegular => return error.InvalidPath,
+        else => return error.IoFailed,
+    };
+    if (existing != null) {
+        // Re-register a kept regular patch file (for example after `qpk patch remove`)
+        // without overwriting user edits, validating it through `patchsrc.read`.
+        var src = try patchsrc.read(a, fsopen.CWD, path);
+        src.deinit(a);
+        return .reused;
     }
     fsopen.replaceFile(a, parent_dir.fd, leaf, content, .{
         .source = .project,
@@ -127,18 +137,31 @@ fn capture(
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir, fsopen.Error.NotRegular => return error.InvalidPath,
         else => return error.IoFailed,
     };
+    return .created;
 }
 
 pub const Op = enum { list, edit, add, remove };
 
-// Returns true only for manifest mutations. Neither the store nor upstream is edited.
-pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, m: *manifest.Manifest, op: Op, name: []const u8, target_or_path: ?[]const u8, target_env: declaration.EnvInput) !bool {
+pub const RunResult = struct {
+    mutated: bool = false,
+    /// Set only when `patch edit` created a brand-new file on disk so the caller can
+    /// remove the orphan if writing `quickpack.yaml` fails (never set for pre-existing files).
+    created_path: ?[]u8 = null,
+
+    pub fn deinit(self: *RunResult, a: std.mem.Allocator) void {
+        if (self.created_path) |p| a.free(p);
+        self.* = .{};
+    }
+};
+
+// Returns `.mutated = true` only for manifest mutations. Neither the store nor upstream is edited.
+pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, m: *manifest.Manifest, op: Op, name: []const u8, target_or_path: ?[]const u8, target_env: declaration.EnvInput) !RunResult {
     if (!manifest.isSafeName(name)) return error.InvalidArgs;
     const dep = m.findDep(name) orelse return error.UnknownDependency;
     const refs = &dep.patches;
     if (op == .list) {
         for (refs.items) |ref| std.debug.print("{s} -> {s}\n", .{ ref.path, ref.replace orelse "unified diff" });
-        return false;
+        return .{ .mutated = false };
     }
     const arg_path = target_or_path orelse return error.InvalidArgs;
     if (!patcher.isSafePatchTargetRel(arg_path)) return error.InvalidArgs;
@@ -151,16 +174,29 @@ pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, 
         if (remove) {
             var old = refs.orderedRemove(i);
             old.deinit(a);
-            return true;
+            return .{ .mutated = true };
         }
         std.debug.print("Patch already registered at {s}. Edit it and run qpk install {s}\n", .{ path, name });
-        return false;
+        return .{ .mutated = false };
     }
     if (remove) return error.UnknownPatch;
     try patcher.validateTargetContained(a, ".", path);
+    var created_path: ?[]u8 = null;
+    errdefer if (created_path) |cp| {
+        fsopen.deleteRelTreeBestEffort(a, cp);
+        a.free(cp);
+    };
     if (edit) {
-        try capture(a, io, gen, m, target_env, name, arg_path, path);
-        std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
+        const outcome = try capture(a, io, gen, m, target_env, name, arg_path, path);
+        switch (outcome) {
+            .created => {
+                created_path = try a.dupe(u8, path);
+                std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
+            },
+            .reused => {
+                std.debug.print("Re-registered existing patch at {s}. Edit it and run qpk install {s}\n", .{ path, name });
+            },
+        }
     } else {
         var src = try patchsrc.read(a, fsopen.CWD, path);
         src.deinit(a);
@@ -170,5 +206,5 @@ pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, 
     const replacement = if (edit) try a.dupe(u8, arg_path) else null;
     errdefer if (replacement) |r| a.free(r);
     try refs.append(a, .{ .path = owned, .replace = replacement });
-    return true;
+    return .{ .mutated = true, .created_path = created_path };
 }

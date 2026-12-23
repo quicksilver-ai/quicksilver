@@ -67,6 +67,7 @@ typedef uint               qs_u32;
 typedef int                qs_i32;
 typedef unsigned long      qs_u64;
 typedef long               qs_i64;
+typedef atomic_uint        qs_atomic_u32;
 
 #define QS_DEVICE          inline
 #define QS_FORCEINLINE     __attribute__((always_inline))
@@ -103,6 +104,15 @@ typedef long               qs_i64;
     , uint  qs_lane   [[thread_index_in_simdgroup]] \
     , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
 #define QS_METAL_MIN_PASS_ATTRS , qs_tgid3, qs_lane, qs_sgi
+// Minimal Metal system attributes plus hardware flat thread index in threadgroup
+// (for TG-memory-heavy MapCore kernels where hardware sr_tidx avoids sgi*32+lane
+// overhead without reserving unused tid3/lsize3 registers).
+#define QS_METAL_MIN_TIDX_ATTRS \
+    , uint3 qs_tgid3  [[threadgroup_position_in_grid]] \
+    , uint  qs_tflat  [[thread_index_in_threadgroup]] \
+    , uint  qs_lane   [[thread_index_in_simdgroup]] \
+    , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
+#define QS_METAL_MIN_TIDX_PASS_ATTRS , qs_tgid3, qs_tflat, qs_lane, qs_sgi
 // Exact-attribute Metal parameter macros for verbatim-AIR portable kernels (empty on CUDA/HIP).
 #define QS_METAL_GRID2_ATTRS \
     , uint2 qs_gid2 [[thread_position_in_grid]]
@@ -227,6 +237,7 @@ typedef unsigned int       qs_u32;
 typedef int                qs_i32;
 typedef unsigned long long qs_u64;
 typedef long long          qs_i64;
+typedef qs_u32             qs_atomic_u32;
 
 #define QS_FORCEINLINE         __attribute__((always_inline))
 #if defined(__clang__) || defined(__GNUC__)
@@ -239,6 +250,8 @@ typedef long long          qs_i64;
 #define QS_METAL_PASS_ATTRS
 #define QS_METAL_MIN_ATTRS
 #define QS_METAL_MIN_PASS_ATTRS
+#define QS_METAL_MIN_TIDX_ATTRS
+#define QS_METAL_MIN_TIDX_PASS_ATTRS
 #define QS_METAL_GRID2_ATTRS
 #define QS_METAL_GRID3_ATTRS
 #define QS_METAL_TG1_TID_ATTRS
@@ -1009,13 +1022,15 @@ QS_FUNC QS_FORCEINLINE float qs_f32_from_bf16_hw(qs_bf16 v) {
 #endif
 }
 
-// Native Metal `bfloat` storage alias for verbatim-AIR portable kernels; opaque `qs_bf16` on CUDA/HIP.
+// Native Metal `bfloat`/`half` storage aliases for verbatim-AIR portable kernels; opaque `qs_bf16`/`qs_f16` on CUDA/HIP.
 #if defined(__METAL_VERSION__)
 typedef bfloat qs_native_bf16;
+typedef half   qs_native_f16;
 QS_FUNC QS_FORCEINLINE float          qs_nbf16_to_f32(qs_native_bf16 v) { return float(v); }
 QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_f32_to_nbf16(float v)          { return bfloat(v); }
 #else
 typedef qs_bf16 qs_native_bf16;
+typedef qs_f16  qs_native_f16;
 QS_FUNC QS_FORCEINLINE float          qs_nbf16_to_f32(qs_native_bf16 v) { return qs_bf16_to_f32(v); }
 QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_f32_to_nbf16(float v)          { return qs_f32_to_bf16_rne(v); }
 #endif

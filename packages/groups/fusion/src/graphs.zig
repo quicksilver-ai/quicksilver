@@ -732,7 +732,8 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -875,7 +876,8 @@ pub const graph_smoke_map_identity: tree.Graph = .{
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -917,7 +919,8 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
             .contract = graph_smoke_map_identity.single.map.contract,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -926,6 +929,78 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
             },
             .slot_contracts = graph_smoke_map_identity.single.map.slot_contracts,
         },
+    },
+};
+
+/// Portable device smoke graph 2b (typed `smem_decls` covering all 9 `SmemElemType` variants
+/// + `MetalAttrProfile.minimal_tidx`, compiled by both Metal AIR and CUDA/NVPTX CI checks).
+pub const SMOKE_TYPED_SMEM_DECLS = [_]c.SmemArrayDecl{
+    .{ .name = "s_u8", .elem_type = .u8, .count = 32 },
+    .{ .name = "s_i8", .elem_type = .i8, .count = 32 },
+    .{ .name = "s_u16", .elem_type = .u16, .count = 32 },
+    .{ .name = "s_f16", .elem_type = .f16, .count = 32 },
+    .{ .name = "s_bf16", .elem_type = .bf16, .count = 32 },
+    .{ .name = "s_u32", .elem_type = .u32, .count = 32 },
+    .{ .name = "s_i32", .elem_type = .i32, .count = 32 },
+    .{ .name = "s_f32", .elem_type = .f32, .count = 32 },
+    .{ .name = "s_au32", .elem_type = .atomic_u32, .count = 32 },
+};
+
+pub const graph_smoke_map_typed_smem_tidx: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initTypedSmem(
+            "smoke_map_typed_smem_tidx",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "TypedSmemMapCore",
+                .cpp_header = "fusion/map_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            &SMOKE_TYPED_SMEM_DECLS,
+            .minimal_tidx,
+            refMapCore,
+            ALL_BACKENDS,
+            .{
+                .in = &node_bf16_elem_loader,
+                .store = &node_store_bf16_elem,
+            },
+            .{
+                .in = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
     },
 };
 
@@ -1078,7 +1153,8 @@ fn makePr3aMapGraph(
                 },
                 .operand_constraints = PR3A_OP_CONSTRAINTS,
                 .smem_bytes = 0,
-                .minimal_metal_attrs = true,
+                .smem_decls = &.{},
+                .metal_attrs = .minimal,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
                 .slots = .{ .in = loader, .store = store },
@@ -1298,7 +1374,8 @@ pub const graph_drf04_swiglu: tree.Graph = .{
             .contract = graph_smoke_map_identity.single.map.contract,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{
@@ -1418,7 +1495,8 @@ pub const graph_epi01_attn_gate_mul_rot: tree.Graph = .{
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{
@@ -1513,7 +1591,8 @@ pub const graph_att04_row_quant_i8: tree.Graph = .{
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -1714,7 +1793,8 @@ pub const graph_drf05_qkv_norm_rope: tree.Graph = .{
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_qkv_split_store },
@@ -1730,7 +1810,8 @@ pub const graph_drf06_kv_norm_rope_split: tree.Graph = .{
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_split_store },
@@ -1746,7 +1827,8 @@ pub const graph_drf06_kv_norm_rope_unified: tree.Graph = .{
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_unified_store },
@@ -1762,7 +1844,8 @@ pub const graph_drf06_kv_norm_rope_ring: tree.Graph = .{
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_ring_store },
@@ -1859,7 +1942,8 @@ pub const graph_att02_idx_q_norm_rope: tree.Graph = .{
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_idx_q_head_loader, .store = &node_transposed_head_store },
@@ -2056,7 +2140,8 @@ pub const graph_drf07_ring_copy_sync: tree.Graph = .{
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_kv_loader, .store = &node_ring_kv_store_with_sync },
@@ -2072,7 +2157,8 @@ pub const graph_drf07_pool_import: tree.Graph = .{
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_import_loader, .store = &node_ring_kv_store_with_sync },
@@ -2088,7 +2174,8 @@ pub const graph_drf07_ring_export: tree.Graph = .{
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_export_loader, .store = &node_ring_kv_store },
@@ -2104,7 +2191,8 @@ pub const graph_drf06_ring_write_inplace: tree.Graph = .{
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_inplace_loader, .store = &node_ring_kv_store_with_sync },
@@ -2232,7 +2320,8 @@ fn makePr2MapGraph(
                 .contract = pr2MapCoreContract(core_sym, core_hdr, core_tp, core_ops),
                 .operand_constraints = PR2_OPERAND_CONSTRAINTS,
                 .smem_bytes = smem_bytes,
-                .minimal_metal_attrs = false,
+                .smem_decls = &.{},
+            .metal_attrs = .full,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
                 .slots = .{ .in = loader, .store = store },
@@ -2531,7 +2620,7 @@ fn makePr3bMapGraph(
     comptime store_max_ops: u8,
 ) tree.Graph {
     var g = makePr2MapGraph(id, core_sym, core_hdr, core_tp, core_ops, smem_bytes, loader, store, in_pairs, in_max_ops, store_pairs, store_max_ops);
-    g.single.map.minimal_metal_attrs = true;
+    g.single.map.metal_attrs = .minimal;
     return g;
 }
 
@@ -2620,6 +2709,7 @@ pub const graph_qwen4_att17_qsa_tail_commit_batch_d128_r4 = makePr3bMapGraph(
 pub const DEVICE_SMOKE_GRAPHS_HEAD = [_]AotMatrixEntry{
     .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
 };
 
@@ -2764,6 +2854,8 @@ pub const PHASE1_AOT_MATRIX_HEAD = [_]AotMatrixEntry{
     .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
 };

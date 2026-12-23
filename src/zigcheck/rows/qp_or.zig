@@ -375,13 +375,6 @@ pub const rows = [_]Row{
                 .remover = "none: patch capture error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patch_command.zig", .decl = "capture" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "allows patch capture output path not to exist yet on fsopen.Error.NotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "applyPatchRefWithHook" },
                 .name = "NotFound",
                 .count = 1,
@@ -1284,13 +1277,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "best-effort display version lookup returns null on non-OOM manifest errors",
                 .remover = "none: CLI display-only version helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patch_command.zig", .decl = "capture" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "allows patch capture output path not to exist yet on fsopen.Error.NotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
