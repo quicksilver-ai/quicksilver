@@ -8813,14 +8813,12 @@ static void f_fft_1369(const row *r) {
     else if(p==25) RUN(mlx_fft_irfftn(&y,x,(int[]){4,24},2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,s));
     else if(p==33) RUN(mlx_fft_rfftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_ORTHO,s));
     else if(p>=27 && p<=32) {
-        mlx_stream cs=mlx_default_cpu_stream_new();
-        if(p==27) RUN(mlx_fft_rfftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cs));
-        else if(p==28) { int n=(last-1)*2; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cs)); }
-        else if(p==29) { int n=(last-1)*2+1; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cs)); }
-        else if(p==30) RUN(mlx_fft_fftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cs));
-        else if(p==31) RUN(mlx_fft_ifftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cs));
-        else if(p==32) RUN(mlx_fft_rfftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cs));
-        mlx_stream_free(cs);
+        if(p==27) RUN(mlx_fft_rfftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s));
+        else if(p==28) { int n=(last-1)*2; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s)); }
+        else if(p==29) { int n=(last-1)*2+1; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s)); }
+        else if(p==30) RUN(mlx_fft_fftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s));
+        else if(p==31) RUN(mlx_fft_ifftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cpu_s));
+        else if(p==32) RUN(mlx_fft_rfftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cpu_s));
     }
     release(x);
 }
