@@ -550,11 +550,6 @@ fn runInstallWithGen(
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
         effective_run_builds = fm.builds;
-        var gs_preflight_opt: ?global_store.GlobalStore = if (offline and !opts.local_only)
-            try global_store.GlobalStore.open(allocator, ctx.cli_env.homeEnv(), .shared)
-        else
-            null;
-        defer if (gs_preflight_opt) |*gs| gs.close();
         const replay = try resolution.preflight(
             io,
             &lf,
@@ -563,12 +558,8 @@ fn runInstallWithGen(
             triple,
             fm.expected,
             offline,
-            if (gs_preflight_opt) |*gs| gs else null,
+            if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
         );
-        if (gs_preflight_opt) |*gs| {
-            gs.close();
-            gs_preflight_opt = null;
-        }
         switch (replay) {
             .warm => {
                 if (!opts.rebuild) {

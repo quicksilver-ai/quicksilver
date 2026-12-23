@@ -491,6 +491,9 @@ pub const InstallOptions = struct {
     locked_source_sha256: ?[64]u8 = null,
     /// Internal: locked adapter string from snapshot paired with `locked_prepared_sha256`.
     locked_adapter: ?[]const u8 = null,
+    /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
+    /// so `GraphResolver` can emit the full forward dependency chain without truncation.
+    offline_miss_digest: ?*[64]u8 = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -2802,6 +2805,8 @@ pub fn installDepWithOptions(
                             if (options.clone_mode_reported) |slot| {
                                 if (slot.* == null) slot.* = h.clone_mode;
                             }
+                            // Offline materialization trusts the lock's source digest (same trust boundary
+                            // as warm replay: the shared store holds the prepared tree, verified above).
                             computed_pre_digest = if (options.offline) locked_src else cloned_digest;
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
@@ -2815,6 +2820,16 @@ pub fn installDepWithOptions(
         }
     }
     if (!cloned_from_src_store and options.offline) {
+        if (options.offline_miss_digest) |slot| {
+            if (options.locked_prepared_sha256) |lp| {
+                slot.* = lp;
+            } else {
+                slot.* = @splat('0');
+            }
+        } else {
+            const missing_hex: []const u8 = if (options.locked_prepared_sha256) |*lp| lp else "unknown";
+            std.debug.print("qpk: unavailable object sha256={s} for {s}\n", .{ missing_hex, options.store_name orelse dep.name });
+        }
         return FetchError.StoreMiss;
     }
 
@@ -3377,6 +3392,16 @@ pub fn installDepWithOptions(
                 }
             }
             if (built_hit_digest == null) {
+                // `--offline` must never execute arbitrary build commands: if `store/built/<build_key>`
+                // is absent (or skipped via `--rebuild`), fail closed with `StoreMiss` (#1398).
+                if (options.offline) {
+                    if (options.offline_miss_digest) |slot| {
+                        slot.* = token;
+                    } else {
+                        std.debug.print("qpk: unavailable object sha256={s} for {s}\n", .{ &token, slot_name });
+                    }
+                    return FetchError.StoreMiss;
+                }
                 // Isolated scratch build (#1315 item 3 Option A / #1272): run `build_cmd`
                 // inside a disposable `build_work` directory, admit it, copy admitted files
                 // into a fresh `build_clean` directory that the build process (and any detached
@@ -4129,6 +4154,25 @@ const GraphResolver = struct {
         std.debug.print("\n", .{});
     }
 
+    fn printForwardChainRec(self: *const GraphResolver, name: []const u8, remaining: usize) void {
+        if (remaining > 0) {
+            if (self.resolved_nodes.get(name)) |node| {
+                if (node.requirements.items.len > 0) {
+                    self.printForwardChainRec(node.requirements.items[0].requester, remaining - 1);
+                    std.debug.print(" -> {s}", .{manifest.displayFrom(name)});
+                    return;
+                }
+            }
+        }
+        std.debug.print("{s}", .{manifest.displayFrom(name)});
+    }
+
+    fn reportOfflineStoreMiss(self: *const GraphResolver, digest: *const [64]u8, requester: []const u8, slot_name: []const u8) void {
+        std.debug.print("qpk: unavailable object sha256={s} for ", .{digest});
+        self.printForwardChainRec(requester, self.resolved_nodes.count());
+        std.debug.print(" -> {s}\n", .{slot_name});
+    }
+
     fn printVersionConflict(
         dep: *const manifest.DepSpec,
         existing: *const ResolvedNode,
@@ -4616,6 +4660,7 @@ const GraphResolver = struct {
         errdefer if (non_git_ver) |v| a.free(v);
         var manifest_store_root: []const u8 = self.options.store_root;
         var manifest_pkg_name: []const u8 = key;
+        var offline_miss_digest: [64]u8 = @splat('0');
 
         if (use_walk_cache) {
             const cache_root = try self.ensureStagedCacheRoot();
@@ -4637,7 +4682,7 @@ const GraphResolver = struct {
                     }
                 }
             } else {
-                var staged = try installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
+                var staged = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
                     .store_name = slot_key_hex,
                     .bound_commit = bound.commit,
                     .bound_fetch_ref = bound.fetch_ref,
@@ -4664,7 +4709,11 @@ const GraphResolver = struct {
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
                     .locked_adapter = locked_adapter,
-                });
+                    .offline_miss_digest = &offline_miss_digest,
+                }) catch |err| {
+                    if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
+                    return err;
+                };
                 errdefer staged.deinit(a);
                 const ngv = if (dep.source != .github and dep.source != .git)
                     self.readNonGitDeclaredVersionAlloc(
@@ -4693,7 +4742,7 @@ const GraphResolver = struct {
                 });
             }
         } else {
-            lock_ent = try installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
+            lock_ent = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
                 .store_name = key,
                 .bound_commit = bound.commit,
                 .bound_fetch_ref = bound.fetch_ref,
@@ -4726,7 +4775,11 @@ const GraphResolver = struct {
                 .locked_prepared_sha256 = locked_prep,
                 .locked_source_sha256 = locked_src,
                 .locked_adapter = locked_adapter,
-            });
+                .offline_miss_digest = &offline_miss_digest,
+            }) catch |err| {
+                if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
+                return err;
+            };
             lock_owned = true;
             if (dep.source != .github and dep.source != .git) {
                 non_git_ver = self.readNonGitDeclaredVersionAlloc(

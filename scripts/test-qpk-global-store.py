@@ -876,6 +876,20 @@ def main() -> int:
             tpath.write_text(f"#!/bin/sh\ntouch '{net_flag}'\nexit 97\n")
             os.chmod(tpath, 0o755)
 
+        # Warm `.quickpack/` with a read-only `QUICKPACK_HOME`: `--offline` must NOT open
+        # the shared store and must succeed with exit 0.
+        ro_home = root / "ro-home-offline-1398"
+        ro_home.mkdir()
+        os.chmod(ro_home, 0o500)
+        try:
+            env_ro = env_off_trapped.copy()
+            env_ro["QUICKPACK_HOME"] = str(ro_home)
+            r_warm_ro = run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], proj_off, env_ro)
+            assert "verified 1 locked packages from local store" in (r_warm_ro.stdout + r_warm_ro.stderr)
+            assert not net_flag.exists()
+        finally:
+            os.chmod(ro_home, 0o700)
+
         run_qpk(qpk, ["clean"], proj_off, env_off_trapped)
         assert not (proj_off / ".quickpack").exists()
         r_off = run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], proj_off, env_off_trapped)
@@ -884,6 +898,25 @@ def main() -> int:
         assert (proj_off / ".quickpack/libs/demobuild/note.txt").read_text() == "patched-offline\n"
         assert (proj_off / "quickpack.lock").read_text() == lock_before_off
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_off, env_off_trapped)
+
+        # `store/src` hit + `store/built` miss under `--offline` MUST fail `StoreMiss` without
+        # executing the build command or leaving partial `.quickpack/libs/demobuild`.
+        built_off_dir = home_off / "store" / "built"
+        assert built_off_dir.is_dir(), "expected store/built to exist"
+        for child in list(built_off_dir.iterdir()):
+            make_writable_tree(child)
+            shutil.rmtree(child)
+        run_qpk(qpk, ["clean"], proj_off, env_off_trapped)
+        assert not (proj_off / ".quickpack").exists()
+        r_built_miss = run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], proj_off, env_off_trapped, check=False)
+        out_built_miss = r_built_miss.stdout + r_built_miss.stderr
+        assert r_built_miss.returncode != 0, f"expected StoreMiss when store/built misses under --offline:\n{out_built_miss}"
+        assert "StoreMiss" in out_built_miss, out_built_miss
+        assert "unavailable object" in out_built_miss and "demobuild" in out_built_miss, out_built_miss
+        assert re.search(r"sha256=[0-9a-f]{64}", out_built_miss), out_built_miss
+        assert count_lines(off_counter) == 1, f"--offline ran build on store/built miss (counter={count_lines(off_counter)})"
+        assert not (proj_off / ".quickpack/libs/demobuild").exists(), "partial .quickpack/libs/demobuild left after built StoreMiss"
+        assert not net_flag.exists()
 
         # `--local` opts out of shared store -> `--offline --local` after clean MUST fail StoreMiss.
         run_qpk(qpk, ["clean"], proj_off, env_off_trapped)
@@ -895,6 +928,65 @@ def main() -> int:
         run_qpk(qpk, ["store", "gc", "--all"], proj_off, env_off_trapped)
         r_off_gc = run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], proj_off, env_off_trapped, check=False)
         assert r_off_gc.returncode != 0 and "StoreMiss" in (r_off_gc.stdout + r_off_gc.stderr)
+        assert not net_flag.exists()
+
+        # Mixed-section offline fail-closed check: depa exists ONLY in `.quickpack/` (installed
+        # via `--local`), depb exists ONLY in the per-user shared store (`.quickpack/libs/depb`
+        # removed), and `git`/`curl`/`wget` are trapped on PATH. `qpk install --offline` MUST
+        # fail `StoreMiss` naming `depa`, make zero network attempts, leave `depa` untouched,
+        # and not materialize `depb`.
+        home_mix = root / "home-offline-mix-1398"
+        env_mix = make_env(home_mix)
+        env_mix_trapped = env_mix.copy()
+        env_mix_trapped["PATH"] = f"{trap_bin}:{env_mix['PATH']}"
+        dep_mix_a = root / "dep-mix-a-1398"
+        dep_mix_b = root / "dep-mix-b-1398"
+        dep_mix_a.mkdir()
+        dep_mix_b.mkdir()
+        (dep_mix_a / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (dep_mix_a / "a.txt").write_text("v1-a\n")
+        (dep_mix_b / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (dep_mix_b / "b.txt").write_text("v1-b\n")
+        proj_mix = root / "proj-mix-1398"
+        proj_mix.mkdir()
+        (proj_mix / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: mix-1398\n"
+            "  version: 0.1.0\n"
+            "  license: MIT\n"
+            "libs:\n"
+            "  depa:\n"
+            "    source: path\n"
+            f"    path: {dep_mix_a}\n"
+            "  depb:\n"
+            "    source: path\n"
+            f"    path: {dep_mix_b}\n"
+        )
+        run_qpk(qpk, ["install", "--local", "--endpoint", "cpu"], proj_mix, env_mix_trapped)
+        proj_mix_b_seed = root / "proj-mix-b-seed-1398"
+        proj_mix_b_seed.mkdir()
+        (proj_mix_b_seed / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: mix-b-seed-1398\n"
+            "  version: 0.1.0\n"
+            "  license: MIT\n"
+            "libs:\n"
+            "  depb:\n"
+            "    source: path\n"
+            f"    path: {dep_mix_b}\n"
+        )
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_mix_b_seed, env_mix_trapped)
+        shutil.rmtree(proj_mix / ".quickpack/libs/depb")
+        assert (proj_mix / ".quickpack/libs/depa/a.txt").read_text() == "v1-a\n"
+        assert not (proj_mix / ".quickpack/libs/depb").exists()
+        r_mix = run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], proj_mix, env_mix_trapped, check=False)
+        out_mix = r_mix.stdout + r_mix.stderr
+        assert r_mix.returncode != 0, f"expected StoreMiss on mixed local/shared offline install:\n{out_mix}"
+        assert "StoreMiss" in out_mix, out_mix
+        assert "unavailable object" in out_mix and "depa" in out_mix, out_mix
+        assert re.search(r"sha256=[0-9a-f]{64}", out_mix), out_mix
+        assert (proj_mix / ".quickpack/libs/depa/a.txt").read_text() == "v1-a\n"
+        assert not (proj_mix / ".quickpack/libs/depb").exists()
         assert not net_flag.exists()
         print("PASS 17: #1398 qpk clean && qpk install --offline materializes from per-user shared store")
 

@@ -12988,3 +12988,122 @@ test "#53: multi-lib kernel flat wiring is transactional-only with zero mixed fi
         try std.testing.expect(std.mem.endsWith(u8, w, "V2"));
     }
 }
+
+test "#1398: preflight mixed-section guard and installDepWithOptions offline guard fail closed with StoreMiss" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
+    defer alloc.free(orig_cwd_z);
+
+    const proj_dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ orig_cwd, &tmp.sub_path });
+    defer alloc.free(proj_dir);
+    const proj_dir_z = try alloc.dupeSentinel(u8, proj_dir, 0);
+    defer alloc.free(proj_dir_z);
+
+    try tmp.dir.createDirPath(io, "dep_a");
+    try tmp.dir.createDirPath(io, "dep_b");
+    try tmp.dir.createDirPath(io, "qpk_home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep_a/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep_a/a.txt", .data = "v1-a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep_b/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep_b/b.txt", .data = "v1-b\n" });
+    const mix_yaml =
+        \\package:
+        \\  name: mix1398
+        \\  version: 0.1.0
+        \\  license: MIT
+        \\libs:
+        \\  depa:
+        \\    source: path
+        \\    path: ./dep_a
+        \\  depb:
+        \\    source: path
+        \\    path: ./dep_b
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = mix_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(proj_dir_z.ptr));
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{proj_dir});
+    defer alloc.free(qpk_home);
+    const cpu_triple = manifest.TargetTriple{ .backend = "cpu", .os = "linux", .arch = "arm64" };
+
+    var m = try manifest.Manifest.parseFromYaml(alloc, mix_yaml);
+    defer m.deinit();
+
+    // Local-only install populates `.quickpack/` with depa & depb while leaving `qpk_home/store/` empty.
+    const inputs = try resolution.prepare(&m);
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
+        .target_triple = cpu_triple,
+        .run_builds = false,
+        .use_shared_store = false,
+        .inputs_digest = inputs,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+
+    const sec = lf.sectionFor(cpu_triple).?;
+    const depa_ent = sec.findEntry("depa").?;
+    const depb_ent = sec.findEntry("depb").?;
+    const depa_prep = try manifest.validateLockedPin(depa_ent);
+    const depb_prep = try manifest.validateLockedPin(depb_ent);
+
+    // 0. Warm `.quickpack/` with an invalid/unwritable `QUICKPACK_HOME`: `preflight` must
+    //    return `.warm` without opening the shared store.
+    const fp = try resolution.checkFingerprint(&lf, &m, cpu_triple, false, "qpk");
+    const warm_replay = try resolution.preflight(
+        io,
+        &lf,
+        sec,
+        &m,
+        cpu_triple,
+        fp.expected,
+        true,
+        .{ .quickpack_home = "/nonexistent-readonly-home-1398/should-not-open" },
+    );
+    try std.testing.expectEqual(resolution.Replay.warm, warm_replay);
+
+    // Publish ONLY `depb` into the per-user shared store, then delete `.quickpack/libs/depb`.
+    var gs = try global_store_tests.GlobalStore.open(alloc, .{ .quickpack_home = qpk_home }, .shared);
+    defer gs.close();
+    {
+        var depb_dir = try store_mod.Dir.openPath(alloc, ".quickpack/libs/depb");
+        defer depb_dir.close();
+        try gs.publishSrc(depb_prep[0..64], depb_dir.fd);
+    }
+    try std.Io.Dir.cwd().deleteTree(io, ".quickpack/libs/depb");
+
+    // 1. Guard 1 (`resolution.preflight` final offline loop): fails closed with `StoreMiss`
+    //    because `depa` is absent from the shared store even though `depb` is present there.
+    try std.testing.expectError(
+        error.StoreMiss,
+        resolution.preflight(io, &lf, sec, &m, cpu_triple, fp.expected, true, .{ .quickpack_home = qpk_home }),
+    );
+
+    // 2. Guard 2 (`fetcher.installDepWithOptions` offline guard): even when called directly
+    //    (bypassing `preflight`) with a real existing `path:` source, missing `store/src`
+    //    MUST fail closed with `FetchError.StoreMiss` instead of falling through to local copy.
+    const dep_a_spec = m.findDepConst("depa").?;
+    try std.testing.expectError(
+        fetcher.FetchError.StoreMiss,
+        fetcher.installDepWithOptions(alloc, io, dep_a_spec, "cpu", .{
+            .target_triple = cpu_triple,
+            .store_root = ".quickpack",
+            .run_builds = false,
+            .offline = true,
+            .global_store = &gs,
+            .locked_prepared_sha256 = depa_prep[0..64].*,
+            .locked_source_sha256 = depa_prep[0..64].*,
+        }),
+    );
+}
