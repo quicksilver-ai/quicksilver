@@ -14,6 +14,7 @@ scripts/abi/check-coverage-tsv.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/check-model.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-check-model.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-mlx-abi-gates.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/check-bf16-fptrunc-air.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/check-env-names.py	ci:ci.yml:macos-cpu	always	ci	-
 scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-kernel-groups-aot.sh	ci:ci.yml:macos-gpu,ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir	always	kernel-groups	-
