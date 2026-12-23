@@ -498,6 +498,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     _ = flatten_elem_stock.addDepFileOutputArg("quickgroup_elem_stock.d");
     for ([_][]const u8{
         "packages/groups/elem/kernels/qs_mlx_unary.metal",
+        "packages/groups/elem/kernels/qs_mlx_sort.metal",
     }) |wrapper| {
         flatten_elem_stock.addFileArg(b.path(wrapper));
     }

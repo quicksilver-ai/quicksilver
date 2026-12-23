@@ -14323,6 +14323,66 @@ test "stock_route.BatchDims.collapse merges the axes MLX's collapse_contiguous_d
     try std.testing.expectEqual(@as(i64, 0), all_ones.a[0]);
 }
 
+test "stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/contiguous routing (#1369)" {
+    const ss = qs.mlx.stock_sort;
+
+    // 1. Single-block bn cutoffs (tn=4): 32 -> bn=32, 129 -> bn=64, 257 -> bn=128, 513 -> bn=256, 1025 -> bn=512.
+    const p32 = try ss.planSort(.bfloat16, &.{ 4, 32 }, &.{ 32, 1 }, &.{ 32, 1 }, true, 1, true);
+    try std.testing.expect(!p32.multi_block);
+    try std.testing.expect(p32.contiguous);
+    try std.testing.expectEqual(@as(u32, 32), p32.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_bfloat16_uint32_bn32_tn4", p32.fnNameZ());
+
+    const p129 = try ss.planSort(.float16, &.{ 2, 129 }, &.{ 129, 1 }, &.{ 129, 1 }, true, 1, false);
+    try std.testing.expectEqual(@as(u32, 64), p129.bn);
+    try std.testing.expectEqualStrings("c_block_sort_float16_float16_bn64_tn4", p129.fnNameZ());
+
+    const p257 = try ss.planSort(.float32, &.{ 2, 257 }, &.{ 257, 1 }, &.{ 257, 1 }, true, 1, true);
+    try std.testing.expectEqual(@as(u32, 128), p257.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_float32_uint32_bn128_tn4", p257.fnNameZ());
+
+    const p513 = try ss.planSort(.int32, &.{ 2, 513 }, &.{ 513, 1 }, &.{ 513, 1 }, true, 1, false);
+    try std.testing.expectEqual(@as(u32, 256), p513.bn);
+    try std.testing.expectEqualStrings("c_block_sort_int32_int32_bn256_tn4", p513.fnNameZ());
+
+    const p2048 = try ss.planSort(.bfloat16, &.{ 2, 2048 }, &.{ 2048, 1 }, &.{ 2048, 1 }, true, 1, true);
+    try std.testing.expect(!p2048.multi_block);
+    try std.testing.expectEqual(@as(u32, 512), p2048.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_bfloat16_uint32_bn512_tn4", p2048.fnNameZ());
+
+    // 2. 64-bit cap: bn=512 clamps to bn=256 (n=1024 single-block, n=1025 multi-block n_blocks=2).
+    const p64_1024 = try ss.planSort(.int64, &.{ 2, 1024 }, &.{ 1024, 1 }, &.{ 1024, 1 }, true, 1, true);
+    try std.testing.expect(!p64_1024.multi_block);
+    try std.testing.expectEqual(@as(u32, 256), p64_1024.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_int64_uint32_bn256_tn4", p64_1024.fnNameZ());
+
+    const p64_1025 = try ss.planSort(.int64, &.{ 2, 1025 }, &.{ 1025, 1 }, &.{ 1025, 1 }, true, 1, true);
+    try std.testing.expect(p64_1025.multi_block);
+    try std.testing.expectEqual(@as(u32, 256), p64_1025.bn);
+    try std.testing.expectEqual(@as(u32, 2), p64_1025.n_blocks);
+    try std.testing.expectEqual(@as(u32, 1), p64_1025.merge_iters);
+    try std.testing.expect(p64_1025.finalMultiBlockIsBuf1());
+    try std.testing.expectEqualStrings("sort_mbsort_int64_uint32_bn256_tn4", p64_1025.fnNameZ());
+
+    // 3. Multi-block merge_iters & ping-pong: n=2049 -> n_blocks=2 (1 iter -> buf1), n=6144 -> n_blocks=3 (2 iters -> buf0).
+    const p2049 = try ss.planSort(.float32, &.{ 2, 2049 }, &.{ 2049, 1 }, &.{ 2049, 1 }, true, 1, false);
+    try std.testing.expect(p2049.multi_block);
+    try std.testing.expectEqual(@as(u32, 2), p2049.n_blocks);
+    try std.testing.expectEqual(@as(u32, 1), p2049.merge_iters);
+    try std.testing.expect(p2049.finalMultiBlockIsBuf1());
+    try std.testing.expectEqualStrings("merge_mbsort_float32_uint32_bn512_tn4", p2049.mergeNameZ());
+
+    const p6144 = try ss.planSort(.float32, &.{ 1, 6144 }, &.{ 6144, 1 }, &.{ 6144, 1 }, true, 1, true);
+    try std.testing.expectEqual(@as(u32, 3), p6144.n_blocks);
+    try std.testing.expectEqual(@as(u32, 2), p6144.merge_iters);
+    try std.testing.expect(!p6144.finalMultiBlockIsBuf1());
+
+    // 4. Non-contiguous single-block routes to nc{arg}_block_sort_* (e.g. 3D middle axis or transposed).
+    const p_nc = try ss.planSort(.float16, &.{ 2, 32, 3 }, &.{ 96, 3, 1 }, &.{ 96, 3, 1 }, true, 1, true);
+    try std.testing.expect(!p_nc.contiguous);
+    try std.testing.expectEqualStrings("ncarg_block_sort_float16_uint32_bn32_tn4", p_nc.fnNameZ());
+}
+
 test "chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)" {
     // RMSNorm: RMS_N_READS=4, RMS_LOOPED_LIMIT=4096, SIMD=32.
     {

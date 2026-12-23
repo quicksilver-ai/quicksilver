@@ -165,7 +165,7 @@ FORMS = {
     'transpose_add': (1, (2, 2), None), 'transpose_contiguous': (1, (2, 2), None),
     'astype': (1, ANY, 'dtype'), 'layer_norm': (1, ANY, None),
     'layer_norm_affine': (3, (2, 2), None), 'layer_norm_ext': (3, (2, 2), (0, 1, 2, 3, 4, 5)), 'topk': (1, ANY, None),
-    'topk_axis': (1, (2, 2), None), 'topk_full': (1, (2, 2), (0, 1)), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
+    'topk_axis': (1, (2, 2), None), 'topk_full': (1, (2, 2), (0, 1)), 'sort_stock': (1, (1, 3), (0, 1, 2, 3, 4, 5, 6, 7)), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
     'concat_mixed': (2, ANY, 'dtype'),
     **{f'mixed_{op}': (2, ANY, 'dtype') for op in ('add', 'multiply', 'floor_divide', 'remainder', 'power',
                                                   'left_shift', 'right_shift')},

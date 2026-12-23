@@ -238,6 +238,40 @@ static void f_topk_full(const row *r) {
     else RUN(mlx_topk(&y,x,r->dims[0]*r->dims[1],s));
     release(x);
 }
+// Stock sort.metal / sort.cpp matrix:
+// param 0: argsort axis=-1; 1: sort axis=-1; 2: argsort axis=0; 3: sort axis=0;
+// param 4: argsort transposed axis=-1 (nc); 5: sort neg-stride reversed slice axis=-1 (nc);
+// param 6: argsort 3D middle axis=1 (nc); 7: sort 3D middle axis=1 (nc).
+static void f_sort_stock(const row *r) {
+    mlx_array x=in(r,0);
+    if(r->param==0) {
+        RUN(mlx_argsort_axis(&y,x,-1,s));
+    } else if(r->param==1) {
+        RUN(mlx_sort_axis(&y,x,-1,s));
+    } else if(r->param==2) {
+        RUN(mlx_argsort_axis(&y,x,0,s));
+    } else if(r->param==3) {
+        RUN(mlx_sort_axis(&y,x,0,s));
+    } else if(r->param==4) {
+        mlx_array t=mlx_array_new();
+        OK(mlx_transpose(&t,x,s));
+        RUN(mlx_argsort_axis(&y,t,-1,s));
+        release(t);
+    } else if(r->param==5) {
+        mlx_array sl=mlx_array_new();
+        int st[2]={0,r->dims[1]-1}, sp[2]={r->dims[0],-r->dims[1]-1}, sr[2]={1,-1};
+        OK(mlx_slice(&sl,x,st,2,sp,2,sr,2,s));
+        RUN(mlx_sort_axis(&y,sl,-1,s));
+        release(sl);
+    } else if(r->param==6) {
+        RUN(mlx_argsort_axis(&y,x,1,s));
+    } else if(r->param==7) {
+        RUN(mlx_sort_axis(&y,x,1,s));
+    } else {
+        exit(3);
+    }
+    release(x);
+}
 X_FORM(f_view,mlx_view(&y,x,MLX_FLOAT32,s))
 X_FORM(f_argpartition_axis,mlx_argpartition_axis(&y,x,0,1,s))
 XB_FORM(f_array_equal,mlx_array_equal(&y,x,b,false,s))

@@ -30,6 +30,7 @@ pub const array_format = @import("array_format.zig");
 pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
 pub const stock_binary = @import("stock_binary.zig");
+pub const stock_sort = @import("stock_sort.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -8760,15 +8761,6 @@ const QsAlongAxisParams = extern struct {
     val_is_scalar: u32,
 };
 
-const QsBitonicParams = extern struct {
-    n_rows: u32,
-    n: u32,
-    p2: u32,
-    j: u32,
-    k: u32,
-    dtype: u32,
-};
-
 const QsRandomParams = extern struct {
     total: u32,
     mode: u32,
@@ -14566,222 +14558,156 @@ pub fn floatToSortKey(v: f32) u32 {
     return root.llm_ref.f32BitsToOrderKeyMlx(u);
 }
 
-fn loadSortKeyHost(p: [*]const u8, idx: usize, dt: ext.DType) u64 {
-    return switch (dt) {
-        .float32 => floatToSortKey(@bitCast(std.mem.readInt(u32, p[idx * 4 ..][0..4], .little))),
-        .bfloat16 => floatToSortKey(ext.bf16ToF32(std.mem.readInt(u16, p[idx * 2 ..][0..2], .little))),
-        .float16 => floatToSortKey(@floatCast(@as(f16, @bitCast(std.mem.readInt(u16, p[idx * 2 ..][0..2], .little))))),
-        .int32 => std.mem.readInt(u32, p[idx * 4 ..][0..4], .little) ^ 0x8000_0000,
-        .uint32 => std.mem.readInt(u32, p[idx * 4 ..][0..4], .little),
-        .bool_ => if (p[idx] != 0) 1 else 0,
-        .uint8 => p[idx],
-        .int8 => @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(p[idx]))))) ^ 0x8000_0000,
-        .uint16 => std.mem.readInt(u16, p[idx * 2 ..][0..2], .little),
-        .int16 => @as(u32, @bitCast(@as(i32, std.mem.readInt(i16, p[idx * 2 ..][0..2], .little)))) ^ 0x8000_0000,
-        .int64 => std.mem.readInt(u64, p[idx * 8 ..][0..8], .little) ^ 0x8000_0000_0000_0000,
-        .uint64 => std.mem.readInt(u64, p[idx * 8 ..][0..8], .little),
-    };
-}
-
-/// Deterministic argsort along the LAST axis of a contiguous tensor `src` -> `uint32` indices.
-/// - `n <= 1024`: 1-dispatch GPU threadgroup bitonic sort (ZERO CPU sync!).
-/// - `1024 < n <= 524288`: multi-stage GPU bitonic sort (ZERO CPU sync! Covers 16K/32K MoE prefill sorts & 248K vocab!).
-/// - `n > 524288`: deterministic CPU sort fallback.
-fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
-    _ = kth_opt;
-    const nd = src.meta().ndim;
-    const n: u32 = @intCast(src.meta().shape[nd - 1]);
-    const n_rows: u32 = @intCast(src.meta().elemCount() / @max(n, 1));
-    const gpu_bitonic_max: u32 = 524288;
-    if (n_rows == 0 or n == 0) return allocOutputBox(src.meta().shapeSlice(), .uint32);
-
-    const dt_code: u32 = switch (src.meta().dtype) {
-        .float32 => 0,
-        .bfloat16 => 1,
-        .float16 => 2,
-        .int32 => 3,
-        .uint32 => 4,
-        .bool_ => 5,
-        .uint8 => 6,
-        .int8 => 7,
-        .uint16 => 8,
-        .int16 => 9,
-        .int64 => 10,
-        .uint64 => 11,
-    };
-    const is_64 = dt_code >= 10;
-
-    // Fast GPU 1-dispatch TG bitonic sort (n <= 1024)
-    if (n <= 1024) {
-        const p2 = nextPow2(n);
-        const tg_x: u32 = @min(@max(p2, 32), 512);
-        const params: QsBitonicParams = .{ .n_rows = n_rows, .n = n, .p2 = p2, .j = 0, .k = 0, .dtype = dt_code };
-        const fn_small: [:0]const u8 = if (is_64) "qs_argsort_small_64" else "qs_argsort_small";
-        const RunnerSmall = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, p: QsBitonicParams, tg: u32, nm: [:0]const u8) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-                enc.setPipeline(pso);
-                try enc.setTensorReadOnly(st, 0);
-                try enc.setTensor(outs[0].outputTensor(), 1);
-                try enc.setValue(QsBitonicParams, &p, 2);
-                try enc.dispatchThreadgroups(.{ p.n_rows, 1, 1 }, .{ tg, 1, 1 });
-            }
-        };
-        return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = .uint32 }, RunnerSmall.run, .{ (try src.gpuTensor()), params, tg_x, fn_small });
-    }
-
-    // GPU multi-stage bitonic sort (1024 < n <= 524288, zero CPU sync!)
-    if (n <= gpu_bitonic_max) {
-        const p2 = nextPow2(n);
-        const scratch_dims = [_]i32{ @intCast(n_rows), @intCast(p2) };
-        const key_dt: ext.DType = if (is_64) .uint64 else .uint32;
-
-        const RunnerBig = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, rows: u32, nv: u32, pv: u32, dtc: u32, k64: bool) ext.Error!void {
-                const kt = outs[0].outputTensor();
-                const it = outs[1].outputTensor();
-                const ot = outs[2].outputTensor();
-                const pso_init = try getElemPso(ctx.dev, &ctx.pipelines, if (k64) "qs_bitonic_init_64" else "qs_bitonic_init");
-                const pso_step = try getElemPso(ctx.dev, &ctx.pipelines, if (k64) "qs_bitonic_step_global_64" else "qs_bitonic_step_global");
-                const pso_loc = try getElemPso(ctx.dev, &ctx.pipelines, if (k64) "qs_bitonic_local_block_64" else "qs_bitonic_local_block");
-                const pso_ext = try getElemPso(ctx.dev, &ctx.pipelines, "qs_bitonic_extract");
-
-                var p: QsBitonicParams = .{ .n_rows = rows, .n = nv, .p2 = pv, .j = 0, .k = 0, .dtype = dtc };
-                enc.setPipeline(pso_init);
-                try enc.setTensorReadOnly(st, 0);
-                try enc.setTensor(kt, 1);
-                try enc.setTensor(it, 2);
-                try enc.setValue(QsBitonicParams, &p, 3);
-                try enc.dispatchThreads(.{ pv, rows, 1 }, .{ @min(pv, 256), 1, 1 });
-                if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-                // Initial local sort for blocks of 512 (k=2..512 in 1 dispatch!)
-                enc.setPipeline(pso_loc);
-                try enc.setTensor(kt, 0);
-                try enc.setTensor(it, 1);
-                try enc.setValue(QsBitonicParams, &p, 2);
-                try enc.dispatchThreadgroups(.{ pv / 512, rows, 1 }, .{ 256, 1, 1 });
-                if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-                var k: u32 = 1024;
-                while (k <= pv) : (k <<= 1) {
-                    var j: u32 = k >> 1;
-                    while (j >= 512) : (j >>= 1) {
-                        p.k = k;
-                        p.j = j;
-                        enc.setPipeline(pso_step);
-                        try enc.setTensor(kt, 0);
-                        try enc.setTensor(it, 1);
-                        try enc.setValue(QsBitonicParams, &p, 2);
-                        try enc.dispatchThreads(.{ pv, rows, 1 }, .{ @min(pv, 256), 1, 1 });
-                        if (enc.recorder == null) enc.memoryBarrierBuffers();
-                    }
-                    // Finish j=256..1 locally in ONE dispatch
-                    p.k = k;
-                    p.j = 256;
-                    enc.setPipeline(pso_loc);
-                    try enc.setTensor(kt, 0);
-                    try enc.setTensor(it, 1);
-                    try enc.setValue(QsBitonicParams, &p, 2);
-                    try enc.dispatchThreadgroups(.{ pv / 512, rows, 1 }, .{ 256, 1, 1 });
-                    if (enc.recorder == null) enc.memoryBarrierBuffers();
-                }
-
-                enc.setPipeline(pso_ext);
-                try enc.setTensorReadOnly(it, 0);
-                try enc.setTensor(ot, 1);
-                try enc.setValue(QsBitonicParams, &p, 2);
-                try enc.dispatchThreads(.{ nv, rows, 1 }, .{ @min(nv, 256), 1, 1 });
-            }
-        };
-        const outs = try encodeOpAllocN(3, &.{src}, .{
-            .{ .dims = &scratch_dims, .dt = key_dt },
-            .{ .dims = &scratch_dims, .dt = .uint32 },
-            .{ .dims = src.meta().shapeSlice(), .dt = .uint32 },
-        }, RunnerBig.run, .{ (try src.gpuTensor()), n_rows, n, p2, dt_code, is_64 });
-        outs[0].release();
-        outs[1].release();
-        return outs[2];
-    }
-
-    // Large vocab (n > 524288): fast deterministic host sort/partition
-    const out = try allocHostBox(src.meta().shapeSlice(), .uint32);
-    errdefer out.release();
-    try ensureHostReadable(src);
-    try ensureHostReadable(out);
-    const sp = src.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const op_ptr = out.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const out_u32: [*]u32 = @ptrCast(@alignCast(op_ptr));
-
-    const Pair = struct {
-        key: u64,
-        idx: u32,
-        fn less(_: void, a_p: @This(), b_p: @This()) bool {
-            return if (a_p.key != b_p.key) a_p.key < b_p.key else a_p.idx < b_p.idx;
-        }
-    };
-    const pairs = std.heap.c_allocator.alloc(Pair, n) catch return ext.Error.OutOfMemory;
-    defer std.heap.c_allocator.free(pairs);
-    const elem_bs = src.meta().dtype.byteSize();
-
-    for (0..n_rows) |r| {
-        const row_ptr = sp + r * n * elem_bs;
-        for (0..n) |c| {
-            pairs[c] = .{ .key = loadSortKeyHost(row_ptr, c, src.meta().dtype), .idx = @intCast(c) };
-        }
-        std.sort.pdq(Pair, pairs, {}, Pair.less);
-        const out_row = out_u32 + r * n;
-        for (0..n) |c| out_row[c] = pairs[c].idx;
-    }
-    return out;
-}
-
-fn runArgsortAnyAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int, s: mlx_stream) c_int {
-    const src_raw = deviceBoxFromArr("runArgsortAnyAxis", a) orelse return -1;
+/// Stock MLX v0.33.0 `gpu_merge_sort` (`mlx/backend/metal/sort.cpp:290-335`) backing
+/// `mlx_sort_axis`, `mlx_argsort_axis`, and `mlx_argpartition_axis`.
+fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int, argsort: bool, s: mlx_stream) c_int {
+    const src_raw = deviceBoxFromArr("runStockSortAxis", a) orelse return -1;
     if (src_raw.storage == .empty) return -1;
     const nd: usize = src_raw.meta().ndim;
     if (nd == 0) return -1;
     const ax = normAxis(axis, nd) orelse return -1;
     const axis_len: c_int = @intCast(src_raw.meta().shape[ax]);
-    const kth_u: ?u32 = if (kth_opt) |kv| blk: {
+    if (kth_opt) |kv| {
         const nk = if (kv < 0) kv + axis_len else kv;
         if (nk < 0 or nk >= axis_len) return -1;
-        break :blk @intCast(nk);
-    } else null;
+    }
 
-    if (ax == nd - 1) {
-        const src_c = ensureContiguousBox(src_raw) catch return -1;
-        defer src_c.release();
-        const out = argsortLastAxisBox(src_c, kth_u) catch return -1;
+    const out_dt: ext.DType = if (argsort) .uint32 else src_raw.meta().dtype;
+    if (src_raw.meta().elemCount() == 0) {
+        const out = allocOutputBox(src_raw.meta().shapeSlice(), out_dt) catch return -1;
         assignResult(res, out);
         return 0;
     }
-    var swapped = mlx_array_new();
-    defer _ = mlx_array_free(swapped);
-    if (mlx_swapaxes(&swapped, a, @intCast(ax), @intCast(nd - 1), s) != 0) return -1;
-    const sw_c = ensureContiguousBox(deviceBoxFromArr("runArgsortAnyAxis", swapped).?) catch return -1;
-    defer sw_c.release();
-    const sorted_last = argsortLastAxisBox(sw_c, kth_u) catch return -1;
-    defer sorted_last.release();
-    var swapped_back = mlx_array_new();
-    defer _ = mlx_array_free(swapped_back);
-    if (mlx_swapaxes(&swapped_back, arrFromBox(sorted_last), @intCast(ax), @intCast(nd - 1), s) != 0) return -1;
-    return mlx_contiguous(res, swapped_back, false, s);
+
+    // Stock `sort.cpp:39,138` passes `int` stride along `axis`; materialize contiguous if stride overflows i32.
+    const need_contig_stride = std.math.cast(i32, src_raw.meta().strides[ax]) == null;
+    const src = if (need_contig_stride) (ensureContiguousBox(src_raw) catch return -1) else blk: {
+        src_raw.retain();
+        break :blk src_raw;
+    };
+    defer src.release();
+
+    const out_meta_tmp = ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), out_dt) catch return -1;
+    const plan = stock_sort.planSort(
+        src.meta().dtype,
+        src.meta().shapeSlice(),
+        src.meta().strides[0..nd],
+        out_meta_tmp.strides[0..nd],
+        src.meta().isRowContiguous(),
+        ax,
+        argsort,
+    ) catch return -1;
+
+    if (!plan.multi_block) {
+        const RunnerSingle = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_sort.SortPlan) ext.Error!void {
+                return stock_sort.encodeSingleBlockSort(ctx, enc, st, outs[0].outputTensor(), &pl);
+            }
+        };
+        const out = encodeOpAlloc1(
+            &.{src},
+            .{ .dims = src.meta().shapeSlice(), .dt = out_dt },
+            RunnerSingle.run,
+            .{ (src.gpuTensor() catch return -1), plan },
+        ) catch return -1;
+        assignResult(res, out);
+        return 0;
+    }
+
+    // Multi-block GPU merge sort (`sort.cpp:111-289`): 5 scratch/output buffers in 1 op.
+    const mb_dims = [_]i32{ @intCast(plan.n_rows), plan.size_sorted_axis };
+    const part_dims = [_]i32{ @intCast(plan.n_rows), @intCast(plan.n_blocks + 1) };
+    const win_idx: usize = if (argsort)
+        (if (plan.finalMultiBlockIsBuf1()) 3 else 2)
+    else
+        (if (plan.finalMultiBlockIsBuf1()) 1 else 0);
+    const in_dt = src.meta().dtype;
+    var specs = [5]OutputSpec{
+        .{ .dims = &mb_dims, .dt = in_dt },
+        .{ .dims = &mb_dims, .dt = in_dt },
+        .{ .dims = &mb_dims, .dt = .uint32 },
+        .{ .dims = &mb_dims, .dt = .uint32 },
+        .{ .dims = &part_dims, .dt = .uint32 },
+    };
+    if (ax == nd - 1) {
+        specs[win_idx].dims = src.meta().shapeSlice();
+    }
+
+    const RunnerMulti = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_sort.SortPlan) ext.Error!void {
+            return stock_sort.encodeMultiBlockSort(
+                ctx,
+                enc,
+                st,
+                outs[0].outputTensor(),
+                outs[1].outputTensor(),
+                outs[2].outputTensor(),
+                outs[3].outputTensor(),
+                outs[4].outputTensor(),
+                &pl,
+            );
+        }
+    };
+    const outs = encodeOpAllocN(
+        5,
+        &.{src},
+        specs,
+        RunnerMulti.run,
+        .{ (src.gpuTensor() catch return -1), plan },
+    ) catch return -1;
+
+    const winner = outs[win_idx];
+    for (0..5) |i| {
+        if (i != win_idx) outs[i].release();
+    }
+
+    if (ax == nd - 1) {
+        assignResult(res, winner);
+        return 0;
+    }
+
+    // Non-last axis (`sort.cpp:271-286`): `winner` has contiguous shape [nc_dims..., size_sorted_axis].
+    // Reshape to [nc_dims..., size_sorted_axis], permute axis (nd-1) -> ax, and materialize contiguous.
+    defer winner.release();
+    var rshape: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var ri: usize = 0;
+    for (0..nd) |d| {
+        if (d == ax) continue;
+        rshape[ri] = @intCast(src.meta().shape[d]);
+        ri += 1;
+    }
+    rshape[nd - 1] = @intCast(plan.size_sorted_axis);
+
+    var reshaped = mlx_array_new();
+    defer _ = mlx_array_free(reshaped);
+    if (mlx_reshape(&reshaped, arrFromBox(winner), &rshape, nd, s) != 0) return -1;
+
+    var perm: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var src_nc: usize = 0;
+    for (0..nd) |d| {
+        if (d == ax) {
+            perm[d] = @intCast(nd - 1);
+        } else {
+            perm[d] = @intCast(src_nc);
+            src_nc += 1;
+        }
+    }
+    var transposed = mlx_array_new();
+    defer _ = mlx_array_free(transposed);
+    if (mlx_transpose_axes(&transposed, reshaped, &perm, nd, s) != 0) return -1;
+    return mlx_contiguous(res, transposed, false, s);
 }
 
 pub fn mlx_argsort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    return runArgsortAnyAxis(res, a, axis, null, s);
+    return runStockSortAxis(res, a, axis, null, true, s);
 }
 
 pub fn mlx_argpartition_axis(res: *mlx_array, a: mlx_array, kth: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    return runArgsortAnyAxis(res, a, axis, kth, s);
+    return runStockSortAxis(res, a, axis, kth, true, s);
 }
 
 pub fn mlx_sort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    var idx = mlx_array_new();
-    defer _ = mlx_array_free(idx);
-    if (mlx_argsort_axis(&idx, a, axis, s) != 0) return -1;
-    return takeAlongAxisImpl(res, a, idx, axis, true);
+    return runStockSortAxis(res, a, axis, null, false, s);
 }
 
 pub fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
