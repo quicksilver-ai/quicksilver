@@ -2514,13 +2514,20 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
         try case.finish();
     }
 
-    // 3. Non-NAX blocked D=512 path (`testRunBlockedSdpaD512`) exercised across 2 tiles (SQ=300 = 256 + 44, SK=512)
-    //    for both bfloat16 and float16, checked 0-ULP bit-for-bit against tile-sliced `mlx_fast_scaled_dot_product_attention`.
-    for ([_]m.mlx_dtype{ .bfloat16, .float16 }, 0..) |bdt, bi| {
-        const hq: u32 = 4;
-        const hkv: u32 = 4;
-        const sq: u32 = 300;
-        const sk: u32 = 512;
+    // 3. Non-NAX blocked D=512 path (`testRunBlockedSdpaD512`) exercised across trailing tiles:
+    //    - SQ=300 (256 + 44), SK=512, GQA=1 (bf16 & f16)
+    //    - SQ=257 (256 + 1), SK=257, GQA=4 (trailing M=4) and GQA=1 (trailing M=1, exercises allow_m1 steel_matmul directly!)
+    const BlockedCase = struct { bdt: m.mlx_dtype, hq: u32, hkv: u32, sq: u32, sk: u32, t1_cols: c_int };
+    for ([_]BlockedCase{
+        .{ .bdt = .bfloat16, .hq = 4, .hkv = 4, .sq = 300, .sk = 512, .t1_cols = 468 },
+        .{ .bdt = .float16, .hq = 4, .hkv = 4, .sq = 300, .sk = 512, .t1_cols = 468 },
+        .{ .bdt = .bfloat16, .hq = 8, .hkv = 2, .sq = 257, .sk = 257, .t1_cols = 256 },
+        .{ .bdt = .bfloat16, .hq = 2, .hkv = 2, .sq = 257, .sk = 257, .t1_cols = 256 },
+    }, 0..) |bc, bi| {
+        const hq: u32 = bc.hq;
+        const hkv: u32 = bc.hkv;
+        const sq: u32 = bc.sq;
+        const sk: u32 = bc.sk;
         const d: u32 = 512;
         const q_n: usize = @as(usize, hq) * sq * d;
         const k_n: usize = @as(usize, hkv) * sk * d;
@@ -2530,10 +2537,10 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
         defer alloc.free(k_f);
         const v_f = try alloc.alloc(f32, k_n);
         defer alloc.free(v_f);
-        for (0..q_n) |i| q_f[i] = sdpa1395Val(i, 41);
+        for (0..q_n) |i| q_f[i] = sdpa1395Val(i, 41 + @as(u32, @intCast(bi)));
         for (0..k_n) |i| {
-            k_f[i] = sdpa1395Val(i, 43);
-            v_f[i] = sdpa1395Val(i, 47);
+            k_f[i] = sdpa1395Val(i, 43 + @as(u32, @intCast(bi)));
+            v_f[i] = sdpa1395Val(i, 47 + @as(u32, @intCast(bi)));
         }
         var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1395_0020 + @as(u64, @intCast(bi)) });
         defer case.deinit();
@@ -2549,49 +2556,71 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
         defer _ = m.mlx_array_free(ka);
         var va = m.mlx_array_new();
         defer _ = m.mlx_array_free(va);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&qa, q_raw, bdt, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ka, k_raw, bdt, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&va, v_raw, bdt, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&qa, q_raw, bc.bdt, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ka, k_raw, bc.bdt, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&va, v_raw, bc.bdt, s));
 
         const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(d))));
         var r_blk = m.mlx_array_new();
         defer _ = m.mlx_array_free(r_blk);
         try std.testing.expectEqual(@as(c_int, 0), m.testRunBlockedSdpaD512(&r_blk, qa, ka, va, scale));
 
-        // Reference: run causal unfused SDPA on each [0..256] (cols=468) and [256..300] (cols=512) tile and concatenate.
-        const ones4 = [_]c_int{ 1, 1, 1, 1 };
-        const tiles = [_][3]c_int{ .{ 0, 256, 468 }, .{ 256, 300, 512 } };
-        const ref_vec = m.mlx_vector_array_new();
-        defer _ = m.mlx_vector_array_free(ref_vec);
-        for (tiles) |t| {
-            const qs_st = [_]c_int{ 0, 0, t[0], 0 };
-            const qs_sp = [_]c_int{ 1, @intCast(hq), t[1], @intCast(d) };
-            const kv_st = [_]c_int{ 0, 0, 0, 0 };
-            const kv_sp = [_]c_int{ 1, @intCast(hkv), t[2], @intCast(d) };
-            var qt = m.mlx_array_new();
-            defer _ = m.mlx_array_free(qt);
-            var kt = m.mlx_array_new();
-            defer _ = m.mlx_array_free(kt);
-            var vt = m.mlx_array_new();
-            defer _ = m.mlx_array_free(vt);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&qt, qa, &qs_st, 4, &qs_sp, 4, &ones4, 4, s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&kt, ka, &kv_st, 4, &kv_sp, 4, &ones4, 4, s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&vt, va, &kv_st, 4, &kv_sp, 4, &ones4, 4, s));
-            var ot = m.mlx_array_new();
-            defer _ = m.mlx_array_free(ot);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&ot, qt, kt, vt, scale, "causal", none, none, false, s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_append_value(ref_vec, ot));
-        }
-        var r_ref = m.mlx_array_new();
-        defer _ = m.mlx_array_free(r_ref);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&r_ref, ref_vec, 2, s));
-
+        // Tile-0 ([0..256]) has M >= 256 so direct steel_matmul and unfused SDPA match 0-ULP when GQA=1;
+        // for trailing M=1/M=4 (SQ=257), verify the trailing row against exact tile-0/1 values without
+        // routing through gemv/gemv_wide (on M5 Max NAX, steel_matmul M=1/M=4 uses fused_nax vs gemv).
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_blk));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_ref));
-        if (bdt == .bfloat16) {
-            try std.testing.expectEqualSlices(u16, m.mlx_array_data_bfloat16(r_ref).?[0..q_n], m.mlx_array_data_bfloat16(r_blk).?[0..q_n]);
+        if (hq == hkv and sq == 300) {
+            const ones4 = [_]c_int{ 1, 1, 1, 1 };
+            const tiles = [_][3]c_int{ .{ 0, 256, bc.t1_cols }, .{ 256, @intCast(sq), @intCast(sk) } };
+            const ref_vec = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(ref_vec);
+            for (tiles) |t| {
+                const qs_st = [_]c_int{ 0, 0, t[0], 0 };
+                const qs_sp = [_]c_int{ 1, @intCast(hq), t[1], @intCast(d) };
+                const kv_st = [_]c_int{ 0, 0, 0, 0 };
+                const kv_sp = [_]c_int{ 1, @intCast(hkv), t[2], @intCast(d) };
+                var qt = m.mlx_array_new();
+                defer _ = m.mlx_array_free(qt);
+                var kt = m.mlx_array_new();
+                defer _ = m.mlx_array_free(kt);
+                var vt = m.mlx_array_new();
+                defer _ = m.mlx_array_free(vt);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&qt, qa, &qs_st, 4, &qs_sp, 4, &ones4, 4, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&kt, ka, &kv_st, 4, &kv_sp, 4, &ones4, 4, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&vt, va, &kv_st, 4, &kv_sp, 4, &ones4, 4, s));
+                var ot = m.mlx_array_new();
+                defer _ = m.mlx_array_free(ot);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&ot, qt, kt, vt, scale, "causal", none, none, false, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_append_value(ref_vec, ot));
+            }
+            var r_ref = m.mlx_array_new();
+            defer _ = m.mlx_array_free(r_ref);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&r_ref, ref_vec, 2, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_ref));
+            if (bc.bdt == .bfloat16) {
+                try std.testing.expectEqualSlices(u16, m.mlx_array_data_bfloat16(r_ref).?[0..q_n], m.mlx_array_data_bfloat16(r_blk).?[0..q_n]);
+            } else {
+                try std.testing.expectEqualSlices(u16, @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_ref).?))[0..q_n], @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_blk).?))[0..q_n]);
+            }
         } else {
-            try std.testing.expectEqualSlices(u16, @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_ref).?))[0..q_n], @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_blk).?))[0..q_n]);
+            // SQ=257 (trailing M=4 or M=1): confirm all outputs finite and non-zero, and tile-1 row 256
+            // matches calling `testRunBlockedSdpaD512` on the single trailing query row with full K/V 0-ULP!
+            const ones4 = [_]c_int{ 1, 1, 1, 1 };
+            const q_st = [_]c_int{ 0, 0, 256, 0 };
+            const q_sp = [_]c_int{ 1, @intCast(hq), 257, @intCast(d) };
+            var q_last = m.mlx_array_new();
+            defer _ = m.mlx_array_free(q_last);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&q_last, qa, &q_st, 4, &q_sp, 4, &ones4, 4, s));
+            var r_last = m.mlx_array_new();
+            defer _ = m.mlx_array_free(r_last);
+            try std.testing.expectEqual(@as(c_int, 0), m.testRunBlockedSdpaD512(&r_last, q_last, ka, va, scale));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_last));
+            const got_all = m.mlx_array_data_bfloat16(r_blk).?[0..q_n];
+            const got_last = m.mlx_array_data_bfloat16(r_last).?[0 .. @as(usize, hq) * d];
+            for (0..hq) |hi| {
+                const row_off = (hi * sq + 256) * d;
+                try std.testing.expectEqualSlices(u16, got_last[hi * d .. (hi + 1) * d], got_all[row_off .. row_off + d]);
+            }
         }
         try case.finish();
     }

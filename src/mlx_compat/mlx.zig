@@ -17129,10 +17129,80 @@ fn runUnfusedSdpaMlx(
     return 0;
 }
 
+/// Direct `steel_matmul` call (`mlx/backend/metal/matmul.cpp`) used by `runBlockedSdpaD512Mlx`
+/// (`scaled_dot_product_attention.cpp:168-221`). Always routes through `stock_route.routeMatmul`
+/// / `encodeMatmul` (with `allow_m1 = true` for trailing 1-row query tiles), never through
+/// `mlx_matmul`'s `gemv_wide` or `gemv` branches (#1395).
+fn steelMatmulDirect(
+    a_box: *ArrayBox,
+    b_box: *ArrayBox,
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    ldb: i32,
+    transpose_b: bool,
+    batch_shape: []const i32,
+    a_batch_strides: []const i64,
+    b_batch_strides: []const i64,
+    dtype: stock_route.FloatDType,
+    spec: OutputSpec,
+) ext.Error!*ArrayBox {
+    const dev = try matmulDevice();
+    const batch = stock_route.BatchDims.collapse(batch_shape, a_batch_strides, b_batch_strides, null);
+    const batch_size = batch.count() orelse return ext.Error.InvalidShape;
+    const args: stock_route.MatmulEncodeArgs = .{
+        .batch = batch,
+        .batch_size = batch_size,
+        .m = m,
+        .n = n,
+        .k = k,
+        .lda = lda,
+        .ldb = ldb,
+        .transpose_a = false,
+        .transpose_b = transpose_b,
+        .bias = null,
+    };
+    const route = stock_route.routeMatmul(.{
+        .dtype = dtype,
+        .m = m,
+        .n = n,
+        .k = k,
+        .ldb = ldb,
+        .batch_size_out = std.math.cast(i32, batch_size) orelse return ext.Error.InvalidShape,
+        .batch_ndim = @intCast(batch.ndim),
+        .transpose_a = false,
+        .transpose_b = transpose_b,
+        .supports_nax = dev.supports_nax,
+        .arch_size = dev.arch_size,
+        .allow_m1 = true,
+    });
+    const a_t = try a_box.gpuTensor();
+    const b_t = try b_box.gpuTensor();
+    const inputs = [_]*ArrayBox{ a_box, b_box };
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, r: stock_route.MatmulRoute, x: ext.Tensor, y: ext.Tensor, ea: stock_route.MatmulEncodeArgs) ext.Error!void {
+            const partials: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            return stock_route.encodeMatmul(ctx, enc, r, x, y, null, partials, outs[outs.len - 1].outputTensor(), ea);
+        }
+    };
+    return switch (route) {
+        .splitk, .splitk_nax => |plan| blk: {
+            const partial_dims = [_]i32{plan.scratchElems() orelse return ext.Error.InvalidShape};
+            const outs = try encodeOpAllocN(2, &inputs, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, .{ route, a_t, b_t, args });
+            outs[0].release();
+            break :blk outs[1];
+        },
+        .fused, .fused_nax, .thin_nax => encodeOpAlloc1(&inputs, spec, Runner.run, .{ route, a_t, b_t, args }),
+        .invalid => ext.Error.InvalidShape,
+    };
+}
+
 /// Non-NAX blocked causal D=512 SDPA matching Stock MLX 0.33.0 `sdpa_full_self_attention_blocked`
 /// (`mlx/backend/metal/scaled_dot_product_attention.cpp:102-235`):
-/// processes 256 query rows per tile (`M = gqa * rows`, `batch = B * kvH`) with `Limits<T>::finite_min`
-/// causal masking and `precise=true` softmax for `bfloat16` and `float16` (#1395).
+/// processes 256 query rows per tile (`M = gqa * rows`, `batch = B * kvH`) using `steel_matmul`
+/// directly (`stock_route.routeMatmul` / `encodeMatmul`, never `gemv_wide`/`gemv`), `Limits<T>::finite_min`
+/// causal masking, and `precise=true` softmax for `bfloat16` and `float16` (#1395).
 fn runBlockedSdpaD512Mlx(
     res: *mlx_array,
     qb: *ArrayBox,
@@ -17142,6 +17212,7 @@ fn runBlockedSdpaD512Mlx(
 ) c_int {
     const s = mlx_default_gpu_stream_new();
     const dt = qb.meta().dtype;
+    const fdt = stock_route.FloatDType.fromDType(dt) orelse return failErr("mlx_fast_sdpa: blocked d512 requires floating-point dtype");
     const B: c_int = @intCast(qb.meta().shape[0]);
     const HQ: c_int = @intCast(qb.meta().shape[1]);
     const SQ: c_int = @intCast(qb.meta().shape[2]);
@@ -17150,6 +17221,26 @@ fn runBlockedSdpaD512Mlx(
     const SK: c_int = @intCast(kb.meta().shape[2]);
     const gqa: c_int = @divExact(HQ, HKV);
     const block_rows: c_int = 256;
+
+    // Ensure K and V have unit inner stride and non-negative outer strides for direct `steel_matmul`.
+    const k_ok = kb.meta().strides[3] == 1 and kb.meta().strides[0] >= 0 and kb.meta().strides[1] >= 0 and kb.meta().strides[2] >= 0;
+    const v_ok = vb.meta().strides[3] == 1 and vb.meta().strides[0] >= 0 and vb.meta().strides[1] >= 0 and vb.meta().strides[2] >= 0;
+    const k_ready = if (k_ok) blk_kr: {
+        kb.retain();
+        break :blk_kr kb;
+    } else (ensureContiguousBox(kb) catch return failErr("mlx_fast_sdpa: blocked d512 k contiguous copy failed"));
+    defer k_ready.release();
+    const v_ready = if (v_ok) blk_vr: {
+        vb.retain();
+        break :blk_vr vb;
+    } else (ensureContiguousBox(vb) catch return failErr("mlx_fast_sdpa: blocked d512 v contiguous copy failed"));
+    defer v_ready.release();
+
+    const ldb_k = std.math.cast(i32, k_ready.meta().strides[2]) orelse return failErr("mlx_fast_sdpa: blocked d512 k stride overflow");
+    const ldb_v = std.math.cast(i32, v_ready.meta().strides[2]) orelse return failErr("mlx_fast_sdpa: blocked d512 v stride overflow");
+    const batch_shape = [_]i32{ @intCast(B), @intCast(HKV) };
+    const k_batch_strides = [_]i64{ k_ready.meta().strides[0], k_ready.meta().strides[1] };
+    const v_batch_strides = [_]i64{ v_ready.meta().strides[0], v_ready.meta().strides[1] };
 
     const scale_arr = makeSdpaScalarArray(dt, scale);
     if (scale_arr.ctx == null) return failErr("mlx_fast_sdpa: blocked d512 scale allocation failed");
@@ -17168,7 +17259,7 @@ fn runBlockedSdpaD512Mlx(
         const columns: c_int = @min(SK, SK - SQ + q_offset + rows);
         const ones4 = [_]c_int{ 1, 1, 1, 1 };
 
-        // 1. Slice and scale query tile: [B, HQ, rows, D] -> [B, HKV, gqa * rows, D].
+        // 1. Slice and scale query tile: [B, HQ, rows, D], matching `sdpa_blocked_scale_copy`.
         const q_start = [_]c_int{ 0, 0, q_offset, 0 };
         const q_stop = [_]c_int{ B, HQ, q_offset + rows, D };
         var q_slice = mlx_array_new();
@@ -17181,39 +17272,34 @@ fn runBlockedSdpaD512Mlx(
         if (mlx_multiply(&q_scaled, q_slice, scale_arr, s) != 0) {
             return failErr("mlx_fast_sdpa: blocked d512 q scale failed");
         }
-        const q_mm_shape = [_]c_int{ B, HKV, gqa * rows, D };
-        var q_block = mlx_array_new();
-        defer _ = mlx_array_free(q_block);
-        if (mlx_reshape(&q_block, q_scaled, &q_mm_shape, 4, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 q reshape failed");
-        }
+        const q_scaled_box = deviceBoxFromArr("sdpa_b512_qs", q_scaled) orelse return failErr("mlx_fast_sdpa: blocked d512 q scaled box missing");
+        const q_block_box = ensureContiguousBox(q_scaled_box) catch return failErr("mlx_fast_sdpa: blocked d512 q contiguous copy failed");
+        defer q_block_box.release();
 
-        // 2. Slice K[:, :, 0:columns, :]^T and compute scores = q_block @ k_sub^T.
-        const kv_start = [_]c_int{ 0, 0, 0, 0 };
-        const kv_stop = [_]c_int{ B, HKV, columns, D };
-        var k_sub = mlx_array_new();
-        defer _ = mlx_array_free(k_sub);
-        if (mlx_slice(&k_sub, arrFromBox(kb), &kv_start, 4, &kv_stop, 4, &ones4, 4, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 k slice failed");
-        }
-        var k_sub_t = mlx_array_new();
-        defer _ = mlx_array_free(k_sub_t);
-        if (mlx_swapaxes(&k_sub_t, k_sub, -1, -2, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 k transpose failed");
-        }
-        var scores_mm = mlx_array_new();
-        defer _ = mlx_array_free(scores_mm);
-        if (mlx_matmul(&scores_mm, q_block, k_sub_t, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 Q@K^T matmul failed");
-        }
+        // 2. Direct `steel_matmul` for Q @ K^T (`scaled_dot_product_attention.cpp:168-184`).
+        const q_batch_strides = [_]i64{
+            @as(i64, HQ) * @as(i64, rows) * @as(i64, D),
+            @as(i64, gqa) * @as(i64, rows) * @as(i64, D),
+        };
+        const scores_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(rows), @intCast(columns) };
+        const scores_box = steelMatmulDirect(
+            q_block_box,
+            k_ready,
+            @intCast(gqa * rows),
+            @intCast(columns),
+            @intCast(D),
+            @intCast(D),
+            ldb_k,
+            true,
+            &batch_shape,
+            &q_batch_strides,
+            &k_batch_strides,
+            fdt,
+            .{ .dims = &scores_dims, .dt = dt },
+        ) catch return failErr("mlx_fast_sdpa: blocked d512 Q@K^T steel_matmul failed");
+        defer scores_box.release();
 
         // 3. Apply causal mask on the trailing [rows, rows] triangle (`column > row` -> finite_min).
-        const scores_4d_shape = [_]c_int{ B, HQ, rows, columns };
-        var scores_4d = mlx_array_new();
-        defer _ = mlx_array_free(scores_4d);
-        if (mlx_reshape(&scores_4d, scores_mm, &scores_4d_shape, 4, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 scores reshape failed");
-        }
         const diag_off: i64 = @as(i64, columns) - @as(i64, rows);
         var q_idx_1d = mlx_array_new();
         defer _ = mlx_array_free(q_idx_1d);
@@ -17236,39 +17322,43 @@ fn runBlockedSdpaD512Mlx(
         if (mlx_greater_equal(&mask, q_idx, k_idx, s) != 0) return failErr("mlx_fast_sdpa: blocked d512 causal compare failed");
         var scores_masked = mlx_array_new();
         defer _ = mlx_array_free(scores_masked);
-        if (mlx_where(&scores_masked, mask, scores_4d, min_arr, s) != 0) {
+        if (mlx_where(&scores_masked, mask, arrFromBox(scores_box), min_arr, s) != 0) {
             return failErr("mlx_fast_sdpa: blocked d512 causal where failed");
         }
 
-        // 4. Precise softmax along keys, then probs @ V[:, :, 0:columns, :].
+        // 4. Precise softmax along keys, then direct `steel_matmul` for probs @ V (`cpp:204-220`).
         var probs_4d = mlx_array_new();
         defer _ = mlx_array_free(probs_4d);
         if (mlx_softmax_axis(&probs_4d, scores_masked, -1, true, s) != 0) {
             return failErr("mlx_fast_sdpa: blocked d512 softmax failed");
         }
-        const probs_mm_shape = [_]c_int{ B, HKV, gqa * rows, columns };
-        var probs_mm = mlx_array_new();
-        defer _ = mlx_array_free(probs_mm);
-        if (mlx_reshape(&probs_mm, probs_4d, &probs_mm_shape, 4, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 probs reshape failed");
-        }
-        var v_sub = mlx_array_new();
-        defer _ = mlx_array_free(v_sub);
-        if (mlx_slice(&v_sub, arrFromBox(vb), &kv_start, 4, &kv_stop, 4, &ones4, 4, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 v slice failed");
-        }
-        var out_mm = mlx_array_new();
-        defer _ = mlx_array_free(out_mm);
-        if (mlx_matmul(&out_mm, probs_mm, v_sub, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 probs@V matmul failed");
-        }
-        const out_tile_shape = [_]c_int{ B, HQ, rows, D };
-        var out_tile = mlx_array_new();
-        defer _ = mlx_array_free(out_tile);
-        if (mlx_reshape(&out_tile, out_mm, &out_tile_shape, 4, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 output reshape failed");
-        }
-        if (mlx_vector_array_append_value(blocks_vec, out_tile) != 0) {
+        const probs_raw_box = deviceBoxFromArr("sdpa_b512_pr", probs_4d) orelse return failErr("mlx_fast_sdpa: blocked d512 probs box missing");
+        const probs_box = ensureContiguousBox(probs_raw_box) catch return failErr("mlx_fast_sdpa: blocked d512 probs contiguous copy failed");
+        defer probs_box.release();
+
+        const scores_batch_strides = [_]i64{
+            @as(i64, HQ) * @as(i64, rows) * @as(i64, columns),
+            @as(i64, gqa) * @as(i64, rows) * @as(i64, columns),
+        };
+        const out_tile_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(rows), @intCast(D) };
+        const out_tile_box = steelMatmulDirect(
+            probs_box,
+            v_ready,
+            @intCast(gqa * rows),
+            @intCast(D),
+            @intCast(columns),
+            @intCast(columns),
+            ldb_v,
+            false,
+            &batch_shape,
+            &scores_batch_strides,
+            &v_batch_strides,
+            fdt,
+            .{ .dims = &out_tile_dims, .dt = dt },
+        ) catch return failErr("mlx_fast_sdpa: blocked d512 probs@V steel_matmul failed");
+        defer out_tile_box.release();
+
+        if (mlx_vector_array_append_value(blocks_vec, arrFromBox(out_tile_box)) != 0) {
             return failErr("mlx_fast_sdpa: blocked d512 tile append failed");
         }
     }
@@ -17426,19 +17516,9 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             .V_D = D,
             .dtype = native_dt,
         };
-        const choice_n = ext.ops.stockSdpaChoice(
-            ctx_sdpa.dev.info,
-            shape_n,
-            is_causal or has_mask_arr,
-            has_mask_arr,
-            is_causal,
-            false,
-            -1,
-            false,
-            force_fused,
-            false,
-        );
-        const rc_n: c_int = if (choice_n == .full_blocked_d512)
+        const kernel_n = ext.ops.sdpaMlxKernel(ctx_sdpa.dev.info, shape_n, is_causal, has_mask_arr, force_fused) orelse
+            return failErr("mlx_fast_sdpa: unsupported SDPA shape");
+        const rc_n: c_int = if (kernel_n == .blocked_d512)
             runBlockedSdpaD512Mlx(res, qb_n, kb_n_c, vb_n_c, scale)
         else
             runUnfusedSdpaMlx(res, qb_n, kb_n_c, vb_n_c, scale, is_causal, if (has_mask_arr) mb_raw else null);

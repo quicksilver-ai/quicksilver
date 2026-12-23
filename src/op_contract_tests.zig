@@ -4447,6 +4447,53 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     const map_d512_vec = qs.ops.sdpaMlxBf16Map(m5_max, 1, 16, 2, 1, 1024, 512, false, false, false).?;
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_d512_vec));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_d512_vec.unavailable.fallback);
+
+    // Single dtype-aware map (`sdpaMlxMap`) counts unavailable f16/f32 choices too (#1395):
+    // - NAX f16 D=512 causal (1x32x1024x512): MLX chooses .full_nax -> .unavailable(.full_nax, .unfused), counted.
+    // - NAX f16/f32 D=512 decode (1x16x1x512, SK=1024): MLX chooses .vector_2pass -> .unavailable(.vector_2pass, .unfused), counted.
+    // - Non-NAX f16 D=512 causal (1x8x2048x512): MLX chooses .full_blocked_d512 -> .available(.blocked_d512), uncounted.
+    qs.ops.resetSdpaStockUnavailableCounts();
+    const map_f16_nax512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 32, 4, 1024, 1024, 512, 512, .float16), true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f16_nax512));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_f16_nax512.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_f16_nax512.unavailable.fallback);
+    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax));
+
+    const map_f16_vec512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 16, 2, 1, 1024, 512, 512, .float16), false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f16_vec512));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, map_f16_vec512.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_f16_vec512.unavailable.fallback);
+    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
+
+    const map_f32_vec512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 16, 2, 1, 1024, 512, 512, .float32), false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f32_vec512));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, map_f32_vec512.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(u64, 2), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
+
+    const map_f16_blk512 = qs.ops.sdpaMlxMap(m3_max, mk(1, 8, 2, 2048, 2048, 512, 512, .float16), true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_f16_blk512));
+    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.blocked_d512, map_f16_blk512.available);
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_blocked_d512));
+
+    // Direct `steel_matmul` caller (`allow_m1 = true`) accepts M=1 trailing blocked_d512 tiles,
+    // while default `routeMatmul` (`allow_m1 = false`) keeps refusing M <= 1 (#1395).
+    const m1_call: qs.mlx.stock_route.MatmulCall = .{
+        .dtype = .bfloat16,
+        .m = 1,
+        .n = 1025,
+        .k = 512,
+        .ldb = 512,
+        .batch_size_out = 2,
+        .batch_ndim = 1,
+        .transpose_a = false,
+        .transpose_b = true,
+        .supports_nax = false,
+        .arch_size = 's',
+    };
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx.stock_route.MatmulRoute).invalid, std.meta.activeTag(qs.mlx.stock_route.routeMatmul(m1_call)));
+    var m1_direct = m1_call;
+    m1_direct.allow_m1 = true;
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx.stock_route.MatmulRoute).fused, std.meta.activeTag(qs.mlx.stock_route.routeMatmul(m1_direct)));
 }
 
 test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per architecture letter" {

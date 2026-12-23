@@ -2540,6 +2540,14 @@ static void f_sdpa_gqa4_causal(const row *r) {
     RUN(sdpa_call(q,k,v,scale,r->param>1?"causal":"",none,none,false));
     release(q); release(k); release(v);
 }
+static void f_sdpa_gqa1_causal(const row *r) {
+    const int *d=r->dims;
+    mlx_array k=signed_in(r,0),v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],d[1],r->param,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,r->param>1?"causal":"",none,none,false));
+    release(q); release(k); release(v);
+}
 static void f_sdpa_gqa8_nocausal(const row *r) { sdpa_gqa8_mode(r,"",none,false,false); }
 static void f_sdpa_gqa8_masked(const row *r) {
     const int *d=r->dims;

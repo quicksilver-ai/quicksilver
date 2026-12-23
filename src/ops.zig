@@ -6929,35 +6929,40 @@ fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Ke
     return .{ .unavailable = .{ .mlx_choice = choice, .fallback = fallback } };
 }
 
-/// Maps Stock MLX v0.33.0's pure decision (`stockSdpaChoice`) to Quicksilver's available
-/// BF16 SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358).
-pub fn sdpaMlxBf16Map(
+/// Single dtype-aware owner mapping Stock MLX v0.33.0's pure `StockSdpaChoice` to Quicksilver's
+/// currently available SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358, #1395).
+/// Every unavailable Stock MLX choice across all dtypes (`bfloat16`, `float16`, `float32`) is
+/// recorded in `sdpaStockUnavailableCount`.
+pub fn sdpaMlxMap(
     info: device.DeviceInfo,
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
+    shape: StockSdpaShape,
     is_causal: bool,
     has_mask_arr: bool,
     force_fused: bool,
 ) ?SdpaMlxBf16MapResult {
+    const B = shape.B;
+    const HQ = shape.H;
+    const HKV = shape.kvH;
+    const SQ = shape.qL;
+    const SK = shape.kL;
+    const D = shape.D;
     if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or (HQ % HKV) != 0) return null;
 
-    const shape: StockSdpaShape = .{
-        .B = B,
-        .H = HQ,
-        .kvH = HKV,
-        .qL = SQ,
-        .kL = SK,
-        .D = D,
-        .V_D = D,
-        .dtype = .bfloat16,
-    };
     const has_mask = is_causal or has_mask_arr;
     const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, false, -1, false, force_fused, false);
     if (info.backend != .metal and choice != .unfused) return null;
+
+    if (shape.dtype != .bfloat16) {
+        return switch (choice) {
+            .unfused => .{ .available = .unfused },
+            .full_blocked_d512 => if (shape.dtype == .float16)
+                .{ .available = .blocked_d512 }
+            else
+                recordUnavailableSdpaChoice(.full_blocked_d512, .unfused),
+            else => recordUnavailableSdpaChoice(choice, .unfused),
+        };
+    }
+
     const gqa_factor: u32 = HQ / HKV;
     const devc = mlx_nax_sdpa.stockArchChar(info);
     const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, -1, is_causal))
@@ -6999,9 +7004,49 @@ pub fn sdpaMlxBf16Map(
     };
 }
 
+/// Single dtype-aware SDPA kernel selector delegating to `sdpaMlxMap` (#1395).
+pub fn sdpaMlxKernel(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    is_causal: bool,
+    has_mask_arr: bool,
+    force_fused: bool,
+) ?SdpaMlxBf16Kernel {
+    const mapped = sdpaMlxMap(info, shape, is_causal, has_mask_arr, force_fused) orelse return null;
+    return switch (mapped) {
+        .available => |k| k,
+        .unavailable => |u| u.fallback,
+    };
+}
+
+/// Maps Stock MLX v0.33.0's pure decision (`stockSdpaChoice`) to Quicksilver's available
+/// BF16 SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358).
+pub fn sdpaMlxBf16Map(
+    info: device.DeviceInfo,
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    is_causal: bool,
+    has_mask_arr: bool,
+    force_fused: bool,
+) ?SdpaMlxBf16MapResult {
+    return sdpaMlxMap(info, .{
+        .B = B,
+        .H = HQ,
+        .kvH = HKV,
+        .qL = SQ,
+        .kL = SK,
+        .D = D,
+        .V_D = D,
+        .dtype = .bfloat16,
+    }, is_causal, has_mask_arr, force_fused);
+}
+
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (non-windowed, no sinks).
-/// Delegates to `sdpaMlxBf16Map` (which runs MLX v0.33.0's 1-to-1 `use_split` / `has_fused_kernel` /
-/// `use_fallback` decision first and maps to available kernels as a separate step).
+/// Delegates to `sdpaMlxBf16Map` (which delegates to `sdpaMlxMap`).
 pub fn sdpaMlxBf16Kernel(
     info: device.DeviceInfo,
     B: u32,
