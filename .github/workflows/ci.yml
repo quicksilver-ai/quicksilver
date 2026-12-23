@@ -158,6 +158,7 @@ jobs:
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Run fast host-only checks (license, @cImport, workflow pipefail, kernel owners, zigcheck, package-deps-check, fsopen)
+        timeout-minutes: 10
         run: |
           ZIG_VER="0.17.1"
           zig_dir="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -239,6 +240,7 @@ jobs:
           key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install Zig 0.17.1 and pinned Metal toolchain
+        timeout-minutes: 10
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
@@ -286,6 +288,7 @@ jobs:
           key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install Zig 0.17.1 and pinned Metal toolchain
+        timeout-minutes: 10
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
@@ -368,6 +371,7 @@ jobs:
           key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install Zig 0.17.1 and pinned Metal toolchain
+        timeout-minutes: 10
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
@@ -721,6 +725,7 @@ jobs:
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
           cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -779,6 +784,7 @@ jobs:
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
           cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -839,6 +845,7 @@ jobs:
           key: qs-linux-arm64-tools-${{ steps.linux-pins.outputs.zig_sha }}-${{ steps.linux-pins.outputs.sc_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
           cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -905,6 +912,7 @@ jobs:
           key: qs-linux-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
           cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -955,6 +963,7 @@ jobs:
           key: qs-linux-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
           cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -1085,6 +1094,7 @@ jobs:
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
           cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"

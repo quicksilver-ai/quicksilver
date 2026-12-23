@@ -483,7 +483,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
 }
 
 # Family-prefix rules for generated/stock-ported `qs_mlx_*.metal` wrappers (#1369/#1427).
-# Any kernel file not matching KERNEL_PATH_EXACT, KERNEL_PATH_GLOBS, or FUSION_KERNEL_GLOBS fails closed to `full`.
+# Only patterns matching live repo files are listed; any unmapped kernel file fails closed to `full`.
 KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Attention / SDPA
     ("packages/groups/nax/kernels/qs_mlx_nax_sdpa*.metal", ("sdpa",)),
@@ -502,14 +502,12 @@ KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("packages/groups/nax/kernels/qs_mlx_nax_qmm*.metal", ("quant",)),
     ("packages/groups/ops/kernels/qs_mlx_dequantize*.metal", ("quant",)),
     ("packages/groups/ops/kernels/qs_mlx_fp_dequantize*.metal", ("quant",)),
-    ("packages/groups/ops/kernels/qs_mlx_quantize*.metal", ("quant",)),
     # Norm / Softmax
     ("packages/groups/ops/kernels/qs_mlx_layer_norm*.metal", ("norm",)),
     ("packages/groups/ops/kernels/qs_mlx_rms_norm*.metal", ("norm",)),
     ("packages/groups/ops/kernels/qs_mlx_softmax*.metal", ("norm",)),
     # Reduce / ArgReduce
     ("packages/groups/elem/kernels/qs_mlx_reduce_*.metal", ("reduce",)),
-    ("packages/groups/ops/kernels/qs_mlx_reduce_*.metal", ("reduce",)),
     ("packages/groups/ops/kernels/qs_mlx_arg_reduce*.metal", ("reduce",)),
     # RoPE
     ("packages/groups/ops/kernels/qs_mlx_rope*.metal", ("rope",)),
@@ -518,15 +516,7 @@ KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("packages/groups/elem/kernels/qs_mlx_binary_*.metal", ("elem_unary_binary",)),
     ("packages/groups/elem/kernels/qs_mlx_unary*.metal", ("elem_unary_binary",)),
     ("packages/groups/elem/kernels/qs_mlx_compiled*.metal", ("elem_unary_binary", "fusion")),
-    ("packages/groups/ops/kernels/qs_mlx_binary_*.metal", ("elem_unary_binary",)),
-    ("packages/groups/ops/kernels/qs_mlx_unary*.metal", ("elem_unary_binary",)),
-    # Movement / Indexing / Sort / Scan / Random / Conv
-    ("packages/groups/ops/kernels/qs_mlx_copy*.metal", ("movement",)),
-    ("packages/groups/ops/kernels/qs_mlx_indexing*.metal", ("movement",)),
-    ("packages/groups/ops/kernels/qs_mlx_arange*.metal", ("movement",)),
-    ("packages/groups/ops/kernels/qs_mlx_random*.metal", ("index_sort_scan_rand",)),
-    ("packages/groups/ops/kernels/qs_mlx_scan*.metal", ("index_sort_scan_rand",)),
-    ("packages/groups/ops/kernels/qs_mlx_sort*.metal", ("index_sort_scan_rand",)),
+    # Conv1d
     ("packages/groups/ops/kernels/qs_mlx_conv*.metal", ("llm_conv",)),
 )
 
@@ -1766,6 +1756,11 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "packages/quickquant/**",
     "packages/quickkv/**",
     "packages/quickformats/**",
+    "packages/quickdevice/**",
+    "packages/fsopen/**",
+    "packages/qsyaml/**",
+    "packages/qsenv/**",
+    "packages/quickpack/src/lookup.zig",
 )
 
 LINUX_QPK_GLOBS: tuple[str, ...] = (
