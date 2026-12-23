@@ -87,7 +87,7 @@ Planned: the rest of Lane A, Lane B, and the Lane C C-ABI items marked Planned b
 
 - **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Partially landed (the landed list above). The rest is planned:
   - Internal callers move from the `ext.llm` `*ForTest` paged helpers to `KvPool` and `Step`, and the helpers are deleted.
-  - Only `Step.wait` and `Step.deinit` complete a lease; `Step.cmd` is private; `DoubleBufferedScheduler.submitAsync` takes `*Step` and `waitSlot` calls `step.wait`. Today `submitAsync` still takes `*CommandBuffer` (`src/ext/scheduler.zig`).
+  - `Step.cmd` is private; `DoubleBufferedScheduler.submitAsync` takes `*Step` and `waitSlot` calls `step.wait`. Today `submitAsync` still takes `*CommandBuffer` (`src/ext/scheduler.zig`).
   - `kTensor`, `vTensor`, flat views, `PagedKVCache`, `PagedSequence`, `allocPage`/`freePage`, public `unpin`, and page generations stay deleted. `recordCustom` and plugins receive no KV access.
 - **Lane B (Replay)**: Planned. Today no `pool.replay` exists; replay goes through `ReplayGraph` (`src/replay.zig`).
   - Captured KV graphs tag the three table tensors with reserved patch IDs and record `(B, S, max_pages)`. `graph.replay` refuses KV graphs; only `pool.replay(step, graph, seqs, patches)` replays them by binding a lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`. Column padding (`max_pages`) is performed by `Ledger.bind`; batch-row padding (`B` padded to the captured shape with inert rows) belongs to `KvPool.replay`. Arena compaction does not move patch tensors.
