@@ -54,6 +54,7 @@ pub const rows = [_]Row{
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "makeLogicalViewWithOffset" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "makeLazyInitBox" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "allocHostF64BoxWithLayout" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "allocHostComplex64BoxWithLayout" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "assignResult" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "assignRetained" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "assignLogicalResult" },
