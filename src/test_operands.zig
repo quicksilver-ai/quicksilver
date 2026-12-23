@@ -154,6 +154,11 @@ pub fn allocZeroOut(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedTe
     return ot;
 }
 
+/// Allocate a Step scratch arena for harness-driven tests (`TO-1` single owner).
+pub fn allocArena(ctx: *qs.Context, bytes: usize) !qs.Arena {
+    return ctx.createArena(bytes);
+}
+
 pub fn fillBf16(dst: []u16, seed: u64, dist: Dist) void {
     var rng = Rng.init(seed);
     for (dst) |*v| v.* = qs.f32ToBf16(rng.nextF32(dist));
