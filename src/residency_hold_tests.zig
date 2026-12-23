@@ -6262,12 +6262,57 @@ test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph surviv
         qs.mlx.shutdown();
         th.join();
         // Either Thread B observed `shutting_down` inside `open_cv` (UnsupportedOperation) or
-        // raced `acquireOrInit` after teardown. Under no circumstance may it deadlock.
+        // raced `acquireOrInit` after teardown (which legitimately re-initializes the global
+        // runtime on Metal hosts). Tear down any recreated global runtime before Part 3.
         if (w.err_got) |e| {
             try std.testing.expect(e == Error.UnsupportedOperation or e == Error.BackendUnavailable or e == Error.NoMetalDevice);
         }
         ds.deinit();
+        qs.mlx.shutdown();
         try std.testing.expect(qs.mlx.currentSession() == null);
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+    }
+
+    // 2b. Deterministic losing-order regression: main completes shutdown() before Thread B
+    //     calls NativeDirectSession.begin(), so on Metal hosts Thread B lazily creates a fresh
+    //     global runtime via acquireOrInit(). Post-join shutdown() must leave g_rt_owner.rt == null
+    //     so Part 3's installGlobalHeadlessRuntimeForTest never hits the non-null assert.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+
+        const LosingWaiter = struct {
+            ready: std.atomic.Value(bool) = .init(false),
+            go: std.atomic.Value(bool) = .init(false),
+            err_got: ?Error = null,
+            fn run(self: *@This()) void {
+                self.ready.store(true, .release);
+                while (!self.go.load(.acquire)) std.Thread.yield() catch {};
+                var ds2 = qs.mlx.NativeDirectSession.init();
+                defer ds2.deinit();
+                ds2.begin(null) catch |e| {
+                    self.err_got = e;
+                    return;
+                };
+                _ = ds2.commitAsync() catch {};
+            }
+        };
+        var lw: LosingWaiter = .{};
+        var th = try std.Thread.spawn(.{}, LosingWaiter.run, .{&lw});
+        while (!lw.ready.load(.acquire)) std.Thread.yield() catch {};
+
+        qs.mlx.shutdown();
+        lw.go.store(true, .release);
+        th.join();
+        if (lw.err_got) |e| {
+            try std.testing.expect(e == Error.BackendUnavailable or e == Error.NoMetalDevice);
+        }
+        ds.deinit();
+        qs.mlx.shutdown();
+        try std.testing.expect(qs.mlx.currentSession() == null);
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
     }
 
     // 3. T3: NativeGraph open capture across shutdown -> finalizeCapture pops tls_session,
@@ -6472,4 +6517,366 @@ test "residency #777 D4/T6: custom ActiveSession isolation without RuntimeOwner 
 
     // Confirm global RuntimeOwner was NEVER touched during the entire custom session!
     try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+}
+
+fn runBounded500ms(comptime func: anytype, args: anytype) !void {
+    const State = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        ok: bool = false,
+        args: @TypeOf(args),
+        fn entry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ok = @call(.auto, func, self.args);
+            self.done.store(true, .release);
+            return null;
+        }
+    };
+    var st: State = .{ .args = args };
+    var th: std.c.pthread_t = undefined;
+    if (pthread_create(&th, null, State.entry, &st) != 0) return error.OutOfMemory;
+    var i: usize = 0;
+    while (i < 50 and !st.done.load(.acquire)) : (i += 1) {
+        _ = usleep(10_000);
+    }
+    if (!st.done.load(.acquire)) {
+        // Unblock any thread stalled in ActiveStream.open_cv so it joins cleanly without leaking.
+        qs.mlx.shutdown();
+        _ = pthread_join(th, null);
+        return error.TestTimedOut;
+    }
+    _ = pthread_join(th, null);
+    if (!st.ok) return error.TestUnexpectedResult;
+}
+
+test "residency #1317 D1: runtime-1 array write epochs return at once in eval/host-read on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const shape = [_]c_int{4};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    // Run 3 epochs on runtime 1, mark arr written at epoch 3, and drain.
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    // Control on runtime 1: eval and host read return immediately.
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_array_eval(arr));
+    try std.testing.expect(qs.mlx.mlx_array_data_float32(arr) != null);
+
+    // Shutdown runtime 1 and install runtime 2 (starts at epoch 0).
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+
+    const Ops = struct {
+        fn evalOne(a: qs.mlx.mlx_array) bool {
+            return qs.mlx.mlx_array_eval(a) == 0;
+        }
+        fn evalVec(a: qs.mlx.mlx_array) bool {
+            const v = qs.mlx.mlx_vector_array_new_value(a);
+            defer _ = qs.mlx.mlx_vector_array_free(v);
+            return qs.mlx.mlx_eval(v) == 0;
+        }
+        fn hostRead(a: qs.mlx.mlx_array) bool {
+            const p = qs.mlx.mlx_array_data_float32(a) orelse return false;
+            return p[0] == 1.0 and p[3] == 4.0;
+        }
+        fn evalMixedVec(a1: qs.mlx.mlx_array, a2: qs.mlx.mlx_array) bool {
+            const arrs = [_]qs.mlx.mlx_array{ a1, a2 };
+            const v = qs.mlx.mlx_vector_array_new_data(&arrs, 2);
+            defer _ = qs.mlx.mlx_vector_array_free(v);
+            return qs.mlx.mlx_eval(v) == 0;
+        }
+    };
+
+    try runBounded500ms(Ops.evalOne, .{arr});
+    try runBounded500ms(Ops.evalVec, .{arr});
+    try runBounded500ms(Ops.hostRead, .{arr});
+
+    // Mixed vector: runtime-1 array (epoch 3) + runtime-2 array (open epoch 1) must flush & wait for rt2 epoch 1.
+    const arr2 = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr2.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr2);
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try sa.runtimeMarkWrittenOpenStream0(rt2, arr2);
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+    try runBounded500ms(Ops.evalMixedVec, .{ arr, arr2 });
+    try std.testing.expectEqual(@as(u64, 1), qs.mlx.streamSubmittedEpochForTest());
+
+    // Advance runtime 2 to epoch 2, then abort epoch 3 (same seq=3 as runtime 1's healthy `arr`):
+    // runtime 2's faulted epoch 3 must NOT fail eval/read of runtime 1's healthy `(rt1, 3)` array.
+    _ = try sa.runtimeOpenAndFlushStream0(rt2);
+    try sa.runtimeSyncAll(rt2);
+    {
+        var ds_abort = qs.mlx.NativeDirectSession.init();
+        defer ds_abort.deinit();
+        try ds_abort.begin(null);
+        // Scope exits without commit -> aborts runtime 2 epoch 3 (marked failed on rt2).
+    }
+    try runBounded500ms(Ops.evalOne, .{arr});
+    try runBounded500ms(Ops.hostRead, .{arr});
+}
+
+test "residency #1317 D2: mlx_async_eval on runtime-1 array does not spuriously flush runtime-2 open CB (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 5.0, 6.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    // Open an eager CB on runtime 2 (epoch 1) without flushing it.
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+
+    const Op = struct {
+        fn run(a: qs.mlx.mlx_array) bool {
+            const v = qs.mlx.mlx_vector_array_new_value(a);
+            defer _ = qs.mlx.mlx_vector_array_free(v);
+            return qs.mlx.mlx_async_eval(v) == 0;
+        }
+    };
+    try runBounded500ms(Op.run, .{arr});
+    // Dead runtime-1 epoch 3 must NOT flush runtime 2's open epoch 1!
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+}
+
+test "residency #1317 D3: runtime-1 array is available after shutdown and on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 7.0, 8.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+    try std.testing.expect(qs.mlx.arrayIsAvailable(arr));
+    try std.testing.expect(qs.mlx.arrayWritesTerminalForTest(arr));
+
+    // After shutdown (no runtime): shutdown drained runtime 1, so array is already available.
+    qs.mlx.shutdown();
+    try std.testing.expect(qs.mlx.arrayIsAvailable(arr));
+
+    // On runtime 2 (at epoch 0): dead runtime-1 epoch counts as finished.
+    _ = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    try std.testing.expect(qs.mlx.arrayIsAvailable(arr));
+    try std.testing.expect(qs.mlx.arrayWritesTerminalForTest(arr));
+}
+
+test "residency #1317 D4: drained runtime-1 array does not poison record_only capture on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 9.0, 10.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    // Prepare a second array with an unflushed pending write in the LIVE runtime 2 BEFORE
+    // entering the record_only session (so allocation itself does not flip `non_recordable`).
+    const arr2 = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr2.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr2);
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try sa.runtimeMarkWrittenOpenStream0(rt2, arr2);
+
+    const ctx2 = try qs.mlx.getContext();
+    var rec_graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer rec_graph.deinit();
+    var rec_enc: qs.Encoder = .{ .vt = ctx2.dev.vt, .raw = null };
+    try rec_enc.attachRecorder(&rec_graph);
+    var sess: qs.mlx.ActiveSession = .{
+        .ctx = ctx2,
+        .enc = &rec_enc,
+        .record_only = true,
+        .owner_rt_id = sa.runtimeContextId(rt2),
+    };
+    const prev = qs.mlx.beginSession(&sess);
+    defer qs.mlx.endSession(prev);
+
+    // Host read of a drained runtime-1 array during capture on runtime 2 must stay recordable.
+    const p = qs.mlx.mlx_array_data_float32(arr);
+    try std.testing.expect(p != null);
+    try std.testing.expect(!sess.non_recordable);
+
+    // Conservative direction (#1332 review): a pending write in the LIVE runtime 2 MUST mark
+    // the record_only capture non_recordable so capture never bakes an unwritten GPU buffer.
+    const p2 = qs.mlx.mlx_array_data_float32(arr2);
+    try std.testing.expect(p2 != null);
+    try std.testing.expect(sess.non_recordable);
+}
+
+test "residency #1317 D5: in-place write on runtime 2 epoch 1 overrides runtime 1 epoch 5 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 11.0, 12.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..5) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    // Runtime 2 opens epoch 1 and writes to the surviving runtime-1 array.
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try sa.runtimeMarkWrittenOpenStream0(rt2, arr);
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+
+    const Op = struct {
+        fn evalOne(a: qs.mlx.mlx_array) bool {
+            return qs.mlx.mlx_array_eval(a) == 0;
+        }
+    };
+    // Must flush & wait for runtime 2's epoch 1 (NOT hang waiting for epoch 5, and NOT skip epoch 1!).
+    try runBounded500ms(Op.evalOne, .{arr});
+    try std.testing.expectEqual(@as(u64, 1), qs.mlx.streamSubmittedEpochForTest());
+}
+
+test "residency #1317 D6: noteBindLocked counts runtime-1 array at matching epoch number on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    sa.runtimeSetMlxFlushRuleForTest(rt1);
+    const vals: [16]f32 = @splat(1.0);
+    const shape = [_]c_int{16};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    // Runtime 1 epoch 1 binds arr -> stamps use_epochs[0] = (rt1, 1).
+    _ = try sa.runtimeOpenStream0Unflushed(rt1);
+    const elems1 = try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt1, arr);
+    try std.testing.expectEqual(@as(u64, 16), elems1);
+    try sa.runtimeFlushStream0(rt1);
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    sa.runtimeSetMlxFlushRuleForTest(rt2);
+    // Runtime 2 epoch 1 binds the same arr -> must NOT collide with runtime 1's epoch 1!
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    const elems2 = try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt2, arr);
+    try std.testing.expectEqual(@as(u64, 16), elems2);
+    // Binding a second time in the SAME runtime 2 epoch 1 deduplicates (stays 16).
+    const elems2_dup = try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt2, arr);
+    try std.testing.expectEqual(@as(u64, 16), elems2_dup);
+}
+
+test "residency #1317 D7: waitForEpoch on saved runtime-1 tokens returns at once on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 13.0, 14.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+    const ep_arr = qs.mlx.arrayWriteEpoch(arr);
+
+    // Also capture an epoch token from NativeDirectSession.commitAsync (epoch 4).
+    var ds = qs.mlx.NativeDirectSession.init();
+    defer ds.deinit();
+    try ds.begin(null);
+    const ep_ds = try ds.commitAsync();
+    try sa.runtimeSyncAll(rt1);
+
+    // Control on runtime 1: both return immediately.
+    try qs.mlx.waitForEpoch(ep_arr);
+    try qs.mlx.waitForEpoch(ep_ds);
+
+    qs.mlx.shutdown();
+    _ = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+
+    const Op = struct {
+        fn waitOne(ep: @TypeOf(ep_arr)) bool {
+            qs.mlx.waitForEpoch(ep) catch return false;
+            return true;
+        }
+    };
+    try runBounded500ms(Op.waitOne, .{ep_arr});
+    try runBounded500ms(Op.waitOne, .{ep_ds});
 }
