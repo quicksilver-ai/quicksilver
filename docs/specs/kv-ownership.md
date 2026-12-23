@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 landed list and Lane C against f721f4ed on 2026-12-22, and the `B11` row against 74cfb143 on 2026-12-22. We checked section 2's borrower list, the Lane A items in section 5 and the `P08`, `S03`, `C01` and `B10` rows against e0e1752c on 2026-12-22. We checked the `P04` and `P09`/`P10` rows against c1b1dab3 on 2026-12-22. We checked the Lane A items in section 5 and the section 7 rows that name `KV-1` or `KV-2` against 7e2be216 on 2026-12-23. We checked the section 5 summary line, the Lane C items and the section 7 lead-in against 8c18e5b8 on 2026-12-23.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says what each lane landed. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 landed list and Lane C against f721f4ed on 2026-12-22, and the `B11` row against 74cfb143 on 2026-12-22. We checked section 2's borrower list, the Lane A items in section 5 and the `P08`, `S03`, `C01` and `B10` rows against e0e1752c on 2026-12-22. We checked the `P04` and `P09`/`P10` rows against c1b1dab3 on 2026-12-22. We checked the Lane A items in section 5 and the section 7 rows that name `KV-1` or `KV-2` against 7e2be216 on 2026-12-23. We checked the section 5 summary line, the Lane C items and the section 7 lead-in against 8c18e5b8 on 2026-12-23.  
 Implementation root: `packages/quickcache/src/ledger.zig` (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
@@ -72,7 +72,7 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
 
 ## 5. Integration Architecture (Lanes A, B, C)
 
-This section owns what has landed and what is planned. These items have landed:
+This section owns what has landed and what is not built. These items have landed:
 
 - `packages/quickcache` (`#409` steps 2A–2B): `Ledger`, `RecurrentStateSlot`, `RadixPrefixCache`, `restorePoint`, and standalone tests. `src/kv/root.zig` re-exports the ledger types, `RecurrentStateSlot` and `restorePoint`, but not `RadixPrefixCache`.
 - `#409` step 1 deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`. It fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers.
