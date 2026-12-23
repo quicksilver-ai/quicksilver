@@ -13945,6 +13945,83 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         mxfp_bad_bits.bits = 4;
         try std.testing.expect(sr.routeGatherQmm(mxfp_bad_bits) == .legacy_fallback);
     }
+
+    // 7. MXFP4 (gs=32, bits=4, bf16, no biases): NAX bm=32/64 (incl. gpt-oss 20B prefill),
+    //    non-NAX bm=16, gather_qmv_fast (K%512==0) vs slow gather_qmv (K=256 and K=2880).
+    {
+        const mxfp4_base: sr.GatherQmmCall = .{
+            .mode = .mxfp4,
+            .dtype = .bfloat16,
+            .bits = 4,
+            .group_size = 32,
+            .transpose = true,
+            .m = 1,
+            .b = 340,
+            .e = 8,
+            .n = 128,
+            .k = 256,
+            .sorted_indices = true,
+            .has_lhs_indices = false,
+            .has_rhs_indices = true,
+            .supports_nax = true,
+        };
+        const p32 = sr.routeGatherQmm(mxfp4_base).rhs;
+        try std.testing.expect(p32.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized_nax, p32.unit);
+        try std.testing.expectEqualStrings("mxfp4_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_32_bn_64", p32.kernel_name.slice());
+
+        // gpt-oss 20B prefill: E=32, B=2800 (B/E=87 >= 64 -> bm=64), N=2880, K=2880 (both %64==0).
+        var gptoss_pre = mxfp4_base;
+        gptoss_pre.e = 32;
+        gptoss_pre.b = 2800;
+        gptoss_pre.n = 2880;
+        gptoss_pre.k = 2880;
+        const p64 = sr.routeGatherQmm(gptoss_pre).rhs;
+        try std.testing.expect(p64.use_nax);
+        try std.testing.expectEqual(@as(i32, 64), p64.bm);
+        try std.testing.expect(p64.align_n);
+        try std.testing.expect(p64.align_k);
+        try std.testing.expectEqualStrings("mxfp4_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
+
+        // Non-NAX sorted grouped path (Metal 3.2, bm=16, bn=32, bk=32).
+        var non_nax = mxfp4_base;
+        non_nax.supports_nax = false;
+        non_nax.n = 80;
+        non_nax.k = 96;
+        const pn = sr.routeGatherQmm(non_nax).rhs;
+        try std.testing.expect(!pn.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pn.unit);
+        try std.testing.expect(!pn.align_n);
+        try std.testing.expect(pn.align_k);
+        try std.testing.expectEqualStrings("mxfp4_gather_qmm_rhs_bfloat16_t_gs_32_b_4_hgs_0_t_1", pn.kernel_name.slice());
+
+        // Unsorted / 1-row: bits=4 requires K % 512 == 0 for gather_qmv_fast!
+        var qmv_fast = mxfp4_base;
+        qmv_fast.sorted_indices = false;
+        qmv_fast.b = 4;
+        qmv_fast.k = 512;
+        const pqf = sr.routeGatherQmm(qmv_fast).qmv;
+        try std.testing.expect(pqf.fast);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pqf.unit);
+        try std.testing.expectEqualStrings("mxfp4_gather_qmv_fast_bfloat16_t_gs_32_b_4_hgs_0", pqf.kernel_name.slice());
+
+        // K=256 (multiple of 256 but NOT 512) and gpt-oss K=2880 both route to slow gather_qmv.
+        for ([_]i32{ 256, 2880 }) |k_slow| {
+            var qmv_slow = qmv_fast;
+            qmv_slow.k = k_slow;
+            const pqs = sr.routeGatherQmm(qmv_slow).qmv;
+            try std.testing.expect(!pqs.fast);
+            try std.testing.expectEqualStrings("mxfp4_gather_qmv_bfloat16_t_gs_32_b_4_hgs_0", pqs.kernel_name.slice());
+        }
+
+        // Invalid group_size / bits fall back cleanly.
+        var bad_gs = mxfp4_base;
+        bad_gs.group_size = 64;
+        try std.testing.expect(sr.routeGatherQmm(bad_gs) == .legacy_fallback);
+        var bad_bits = mxfp4_base;
+        bad_bits.bits = 8;
+        try std.testing.expect(sr.routeGatherQmm(bad_bits) == .legacy_fallback);
+    }
 }
 
 test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)" {
