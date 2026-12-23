@@ -2532,6 +2532,7 @@ static void sdpa_gqa8_mode(const row *r,const char *mask,mlx_array mask_arr,bool
     release(q); release(k); release(v);
 }
 static void f_sdpa_gqa8_causal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,false,false); }
+static void f_sdpa_gqa8_fused(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,true,false); }
 static void f_sdpa_gqa8_nocausal(const row *r) { sdpa_gqa8_mode(r,"",none,false,false); }
 static void f_sdpa_gqa8_masked(const row *r) {
     const int *d=r->dims;
