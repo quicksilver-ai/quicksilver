@@ -155,6 +155,10 @@ pub const ResolvedServe = struct {
     context: u32 = 0,
     max_concurrent: u32 = 0,
     memory_budget_mb: u64 = 0,
+    /// Provenance of `memory_budget_mb` (`"flag"`, `"env"`, `<recipe>`, `"device-alloc-ceiling"`, or `"default"`).
+    memory_budget_source: []u8,
+    /// Non-null when the requested budget exceeded the device `alloc_ceiling` and was narrowed.
+    memory_budget_clamped_from_mb: ?u64 = null,
     /// Passed to `Open.options_json`. `Open.settings_json` stays empty (#827).
     options_json: []u8,
     sampling_defaults: qe.Sampling = .{},
@@ -176,6 +180,7 @@ pub const ResolvedServe = struct {
         if (self.skipped.len > 0) allocator.free(self.skipped);
         for (self.traces) |*t| t.deinit(allocator);
         allocator.free(self.traces);
+        allocator.free(self.memory_budget_source);
         allocator.free(self.options_json);
         self.* = undefined;
     }
@@ -624,6 +629,9 @@ pub const ResolveServeInput = struct {
     /// Optional per-field sampling defaults loaded from `<model>/generation_config.json`
     /// (`--use-generation-config`). Precedence per field: `default < generation_config < recipe < flag`.
     generation_config_defaults: ?PartialSamplingDefaults = null,
+    /// Optional `QSRV_MEMORY_BUDGET_MB` environment override (`#1028`).
+    /// Precedence: `--memory-budget-mb` > `QSRV_MEMORY_BUDGET_MB` > `serve.memory_budget_mb` > device `alloc_ceiling`.
+    env_memory_budget_mb: ?u64 = null,
     flags: FlagOverrides = .{},
     picker: ?PickerIo = null,
 };
@@ -892,12 +900,15 @@ pub fn resolveServeConfig(
         chain_steps.deinit(allocator);
     }
 
+    const device_ceiling_mb: u64 = qd.effectiveAllocCeiling(input.device) / (1024 * 1024);
+
     var ctx_val: u32 = 0;
     var ctx_src: []const u8 = "default";
     var mc_val: u32 = 0;
     var mc_src: []const u8 = "default";
-    var mb_val: u64 = 0;
-    var mb_src: []const u8 = "default";
+    var mb_val: u64 = device_ceiling_mb;
+    var mb_src: []const u8 = if (device_ceiling_mb > 0) "device-alloc-ceiling" else "default";
+    var mb_clamped_from: ?u64 = null;
     var opt_json: []u8 = try allocator.alloc(u8, 0);
     errdefer allocator.free(opt_json);
 
@@ -1013,8 +1024,10 @@ pub fn resolveServeConfig(
             mc_src = r.name;
         }
         if (ov.memory_budget_mb) |v| {
-            mb_val = v;
-            mb_src = r.name;
+            if (v > 0) {
+                mb_val = v;
+                mb_src = r.name;
+            }
         }
         if (ov.engine_options_json) |eo| {
             const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
@@ -1052,7 +1065,15 @@ pub fn resolveServeConfig(
         }
     }
 
-    // Apply CLI flags (flags beat recipe and generation_config values).
+    // Apply QSRV_MEMORY_BUDGET_MB env override (env beats recipe; CLI flag beats env, #1028).
+    if (input.env_memory_budget_mb) |v| {
+        if (v > 0) {
+            mb_val = v;
+            mb_src = "env";
+        }
+    }
+
+    // Apply CLI flags (flags beat env, recipe, and generation_config values).
     if (input.flags.context) |v| {
         ctx_val = v;
         ctx_src = "flag";
@@ -1062,8 +1083,16 @@ pub fn resolveServeConfig(
         mc_src = "flag";
     }
     if (input.flags.memory_budget_mb) |v| {
-        mb_val = v;
-        mb_src = "flag";
+        if (v > 0) {
+            mb_val = v;
+            mb_src = "flag";
+        }
+    }
+
+    // Narrow-only clamp against hardware `alloc_ceiling` (#1028): no knob may exceed the OS-safe ceiling.
+    if (device_ceiling_mb > 0 and mb_val > device_ceiling_mb) {
+        mb_clamped_from = mb_val;
+        mb_val = device_ceiling_mb;
     }
     if (input.flags.engine_options_json) |eo| {
         const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
@@ -1153,7 +1182,7 @@ pub fn resolveServeConfig(
     });
     try traces.append(allocator, .{
         .key = try allocator.dupe(u8, "memory_budget_mb"),
-        .default_value = try allocator.dupe(u8, "0"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{device_ceiling_mb}),
         .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{mb_val}),
         .source = try allocator.dupe(u8, mb_src),
     });
@@ -1228,7 +1257,9 @@ pub fn resolveServeConfig(
 
     var values_set: usize = 0;
     for (traces.items) |t| {
-        if (!std.mem.eql(u8, t.source, "default")) values_set += 1;
+        if (!std.mem.eql(u8, t.source, "default") and !std.mem.eql(u8, t.source, "device-alloc-ceiling")) {
+            values_set += 1;
+        }
     }
 
     const dev_name = if (!qd.isUnsetString(input.device.name)) input.device.name else "unknown";
@@ -1268,6 +1299,8 @@ pub fn resolveServeConfig(
         .context = ctx_val,
         .max_concurrent = mc_val,
         .memory_budget_mb = mb_val,
+        .memory_budget_source = try allocator.dupe(u8, mb_src),
+        .memory_budget_clamped_from_mb = mb_clamped_from,
         .options_json = opt_json,
         .sampling_defaults = sd,
     };
@@ -1341,6 +1374,20 @@ pub fn formatStartupLine(
         .values_set = resolved.values_set,
         .available_variants = var_names,
     });
+
+    if (resolved.memory_budget_mb > 0) {
+        if (resolved.memory_budget_clamped_from_mb) |req_mb| {
+            try writer.print(
+                "qsrv: memory_budget={d} MiB (source={s}, clamped from {d} MiB to device alloc_ceiling)\n",
+                .{ resolved.memory_budget_mb, resolved.memory_budget_source, req_mb },
+            );
+        } else {
+            try writer.print(
+                "qsrv: memory_budget={d} MiB (source={s})\n",
+                .{ resolved.memory_budget_mb, resolved.memory_budget_source },
+            );
+        }
+    }
 
     if (resolved.chain.len == 0 and resolved.root_mismatches.len > 0) {
         for (resolved.root_mismatches) |mm| {

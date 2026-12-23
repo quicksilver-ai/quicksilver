@@ -949,6 +949,8 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -1090,6 +1092,8 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -1842,6 +1846,8 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .copyD2H = copyD2H,
             .kernelCompile = kCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -2212,6 +2218,8 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .copyD2H = copyD2H,
             .kernelCompile = kCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = noop1,
             .eventCreate = create1,
             .eventRelease = noop1,
@@ -2447,6 +2455,11 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         fn kCompFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const hal.FnConstants) qs.Error!hal.CompiledKernel {
             return qs.Error.UnsupportedOperation;
         }
+        fn kRegPre(_: *anyopaque, _: []const u8, _: []const hal.PrecompiledEntry) qs.Error!void {}
+        fn kRtEntry(_: *anyopaque, _: u64, out_total: *u64, _: []u8) []const u8 {
+            out_total.* = 0;
+            return "";
+        }
         fn evVal(_: *anyopaque) u64 {
             return 0;
         }
@@ -2488,6 +2501,8 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
             .copyD2H = cpD2H,
             .kernelCompile = kComp,
             .kernelCompileFc = kCompFc,
+            .kernelRegisterPrecompiled = kRegPre,
+            .kernelRuntimeCompileEntry = kRtEntry,
             .kernelRelease = noop1,
             .eventCreate = create1,
             .eventRelease = noop1,
@@ -3126,6 +3141,8 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -5219,6 +5236,8 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .copyD2H = copyD2H,
                 .kernelCompile = kCompile,
                 .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
                 .kernelRelease = noopRel,
                 .eventCreate = evCreate,
                 .eventRelease = noopRel,
@@ -5674,6 +5693,8 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -6163,6 +6184,8 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -7504,6 +7527,8 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -9270,6 +9295,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
             .kernelCompileFc = kernCompileFc,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -9951,6 +9978,8 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -10173,6 +10202,8 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -10597,6 +10628,8 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -10692,6 +10725,8 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -10864,7 +10899,7 @@ test "config + Hold: QUICKSILVER_STRICT_COW single-owner routing and Hold.cpuRef
     _ = h.release();
 }
 
-test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls back to FIFO without avoid lists (#483)" {
+test "pool: timeline acquireForGpuTimeline prefers open_holds == 0; without one, small classes allocate and large ones reuse FIFO (#483, #579)" {
     const FakeTimeline = struct {
         var dev_raw: u8 = 0;
         var queue_raw: u8 = 0;
@@ -10900,6 +10935,8 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls bac
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -10942,43 +10979,46 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls bac
     const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &tl_led);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
-    defer pool.deinit();
+    for ([_]usize{ qs.pool.TIMELINE_FRESH_MAX_BYTES, 96 * 1024 }) |SLAB| {
+        var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+        defer pool.deinit();
 
-    const SLAB: usize = 64 * 1024;
-    const pb1 = try pool.acquireForGpu(SLAB);
-    defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
-    const pb2 = try pool.acquireForGpu(SLAB);
-    defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
-    const raw1 = pb1.buf.raw;
-    const raw2 = pb2.buf.raw;
-    try std.testing.expectEqual(@as(usize, 2), FakeTimeline.alloc_count.load(.acquire));
+        const small = SLAB <= qs.pool.TIMELINE_FRESH_MAX_BYTES;
+        const allocs_before = FakeTimeline.alloc_count.load(.acquire);
+        const pb1 = try pool.acquireForGpu(SLAB);
+        defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
+        const pb2 = try pool.acquireForGpu(SLAB);
+        defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
+        const raw1 = pb1.buf.raw;
+        const raw2 = pb2.buf.raw;
+        try std.testing.expectEqual(@as(usize, 2), FakeTimeline.alloc_count.load(.acquire) - allocs_before);
 
-    // Mark pb1 as bound in an open timeline CB (`open_holds == 1, foreign_holds == 0`).
-    const h1 = pb1.buf.ownerHold().?;
-    var tl_holds: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
-    try tl_holds.appendOpen(h1);
-    defer tl_holds.releaseAllOpen();
+        // Mark pb1 as bound in an open timeline CB (`open_holds == 1, foreign_holds == 0`).
+        const h1 = pb1.buf.ownerHold().?;
+        var tl_holds: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
+        try tl_holds.appendOpen(h1);
+        defer tl_holds.releaseAllOpen();
 
-    // Release pb1 first (oldest in FIFO bucket), then pb2 (`open_holds == 0`).
-    pool.release(pb1);
-    pool.release(pb2);
+        // Release pb1 first (oldest in FIFO bucket), then pb2 (`open_holds == 0`).
+        pool.release(pb1);
+        pool.release(pb2);
 
-    // 1. Timeline acquire MUST prefer pb2 (`open_holds == 0`) over older pb1 (`open_holds == 1`)
-    //    to avoid a false concurrent barrier without any avoid_a/avoid_b snapshot.
-    const got1 = try pool.acquireForGpuTimeline(SLAB);
-    try std.testing.expect(got1.from_pool);
-    try std.testing.expectEqual(raw2, got1.buf.raw);
+        // 1. Timeline acquire MUST prefer pb2 (`open_holds == 0`) over older pb1 (`open_holds == 1`)
+        //    to avoid a false concurrent barrier without any avoid_a/avoid_b snapshot.
+        const got1 = try pool.acquireForGpuTimeline(SLAB);
+        try std.testing.expect(got1.from_pool);
+        try std.testing.expectEqual(raw2, got1.buf.raw);
 
-    // 2. When only open-held pb1 remains in the bucket, timeline acquire MUST fall back to
-    //    oldest FIFO reuse (zero HAZARD_FRESH_MAX_BYTES fresh-alloc bloat).
-    const got2 = try pool.acquireForGpuTimeline(SLAB);
-    try std.testing.expect(got2.from_pool);
-    try std.testing.expectEqual(raw1, got2.buf.raw);
-    try std.testing.expectEqual(@as(usize, 2), FakeTimeline.alloc_count.load(.acquire));
+        // 2. Only pb1 is left, and the open command buffer uses it: a small class takes a new slab, a larger one reuses pb1.
+        const got2 = try pool.acquireForGpuTimeline(SLAB);
+        defer if (small) std.heap.c_allocator.free(got2.buf.ptr.?[0..got2.buf.len]);
+        try std.testing.expectEqual(!small, got2.from_pool);
+        try std.testing.expectEqual(small, got2.buf.raw != raw1);
+        try std.testing.expectEqual(@as(usize, if (small) 3 else 2), FakeTimeline.alloc_count.load(.acquire) - allocs_before);
 
-    pool.release(got1);
-    pool.release(got2);
+        pool.release(got1);
+        pool.release(got2);
+    }
 }
 
 test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLocked SLC protection (#483 §4.4)" {
@@ -11040,6 +11080,8 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -11152,6 +11194,8 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -11192,7 +11236,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     };
     const queue: qs.Stream = .{ .vt = &FakeRes.vt, .raw = @ptrCast(&FakeRes.queue_raw) };
     const SLAB: usize = 64 * 1024;
-    var res_led = qs.MemoryLedger.init(4 * SLAB);
+    var res_led = qs.MemoryLedger.init(16 * SLAB);
     defer res_led.deinit();
     const hc = try qs.HoldContext.createForQueue(queue.raw, FakeRes.resAdd, FakeRes.resRemove, FakeRes.resCommit, &res_led);
     defer hc.destroy();
@@ -11510,6 +11554,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .copyD2H = undefined,
                 .kernelCompile = undefined,
                 .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
                 .kernelRelease = undefined,
                 .eventCreate = undefined,
                 .eventRelease = undefined,
@@ -12014,6 +12060,8 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
             .copyD2H = undefined,
             .kernelCompile = undefined,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,

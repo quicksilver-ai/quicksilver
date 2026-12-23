@@ -350,6 +350,8 @@ const FakeBackend = struct {
         .copyD2H = copyD2H,
         .kernelCompile = kernelCompile,
         .kernelCompileFc = null,
+        .kernelRegisterPrecompiled = null,
+        .kernelRuntimeCompileEntry = null,
         .kernelRelease = kernelRelease,
         .eventCreate = eventCreate,
         .eventRelease = eventRelease,
@@ -5179,25 +5181,13 @@ test "encoder: commitAsync post-promotion failure retires CmdState so phase is n
 // ============================================================================
 
 const StepKvTestEnv = struct {
-    prof: qs.quickdevice.DeviceProfile,
     facts: *qs.DeviceFacts,
     ctx: qs.Context,
     vt: hal.VTable,
 
     fn initInPlace(self: *StepKvTestEnv, allocator: std.mem.Allocator) !void {
-        var prof: qs.quickdevice.DeviceProfile = .{};
-        errdefer prof.deinit(allocator);
-        try prof.setField(allocator, .os, .macos, .host);
-        try prof.setField(allocator, .unified_memory, true, .host);
-        try prof.setField(allocator, .page_size, 16384, .host);
-        try prof.setField(allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
-        try prof.setField(allocator, .total_memory_bytes, 64 * 1024 * 1024, .host);
-
-        const facts = try qs.device_facts.initForTest(&prof);
-        errdefer qs.device_facts.deinitForTest(facts);
-
+        const facts = try sharedFakeFacts();
         self.* = .{
-            .prof = prof,
             .facts = facts,
             .ctx = undefined,
             .vt = FakeBackend.vt_with_handler,
@@ -5205,10 +5195,8 @@ const StepKvTestEnv = struct {
         self.ctx = try qs.Context.initForTest(allocator, &self.vt, self.facts);
     }
 
-    fn deinit(self: *StepKvTestEnv, allocator: std.mem.Allocator) void {
+    fn deinit(self: *StepKvTestEnv, _: std.mem.Allocator) void {
         self.ctx.deinit();
-        qs.device_facts.deinitForTest(self.facts);
-        self.prof.deinit(allocator);
     }
 };
 

@@ -2343,10 +2343,21 @@ const Runtime = struct {
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
         errdefer if (self.med_ring) |mr| mr.deinit(&self.ctx);
         self.shutting_down = .init(false);
-        const memory_default = defaultMemoryLimit(self.ctx.holdContext().budgetBytes());
-        self.memory_limit = .init(memory_default);
-        // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
-        _ = self.pool.setCacheLimit(memory_default);
+        // Report MLX v0.33.0's exact default (`min(1.5 * raw_ws, 0.95 * hw.memsize)`) for
+        // `mlx_set_memory_limit` / `mlx_set_cache_limit` parity (`runtime.limits`), while
+        // `MemoryLedger` and `rt.memory_limit` hard-clamp all allocations to `<= alloc_ceiling` (#1028).
+        const raw_ws = if (self.ctx.dev.facts) |f|
+            (f.workingSetBytes() orelse self.ctx.holdContext().budgetBytes())
+        else
+            self.ctx.holdContext().budgetBytes();
+        const stock_default = defaultMemoryLimit(raw_ws);
+        const effective_default = if (self.ctx.holdContext().ledger) |led| blk: {
+            _ = led.setAllocLimitReturningPrevious(@intCast(stock_default));
+            break :blk std.math.lossyCast(usize, led.effectiveAllocLimitBytes());
+        } else stock_default;
+        self.memory_limit = .init(effective_default);
+        // MLX's default cache limit equals its reported default memory limit (`max_pool_size_ = block_limit_`).
+        _ = self.pool.setCacheLimit(stock_default);
         var stream_ev = try self.ctx.dev.createEvent();
         errdefer stream_ev.deinit();
         if (g_next_stream_rt_id.load(.monotonic) >= RuntimeEpoch.MAX_RT_ID) return ext.Error.UnsupportedOperation;
@@ -2407,10 +2418,11 @@ const Runtime = struct {
         }
         const wide_freed = self.pool.deinitReportingWideFreed();
         if (wide_freed > 0) noteFreeBytes(wide_freed);
-        // Reset the shared per-device ledger's wired_limit back to full budget and clear explicit
-        // history so a tight `mlx_set_wired_limit` cannot outlive this Runtime.
+        // Reset the shared per-device ledger's limits back to defaults and clear explicit
+        // history so a tight `mlx_set_wired_limit` or `mlx_set_memory_limit` cannot outlive this Runtime.
         if (self.ctx.holdContext().ledger) |led| {
             led.resetWiredLimitToDefault();
+            led.resetAllocLimitToDefault();
         }
         self.ctx.deinit();
     }
@@ -3026,7 +3038,7 @@ const LazyQuantGroup = struct {
 const LazyInitSpec = struct {
     in_progress: bool = false,
     op: union(enum) {
-        fill: struct { bits: u64 },
+        fill: struct { src_dt: ext.DType, bits: u64 },
         arange: struct { scalars: [2]u64, count: u32 },
         uniform: struct { key: LazyKey, low: LazyUniformBound, high: LazyUniformBound },
         normal: struct {
@@ -3722,7 +3734,12 @@ pub const ArrayBox = struct {
 
     /// Returns the constant fill bit pattern if this box (or its root) is an unmaterialized
     /// `.lazy_init` `.fill` array, without forcing materialization.
-    fn lazyFillBits(self: *const ArrayBox) ?u64 {
+    const LazyFillScalar = struct {
+        src_dt: ext.DType,
+        bits: u64,
+    };
+
+    fn lazyFillScalar(self: *const ArrayBox) ?LazyFillScalar {
         if (self.mat_state.load(.acquire) == 0) return null;
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
@@ -3733,7 +3750,7 @@ pub const ArrayBox = struct {
         if (cur._tensor_raw.dtype != self._tensor_raw.dtype or cur.logical_dtype != self.logical_dtype) return null;
         return switch (cur.storage) {
             .lazy_init => |spec| switch (spec.op) {
-                .fill => |f| f.bits,
+                .fill => |f| .{ .src_dt = f.src_dt, .bits = f.bits },
                 else => null,
             },
             else => null,
@@ -4021,7 +4038,8 @@ pub const ArrayBox = struct {
                 const ep = hc.ledgerEpoch();
                 if (m.gpu_hold.residency_slot.last_failed_epoch.load(.acquire) == ep) return;
                 var admitted = m.gpu_hold.wireTracked();
-                if (!admitted and @as(u64, @intCast(m.gpu_hold.len)) <= hc.wiredUnreservedCap()) {
+                const can_fit_cap = if (m.gpu_hold.hasReservedBacking()) hc.wiredLimit() else hc.wiredUnreservedCap();
+                if (!admitted and @as(u64, @intCast(m.gpu_hold.len)) <= can_fit_cap) {
                     if (RuntimeOwner.tryAcquireExistingNoWait()) |lease| {
                         defer lease.release();
                         if (lease.rt.ctx.holdContext() == hc) {
@@ -4535,7 +4553,7 @@ fn makeLazyInitBox(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Er
 
 fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Error!*ArrayBox {
     return switch (spec.op) {
-        .fill => |f| allocFillBoxConstant(dims, dt, 0.0, f.bits),
+        .fill => |f| allocFillBoxScalar(dims, f.src_dt, dt, f.bits),
         .arange => |a| materializeArange(dims, dt, a.scalars, a.count),
         .uniform => |u| materializeRandomUniform(dims, dt, u.key, u.low, u.high),
         .normal => |n| if (n.loc_box != null or n.scale_box != null)
@@ -6806,7 +6824,10 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
     return 0;
 }
 
-/// MLX's default memory limit: min(1.5 * recommended working set, 0.95 * physical memory).
+/// MLX v0.33.0's reported default memory limit (`mlx/backend/metal/allocator.cpp:66`):
+/// `min(1.5 * recommended working set, 0.95 * physical memory)`.
+/// Stored as `configured_alloc_limit` / `max_pool_size` for Stock MLX API parity while
+/// `MemoryLedger` hard-clamps effective allocations to `<= alloc_ceiling` (`#1028`).
 fn defaultMemoryLimit(recommended: u64) usize {
     var limit = 1.5 * @as(f64, @floatFromInt(recommended));
     if (builtin.os.tag.isDarwin()) {
@@ -6818,6 +6839,8 @@ fn defaultMemoryLimit(recommended: u64) usize {
     }
     return std.math.lossyCast(usize, limit);
 }
+
+var g_wired_limit_clamp_warned: std.atomic.Value(bool) = .init(false);
 
 // The limit setters create the runtime, as MLX creates its allocator, so a limit set before the
 // first array is kept and the previous value is always the one returned.
@@ -6831,8 +6854,27 @@ pub fn mlx_set_cache_limit(res: *usize, limit: usize) callconv(.c) c_int {
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const lease = RuntimeOwner.acquireOrInit() catch return failErr("mlx_set_memory_limit: no GPU runtime");
     defer lease.release();
-    res.* = lease.rt.memory_limit.swap(limit, .acq_rel);
-    lease.rt.pool.trimForMemoryLimit(limit);
+    const rt = lease.rt;
+    if (rt.ctx.holdContext().ledger) |led| {
+        const prev_u64 = led.setAllocLimitReturningPrevious(@intCast(limit));
+        res.* = std.math.lossyCast(usize, prev_u64);
+        const eff = std.math.lossyCast(usize, led.effectiveAllocLimitBytes());
+        rt.memory_limit.store(eff, .release);
+        if (limit == 0) {
+            // MLX v0.33.0 sets `gc_limit_ = 0` on `set_memory_limit(0)`: reclaim cached slabs
+            // aggressively without hard-failing subsequent allocations.
+            rt.pool.clearCache();
+        } else {
+            rt.pool.trimForMemoryLimit(eff);
+        }
+    } else {
+        res.* = rt.memory_limit.swap(limit, .acq_rel);
+        if (limit == 0) {
+            rt.pool.clearCache();
+        } else {
+            rt.pool.trimForMemoryLimit(limit);
+        }
+    }
     return 0;
 }
 
@@ -6843,16 +6885,22 @@ pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const hc = rt.ctx.holdContext();
     const led = hc.ledger orelse return failErr("[metal::set_wired_limit] No device memory ledger.");
     const limit_u64: u64 = @intCast(limit);
-    // Update the single device ledger limit first so concurrent admissions cannot exceed `limit`
-    // (returning the previous explicit limit, or `0` on first call, with zero shadow atomic on
-    // `Runtime`), then unwire idle pooled slabs FIRST down to `limit` so live weights and arenas
-    // are only unwired if idle pool residency eviction alone cannot reach the new ceiling;
-    // finally sync HoldContext's tracked live allocations to the ledger limit (`#554`, `#1056`, `#1121`).
-    const prev_u64 = led.setWiredLimitReturningExplicit(limit_u64) catch {
+    const raw_ws = if (rt.ctx.dev.facts) |f| (f.workingSetBytes() orelse led.budgetBytes()) else led.budgetBytes();
+    // Update the single device ledger limit first so concurrent admissions cannot exceed the
+    // clamped ceiling (returning the previous explicit limit, or `0` on first call), then unwire
+    // idle pooled slabs FIRST down to the effective limit so live weights and arenas are only
+    // unwired if idle pool residency eviction alone cannot reach the new ceiling (`#554`, `#1028`, `#1056`).
+    const set_res = led.setWiredLimitWithRawCap(limit_u64, raw_ws) catch {
         return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
     };
-    res.* = std.math.lossyCast(usize, prev_u64);
-    rt.pool.trimResidencyToLimit(limit);
+    if (set_res.clamped and !g_wired_limit_clamp_warned.swap(true, .acq_rel)) {
+        std.log.warn(
+            "mlx_set_wired_limit: requested {d} MiB clamped to OS-safe wired ceiling {d} MiB",
+            .{ limit_u64 / (1024 * 1024), led.budgetBytes() / (1024 * 1024) },
+        );
+    }
+    res.* = std.math.lossyCast(usize, set_res.prev);
+    rt.pool.trimResidencyToLimit(std.math.lossyCast(usize, led.wiredLimit()));
     hc.syncWiredToLedger();
     return 0;
 }
@@ -7370,20 +7418,41 @@ pub fn mlx_array_new_data_managed_payload(
 
     var raw: ?*anyopaque = null;
     var wired_len: usize = 0;
+    var wrap_lease: root.device_facts.Lease = .{};
+    errdefer wrap_lease.release();
     if (tracked_bytes > 0) {
         const dp = data orelse return .{ .ctx = null };
-        const view = root.buffer.wrapHostRange(ctx.dev, dp, tracked_bytes, .round_out) catch return .{ .ctx = null };
+        if (ctx.dev.facts) |f| {
+            const page = ctx.dev.pageSize() catch return .{ .ctx = null };
+            const bounds = root.buffer.computePageBoundsWithPage(@intFromPtr(dp), tracked_bytes, page) orelse return .{ .ctx = null };
+            wrap_lease = f.ledger.lease(@intCast(bounds.len), .device) catch blk: {
+                if (RuntimeOwner.tryAcquireExistingNoWait()) |rt_lease| {
+                    defer rt_lease.release();
+                    rt_lease.rt.pool.clearCache();
+                }
+                break :blk f.ledger.lease(@intCast(bounds.len), .device) catch {
+                    _ = failErr("mlx_array_new_data_managed_payload: out of memory");
+                    return .{ .ctx = null };
+                };
+            };
+        }
+        const view = root.buffer.wrapHostRange(ctx.dev, dp, tracked_bytes, .round_out_preleased) catch {
+            wrap_lease.release();
+            return .{ .ctx = null };
+        };
         raw = view.mtl_buf;
         wired_len = view.wrapped_len;
         const page_base: [*]u8 = @ptrFromInt(@intFromPtr(dp) - view.byte_offset);
         t = t.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, null) catch {
             ctx.dev.vt.bufferRelease(view.mtl_buf);
+            wrap_lease.release();
             return .{ .ctx = null };
         };
     }
 
     const box = std.heap.c_allocator.create(ArrayBox) catch {
         if (raw) |r| ctx.dev.vt.bufferRelease(r);
+        wrap_lease.release();
         return .{ .ctx = null };
     };
     const policy: root.lifecycle.hold.ResidencyPolicy = if (tracked_bytes == 0) .never else .allow;
@@ -7408,6 +7477,8 @@ pub fn mlx_array_new_data_managed_payload(
         } },
         .logical_dtype = fromQsDType(dt),
     };
+    box.storage.managed_payload.gpu_hold.owned_lease = wrap_lease;
+    wrap_lease = .{};
     box._tensor_raw.owner = &box.storage.managed_payload.gpu_hold.hold;
     box.initContiguousLayout();
     box.assertDTypeInvariant();
@@ -9487,8 +9558,8 @@ fn copyBoxContiguous(src: *ArrayBox) ext.Error!*ArrayBox {
     if (total == 0) return allocOutputBox(src.meta().shapeSlice(), src.meta().dtype);
     // Avoid materializing a lazy constant fill (`mx.zeros`/`mx.full`) just to copy it into a
     // second buffer (e.g. non-donated `mlx_slice_update` on a freshly allocated KV cache bank).
-    if (src.lazyFillBits()) |fill_bits| {
-        return allocFillBoxConstant(src.meta().shapeSlice(), src.meta().dtype, 0.0, fill_bits);
+    if (src.lazyFillScalar()) |fill| {
+        return allocFillBoxScalar(src.meta().shapeSlice(), fill.src_dt, src.meta().dtype, fill.bits);
     }
 
     const Runner = struct {
@@ -11618,28 +11689,36 @@ fn fillBitsFromF64(dt: ext.DType, val_f64: f64) u64 {
     };
 }
 
-fn makeLazyFillBox(dims: []const i32, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
+fn makeLazyFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     _ = std.math.cast(u32, tmp_t.elemCount()) orelse return ext.Error.InvalidShape;
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(spec);
-    spec.* = .{ .op = .{ .fill = .{ .bits = bits } } };
+    spec.* = .{ .op = .{ .fill = .{ .src_dt = src_dt, .bits = bits } } };
     return makeLazyInitBox(dims, dt, spec);
 }
 
-fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
+fn makeLazyFillBox(dims: []const i32, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
+    return makeLazyFillBoxScalar(dims, dt, dt, bits);
+}
+
+fn allocFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, src_bits: u64) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     const total = tmp_t.elemCount();
     if (total == 0) return allocOutputBox(dims, dt);
-    const bits: u64 = raw_bits_opt orelse fillBitsFromF64(dt, val_f64);
-    const plan = try stock_copy.planCopy(dt, dt, dims, &.{}, &.{}, 1, total, .Scalar, false);
+    const plan = try stock_copy.planCopy(src_dt, dt, dims, &.{}, &.{}, 1, total, .Scalar, false);
 
     const RunnerFill = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, b: u64, pl: stock_copy.CopyPlan) ext.Error!void {
             return stock_copy.encodeFillScalar(ctx, enc, b, outs[0].outputTensor(), &pl);
         }
     };
-    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt }, RunnerFill.run, .{ bits, plan });
+    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt }, RunnerFill.run, .{ src_bits, plan });
+}
+
+fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
+    const bits: u64 = raw_bits_opt orelse fillBitsFromF64(dt, val_f64);
+    return allocFillBoxScalar(dims, dt, dt, bits);
 }
 
 /// Allocate an uninitialized pooled array with zero GPU fill dispatch.
@@ -12082,11 +12161,16 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb.raw(), sess)) else false) and
         (vb.isLazy() or vb.hostPtrAfterEnsure() != null));
     if (can_cpu_scalar) {
-        const bits = readScalarBitsAsDType(vb, dt) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
+        // Match Stock MLX (#1445): on GPU streams, convert non-f64 cross-dtype scalar fills inside
+        // Stock's GPU copy kernel (`s_copy`/`sn_copy`/`s2_copy`) instead of on the CPU so GPU-family
+        // conversion semantics (e.g. float32 NaN -> bfloat16) agree on every host Mac.
+        const use_gpu_cast = (!isCpuStream(s) and vb.meta().dtype != .float64);
+        const src_dt: ext.DType = if (use_gpu_cast) (toQsDType(vb.meta().dtype) catch |err_val| return failOpErr("mlx_full", err_val, &.{val})) else dt;
+        const bits = readScalarBitsAsDType(vb, src_dt) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
         const out = (if (tls_session == null and shape_num > 0)
-            makeLazyFillBox(dims[0..shape_num], dt, bits)
+            makeLazyFillBoxScalar(dims[0..shape_num], src_dt, dt, bits)
         else
-            allocFillBoxConstant(dims[0..shape_num], dt, 0.0, bits)) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
+            allocFillBoxScalar(dims[0..shape_num], src_dt, dt, bits)) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
         assignResult(res, out);
         return 0;
     }
@@ -12221,7 +12305,7 @@ pub fn mlx_pad(
     high_pad_num: usize,
     pad_value: mlx_array,
     mode: ?[*:0]const u8,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     const src = deviceBoxFromArr("pad", a) orelse return failDeviceBox("mlx_pad", a);
     if (src.storage == .empty) return failOp("mlx_pad", "empty array", &.{ a, pad_value });
@@ -12250,11 +12334,14 @@ pub fn mlx_pad(
         }
     }
 
+    var pad_src_dt: ext.DType = src.meta().dtype;
     var pad_bits: u64 = 0;
     if (logicalBoxFromArr("mlx_pad_scalar", pad_value)) |pvb| {
         if (!pvb.isEmpty()) {
             if (pvb.meta().elemCount() == 1 and (pvb.isLazy() or pvb.hostPtrAfterEnsure() != null)) {
-                pad_bits = readScalarBitsAsDType(pvb, src.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
+                const use_gpu_cast = (mode_id == 0 and !isCpuStream(s) and pvb.meta().dtype != .float64);
+                pad_src_dt = if (use_gpu_cast) (toQsDType(pvb.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value })) else src.meta().dtype;
+                pad_bits = readScalarBitsAsDType(pvb, pad_src_dt) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
             } else {
                 const pvb_dev = pvb.asDevice("pad") orelse return failDeviceBox("mlx_pad", pvb.toArray());
                 const pv_cast = castBox(pvb_dev, src.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
@@ -12278,7 +12365,7 @@ pub fn mlx_pad(
     // Stock MLX pad_gpu (`slicing.cpp:19-40`): constant mode uses fill_gpu + copy_gpu_inplace(GeneralGeneral).
     if (mode_id == 0) {
         const dt = src.meta().dtype;
-        const fill_plan = stock_copy.planCopy(dt, dt, out_dims[0..nd], &.{}, &.{}, 1, total_u64, .Scalar, false) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
+        const fill_plan = stock_copy.planCopy(pad_src_dt, dt, out_dims[0..nd], &.{}, &.{}, 1, total_u64, .Scalar, false) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         const src_elems = src.meta().elemCount();
         var low_off_elems: usize = 0;
         for (0..nd) |d| {

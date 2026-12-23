@@ -204,6 +204,53 @@ pub fn derivedWorkingSet(total_bytes: u64) u64 {
     return total_bytes - (total_bytes / 8);
 }
 
+/// Minimum macOS unified-memory OS headroom reserve (`4 GiB`, `#1028`) kept unwired/unreserved
+/// for macOS kernel + WindowServer + `watchdogd` on real Macs (`total >= 8 GiB`).
+pub const MIN_OS_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum OS headroom reserve (`32 GiB`, capped at `total / 8` on smaller hosts) kept
+/// unwired/unreserved for the OS and watchdog (`#1028`, `#1056` D4, `#1121` D5).
+pub const MAX_OS_HEADROOM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Minimum budget floor (`512 MiB`) so tiny synthetic test profiles keep `min(ws, 512 MiB)`.
+pub const MIN_BUDGET_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Single-owner hardware GPU allocation ceiling (`alloc_ceiling`, `#1028` addendum):
+/// - Unknown or zero `recommended_working_set_bytes` -> `0` (fail-closed, `#306` D5).
+/// - On unified-memory macOS when `total_memory_bytes >= 8 GiB` (all real Macs):
+///   `total - clamp(total / 8, 4 GiB, 32 GiB)` (12 / 28 / 56 / 112 / 480 GiB on 16 / 32 / 64 / 128 / 512 GiB Macs).
+/// - On tiny synthetic unified-memory macOS test profiles (`0 < total < 8 GiB`):
+///   `max(total - min(32 GiB, total / 8), min(ws, 512 MiB))`.
+/// - Otherwise (non-macOS, discrete GPU, or unset `total_memory_bytes`): `ws`.
+pub fn effectiveAllocCeiling(p: *const DeviceProfile) u64 {
+    if (!p.present(.recommended_working_set_bytes) or p.recommended_working_set_bytes == 0) {
+        return 0;
+    }
+    const ws = p.recommended_working_set_bytes;
+    if (p.present(.total_memory_bytes) and
+        p.total_memory_bytes > 0 and
+        p.os == .macos and
+        p.unified_memory)
+    {
+        const total = p.total_memory_bytes;
+        if (total >= 2 * MIN_OS_HEADROOM_BYTES) {
+            const reserve = std.math.clamp(total / 8, MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES);
+            return total -| reserve;
+        }
+        const headroom = @min(MAX_OS_HEADROOM_BYTES, total / 8);
+        const floor = @min(ws, MIN_BUDGET_FLOOR_BYTES);
+        return @max(total -| headroom, floor);
+    }
+    return ws;
+}
+
+/// Single-owner Metal wired-residency ceiling (`wired_ceiling`, `#1028`, `#1056` D1/D4):
+/// `min(recommended_working_set_bytes, effectiveAllocCeiling(profile))` (`0` when `ws` unknown).
+pub fn effectiveWiredCeiling(p: *const DeviceProfile) u64 {
+    if (!p.present(.recommended_working_set_bytes) or p.recommended_working_set_bytes == 0) {
+        return 0;
+    }
+    return @min(p.recommended_working_set_bytes, effectiveAllocCeiling(p));
+}
+
 /// Single-source rounding rule for `vram_gb` / `memory_gb`: detected bytes converted to nearest GiB
 /// (round half-up: `(bytes + 512 MiB) / 1 GiB`), clamped to `u32`. Returns `0` for `0` bytes.
 pub fn bytesToMemoryGb(bytes: u64) u32 {

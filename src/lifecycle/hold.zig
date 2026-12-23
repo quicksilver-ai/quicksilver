@@ -610,6 +610,26 @@ pub const HoldContext = struct {
         return led.wiredHeadroom();
     }
 
+    pub fn wiredLimitHeadroom(self: *const HoldContext) u64 {
+        const led = self.ledger orelse return 0;
+        return led.wiredLimitHeadroom();
+    }
+
+    pub fn allocCeilingBytes(self: *const HoldContext) u64 {
+        const led = self.ledger orelse return 0;
+        return led.allocCeilingBytes();
+    }
+
+    pub fn effectiveAllocLimitBytes(self: *const HoldContext) u64 {
+        const led = self.ledger orelse return 0;
+        return led.effectiveAllocLimitBytes();
+    }
+
+    pub fn allocHeadroom(self: *const HoldContext) u64 {
+        const led = self.ledger orelse return 0;
+        return led.allocHeadroom();
+    }
+
     pub fn wiredUnreservedCap(self: *const HoldContext) u64 {
         const led = self.ledger orelse return 0;
         return led.wiredUnreservedCap();

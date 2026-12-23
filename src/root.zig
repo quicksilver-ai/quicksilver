@@ -3,7 +3,7 @@
 //!
 //! Zero MLX dependency. High-level backend-agnostic API (`Context`, `Device`, `Stream`, `Buffer`,
 //! `Arena`, `Tensor`, `Event`, `Encoder`, `ReplayGraph`, `CustomKernel`, `ops`) backed by a
-//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 6`):
+//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 7`):
 //!   - `metal` (`quickmetal`): Apple Metal 3.2 / 4.x (NAX MPP) on macOS / Apple Silicon — live backend (built-in and plugin)
 //!   - `cuda` (`quickcuda`): NVIDIA CUDA Driver + NVRTC on 64-bit Linux/WSL — live backend (built-in and plugin)
 //!   - `rdna4_hsa` (`quickrdna4`): Direct AMD RDNA 4 (GFX12) over `/dev/kfd` HSA AQL + HSACO — portable VTable contract stub
@@ -89,6 +89,7 @@ pub const MemoryDomain = backend.MemoryDomain;
 pub const KernelLanguage = backend.KernelLanguage;
 pub const KernelBundle = backend.KernelBundle;
 pub const FnConstants = backend.FnConstants;
+pub const PrecompiledEntry = backend.PrecompiledEntry;
 
 pub const Error = types.Error;
 pub const DType = types.DType;
@@ -304,6 +305,20 @@ pub const Context = struct {
 
     pub fn deviceArchName(self: *const Context, out: []u8) []const u8 {
         return self.dev.archName(out);
+    }
+
+    /// Narrow this device's `MemoryLedger` allocation ceiling by an external host/server budget
+    /// (`qsrv` `Open.memory_budget`, `#1028`). `budget_bytes == 0` clears the external cap.
+    /// Returns the resulting effective allocation limit (never exceeds hardware `alloc_ceiling`).
+    pub fn applyMemoryBudget(self: *Context, budget_bytes: u64) u64 {
+        const led = self.hold_ctx.ledger orelse return budget_bytes;
+        return led.setExternalBudget(budget_bytes);
+    }
+
+    /// Post-weight remaining headroom for KV/transient scheduling (`QbSchedulerConfig.memory_budget_bytes`):
+    /// `ledger.allocHeadroom() -| fixed_scratch_bytes`.
+    pub fn postWeightMemoryBudget(self: *const Context, fixed_scratch_bytes: u64) u64 {
+        return self.hold_ctx.allocHeadroom() -| fixed_scratch_bytes;
     }
 };
 

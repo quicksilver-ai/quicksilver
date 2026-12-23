@@ -24,7 +24,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --served-model-name <name>  Override model ID advertised by /v1/models
     \\  --context <u32>             Context window override (beats recipe value)
     \\  --max-concurrent <u32>      Max concurrent sequences (beats recipe value)
-    \\  --memory-budget-mb <u64>    Memory budget in MiB (beats recipe value)
+    \\  --memory-budget-mb <u64>    Memory budget in MiB (or QSRV_MEMORY_BUDGET_MB; beats recipe, clamped <= device ceiling)
     \\  --engine-options <json>     Engine options JSON object passed via Open.options_json (beats recipe)
     \\  --defaults <json>           Sampling defaults JSON object (beats recipe)
     \\  --recipe <name>             Force a named serving recipe (or set QSRV_RECIPE)

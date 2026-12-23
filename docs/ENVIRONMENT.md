@@ -12,7 +12,7 @@ Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped im
 
 - An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention).
 - **Boolean (`0` | `1`)**: exact `"0"` or `"1"` only (no whitespace trimming, no `"true"` / `"false"` / `"on"` / `"off"`).
-- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). Used only by `QUICKSILVER_WARM_POOL_MB` (MiB, `0`..`4294967295`).
+- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). Used by `QUICKSILVER_WARM_POOL_MB` and `QSRV_MEMORY_BUDGET_MB` (MiB, `0`..`4294967295`).
 - **Enum**: exact lowercase token from the documented set.
 - **Path / string / formula**: any non-empty string. `libquicksilver` also validates `QPK_SETTING_CUDA_RMS_THREADS` as a chip-independent RMS thread formula on the first configuration load.
 - Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk`, `qsrv`, and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ProjectOverlayNotCompleteProfile` or `InvalidEndpoint`).
@@ -45,3 +45,4 @@ Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped im
 | `QSRV_RECIPE` | read | `qsrv` | recipe name | unset | `packages/quickserve/src/main.zig` | Forced recipe name for `qsrv` (same semantics as `--recipe`; CLI flag takes precedence). |
 | `QPK_TARGET_OS` | read+export | `qpk` | target OS (`linux`, `macos`, `windows`) | unset | `packages/quickpack/src/target_context.zig + declaration.zig` | Target OS carried in the child environment by `qpk run` for a declared device so nested `qpk` calls keep the same target without re-prompting. |
 | `QPK_TARGET_ARCH` | read+export | `qpk` | target CPU architecture (`x86_64`, `arm64`) | unset | `packages/quickpack/src/target_context.zig + declaration.zig` | Target CPU architecture carried in the child environment by `qpk run` for a declared device so nested `qpk` calls keep the same target without re-prompting. |
+| `QSRV_MEMORY_BUDGET_MB` | read | `qsrv` | u32 MiB (`0`..=`4294967295`) | `0` | `packages/quickserve/src/main.zig` | Memory budget in MiB for `qsrv` (precedence: `--memory-budget-mb` > `QSRV_MEMORY_BUDGET_MB` > `serve.memory_budget_mb` > device `alloc_ceiling`; `0` = unset; narrow-only against device `alloc_ceiling`). |
