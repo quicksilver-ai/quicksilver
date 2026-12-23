@@ -1,5 +1,6 @@
-// Copyright © 2026 Apple Inc.
-// Instantiation wrapper for MLX v0.33.0 float32 NAX split-K steel GEMM (MIT).
+// Copyright © 2025 Apple Inc.
+// Adapted from MLX v0.33.0 kernels/steel/gemm/kernels/steel_gemm_splitk_nax.metal (MIT)
+// for float32 NAX split-K steel GEMM; kernel bodies come from vendored wheel headers.
 // Separate translation unit from qs_mlx_steel_gemm_f32_nax.metal because both
 // verbatim stock headers declare file-scope function_constant(200/201).
 

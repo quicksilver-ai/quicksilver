@@ -11629,8 +11629,9 @@ fn encodeGemvWide(a: *ArrayBox, b: *ArrayBox, spec: OutputSpec, args: GemvWideAr
 }
 
 /// f32 `a @ b^T` through stock's `gemv_wide` (`matmul.cpp:1655-1720`): MLX order, GPU generation 15 and later.
-/// Null when stock takes another kernel. Makes `a_work` contiguous where stock's `check_transpose` copies it.
-fn f32GemvWide(a_work: **ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M: u32, N: u32, K: u32, a_sb_in: i64, b_sb: i64) ext.Error!?*ArrayBox {
+/// Null when stock takes another kernel. Never mutates the caller's `a` or batch stride on decline;
+/// only allocates a contiguous copy after `canUseGemvWideMlx` admits the post-copy layout.
+fn f32GemvWide(a: *ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M: u32, N: u32, K: u32, a_sb_in: i64, b_sb: i64) ext.Error!?*ArrayBox {
     const dev = (try getRuntime()).ctx.dev;
     if (root.capability.archGen(dev.info.observation) < 15) return null;
     const k: i64 = K;
@@ -11638,19 +11639,15 @@ fn f32GemvWide(a_work: **ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M
     const b_ld = b_t.strides[b_t.ndim - 1];
     if (N < 2 or K < 2 or b_t.strides[b_t.ndim - 2] != 1 or b_ld < k) return null;
 
-    var a_sb = a_sb_in;
-    var a_t = try a_work.*.gpuTensor();
-    var a_ld = a_t.strides[a_t.ndim - 2];
+    var a_t = try a.gpuTensor();
+    const a_ld_raw = a_t.strides[a_t.ndim - 2];
     const a_inner = a_t.strides[a_t.ndim - 1];
-    if (M > 1 and a_inner != 1 and a_ld == 1) return null; // a is transposed
-    if (a_inner != 1 or a_ld < k or (M == 1 and a_ld != k)) {
-        const a_c = try ensureContiguousBox(a_work.*);
-        a_work.*.release();
-        a_work.* = a_c;
-        a_t = try a_c.gpuTensor();
-        a_ld = k;
-        if (a_sb != 0) a_sb = @as(i64, M) * k;
-    }
+    if (M > 1 and a_inner != 1 and a_ld_raw == 1) return null; // a is transposed
+    const needs_copy = (a_inner != 1 or a_ld_raw < k or (M == 1 and a_ld_raw != k));
+    const a_ld: i64 = if (needs_copy) k else a_ld_raw;
+    var a_sb: i64 = if (needs_copy and a_sb_in != 0) @as(i64, M) * k else a_sb_in;
+    const a_off: usize = if (needs_copy) 0 else a_t.byteOffset();
+
     // Rows of `a` that follow each other over the batch become rows of one product when `b` is shared.
     const fold = batch > 1 and a_ld == k and a_sb == @as(i64, M) * k and b_sb == 0;
     const rows = if (fold) M * batch else M;
@@ -11658,15 +11655,26 @@ fn f32GemvWide(a_work: **ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M
     if (fold) a_sb = 0;
     const a_ld_u = std.math.cast(u32, a_ld) orelse return null;
     const b_ld_u = std.math.cast(u32, b_ld) orelse return null;
-    if (!ext.ops.canUseGemvWideMlx(.float32, rows, N, K, a_t.byteOffset(), b_t.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) return null;
-    return try encodeGemvWide(a_work.*, b, spec, .{ a_t, b_t, batches, rows, N, K, a_ld_u, b_ld_u, a_sb, b_sb, @as(i64, rows) * N });
+    if (!ext.ops.canUseGemvWideMlx(.float32, rows, N, K, a_off, b_t.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) return null;
+
+    var a_copy: ?*ArrayBox = null;
+    defer if (a_copy) |c| c.release();
+    const a_use = if (needs_copy) blk: {
+        const a_c = try ensureContiguousBox(a);
+        a_copy = a_c;
+        a_t = try a_c.gpuTensor();
+        break :blk a_c;
+    } else a;
+    return try encodeGemvWide(a_use, b, spec, .{ a_t, b_t, batches, rows, N, K, a_ld_u, b_ld_u, a_sb, b_sb, @as(i64, rows) * N });
 }
 
 /// f32 `a @ b` for `M > 1, N > 1` through stock MLX 0.33.0's steel GEMM kernels
 /// (`stock_route.routeMatmulF32` / `encodeMatmulF32`, both NAX and non-NAX).
+/// Never mutates the caller's `a`/`b` or batch strides on decline; only copies non-contiguous
+/// inputs after route selection commits.
 fn f32MatmulMN(
-    a_work: **ArrayBox,
-    b_work: **ArrayBox,
+    a: *ArrayBox,
+    b: *ArrayBox,
     spec: OutputSpec,
     batch: u32,
     M: u32,
@@ -11680,13 +11688,14 @@ fn f32MatmulMN(
     const dev = (try getRuntime()).ctx.dev;
     if (dev.vt.kind != .metal) return null;
 
-    var a_sb = a_sb_in;
-    var a_t = try a_work.*.gpuTensor();
+    var a_t = try a.gpuTensor();
     const a_stx = a_t.strides[a_t.ndim - 2];
     const a_sty = a_t.strides[a_t.ndim - 1];
     const a_is_vec = (M == 1);
+    var a_needs_copy = false;
     var transpose_a = false;
     var lda_i64: i64 = 0;
+    var a_sb = a_sb_in;
     if (a_sty == 1 and a_stx >= 0 and (!a_is_vec or a_stx == @as(i64, K))) {
         transpose_a = false;
         lda_i64 = a_stx;
@@ -11694,21 +11703,19 @@ fn f32MatmulMN(
         transpose_a = true;
         lda_i64 = a_sty;
     } else {
-        const a_c = try ensureContiguousBox(a_work.*);
-        a_work.*.release();
-        a_work.* = a_c;
-        a_t = try a_c.gpuTensor();
+        a_needs_copy = true;
         transpose_a = false;
         lda_i64 = @intCast(K);
         if (a_sb != 0) a_sb = @as(i64, M) * @as(i64, K);
     }
 
-    var b_sb = b_sb_in;
-    var b_t = try b_work.*.gpuTensor();
+    var b_t = try b.gpuTensor();
     const b_stx = b_t.strides[b_t.ndim - 2];
     const b_sty = b_t.strides[b_t.ndim - 1];
+    var b_needs_copy = false;
     var transpose_b = false;
     var ldb_i64: i64 = 0;
+    var b_sb = b_sb_in;
     if (b_sty == 1 and b_stx >= 0) {
         transpose_b = false;
         ldb_i64 = b_stx;
@@ -11716,10 +11723,7 @@ fn f32MatmulMN(
         transpose_b = true;
         ldb_i64 = b_sty;
     } else {
-        const b_c = try ensureContiguousBox(b_work.*);
-        b_work.*.release();
-        b_work.* = b_c;
-        b_t = try b_c.gpuTensor();
+        b_needs_copy = true;
         transpose_b = false;
         ldb_i64 = @intCast(N);
         if (b_sb != 0) b_sb = @as(i64, K) * @as(i64, N);
@@ -11763,6 +11767,24 @@ fn f32MatmulMN(
     });
     if (route == .legacy_fallback) return null;
 
+    var a_copy: ?*ArrayBox = null;
+    defer if (a_copy) |c| c.release();
+    const a_use = if (a_needs_copy) blk: {
+        const a_c = try ensureContiguousBox(a);
+        a_copy = a_c;
+        a_t = try a_c.gpuTensor();
+        break :blk a_c;
+    } else a;
+
+    var b_copy: ?*ArrayBox = null;
+    defer if (b_copy) |c| c.release();
+    const b_use = if (b_needs_copy) blk: {
+        const b_c = try ensureContiguousBox(b);
+        b_copy = b_c;
+        b_t = try b_c.gpuTensor();
+        break :blk b_c;
+    } else b;
+
     const enc_args: stock_route.MatmulF32EncodeArgs = .{
         .batch = eff_batch,
         .m = m_i32,
@@ -11796,7 +11818,7 @@ fn f32MatmulMN(
         .splitk, .splitk_nax => |plan| {
             const s_len = plan.scratchElems() orelse return null;
             const s_dims = [_]i32{s_len};
-            const outs = try encodeOpAllocN(2, &.{ a_work.*, b_work.* }, .{
+            const outs = try encodeOpAllocN(2, &.{ a_use, b_use }, .{
                 .{ .dims = &s_dims, .dt = .float32 },
                 spec,
             }, Runner.run, .{ route, a_t, b_t, enc_args });
@@ -11804,7 +11826,7 @@ fn f32MatmulMN(
             return outs[1];
         },
         .fused, .fused_nax => {
-            return try encodeOpAlloc1(&.{ a_work.*, b_work.* }, spec, Runner.run, .{ route, a_t, b_t, enc_args });
+            return try encodeOpAlloc1(&.{ a_use, b_use }, spec, Runner.run, .{ route, a_t, b_t, enc_args });
         },
         .legacy_fallback => return null,
     }
@@ -12126,11 +12148,11 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     }
 
     if (use_f32_stock_routes and dt == .float32 and c_box == null and alpha == 1.0) {
-        if (f32GemvWide(&a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
+        if (f32GemvWide(a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
             assignResult(res, out);
             return 0;
         }
-        if (f32MatmulMN(&a_work, &b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
+        if (f32MatmulMN(a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
             assignResult(res, out);
             return 0;
         }

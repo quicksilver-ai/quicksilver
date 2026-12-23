@@ -12121,6 +12121,27 @@ test "stock_route.routeMatmulF32 matches stock MLX 0.33.0 NAX and non-NAX rules 
             .m = 16, .n = 1024, .k = 256, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 'g',
         }).fused;
         try std.testing.expectEqualStrings("steel_gemm_fused_nt_float32_float32_bm32_bn32_bk16_wm2_wn2", few.kernel_name.slice());
+
+        // Invariant: every non-NAX route (fused, splitk, and splitk_accum) must come from a Metal 3.2 unit.
+        for ([_]u8{ 'g', 'p', 's', 'c', 'd', 0 }) |arch| {
+            for ([_]i32{ 2, 16, 64, 256 }) |m_v| {
+                for ([_]i32{ 8, 64, 1024 }) |n_v| {
+                    for ([_]i32{ 8, 256, 2048 }) |k_v| {
+                        switch (sr.routeMatmulF32(.{
+                            .m = m_v, .n = n_v, .k = k_v, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = arch,
+                        })) {
+                            .fused => |p| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std),
+                            .splitk => |p| {
+                                try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std);
+                                try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+                            },
+                            .fused_nax, .splitk_nax => return error.UnexpectedNaxRoute,
+                            .legacy_fallback => {},
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

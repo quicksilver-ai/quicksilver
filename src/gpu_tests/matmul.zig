@@ -2570,3 +2570,87 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
         try case.finish();
     }
 }
+
+test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32GemvWide or f32MatmulMN declines" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    const cases = [_]struct { B: usize, M: usize, K: usize, N: usize, shared_b: bool }{
+        // f32GemvWide declines (rows=32 > 12), f32MatmulMN takes steel_gemm_fused.
+        .{ .B = 2, .M = 16, .K = 8, .N = 8, .shared_b = true },
+        // f32GemvWide declines (K=6 not multiple of 4), f32MatmulMN folds B=2,M=1 -> eff_m=2.
+        .{ .B = 2, .M = 1, .K = 6, .N = 8, .shared_b = true },
+        // Both f32GemvWide (K=6) and f32MatmulMN (non-shared b, M=1) decline -> qs_matmul_gen_f32.
+        .{ .B = 2, .M = 1, .K = 6, .N = 8, .shared_b = false },
+    };
+    for (cases) |tc| {
+        const a_buf = try std.testing.allocator.alloc(f32, tc.B * tc.M * (2 * tc.K));
+        defer std.testing.allocator.free(a_buf);
+        for (0..tc.B) |bi| {
+            for (0..tc.M) |mi| {
+                for (0..2 * tc.K) |ki| {
+                    const idx = (bi * tc.M + mi) * (2 * tc.K) + ki;
+                    // Distinct small integers per batch/row/col so any wrong batch stride fails immediately.
+                    a_buf[idx] = if (ki % 2 == 0)
+                        @floatFromInt(@as(i32, @intCast(((bi + 1) * 7 + mi * 3 + (ki / 2)) % 11)) - 5)
+                    else
+                        999.0;
+                }
+            }
+        }
+        const b_batches: usize = if (tc.shared_b) 1 else tc.B;
+        const b_buf = try std.testing.allocator.alloc(f32, b_batches * tc.N * tc.K);
+        defer std.testing.allocator.free(b_buf);
+        for (0..b_batches) |bi| {
+            for (0..tc.N) |ni| {
+                for (0..tc.K) |ki| {
+                    const idx = (bi * tc.N + ni) * tc.K + ki;
+                    b_buf[idx] = @floatFromInt(@as(i32, @intCast(((bi + 2) * 5 + ni * 2 + ki) % 7)) - 3);
+                }
+            }
+        }
+
+        const a_raw = m.mlx_array_new_data(a_buf.ptr, &[_]c_int{ @intCast(tc.B), @intCast(tc.M), @intCast(2 * tc.K) }, 3, .float32);
+        defer _ = m.mlx_array_free(a_raw);
+        var a_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(
+            &a_view,
+            a_raw,
+            &[_]c_int{ 0, 0, 0 },
+            3,
+            &[_]c_int{ @intCast(tc.B), @intCast(tc.M), @intCast(2 * tc.K) },
+            3,
+            &[_]c_int{ 1, 1, 2 },
+            3,
+            s,
+        ));
+
+        const b_raw = m.mlx_array_new_data(b_buf.ptr, &[_]c_int{ @intCast(b_batches), @intCast(tc.N), @intCast(tc.K) }, 3, .float32);
+        defer _ = m.mlx_array_free(b_raw);
+        var b_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&b_t, b_raw, &[_]c_int{ 0, 2, 1 }, 3, s));
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out, a_view, b_t, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+
+        const got = m.mlx_array_data_float32(out).?;
+        for (0..tc.B) |bi| {
+            const b_bi: usize = if (tc.shared_b) 0 else bi;
+            for (0..tc.M) |mi| {
+                for (0..tc.N) |ni| {
+                    var acc: f32 = 0.0;
+                    for (0..tc.K) |ki| {
+                        const av = a_buf[(bi * tc.M + mi) * (2 * tc.K) + 2 * ki];
+                        const bv = b_buf[(b_bi * tc.N + ni) * tc.K + ki];
+                        acc += av * bv;
+                    }
+                    const oidx = (bi * tc.M + mi) * tc.N + ni;
+                    try std.testing.expectEqual(acc, got[oidx]);
+                }
+            }
+        }
+    }
+}
