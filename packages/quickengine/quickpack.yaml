@@ -45,5 +45,4 @@ entrypoints:
     build: zig build -Doptimize=ReleaseFast
 
 scripts:
-  build: zig build -Doptimize=ReleaseFast
   test: zig build test
