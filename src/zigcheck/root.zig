@@ -248,6 +248,13 @@ pub const NoMethodOnCallResult = struct {
     forbidden_methods: []const []const u8,
 };
 
+/// Forbids a hardcoded integer literal (e.g. `1024`) as a threadgroup launch size in
+/// `launchThreadgroups`/`launchThreads`/`dispatchThreadgroups`/`dispatchThreads` or `tg_x`/`tg2`
+/// launch-size bindings outside declared owners (#1293 follow-up).
+pub const NoLiteralLaunchSize = struct {
+    forbidden_value: u64 = 1024,
+};
+
 /// Enforces Rule EP-1 (error-path test coverage, test-root listing, and shrink-only uncovered
 /// ratchet) across one package scope.
 pub const ErrorPathCoverage = struct {
@@ -280,6 +287,7 @@ pub const Rule = union(enum) {
     /// Forbids raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (a..b)` range bounds
     /// outside owners so shape-product guards go through a checked helper (#1140).
     no_raw_mul_in_len_guard: void,
+    no_literal_launch_size: NoLiteralLaunchSize,
     error_path_coverage: ErrorPathCoverage,
 };
 

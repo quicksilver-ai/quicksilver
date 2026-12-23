@@ -75,6 +75,56 @@ pub const rows = [_]Row{
             },
         } },
     },
+    // #1293 follow-up: never hardcode literal 1024 as a threadgroup launch size; compute via
+    // ops.mlxThreadgroupThreads or ops.mlxRequiredThreadgroupThreads against the pipeline limit.
+    .{
+        .id = "TG-1",
+        .added_by = "mlx-tg-owner",
+        .scope = &.{"src/"},
+        .owners = &.{
+            .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreads" },
+            .{ .path = "src/ops.zig", .decl = "mlxRequiredThreadgroupThreads" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/ops.zig", .decl = "stockMlxReducePlan" },
+                .name = "tg_x",
+                .count = 3,
+                .reason = "pending #1284 merge before migrating stockMlxReducePlan to mlxThreadgroupThreads",
+                .remover = "follow-up right after #1284 merges",
+            },
+            .{
+                .site = .{ .path = "src/ops.zig", .decl = "stockMlxReducePlan" },
+                .name = "tg2",
+                .count = 1,
+                .reason = "pending #1284 merge before migrating stockMlxReducePlan to mlxThreadgroupThreads",
+                .remover = "follow-up right after #1284 merges",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runCumAxis" },
+                .name = "tg_x",
+                .count = 2,
+                .reason = "pre-existing cumprod launch cap clamped via pso.max_tg_threads in Runner.run; keep mlx.zig untouched here",
+                .remover = "mlx.zig threadgroup-owner follow-up",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_fast_scaled_dot_product_attention_window.RunnerMasked2P2.run" },
+                .name = "dispatchThreadgroups",
+                .count = 1,
+                .reason = "pre-existing masked SDPA BN=32 launch in mlx.zig; keep mlx.zig untouched here",
+                .remover = "mlx.zig threadgroup-owner follow-up",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_fast_scaled_dot_product_attention_window" },
+                .name = "tg_x",
+                .count = 1,
+                .reason = "pre-existing masked SDPA BN=32 launch in mlx.zig; keep mlx.zig untouched here",
+                .remover = "mlx.zig threadgroup-owner follow-up",
+            },
+        },
+        .include_tests = false,
+        .rule = .{ .no_literal_launch_size = .{ .forbidden_value = 1024 } },
+    },
 };
 
 test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default order or pick fast" {
@@ -161,5 +211,38 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
         var r_ok = try zc.checkSource(a, "src/mlx_compat/mlx.zig", pinned, &single2, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "MO-2"));
+    }
+
+    // TG-1: literal 1024 as a launch size or tg_x/tg2 binding is refused; comparisons and
+    // mlxThreadgroupThreads calls are allowed.
+    {
+        var row_tg = findLiveRow("TG-1") orelse return error.MissingTg1Row;
+        row_tg.allow = &.{};
+        const single_tg = [_]zc.Row{row_tg};
+        const bad_launches = [_][]const u8{
+            "pub fn f(enc: anytype, t: anytype) !void { try enc.launchThreadgroups(t, .{ 1, 1, 1 }, .{ 1024, 1, 1 }); }\n",
+            "pub fn f(enc: anytype, t: anytype) !void { try enc.launchThreads(t, .{ 64, 1, 1 }, .{ 1024, 1, 1 }); }\n",
+            "pub fn f(enc: anytype) !void { try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1024, 1, 1 }); }\n",
+            "pub fn f(n: u32) u32 { const tg_x: u32 = @min(n, 1024); return tg_x; }\n",
+            "pub fn f() struct { tg_x: u32 } { return .{ .tg_x = 1024 }; }\n",
+            "pub fn f(b: bool) struct { tg2: u32 } { return .{ .tg2 = if (b) 32 else 1024 }; }\n",
+        };
+        for (bad_launches) |src| {
+            try expectCleanParse(a, src);
+            var rep = try zc.checkSource(a, "src/ops.zig", src, &single_tg, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "TG-1"));
+        }
+        const ok_launches = [_][]const u8{
+            "pub fn f(enc: anytype, t: anytype, pso: anytype) !void { const tg_x = mlxThreadgroupThreads(pso, 4096, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS); try enc.launchThreadgroups(t, .{ 1, 1, 1 }, .{ tg_x, 1, 1 }); }\n",
+            "pub fn f(r: u32) u32 { const tg_x: u32 = if (r <= 1024) 128 else 256; return tg_x; }\n",
+            "pub fn f(n: u32) bool { return n <= 1024; }\n",
+        };
+        for (ok_launches) |src| {
+            try expectCleanParse(a, src);
+            var rep = try zc.checkSource(a, "src/ops.zig", src, &single_tg, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(!hasFindingId(&rep, "TG-1"));
+        }
     }
 }

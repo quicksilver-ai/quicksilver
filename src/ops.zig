@@ -830,6 +830,19 @@ fn rmsNormRoute(dev: Device, x: Tensor, order: MathOrder) Error!RmsNormRoute {
 /// block/looped reduction kernels (`local_sums[32]`, `local_max[32]`, `local_normalizer[32]`).
 pub const MLX_LOCAL_REDUCE_MAX_THREADS: u32 = 32 * 32;
 
+/// Fixed threadgroup size (`BN = 32` simdgroups × `32` lanes) required by MLX-order SDPA kernels.
+pub const SDPA_MLX_THREADS: u32 = 32 * 32;
+
+/// Single owner for fixed-threadgroup MLX-order launches (e.g. `BN = 32` SDPA kernels that cannot
+/// clamp below `required` without dropping K/V blocks): fails closed with `ThreadgroupSizeExceeded`
+/// if the pipeline's hardware limit is below `required`.
+pub fn mlxRequiredThreadgroupThreads(pso: Pipeline, required: u32) Error!u32 {
+    if (required == 0 or required > pso.maxTotalThreadsPerThreadgroup()) {
+        return Error.ThreadgroupSizeExceeded;
+    }
+    return required;
+}
+
 /// Single owner of MLX-order 1-D threadgroup sizing (`N_READS`-element-per-thread block vs looped
 /// kernels, matching Stock MLX `normalization.cpp`, `softmax.cpp`, and `logsumexp.cpp`).
 /// Rounds to SIMD groups, never exceeds `pso.maxTotalThreadsPerThreadgroup()`, and never exceeds
@@ -5108,7 +5121,8 @@ fn dispatchDenseSdpaKernel(
     try enc.setTensorReadOnly(v, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x, 1, 1 });
 }
 
 fn dispatchDenseSdpaMetal(
@@ -5361,7 +5375,8 @@ fn dispatchDenseSdpa2PassMetal(
     try enc.setTensorReadOnly(partial_l, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x2 = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x2, 1, 1 });
 }
 
 /// Exact MathOrder.mlx 2-pass GQA SDPA (`qs_dense_sdpa_mlx_2pass_1_bf16` + `qs_dense_sdpa_mlx_2pass_2_bf16`),
@@ -7254,11 +7269,15 @@ fn dispatchSoftmaxAxisMetal(
                 cache,
                 if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
             );
+            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+            var mlx_params = params;
+            // Force looped path whenever one N_READS=4 block pass cannot cover reduce_len
+            // (matches the kernel's `p.op == 0u && R <= 4u * lsize` guard).
+            mlx_params.op = if (v.dims.reduce_len > tg_x * 4) 1 else 0;
             try enc.bindPipeline(ticket, pso_mlx);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
-            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+            try enc.setValue(QsReduceParams, &mlx_params, 2);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {
