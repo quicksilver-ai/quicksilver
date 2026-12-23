@@ -56,6 +56,7 @@ BASENAME_FILES = {
 }
 
 IMPORT_RE = re.compile(r'@import\s*\(\s*"([^"]+)"\s*\)')
+ZIG_BUILTIN_MODULES = frozenset({"std", "builtin", "root"})
 
 
 def path_matches_dep_fact(path: str) -> bool:
@@ -75,7 +76,7 @@ def is_tracked_zig_source(path: str) -> bool:
 def line_has_non_relative_import(line: str) -> bool:
     for m in IMPORT_RE.finditer(line):
         target = m.group(1)
-        if not target.endswith(".zig"):
+        if not target.endswith(".zig") and target not in ZIG_BUILTIN_MODULES:
             return True
     return False
 
