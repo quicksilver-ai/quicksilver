@@ -129,7 +129,10 @@ kernels:
         run("default-deny", "qpk", "install", *target, "--no-build")
         first = snapshot("first", "first\n", False)
         (work / ".quickpack").rename(work / "cold-backup")
-        miss = "".join(run("offline-miss", "qpk", "install", *target, "--offline", reject=True))
+        run("offline-shared-restore", "qpk", "install", *target, "--offline")
+        require(snapshot("offline-shared", "first\n", False) == first, "offline shared restore drift")
+        run("offline-clean", "qpk", "clean")
+        miss = "".join(run("offline-miss", "qpk", "install", *target, "--offline", "--local", reject=True))
         require("fixture" in miss and re.search(r"sha256=[0-9a-f]{64}", miss),
                 "offline miss lacks digest or dependency")
         require(not pkg.exists() and sha(lock) == first["lock_sha256"], "offline miss mutated state")

@@ -147,7 +147,7 @@ This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/
 
 ### Which kernels the `mlx_*` layer runs
 
-The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`, chosen by MLX's own selection rules. Today only some operations run on the stock kernels. `src/mlx_compat/stock_route.zig` routes the matmul family, and `src/mlx_compat/mlx.zig` calls other stock kernels directly. The checklist in [issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) records which operations have moved and which still use Quicksilver kernels.
+The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`, chosen by MLX's own selection rules. Today only some operations run on the stock kernels. `src/mlx_compat/stock_route.zig` routes the matmul family, and `src/mlx_compat/mlx.zig` and `src/mlx_compat/stock_binary.zig` call other stock kernels directly. The checklist in [issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) records which operations have moved and which still use Quicksilver kernels.
 
 - A Quicksilver kernel may stay on this path only when it is measured faster and bit-identical, with a speed table and bit proof for each kernel.
 - A PR that routes an operation to the stock kernel must also delete the Quicksilver kernel it replaces from the `mlx_*` path.
