@@ -17,6 +17,10 @@ const FakeEngineMode = enum {
     stop_seq,
     busy,
     hold_until_cancel,
+    /// When `max_tokens > 4`, emits token 0 then waits for `releaseDisconnect()` and steps
+    /// 1 token per reader decode until socket disconnect triggers `fakeCancel`. When
+    /// `max_tokens <= 4` (used by full-completion workers in mixed concurrent tests), emits
+    /// the normal 4-token sequence and completes cleanly.
     disconnect_stream,
     fail_midstream,
     cancel_finish,
@@ -45,6 +49,7 @@ const FakeEngineState = struct {
         opened_initial_mode: FakeEngineMode = .normal,
         opened: bool = false,
         wait_timeout_label: ?[]const u8 = null,
+        timeout_reported: bool = false,
         hold_reader: bool = false,
         reader_parked: bool = false,
         burst_done: bool = false,
@@ -166,11 +171,10 @@ const FakeEngineState = struct {
 
     fn waitCondLocked(self: *FakeEngineState, deadline: std.Io.Clock.Timestamp, label: []const u8) bool {
         self.cond.waitTimeout(self.io, &self.mu, .{ .deadline = deadline }) catch |err| switch (err) {
-            error.Timeout => {
+            error.Timeout, error.Canceled => {
                 self.recordWaitTimeoutLocked(label);
                 return false;
             },
-            error.Canceled => return false,
         };
         return true;
     }
@@ -221,6 +225,7 @@ const FakeEngineState = struct {
     fn expectNoWaitTimeout(self: *FakeEngineState) !void {
         self.mu.lockUncancelable(self.io);
         const lbl = self.order.wait_timeout_label;
+        if (lbl != null) self.order.timeout_reported = true;
         self.mu.unlock(self.io);
         if (lbl) |name| {
             std.debug.print("FakeEngineState failed due to wait timeout: {s}\n", .{name});
@@ -760,6 +765,11 @@ fn fakeClose(e: *anyopaque) callconv(.c) void {
         st.last_prompt_tokens = null;
     }
     st.jobs.deinit(st.gpa);
+    if (st.order.wait_timeout_label) |lbl| {
+        if (!st.order.timeout_reported) {
+            std.debug.panic("FakeEngineState WAIT TIMEOUT: {s}", .{lbl});
+        }
+    }
 }
 
 fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
@@ -2288,6 +2298,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         try std.testing.expectEqual(@as(u16, 400), r5.status);
         try std.testing.expect(std.mem.indexOf(u8, r5.body, "unsupported_capability") != null);
     }
+    try fake.expectNoWaitTimeout();
 }
 
 test "stop: collectNonStreaming and drainStream cancel and drain engine before ActiveGeneration.deinit" {
@@ -3459,6 +3470,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
         }
         try std.testing.expectEqual(@as(usize, 2), line_count);
     }
+    try fake.expectNoWaitTimeout();
 }
 
 test "diag: HTTP StepClock verifies exact ttft_s/prefill_tok_s/decode_tok_s/wall_s on non-stream and streamed completion" {
@@ -4092,7 +4104,6 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     // 4. Engine failure midstream must fail closed.
     fake.forced_cached_tokens = 0;
     try fake.setMode(.fail_midstream);
-    defer fake.setMode(.normal) catch {};
     try std.testing.expectError(
         error.GenerationFailed,
         qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
@@ -4113,6 +4124,8 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
         }, &rdiag),
     );
     try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "finished with 'cancelled'") != null);
+    try fake.setMode(.normal);
+    try fake.expectNoWaitTimeout();
 }
 
 test "bench.runBench: --warmup full|short|none and incremental streaming row flush with text_sha256" {
