@@ -27,6 +27,7 @@ pub const families = [_]Family{
     .{ .name = "kv", .mod = @import("rows/kv.zig") },
     .{ .name = "lg", .mod = @import("rows/lg.zig") },
     .{ .name = "llm_ref", .mod = @import("rows/llm_ref.zig") },
+    .{ .name = "me", .mod = @import("rows/me.zig") },
     .{ .name = "mem", .mod = @import("rows/mem.zig") },
     .{ .name = "mo", .mod = @import("rows/mo.zig") },
     .{ .name = "mp", .mod = @import("rows/mp.zig") },
@@ -415,6 +416,20 @@ pub const computed_allow = [_]Allow{
         .remover = "native LLM v1",
     },
     .{
+        .site = .{ .path = "src/mlx_compat/api.zig", .decl = "" },
+        .name = "@hasDecl",
+        .count = 1,
+        .reason = "comptime 1-to-1 ErrFrame facade completeness proof over raw mlx.zig pub decls (#1231)",
+        .remover = "none: mlx_compat single-owner ErrFrame completeness proof",
+    },
+    .{
+        .site = .{ .path = "src/mlx_compat/api.zig", .decl = "" },
+        .name = "@field",
+        .count = 3,
+        .reason = "comptime ErrFrame facade wrapping verification over raw mlx.zig pub decls (#1231)",
+        .remover = "none: mlx_compat single-owner ErrFrame completeness proof",
+    },
+    .{
         .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "" },
         .name = "@field",
         .count = 1,
@@ -486,6 +501,7 @@ test {
     _ = @import("rows/kv.zig");
     _ = @import("rows/lg.zig");
     _ = @import("rows/llm_ref.zig");
+    _ = @import("rows/me.zig");
     _ = @import("rows/mem.zig");
     _ = @import("rows/mo.zig");
     _ = @import("rows/mp.zig");

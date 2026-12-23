@@ -263,9 +263,9 @@ fn choleskyTyped(comptime T: type, a: mlx_array, upper: bool, s: mlx_stream) !ml
 }
 
 pub fn mlx_linalg_cholesky(res: *mlx_array, a: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int {
-    if (!checkCpuStream("[linalg::cholesky]", s)) return -1;
+    if (!checkCpuStream("[linalg::cholesky]", s)) return mlx.failOp("mlx_linalg_cholesky", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloat("[linalg::cholesky]", dt)) return -1;
+    if (!checkFloat("[linalg::cholesky]", dt)) return mlx.failOp("mlx_linalg_cholesky", "invalid argument", &.{a});
     const nd = mlx.mlx_array_ndim(a);
     if (nd < 2) return mlx.failErr("[linalg::cholesky] Arrays must have >= 2 dimensions.");
     if (mlx.mlx_array_dim(a, @intCast(nd - 1)) != mlx.mlx_array_dim(a, @intCast(nd - 2))) {
@@ -346,9 +346,9 @@ fn invTyped(comptime T: type, a: mlx_array, tri: bool, upper: bool, s: mlx_strea
 }
 
 fn invImpl(res: *mlx_array, a: mlx_array, tri: bool, upper: bool, s: mlx_stream) c_int {
-    if (!checkCpuStream("[linalg::inv]", s)) return -1;
+    if (!checkCpuStream("[linalg::inv]", s)) return mlx.failOp("invImpl", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloat("[linalg::inv]", dt)) return -1;
+    if (!checkFloat("[linalg::inv]", dt)) return mlx.failOp("invImpl", "invalid argument", &.{a});
     const nd = mlx.mlx_array_ndim(a);
     if (nd < 2) return mlx.failErr("[linalg::inv] Arrays must have >= 2 dimensions.");
     if (mlx.mlx_array_dim(a, @intCast(nd - 1)) != mlx.mlx_array_dim(a, @intCast(nd - 2))) {
@@ -403,9 +403,9 @@ fn choleskyInvTyped(comptime T: type, a: mlx_array, upper: bool, s: mlx_stream) 
 }
 
 pub fn mlx_linalg_cholesky_inv(res: *mlx_array, a: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int {
-    if (!checkCpuStream("[linalg::cholesky_inv]", s)) return -1;
+    if (!checkCpuStream("[linalg::cholesky_inv]", s)) return mlx.failOp("mlx_linalg_cholesky_inv", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloat("[linalg::cholesky_inv]", dt)) return -1;
+    if (!checkFloat("[linalg::cholesky_inv]", dt)) return mlx.failOp("mlx_linalg_cholesky_inv", "invalid argument", &.{a});
     const nd = mlx.mlx_array_ndim(a);
     if (nd < 2) return mlx.failErr("[linalg::cholesky_inv] Arrays must have >= 2 dimensions.");
     if (mlx.mlx_array_dim(a, @intCast(nd - 1)) != mlx.mlx_array_dim(a, @intCast(nd - 2))) {
@@ -518,9 +518,9 @@ fn qrTyped(comptime T: type, a: mlx_array, s: mlx_stream) !struct { q: mlx_array
 }
 
 pub fn mlx_linalg_qr(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!checkCpuStream("[linalg::qr]", s)) return -1;
+    if (!checkCpuStream("[linalg::qr]", s)) return mlx.failOp("mlx_linalg_qr", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloat("[linalg::qr]", dt)) return -1;
+    if (!checkFloat("[linalg::qr]", dt)) return mlx.failOp("mlx_linalg_qr", "invalid argument", &.{a});
     if (mlx.mlx_array_ndim(a) < 2) return mlx.failErr("[linalg::qr] Arrays must have >= 2 dimensions.");
     const out = (if (dt == .float32) qrTyped(f32, a, s) else qrTyped(f64, a, s)) catch
         return mlx.failErr("[QRF::eval_cpu] QR decomposition failed.");
@@ -669,9 +669,9 @@ fn luTyped(comptime T: type, a: mlx_array, s: mlx_stream) !struct { p: mlx_array
 }
 
 pub fn mlx_linalg_lu_factor(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!checkCpuStream("[linalg::lu_factor]", s)) return -1;
+    if (!checkCpuStream("[linalg::lu_factor]", s)) return mlx.failOp("mlx_linalg_lu_factor", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloat("[linalg::lu_factor]", dt)) return -1;
+    if (!checkFloat("[linalg::lu_factor]", dt)) return mlx.failOp("mlx_linalg_lu_factor", "invalid argument", &.{a});
     if (mlx.mlx_array_ndim(a) < 2) return mlx.failErr("[linalg::lu_factor] Arrays must have >= 2 dimensions.");
     const out = (if (dt == .float32) luFactorTyped(f32, a, s) else luFactorTyped(f64, a, s)) catch
         return mlx.failErr("[LUF::eval_cpu] LU factorization failed.");
@@ -683,9 +683,9 @@ pub fn mlx_linalg_lu_factor(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, 
 }
 
 pub fn mlx_linalg_lu(res: *mlx_vector_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!checkCpuStream("[linalg::lu]", s)) return -1;
+    if (!checkCpuStream("[linalg::lu]", s)) return mlx.failOp("mlx_linalg_lu", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloat("[linalg::lu]", dt)) return -1;
+    if (!checkFloat("[linalg::lu]", dt)) return mlx.failOp("mlx_linalg_lu", "invalid argument", &.{a});
     if (mlx.mlx_array_ndim(a) < 2) return mlx.failErr("[linalg::lu] Arrays must have >= 2 dimensions.");
     const out = (if (dt == .float32) luTyped(f32, a, s) else luTyped(f64, a, s)) catch
         return mlx.failErr("[linalg::lu] LU decomposition failed.");
@@ -814,9 +814,9 @@ fn svdTyped(comptime T: type, a: mlx_array, compute_uv: bool, s: mlx_stream) !st
 }
 
 pub fn mlx_linalg_svd(res: *mlx_vector_array, a: mlx_array, compute_uv: bool, s: mlx_stream) callconv(.c) c_int {
-    if (!checkCpuStream("[linalg::svd]", s)) return -1;
+    if (!checkCpuStream("[linalg::svd]", s)) return mlx.failOp("mlx_linalg_svd", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloatOrComplex("[linalg::svd]", dt)) return -1;
+    if (!checkFloatOrComplex("[linalg::svd]", dt)) return mlx.failOp("mlx_linalg_svd", "invalid argument", &.{a});
     if (mlx.mlx_array_ndim(a) < 2) return mlx.failErr("[linalg::svd] Input array must have >= 2 dimensions.");
     const out = (switch (dt) {
         .float32 => svdTyped(f32, a, compute_uv, s),
@@ -941,7 +941,7 @@ fn validateEig(comptime prefix: []const u8, a: mlx_array, s: mlx_stream) bool {
 }
 
 pub fn mlx_linalg_eigvalsh(res: *mlx_array, a: mlx_array, UPLO: ?[*:0]const u8, s: mlx_stream) callconv(.c) c_int {
-    if (!validateEig("[linalg::eigvalsh]", a, s)) return -1;
+    if (!validateEig("[linalg::eigvalsh]", a, s)) return mlx.failOp("mlx_linalg_eigvalsh", "invalid argument", &.{a});
     const uplo_c: u8 = if (UPLO) |u| (if (u[0] != 0) u[0] else 'L') else 'L';
     const dt = mlx.mlx_array_dtype(a);
     const out = (switch (dt) {
@@ -956,7 +956,7 @@ pub fn mlx_linalg_eigvalsh(res: *mlx_array, a: mlx_array, UPLO: ?[*:0]const u8, 
 }
 
 pub fn mlx_linalg_eigh(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, UPLO: ?[*:0]const u8, s: mlx_stream) callconv(.c) c_int {
-    if (!validateEig("[linalg::eigh]", a, s)) return -1;
+    if (!validateEig("[linalg::eigh]", a, s)) return mlx.failOp("mlx_linalg_eigh", "invalid argument", &.{a});
     const uplo_c: u8 = if (UPLO) |u| (if (u[0] != 0) u[0] else 'L') else 'L';
     const dt = mlx.mlx_array_dtype(a);
     const out = (switch (dt) {
@@ -1079,7 +1079,7 @@ fn eigTyped(comptime T: type, a: mlx_array, compute_vecs: bool, s: mlx_stream) !
 }
 
 pub fn mlx_linalg_eigvals(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!validateEig("[linalg::eigvals]", a, s)) return -1;
+    if (!validateEig("[linalg::eigvals]", a, s)) return mlx.failOp("mlx_linalg_eigvals", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
     const out = (switch (dt) {
         .float32 => eigTyped(f32, a, false, s),
@@ -1093,7 +1093,7 @@ pub fn mlx_linalg_eigvals(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv
 }
 
 pub fn mlx_linalg_eig(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!validateEig("[linalg::eig]", a, s)) return -1;
+    if (!validateEig("[linalg::eig]", a, s)) return mlx.failOp("mlx_linalg_eig", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
     const out = (switch (dt) {
         .float32 => eigTyped(f32, a, true, s),
@@ -1184,9 +1184,9 @@ fn pinvTyped(comptime T: type, a: mlx_array, s: mlx_stream) !mlx_array {
 }
 
 pub fn mlx_linalg_pinv(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!checkCpuStream("[linalg::pinv]", s)) return -1;
+    if (!checkCpuStream("[linalg::pinv]", s)) return mlx.failOp("mlx_linalg_pinv", "invalid argument", &.{a});
     const dt = mlx.mlx_array_dtype(a);
-    if (!checkFloat("[linalg::pinv]", dt)) return -1;
+    if (!checkFloat("[linalg::pinv]", dt)) return mlx.failOp("mlx_linalg_pinv", "invalid argument", &.{a});
     if (mlx.mlx_array_ndim(a) < 2) return mlx.failErr("[linalg::pinv] Arrays must have >= 2 dimensions.");
     const out = (if (dt == .float32) pinvTyped(f32, a, s) else pinvTyped(f64, a, s)) catch
         return mlx.failErr("[linalg::pinv] failed.");
@@ -1325,7 +1325,7 @@ fn solveTriangularTyped(comptime T: type, a: mlx_array, b: mlx_array, upper: boo
 }
 
 pub fn mlx_linalg_solve_triangular(res: *mlx_array, a: mlx_array, b: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int {
-    const dt = validateSolve("[linalg::solve_triangular]", a, b, s) orelse return -1;
+    const dt = validateSolve("[linalg::solve_triangular]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve_triangular", "invalid argument", &.{ a, b });
     const out = (if (dt == .float32) solveTriangularTyped(f32, a, b, upper, s) else solveTriangularTyped(f64, a, b, upper, s)) catch
         return mlx.failErr("[linalg::solve_triangular] failed.");
     _ = mlx.mlx_array_set(res, out);
@@ -1407,7 +1407,7 @@ fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_
 }
 
 pub fn mlx_linalg_solve(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const dt = validateSolve("[linalg::solve]", a, b, s) orelse return -1;
+    const dt = validateSolve("[linalg::solve]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve", "invalid argument", &.{ a, b });
     const out = (if (dt == .float32) solveTyped(f32, a, b, s) else solveTyped(f64, a, b, s)) catch
         return mlx.failErr("[linalg::solve] failed.");
     _ = mlx.mlx_array_set(res, out);
@@ -1771,11 +1771,11 @@ fn detSmallDevice(a: mlx_array, s: mlx_stream) !mlx_array {
 }
 
 pub fn mlx_linalg_slogdet(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!validateDet("[linalg::slogdet]", a, s)) return -1;
+    if (!validateDet("[linalg::slogdet]", a, s)) return mlx.failOp("mlx_linalg_slogdet", "invalid argument", &.{a});
     const dt = atLeastFloat(mlx.mlx_array_dtype(a));
     var input = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(input);
-    if (mlx.mlx_astype(&input, a, dt, s) != 0) return -1;
+    if (mlx.mlx_astype(&input, a, dt, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
 
     const nd = mlx.mlx_array_ndim(input);
     const n = mlx.mlx_array_dim(input, @intCast(nd - 1));
@@ -1784,12 +1784,12 @@ pub fn mlx_linalg_slogdet(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s:
         defer _ = mlx.mlx_array_free(raw);
         var abs_raw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(abs_raw);
-        if (mlx.mlx_abs(&abs_raw, raw, s) != 0) return -1;
-        if (mlx.mlx_sign(res_0, raw, s) != 0) return -1;
-        if (mlx.mlx_log(res_1, abs_raw, s) != 0) return -1;
+        if (mlx.mlx_abs(&abs_raw, raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
+        if (mlx.mlx_sign(res_0, raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
+        if (mlx.mlx_log(res_1, abs_raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
         return 0;
     }
-    if (!checkFloat("[linalg::lu_factor]", dt)) return -1;
+    if (!checkFloat("[linalg::lu_factor]", dt)) return mlx.failOp("mlx_linalg_slogdet", "invalid argument", &.{a});
     const out = (if (dt == .float32) slogdetTyped(f32, input, s) else slogdetTyped(f64, input, s)) catch
         return mlx.failErr("[linalg::slogdet] failed.");
     _ = mlx.mlx_array_set(res_0, out.sign);
@@ -1800,11 +1800,11 @@ pub fn mlx_linalg_slogdet(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s:
 }
 
 pub fn mlx_linalg_det(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    if (!validateDet("[linalg::det]", a, s)) return -1;
+    if (!validateDet("[linalg::det]", a, s)) return mlx.failOp("mlx_linalg_det", "invalid argument", &.{a});
     const dt = atLeastFloat(mlx.mlx_array_dtype(a));
     var input = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(input);
-    if (mlx.mlx_astype(&input, a, dt, s) != 0) return -1;
+    if (mlx.mlx_astype(&input, a, dt, s) != 0) return mlx.failOpInner("mlx_linalg_det", &.{a});
 
     const nd = mlx.mlx_array_ndim(input);
     const n: usize = @intCast(mlx.mlx_array_dim(input, @intCast(nd - 1)));
@@ -1839,7 +1839,7 @@ pub fn mlx_linalg_det(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c)
         return 0;
     }
 
-    if (!checkFloat("[linalg::lu_factor]", dt)) return -1;
+    if (!checkFloat("[linalg::lu_factor]", dt)) return mlx.failOp("mlx_linalg_det", "invalid argument", &.{a});
     const alloc = std.heap.c_allocator;
     const out = (if (dt == .float32) blk: {
         const sl = slogdetTyped(f32, input, s) catch break :blk error.Fail;
@@ -1884,7 +1884,7 @@ fn l2Norm(res: *mlx_array, a: mlx_array, axes: []const c_int, keepdims: bool, s:
     var x_owned = false;
     if (!isInexact(dt)) {
         x = mlx.mlx_array_new();
-        if (mlx.mlx_astype(&x, a, atLeastFloat(dt), s) != 0) return -1;
+        if (mlx.mlx_astype(&x, a, atLeastFloat(dt), s) != 0) return mlx.failOpInner("l2Norm", &.{a});
         x_owned = true;
     }
     defer if (x_owned) {
@@ -1892,10 +1892,10 @@ fn l2Norm(res: *mlx_array, a: mlx_array, axes: []const c_int, keepdims: bool, s:
     };
     var sq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sq);
-    if (mlx.mlx_square(&sq, x, s) != 0) return -1;
+    if (mlx.mlx_square(&sq, x, s) != 0) return mlx.failOpInner("l2Norm", &.{a});
     var sm = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sm);
-    if (mlx.mlx_sum_axes(&sm, sq, axes.ptr, axes.len, keepdims, s) != 0) return -1;
+    if (mlx.mlx_sum_axes(&sm, sq, axes.ptr, axes.len, keepdims, s) != 0) return mlx.failOpInner("l2Norm", &.{a});
     return mlx.mlx_sqrt(res, sm, s);
 }
 
@@ -1915,7 +1915,7 @@ fn vectorNorm(res: *mlx_array, a: mlx_array, ord: f64, axes: []const c_int, keep
     var x_owned = false;
     if (!isInexact(orig_dt)) {
         x = mlx.mlx_array_new();
-        if (mlx.mlx_astype(&x, a, dt, s) != 0) return -1;
+        if (mlx.mlx_astype(&x, a, dt, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
         x_owned = true;
     }
     defer if (x_owned) {
@@ -1923,26 +1923,26 @@ fn vectorNorm(res: *mlx_array, a: mlx_array, ord: f64, axes: []const c_int, keep
     };
 
     if (ord == 0.0) {
-        const zero = scalarOfDType(0.0, mlx.mlx_array_dtype(x), s) catch return -1;
+        const zero = scalarOfDType(0.0, mlx.mlx_array_dtype(x), s) catch |err_val| return mlx.failOpErr("vectorNorm", err_val, &.{a});
         defer _ = mlx.mlx_array_free(zero);
         var neq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(neq);
-        if (mlx.mlx_not_equal(&neq, x, zero, s) != 0) return -1;
+        if (mlx.mlx_not_equal(&neq, x, zero, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
         var sm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sm);
-        if (mlx.mlx_sum_axes(&sm, neq, axes.ptr, axes.len, keepdims, s) != 0) return -1;
+        if (mlx.mlx_sum_axes(&sm, neq, axes.ptr, axes.len, keepdims, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
         return mlx.mlx_astype(res, sm, dt, s);
     } else if (ord == 1.0) {
         var ab = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ab);
-        if (mlx.mlx_abs(&ab, x, s) != 0) return -1;
+        if (mlx.mlx_abs(&ab, x, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
         return mlx.mlx_sum_axes(res, ab, axes.ptr, axes.len, keepdims, s);
     } else if (ord == 2.0) {
         return l2Norm(res, x, axes, keepdims, s);
     } else if (std.math.isPositiveInf(ord)) {
         var ab = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ab);
-        if (mlx.mlx_abs(&ab, x, s) != 0) return -1;
+        if (mlx.mlx_abs(&ab, x, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
         if (mlx.mlx_array_size(a) == 0) {
             return mlx.mlx_sum_axes(res, ab, axes.ptr, axes.len, keepdims, s);
         }
@@ -1950,21 +1950,21 @@ fn vectorNorm(res: *mlx_array, a: mlx_array, ord: f64, axes: []const c_int, keep
     } else if (std.math.isNegativeInf(ord)) {
         var ab = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ab);
-        if (mlx.mlx_abs(&ab, x, s) != 0) return -1;
+        if (mlx.mlx_abs(&ab, x, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
         return mlx.mlx_min_axes(res, ab, axes.ptr, axes.len, keepdims, s);
     } else {
         var ab = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ab);
-        if (mlx.mlx_abs(&ab, x, s) != 0) return -1;
-        const p_ord = scalarOfDType(ord, dt, s) catch return -1;
+        if (mlx.mlx_abs(&ab, x, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
+        const p_ord = scalarOfDType(ord, dt, s) catch |err_val| return mlx.failOpErr("vectorNorm", err_val, &.{a});
         defer _ = mlx.mlx_array_free(p_ord);
         var pw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(pw);
-        if (mlx.mlx_power(&pw, ab, p_ord, s) != 0) return -1;
+        if (mlx.mlx_power(&pw, ab, p_ord, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
         var sm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sm);
-        if (mlx.mlx_sum_axes(&sm, pw, axes.ptr, axes.len, keepdims, s) != 0) return -1;
-        const inv_ord = scalarOfDType(1.0 / ord, dt, s) catch return -1;
+        if (mlx.mlx_sum_axes(&sm, pw, axes.ptr, axes.len, keepdims, s) != 0) return mlx.failOpInner("vectorNorm", &.{a});
+        const inv_ord = scalarOfDType(1.0 / ord, dt, s) catch |err_val| return mlx.failOpErr("vectorNorm", err_val, &.{a});
         defer _ = mlx.mlx_array_free(inv_ord);
         return mlx.mlx_power(res, sm, inv_ord, s);
     }
@@ -1981,32 +1981,32 @@ fn matrixNormOrd(res: *mlx_array, a: mlx_array, ord: f64, axes: [2]c_int, keepdi
         if (!keepdims and col_axis > row_axis and col_axis > 0) col_axis -= 1;
         var ab = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ab);
-        if (mlx.mlx_abs(&ab, a, s) != 0) return -1;
+        if (mlx.mlx_abs(&ab, a, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         var sm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sm);
-        if (mlx.mlx_sum_axis(&sm, ab, row_axis, keepdims, s) != 0) return -1;
+        if (mlx.mlx_sum_axis(&sm, ab, row_axis, keepdims, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         var red = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(red);
         if (ord == -1.0) {
-            if (mlx.mlx_min_axis(&red, sm, col_axis, keepdims, s) != 0) return -1;
+            if (mlx.mlx_min_axis(&red, sm, col_axis, keepdims, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         } else {
-            if (mlx.mlx_max_axis(&red, sm, col_axis, keepdims, s) != 0) return -1;
+            if (mlx.mlx_max_axis(&red, sm, col_axis, keepdims, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         }
         return mlx.mlx_astype(res, red, dt, s);
     } else if (std.math.isPositiveInf(ord) or std.math.isNegativeInf(ord)) {
         if (!keepdims and row_axis > col_axis and row_axis > 0) row_axis -= 1;
         var ab = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ab);
-        if (mlx.mlx_abs(&ab, a, s) != 0) return -1;
+        if (mlx.mlx_abs(&ab, a, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         var sm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sm);
-        if (mlx.mlx_sum_axis(&sm, ab, col_axis, keepdims, s) != 0) return -1;
+        if (mlx.mlx_sum_axis(&sm, ab, col_axis, keepdims, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         var red = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(red);
         if (std.math.isPositiveInf(ord)) {
-            if (mlx.mlx_max_axis(&red, sm, row_axis, keepdims, s) != 0) return -1;
+            if (mlx.mlx_max_axis(&red, sm, row_axis, keepdims, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         } else {
-            if (mlx.mlx_min_axis(&red, sm, row_axis, keepdims, s) != 0) return -1;
+            if (mlx.mlx_min_axis(&red, sm, row_axis, keepdims, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         }
         return mlx.mlx_astype(res, red, dt, s);
     } else if (ord == 2.0 or ord == -2.0) {
@@ -2015,30 +2015,30 @@ fn matrixNormOrd(res: *mlx_array, a: mlx_array, ord: f64, axes: [2]c_int, keepdi
         var a_mat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(a_mat);
         if (row_axis > col_axis) {
-            if (mlx.mlx_moveaxis(&t1, a, row_axis, -1, s) != 0) return -1;
-            if (mlx.mlx_moveaxis(&a_mat, t1, col_axis, -1, s) != 0) return -1;
+            if (mlx.mlx_moveaxis(&t1, a, row_axis, -1, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
+            if (mlx.mlx_moveaxis(&a_mat, t1, col_axis, -1, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         } else {
-            if (mlx.mlx_moveaxis(&t1, a, col_axis, -1, s) != 0) return -1;
-            if (mlx.mlx_moveaxis(&a_mat, t1, row_axis, -2, s) != 0) return -1;
+            if (mlx.mlx_moveaxis(&t1, a, col_axis, -1, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
+            if (mlx.mlx_moveaxis(&a_mat, t1, row_axis, -2, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         }
         var svd_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(svd_vec);
-        if (mlx_linalg_svd(&svd_vec, a_mat, false, s) != 0) return -1;
+        if (mlx_linalg_svd(&svd_vec, a_mat, false, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         var sv = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sv);
-        if (mlx.mlx_vector_array_get(&sv, svd_vec, 0) != 0) return -1;
+        if (mlx.mlx_vector_array_get(&sv, svd_vec, 0) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         var red = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(red);
         if (ord == 2.0) {
-            if (mlx.mlx_max_axis(&red, sv, -1, false, s) != 0) return -1;
+            if (mlx.mlx_max_axis(&red, sv, -1, false, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         } else {
-            if (mlx.mlx_min_axis(&red, sv, -1, false, s) != 0) return -1;
+            if (mlx.mlx_min_axis(&red, sv, -1, false, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
         }
         if (keepdims) {
             const sorted = if (row_axis < col_axis) [2]c_int{ row_axis, col_axis } else [2]c_int{ col_axis, row_axis };
             var expd = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(expd);
-            if (mlx.mlx_expand_dims_axes(&expd, red, &sorted, 2, s) != 0) return -1;
+            if (mlx.mlx_expand_dims_axes(&expd, red, &sorted, 2, s) != 0) return mlx.failOpInner("matrixNormOrd", &.{a});
             return mlx.mlx_astype(res, expd, dt, s);
         }
         return mlx.mlx_astype(res, red, dt, s);
@@ -2058,11 +2058,11 @@ pub fn mlx_linalg_norm_l2(
     if (axis == null) {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
-        if (mlx.mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+        if (mlx.mlx_flatten(&flat, a, 0, -1, s) != 0) return mlx.failOpInner("mlx_linalg_norm_l2", &.{a});
         const ax0 = [_]c_int{0};
         var out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(out);
-        if (l2Norm(&out, flat, &ax0, keepdims, s) != 0) return -1;
+        if (l2Norm(&out, flat, &ax0, keepdims, s) != 0) return mlx.failOpInner("mlx_linalg_norm_l2", &.{a});
         if (keepdims) {
             const nd = mlx.mlx_array_ndim(a);
             var ones: [MAX_DIMS]c_int = @splat(1);
@@ -2134,21 +2134,21 @@ pub fn mlx_linalg_norm_matrix(
         var a_mat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(a_mat);
         if (row_axis > col_axis) {
-            if (mlx.mlx_moveaxis(&t1, a, row_axis, -1, s) != 0) return -1;
-            if (mlx.mlx_moveaxis(&a_mat, t1, col_axis, -1, s) != 0) return -1;
+            if (mlx.mlx_moveaxis(&t1, a, row_axis, -1, s) != 0) return mlx.failOpInner("mlx_linalg_norm_matrix", &.{a});
+            if (mlx.mlx_moveaxis(&a_mat, t1, col_axis, -1, s) != 0) return mlx.failOpInner("mlx_linalg_norm_matrix", &.{a});
         } else {
-            if (mlx.mlx_moveaxis(&t1, a, col_axis, -1, s) != 0) return -1;
-            if (mlx.mlx_moveaxis(&a_mat, t1, row_axis, -2, s) != 0) return -1;
+            if (mlx.mlx_moveaxis(&t1, a, col_axis, -1, s) != 0) return mlx.failOpInner("mlx_linalg_norm_matrix", &.{a});
+            if (mlx.mlx_moveaxis(&a_mat, t1, row_axis, -2, s) != 0) return mlx.failOpInner("mlx_linalg_norm_matrix", &.{a});
         }
         var svd_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(svd_vec);
-        if (mlx_linalg_svd(&svd_vec, a_mat, false, s) != 0) return -1;
+        if (mlx_linalg_svd(&svd_vec, a_mat, false, s) != 0) return mlx.failOpInner("mlx_linalg_norm_matrix", &.{a});
         var sv = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sv);
-        if (mlx.mlx_vector_array_get(&sv, svd_vec, 0) != 0) return -1;
+        if (mlx.mlx_vector_array_get(&sv, svd_vec, 0) != 0) return mlx.failOpInner("mlx_linalg_norm_matrix", &.{a});
         var sm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sm);
-        if (mlx.mlx_sum_axis(&sm, sv, -1, false, s) != 0) return -1;
+        if (mlx.mlx_sum_axis(&sm, sv, -1, false, s) != 0) return mlx.failOpInner("mlx_linalg_norm_matrix", &.{a});
         if (keepdims) {
             const sorted = if (row_axis < col_axis) [2]c_int{ row_axis, col_axis } else [2]c_int{ col_axis, row_axis };
             return mlx.mlx_expand_dims_axes(res, sm, &sorted, 2, s);
@@ -2193,25 +2193,25 @@ pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int
     defer _ = mlx.mlx_array_free(a_cast);
     var b_cast = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b_cast);
-    if (mlx.mlx_astype(&a_cast, a, out_type, s) != 0) return -1;
-    if (mlx.mlx_astype(&b_cast, b, out_type, s) != 0) return -1;
+    if (mlx.mlx_astype(&a_cast, a, out_type, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+    if (mlx.mlx_astype(&b_cast, b, out_type, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
 
     out_shape[out_ax] = if (a_2d) 2 else 3;
     var a_bc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a_bc);
-    if (mlx.mlx_broadcast_to(&a_bc, a_cast, &out_shape, out_nd, s) != 0) return -1;
+    if (mlx.mlx_broadcast_to(&a_bc, a_cast, &out_shape, out_nd, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
 
     out_shape[out_ax] = if (b_2d) 2 else 3;
     var b_bc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b_bc);
-    if (mlx.mlx_broadcast_to(&b_bc, b_cast, &out_shape, out_nd, s) != 0) return -1;
+    if (mlx.mlx_broadcast_to(&b_bc, b_cast, &out_shape, out_nd, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
 
     var a_sp = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(a_sp);
     var b_sp = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(b_sp);
-    if (mlx.mlx_split(&a_sp, a_bc, if (a_2d) 2 else 3, out_ax_i, s) != 0) return -1;
-    if (mlx.mlx_split(&b_sp, b_bc, if (b_2d) 2 else 3, out_ax_i, s) != 0) return -1;
+    if (mlx.mlx_split(&a_sp, a_bc, if (a_2d) 2 else 3, out_ax_i, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+    if (mlx.mlx_split(&b_sp, b_bc, if (b_2d) 2 else 3, out_ax_i, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
 
     var a0 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a0);
@@ -2225,10 +2225,10 @@ pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int
     defer _ = mlx.mlx_array_free(b1);
     var b2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b2);
-    if (mlx.mlx_vector_array_get(&a0, a_sp, 0) != 0 or mlx.mlx_vector_array_get(&a1, a_sp, 1) != 0) return -1;
-    if (!a_2d and mlx.mlx_vector_array_get(&a2, a_sp, 2) != 0) return -1;
-    if (mlx.mlx_vector_array_get(&b0, b_sp, 0) != 0 or mlx.mlx_vector_array_get(&b1, b_sp, 1) != 0) return -1;
-    if (!b_2d and mlx.mlx_vector_array_get(&b2, b_sp, 2) != 0) return -1;
+    if (mlx.mlx_vector_array_get(&a0, a_sp, 0) != 0 or mlx.mlx_vector_array_get(&a1, a_sp, 1) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+    if (!a_2d and mlx.mlx_vector_array_get(&a2, a_sp, 2) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+    if (mlx.mlx_vector_array_get(&b0, b_sp, 0) != 0 or mlx.mlx_vector_array_get(&b1, b_sp, 1) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+    if (!b_2d and mlx.mlx_vector_array_get(&b2, b_sp, 2) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
 
     var c0 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(c0);
@@ -2238,42 +2238,42 @@ pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int
     defer _ = mlx.mlx_array_free(c2);
 
     if (a_2d and b_2d) {
-        if (mlx.mlx_zeros_like(&c0, a0, s) != 0) return -1;
-        if (mlx.mlx_array_set(&c1, c0) != 0) return -1;
+        if (mlx.mlx_zeros_like(&c0, a0, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+        if (mlx.mlx_array_set(&c1, c0) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
     } else if (b_2d) {
         var tmp = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(tmp);
-        if (mlx.mlx_multiply(&tmp, a2, b1, s) != 0) return -1;
-        if (mlx.mlx_negative(&c0, tmp, s) != 0) return -1;
-        if (mlx.mlx_multiply(&c1, a2, b0, s) != 0) return -1;
+        if (mlx.mlx_multiply(&tmp, a2, b1, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+        if (mlx.mlx_negative(&c0, tmp, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+        if (mlx.mlx_multiply(&c1, a2, b0, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
     } else if (a_2d) {
         var tmp = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(tmp);
-        if (mlx.mlx_multiply(&c0, a1, b2, s) != 0) return -1;
-        if (mlx.mlx_multiply(&tmp, a0, b2, s) != 0) return -1;
-        if (mlx.mlx_negative(&c1, tmp, s) != 0) return -1;
+        if (mlx.mlx_multiply(&c0, a1, b2, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+        if (mlx.mlx_multiply(&tmp, a0, b2, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
+        if (mlx.mlx_negative(&c1, tmp, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
     } else {
         var p0 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(p0);
         var p1 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(p1);
-        if (mlx.mlx_multiply(&p0, a1, b2, s) != 0 or mlx.mlx_multiply(&p1, a2, b1, s) != 0 or mlx.mlx_subtract(&c0, p0, p1, s) != 0) return -1;
+        if (mlx.mlx_multiply(&p0, a1, b2, s) != 0 or mlx.mlx_multiply(&p1, a2, b1, s) != 0 or mlx.mlx_subtract(&c0, p0, p1, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
         var p2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(p2);
         var p3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(p3);
-        if (mlx.mlx_multiply(&p2, a2, b0, s) != 0 or mlx.mlx_multiply(&p3, a0, b2, s) != 0 or mlx.mlx_subtract(&c1, p2, p3, s) != 0) return -1;
+        if (mlx.mlx_multiply(&p2, a2, b0, s) != 0 or mlx.mlx_multiply(&p3, a0, b2, s) != 0 or mlx.mlx_subtract(&c1, p2, p3, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
     }
     {
         var p4 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(p4);
         var p5 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(p5);
-        if (mlx.mlx_multiply(&p4, a0, b1, s) != 0 or mlx.mlx_multiply(&p5, a1, b0, s) != 0 or mlx.mlx_subtract(&c2, p4, p5, s) != 0) return -1;
+        if (mlx.mlx_multiply(&p4, a0, b1, s) != 0 or mlx.mlx_multiply(&p5, a1, b0, s) != 0 or mlx.mlx_subtract(&c2, p4, p5, s) != 0) return mlx.failOpInner("mlx_linalg_cross", &.{ a, b });
     }
     const outs = [_]mlx_array{ c0, c1, c2 };
     const vec = mlx.mlx_vector_array_new_data(&outs, 3);
-    if (vec.ctx == null) return -1;
+    if (vec.ctx == null) return mlx.failOp("mlx_linalg_cross", "invalid argument", &.{ a, b });
     defer _ = mlx.mlx_vector_array_free(vec);
     return mlx.mlx_concatenate_axis(res, vec, out_ax_i, s);
 }

@@ -41,6 +41,9 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "ArrayBox" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "LogicalBox" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "appendArrSummary" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "failDeviceBox" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "requireViewableBacking" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "rawBoxFromArr" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "deviceBoxFromArr" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "logicalBoxFromArr" },

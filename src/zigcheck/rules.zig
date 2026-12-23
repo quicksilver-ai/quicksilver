@@ -472,6 +472,7 @@ const Walker = struct {
     has_no_method_on_call_result_rule: bool = false,
     has_no_raw_mul_in_len_guard_rule: bool = false,
     has_no_literal_launch_size_rule: bool = false,
+    has_no_unrecorded_neg_one_return_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -484,7 +485,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -2065,6 +2066,257 @@ const Walker = struct {
 
             var cctx: Ctx = .{
                 .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalNoUnrecordedNegOneReturnRules(self: *Walker) !void {
+        if (!self.has_no_unrecorded_neg_one_return_rule) return;
+
+        const is_mlx_zig = std.mem.endsWith(u8, self.rel_path, "mlx_compat/mlx.zig");
+        const is_api_zig = std.mem.endsWith(u8, self.rel_path, "mlx_compat/api.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/array_format.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/dtype_rules.zig") or
+            // Bodies of exports that `mlx.zig` forwards to; callers still enter through api.zig.
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/linalg.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/ops_compositions.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/random_ext.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/stock_fft.zig");
+        const in_mlx_compat = std.mem.startsWith(u8, self.rel_path, "src/mlx_compat/");
+
+        // Collect all `c_int`-returning functions declared in `mlx.zig` by AST return type
+        // (zero name-prefix heuristic; excludes `*_free`/`*_free_c` destructors and `fail*` helpers).
+        var cint_fns: std.StringHashMapUnmanaged(void) = .empty;
+        if (is_mlx_zig) {
+            const CollectCtx = struct {
+                tree: *const Ast,
+                scratch: std.mem.Allocator,
+                map: *std.StringHashMapUnmanaged(void),
+            };
+            const CollectHooks = struct {
+                pub fn enter(c: *CollectCtx, node: Ast.Node.Index) !bool {
+                    if (c.tree.nodeTag(node) != .fn_decl) return true;
+                    var pbuf: [1]Ast.Node.Index = undefined;
+                    const proto = c.tree.fullFnProto(&pbuf, node) orelse return true;
+                    const name_tok = proto.name_token orelse return true;
+                    const name = c.tree.tokenSlice(name_tok);
+                    const ret_node = proto.ast.return_type.unwrap() orelse return true;
+                    if (c.tree.nodeTag(ret_node) != .identifier) return true;
+                    if (!std.mem.eql(u8, c.tree.tokenSlice(c.tree.nodeMainToken(ret_node)), "c_int")) return true;
+                    if (std.mem.endsWith(u8, name, "_free") or
+                        std.mem.endsWith(u8, name, "_free_c") or
+                        std.mem.startsWith(u8, name, "fail")) return true;
+                    try c.map.put(c.scratch, name, {});
+                    return true;
+                }
+            };
+            var collect_ctx: CollectCtx = .{
+                .tree = self.tree,
+                .scratch = self.scratch,
+                .map = &cint_fns,
+            };
+            try ast.walk(self.scratch, self.tree, &collect_ctx, CollectHooks);
+        }
+
+        for (self.rows, 0..) |row, ri| {
+            switch (row.rule) {
+                .no_unrecorded_neg_one_return => {},
+                else => continue,
+            }
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                is_mlx_zig: bool,
+                is_api_zig: bool,
+                in_mlx_compat: bool,
+                cint_fns: *const std.StringHashMapUnmanaged(void),
+                row_i: usize,
+                include_tests: bool,
+
+                fn isAllowedCommitDecl(decl: []const u8) bool {
+                    return std.mem.eql(u8, decl, "finalizeErrFrame") or
+                        std.mem.eql(u8, decl, "latchErrorForTest") or
+                        std.mem.eql(u8, decl, "check");
+                }
+
+                fn isNegOneExpr(tree: *const Ast, start: Ast.Node.Index) bool {
+                    var cur = start;
+                    while (true) {
+                        switch (tree.nodeTag(cur)) {
+                            .grouped_expression => cur = tree.nodeData(cur).node_and_token[0],
+                            .@"comptime", .@"nosuspend" => cur = tree.nodeData(cur).node,
+                            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                                var bbuf: [2]Ast.Node.Index = undefined;
+                                const params = tree.builtinCallParams(&bbuf, cur) orelse return false;
+                                const bname = tree.tokenSlice(tree.nodeMainToken(cur));
+                                if (std.mem.eql(u8, bname, "@as") and params.len == 2) {
+                                    cur = params[1];
+                                } else if ((std.mem.eql(u8, bname, "@intCast") or std.mem.eql(u8, bname, "@truncate")) and params.len == 1) {
+                                    cur = params[0];
+                                } else {
+                                    return false;
+                                }
+                            },
+                            .negation, .negation_wrap => {
+                                var inner = tree.nodeData(cur).node;
+                                while (true) {
+                                    switch (tree.nodeTag(inner)) {
+                                        .grouped_expression => inner = tree.nodeData(inner).node_and_token[0],
+                                        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                                            var bbuf2: [2]Ast.Node.Index = undefined;
+                                            const p2 = tree.builtinCallParams(&bbuf2, inner) orelse return false;
+                                            const bn2 = tree.tokenSlice(tree.nodeMainToken(inner));
+                                            if (std.mem.eql(u8, bn2, "@as") and p2.len == 2) {
+                                                inner = p2[1];
+                                            } else return false;
+                                        },
+                                        else => break,
+                                    }
+                                }
+                                if (tree.nodeTag(inner) != .number_literal) return false;
+                                const lit = tree.tokenSlice(tree.nodeMainToken(inner));
+                                const v = std.fmt.parseInt(u64, lit, 0) catch return false;
+                                return v == 1;
+                            },
+                            else => return false,
+                        }
+                    }
+                }
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tree.nodeTag(node)) {
+                        // Structural check 1b: direct @import of mlx.zig forbidden outside src/mlx_compat/api.zig.
+                        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                            if (ctx.is_api_zig) return true;
+                            const bname = tree.tokenSlice(main_tok);
+                            if (!std.mem.eql(u8, bname, "@import")) return true;
+                            var bbuf: [2]Ast.Node.Index = undefined;
+                            const params = tree.builtinCallParams(&bbuf, node) orelse return true;
+                            if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return true;
+                            const raw_lit = tree.tokenSlice(tree.nodeMainToken(params[0]));
+                            if (raw_lit.len < 2) return true;
+                            const path_str = raw_lit[1 .. raw_lit.len - 1];
+                            const forbidden_import = std.mem.endsWith(u8, path_str, "mlx_compat/mlx.zig") or
+                                (ctx.in_mlx_compat and std.mem.eql(u8, path_str, "mlx.zig"));
+                            if (forbidden_import) {
+                                const cur_decl = ctx.walker.tokDecl(main_tok);
+                                try ctx.walker.emitRowHitAtDecl(
+                                    ctx.row_i,
+                                    main_tok,
+                                    cur_decl,
+                                    "@import(mlx.zig)",
+                                    "direct @import of mlx.zig bypasses ErrFrame facade; import mlx_compat/api.zig (ME-1)",
+                                );
+                            }
+                        },
+                        // Structural check 2a: no unrecorded `return -1` in src/mlx_compat/.
+                        .@"return" => {
+                            if (!ctx.in_mlx_compat) return true;
+                            const expr = tree.nodeData(node).opt_node.unwrap() orelse return true;
+                            if (Ctx.isNegOneExpr(tree, expr)) {
+                                const cur_decl = ctx.walker.tokDecl(main_tok);
+                                try ctx.walker.emitRowHitAtDecl(
+                                    ctx.row_i,
+                                    main_tok,
+                                    cur_decl,
+                                    "return -1",
+                                    "unrecorded `return -1` forbidden; record op+error+shapes via failOp/failOpErr/failErr (ME-1)",
+                                );
+                            }
+                        },
+                        // Structural check 2c: no discarded `_ = f(...)` on fallible c_int fns in mlx.zig.
+                        .assign => {
+                            if (!ctx.is_mlx_zig) return true;
+                            const pair = tree.nodeData(node).node_and_node;
+                            const lhs = pair[0];
+                            if (tree.nodeTag(lhs) != .identifier) return true;
+                            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) return true;
+                            var rhs = pair[1];
+                            while (tree.nodeTag(rhs) == .grouped_expression) {
+                                rhs = tree.nodeData(rhs).node_and_token[0];
+                            }
+                            switch (tree.nodeTag(rhs)) {
+                                .call, .call_comma, .call_one, .call_one_comma => {
+                                    var cbuf: [1]Ast.Node.Index = undefined;
+                                    const full = tree.fullCall(&cbuf, rhs) orelse return true;
+                                    if (tree.nodeTag(full.ast.fn_expr) != .identifier) return true;
+                                    const callee_tok = tree.nodeMainToken(full.ast.fn_expr);
+                                    const callee_name = tree.tokenSlice(callee_tok);
+                                    if (ctx.cint_fns.contains(callee_name)) {
+                                        const cur_decl = ctx.walker.tokDecl(callee_tok);
+                                        try ctx.walker.emitRowHitAtDecl(
+                                            ctx.row_i,
+                                            callee_tok,
+                                            cur_decl,
+                                            callee_name,
+                                            "ignored c_int return code hides inner failure; check return value or recover via clearRecoveredError() (ME-1)",
+                                        );
+                                    }
+                                },
+                                else => {},
+                            }
+                        },
+                        // Structural check 1a & 2b: commitGlobalError confined to owners; no bare failErr(@errorName).
+                        .call, .call_comma, .call_one, .call_one_comma => {
+                            if (!ctx.in_mlx_compat) return true;
+                            var cbuf: [1]Ast.Node.Index = undefined;
+                            const full = tree.fullCall(&cbuf, node) orelse return true;
+                            const callee_tok = tree.lastToken(full.ast.fn_expr);
+                            if (tree.tokenTag(callee_tok) != .identifier) return true;
+                            const callee_name = tree.tokenSlice(callee_tok);
+                            if (std.mem.eql(u8, callee_name, "failErr") and full.ast.params.len == 1) {
+                                var arg = full.ast.params[0];
+                                while (tree.nodeTag(arg) == .grouped_expression) {
+                                    arg = tree.nodeData(arg).node_and_token[0];
+                                }
+                                switch (tree.nodeTag(arg)) {
+                                    .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                                        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), "@errorName")) {
+                                            const cur_decl = ctx.walker.tokDecl(callee_tok);
+                                            try ctx.walker.emitRowHitAtDecl(
+                                                ctx.row_i,
+                                                callee_tok,
+                                                cur_decl,
+                                                "failErr(@errorName)",
+                                                "bare failErr(@errorName(...)) omits op name and operand shapes; use failOpErr (ME-1)",
+                                            );
+                                        }
+                                    },
+                                    else => {},
+                                }
+                            } else if (ctx.is_mlx_zig and tree.nodeTag(full.ast.fn_expr) == .identifier and std.mem.eql(u8, callee_name, "commitGlobalError")) {
+                                const cur_decl = ctx.walker.tokDecl(callee_tok);
+                                if (!Ctx.isAllowedCommitDecl(cur_decl)) {
+                                    try ctx.walker.emitRowHitAtDecl(
+                                        ctx.row_i,
+                                        callee_tok,
+                                        cur_decl,
+                                        "commitGlobalError",
+                                        "direct commitGlobalError(...) outside finalizeErrFrame violates one-owner ErrFrame invariant (ME-1)",
+                                    );
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+            var cctx: Ctx = .{
+                .walker = self,
+                .is_mlx_zig = is_mlx_zig,
+                .is_api_zig = is_api_zig,
+                .in_mlx_compat = in_mlx_compat,
+                .cint_fns = &cint_fns,
                 .row_i = ri,
                 .include_tests = row.include_tests,
             };
@@ -4269,6 +4521,7 @@ pub fn checkBytes(
     var has_no_method_on_call_result_rule = false;
     var has_no_raw_mul_in_len_guard_rule = false;
     var has_no_literal_launch_size_rule = false;
+    var has_no_unrecorded_neg_one_return_rule = false;
     var has_ep1_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
@@ -4310,6 +4563,7 @@ pub fn checkBytes(
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
             .no_literal_launch_size => has_no_literal_launch_size_rule = true,
+            .no_unrecorded_neg_one_return => has_no_unrecorded_neg_one_return_rule = true,
             .require_twin_namespace => {},
             .error_path_coverage => has_ep1_rule = true,
         }
@@ -4341,6 +4595,7 @@ pub fn checkBytes(
         .has_no_method_on_call_result_rule = has_no_method_on_call_result_rule,
         .has_no_raw_mul_in_len_guard_rule = has_no_raw_mul_in_len_guard_rule,
         .has_no_literal_launch_size_rule = has_no_literal_launch_size_rule,
+        .has_no_unrecorded_neg_one_return_rule = has_no_unrecorded_neg_one_return_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -4364,6 +4619,7 @@ pub fn checkBytes(
         try walker.evalNoErrorDroppingHandlersRules(pm);
     }
     try walker.evalNoInlineAsmRules();
+    try walker.evalNoUnrecordedNegOneReturnRules();
     try walker.evalNoLiteralLaunchSizeRules();
     try walker.evalNoRawMulInLenGuardRules();
     try walker.evalNoMethodOnCallResultRules();
@@ -5245,6 +5501,54 @@ test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
             };
             defer walker.deinit();
             try walker.evalNoLiteralLaunchSizeRules();
+            try std.testing.expect(rep.findings.items.len >= 2);
+        }
+    }.runCheck, .{ &tree, &rows, &st });
+    try std.testing.expect(runs >= 3);
+}
+
+test "error-path: Walker.evalNoUnrecordedNegOneReturnRules" {
+    const qsgate = @import("qsgate");
+    const src_z: [:0]const u8 =
+        \\pub fn mlx_bad(x: anytype) c_int {
+        \\    _ = x catch return -1;
+        \\    return @as(c_int, -1);
+        \\}
+        \\
+    ;
+    const rows = [_]root.Row{.{
+        .id = "ME-1",
+        .added_by = "mlx-error-context-1231",
+        .scope = &.{"src/"},
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .no_unrecorded_neg_one_return,
+    }};
+    var tree = try Ast.parse(std.testing.allocator, src_z, .{ .mode = .zig });
+    defer tree.deinit(std.testing.allocator);
+    var st = try RunState.init(std.testing.allocator, &rows, &.{});
+    defer st.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, t: *const Ast, rs: []const root.Row, s: *RunState) !void {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var walker: Walker = .{
+                .allocator = a,
+                .scratch = scratch_arena.allocator(),
+                .rel_path = "src/mlx_compat/mlx.zig",
+                .tree = t,
+                .rows = rs,
+                .computed_allow = &.{},
+                .state = s,
+                .report = &rep,
+                .has_no_unrecorded_neg_one_return_rule = true,
+            };
+            defer walker.deinit();
+            try walker.evalNoUnrecordedNegOneReturnRules();
             try std.testing.expect(rep.findings.items.len >= 2);
         }
     }.runCheck, .{ &tree, &rows, &st });

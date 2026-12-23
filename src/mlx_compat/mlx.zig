@@ -272,7 +272,83 @@ var g_err_handler_dtor: ?*const fn (?*anyopaque) callconv(.c) void = null;
 var g_latch_fault_rem: u64 = 0;
 var g_latch_fault_fired: bool = false;
 
-fn recordError(msg: []const u8) void {
+/// Stack-allocated error frame opened by `src/mlx_compat/api.zig` for every fallible
+/// entry point (#1231). Leaving the frame restores `tls_err_frame = frame.prev` and destroys
+/// the buffer unconditionally; only the outermost frame commits to `g_err_buf` / `g_err_handler`.
+pub const ErrFrame = struct {
+    prev: ?*ErrFrame = null,
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+    cause_err: ?anyerror = null,
+};
+
+threadlocal var tls_err_frame: ?*ErrFrame = null;
+
+/// Named user-callback boundary (#1231): suspends any active `ErrFrame` before entering
+/// user-supplied callbacks (`mlx_closure_apply` -> `cb.fun`, `commitGlobalError` -> `handler`)
+/// so failing MLX calls made by user code open their own root frame and reach the error handler.
+const SuspendedErrFrame = struct {
+    saved: ?*ErrFrame,
+
+    fn enter() SuspendedErrFrame {
+        const saved = tls_err_frame;
+        tls_err_frame = null;
+        return .{ .saved = saved };
+    }
+
+    fn exit(self: SuspendedErrFrame) void {
+        tls_err_frame = self.saved;
+    }
+};
+
+/// Clears error text captured by a speculative inner call that the caller recovered from
+/// (#1231 Condition 3). Must be called at every refuse-then-recover site before continuing.
+pub fn clearRecoveredError() void {
+    if (tls_err_frame) |f| {
+        f.len = 0;
+        f.cause_err = null;
+    }
+}
+
+fn writeFrameError(msg: []const u8, cause_err: ?anyerror) void {
+    const f = tls_err_frame orelse return;
+    const n = @min(msg.len, f.buf.len - 1);
+    if (n > 0) @memcpy(f.buf[0..n], msg[0..n]);
+    f.buf[n] = 0;
+    f.len = n;
+    f.cause_err = cause_err;
+}
+
+fn setFrameCause(err: ?anyerror, msg: []const u8) void {
+    writeFrameError(msg, err);
+}
+
+fn setZigErrorWithCause(e: anyerror, cause: []const u8) void {
+    if (cause.len > 0) {
+        var buf: [1024]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), cause }) catch @errorName(e);
+        setFrameCause(e, msg);
+        return;
+    }
+    setFrameCause(e, @errorName(e));
+}
+
+fn tagFrameCause(err: ?anyerror) void {
+    const f = tls_err_frame orelse return;
+    if (f.len > 0) f.cause_err = err;
+}
+
+fn takeFrameCause(expected_err: ?anyerror, dst: *[1024]u8) []const u8 {
+    const f = tls_err_frame orelse return "";
+    const n = f.len;
+    const match = (n > 0) and (expected_err == null or f.cause_err == expected_err);
+    if (match) @memcpy(dst[0..n], f.buf[0..n]);
+    f.len = 0;
+    f.cause_err = null;
+    return if (match) dst[0..n] else "";
+}
+
+fn commitGlobalError(msg: []const u8) void {
     var cur_buf: [1024]u8 = undefined;
     const cur_n = @min(msg.len, cur_buf.len - 1);
     @memcpy(cur_buf[0..cur_n], msg[0..cur_n]);
@@ -287,27 +363,177 @@ fn recordError(msg: []const u8) void {
         g_err_latched.store(true, .release);
     }
     if (g_err_handler) |h| {
+        const susp = SuspendedErrFrame.enter();
+        defer susp.exit();
         h(@ptrCast(&cur_buf), g_err_handler_data);
     }
 }
 
-fn recordZigErrorWithCause(e: anyerror, cause: []const u8) void {
-    if (cause.len > 0) {
-        var buf: [1024]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), cause }) catch @errorName(e);
-        recordError(msg);
+fn finalizeErrFrame(op: []const u8, frame: *ErrFrame, fallback_if_empty: bool) void {
+    @branchHint(.cold);
+    var msg: []const u8 = frame.buf[0..frame.len];
+    var fallback_buf: [512]u8 = undefined;
+    if (msg.len == 0) {
+        if (!fallback_if_empty) return;
+        msg = std.fmt.bufPrint(&fallback_buf, "{s}: failed", .{op}) catch op;
+    } else if (frame.prev == null and op.len > 0 and std.mem.indexOf(u8, msg, op) == null) {
+        msg = std.fmt.bufPrint(&fallback_buf, "{s}: {s}", .{ op, msg }) catch msg;
+    }
+    if (frame.prev) |parent| {
+        const n = @min(msg.len, parent.buf.len - 1);
+        if (n > 0) @memcpy(parent.buf[0..n], msg[0..n]);
+        parent.buf[n] = 0;
+        parent.len = n;
+        parent.cause_err = null;
         return;
     }
-    recordError(@errorName(e));
+    commitGlobalError(msg);
 }
 
-fn recordZigError(e: anyerror) void {
-    recordError(@errorName(e));
+pub inline fn runApiCInt(
+    comptime op: []const u8,
+    comptime impl: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(impl)),
+) c_int {
+    var frame: ErrFrame = .{ .prev = tls_err_frame };
+    tls_err_frame = &frame;
+    defer tls_err_frame = frame.prev;
+    const rc = @call(.auto, impl, args);
+    if (rc != 0) finalizeErrFrame(op, &frame, true);
+    return rc;
+}
+
+pub inline fn runApiCheck(
+    comptime op: []const u8,
+    comptime is_err: anytype,
+    comptime require_msg: bool,
+    comptime impl: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(impl)),
+) @typeInfo(@TypeOf(impl)).@"fn".return_type.? {
+    var frame: ErrFrame = .{ .prev = tls_err_frame };
+    tls_err_frame = &frame;
+    defer tls_err_frame = frame.prev;
+    const res = @call(.auto, impl, args);
+    if (is_err(res)) finalizeErrFrame(op, &frame, require_msg);
+    return res;
 }
 
 pub fn failErr(msg: []const u8) c_int {
-    recordError(msg);
+    writeFrameError(msg, null);
     return -1;
+}
+
+fn appendErrStr(buf: []u8, pos: *usize, s: []const u8) void {
+    const avail = buf.len -| pos.*;
+    const n = @min(s.len, avail);
+    if (n > 0) {
+        @memcpy(buf[pos.* .. pos.* + n], s[0..n]);
+        pos.* += n;
+    }
+}
+
+fn appendArrSummary(buf: []u8, pos: *usize, arr: mlx_array) void {
+    const box = rawBoxFromArr(arr) orelse {
+        appendErrStr(buf, pos, "<null>");
+        return;
+    };
+    if (box.storage == .empty) {
+        appendErrStr(buf, pos, "<empty:");
+        appendErrStr(buf, pos, @tagName(box.logical_dtype));
+        appendErrStr(buf, pos, ">");
+        return;
+    }
+    appendErrStr(buf, pos, @tagName(box.logical_dtype));
+    appendErrStr(buf, pos, "[");
+    const nd: usize = box._tensor_raw.ndim;
+    for (0..nd) |i| {
+        if (i > 0) appendErrStr(buf, pos, ",");
+        var nbuf: [24]u8 = undefined;
+        const s = std.fmt.bufPrint(&nbuf, "{d}", .{box._tensor_raw.shape[i]}) catch "?";
+        appendErrStr(buf, pos, s);
+    }
+    appendErrStr(buf, pos, "]");
+}
+
+pub fn failOp(op: []const u8, reason: []const u8, arrs: []const mlx_array) c_int {
+    var buf: [1024]u8 = undefined;
+    var pos: usize = 0;
+    appendErrStr(&buf, &pos, op);
+    appendErrStr(&buf, &pos, ": ");
+    appendErrStr(&buf, &pos, reason);
+    if (arrs.len > 0) {
+        appendErrStr(&buf, &pos, " (");
+        for (arrs, 0..) |a, i| {
+            if (i > 0) appendErrStr(&buf, &pos, ", ");
+            appendArrSummary(&buf, &pos, a);
+        }
+        appendErrStr(&buf, &pos, ")");
+    }
+    return failErr(buf[0..pos]);
+}
+
+pub fn failOpErr(op: []const u8, err: anyerror, arrs: []const mlx_array) c_int {
+    var cause_buf: [1024]u8 = undefined;
+    const cause = takeFrameCause(err, &cause_buf);
+    if (cause.len > 0) {
+        if (std.mem.startsWith(u8, cause, op) and cause.len > op.len and cause[op.len] == ':') {
+            var buf: [1024]u8 = undefined;
+            var pos: usize = 0;
+            appendErrStr(&buf, &pos, cause);
+            if (arrs.len > 0 and std.mem.indexOfScalar(u8, cause, '(') == null) {
+                appendErrStr(&buf, &pos, " (");
+                for (arrs, 0..) |a, i| {
+                    if (i > 0) appendErrStr(&buf, &pos, ", ");
+                    appendArrSummary(&buf, &pos, a);
+                }
+                appendErrStr(&buf, &pos, ")");
+            }
+            return failErr(buf[0..pos]);
+        }
+        return failOp(op, cause, arrs);
+    }
+    return failOp(op, @errorName(err), arrs);
+}
+
+fn failOpFmt(op: []const u8, arrs: []const mlx_array, comptime fmt: []const u8, args: anytype) c_int {
+    var detail_buf: [512]u8 = undefined;
+    const detail = std.fmt.bufPrint(&detail_buf, fmt, args) catch fmt;
+    return failOp(op, detail, arrs);
+}
+
+pub fn failOpInner(op: []const u8, arrs: []const mlx_array) c_int {
+    var inner_buf: [1024]u8 = undefined;
+    const inner = takeFrameCause(null, &inner_buf);
+    if (inner.len > 0) {
+        if (std.mem.startsWith(u8, inner, op) and inner.len > op.len and inner[op.len] == ':') {
+            var buf: [1024]u8 = undefined;
+            var pos: usize = 0;
+            appendErrStr(&buf, &pos, inner);
+            if (arrs.len > 0 and std.mem.indexOfScalar(u8, inner, '(') == null) {
+                appendErrStr(&buf, &pos, " (");
+                for (arrs, 0..) |a, i| {
+                    if (i > 0) appendErrStr(&buf, &pos, ", ");
+                    appendArrSummary(&buf, &pos, a);
+                }
+                appendErrStr(&buf, &pos, ")");
+            }
+            return failErr(buf[0..pos]);
+        }
+        return failOp(op, inner, arrs);
+    }
+    return failOp(op, "failed", arrs);
+}
+
+pub fn failDeviceBox(op: []const u8, arr: mlx_array) c_int {
+    const box = rawBoxFromArr(arr) orelse return failOp(op, "null array handle", &.{arr});
+    if (toQsDType(box.logical_dtype)) |_| {} else |_| {
+        return switch (box.logical_dtype) {
+            .float64 => failOp(op, "float64 is not supported", &.{arr}),
+            .complex64 => failOp(op, "complex64 is not supported", &.{arr}),
+            else => failOp(op, "unsupported dtype", &.{arr}),
+        };
+    }
+    return failOp(op, "invalid array handle", &.{arr});
 }
 
 pub fn mlx_set_error_handler(
@@ -357,7 +583,7 @@ pub fn dropLatchedErrorUnless(had_error: bool) void {
 }
 
 pub fn latchErrorForTest(msg: [:0]const u8) void {
-    recordError(std.mem.span(msg.ptr));
+    commitGlobalError(std.mem.span(msg.ptr));
 }
 
 pub fn armLatchingFaultForTest(k: u64) void {
@@ -377,7 +603,7 @@ pub fn check(ret: c_int) !void {
             g_latch_fault_rem -= 1;
             if (g_latch_fault_rem == 0) {
                 g_latch_fault_fired = true;
-                recordError("injected latching mlx-c raise (test only)");
+                commitGlobalError("injected latching mlx-c raise (test only)");
                 return error.MlxError;
             }
         }
@@ -1369,16 +1595,16 @@ const ActiveStream = struct {
         return "";
     }
 
-    fn recordFailedEpochError(self: *ActiveStream, ep: u64) void {
+    fn setFailedEpochError(self: *ActiveStream, ep: u64) void {
         var cause_buf: [768]u8 = undefined;
         const cause = self.copyFailedEpochCause(ep, &cause_buf);
-        recordZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
+        setZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
     }
 
-    fn recordFailedRangeError(self: *ActiveStream, lo_exclusive: u64, hi_inclusive: u64) void {
+    fn setFailedRangeError(self: *ActiveStream, lo_exclusive: u64, hi_inclusive: u64) void {
         var cause_buf: [768]u8 = undefined;
         const cause = self.copyFirstFailedCauseInRange(lo_exclusive, hi_inclusive, &cause_buf);
-        recordZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
+        setZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
     }
 
     /// Lock-free fast path (D2): returns `false` without locking when `failed_count == 0`.
@@ -1706,7 +1932,7 @@ const ActiveStream = struct {
             _ = self.makeCommittedEpochTerminalAndHandledLocked(cur_ep, false);
             self.prefill_early_kicked = false;
             if (self.isEpochFailed(cur_ep)) {
-                self.recordFailedEpochError(cur_ep);
+                self.setFailedEpochError(cur_ep);
                 self.clearOpenSlotLocked();
                 self.onExternalSessionReleased();
                 _ = std.c.pthread_cond_broadcast(&self.open_cv);
@@ -1985,9 +2211,7 @@ const ActiveStream = struct {
 
     /// Drains eager + inflight CBs to terminal + handled without swallowing wait failures.
     fn syncTerminalLocked(self: *ActiveStream) void {
-        self.flushEagerLocked() catch |e| {
-            recordZigError(e);
-        };
+        self.flushEagerLocked() catch {};
         self.prefill_early_kicked = false;
         self.drainAllInflightTerminalLocked();
     }
@@ -2000,7 +2224,7 @@ const ActiveStream = struct {
         const target_ep = self.submitted_epoch.load(.acquire);
         self.synced_through = target_ep;
         if (self.hasFailedInRange(prev_synced, target_ep)) {
-            self.recordFailedRangeError(prev_synced, target_ep);
+            self.setFailedRangeError(prev_synced, target_ep);
             return ext.Error.CommandBufferExecutionFailed;
         }
     }
@@ -2092,8 +2316,6 @@ const ActiveStream = struct {
                             const n = @min(cause.len, wait_cause_buf.len);
                             @memcpy(wait_cause_buf[0..n], cause[0..n]);
                             wait_cause_len = n;
-                        } else {
-                            recordZigError(e);
                         }
                         // Installed handler records fault + CPU-signal; waitUntilHandled guarantees terminal.
                     }
@@ -2144,17 +2366,13 @@ const ActiveStream = struct {
                 .eager => {
                     // Always flush any open eager CB before blocking so the GPU stays busy and
                     // `target_epoch` is committed if it belongs to this CB.
-                    self.flushEagerLocked() catch |e| {
-                        recordZigError(e);
-                    };
+                    self.flushEagerLocked() catch {};
                 },
                 .external => |e| {
                     if (target_epoch >= e.h.epoch) {
                         if (e.thread == me) {
                             // Holder waiting on its own open external epoch: flush in session.
-                            self.replaceExternalLocked(e.token, true) catch |err| {
-                                recordZigError(err);
-                            };
+                            self.replaceExternalLocked(e.token, true) catch {};
                             continue;
                         } else {
                             // Another thread waiting on an open external epoch: wake cleanly on teardown (#777 D1).
@@ -2183,7 +2401,7 @@ const ActiveStream = struct {
             timing = try self.waitForEpochTerminalLocked(target_epoch, true);
         }
         if (self.isEpochFailed(target_epoch)) {
-            self.recordFailedEpochError(target_epoch);
+            self.setFailedEpochError(target_epoch);
             return ext.Error.CommandBufferExecutionFailed;
         }
         return timing;
@@ -3162,6 +3380,11 @@ pub const LogicalBox = opaque {
         return @ptrCast(@alignCast(self));
     }
 
+    /// `requireViewableBacking` for a box of any dtype: it looks at the storage only.
+    fn requireViewable(self: *LogicalBox) ext.Error!void {
+        return requireViewableBacking(self.raw(), self.meta().elemCount());
+    }
+
     pub inline fn meta(self: *const LogicalBox) LogicalMeta {
         const b = self.rawConst();
         return .{
@@ -3255,9 +3478,9 @@ pub const LogicalBox = opaque {
 
 fn recordUnsupportedDTypeError(comptime op_name: []const u8, dt: mlx_dtype) void {
     switch (dt) {
-        .float64 => recordError("[" ++ op_name ++ "] float64 is not supported"),
-        .complex64 => recordError("[" ++ op_name ++ "] complex64 is not supported"),
-        else => recordError("[" ++ op_name ++ "] unsupported dtype"),
+        .float64 => writeFrameError("[" ++ op_name ++ "] float64 is not supported", null),
+        .complex64 => writeFrameError("[" ++ op_name ++ "] complex64 is not supported", null),
+        else => writeFrameError("[" ++ op_name ++ "] unsupported dtype", null),
     }
 }
 
@@ -3778,7 +4001,7 @@ pub const ArrayBox = struct {
                     else if (real_t.inlineBytes()) |ib|
                         rb._tensor_raw.withInline(ib)
                     else
-                        rb._tensor_raw.clearBacking();
+                        ext.Error.NoBackingBuffer;
                     rb._tensor_raw = rebound catch |err| {
                         spec.in_progress = false;
                         _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
@@ -3819,7 +4042,7 @@ pub const ArrayBox = struct {
                 const base_t = try self._tensor_raw.withInline(ib);
                 self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
             } else {
-                self._tensor_raw = self._tensor_raw.clearBacking();
+                return ext.Error.NoBackingBuffer;
             }
         }
         self.mat_state.store(0, .release);
@@ -4154,10 +4377,9 @@ fn rawBoxFromArr(arr: mlx_array) ?*ArrayBox {
 
 /// Default entry point for every device-only op: refuses `.float64` and `.complex64` BEFORE
 /// reading dtype, shape, or storage (even for 0-element arrays) with a clear error naming the op.
-fn deviceBoxFromArr(comptime op_name: []const u8, arr: mlx_array) ?*ArrayBox {
+fn deviceBoxFromArr(comptime _: []const u8, arr: mlx_array) ?*ArrayBox {
     const box = rawBoxFromArr(arr) orelse return null;
     if (toQsDType(box.logical_dtype)) |_| {} else |_| {
-        recordUnsupportedDTypeError(op_name, box.logical_dtype);
         return null;
     }
     return box;
@@ -4193,10 +4415,7 @@ fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
         if (sess.owner_rt_id == 0) {
             // Custom caller-owned `ActiveSession`: wait via tensor owner hold; never touch `RuntimeOwner`.
             if (rb._tensor_raw.owner) |owner| {
-                owner.waitForReuse() catch |e| {
-                    recordZigError(e);
-                    return e;
-                };
+                try owner.waitForReuse();
             }
             return;
         }
@@ -4204,19 +4423,13 @@ fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
         defer lease.release();
         if (lease.rt.ctx.id != sess.owner_rt_id) return ext.Error.UnsupportedOperation;
         const wes = rb.snapshotWriteEpochs();
-        lease.rt.waitForEpochs(wes) catch |e| {
-            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
-            return e;
-        };
+        try lease.rt.waitForEpochs(wes);
         return;
     }
     const wes = rb.snapshotWriteEpochs();
     if (RuntimeOwner.tryAcquireExisting()) |lease| {
         defer lease.release();
-        lease.rt.waitForEpochs(wes) catch |e| {
-            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
-            return e;
-        };
+        try lease.rt.waitForEpochs(wes);
     }
 }
 
@@ -4239,10 +4452,7 @@ fn ensureHostWritableRaw(box: *ArrayBox) ext.Error!void {
                 lease.rt.streams[0].flushAsync() catch {};
             }
         }
-        owner.waitForReuse() catch |e| {
-            recordZigError(e);
-            return e;
-        };
+        try owner.waitForReuse();
     }
 }
 
@@ -4439,8 +4649,31 @@ inline fn hasNoBacking(t: ext.Tensor) bool {
     return t.mtlBuf() == null and t.hostPtr() == null and t.inlineBytes() == null and t.patchId() == null;
 }
 
+/// Refuses view creation from any tensor that has no backing buffer (`.empty` storage,
+/// materialized tensor with `.none` backing, or non-empty view of a 0-byte host buffer).
+/// Pending `.lazy_init` roots (`mat_state != 0`) are permitted and materialize on first use.
+fn requireViewableBacking(parent: *ArrayBox, target_elem_count: usize) ext.Error!void {
+    const parent_root = parent.rootBox();
+    if (parent_root.storage == .empty) return ext.Error.NoBackingBuffer;
+    const parent_needs_sync = (parent.mat_state.load(.acquire) != 0);
+    if (parent_needs_sync) {
+        if (parent_root.storage != .lazy_init and hasNoBacking(parent_root._tensor_raw)) {
+            return ext.Error.NoBackingBuffer;
+        }
+        return;
+    }
+    if (hasNoBacking(parent._tensor_raw)) {
+        const is_zero_len_host_f64 = switch (parent_root.storage) {
+            .host_buf => |hb| hb.len == 0 and target_elem_count == 0,
+            else => false,
+        };
+        if (!is_zero_len_host_f64) return ext.Error.NoBackingBuffer;
+    }
+}
+
 fn makeViewBoxWithOffset(parent: *ArrayBox, t: ext.Tensor, rel_byte_offset: usize) ext.Error!*ArrayBox {
     _ = try toQsDType(parent.logical_dtype);
+    try requireViewableBacking(parent, t.elemCount());
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
     parent.retain();
     const parent_needs_sync = (parent.mat_state.load(.acquire) != 0);
@@ -4485,6 +4718,7 @@ fn makeLogicalViewWithOffset(
     rel_byte_offset: usize,
 ) ext.Error!*LogicalBox {
     const p = parent.raw();
+    try requireViewableBacking(p, new_layout.elemCount());
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
     p.retain();
     errdefer {
@@ -5686,6 +5920,15 @@ pub const NativeGraph = struct {
         cap_arena_bytes: usize,
         const_arena_bytes: usize,
     ) ext.Error!void {
+        return self.beginCaptureWithInitialRawEncoder(cap_arena_bytes, const_arena_bytes, null);
+    }
+
+    fn beginCaptureWithInitialRawEncoder(
+        self: *NativeGraph,
+        cap_arena_bytes: usize,
+        const_arena_bytes: usize,
+        initial_raw: ?*anyopaque,
+    ) ext.Error!void {
         if (self.cap_state != null or self.finalized) return ext.Error.UnsupportedOperation;
         const lease = try RuntimeOwner.acquireOrInit();
         defer lease.release();
@@ -5708,14 +5951,18 @@ pub const NativeGraph = struct {
         var const_ar = try rt.ctx.createArena(const_arena_bytes);
         errdefer const_ar.deinit();
 
+        var cap_ar = try rt.ctx.createArena(cap_arena_bytes);
+        errdefer cap_ar.deinit();
+
+        var rec_enc: ext.Encoder = .{ .vt = rt.ctx.dev.vt, .raw = initial_raw };
+        try rec_enc.attachRecorder(&self.graph);
+
         const cs = self.allocator.create(CaptureState) catch return ext.Error.OutOfMemory;
-        errdefer self.allocator.destroy(cs);
         cs.* = .{
-            .cap_arena = try rt.ctx.createArena(cap_arena_bytes),
+            .cap_arena = cap_ar,
             .const_arena = const_ar,
-            .rec_enc = .{ .vt = rt.ctx.dev.vt, .raw = null },
+            .rec_enc = rec_enc,
         };
-        try cs.rec_enc.attachRecorder(&self.graph);
 
         _ = cs.const_arena.?.buf.wire();
 
@@ -6146,7 +6393,7 @@ pub const NativeGraph = struct {
             }
             // Replay writes into an input the captured graph wrote in place.
             if (self.input_is_write.items[i] and !b.isWritable(.gpu)) {
-                recordError("ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant");
+                setFrameCause(ext.Error.ImmutableBuffer, "ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant");
                 return ext.Error.ImmutableBuffer;
             }
             dst_slice[i] = try b.gpuTensor();
@@ -6573,7 +6820,13 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!RuntimeEpoch {
-        return self.replayIntoOpenStream(dynamic_inputs, out_arrays);
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        return self.replayIntoOpenStream(dynamic_inputs, out_arrays) catch |err| {
+            finalizeErrFrame("", &frame, false);
+            return err;
+        };
     }
 
     pub fn replayAndWait(
@@ -6581,7 +6834,13 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!ext.GpuTiming {
-        return self.replaySubmit(dynamic_inputs, out_arrays, true);
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        return self.replaySubmit(dynamic_inputs, out_arrays, true) catch |err| {
+            finalizeErrFrame("", &frame, false);
+            return err;
+        };
     }
 };
 
@@ -6622,7 +6881,7 @@ pub fn mlx_metal_is_available(res: *bool) callconv(.c) c_int {
     }
     const ac = activeContext() catch |err| {
         res.* = false;
-        if (err == root.Error.InvalidEnvValue) return -1;
+        if (err == root.Error.InvalidEnvValue) return failOp("mlx_metal_is_available", "invalid argument", &.{});
         return 0;
     };
     defer ac.release();
@@ -6667,7 +6926,7 @@ pub fn mlx_get_default_device(dev: *mlx_device) callconv(.c) c_int {
 
 pub fn mlx_set_default_device(dev: mlx_device) callconv(.c) c_int {
     var dt: mlx_device_type = .gpu;
-    _ = mlx_device_get_type(&dt, dev);
+    if (mlx_device_get_type(&dt, dev) != 0) return failOpInner("mlx_set_default_device", &.{});
     g_default_dev_type = dt;
     return 0;
 }
@@ -6695,8 +6954,8 @@ pub fn mlx_device_info_free(info: mlx_device_info) callconv(.c) c_int {
 pub fn mlx_device_info_get(info: *mlx_device_info, dev: mlx_device) callconv(.c) c_int {
     _ = dev;
     if (info.ctx == null) info.* = mlx_device_info_new();
-    const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return -1));
-    const ac = activeContext() catch return -1;
+    const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return failOp("mlx_device_info_get", "null handle", &.{})));
+    const ac = activeContext() catch |err_val| return failOpErr("mlx_device_info_get", err_val, &.{});
     defer ac.release();
     const ctx = ac.ctx;
     var tmp_arch: [128]u8 = @splat(0);
@@ -6726,7 +6985,7 @@ fn sysctlSize(name: [*:0]const u8) ?usize {
 }
 
 pub fn mlx_device_info_get_string(res: *[*:0]const u8, info: mlx_device_info, key: [*:0]const u8) callconv(.c) c_int {
-    const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return -1));
+    const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return failOp("mlx_device_info_get_string", "null handle", &.{})));
     const k = std.mem.span(key);
     if (std.mem.eql(u8, k, "architecture")) {
         res.* = @ptrCast(&b.arch_buf);
@@ -6736,11 +6995,11 @@ pub fn mlx_device_info_get_string(res: *[*:0]const u8, info: mlx_device_info, ke
         res.* = @ptrCast(&b.name_buf);
         return 0;
     }
-    return -1;
+    return failOp("mlx_device_info_get_string", "invalid argument", &.{});
 }
 
 pub fn mlx_device_info_get_size(res: *usize, info: mlx_device_info, key: [*:0]const u8) callconv(.c) c_int {
-    const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return -1));
+    const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return failOp("mlx_device_info_get_size", "null handle", &.{})));
     const k = std.mem.span(key);
     if (std.mem.eql(u8, k, "max_buffer_length")) {
         res.* = b.max_buffer_length;
@@ -6764,7 +7023,7 @@ pub fn mlx_device_info_get_size(res: *usize, info: mlx_device_info, key: [*:0]co
         res.* = b.max_threadgroup_memory_length;
         return 0;
     }
-    return -1;
+    return failOp("mlx_device_info_get_size", "invalid argument", &.{});
 }
 
 /// Stock's keys (`mlx/backend/metal/device_info.cpp:44-51`).
@@ -6882,7 +7141,7 @@ pub fn mlx_cuda_get_arch_list(res: *mlx_vector_string) callconv(.c) c_int {
     return 0;
 }
 pub fn mlx_fast_cuda_kernel_new(_: [*:0]const u8, _: mlx_vector_string, _: mlx_vector_string, _: [*:0]const u8, _: [*:0]const u8, _: bool, _: c_int) callconv(.c) mlx_fast_cuda_kernel {
-    recordError("[cuda_kernel] No CUDA back-end.");
+    setFrameCause(null, "[cuda_kernel] No CUDA back-end.");
     return .{};
 }
 pub fn mlx_fast_cuda_kernel_free(_: mlx_fast_cuda_kernel) callconv(.c) void {}
@@ -6923,7 +7182,10 @@ pub fn mlx_fast_cuda_kernel_config_add_template_arg_dtype(c: mlx_fast_cuda_kerne
 
 pub fn noGpuBackend() bool {
     var avail: bool = false;
-    _ = mlx_metal_is_available(&avail);
+    if (mlx_metal_is_available(&avail) != 0) {
+        clearRecoveredError();
+        return true;
+    }
     return !avail;
 }
 
@@ -6992,20 +7254,14 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
         const vb: *VecArrayBox = @ptrCast(@alignCast(ctx_ptr));
         for (vb.items.items) |a| {
             if (logicalBoxFromArr("mlx_eval", a)) |box| {
-                box.raw().materializeIfLazy() catch |e| {
-                    recordZigError(e);
-                    return -1;
-                };
+                box.raw().materializeIfLazy() catch |e| return failOpErr("mlx_eval", e, &.{a});
             }
         }
     }
     const lease = RuntimeOwner.tryAcquireExisting() orelse return 0;
     defer lease.release();
     const eps = vecWriteEpochs(vec) orelse return 0;
-    lease.rt.waitForEpochs(eps) catch |e| {
-        if (e != error.CommandBufferExecutionFailed) recordZigError(e);
-        return -1;
-    };
+    lease.rt.waitForEpochs(eps) catch |e| return failOpErr("mlx_eval", e, &.{});
     return 0;
 }
 
@@ -7018,20 +7274,14 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
         const vb: *VecArrayBox = @ptrCast(@alignCast(ctx_ptr));
         for (vb.items.items) |a| {
             if (logicalBoxFromArr("mlx_async_eval", a)) |box| {
-                box.raw().materializeIfLazy() catch |e| {
-                    recordZigError(e);
-                    return -1;
-                };
+                box.raw().materializeIfLazy() catch |e| return failOpErr("mlx_async_eval", e, &.{a});
             }
         }
     }
     const lease = RuntimeOwner.tryAcquireExisting() orelse return 0;
     defer lease.release();
     const eps = vecWriteEpochs(vec) orelse return 0;
-    lease.rt.flushEpochs(eps) catch |e| {
-        recordZigError(e);
-        return -1;
-    };
+    lease.rt.flushEpochs(eps) catch |e| return failOpErr("mlx_async_eval", e, &.{});
     return 0;
 }
 
@@ -7041,33 +7291,26 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     }
     const box = logicalBoxFromArr("mlx_array_eval", arr) orelse return 0;
     if (box.isEmpty()) return 0;
-    box.raw().materializeIfLazy() catch |e| {
-        recordZigError(e);
-        return -1;
-    };
+    box.raw().materializeIfLazy() catch |e| return failOpErr("mlx_array_eval", e, &.{arr});
     if (tls_session) |sess| {
         if (sess.owner_rt_id == 0) {
             if (box.raw().rootBox().ownerHold()) |owner| {
                 owner.waitForReuse() catch |e| {
-                    recordZigError(e);
-                    return -1;
+                    return failOpErr("mlx_array_eval", e, &.{arr});
                 };
             }
             return 0;
         }
-        const lease = RuntimeOwner.tryAcquireExisting() orelse return -1;
+        const lease = RuntimeOwner.tryAcquireExisting() orelse return failOp("mlx_array_eval", "runtime unavailable", &.{arr});
         defer lease.release();
-        if (lease.rt.ctx.id != sess.owner_rt_id) return -1;
+        if (lease.rt.ctx.id != sess.owner_rt_id) return failOp("mlx_array_eval", "session runtime mismatch", &.{arr});
         const wes = box.raw().rootBox().snapshotWriteEpochs();
         var any = false;
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (!wes[k].isNone()) any = true;
         }
         if (!any) return 0;
-        lease.rt.waitForEpochs(wes) catch |e| {
-            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
-            return -1;
-        };
+        lease.rt.waitForEpochs(wes) catch |e| return failOpErr("mlx_array_eval", e, &.{arr});
         return 0;
     }
     const lease = RuntimeOwner.tryAcquireExisting() orelse return 0;
@@ -7079,10 +7322,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     }
     if (!any) return 0;
     // Fact 2 ("E succeeded"): flush if needed, wait until handled, and refuse failed/aborted epochs (S07, D2).
-    lease.rt.waitForEpochs(wes) catch |e| {
-        if (e != error.CommandBufferExecutionFailed) recordZigError(e);
-        return -1;
-    };
+    lease.rt.waitForEpochs(wes) catch |e| return failOpErr("mlx_array_eval", e, &.{arr});
     return 0;
 }
 
@@ -7092,10 +7332,7 @@ pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
     if (tls_session != null) return 0;
     if (RuntimeOwner.tryAcquireExisting()) |lease| {
         defer lease.release();
-        lease.rt.syncAllStreams() catch |e| {
-            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
-            return -1;
-        };
+        lease.rt.syncAllStreams() catch |e| return failOpErr("mlx_synchronize", e, &.{});
         lease.rt.streams[0].noteSynchronized();
     }
     return 0;
@@ -7195,7 +7432,7 @@ pub fn mlx_get_array_buffer_size(res: *usize, arrays: mlx_vector_array) callconv
     defer seen.deinit(std.heap.c_allocator);
     var total: usize = 0;
     for (v.items.items) |a| {
-        const box = deviceBoxFromArr("get_array_buffer_size", a) orelse return -1;
+        const box = deviceBoxFromArr("get_array_buffer_size", a) orelse return failDeviceBox("mlx_get_array_buffer_size", a);
         if (box.storage == .empty) return failErr("expected a non-empty mlx_array");
         const e = seen.getOrPut(std.heap.c_allocator, @intFromPtr(box.rootBox())) catch return failErr("mlx_get_array_buffer_size: out of memory");
         if (!e.found_existing) total += boxBufferBytes(box.toLogical());
@@ -7280,10 +7517,7 @@ pub fn qsWideReserve(min_bytes: usize, sizes: ?[*]const usize, n: usize) callcon
         }
         return 0;
     }
-    const lease = RuntimeOwner.acquireOrInit() catch |e| {
-        recordZigError(e);
-        return -1;
-    };
+    const lease = RuntimeOwner.acquireOrInit() catch |e| return failOpErr("qsWideReserve", e, &.{});
     defer lease.release();
     const res = lease.rt.pool.wideReserveSet(min_bytes, sizes.?[0..n]);
     if (res.freed_bytes > 0) noteFreeBytes(res.freed_bytes);
@@ -7467,7 +7701,7 @@ pub fn mlx_string_free(str: mlx_string) callconv(.c) c_int {
 
 fn setString(dst: *mlx_string, value: [*:0]const u8) c_int {
     const copy = mlx_string_new_data(value);
-    if (copy.ctx == null) return -1;
+    if (copy.ctx == null) return failOp("mlx_string_set", "allocation failed", &.{});
     _ = mlx_string_free(dst.*);
     dst.* = copy;
     return 0;
@@ -7484,9 +7718,9 @@ pub fn mlx_version(str: *mlx_string) callconv(.c) c_int {
 /// Stock's array text (array_format.zig), read on the host through the view's strides once the
 /// array's pending writes are done.
 pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
-    const box = logicalBoxFromArr("mlx_array_tostring", arr) orelse return -1;
+    const box = logicalBoxFromArr("mlx_array_tostring", arr) orelse return failOp("mlx_array_tostring", "null array handle", &.{arr});
     if (box.isEmpty()) return failErr("[tostring] the array handle is empty");
-    box.ensureHostReadable() catch return -1;
+    box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
     const nothing = [_]u8{0};
     const base: [*]const u8 = box.hostPtrAfterEnsure() orelse if (box.meta().elemCount() == 0) &nothing else return failErr("[tostring] the array has no host-readable storage");
     const gpa = std.heap.c_allocator;
@@ -7497,8 +7731,8 @@ pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
         .shape = box.meta().shapeSlice(),
         .strides = box.meta().stridesSlice(),
         .base = base,
-    }) catch return -1;
-    text.append(gpa, 0) catch return -1;
+    }) catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
+    text.append(gpa, 0) catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
     return setString(str, text.items[0 .. text.items.len - 1 :0].ptr);
 }
 
@@ -8013,14 +8247,23 @@ pub fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
 fn arrayDataLogicalReadOnly(comptime op_name: []const u8, arr: mlx_array) ?[*]const u8 {
     const box = logicalBoxFromArr(op_name, arr) orelse return null;
     if (box.isEmpty()) return null;
-    box.ensureHostReadable() catch return null;
+    box.ensureHostReadable() catch |e| {
+        _ = failOpErr(op_name, e, &.{arr});
+        return null;
+    };
     return box.hostPtrAfterEnsure();
 }
 
 fn arrayDataDeviceReadOnly(comptime op_name: []const u8, arr: mlx_array) ?[*]const u8 {
-    const box = deviceBoxFromArr(op_name, arr) orelse return null;
+    const box = deviceBoxFromArr(op_name, arr) orelse {
+        _ = failDeviceBox(op_name, arr);
+        return null;
+    };
     if (box.storage == .empty) return null;
-    ensureHostReadable(box) catch return null;
+    ensureHostReadable(box) catch |e| {
+        _ = failOpErr(op_name, e, &.{arr});
+        return null;
+    };
     return box.hostPtrAfterEnsure();
 }
 
@@ -8028,10 +8271,13 @@ pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
     const box = logicalBoxFromArr("mlx_array_data_raw", arr) orelse return null;
     if (box.isEmpty()) return null;
     if (!box.isWritable(.host)) {
-        recordError("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
+        _ = failErr("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
         return null;
     }
-    box.ensureHostWritable() catch return null;
+    box.ensureHostWritable() catch |e| {
+        _ = failOpErr("mlx_array_data_raw", e, &.{arr});
+        return null;
+    };
     return box.hostPtrAfterEnsure();
 }
 
@@ -8126,21 +8372,21 @@ fn readScalarF64(box: *LogicalBox) ext.Error!f64 {
 }
 
 pub fn mlx_array_item_float32(res: *f32, arr: mlx_array) callconv(.c) c_int {
-    const box = logicalBoxFromArr("mlx_array_item_float32", arr) orelse return -1;
+    const box = logicalBoxFromArr("mlx_array_item_float32", arr) orelse return failOp("mlx_array_item_float32", "null array handle", &.{arr});
     if (box.meta().dtype == .float64) {
-        if (box.isEmpty() or box.meta().elemCount() != 1) return -1;
-        const p = box.hostPtrAfterEnsure() orelse return -1;
+        if (box.isEmpty() or box.meta().elemCount() != 1) return failOp("mlx_array_item_float32", "empty array", &.{arr});
+        const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_float32", "no host pointer", &.{arr});
         @memcpy(std.mem.asBytes(res), p[0..4]);
         return 0;
     }
-    const v = readScalarF64(box) catch return -1;
+    const v = readScalarF64(box) catch |err_val| return failOpErr("mlx_array_item_float32", err_val, &.{arr});
     res.* = @floatCast(v);
     return 0;
 }
 
 pub fn mlx_array_item_float64(res: *f64, arr: mlx_array) callconv(.c) c_int {
-    const box = logicalBoxFromArr("mlx_array_item_float64", arr) orelse return -1;
-    const v = readScalarF64(box) catch return -1;
+    const box = logicalBoxFromArr("mlx_array_item_float64", arr) orelse return failOp("mlx_array_item_float64", "null array handle", &.{arr});
+    const v = readScalarF64(box) catch |err_val| return failOpErr("mlx_array_item_float64", err_val, &.{arr});
     res.* = v;
     return 0;
 }
@@ -8155,35 +8401,35 @@ fn safeFloatToInt(comptime T: type, v: f64) T {
 }
 
 pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) callconv(.c) c_int {
-    const box = logicalBoxFromArr("mlx_array_item_int32", arr) orelse return -1;
-    if (box.isEmpty() or box.meta().elemCount() != 1) return -1;
+    const box = logicalBoxFromArr("mlx_array_item_int32", arr) orelse return failOp("mlx_array_item_int32", "null array handle", &.{arr});
+    if (box.isEmpty() or box.meta().elemCount() != 1) return failOp("mlx_array_item_int32", "empty array", &.{arr});
     if (box.meta().dtype == .float64) {
-        const p = box.hostPtrAfterEnsure() orelse return -1;
+        const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_int32", "no host pointer", &.{arr});
         @memcpy(std.mem.asBytes(res), p[0..4]);
         return 0;
     }
-    box.ensureHostReadable() catch return -1;
-    const p = box.hostPtrAfterEnsure() orelse return -1;
-    const dt = toQsDType(box.meta().dtype) catch return -1;
+    box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_item_int32", err_val, &.{arr});
+    const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_int32", "no host pointer", &.{arr});
+    const dt = toQsDType(box.meta().dtype) catch |err_val| return failOpErr("mlx_array_item_int32", err_val, &.{arr});
     res.* = switch (dt) {
         .int32 => std.mem.readInt(i32, p[0..4], .little),
         .uint32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
         .int64 => @truncate(std.mem.readInt(i64, p[0..8], .little)),
         .uint64 => @truncate(@as(i64, @bitCast(std.mem.readInt(u64, p[0..8], .little)))),
-        else => safeFloatToInt(i32, readScalarF64(box) catch return -1),
+        else => safeFloatToInt(i32, readScalarF64(box) catch |err_val| return failOpErr("mlx_array_item_int32", err_val, &.{arr})),
     };
     return 0;
 }
 
 pub fn mlx_array_item_bool(res: *bool, arr: mlx_array) callconv(.c) c_int {
-    const box = logicalBoxFromArr("mlx_array_item_bool", arr) orelse return -1;
+    const box = logicalBoxFromArr("mlx_array_item_bool", arr) orelse return failOp("mlx_array_item_bool", "null array handle", &.{arr});
     if (box.meta().dtype == .float64) {
-        if (box.isEmpty() or box.meta().elemCount() != 1) return -1;
-        const p = box.hostPtrAfterEnsure() orelse return -1;
+        if (box.isEmpty() or box.meta().elemCount() != 1) return failOp("mlx_array_item_bool", "empty array", &.{arr});
+        const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_bool", "no host pointer", &.{arr});
         res.* = p[0] != 0;
         return 0;
     }
-    const v = readScalarF64(box) catch return -1;
+    const v = readScalarF64(box) catch |err_val| return failOpErr("mlx_array_item_bool", err_val, &.{arr});
     res.* = (v != 0.0);
     return 0;
 }
@@ -8272,8 +8518,8 @@ pub fn mlx_vector_array_new_value(val: mlx_array) callconv(.c) mlx_vector_array 
 }
 
 pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) callconv(.c) c_int {
-    const v: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return -1));
-    v.items.append(std.heap.c_allocator, val) catch return -1;
+    const v: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return failOp("mlx_vector_array_append_value", "null handle", &.{val})));
+    v.items.append(std.heap.c_allocator, val) catch |err_val| return failOpErr("mlx_vector_array_append_value", err_val, &.{val});
     if (rawBoxFromArr(val)) |b| b.retain();
     return 0;
 }
@@ -8284,8 +8530,8 @@ pub fn mlx_vector_array_size(vec: mlx_vector_array) callconv(.c) usize {
 }
 
 pub fn mlx_vector_array_get(res: *mlx_array, vec: mlx_vector_array, idx: usize) callconv(.c) c_int {
-    const v: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return -1));
-    if (idx >= v.items.items.len) return -1;
+    const v: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return failOp("mlx_vector_array_get", "null handle", &.{})));
+    if (idx >= v.items.items.len) return failOp("mlx_vector_array_get", "invalid argument", &.{});
     return mlx_array_set(res, v.items.items[idx]);
 }
 
@@ -8311,9 +8557,9 @@ pub fn mlx_vector_array_free(vec: mlx_vector_array) callconv(.c) c_int {
 
 pub fn mlx_depends(res: *mlx_vector_array, inputs: mlx_vector_array, dependencies: mlx_vector_array) callconv(.c) c_int {
     _ = dependencies;
-    const iv: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return -1));
+    const iv: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return failOp("mlx_depends", "null handle", &.{})));
     const out_vec = mlx_vector_array_new_data(iv.items.items.ptr, iv.items.items.len);
-    if (out_vec.ctx == null) return -1;
+    if (out_vec.ctx == null) return failOp("mlx_depends", "allocation failed", &.{});
     if (res.ctx != null) _ = mlx_vector_array_free(res.*);
     res.* = out_vec;
     return 0;
@@ -8599,7 +8845,7 @@ fn dispatchFusedChain(tape: *const CompileTape, m: compile_fuse.MatchResult) ext
         .swiglu, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => blk: {
             const in1 = tape.ext_inputs[m.in1.?];
             const bin_op = m.kind.stockBinaryOp().?;
-            break :blk runStockBinaryDirect(&out_arr, in0, in1, m.dtype, bin_op);
+            break :blk runStockBinaryDirect("mlx_compile_binary", &out_arr, in0, in1, m.dtype, bin_op);
         },
     };
     if (rc != 0) return ext.Error.InvalidShape;
@@ -8645,7 +8891,7 @@ fn finishCompileTape(tape: *CompileTape, closure_rc: c_int) c_int {
             tape.ext_input_dtypes[0..tape.ext_input_len],
         )) |matched| {
             if (dispatchFusedChain(tape, matched)) |real_box| {
-                bindLazyBoxToReal(tape.nodes[root_idx].out_box, real_box) catch return -1;
+                bindLazyBoxToReal(tape.nodes[root_idx].out_box, real_box) catch |err_val| return failOpErr("finishCompileTape", err_val, &.{});
                 compile_fuse.recordFused(matched.kind);
                 return 0;
             } else |_| {}
@@ -8660,8 +8906,8 @@ fn finishCompileTape(tape: *CompileTape, closure_rc: c_int) c_int {
     const max_live = live_indices[live_count - 1];
     for (0..@as(usize, max_live) + 1) |i| {
         if (tape.nodes[i].out_box.mat_state.load(.acquire) != 0) {
-            const real_box = replayCompileNode(tape.nodes[i]) catch return if (closure_rc != 0) closure_rc else -1;
-            bindLazyBoxToReal(tape.nodes[i].out_box, real_box) catch return if (closure_rc != 0) closure_rc else -1;
+            const real_box = replayCompileNode(tape.nodes[i]) catch |err_val| return if (closure_rc != 0) closure_rc else failOpErr("finishCompileTape", err_val, &.{});
+            bindLazyBoxToReal(tape.nodes[i].out_box, real_box) catch |err_val| return if (closure_rc != 0) closure_rc else failOpErr("finishCompileTape", err_val, &.{});
         }
     }
     return closure_rc;
@@ -8680,12 +8926,12 @@ fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array)
     const lhs_op = classifyOperand(tape, ab, dt) orelse return null;
     const idx: u16 = @intCast(tape.node_len);
 
-    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return -1;
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileUnary", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
     const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dt, spec) catch {
         spec.deinit();
-        return -1;
+        return failOp("tryRecordCompileUnary", "invalid argument", &.{a});
     };
     ab.retain();
     out_box.retain();
@@ -8720,12 +8966,12 @@ fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_
     const rhs_op = classifyOperand(tape, bb, dt) orelse return null;
     const idx: u16 = @intCast(tape.node_len);
 
-    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return -1;
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileBinary", err_val, &.{ a, b });
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
     const out_box = makeLazyInitBox(bc.shape[0..bc.ndim], dt, spec) catch {
         spec.deinit();
-        return -1;
+        return failOp("tryRecordCompileBinary", "invalid argument", &.{ a, b });
     };
     ab.retain();
     bb.retain();
@@ -8759,8 +9005,12 @@ pub fn mlx_closure_free(cls: mlx_closure) callconv(.c) c_int {
 }
 
 pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) callconv(.c) c_int {
-    const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse return -1));
-    const inner = cb.compiled_inner orelse return cb.fun(res, input, cb.payload);
+    const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse return failOp("mlx_closure_apply", "invalid argument", &.{})));
+    const inner = cb.compiled_inner orelse {
+        const susp = SuspendedErrFrame.enter();
+        defer susp.exit();
+        return cb.fun(res, input, cb.payload);
+    };
 
     // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
     // inline into the active outer tape so the entire chain fuses into one kernel.
@@ -8790,8 +9040,8 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
 }
 
 pub fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) callconv(.c) c_int {
-    const inner: *ClosureBox = @ptrCast(@alignCast(fun.ctx orelse return -1));
-    const wrapper = std.heap.c_allocator.create(ClosureBox) catch return -1;
+    const inner: *ClosureBox = @ptrCast(@alignCast(fun.ctx orelse return failOp("mlx_compile", "invalid argument", &.{})));
+    const wrapper = std.heap.c_allocator.create(ClosureBox) catch |err_val| return failOpErr("mlx_compile", err_val, &.{});
     inner.retain();
     wrapper.* = .{
         .fun = inner.fun,
@@ -8840,27 +9090,27 @@ pub fn mlx_map_string_to_array_free(map: mlx_map_string_to_array) callconv(.c) c
 }
 
 pub fn mlx_map_string_to_array_insert(map: mlx_map_string_to_array, key: [*:0]const u8, value: mlx_array) callconv(.c) c_int {
-    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
+    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_array_insert", "null handle", &.{value})));
     const k_slice = std.mem.span(key);
     if (m.entries.getPtr(k_slice)) |existing| {
         return mlx_array_set(existing, value);
     }
-    const k_dup = std.heap.c_allocator.dupeSentinel(u8, k_slice, 0) catch return -1;
-    m.keys_z.append(std.heap.c_allocator, k_dup) catch {
+    const k_dup = std.heap.c_allocator.dupeSentinel(u8, k_slice, 0) catch |err_val| return failOpErr("mlx_map_string_to_array_insert", err_val, &.{value});
+    m.keys_z.append(std.heap.c_allocator, k_dup) catch |err_val| {
         std.heap.c_allocator.free(k_dup);
-        return -1;
+        return failOpErr("mlx_map_string_to_array_insert", err_val, &.{value});
     };
     if (rawBoxFromArr(value)) |b| b.retain();
     m.entries.put(std.heap.c_allocator, k_dup, value) catch {
         if (rawBoxFromArr(value)) |b| b.release();
-        return -1;
+        return failOp("mlx_map_string_to_array_insert", "invalid argument", &.{value});
     };
     return 0;
 }
 
 pub fn mlx_map_string_to_array_get(value: *mlx_array, map: mlx_map_string_to_array, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
-    const found = m.entries.get(std.mem.span(key)) orelse return -1;
+    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_array_get", "null handle", &.{})));
+    const found = m.entries.get(std.mem.span(key)) orelse return failOp("mlx_map_string_to_array_get", "not found", &.{});
     return mlx_array_set(value, found);
 }
 
@@ -8882,35 +9132,35 @@ pub fn mlx_map_string_to_string_free(map: mlx_map_string_to_string) callconv(.c)
 }
 
 pub fn mlx_map_string_to_string_insert(map: mlx_map_string_to_string, key: [*:0]const u8, value: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_string_insert", "null handle", &.{})));
     const k_slice = std.mem.span(key);
-    const v_dup = std.heap.c_allocator.dupeSentinel(u8, std.mem.span(value), 0) catch return -1;
+    const v_dup = std.heap.c_allocator.dupeSentinel(u8, std.mem.span(value), 0) catch |err_val| return failOpErr("mlx_map_string_to_string_insert", err_val, &.{});
     if (m.entries.getPtr(k_slice)) |existing| {
         std.heap.c_allocator.free(existing.*);
         existing.* = v_dup;
         return 0;
     }
-    const k_dup = std.heap.c_allocator.dupeSentinel(u8, k_slice, 0) catch {
+    const k_dup = std.heap.c_allocator.dupeSentinel(u8, k_slice, 0) catch |err_val| {
         std.heap.c_allocator.free(v_dup);
-        return -1;
+        return failOpErr("mlx_map_string_to_string_insert", err_val, &.{});
     };
-    m.keys_z.append(std.heap.c_allocator, k_dup) catch {
+    m.keys_z.append(std.heap.c_allocator, k_dup) catch |err_val| {
         std.heap.c_allocator.free(k_dup);
         std.heap.c_allocator.free(v_dup);
-        return -1;
+        return failOpErr("mlx_map_string_to_string_insert", err_val, &.{});
     };
-    m.entries.put(std.heap.c_allocator, k_dup, v_dup) catch {
+    m.entries.put(std.heap.c_allocator, k_dup, v_dup) catch |err_val| {
         _ = m.keys_z.pop();
         std.heap.c_allocator.free(k_dup);
         std.heap.c_allocator.free(v_dup);
-        return -1;
+        return failOpErr("mlx_map_string_to_string_insert", err_val, &.{});
     };
     return 0;
 }
 
 pub fn mlx_map_string_to_string_get(value: *[*:0]const u8, map: mlx_map_string_to_string, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
-    const found = m.entries.get(std.mem.span(key)) orelse return -1;
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_string_get", "null handle", &.{})));
+    const found = m.entries.get(std.mem.span(key)) orelse return failOp("mlx_map_string_to_string_get", "not found", &.{});
     value.* = found.ptr;
     return 0;
 }
@@ -8998,7 +9248,7 @@ const IoBox = struct { desc: ?*anyopaque, vtable: mlx_io_vtable };
 
 fn newIo(desc: ?*anyopaque, vtable: mlx_io_vtable) ?*anyopaque {
     const io = std.heap.c_allocator.create(IoBox) catch {
-        recordError("mlx_io: out of memory");
+        setFrameCause(null, "mlx_io: out of memory");
         return null;
     };
     io.* = .{ .desc = desc, .vtable = vtable };
@@ -9028,12 +9278,12 @@ pub fn mlx_io_writer_free(io: mlx_io_writer) callconv(.c) c_int {
 /// The stream, or null after recording stock's error when it is empty, closed or bad.
 fn readyIo(ctx: ?*anyopaque, comptime prefix: []const u8) ?*IoBox {
     const io: *IoBox = @ptrCast(@alignCast(ctx orelse {
-        recordError("expected a non-empty mlx_io object");
+        setFrameCause(null, "expected a non-empty mlx_io object");
         return null;
     }));
     if (io.vtable.good(io.desc) and io.vtable.is_open(io.desc)) return io;
     var buf: [512]u8 = undefined;
-    recordError(std.fmt.bufPrint(&buf, prefix ++ "{s}", .{std.mem.span(io.vtable.label(io.desc))}) catch prefix);
+    setFrameCause(null, std.fmt.bufPrint(&buf, prefix ++ "{s}", .{std.mem.span(io.vtable.label(io.desc))}) catch prefix);
     return null;
 }
 
@@ -9271,7 +9521,7 @@ pub fn mlx_save(file: [*:0]const u8, a: mlx_array) callconv(.c) c_int {
 }
 
 pub fn mlx_save_writer(out_stream: mlx_io_writer, a: mlx_array) callconv(.c) c_int {
-    const io = readyIo(out_stream.ctx, "[save] Failed to open ") orelse return -1;
+    const io = readyIo(out_stream.ctx, "[save] Failed to open ") orelse return failOp("mlx_save_writer", "invalid argument", &.{a});
     saveNpyImpl(.{ .writer = io }, a) catch |err| {
         _ = failWithError("mlx_save_writer", err);
         return 1;
@@ -9280,7 +9530,7 @@ pub fn mlx_save_writer(out_stream: mlx_io_writer, a: mlx_array) callconv(.c) c_i
 }
 
 pub fn mlx_save_safetensors_writer(out_stream: mlx_io_writer, param: mlx_map_string_to_array, metadata: mlx_map_string_to_string) callconv(.c) c_int {
-    const io = readyIo(out_stream.ctx, "[save_safetensors] Failed to open ") orelse return -1;
+    const io = readyIo(out_stream.ctx, "[save_safetensors] Failed to open ") orelse return failOp("mlx_save_safetensors_writer", "invalid argument", &.{});
     return saveSafetensorsTo(.{ .writer = io }, param, metadata);
 }
 
@@ -9294,21 +9544,19 @@ pub fn mlx_save_safetensors(
 
 fn saveSafetensorsTo(target: SaveTarget, param: mlx_map_string_to_array, metadata: mlx_map_string_to_string) c_int {
     const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse {
-        recordError("expected a non-empty mlx_map_string_to_array");
+        _ = failErr("expected a non-empty mlx_map_string_to_array");
         return 1;
     }));
     const mm: *MapStrStrBox = @ptrCast(@alignCast(metadata.ctx orelse {
-        recordError("expected a non-empty mlx_map_string_to_string");
+        _ = failErr("expected a non-empty mlx_map_string_to_string");
         return 1;
     }));
     saveSafetensorsImpl(target, pm, mm) catch |err| {
         if (err == error.InvalidDType) {
-            recordError("[save_safetensors] received invalid dtype.");
+            _ = failErr("[save_safetensors] received invalid dtype.");
             return 1;
         }
-        var msg_buf: [128]u8 = undefined;
-        const msg = std.fmt.bufPrint(&msg_buf, "mlx_save_safetensors: {s}", .{@errorName(err)}) catch "mlx_save_safetensors failed";
-        recordError(msg);
+        _ = failOpErr("mlx_save_safetensors", err, &.{});
         return 1;
     };
     return 0;
@@ -9316,9 +9564,7 @@ fn saveSafetensorsTo(target: SaveTarget, param: mlx_map_string_to_array, metadat
 
 /// Records `<what>: <error name>` and returns the failure code.
 fn failWithError(comptime what: []const u8, err: anyerror) c_int {
-    var msg_buf: [128]u8 = undefined;
-    const msg = std.fmt.bufPrint(&msg_buf, what ++ ": {s}", .{@errorName(err)}) catch what ++ " failed";
-    return failErr(msg);
+    return failOpErr(what, err, &.{});
 }
 
 // ── Map iterators (mlx-c map.h) ──────────────────────────────────────────────
@@ -9360,16 +9606,16 @@ pub fn mlx_map_string_to_array_iterator_new(map: mlx_map_string_to_array) callco
 
 pub fn mlx_map_string_to_array_iterator_next(key: *?[*:0]const u8, value: *mlx_array, it: mlx_map_string_to_array_iterator) callconv(.c) c_int {
     const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse {
-        recordError("expected a non-empty mlx_map_string_to_array_iterator");
+        _ = failErr("expected a non-empty mlx_map_string_to_array_iterator");
         return 1;
     }));
     const m: *MapStrArrBox = @ptrCast(@alignCast(it.map_ctx orelse {
-        recordError("expected a non-empty mlx_map_string_to_array");
+        _ = failErr("expected a non-empty mlx_map_string_to_array");
         return 1;
     }));
     const entry = nextMapKey(mlx_array, cur, m.keys_z.items, &m.entries) orelse return 2;
     key.* = m.keys_z.items[cur.next - 1].ptr;
-    _ = mlx_array_set(value, entry.value_ptr.*);
+    if (mlx_array_set(value, entry.value_ptr.*) != 0) return 1;
     return 0;
 }
 
@@ -9386,11 +9632,11 @@ pub fn mlx_map_string_to_string_iterator_new(map: mlx_map_string_to_string) call
 
 pub fn mlx_map_string_to_string_iterator_next(key: *?[*:0]const u8, value: *?[*:0]const u8, it: mlx_map_string_to_string_iterator) callconv(.c) c_int {
     const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse {
-        recordError("expected a non-empty mlx_map_string_to_string_iterator");
+        _ = failErr("expected a non-empty mlx_map_string_to_string_iterator");
         return 1;
     }));
     const m: *MapStrStrBox = @ptrCast(@alignCast(it.map_ctx orelse {
-        recordError("expected a non-empty mlx_map_string_to_string");
+        _ = failErr("expected a non-empty mlx_map_string_to_string");
         return 1;
     }));
     const entry = nextMapKey([:0]u8, cur, m.keys_z.items, &m.entries) orelse return 2;
@@ -9658,7 +9904,10 @@ fn loadSafetensorsImpl(source: LoadSource, arrays: mlx_map_string_to_array, meta
         defer alloc.free(k);
         const v = try alloc.dupeSentinel(u8, kv.value_ptr.*, 0);
         defer alloc.free(v);
-        if (mlx_map_string_to_string_insert(meta, k.ptr, v.ptr) != 0) return error.OutOfMemory;
+        if (mlx_map_string_to_string_insert(meta, k.ptr, v.ptr) != 0) {
+            tagFrameCause(error.OutOfMemory);
+            return error.OutOfMemory;
+        }
     }
 
     for (header.tensors) |t| {
@@ -9673,7 +9922,10 @@ fn loadSafetensorsImpl(source: LoadSource, arrays: mlx_map_string_to_array, meta
         defer _ = mlx_array_free(arr);
         const name = try alloc.dupeSentinel(u8, t.name, 0);
         defer alloc.free(name);
-        if (mlx_map_string_to_array_insert(arrays, name.ptr, arr) != 0) return error.OutOfMemory;
+        if (mlx_map_string_to_array_insert(arrays, name.ptr, arr) != 0) {
+            tagFrameCause(error.OutOfMemory);
+            return error.OutOfMemory;
+        }
     }
 }
 
@@ -9700,7 +9952,7 @@ pub fn mlx_load_safetensors(res_0: *mlx_map_string_to_array, res_1: *mlx_map_str
 }
 
 pub fn mlx_load_safetensors_reader(res_0: *mlx_map_string_to_array, res_1: *mlx_map_string_to_string, in_stream: mlx_io_reader, _: mlx_stream) callconv(.c) c_int {
-    const io = readyIo(in_stream.ctx, "[load_safetensors] Failed to open ") orelse return -1;
+    const io = readyIo(in_stream.ctx, "[load_safetensors] Failed to open ") orelse return failOp("mlx_load_safetensors_reader", "invalid argument", &.{});
     return loadSafetensorsFrom("mlx_load_safetensors_reader", res_0, res_1, .{ .reader = io });
 }
 
@@ -9847,6 +10099,7 @@ fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
         var out = mlx_array_new();
         if (mlx_transpose(&out, arr, s) != 0) {
             _ = mlx_array_free(out);
+            tagFrameCause(error.TransposeFailed);
             return error.TransposeFailed;
         }
         return out;
@@ -9876,6 +10129,7 @@ fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
     var out = mlx_array_new();
     if (mlx_transpose(&out, arr, .{}) != 0) {
         _ = mlx_array_free(out);
+        tagFrameCause(error.TransposeFailed);
         return error.TransposeFailed;
     }
     return out;
@@ -9886,7 +10140,7 @@ pub fn mlx_load(res: *mlx_array, file: [*:0]const u8, s: mlx_stream) callconv(.c
 }
 
 pub fn mlx_load_reader(res: *mlx_array, in_stream: mlx_io_reader, s: mlx_stream) callconv(.c) c_int {
-    const io = readyIo(in_stream.ctx, "[load] Failed to open ") orelse return -1;
+    const io = readyIo(in_stream.ctx, "[load] Failed to open ") orelse return failOp("mlx_load_reader", "invalid argument", &.{});
     return loadNpyFrom(res, .{ .reader = io }, s);
 }
 
@@ -10246,76 +10500,76 @@ fn tryReshapeLayout(in: TensorLayout, new_dims: []const i32) ?TensorLayout {
 // ── Shape, View & Movement Ops ───────────────────────────────────────────────
 
 pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_reshape", a) orelse return -1;
-    if (src.isEmpty() or shape_num > ext.types.MAX_DIMS) return -1;
+    const src = logicalBoxFromArr("mlx_reshape", a) orelse return failOp("mlx_reshape", "null array handle", &.{a});
+    if (src.isEmpty() or shape_num > ext.types.MAX_DIMS) return failOp("mlx_reshape", "empty array", &.{a});
     if (src.meta().dtype == .complex64) return failErr("[reshape] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[reshape] float64 is not supported on the GPU");
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var infer_idx: ?usize = null;
     var prod: usize = 1;
     if (shape_num > 0) {
-        const sp = shape orelse return -1;
+        const sp = shape orelse return failOp("mlx_reshape", "null shape pointer", &.{a});
         for (0..shape_num) |i| {
             if (sp[i] == -1) {
-                if (infer_idx != null) return -1;
+                if (infer_idx != null) return failOp("mlx_reshape", "incompatible reshape", &.{a});
                 infer_idx = i;
             } else if (sp[i] < 0) {
-                return -1;
+                return failOp("mlx_reshape", "incompatible reshape", &.{a});
             } else {
                 dims[i] = @intCast(sp[i]);
-                prod = std.math.mul(usize, prod, @intCast(sp[i])) catch return -1;
+                prod = std.math.mul(usize, prod, @intCast(sp[i])) catch |err_val| return failOpErr("mlx_reshape", err_val, &.{a});
             }
         }
     }
     if (infer_idx) |ii| {
         const total = src.meta().elemCount();
-        if (prod == 0 or (total % prod) != 0) return -1;
-        dims[ii] = std.math.cast(i32, total / prod) orelse return -1;
+        if (prod == 0 or (total % prod) != 0) return failOp("mlx_reshape", "incompatible reshape", &.{a});
+        dims[ii] = std.math.cast(i32, total / prod) orelse return failOp("mlx_reshape", "integer overflow", &.{a});
     } else if (prod != src.meta().elemCount()) {
-        return -1;
+        return failOp("mlx_reshape", "incompatible reshape", &.{a});
     }
 
     if (tryReshapeLayout(src.layout(), dims[0..shape_num])) |reshaped| {
-        const view = makeLogicalView(src, reshaped) catch return -1;
+        const view = makeLogicalView(src, reshaped) catch |err_val| return failOpErr("mlx_reshape", err_val, &.{a});
         assignLogicalResult(res, view);
         return 0;
     }
 
-    const base_box = ensureContiguousLogical(src) catch return -1;
+    const base_box = ensureContiguousLogical(src) catch |err_val| return failOpErr("mlx_reshape", err_val, &.{a});
     defer base_box.release();
-    const reshaped = tryReshapeLayout(base_box.layout(), dims[0..shape_num]) orelse return -1;
-    const view = makeLogicalView(base_box, reshaped) catch return -1;
+    const reshaped = tryReshapeLayout(base_box.layout(), dims[0..shape_num]) orelse return failOp("mlx_reshape", "incompatible reshape", &.{a});
+    const view = makeLogicalView(base_box, reshaped) catch |err_val| return failOpErr("mlx_reshape", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
 }
 
 pub fn mlx_transpose_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_transpose_axes", a) orelse return -1;
-    if (src.isEmpty() or axes_num != src.meta().ndim) return -1;
+    const src = logicalBoxFromArr("mlx_transpose_axes", a) orelse return failOp("mlx_transpose_axes", "null array handle", &.{a});
+    if (src.isEmpty() or axes_num != src.meta().ndim) return failOp("mlx_transpose_axes", "empty array", &.{a});
     if (src.meta().dtype == .complex64) return failErr("[transpose] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[transpose] float64 is not supported on the GPU");
     var out_shape: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
     var seen: [ext.types.MAX_DIMS]bool = @splat(false);
     if (axes_num > 0) {
-        const ap = axes orelse return -1;
+        const ap = axes orelse return failOp("mlx_transpose_axes", "null axes pointer", &.{a});
         for (0..axes_num) |i| {
-            const ax = normAxis(ap[i], axes_num) orelse return -1;
-            if (seen[ax]) return -1;
+            const ax = normAxis(ap[i], axes_num) orelse return failOp("mlx_transpose_axes", "axis out of bounds", &.{a});
+            if (seen[ax]) return failOp("mlx_transpose_axes", "duplicate axis", &.{a});
             seen[ax] = true;
             out_shape[i] = src.meta().shape[ax];
             out_strides[i] = src.meta().strides[ax];
         }
     }
     const new_layout = transposeLayout(src.layout(), out_shape[0..axes_num], out_strides[0..axes_num]);
-    const view = makeLogicalView(src, new_layout) catch return -1;
+    const view = makeLogicalView(src, new_layout) catch |err_val| return failOpErr("mlx_transpose_axes", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
 }
 
 pub fn mlx_transpose(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_transpose", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_transpose", a) orelse return failOp("mlx_transpose", "null array handle", &.{a});
+    if (src.isEmpty()) return failOp("mlx_transpose", "empty array", &.{a});
     const nd = src.meta().ndim;
     var axes: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |i| axes[i] = @intCast(nd - 1 - i);
@@ -10323,11 +10577,11 @@ pub fn mlx_transpose(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) 
 }
 
 pub fn mlx_swapaxes(res: *mlx_array, a: mlx_array, axis1: c_int, axis2: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_swapaxes", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_swapaxes", a) orelse return failOp("mlx_swapaxes", "null array handle", &.{a});
+    if (src.isEmpty()) return failOp("mlx_swapaxes", "empty array", &.{a});
     const nd = src.meta().ndim;
-    const a1 = normAxis(axis1, nd) orelse return -1;
-    const a2 = normAxis(axis2, nd) orelse return -1;
+    const a1 = normAxis(axis1, nd) orelse return failOp("mlx_swapaxes", "axis out of bounds", &.{a});
+    const a2 = normAxis(axis2, nd) orelse return failOp("mlx_swapaxes", "axis out of bounds", &.{a});
     var axes: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |i| axes[i] = @intCast(i);
     const tmp = axes[a1];
@@ -10340,12 +10594,15 @@ pub fn mlx_swapaxes(res: *mlx_array, a: mlx_array, axis1: c_int, axis2: c_int, s
 /// return the input itself, otherwise the transpose view with `source` moved to `destination`.
 pub fn mlx_moveaxis(res: *mlx_array, a: mlx_array, source: c_int, destination: c_int, s: mlx_stream) callconv(.c) c_int {
     if (a.ctx == null) return failErr("[moveaxis] expected a non-empty mlx_array");
-    const src = logicalBoxFromArr("mlx_moveaxis", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_moveaxis", a) orelse return failOp("mlx_moveaxis", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("[moveaxis] expected a non-empty mlx_array");
     const nd = src.meta().ndim;
     const from = normAxis(source, nd) orelse return failErr("[moveaxis] Invalid source axis");
     const to = normAxis(destination, nd) orelse return failErr("[moveaxis] Invalid destination axis");
-    if (from == to) return mlx_array_set(res, a);
+    if (from == to) {
+        src.requireViewable() catch |e| return failOpErr("mlx_moveaxis", e, &.{a});
+        return mlx_array_set(res, a);
+    }
     var axes: [ext.types.MAX_DIMS]c_int = @splat(0);
     var next: usize = 0;
     for (0..nd) |i| {
@@ -10363,8 +10620,8 @@ pub fn mlx_moveaxis(res: *mlx_array, a: mlx_array, source: c_int, destination: c
 /// The owner of expand_dims. As stock does, each axis is normalized against the result's rank,
 /// the axes must name distinct positions, and each new axis is a size-1 view axis of stride 1.
 pub fn mlx_expand_dims_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_expand_dims_axes", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_expand_dims_axes", a) orelse return failOp("mlx_expand_dims_axes", "null array handle", &.{a});
+    if (src.isEmpty()) return failOp("mlx_expand_dims_axes", "empty array", &.{a});
     if (src.meta().dtype == .complex64) return failErr("[expand_dims] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[expand_dims] float64 is not supported on the GPU");
     const in_nd: usize = src.meta().ndim;
@@ -10372,7 +10629,7 @@ pub fn mlx_expand_dims_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int
     const out_nd: usize = in_nd + axes_num;
     var inserted: [ext.types.MAX_DIMS]bool = @splat(false);
     if (axes_num > 0) {
-        const ap = axes orelse return -1;
+        const ap = axes orelse return failOp("mlx_expand_dims_axes", "null axes pointer", &.{a});
         for (ap[0..axes_num]) |axis| {
             const ax = normAxis(axis, out_nd) orelse return failErr("[expand_dims] axis out of bounds for the result's rank");
             if (inserted[ax]) return failErr("[expand_dims] received duplicate axes");
@@ -10394,7 +10651,7 @@ pub fn mlx_expand_dims_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int
             si += 1;
         }
     }
-    const view = makeLogicalView(src, new_layout) catch return -1;
+    const view = makeLogicalView(src, new_layout) catch |err_val| return failOpErr("mlx_expand_dims_axes", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
 }
@@ -10406,14 +10663,14 @@ pub fn mlx_expand_dims(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream
 /// The owner of squeeze. As stock does, each axis must be in range and of size 1, and no axis may
 /// repeat; the view drops those axes and keeps the strides of the rest.
 pub fn mlx_squeeze_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_squeeze_axes", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_squeeze_axes", a) orelse return failOp("mlx_squeeze_axes", "null array handle", &.{a});
+    if (src.isEmpty()) return failOp("mlx_squeeze_axes", "empty array", &.{a});
     if (src.meta().dtype == .complex64) return failErr("[squeeze] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[squeeze] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     var dropped: [ext.types.MAX_DIMS]bool = @splat(false);
     if (axes_num > 0) {
-        const ap = axes orelse return -1;
+        const ap = axes orelse return failOp("mlx_squeeze_axes", "null axes pointer", &.{a});
         for (ap[0..axes_num]) |axis| {
             const ax = normAxis(axis, nd) orelse return failErr("[squeeze] axis out of bounds");
             if (src.meta().shape[ax] != 1) return failErr("[squeeze] cannot squeeze an axis whose size is not 1");
@@ -10432,7 +10689,7 @@ pub fn mlx_squeeze_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, ax
         out_nd += 1;
     }
     new_layout.ndim = @intCast(out_nd);
-    const view = makeLogicalView(src, new_layout) catch return -1;
+    const view = makeLogicalView(src, new_layout) catch |err_val| return failOpErr("mlx_squeeze_axes", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
 }
@@ -10443,7 +10700,7 @@ pub fn mlx_squeeze_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_strea
 
 /// Squeezes every size-1 axis.
 pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_squeeze", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_squeeze", a) orelse return failOp("mlx_squeeze", "null array handle", &.{a});
     var axes: [ext.types.MAX_DIMS]c_int = undefined;
     var n: usize = 0;
     for (src.meta().shapeSlice(), 0..) |d, i| {
@@ -10458,7 +10715,7 @@ pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
 /// the input's strides; otherwise every new or size-1 input axis has stride 0 (also where the
 /// target axis is 1), and an empty result has row-major strides.
 pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_broadcast_to", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_broadcast_to", a) orelse return failOp("mlx_broadcast_to", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("[broadcast_to] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[broadcast_to] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[broadcast_to] float64 is not supported on the GPU");
@@ -10477,7 +10734,7 @@ pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, s
         }
     }
     const new_layout = broadcastLayout(src.layout(), target_dims[0..shape_num]);
-    const view = makeLogicalView(src, new_layout) catch return -1;
+    const view = makeLogicalView(src, new_layout) catch |err_val| return failOpErr("mlx_broadcast_to", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
 }
@@ -10508,13 +10765,13 @@ pub fn mlx_broadcast_arrays(res: *mlx_vector_array, inputs: mlx_vector_array, s:
         for (c.shape[0..nd], 0..) |d, i| dims[i] = d;
     }
     const out_vec = mlx_vector_array_new();
-    if (out_vec.ctx == null) return -1;
+    if (out_vec.ctx == null) return failOp("mlx_broadcast_arrays", "allocation failed", &.{});
     for (items) |item| {
         var view = mlx_array_new();
         defer _ = mlx_array_free(view);
         if (mlx_broadcast_to(&view, item, &dims, nd, s) != 0 or mlx_vector_array_append_value(out_vec, view) != 0) {
             _ = mlx_vector_array_free(out_vec);
-            return -1;
+            return failOpInner("mlx_broadcast_arrays", &.{});
         }
     }
     if (res.ctx != null) _ = mlx_vector_array_free(res.*);
@@ -10543,7 +10800,7 @@ pub fn mlx_meshgrid(
     if (ndim > ext.types.MAX_DIMS) return failErr("[meshgrid] too many input arrays");
 
     const shaped_vec = mlx_vector_array_new();
-    if (shaped_vec.ctx == null) return -1;
+    if (shaped_vec.ctx == null) return failOp("mlx_meshgrid", "invalid argument", &.{});
     if (ndim == 0) {
         if (res.ctx != null) _ = mlx_vector_array_free(res.*);
         res.* = shaped_vec;
@@ -10553,7 +10810,7 @@ pub fn mlx_meshgrid(
     for (items, 0..) |item, i| {
         const box = logicalBoxFromArr("mlx_meshgrid", item) orelse {
             _ = mlx_vector_array_free(shaped_vec);
-            return -1;
+            return failOp("mlx_meshgrid", "invalid argument", &.{});
         };
         if (box.isEmpty()) {
             _ = mlx_vector_array_free(shaped_vec);
@@ -10583,7 +10840,7 @@ pub fn mlx_meshgrid(
         defer _ = mlx_array_free(r);
         if (mlx_reshape(&r, item, &shp, ndim, s) != 0 or mlx_vector_array_append_value(shaped_vec, r) != 0) {
             _ = mlx_vector_array_free(shaped_vec);
-            return -1;
+            return failOp("mlx_meshgrid", "invalid argument", &.{});
         }
     }
 
@@ -10617,7 +10874,7 @@ pub fn mlx_roll_axes(
     axes_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const src = deviceBoxFromArr("roll_axes", a) orelse return -1;
+    const src = deviceBoxFromArr("roll_axes", a) orelse return failDeviceBox("mlx_roll_axes", a);
     if (src.storage == .empty) return failErr("[roll] the array handle is empty");
     if (axes_num == 0) return mlx_array_set(res, a);
     if (shift_num < axes_num) return failErr("[roll] At least one shift value per axis is required.");
@@ -10627,7 +10884,7 @@ pub fn mlx_roll_axes(
 
     var cur = mlx_array_new();
     defer _ = mlx_array_free(cur);
-    if (mlx_array_set(&cur, a) != 0) return -1;
+    if (mlx_array_set(&cur, a) != 0) return failOp("mlx_roll_axes", "invalid argument", &.{a});
 
     var base_stops: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |d| base_stops[d] = @intCast(src.meta().shape[d]);
@@ -10646,23 +10903,23 @@ pub fn mlx_roll_axes(
         starts[ax] = @intCast(split_index);
         var tail = mlx_array_new();
         defer _ = mlx_array_free(tail);
-        if (mlx_slice(&tail, cur, &starts, nd, &stops, nd, &steps, nd, s) != 0) return -1;
+        if (mlx_slice(&tail, cur, &starts, nd, &stops, nd, &steps, nd, s) != 0) return failOp("mlx_roll_axes", "invalid argument", &.{a});
 
         starts[ax] = 0;
         stops[ax] = @intCast(split_index);
         var head = mlx_array_new();
         defer _ = mlx_array_free(head);
-        if (mlx_slice(&head, cur, &starts, nd, &stops, nd, &steps, nd, s) != 0) return -1;
+        if (mlx_slice(&head, cur, &starts, nd, &stops, nd, &steps, nd, s) != 0) return failOp("mlx_roll_axes", "invalid argument", &.{a});
 
         const pair = [_]mlx_array{ tail, head };
         const vec = mlx_vector_array_new_data(&pair, 2);
-        if (vec.ctx == null) return -1;
+        if (vec.ctx == null) return failOp("mlx_roll_axes", "invalid argument", &.{a});
         defer _ = mlx_vector_array_free(vec);
 
         var next = mlx_array_new();
         if (mlx_concatenate_axis(&next, vec, @intCast(ax), s) != 0) {
             _ = mlx_array_free(next);
-            return -1;
+            return failOp("mlx_roll_axes", "invalid argument", &.{a});
         }
         _ = mlx_array_free(cur);
         cur = next;
@@ -10691,7 +10948,7 @@ pub fn mlx_roll(
     shift_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const src = deviceBoxFromArr("roll", a) orelse return -1;
+    const src = deviceBoxFromArr("roll", a) orelse return failDeviceBox("mlx_roll", a);
     if (src.storage == .empty) return failErr("[roll] the array handle is empty");
     const total = sumRollShifts(shift, shift_num) orelse return failErr("[roll] invalid or overflowing shift");
     var orig_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
@@ -10700,13 +10957,13 @@ pub fn mlx_roll(
 
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return failOp("mlx_roll", "invalid argument", &.{a});
 
     const shifts = [_]c_int{total};
     const axes = [_]c_int{0};
     var rolled = mlx_array_new();
     defer _ = mlx_array_free(rolled);
-    if (mlx_roll_axes(&rolled, flat, &shifts, 1, &axes, 1, s) != 0) return -1;
+    if (mlx_roll_axes(&rolled, flat, &shifts, 1, &axes, 1, s) != 0) return failOp("mlx_roll", "invalid argument", &.{a});
     return mlx_reshape(res, rolled, &orig_shape, orig_nd, s);
 }
 
@@ -10720,41 +10977,41 @@ pub fn mlx_as_strided(
     offset: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_as_strided", a) orelse return -1;
-    if (src.isEmpty() or shape_num > ext.types.MAX_DIMS or strides_num != shape_num) return -1;
+    const src = logicalBoxFromArr("mlx_as_strided", a) orelse return failOp("mlx_as_strided", "null array handle", &.{a});
+    if (src.isEmpty() or shape_num > ext.types.MAX_DIMS or strides_num != shape_num) return failOp("mlx_as_strided", "empty array", &.{a});
     if (src.meta().dtype == .complex64) return failErr("[as_strided] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[as_strided] float64 is not supported on the GPU");
-    const base_box = ensureContiguousLogical(src) catch return -1;
+    const base_box = ensureContiguousLogical(src) catch |err_val| return failOpErr("mlx_as_strided", err_val, &.{a});
     defer base_box.release();
-    const delta_bytes = std.math.mul(usize, offset, base_box.meta().byteSize()) catch return -1;
+    const delta_bytes = std.math.mul(usize, offset, base_box.meta().byteSize()) catch |err_val| return failOpErr("mlx_as_strided", err_val, &.{a});
     var out_shape: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
     if (shape_num > 0) {
-        const sp = shape orelse return -1;
-        const stp = strides orelse return -1;
+        const sp = shape orelse return failOp("mlx_as_strided", "null shape pointer", &.{a});
+        const stp = strides orelse return failOp("mlx_as_strided", "null strides pointer", &.{a});
         for (0..shape_num) |i| {
             out_shape[i] = @intCast(sp[i]);
             out_strides[i] = stp[i];
         }
     }
     const new_layout = asStridedViewLayout(base_box.layout(), out_shape[0..shape_num], out_strides[0..shape_num]);
-    const view = makeLogicalViewWithOffset(base_box, new_layout, base_box.meta().dtype, delta_bytes) catch return -1;
+    const view = makeLogicalViewWithOffset(base_box, new_layout, base_box.meta().dtype, delta_bytes) catch |err_val| return failOpErr("mlx_as_strided", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
 }
 
 pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_view", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_view", a) orelse return failOp("mlx_view", "null array handle", &.{a});
+    if (src.isEmpty()) return failOp("mlx_view", "empty array", &.{a});
     if (src.meta().dtype == .complex64 or dtype == .complex64) return failErr("[view] complex64 is not supported");
     if (src.meta().dtype == .float64 or dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[view] float64 is not supported on the GPU");
-        const base_box = ensureContiguousLogical(src) catch return -1;
+        const base_box = ensureContiguousLogical(src) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
         defer base_box.release();
-        base_box.ensureHostReadable() catch return -1;
+        base_box.ensureHostReadable() catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
         const old_bs = base_box.meta().byteSize();
         const new_bs = mlx_dtype_size(dtype);
-        if (new_bs == 0) return -1;
+        if (new_bs == 0) return failOp("mlx_view", "invalid argument", &.{a});
         var dims = base_box.meta().shape;
         const nd = base_box.meta().ndim;
         if (nd == 0) {
@@ -10765,36 +11022,36 @@ pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) 
             dims[nd - 1] = @intCast(last_bytes / new_bs);
         }
         if (dtype == .float64) {
-            const out = allocHostF64Box(dims[0..nd]) catch return -1;
+            const out = allocHostF64Box(dims[0..nd]) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
             const nb = out.meta().nbytes();
             if (nb > 0) @memcpy(out.hostPtrAfterEnsure().?[0..nb], base_box.hostPtrAfterEnsure().?[0..nb]);
             assignLogicalResult(res, out);
             return 0;
         }
-        const new_dt = toQsDType(dtype) catch return -1;
-        const out = allocHostBox(dims[0..nd], new_dt) catch return -1;
+        const new_dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+        const out = allocHostBox(dims[0..nd], new_dt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
         const nb = out.meta().nbytes();
         if (nb > 0) @memcpy(out.hostPtrAfterEnsure().?[0..nb], base_box.hostPtrAfterEnsure().?[0..nb]);
         assignResult(res, out);
         return 0;
     }
-    const dev_src = src.asDevice("view") orelse return -1;
-    const new_dt = toQsDType(dtype) catch return -1;
-    const base_box = ensureContiguousBox(dev_src) catch return -1;
+    const dev_src = src.asDevice("view") orelse return failDeviceBox("mlx_view", src.toArray());
+    const new_dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+    const base_box = ensureContiguousBox(dev_src) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
     defer base_box.release();
     const old_bs = base_box.meta().dtype.byteSize();
     const new_bs = new_dt.byteSize();
     var dims = base_box.meta().shape;
     const nd = base_box.meta().ndim;
     if (nd == 0) {
-        if (old_bs != new_bs) return -1;
+        if (old_bs != new_bs) return failOp("mlx_view", "invalid argument", &.{a});
     } else {
         const last_bytes = @as(usize, @intCast(dims[nd - 1])) * old_bs;
-        if ((last_bytes % new_bs) != 0) return -1;
+        if ((last_bytes % new_bs) != 0) return failOp("mlx_view", "invalid argument", &.{a});
         dims[nd - 1] = @intCast(last_bytes / new_bs);
     }
-    const nt = base_box.viewBaseTensor().reinterpretDType(dims[0..nd], new_dt) catch return -1;
-    const view = makeViewBox(base_box, nt) catch return -1;
+    const nt = base_box.viewBaseTensor().reinterpretDType(dims[0..nd], new_dt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+    const view = makeViewBox(base_box, nt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
     assignResult(res, view);
     return 0;
 }
@@ -10820,8 +11077,8 @@ fn boxBufferBytes(box: *const LogicalBox) usize {
 }
 
 pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_contiguous", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_contiguous", a) orelse return failDeviceBox("mlx_contiguous", a);
+    if (src.isEmpty()) return failOp("mlx_contiguous", "invalid argument", &.{a});
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[contiguous] float64 is not supported on the GPU");
     const extra_bytes: usize = 16384;
     const in_buf_len = boxBufferBytes(src);
@@ -10831,30 +11088,30 @@ pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: m
     {
         return mlx_array_set(res, a);
     }
-    const out = copyLogicalContiguous(src) catch return -1;
+    const out = copyLogicalContiguous(src) catch |err_val| return failOpErr("mlx_contiguous", err_val, &.{a});
     assignLogicalResult(res, out);
     return 0;
 }
 
 pub fn mlx_copy(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_copy", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_copy", a) orelse return failDeviceBox("mlx_copy", a);
+    if (src.isEmpty()) return failOp("mlx_copy", "invalid argument", &.{a});
     if (src.meta().dtype == .complex64) {
         const out = if (isCpuStream(s))
-            (copyHostComplex64Contiguous(src) catch return -1)
+            (copyHostComplex64Contiguous(src) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a}))
         else
-            (stock_fft.copyComplex64ContiguousGpu(src) catch return -1);
+            (stock_fft.copyComplex64ContiguousGpu(src) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a}));
         assignLogicalResult(res, out);
         return 0;
     }
     if (src.meta().dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[copy] float64 is not supported on the GPU");
-        const out = copyHostF64PreserveLayout(src) catch return -1;
+        const out = copyHostF64PreserveLayout(src) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a});
         assignLogicalResult(res, out);
         return 0;
     }
-    const dev = src.asDevice("copy") orelse return -1;
-    const out = copyBoxContiguous(dev) catch return -1;
+    const dev = src.asDevice("copy") orelse return failDeviceBox("mlx_copy", src.toArray());
+    const out = copyBoxContiguous(dev) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a});
     assignResult(res, out);
     return 0;
 }
@@ -10876,15 +11133,18 @@ pub fn mlx_slice(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_slice", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_slice", a) orelse return failDeviceBox("mlx_slice", a);
+    if (src.isEmpty()) return failOp("mlx_slice", "invalid argument", &.{a});
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
-    if (start_num != nd or stop_num != nd or strides_num != nd) return -1;
-    if (nd == 0) return mlx_array_set(res, a);
-    const st_p = start orelse return -1;
-    const sp_p = stop orelse return -1;
-    const sr_p = strides orelse return -1;
+    if (start_num != nd or stop_num != nd or strides_num != nd) return failOp("mlx_slice", "invalid argument", &.{a});
+    if (nd == 0) {
+        src.requireViewable() catch |e| return failOpErr("mlx_slice", e, &.{a});
+        return mlx_array_set(res, a);
+    }
+    const st_p = start orelse return failOp("mlx_slice", "null slice pointer", &.{a});
+    const sp_p = stop orelse return failOp("mlx_slice", "null slice pointer", &.{a});
+    const sr_p = strides orelse return failOp("mlx_slice", "null strides pointer", &.{a});
 
     var out_shape: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
@@ -10894,7 +11154,7 @@ pub fn mlx_slice(
     for (0..nd) |d| {
         const dim: i64 = src.meta().shape[d];
         const step: i64 = sr_p[d];
-        if (step == 0) return -1;
+        if (step == 0) return failOp("mlx_slice", "invalid slice step", &.{a});
         if (step > 0) {
             const s0 = clampSliceIdx(st_p[d], dim);
             const s1 = clampSliceIdx(sp_p[d], dim);
@@ -10928,15 +11188,15 @@ pub fn mlx_slice(
 
     var byte_delta: usize = 0;
     if (!is_empty) {
-        if (elem_off < 0) return -1;
-        byte_delta = std.math.mul(usize, @as(usize, @intCast(elem_off)), src.meta().byteSize()) catch return -1;
+        if (elem_off < 0) return failOp("mlx_slice", "negative offset", &.{a});
+        byte_delta = std.math.mul(usize, @as(usize, @intCast(elem_off)), src.meta().byteSize()) catch |err_val| return failOpErr("mlx_slice", err_val, &.{a});
     }
 
     const new_layout = sliceViewLayout(src.layout(), out_shape[0..nd], out_strides[0..nd]);
-    const view = makeLogicalViewWithOffset(src, new_layout, src.meta().dtype, byte_delta) catch return -1;
+    const view = makeLogicalViewWithOffset(src, new_layout, src.meta().dtype, byte_delta) catch |err_val| return failOpErr("mlx_slice", err_val, &.{a});
     if (any_neg_step) {
         defer view.release();
-        const mat = copyLogicalContiguous(view) catch return -1;
+        const mat = copyLogicalContiguous(view) catch |err_val| return failOpErr("mlx_slice", err_val, &.{a});
         assignLogicalResult(res, mat);
         return 0;
     }
@@ -10960,21 +11220,21 @@ pub fn mlx_slice_update(
     // take the update in place, as MLX donates it (SliceUpdate::eval).
     if (res.ctx != null and res.ctx == src_arr.ctx and
         sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
-    const src = deviceBoxFromArr("slice_update", src_arr) orelse return -1;
-    const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return -1;
-    if (src.storage == .empty or upd_raw.storage == .empty) return -1;
+    const src = deviceBoxFromArr("slice_update", src_arr) orelse return failDeviceBox("mlx_slice_update", src_arr);
+    const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
+    if (src.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update", "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
-    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return -1;
-    const st_p = start orelse return -1;
-    const sp_p = stop orelse return -1;
-    const sr_p = strides orelse return -1;
+    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
+    const st_p = start orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
+    const sp_p = stop orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
+    const sr_p = strides orelse return failOp("mlx_slice_update", "null strides pointer", &.{ src_arr, update_arr });
 
     var upd_owned: ?*ArrayBox = null;
     defer if (upd_owned) |u| u.release();
     const upd = if (upd_raw.meta().dtype == src.meta().dtype)
         upd_raw
     else blk: {
-        const c = castBox(upd_raw, src.meta().dtype) catch return -1;
+        const c = castBox(upd_raw, src.meta().dtype) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
         upd_owned = c;
         break :blk c;
     };
@@ -10988,7 +11248,7 @@ pub fn mlx_slice_update(
         const dim: i64 = src.meta().shape[d];
         const step: i64 = sr_p[d];
         if (step == 0) {
-            return -1;
+            return failOp("mlx_slice_update", "ndim exceeds MAX_DIMS", &.{ src_arr, update_arr });
         }
         var s0: i64 = undefined;
         var len: i64 = undefined;
@@ -11008,20 +11268,20 @@ pub fn mlx_slice_update(
             len = if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
             full_overwrite = false;
         }
-        const len_i32 = std.math.cast(i32, len) orelse return -1;
+        const len_i32 = std.math.cast(i32, len) orelse return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
         slice_dims[d] = len_i32;
         starts_arr[d] = s0;
         steps_arr[d] = step;
-        total_elems = std.math.mul(u64, total_elems, @intCast(len_i32)) catch return -1;
+        total_elems = std.math.mul(u64, total_elems, @intCast(len_i32)) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     }
     // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
     // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
     // including on empty slices (`total_elems == 0`).
     if (!broadcastsInto(upd, slice_dims[0..nd])) {
-        return failErr("[slice_update] cannot broadcast update into slice shape");
+        return failOp("mlx_slice_update", "cannot broadcast update into slice shape", &.{ src_arr, update_arr });
     }
     if (total_elems == 0) {
-        const out_empty = copyBoxContiguous(src) catch return -1;
+        const out_empty = copyBoxContiguous(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
         assignResult(res, out_empty);
         return 0;
     }
@@ -11036,7 +11296,7 @@ pub fn mlx_slice_update(
             } else if (ud == 1) {
                 upd_bcast_strides[d] = 0;
             } else {
-                return -1;
+                return failOp("mlx_slice_update", "shape mismatch", &.{ src_arr, update_arr });
             }
         } else {
             upd_bcast_strides[d] = 0;
@@ -11045,7 +11305,7 @@ pub fn mlx_slice_update(
 
     // Full-overwrite fast path: skip redundant copy of `src` when the slice covers the entire tensor.
     if (full_overwrite) {
-        var ut_bcast = upd.gpuTensor() catch return -1;
+        var ut_bcast = upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
         ut_bcast.ndim = @intCast(nd);
         ut_bcast.shape = slice_dims;
         ut_bcast.strides = upd_bcast_strides;
@@ -11054,12 +11314,12 @@ pub fn mlx_slice_update(
                 return encodeTensorCopy(ctx, enc, st, outs[0].outputTensor());
             }
         };
-        const out_full = encodeOpAlloc1(&.{upd}, .{ .dims = src.meta().shapeSlice(), .dt = src.meta().dtype }, RunnerCopy.run, .{ut_bcast}) catch return -1;
+        const out_full = encodeOpAlloc1(&.{upd}, .{ .dims = src.meta().shapeSlice(), .dt = src.meta().dtype }, RunnerCopy.run, .{ut_bcast}) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
         assignResult(res, out_full);
         return 0;
     }
 
-    const out = copyBoxContiguous(src) catch return -1;
+    const out = copyBoxContiguous(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     defer out.release();
 
     // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
@@ -11069,8 +11329,8 @@ pub fn mlx_slice_update(
         out_elem_off += starts_arr[d] * out.meta().strides[d];
         slice_out_strides[d] = out.meta().strides[d] * steps_arr[d];
     }
-    if (out_elem_off < 0) return -1;
-    const out_byte_off = std.math.mul(usize, @intCast(out_elem_off), out.meta().dtype.byteSize()) catch return -1;
+    if (out_elem_off < 0) return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
+    const out_byte_off = std.math.mul(usize, @intCast(out_elem_off), out.meta().dtype.byteSize()) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     const dt = src.meta().dtype;
     const plan = stock_copy.planCopy(
         dt,
@@ -11082,14 +11342,14 @@ pub fn mlx_slice_update(
         out.meta().elemCount(),
         .GeneralGeneral,
         false,
-    ) catch return -1;
+    ) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: usize, pl: stock_copy.CopyPlan) ext.Error!void {
             return stock_copy.encodeCopyInplace(ctx, enc, ut, try ot.advanceBytes(off_b), &pl);
         }
     };
-    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch return -1), out.outputTensor(), out_byte_off, plan }) catch {
-        return -1;
+    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr })), out.outputTensor(), out_byte_off, plan }) catch {
+        return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
     };
     assignRetained(res, out);
     return 0;
@@ -11109,14 +11369,14 @@ fn runSliceUpdateOp(
     comptime op: stock_indexing.ScatterOp,
     s: mlx_stream,
 ) c_int {
-    const src = deviceBoxFromArr(op_name, src_arr) orelse return -1;
-    const upd_raw = deviceBoxFromArr(op_name, update_arr) orelse return -1;
-    if (src.storage == .empty or upd_raw.storage == .empty) return -1;
+    const src = deviceBoxFromArr(op_name, src_arr) orelse return failDeviceBox(op_name, src_arr);
+    const upd_raw = deviceBoxFromArr(op_name, update_arr) orelse return failDeviceBox(op_name, update_arr);
+    if (src.storage == .empty or upd_raw.storage == .empty) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
-    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return -1;
-    const st_p = start orelse return -1;
-    const sp_p = stop orelse return -1;
-    const sr_p = strides orelse return -1;
+    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp(op_name, "invalid argument", &.{ src_arr, update_arr });
+    const st_p = start orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });
+    const sp_p = stop orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });
+    const sr_p = strides orelse return failOp(op_name, "null strides pointer", &.{ src_arr, update_arr });
 
     var slice_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var starts: [ext.types.MAX_DIMS]i64 = @splat(0);
@@ -11126,7 +11386,7 @@ fn runSliceUpdateOp(
     for (0..nd) |d| {
         const dim: i64 = src.meta().shape[d];
         const step: i64 = sr_p[d];
-        if (step == 0) return -1;
+        if (step == 0) return failOp(op_name, "invalid slice step", &.{ src_arr, update_arr });
         if (step < 0) has_neg_strides = true;
         const len: i64 = if (step > 0) blk_p: {
             const s0 = clampSliceIdx(st_p[d], dim);
@@ -11144,10 +11404,10 @@ fn runSliceUpdateOp(
             const astep = -step;
             break :blk_n if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
         };
-        const len_u32 = std.math.cast(u32, len) orelse return -1;
+        const len_u32 = std.math.cast(u32, len) orelse return failOp(op_name, "integer overflow", &.{ src_arr, update_arr });
         slice_dims[d] = @intCast(len);
         if (slice_dims[d] != src.meta().shape[d]) full_slice = false;
-        total = std.math.mul(u32, total, len_u32) catch return -1;
+        total = std.math.mul(u32, total, len_u32) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
     }
 
     // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
@@ -11156,7 +11416,7 @@ fn runSliceUpdateOp(
         return failErr("[" ++ op_name ++ "] cannot broadcast update into slice shape");
     }
     if (total == 0) {
-        const out_empty = copyBoxContiguous(src) catch return -1;
+        const out_empty = copyBoxContiguous(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
         assignResult(res, out_empty);
         return 0;
     }
@@ -11165,7 +11425,7 @@ fn runSliceUpdateOp(
     if (!has_neg_strides and full_slice) {
         var upd_cast = mlx_array_new();
         defer _ = mlx_array_free(upd_cast);
-        if (mlx_astype(&upd_cast, update_arr, fromQsDType(src.meta().dtype), s) != 0) return -1;
+        if (mlx_astype(&upd_cast, update_arr, fromQsDType(src.meta().dtype), s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
         return switch (op) {
             .sum => mlx_add(res, src_arr, upd_cast, s),
             .max => mlx_maximum(res, src_arr, upd_cast, s),
@@ -11175,9 +11435,9 @@ fn runSliceUpdateOp(
         };
     }
 
-    const upd = castBox(upd_raw, src.meta().dtype) catch return -1;
+    const upd = castBox(upd_raw, src.meta().dtype) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
     defer upd.release();
-    upd.materializeIfLazy() catch return -1;
+    upd.materializeIfLazy() catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
     const upd_nd: usize = upd.meta().ndim;
     var upd_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
     for (nd - upd_nd..nd) |d| {
@@ -11186,7 +11446,7 @@ fn runSliceUpdateOp(
     }
 
     // SliceUpdate::eval_gpu (indexing.cpp:733-860): copy the source, then one kernel updates the slice in place.
-    const out = copyBoxStock(src, src.meta().dtype) catch return -1;
+    const out = copyBoxStock(src, src.meta().dtype) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
     defer out.release();
     var out_offset: i64 = 0;
     var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
@@ -11205,15 +11465,14 @@ fn runSliceUpdateOp(
         upd.layout().data_size,
         out.layout().data_size,
         out.meta().elemCount(),
-    ) catch return -1;
+    ) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off: i64, pl: stock_indexing.SliceUpdateOpPlan) ext.Error!void {
             return stock_indexing.encodeSliceUpdateOp(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, ot, off, &pl);
         }
     };
-    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch return -1), out.outputTensor(), out_offset, plan }) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr })), out.outputTensor(), out_offset, plan }) catch |e| {
+        return failOpErr(op_name, e, &.{ src_arr, update_arr });
     };
     assignRetained(res, out);
     return 0;
@@ -11293,19 +11552,19 @@ pub fn mlx_slice_update_inplace(
     strides_num: usize,
     _: mlx_stream,
 ) callconv(.c) c_int {
-    const dst_box = deviceBoxFromArr("slice_update_inplace", dst) orelse return -1;
+    const dst_box = deviceBoxFromArr("slice_update_inplace", dst) orelse return failDeviceBox("mlx_slice_update_inplace", dst);
     if (!dst_box.isWritable(.gpu)) return failErr("ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant");
-    const upd_raw = deviceBoxFromArr("slice_update_inplace", update) orelse return -1;
-    if (dst_box.storage == .empty or upd_raw.storage == .empty) return -1;
+    const upd_raw = deviceBoxFromArr("slice_update_inplace", update) orelse return failDeviceBox("mlx_slice_update_inplace", update);
+    if (dst_box.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update_inplace", "empty array", &.{ dst, update });
     const nd: usize = dst_box.meta().ndim;
-    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return -1;
+    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
 
     var upd_owned: ?*ArrayBox = null;
     defer if (upd_owned) |u| u.release();
     const upd = if (upd_raw.meta().dtype == dst_box.meta().dtype)
         upd_raw
     else blk: {
-        const c = castBox(upd_raw, dst_box.meta().dtype) catch return -1;
+        const c = castBox(upd_raw, dst_box.meta().dtype) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
         upd_owned = c;
         break :blk c;
     };
@@ -11317,22 +11576,22 @@ pub fn mlx_slice_update_inplace(
     for (0..nd) |d| {
         const dim: i64 = dst_box.meta().shape[d];
         const step: i64 = strides[d];
-        if (step <= 0) return -1;
+        if (step <= 0) return failOp("mlx_slice_update_inplace", "invalid slice step", &.{ dst, update });
         const s0 = clampSliceIdx(start[d], dim);
         const s1 = clampSliceIdx(stop[d], dim);
         const len: i64 = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
-        const len_i32 = std.math.cast(i32, len) orelse return -1;
+        const len_i32 = std.math.cast(i32, len) orelse return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
         slice_dims[d] = len_i32;
         out_elem_off += s0 * dst_box.meta().strides[d];
         slice_out_strides[d] = dst_box.meta().strides[d] * step;
-        total_elems = std.math.mul(u64, total_elems, @intCast(len_i32)) catch return -1;
+        total_elems = std.math.mul(u64, total_elems, @intCast(len_i32)) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
     }
     // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
     // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
     // including on empty slices (`total_elems == 0`) and donated `mlx_slice_update` paths.
-    if (!broadcastsInto(upd, slice_dims[0..nd])) return -1;
+    if (!broadcastsInto(upd, slice_dims[0..nd])) return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
     if (total_elems == 0) return 0;
-    if (out_elem_off < 0) return -1;
+    if (out_elem_off < 0) return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
 
     // Broadcast `upd` to `slice_dims`
     var upd_bcast_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
@@ -11345,7 +11604,7 @@ pub fn mlx_slice_update_inplace(
             } else if (ud == 1) {
                 upd_bcast_strides[d] = 0;
             } else {
-                return -1;
+                return failOp("mlx_slice_update_inplace", "shape mismatch", &.{ dst, update });
             }
         } else {
             upd_bcast_strides[d] = 0;
@@ -11353,7 +11612,7 @@ pub fn mlx_slice_update_inplace(
     }
 
     const dt = dst_box.meta().dtype;
-    const out_byte_off = std.math.mul(usize, @intCast(out_elem_off), dt.byteSize()) catch return -1;
+    const out_byte_off = std.math.mul(usize, @intCast(out_elem_off), dt.byteSize()) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
     const plan = stock_copy.planCopy(
         dt,
         dt,
@@ -11364,15 +11623,15 @@ pub fn mlx_slice_update_inplace(
         dst_box.meta().elemCount(),
         .GeneralGeneral,
         false,
-    ) catch return -1;
+    ) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
     const RunnerInplace = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: usize, pl: stock_copy.CopyPlan) ext.Error!void {
             return stock_copy.encodeCopyInplace(ctx, enc, ut, try ot.advanceBytes(off_b), &pl);
         }
     };
     const est_threads: u32 = @intCast(@min(total_elems, std.math.maxInt(u32)));
-    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch return -1), (dst_box.gpuTensor() catch return -1), out_byte_off, plan }) catch {
-        return -1;
+    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), (dst_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), out_byte_off, plan }) catch {
+        return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
     };
     return 0;
 }
@@ -11451,8 +11710,8 @@ pub fn mlx_slice_dynamic(
     slice_size_num: usize,
     _: mlx_stream,
 ) callconv(.c) c_int {
-    const src = deviceBoxFromArr("slice_dynamic", a) orelse return -1;
-    const st_raw = deviceBoxFromArr("slice_dynamic", start) orelse return -1;
+    const src = deviceBoxFromArr("slice_dynamic", a) orelse return failDeviceBox("mlx_slice_dynamic", a);
+    const st_raw = deviceBoxFromArr("slice_dynamic", start) orelse return failDeviceBox("mlx_slice_dynamic", start);
     if (src.storage == .empty or st_raw.storage == .empty) return failErr("[slice] the array handle is empty");
 
     const nd: usize = src.meta().ndim;
@@ -11468,14 +11727,14 @@ pub fn mlx_slice_dynamic(
     ) catch return failErr("[slice] invalid dynamic slice inputs");
     const out_dims = stock_slicing.validateDynamicSliceSize(src.meta().shapeSlice(), size_slice) catch return failErr("[slice] invalid slice size");
 
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], src.meta().dtype) catch return -1;
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
     if (out_tmp.elemCount() == 0) {
-        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
         assignResult(res, out_empty);
         return 0;
     }
 
-    src.materializeIfLazy() catch return -1;
+    src.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
     const plan = stock_copy.planCopy(
         src.meta().dtype,
         src.meta().dtype,
@@ -11486,7 +11745,7 @@ pub fn mlx_slice_dynamic(
         out_tmp.elemCount(),
         .GeneralGeneral,
         true,
-    ) catch return -1;
+    ) catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
 
     const CopyRunner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, io: ?ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
@@ -11494,20 +11753,20 @@ pub fn mlx_slice_dynamic(
         }
     };
     const out = if (norm.n_axes > 0) blk: {
-        const off_box = computeDynamicOffsetBox(st_raw, src.meta().strides, nd, norm) catch return -1;
+        const off_box = computeDynamicOffsetBox(st_raw, src.meta().strides, nd, norm) catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
         defer off_box.release();
         break :blk encodeOpAlloc1(
             &.{ src, off_box },
             .{ .dims = out_dims[0..nd], .dt = src.meta().dtype },
             CopyRunner.run,
-            .{ (src.gpuTensor() catch return -1), (off_box.gpuTensor() catch return -1), plan },
-        ) catch return -1;
+            .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start })), (off_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start })), plan },
+        ) catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
     } else encodeOpAlloc1(
         &.{src},
         .{ .dims = out_dims[0..nd], .dt = src.meta().dtype },
         CopyRunner.run,
-        .{ (src.gpuTensor() catch return -1), null, plan },
-    ) catch return -1;
+        .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start })), null, plan },
+    ) catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
     assignResult(res, out);
     return 0;
 }
@@ -11522,9 +11781,9 @@ pub fn mlx_slice_update_dynamic(
     axes_num: usize,
     _: mlx_stream,
 ) callconv(.c) c_int {
-    const src = deviceBoxFromArr("slice_update_dynamic", src_arr) orelse return -1;
-    const upd_raw = deviceBoxFromArr("slice_update_dynamic", update_arr) orelse return -1;
-    const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return -1;
+    const src = deviceBoxFromArr("slice_update_dynamic", src_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", src_arr);
+    const upd_raw = deviceBoxFromArr("slice_update_dynamic", update_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", update_arr);
+    const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", start_arr);
     if (src.storage == .empty or upd_raw.storage == .empty or st_raw.storage == .empty) return failErr("[slice_update] the array handle is empty");
 
     const nd: usize = src.meta().ndim;
@@ -11550,7 +11809,7 @@ pub fn mlx_slice_update_dynamic(
     }
 
     if (src.meta().elemCount() == 0) {
-        const out_empty = allocOutputBox(src.meta().shapeSlice(), src.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(src.meta().shapeSlice(), src.meta().dtype) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
         assignResult(res, out_empty);
         return 0;
     }
@@ -11562,12 +11821,12 @@ pub fn mlx_slice_update_dynamic(
         return 0;
     }
 
-    const upd_cast = castBox(upd_raw, src.meta().dtype) catch return -1;
+    const upd_cast = castBox(upd_raw, src.meta().dtype) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
     defer upd_cast.release();
-    upd_cast.materializeIfLazy() catch return -1;
+    upd_cast.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
     const upd_bc_layout = broadcastLayout(upd_cast.layout(), up_shape[0..nd]);
 
-    const out = copyBoxForDynamicSliceUpdate(src) catch return -1;
+    const out = copyBoxForDynamicSliceUpdate(src) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
     defer out.release();
 
     const plan = stock_copy.planCopy(
@@ -11580,7 +11839,7 @@ pub fn mlx_slice_update_dynamic(
         out.layout().data_size,
         .GeneralGeneral,
         true,
-    ) catch return -1;
+    ) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
 
     const CopyRunner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, oo: ?ext.Tensor, ot: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
@@ -11588,51 +11847,51 @@ pub fn mlx_slice_update_dynamic(
         }
     };
     if (norm.n_axes > 0) {
-        const off_box = computeDynamicOffsetBox(st_raw, out.meta().strides, nd, norm) catch return -1;
+        const off_box = computeDynamicOffsetBox(st_raw, out.meta().strides, nd, norm) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
         defer off_box.release();
         encodeOp(
             &.{ upd_cast, off_box },
             &.{out},
             CopyRunner.run,
-            .{ (upd_cast.gpuTensor() catch return -1), (off_box.gpuTensor() catch return -1), out.outputTensor(), plan },
-        ) catch return -1;
+            .{ (upd_cast.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr })), (off_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr })), out.outputTensor(), plan },
+        ) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
     } else {
         encodeOp(
             &.{upd_cast},
             &.{out},
             CopyRunner.run,
-            .{ (upd_cast.gpuTensor() catch return -1), null, out.outputTensor(), plan },
-        ) catch return -1;
+            .{ (upd_cast.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr })), null, out.outputTensor(), plan },
+        ) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
     }
     assignRetained(res, out);
     return 0;
 }
 
 pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
-    const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return -1));
-    if (vec.items.items.len == 0) return -1;
-    const first = deviceBoxFromArr("concatenate_axis", vec.items.items[0]) orelse return -1;
-    if (first.storage == .empty) return -1;
+    const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return failOp("mlx_concatenate_axis", "null handle", &.{})));
+    if (vec.items.items.len == 0) return failOp("mlx_concatenate_axis", "invalid argument", &.{});
+    const first = deviceBoxFromArr("concatenate_axis", vec.items.items[0]) orelse return failDeviceBox("mlx_concatenate_axis", vec.items.items[0]);
+    if (first.storage == .empty) return failOp("mlx_concatenate_axis", "empty array", &.{});
     const nd: usize = first.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return -1;
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_concatenate_axis", "axis out of bounds", &.{});
 
     var out_dt = first.meta().dtype;
     var out_dims = first.meta().shape;
     var sum_ax: i64 = 0;
     for (vec.items.items) |a| {
-        const b = deviceBoxFromArr("concatenate_axis", a) orelse return -1;
-        if (b.storage == .empty or b.meta().ndim != nd) return -1;
+        const b = deviceBoxFromArr("concatenate_axis", a) orelse return failDeviceBox("mlx_concatenate_axis", a);
+        if (b.storage == .empty or b.meta().ndim != nd) return failOp("mlx_concatenate_axis", "empty array", &.{});
         out_dt = dtype_rules.promote(out_dt, b.meta().dtype);
         for (0..nd) |d| {
-            if (d != ax and b.meta().shape[d] != out_dims[d]) return -1;
+            if (d != ax and b.meta().shape[d] != out_dims[d]) return failOp("mlx_concatenate_axis", "shape mismatch", &.{});
         }
         sum_ax += b.meta().shape[ax];
     }
-    out_dims[ax] = std.math.cast(i32, sum_ax) orelse return -1;
+    out_dims[ax] = std.math.cast(i32, sum_ax) orelse return failOp("mlx_concatenate_axis", "integer overflow", &.{});
 
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], out_dt) catch return -1;
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
     if (out_tmp.elemCount() == 0) {
-        const out_empty = allocOutputBox(out_dims[0..nd], out_dt) catch return -1;
+        const out_empty = allocOutputBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
         assignResult(res, out_empty);
         return 0;
     }
@@ -11656,12 +11915,12 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             const b = if (b_raw.meta().dtype == out_dt)
                 b_raw
             else blk: {
-                const c = castBox(b_raw, out_dt) catch return -1;
+                const c = castBox(b_raw, out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
                 owned_casts[i] = c;
                 break :blk c;
             };
             in_boxes[i] = b;
-            in_tensors[i] = (b.gpuTensor() catch return -1);
+            in_tensors[i] = (b.gpuTensor() catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{}));
             n_prep = i + 1;
         }
         var all_exact_weights = (tls_session == null and out_tmp.nbytes() >= 64 * 1024);
@@ -11715,10 +11974,10 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                     return encodeConcatWave.run(ctx, enc, ins, ot, nd_u, ax_u);
                 }
             };
-            const out = allocExactHostBox(out_dims[0..nd], out_dt) catch return -1;
+            const out = allocExactHostBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             encodeOp(in_boxes[0..n_in], &.{out}, RunnerExact.run, .{ in_tensors[0..n_in], out.outputTensor(), nd, ax }) catch {
                 out.release();
-                return -1;
+                return failOp("mlx_concatenate_axis", "invalid argument", &.{});
             };
             assignResult(res, out);
             return 0;
@@ -11728,7 +11987,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 return encodeConcatWave.run(ctx, enc, ins, outs[0].outputTensor(), nd_u, ax_u);
             }
         };
-        const out = encodeOpAlloc1(in_boxes[0..n_in], .{ .dims = out_dims[0..nd], .dt = out_dt }, RunnerBatch.run, .{ in_tensors[0..n_in], nd, ax }) catch return -1;
+        const out = encodeOpAlloc1(in_boxes[0..n_in], .{ .dims = out_dims[0..nd], .dt = out_dt }, RunnerBatch.run, .{ in_tensors[0..n_in], nd, ax }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
         assignResult(res, out);
         return 0;
     }
@@ -11757,14 +12016,14 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
         const b = if (b_raw.meta().dtype == out_dt)
             b_raw
         else blk: {
-            const c = castBox(b_raw, out_dt) catch return -1;
+            const c = castBox(b_raw, out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             b_owned = c;
             break :blk c;
         };
         const st_elems = b.meta().elemCount();
         if (st_elems > 0) {
-            const off_elems = std.math.mul(usize, ax_off, ax_stride_fb) catch return -1;
-            const off_bytes = std.math.mul(usize, off_elems, elem_bs_fb) catch return -1;
+            const off_elems = std.math.mul(usize, ax_off, ax_stride_fb) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
+            const off_bytes = std.math.mul(usize, off_elems, elem_bs_fb) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             const plan = stock_copy.planCopy(
                 out_dt,
                 out_dt,
@@ -11775,16 +12034,16 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 out_elems_fb,
                 .GeneralGeneral,
                 false,
-            ) catch return -1;
+            ) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             if (out_opt) |out| {
-                encodeOp(&.{b}, &.{out}, RunnerNext.run, .{ (b.gpuTensor() catch return -1), out.outputTensor(), off_bytes, plan }) catch return -1;
+                encodeOp(&.{b}, &.{out}, RunnerNext.run, .{ (b.gpuTensor() catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{})), out.outputTensor(), off_bytes, plan }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             } else {
-                out_opt = encodeOpAlloc1(&.{b}, .{ .dims = out_dims[0..nd], .dt = out_dt }, RunnerFirst.run, .{ (b.gpuTensor() catch return -1), off_bytes, plan }) catch return -1;
+                out_opt = encodeOpAlloc1(&.{b}, .{ .dims = out_dims[0..nd], .dt = out_dt }, RunnerFirst.run, .{ (b.gpuTensor() catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{})), off_bytes, plan }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             }
         }
         ax_off += @intCast(b.meta().shape[ax]);
     }
-    const out = out_opt orelse (allocOutputBox(out_dims[0..nd], out_dt) catch return -1);
+    const out = out_opt orelse (allocOutputBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{}));
     if (out_opt != null) {
         assignRetained(res, out);
     } else {
@@ -11815,7 +12074,7 @@ fn sliceUpdateDonated(
     if (upd.rootBox() == src) return false;
     if (!upd.isLazy() and st.mtlBuf() != null and upd.outputTensor().mtlBuf() == st.mtlBuf()) return false;
     if (st.owner) |own| if (own.foreignCount() > 0) return false;
-    return mlx_slice_update_inplace(
+    if (mlx_slice_update_inplace(
         src_arr,
         update_arr,
         start orelse return false,
@@ -11825,7 +12084,11 @@ fn sliceUpdateDonated(
         strides orelse return false,
         strides_num,
         s,
-    ) == 0;
+    ) != 0) {
+        clearRecoveredError();
+        return false;
+    }
+    return true;
 }
 
 /// Slice update that may consume `src_arr`: donates its buffer when `sliceUpdateDonated` allows it
@@ -11850,8 +12113,8 @@ pub fn qsSliceUpdateDonate(
 }
 
 pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return -1));
-    if (vec.items.items.len == 0) return -1;
+    const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return failOp("mlx_stack_axis", "null handle", &.{})));
+    if (vec.items.items.len == 0) return failOp("mlx_stack_axis", "invalid argument", &.{});
 
     // Host-mmap axis-0 stack fast path: engages STRICTLY when every input is a zero-MTLBuffer
     // `qsArrayFromHostMmap` view (zero change to non-mmap GPU-resident served paths).
@@ -11877,13 +12140,13 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
         const total_bytes = std.math.mul(usize, vec.items.items.len, part_bytes) catch break :blk_fast;
 
         var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-        out_dims[0] = std.math.cast(i32, vec.items.items.len) orelse return -1;
+        out_dims[0] = std.math.cast(i32, vec.items.items.len) orelse return failOp("mlx_stack_axis", "integer overflow", &.{});
         for (0..nd) |d| out_dims[d + 1] = first.meta().shape[d];
 
         const out = if (total_bytes >= 1024 * 1024)
-            allocExactHostBox(out_dims[0 .. nd + 1], dt) catch return -1
+            allocExactHostBox(out_dims[0 .. nd + 1], dt) catch |err_val| return failOpErr("mlx_stack_axis", err_val, &.{})
         else
-            allocHostBox(out_dims[0 .. nd + 1], dt) catch return -1;
+            allocHostBox(out_dims[0 .. nd + 1], dt) catch |err_val| return failOpErr("mlx_stack_axis", err_val, &.{});
         defer out.release();
         const dst_ptr = out.hostPtrAfterEnsure() orelse break :blk_fast;
         if (part_bytes > 0) {
@@ -11899,13 +12162,13 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
     }
 
     const expanded = mlx_vector_array_new();
-    if (expanded.ctx == null) return -1;
+    if (expanded.ctx == null) return failOp("mlx_stack_axis", "allocation failed", &.{});
     defer _ = mlx_vector_array_free(expanded);
     for (vec.items.items) |a| {
         var e = mlx_array_new();
         defer _ = mlx_array_free(e);
-        if (mlx_expand_dims(&e, a, axis, s) != 0) return -1;
-        if (mlx_vector_array_append_value(expanded, e) != 0) return -1;
+        if (mlx_expand_dims(&e, a, axis, s) != 0) return failOpInner("mlx_stack_axis", &.{});
+        if (mlx_vector_array_append_value(expanded, e) != 0) return failOpInner("mlx_stack_axis", &.{});
     }
     return mlx_concatenate_axis(res, expanded, axis, s);
 }
@@ -11913,7 +12176,7 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
 /// Stock's flatten (ops.cpp): axes from the end are counted back, then clamped to the array; one
 /// axis gives the input and a 0-d array gives shape [1].
 pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_flatten", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_flatten", a) orelse return failOp("mlx_flatten", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("[flatten] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flatten] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flatten] float64 is not supported on the GPU");
@@ -11942,7 +12205,7 @@ pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c
 
 /// Stock's unflatten (ops.cpp, `Unflatten::output_shape`): one axis split into `shape`, where one entry may be -1.
 pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_unflatten", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_unflatten", a) orelse return failOp("mlx_unflatten", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("[unflatten] the array handle is empty");
     if (shape_num == 0) return failErr("[unflatten] Shape to unflatten to cannot be empty.");
     const new = (shape orelse return failErr("[unflatten] the shape pointer is null"))[0..shape_num];
@@ -11982,7 +12245,7 @@ pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]cons
 /// sorted, and the midpoint (the mean of the two middle values, as (lo + hi) * 0.5 in
 /// at_least_float, for an even count) is taken; a NaN anywhere in a float row gives NaN.
 pub fn mlx_median_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("median_axes", a) orelse return -1;
+    const src = deviceBoxFromArr("median_axes", a) orelse return failDeviceBox("mlx_median_axes", a);
     if (src.storage == .empty) return failErr("[median] the array handle is empty");
     const nd: usize = src.meta().ndim;
     // No axes: stock's flatten(transpose(a), ndim, ndim) refuses start after end.
@@ -12017,13 +12280,13 @@ pub fn mlx_median_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axe
 
     var moved = mlx_array_new();
     defer _ = mlx_array_free(moved);
-    if (mlx_transpose_axes(&moved, a, &perm, nd, s) != 0) return -1;
+    if (mlx_transpose_axes(&moved, a, &perm, nd, s) != 0) return failOpInner("mlx_median_axes", &.{a});
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_reshape(&flat, moved, &flat_dims, n_kept + 1, s) != 0) return -1;
+    if (mlx_reshape(&flat, moved, &flat_dims, n_kept + 1, s) != 0) return failOpInner("mlx_median_axes", &.{a});
     var sorted = mlx_array_new();
     defer _ = mlx_array_free(sorted);
-    if (mlx_sort_axis(&sorted, flat, -1, s) != 0) return -1;
+    if (mlx_sort_axis(&sorted, flat, -1, s) != 0) return failOpInner("mlx_median_axes", &.{a});
     var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
     var stops: [ext.types.MAX_DIMS]c_int = undefined;
     const steps: [ext.types.MAX_DIMS]c_int = @splat(1);
@@ -12033,44 +12296,44 @@ pub fn mlx_median_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axe
     stops[n_kept] = mp + 1;
     var hi = mlx_array_new();
     defer _ = mlx_array_free(hi);
-    if (mlx_slice(&hi, sorted, &starts, n_kept + 1, &stops, n_kept + 1, &steps, n_kept + 1, s) != 0) return -1;
+    if (mlx_slice(&hi, sorted, &starts, n_kept + 1, &stops, n_kept + 1, &steps, n_kept + 1, s) != 0) return failOpInner("mlx_median_axes", &.{a});
     var med = mlx_array_new();
     defer _ = mlx_array_free(med);
-    if (mlx_astype(&med, hi, fromQsDType(dt), s) != 0) return -1;
+    if (mlx_astype(&med, hi, fromQsDType(dt), s) != 0) return failOpInner("mlx_median_axes", &.{a});
     if (@rem(flat_size, 2) == 0) {
         starts[n_kept] = mp - 1;
         stops[n_kept] = mp;
         var lo = mlx_array_new();
         defer _ = mlx_array_free(lo);
-        if (mlx_slice(&lo, sorted, &starts, n_kept + 1, &stops, n_kept + 1, &steps, n_kept + 1, s) != 0) return -1;
+        if (mlx_slice(&lo, sorted, &starts, n_kept + 1, &stops, n_kept + 1, &steps, n_kept + 1, s) != 0) return failOpInner("mlx_median_axes", &.{a});
         var lo_c = mlx_array_new();
         defer _ = mlx_array_free(lo_c);
-        if (mlx_astype(&lo_c, lo, fromQsDType(dt), s) != 0) return -1;
+        if (mlx_astype(&lo_c, lo, fromQsDType(dt), s) != 0) return failOpInner("mlx_median_axes", &.{a});
         var both = mlx_array_new();
         defer _ = mlx_array_free(both);
-        if (mlx_add(&both, med, lo_c, s) != 0) return -1;
+        if (mlx_add(&both, med, lo_c, s) != 0) return failOpInner("mlx_median_axes", &.{a});
         const half_a = floatScalar(0.5, dt);
-        if (half_a.ctx == null) return -1;
+        if (half_a.ctx == null) return failOp("mlx_median_axes", "allocation failed", &.{a});
         defer _ = mlx_array_free(half_a);
         var halved = mlx_array_new();
         defer _ = mlx_array_free(halved);
-        if (mlx_multiply(&halved, both, half_a, s) != 0) return -1;
-        if (mlx_array_set(&med, halved) != 0) return -1;
+        if (mlx_multiply(&halved, both, half_a, s) != 0) return failOpInner("mlx_median_axes", &.{a});
+        if (mlx_array_set(&med, halved) != 0) return failOpInner("mlx_median_axes", &.{a});
     }
     if (isFloatDType(src.meta().dtype)) {
         var nan_mask = mlx_array_new();
         defer _ = mlx_array_free(nan_mask);
-        if (mlx_isnan(&nan_mask, flat, s) != 0) return -1;
+        if (mlx_isnan(&nan_mask, flat, s) != 0) return failOpInner("mlx_median_axes", &.{a});
         var any_nan = mlx_array_new();
         defer _ = mlx_array_free(any_nan);
-        if (mlx_any_axes(&any_nan, nan_mask, &[_]c_int{-1}, 1, true, s) != 0) return -1;
+        if (mlx_any_axes(&any_nan, nan_mask, &[_]c_int{-1}, 1, true, s) != 0) return failOpInner("mlx_median_axes", &.{a});
         const nan_a = floatScalar(std.math.nan(f64), dt);
-        if (nan_a.ctx == null) return -1;
+        if (nan_a.ctx == null) return failOp("mlx_median_axes", "allocation failed", &.{a});
         defer _ = mlx_array_free(nan_a);
         var with_nan = mlx_array_new();
         defer _ = mlx_array_free(with_nan);
-        if (mlx_where(&with_nan, any_nan, nan_a, med, s) != 0) return -1;
-        if (mlx_array_set(&med, with_nan) != 0) return -1;
+        if (mlx_where(&with_nan, any_nan, nan_a, med, s) != 0) return failOpInner("mlx_median_axes", &.{a});
+        if (mlx_array_set(&med, with_nan) != 0) return failOpInner("mlx_median_axes", &.{a});
     }
     if (keepdims) return mlx_reshape(res, med, &keep_dims, nd, s);
     return mlx_reshape(res, med, &flat_dims, n_kept, s);
@@ -12094,13 +12357,13 @@ pub fn mlx_clear_streams() callconv(.c) c_int {
 /// the axis, the last to the end, each a slice (so indices are normalized as slices are); no
 /// indices give the input alone.
 pub fn mlx_split_sections(res: *mlx_vector_array, a: mlx_array, indices: ?[*]const c_int, indices_num: usize, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_split_sections", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_split_sections", a) orelse return failOp("mlx_split_sections", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("[split] the array handle is empty");
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[split] axis out of bounds");
     const ip: [*]const c_int = if (indices_num > 0) (indices orelse return failErr("[split] the indices pointer is null")) else undefined;
     const out_vec = mlx_vector_array_new();
-    if (out_vec.ctx == null) return -1;
+    if (out_vec.ctx == null) return failOp("mlx_split_sections", "allocation failed", &.{a});
     var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
     var stops: [ext.types.MAX_DIMS]c_int = @splat(0);
     const steps: [ext.types.MAX_DIMS]c_int = @splat(1);
@@ -12109,10 +12372,13 @@ pub fn mlx_split_sections(res: *mlx_vector_array, a: mlx_array, indices: ?[*]con
         stops[ax] = if (i < indices_num) ip[i] else @intCast(src.meta().shape[ax]);
         var part = mlx_array_new();
         defer _ = mlx_array_free(part);
-        const ok = if (indices_num == 0) mlx_array_set(&part, a) == 0 else mlx_slice(&part, a, &starts, nd, &stops, nd, &steps, nd, s) == 0;
+        const ok = if (indices_num == 0)
+            mlx_array_set(&part, a) == 0
+        else
+            mlx_slice(&part, a, &starts, nd, &stops, nd, &steps, nd, s) == 0;
         if (!ok or mlx_vector_array_append_value(out_vec, part) != 0) {
             _ = mlx_vector_array_free(out_vec);
-            return -1;
+            return failOpInner("mlx_split_sections", &.{a});
         }
         starts[ax] = stops[ax];
     }
@@ -12122,16 +12388,16 @@ pub fn mlx_split_sections(res: *mlx_vector_array, a: mlx_array, indices: ?[*]con
 }
 
 pub fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_split", a) orelse return -1;
-    if (src.isEmpty() or num_splits <= 0) return -1;
+    const src = logicalBoxFromArr("mlx_split", a) orelse return failOp("mlx_split", "null array handle", &.{a});
+    if (src.isEmpty() or num_splits <= 0) return failOp("mlx_split", "empty array", &.{a});
     const nd: usize = src.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return -1;
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_split", "axis out of bounds", &.{a});
     const dim = src.meta().shape[ax];
-    if (@rem(dim, num_splits) != 0) return -1;
+    if (@rem(dim, num_splits) != 0) return failOp("mlx_split", "shape mismatch", &.{a});
     const chunk: c_int = @divExact(dim, num_splits);
 
     const out_vec = mlx_vector_array_new();
-    if (out_vec.ctx == null) return -1;
+    if (out_vec.ctx == null) return failOp("mlx_split", "allocation failed", &.{a});
 
     var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
     var stops: [ext.types.MAX_DIMS]c_int = @splat(0);
@@ -12146,11 +12412,11 @@ pub fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: 
         defer _ = mlx_array_free(part);
         if (mlx_slice(&part, a, &starts, nd, &stops, nd, &steps, nd, s) != 0) {
             _ = mlx_vector_array_free(out_vec);
-            return -1;
+            return failOpInner("mlx_split", &.{a});
         }
         if (mlx_vector_array_append_value(out_vec, part) != 0) {
             _ = mlx_vector_array_free(out_vec);
-            return -1;
+            return failOpInner("mlx_split", &.{a});
         }
     }
     if (res.ctx != null) _ = mlx_vector_array_free(res.*);
@@ -12159,31 +12425,31 @@ pub fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: 
 }
 
 pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num: usize, _: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("tile", arr) orelse return -1;
-    if (src.storage == .empty or reps_num > ext.types.MAX_DIMS) return -1;
+    const src = deviceBoxFromArr("tile", arr) orelse return failDeviceBox("mlx_tile", arr);
+    if (src.storage == .empty or reps_num > ext.types.MAX_DIMS) return failOp("mlx_tile", "empty array", &.{arr});
     const out_nd: usize = @max(@as(usize, src.meta().ndim), reps_num);
     if (out_nd == 0) return mlx_copy(res, arr, mlx_default_gpu_stream_new());
-    if (out_nd > ext.types.MAX_DIMS) return -1;
+    if (out_nd > ext.types.MAX_DIMS) return failOp("mlx_tile", "ndim exceeds MAX_DIMS", &.{arr});
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(1);
     var in_dims: [ext.types.MAX_DIMS]i32 = @splat(1);
     var in_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
-    const rp = if (reps_num > 0) (reps orelse return -1) else null;
+    const rp = if (reps_num > 0) (reps orelse return failOp("mlx_tile", "invalid argument", &.{arr})) else null;
 
     for (0..out_nd) |d| {
         const rep: i32 = if (d + reps_num >= out_nd) @intCast(rp.?[d + reps_num - out_nd]) else 1;
-        if (rep < 0) return -1;
+        if (rep < 0) return failOp("mlx_tile", "invalid argument", &.{arr});
         const id: i32 = if (d + src.meta().ndim >= out_nd) src.meta().shape[d + src.meta().ndim - out_nd] else 1;
         const ist: i64 = if (d + src.meta().ndim >= out_nd) src.meta().strides[d + src.meta().ndim - out_nd] else 0;
         in_dims[d] = id;
         in_strides[d] = ist;
-        out_dims[d] = std.math.mul(i32, id, rep) catch return -1;
+        out_dims[d] = std.math.mul(i32, id, rep) catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr});
     }
 
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..out_nd], src.meta().dtype) catch return -1;
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..out_nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr});
+    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return failOp("mlx_tile", "integer overflow", &.{arr});
     if (total == 0) {
-        const out_empty = allocOutputBox(out_dims[0..out_nd], src.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(out_dims[0..out_nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr});
         assignResult(res, out_empty);
         return 0;
     }
@@ -12191,7 +12457,7 @@ pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num
     // Fast path: 128-bit coalesced `qs_tile_vec16` when last axis is contiguous and 16-byte aligned
     // across input inner width, offsets, and outer strides (supports `rep[last] >= 1`, e.g. `hcExpand`
     // `[1, S, 2048] -> [1, S, 8192]` with `reps=[1, 1, 4]`; 0-ULP raw byte copy).
-    const src_t = src.gpuTensor() catch return -1;
+    const src_t = src.gpuTensor() catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr});
     const elem_bytes: usize = src.meta().dtype.byteSize();
     if (out_nd >= 1 and elem_bytes > 0) blk_v16: {
         const last = out_nd - 1;
@@ -12241,7 +12507,7 @@ pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num
                 try enc.dispatchThreads(.{ p.out_inner_v4, p.outer_rows, 1 }, .{ tg_x, tg_y, 1 });
             }
         };
-        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..out_nd], .dt = src.meta().dtype }, V16Runner.run, .{ (src.gpuTensor() catch return -1), v16_params }) catch return -1;
+        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..out_nd], .dt = src.meta().dtype }, V16Runner.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr})), v16_params }) catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr});
         assignResult(res, out);
         return 0;
     }
@@ -12252,7 +12518,7 @@ pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num
         4 => "qs_tile_general_u32",
         8 => "qs_tile_general_u64",
         else => {
-            return -1;
+            return failOp("mlx_tile", "unsupported dtype", &.{arr});
         },
     };
     const params: QsTileGeneralParams = .{
@@ -12272,35 +12538,35 @@ pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num
             try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..out_nd], .dt = src.meta().dtype }, Runner.run, .{ (src.gpuTensor() catch return -1), params, fn_name }) catch return -1;
+    const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..out_nd], .dt = src.meta().dtype }, Runner.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr})), params, fn_name }) catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr});
     assignResult(res, out);
     return 0;
 }
 
 pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("repeat_axis", arr) orelse return -1;
-    if (src.storage == .empty or repeats < 0) return -1;
+    const src = deviceBoxFromArr("repeat_axis", arr) orelse return failDeviceBox("mlx_repeat_axis", arr);
+    if (src.storage == .empty or repeats < 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     const nd: usize = src.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return -1;
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     if (repeats == 0) {
         var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
         for (0..nd) |i| out_dims[i] = src.meta().shape[i];
         out_dims[ax] = 0;
-        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_repeat_axis", err_val, &.{arr});
         assignResult(res, out_empty);
         return 0;
     }
     if (repeats == 1) return mlx_array_set(res, arr);
     var exp_arr = mlx_array_new();
     defer _ = mlx_array_free(exp_arr);
-    if (mlx_expand_dims(&exp_arr, arr, @intCast(ax + 1), s) != 0) return -1;
+    if (mlx_expand_dims(&exp_arr, arr, @intCast(ax + 1), s) != 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     var b_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd + 1) |i| {
         if (i <= ax) b_shape[i] = @intCast(src.meta().shape[i]) else if (i == ax + 1) b_shape[i] = repeats else b_shape[i] = @intCast(src.meta().shape[i - 1]);
     }
     var bcast = mlx_array_new();
     defer _ = mlx_array_free(bcast);
-    if (mlx_broadcast_to(&bcast, exp_arr, &b_shape, nd + 1, s) != 0) return -1;
+    if (mlx_broadcast_to(&bcast, exp_arr, &b_shape, nd + 1, s) != 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     var out_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |i| out_shape[i] = @intCast(src.meta().shape[i]);
     out_shape[ax] = std.math.mul(c_int, out_shape[ax], repeats) catch return failErr("[repeat] output axis size overflow");
@@ -12308,12 +12574,12 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
 }
 
 pub fn mlx_repeat(res: *mlx_array, arr: mlx_array, repeats: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("repeat", arr) orelse return -1;
+    const src = deviceBoxFromArr("repeat", arr) orelse return failDeviceBox("mlx_repeat", arr);
     if (src.storage == .empty) return failErr("[repeat] the array handle is empty");
     if (repeats < 0) return failErr("[repeat] Number of repeats cannot be negative");
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, arr, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, arr, 0, -1, s) != 0) return failOp("mlx_repeat", "invalid argument", &.{arr});
     return mlx_repeat_axis(res, flat, repeats, 0, s);
 }
 
@@ -12378,39 +12644,39 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
 /// previous bytes verbatim (unspecified contents); callers must write every byte later read by GPU.
 pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    if (shape_num > ext.types.MAX_DIMS) return -1;
-    const dt = toQsDType(dtype) catch return -1;
+    if (shape_num > ext.types.MAX_DIMS) return failOp("mlx_empty", "ndim exceeds MAX_DIMS", &.{});
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_empty", err_val, &.{});
     if (shape_num == 0) {
         const zero_bytes: [8]u8 = @splat(0);
         const scalar_arr = mlx_array_new_data(&zero_bytes, shape, 0, dtype);
-        if (scalar_arr.ctx == null) return -1;
+        if (scalar_arr.ctx == null) return failOp("mlx_empty", "allocation failed", &.{});
         assignResult(res, deviceBoxFromArr("empty", scalar_arr).?);
         return 0;
     }
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    const sp = shape orelse return -1;
+    const sp = shape orelse return failOp("mlx_empty", "null shape pointer", &.{});
     for (0..shape_num) |i| {
-        if (sp[i] < 0) return -1;
+        if (sp[i] < 0) return failOp("mlx_empty", "invalid argument", &.{});
         dims[i] = @intCast(sp[i]);
     }
-    const out = allocOutputBox(dims[0..shape_num], dt) catch return -1;
+    const out = allocOutputBox(dims[0..shape_num], dt) catch |err_val| return failOpErr("mlx_empty", err_val, &.{});
     assignResult(res, out);
     return 0;
 }
 
 pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    if (shape_num > ext.types.MAX_DIMS) return -1;
+    if (shape_num > ext.types.MAX_DIMS) return failOp("mlx_zeros", "ndim exceeds MAX_DIMS", &.{});
     if (dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[zeros] float64 is not supported on the GPU");
         var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
         if (shape_num > 0) {
-            const sp = shape orelse return -1;
+            const sp = shape orelse return failOp("mlx_zeros", "null shape pointer", &.{});
             for (0..shape_num) |i| {
-                if (sp[i] < 0) return -1;
+                if (sp[i] < 0) return failOp("mlx_zeros", "invalid argument", &.{});
                 dims[i] = @intCast(sp[i]);
             }
         }
-        const out = allocHostF64Box(dims[0..shape_num]) catch return -1;
+        const out = allocHostF64Box(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_zeros", err_val, &.{});
         const nb = out.meta().nbytes();
         if (nb > 0) @memset(out.hostPtrAfterEnsure().?[0..nb], 0);
         assignLogicalResult(res, out);
@@ -12419,45 +12685,45 @@ pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtyp
     if (dtype == .complex64) {
         var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
         if (shape_num > 0) {
-            const sp = shape orelse return -1;
+            const sp = shape orelse return failOp("mlx_zeros", "invalid argument", &.{});
             for (0..shape_num) |i| {
-                if (sp[i] < 0) return -1;
+                if (sp[i] < 0) return failOp("mlx_zeros", "invalid argument", &.{});
                 dims[i] = @intCast(sp[i]);
             }
         }
         const out = if (isCpuStream(s)) blk: {
-            const b = allocHostComplex64Box(dims[0..shape_num]) catch return -1;
+            const b = allocHostComplex64Box(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_zeros", err_val, &.{});
             const nb = b.meta().nbytes();
             if (nb > 0) @memset(b.hostPtrAfterEnsure().?[0..nb], 0);
             break :blk b;
-        } else (stock_fft.allocZeroComplex64Gpu(dims[0..shape_num]) catch return -1);
+        } else (stock_fft.allocZeroComplex64Gpu(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_zeros", err_val, &.{}));
         assignLogicalResult(res, out);
         return 0;
     }
-    const dt = toQsDType(dtype) catch return -1;
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_zeros", err_val, &.{});
     // Fast path for 0-d scalar zero (e.g. `materializedOwnedCopy`): use TinyConstRing / const_arena
     // with zero GPU fill dispatch and zero RAW barrier on the consumer.
     if (shape_num == 0) {
         const zero_bytes: [8]u8 = @splat(0);
         const scalar_arr = mlx_array_new_data(&zero_bytes, shape, 0, dtype);
-        if (scalar_arr.ctx == null) return -1;
+        if (scalar_arr.ctx == null) return failOp("mlx_zeros", "allocation failed", &.{});
         assignResult(res, deviceBoxFromArr("zeros", scalar_arr).?);
         return 0;
     }
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    const sp = shape orelse return -1;
+    const sp = shape orelse return failOp("mlx_zeros", "null shape pointer", &.{});
     for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
     const out = (if (tls_session == null)
         makeLazyFillBox(dims[0..shape_num], dt, 0)
     else
-        allocFillBoxConstant(dims[0..shape_num], dt, 0.0, 0)) catch return -1;
+        allocFillBoxConstant(dims[0..shape_num], dt, 0.0, 0)) catch |err_val| return failOpErr("mlx_zeros", err_val, &.{});
     assignResult(res, out);
     return 0;
 }
 
 /// Stock's zeros_like(a, dtype): zeros of a's shape in `dtype`.
 pub fn mlx_zeros_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    const ab = logicalBoxFromArr("mlx_zeros_like_dtype", a) orelse return -1;
+    const ab = logicalBoxFromArr("mlx_zeros_like_dtype", a) orelse return failOp("mlx_zeros_like_dtype", "null array handle", &.{a});
     if (ab.isEmpty()) return failErr("[zeros_like] the array handle is empty");
     var dims: [ext.types.MAX_DIMS]c_int = undefined;
     for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
@@ -12465,7 +12731,7 @@ pub fn mlx_zeros_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: 
 }
 
 pub fn mlx_zeros_like(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = logicalBoxFromArr("mlx_zeros_like", a) orelse return -1;
+    const ab = logicalBoxFromArr("mlx_zeros_like", a) orelse return failOp("mlx_zeros_like", "null array handle", &.{a});
     if (ab.isEmpty()) return failErr("[zeros_like] the array handle is empty");
     return mlx_zeros_like_dtype(res, a, ab.meta().dtype, s);
 }
@@ -12478,7 +12744,7 @@ pub fn mlx_linspace_endpoint(res: *mlx_array, start: f64, stop: f64, num: c_int,
     if (dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[linspace] float64 is not supported on the GPU");
         const dims = [_]i32{@intCast(num)};
-        const out = allocHostF64Box(&dims) catch return -1;
+        const out = allocHostF64Box(&dims) catch |err_val| return failOpErr("mlx_linspace_endpoint", err_val, &.{});
         if (num == 0) {
             assignLogicalResult(res, out);
             return 0;
@@ -12518,22 +12784,22 @@ pub fn mlx_linspace_endpoint(res: *mlx_array, start: f64, stop: f64, num: c_int,
     tmp[3] = mlx_array_new_float(stop_f);
     var ar = mlx_array_new();
     defer _ = mlx_array_free(ar);
-    if (mlx_arange(&ar, 0, @floatFromInt(num), 1, .float32, s) != 0) return -1;
+    if (mlx_arange(&ar, 0, @floatFromInt(num), 1, .float32, s) != 0) return failOpInner("mlx_linspace_endpoint", &.{});
     var t = mlx_array_new();
     defer _ = mlx_array_free(t);
-    if (mlx_divide(&t, ar, tmp[0], s) != 0) return -1;
+    if (mlx_divide(&t, ar, tmp[0], s) != 0) return failOpInner("mlx_linspace_endpoint", &.{});
     var t_bar = mlx_array_new();
     defer _ = mlx_array_free(t_bar);
-    if (mlx_subtract(&t_bar, tmp[1], t, s) != 0) return -1;
+    if (mlx_subtract(&t_bar, tmp[1], t, s) != 0) return failOpInner("mlx_linspace_endpoint", &.{});
     var lo = mlx_array_new();
     defer _ = mlx_array_free(lo);
-    if (mlx_multiply(&lo, t_bar, tmp[2], s) != 0) return -1;
+    if (mlx_multiply(&lo, t_bar, tmp[2], s) != 0) return failOpInner("mlx_linspace_endpoint", &.{});
     var hi = mlx_array_new();
     defer _ = mlx_array_free(hi);
-    if (mlx_multiply(&hi, t, tmp[3], s) != 0) return -1;
+    if (mlx_multiply(&hi, t, tmp[3], s) != 0) return failOpInner("mlx_linspace_endpoint", &.{});
     var sum = mlx_array_new();
     defer _ = mlx_array_free(sum);
-    if (mlx_add(&sum, lo, hi, s) != 0) return -1;
+    if (mlx_add(&sum, lo, hi, s) != 0) return failOpInner("mlx_linspace_endpoint", &.{});
     return mlx_astype(res, sum, dtype, s);
 }
 
@@ -12543,8 +12809,8 @@ pub fn mlx_linspace(res: *mlx_array, start: f64, stop: f64, num: c_int, dtype: m
 
 pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    if (shape_num > ext.types.MAX_DIMS) return -1;
-    const dt = toQsDType(dtype) catch return -1;
+    if (shape_num > ext.types.MAX_DIMS) return failOp("mlx_ones", "ndim exceeds MAX_DIMS", &.{});
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_ones", err_val, &.{});
     if (shape_num == 0) {
         var one_bytes: [8]u8 = @splat(0);
         switch (dt) {
@@ -12557,23 +12823,23 @@ pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype
             .uint64, .int64 => std.mem.writeInt(u64, one_bytes[0..8], 1, .little),
         }
         const scalar_arr = mlx_array_new_data(&one_bytes, shape, 0, dtype);
-        if (scalar_arr.ctx == null) return -1;
+        if (scalar_arr.ctx == null) return failOp("mlx_ones", "allocation failed", &.{});
         assignResult(res, deviceBoxFromArr("ones", scalar_arr).?);
         return 0;
     }
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    const sp = shape orelse return -1;
+    const sp = shape orelse return failOp("mlx_ones", "null shape pointer", &.{});
     for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
     const out = (if (tls_session == null)
         makeLazyFillBox(dims[0..shape_num], dt, fillBitsFromF64(dt, 1.0))
     else
-        allocFillBoxConstant(dims[0..shape_num], dt, 1.0, null)) catch return -1;
+        allocFillBoxConstant(dims[0..shape_num], dt, 1.0, null)) catch |err_val| return failOpErr("mlx_ones", err_val, &.{});
     assignResult(res, out);
     return 0;
 }
 
 pub fn mlx_ones_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("ones_like_dtype", a) orelse return -1;
+    const ab = deviceBoxFromArr("ones_like_dtype", a) orelse return failDeviceBox("mlx_ones_like_dtype", a);
     if (ab.storage == .empty) return failErr("[ones_like] the array handle is empty");
     var dims: [ext.types.MAX_DIMS]c_int = undefined;
     for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
@@ -12581,7 +12847,7 @@ pub fn mlx_ones_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: m
 }
 
 pub fn mlx_ones_like(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("ones_like", a) orelse return -1;
+    const ab = deviceBoxFromArr("ones_like", a) orelse return failDeviceBox("mlx_ones_like", a);
     if (ab.storage == .empty) return failErr("[ones_like] the array handle is empty");
     return mlx_ones_like_dtype(res, a, fromQsDType(ab.meta().dtype), s);
 }
@@ -12594,7 +12860,7 @@ fn triIdxDType(start: i64, stop: i64) mlx_dtype {
 
 /// Stock's matrix_transpose (ops.cpp): swaps the last two axes; refuses < 2-D inputs.
 pub fn mlx_matrix_transpose(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_matrix_transpose", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_matrix_transpose", a) orelse return failDeviceBox("mlx_matrix_transpose", a);
     if (src.isEmpty()) return failErr("[matrix_transpose] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[matrix_transpose] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[matrix_transpose] float64 is not supported on the GPU");
@@ -12608,7 +12874,7 @@ pub fn mlx_matrix_transpose(res: *mlx_array, a: mlx_array, s: mlx_stream) callco
 }
 
 pub fn mlx_atleast_1d(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_atleast_1d", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_atleast_1d", a) orelse return failDeviceBox("mlx_atleast_1d", a);
     if (src.isEmpty()) return failErr("[atleast_1d] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[atleast_1d] complex64 is not supported");
     if (src.meta().ndim == 0) {
@@ -12619,7 +12885,7 @@ pub fn mlx_atleast_1d(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c)
 }
 
 pub fn mlx_atleast_2d(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_atleast_2d", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_atleast_2d", a) orelse return failDeviceBox("mlx_atleast_2d", a);
     if (src.isEmpty()) return failErr("[atleast_2d] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[atleast_2d] complex64 is not supported");
     return switch (src.meta().ndim) {
@@ -12630,7 +12896,7 @@ pub fn mlx_atleast_2d(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c)
 }
 
 pub fn mlx_atleast_3d(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_atleast_3d", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_atleast_3d", a) orelse return failDeviceBox("mlx_atleast_3d", a);
     if (src.isEmpty()) return failErr("[atleast_3d] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[atleast_3d] complex64 is not supported");
     return switch (src.meta().ndim) {
@@ -12644,7 +12910,7 @@ pub fn mlx_atleast_3d(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c)
 /// Stock's flip (ops.cpp): reverses order along every axis listed in `axes` via negative-stride slice.
 /// Duplicate axes are idempotent (reversed once), matching stock's overwrite loop.
 pub fn mlx_flip_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_flip_axes", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_flip_axes", a) orelse return failDeviceBox("mlx_flip_axes", a);
     if (src.isEmpty()) return failErr("[flip] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flip] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flip] float64 is not supported on the GPU");
@@ -12666,7 +12932,7 @@ pub fn mlx_flip_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_
 }
 
 pub fn mlx_flip_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_flip_axis", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_flip_axis", a) orelse return failDeviceBox("mlx_flip_axis", a);
     if (src.isEmpty()) return failErr("[flip] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flip] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flip] float64 is not supported on the GPU");
@@ -12675,7 +12941,7 @@ pub fn mlx_flip_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) 
 }
 
 pub fn mlx_flip(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_flip", a) orelse return -1;
+    const src = logicalBoxFromArr("mlx_flip", a) orelse return failDeviceBox("mlx_flip", a);
     if (src.isEmpty()) return failErr("[flip] the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flip] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flip] float64 is not supported on the GPU");
@@ -12687,7 +12953,7 @@ pub fn mlx_flip(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
 
 /// Stock's diff (ops.cpp): n-th discrete difference along `axis`.
 pub fn mlx_diff(res: *mlx_array, a: mlx_array, n: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("diff", a) orelse return -1;
+    const src = deviceBoxFromArr("diff", a) orelse return failDeviceBox("mlx_diff", a);
     if (src.storage == .empty) return failErr("[diff] the array handle is empty");
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[diff] Axis is out of bounds for the array.");
@@ -12696,7 +12962,7 @@ pub fn mlx_diff(res: *mlx_array, a: mlx_array, n: c_int, axis: c_int, s: mlx_str
 
     var cur = mlx_array_new();
     defer _ = mlx_array_free(cur);
-    if (mlx_array_set(&cur, a) != 0) return -1;
+    if (mlx_array_set(&cur, a) != 0) return failOpInner("mlx_diff", &.{a});
 
     var stops: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |d| stops[d] = @intCast(src.meta().shape[d]);
@@ -12712,19 +12978,19 @@ pub fn mlx_diff(res: *mlx_array, a: mlx_array, n: c_int, axis: c_int, s: mlx_str
         upper_stops[ax] = cur_len;
         var upper = mlx_array_new();
         defer _ = mlx_array_free(upper);
-        if (mlx_slice(&upper, cur, &upper_starts, nd, &upper_stops, nd, &strides, nd, s) != 0) return -1;
+        if (mlx_slice(&upper, cur, &upper_starts, nd, &upper_stops, nd, &strides, nd, s) != 0) return failOpInner("mlx_diff", &.{a});
 
         const lower_starts: [ext.types.MAX_DIMS]c_int = @splat(0);
         var lower_stops = stops;
         lower_stops[ax] = cur_len - 1;
         var lower = mlx_array_new();
         defer _ = mlx_array_free(lower);
-        if (mlx_slice(&lower, cur, &lower_starts, nd, &lower_stops, nd, &strides, nd, s) != 0) return -1;
+        if (mlx_slice(&lower, cur, &lower_starts, nd, &lower_stops, nd, &strides, nd, s) != 0) return failOpInner("mlx_diff", &.{a});
 
         var next = mlx_array_new();
         if (mlx_subtract(&next, upper, lower, s) != 0) {
             _ = mlx_array_free(next);
-            return -1;
+            return failOp("mlx_diff", "invalid argument", &.{a});
         }
         _ = mlx_array_free(cur);
         cur = next;
@@ -12739,7 +13005,7 @@ pub fn mlx_median_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: boo
 }
 
 pub fn mlx_median(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("median", a) orelse return -1;
+    const src = deviceBoxFromArr("median", a) orelse return failDeviceBox("mlx_median", a);
     if (src.storage == .empty) return failErr("[median] the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
@@ -12756,7 +13022,7 @@ fn pr3IdxDType(start: i64, stop: i64) mlx_dtype {
 /// Stock's tri (ops.cpp): N x M array with ones at and below the k-th diagonal and zeros elsewhere.
 /// Negative n or m clamp to 0, matching stock's arange(n)/arange(-k, m-k).
 pub fn mlx_tri(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    _ = toQsDType(dtype) catch return -1;
+    _ = toQsDType(dtype) catch |err_val| return failOpErr("mlx_tri", err_val, &.{});
     const rn: i64 = @max(@as(i64, n), 0);
     const rm: i64 = @max(@as(i64, m), 0);
     const k64: i64 = k;
@@ -12770,21 +13036,21 @@ pub fn mlx_tri(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, 
 
     var l_1d = mlx_array_new();
     defer _ = mlx_array_free(l_1d);
-    if (mlx_arange(&l_1d, 0.0, @floatFromInt(rn), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&l_1d, 0.0, @floatFromInt(rn), 1.0, idx_dt, s) != 0) return failOpInner("mlx_tri", &.{});
     var l = mlx_array_new();
     defer _ = mlx_array_free(l);
-    if (mlx_expand_dims(&l, l_1d, 1, s) != 0) return -1;
+    if (mlx_expand_dims(&l, l_1d, 1, s) != 0) return failOpInner("mlx_tri", &.{});
 
     var r_1d = mlx_array_new();
     defer _ = mlx_array_free(r_1d);
-    if (mlx_arange(&r_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&r_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return failOpInner("mlx_tri", &.{});
     var r = mlx_array_new();
     defer _ = mlx_array_free(r);
-    if (mlx_expand_dims(&r, r_1d, 0, s) != 0) return -1;
+    if (mlx_expand_dims(&r, r_1d, 0, s) != 0) return failOpInner("mlx_tri", &.{});
 
     var mask = mlx_array_new();
     defer _ = mlx_array_free(mask);
-    if (mlx_greater_equal(&mask, l, r, s) != 0) return -1;
+    if (mlx_greater_equal(&mask, l, r, s) != 0) return failOpInner("mlx_tri", &.{});
     if (dtype == .bool_) return mlx_array_set(res, mask);
     return mlx_astype(res, mask, dtype, s);
 }
@@ -12792,7 +13058,7 @@ pub fn mlx_tri(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, 
 /// Stock's diagonal (ops.cpp): extracts diagonals along (axis1, axis2) with `offset`, placing
 /// the diagonal dimension last after the remaining axes in their original order.
 pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, axis2: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("diagonal", a) orelse return -1;
+    const src = deviceBoxFromArr("diagonal", a) orelse return failDeviceBox("mlx_diagonal", a);
     if (src.storage == .empty) return failErr("[diagonal] the array handle is empty");
     const nd: usize = src.meta().ndim;
     if (nd < 2) return failErr("[diagonal] requires an array of at least two dimensions");
@@ -12823,7 +13089,7 @@ pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, 
     out_dims[k] = std.math.cast(i32, diag_size) orelse return failErr("[diagonal] diagonal length overflow");
 
     if (diag_size == 0 or src.meta().elemCount() == 0) {
-        const out_empty = allocOutputBox(out_dims[0 .. k + 1], src.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(out_dims[0 .. k + 1], src.meta().dtype) catch |err_val| return failOpErr("mlx_diagonal", err_val, &.{a});
         assignResult(res, out_empty);
         return 0;
     }
@@ -12833,11 +13099,11 @@ pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, 
 
     var moved = mlx_array_new();
     defer _ = mlx_array_free(moved);
-    if (mlx_transpose_axes(&moved, a, &perm, nd, s) != 0) return -1;
+    if (mlx_transpose_axes(&moved, a, &perm, nd, s) != 0) return failOpInner("mlx_diagonal", &.{a});
 
     var flat_hw = mlx_array_new();
     defer _ = mlx_array_free(flat_hw);
-    if (mlx_reshape(&flat_hw, moved, &flat_dims, k + 1, s) != 0) return -1;
+    if (mlx_reshape(&flat_hw, moved, &flat_dims, k + 1, s) != 0) return failOpInner("mlx_diagonal", &.{a});
 
     const start_idx: i64 = off1 * w + off2;
     const step_idx: i64 = w + 1;
@@ -12846,14 +13112,14 @@ pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, 
 
     var flat_idx = mlx_array_new();
     defer _ = mlx_array_free(flat_idx);
-    if (mlx_arange(&flat_idx, @floatFromInt(start_idx), @floatFromInt(stop_idx), @floatFromInt(step_idx), idx_dt, s) != 0) return -1;
+    if (mlx_arange(&flat_idx, @floatFromInt(start_idx), @floatFromInt(stop_idx), @floatFromInt(step_idx), idx_dt, s) != 0) return failOpInner("mlx_diagonal", &.{a});
     return mlx_take_axis(res, flat_hw, flat_idx, -1, s);
 }
 
 /// Stock's diag (ops.cpp): extracts k-th diagonal from a 2-D array, or constructs an
 /// (L + |k|) x (L + |k|) matrix with a 1-D array on its k-th diagonal.
 pub fn mlx_diag(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("diag", a) orelse return -1;
+    const src = deviceBoxFromArr("diag", a) orelse return failDeviceBox("mlx_diag", a);
     if (src.storage == .empty) return failErr("[diag] the array handle is empty");
     const nd: usize = src.meta().ndim;
     if (nd == 2) return mlx_diagonal(res, a, k, 0, 1, s);
@@ -12876,74 +13142,74 @@ pub fn mlx_diag(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv
 
     var rows_1d = mlx_array_new();
     defer _ = mlx_array_free(rows_1d);
-    if (mlx_arange(&rows_1d, 0.0, @floatFromInt(n64), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&rows_1d, 0.0, @floatFromInt(n64), 1.0, idx_dt, s) != 0) return failOpInner("mlx_diag", &.{a});
     var rows = mlx_array_new();
     defer _ = mlx_array_free(rows);
-    if (mlx_expand_dims(&rows, rows_1d, 1, s) != 0) return -1;
+    if (mlx_expand_dims(&rows, rows_1d, 1, s) != 0) return failOpInner("mlx_diag", &.{a});
 
     var cols_1d = mlx_array_new();
     defer _ = mlx_array_free(cols_1d);
-    if (mlx_arange(&cols_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&cols_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return failOpInner("mlx_diag", &.{a});
     var cols = mlx_array_new();
     defer _ = mlx_array_free(cols);
-    if (mlx_expand_dims(&cols, cols_1d, 0, s) != 0) return -1;
+    if (mlx_expand_dims(&cols, cols_1d, 0, s) != 0) return failOpInner("mlx_diag", &.{a});
 
     var mask = mlx_array_new();
     defer _ = mlx_array_free(mask);
-    if (mlx_equal(&mask, rows, cols, s) != 0) return -1;
+    if (mlx_equal(&mask, rows, cols, s) != 0) return failOpInner("mlx_diag", &.{a});
 
     const r0: i64 = @max(-k64, 0);
     var raw_idx = mlx_array_new();
     defer _ = mlx_array_free(raw_idx);
-    if (mlx_arange(&raw_idx, @floatFromInt(-r0), @floatFromInt(n64 - r0), 1.0, .int32, s) != 0) return -1;
+    if (mlx_arange(&raw_idx, @floatFromInt(-r0), @floatFromInt(n64 - r0), 1.0, .int32, s) != 0) return failOpInner("mlx_diag", &.{a});
     const lo_val: i32 = 0;
     const hi_val: i32 = @intCast(len64 - 1);
     const lo_arr = mlx_array_new_data(@ptrCast(&lo_val), &[_]c_int{}, 0, .int32);
-    if (lo_arr.ctx == null) return -1;
+    if (lo_arr.ctx == null) return failOp("mlx_diag", "invalid argument", &.{a});
     defer _ = mlx_array_free(lo_arr);
     const hi_arr = mlx_array_new_data(@ptrCast(&hi_val), &[_]c_int{}, 0, .int32);
-    if (hi_arr.ctx == null) return -1;
+    if (hi_arr.ctx == null) return failOp("mlx_diag", "invalid argument", &.{a});
     defer _ = mlx_array_free(hi_arr);
     var clamped_lo = mlx_array_new();
     defer _ = mlx_array_free(clamped_lo);
-    if (mlx_maximum(&clamped_lo, raw_idx, lo_arr, s) != 0) return -1;
+    if (mlx_maximum(&clamped_lo, raw_idx, lo_arr, s) != 0) return failOpInner("mlx_diag", &.{a});
     var clamped = mlx_array_new();
     defer _ = mlx_array_free(clamped);
-    if (mlx_minimum(&clamped, clamped_lo, hi_arr, s) != 0) return -1;
+    if (mlx_minimum(&clamped, clamped_lo, hi_arr, s) != 0) return failOpInner("mlx_diag", &.{a});
     var idx_col = mlx_array_new();
     defer _ = mlx_array_free(idx_col);
-    if (mlx_expand_dims(&idx_col, clamped, 1, s) != 0) return -1;
+    if (mlx_expand_dims(&idx_col, clamped, 1, s) != 0) return failOpInner("mlx_diag", &.{a});
 
     var vals = mlx_array_new();
     defer _ = mlx_array_free(vals);
-    if (mlx_take_axis(&vals, a, idx_col, 0, s) != 0) return -1;
+    if (mlx_take_axis(&vals, a, idx_col, 0, s) != 0) return failOpInner("mlx_diag", &.{a});
 
     var zero = mlx_array_new();
     defer _ = mlx_array_free(zero);
-    if (mlx_zeros(&zero, null, 0, dt, s) != 0) return -1;
+    if (mlx_zeros(&zero, null, 0, dt, s) != 0) return failOpInner("mlx_diag", &.{a});
     return mlx_where(res, mask, vals, zero, s);
 }
 
 /// Stock's trace (ops.cpp): sum(astype(diagonal(a, offset, axis1, axis2), dtype), axis=-1).
 pub fn mlx_trace_axes(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, axis2: c_int, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    _ = toQsDType(dtype) catch return -1;
+    _ = toQsDType(dtype) catch |err_val| return failOpErr("mlx_trace_axes", err_val, &.{a});
     var diag_arr = mlx_array_new();
     defer _ = mlx_array_free(diag_arr);
-    if (mlx_diagonal(&diag_arr, a, offset, axis1, axis2, s) != 0) return -1;
+    if (mlx_diagonal(&diag_arr, a, offset, axis1, axis2, s) != 0) return failOpInner("mlx_trace_axes", &.{a});
     var casted = mlx_array_new();
     defer _ = mlx_array_free(casted);
-    if (mlx_astype(&casted, diag_arr, dtype, s) != 0) return -1;
+    if (mlx_astype(&casted, diag_arr, dtype, s) != 0) return failOpInner("mlx_trace_axes", &.{a});
     return mlx_sum_axis(res, casted, -1, false, s);
 }
 
 pub fn mlx_trace(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("trace", a) orelse return -1;
+    const src = deviceBoxFromArr("trace", a) orelse return failDeviceBox("mlx_trace", a);
     if (src.storage == .empty) return failErr("[trace] the array handle is empty");
     return mlx_trace_axes(res, a, 0, 0, 1, fromQsDType(src.meta().dtype), s);
 }
 
 fn runIsSignedInf(comptime op_name: []const u8, comptime negative: bool, res: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
-    const ab = deviceBoxFromArr(op_name, a) orelse return -1;
+    const ab = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
     if (ab.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
     if (!isFloatDType(ab.meta().dtype)) {
         var dims: [ext.types.MAX_DIMS]c_int = undefined;
@@ -12952,7 +13218,7 @@ fn runIsSignedInf(comptime op_name: []const u8, comptime negative: bool, res: *m
     }
     const inf_val: f64 = if (negative) -std.math.inf(f64) else std.math.inf(f64);
     const inf_arr = floatScalar(inf_val, ab.meta().dtype);
-    if (inf_arr.ctx == null) return -1;
+    if (inf_arr.ctx == null) return failOp(op_name, "invalid argument", &.{a});
     defer _ = mlx_array_free(inf_arr);
     return mlx_equal(res, a, inf_arr, s);
 }
@@ -12966,7 +13232,7 @@ pub fn mlx_isneginf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
 }
 
 pub fn mlx_isinf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("isinf", a) orelse return -1;
+    const ab = deviceBoxFromArr("isinf", a) orelse return failDeviceBox("mlx_isinf", a);
     if (ab.storage == .empty) return failErr("[isinf] the array handle is empty");
     if (!isFloatDType(ab.meta().dtype)) {
         var dims: [ext.types.MAX_DIMS]c_int = undefined;
@@ -12975,10 +13241,10 @@ pub fn mlx_isinf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
     }
     var pos = mlx_array_new();
     defer _ = mlx_array_free(pos);
-    if (mlx_isposinf(&pos, a, s) != 0) return -1;
+    if (mlx_isposinf(&pos, a, s) != 0) return failOpInner("mlx_isinf", &.{a});
     var neg = mlx_array_new();
     defer _ = mlx_array_free(neg);
-    if (mlx_isneginf(&neg, a, s) != 0) return -1;
+    if (mlx_isneginf(&neg, a, s) != 0) return failOpInner("mlx_isinf", &.{a});
     return mlx_logical_or(res, pos, neg, s);
 }
 
@@ -12992,7 +13258,7 @@ pub fn mlx_nan_to_num(
     neginf: mlx_optional_float,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("nan_to_num", a) orelse return -1;
+    const ab = deviceBoxFromArr("nan_to_num", a) orelse return failDeviceBox("mlx_nan_to_num", a);
     if (ab.storage == .empty) return failErr("[nan_to_num] the array handle is empty");
     const dt = ab.meta().dtype;
     if (!isFloatDType(dt)) return mlx_array_set(res, a);
@@ -13007,39 +13273,39 @@ pub fn mlx_nan_to_num(
     const neg_val: f64 = if (neginf.has_value) @as(f64, neginf.value) else -max_fin;
 
     const nan_arr = floatScalar(@as(f64, nan), dt);
-    if (nan_arr.ctx == null) return -1;
+    if (nan_arr.ctx == null) return failOp("mlx_nan_to_num", "invalid argument", &.{a});
     defer _ = mlx_array_free(nan_arr);
     const pos_arr = floatScalar(pos_val, dt);
-    if (pos_arr.ctx == null) return -1;
+    if (pos_arr.ctx == null) return failOp("mlx_nan_to_num", "invalid argument", &.{a});
     defer _ = mlx_array_free(pos_arr);
     const neg_arr = floatScalar(neg_val, dt);
-    if (neg_arr.ctx == null) return -1;
+    if (neg_arr.ctx == null) return failOp("mlx_nan_to_num", "invalid argument", &.{a});
     defer _ = mlx_array_free(neg_arr);
 
     var m_nan = mlx_array_new();
     defer _ = mlx_array_free(m_nan);
-    if (mlx_isnan(&m_nan, a, s) != 0) return -1;
+    if (mlx_isnan(&m_nan, a, s) != 0) return failOpInner("mlx_nan_to_num", &.{a});
     var step1 = mlx_array_new();
     defer _ = mlx_array_free(step1);
-    if (mlx_where(&step1, m_nan, nan_arr, a, s) != 0) return -1;
+    if (mlx_where(&step1, m_nan, nan_arr, a, s) != 0) return failOpInner("mlx_nan_to_num", &.{a});
 
     var m_pos = mlx_array_new();
     defer _ = mlx_array_free(m_pos);
-    if (mlx_isposinf(&m_pos, a, s) != 0) return -1;
+    if (mlx_isposinf(&m_pos, a, s) != 0) return failOpInner("mlx_nan_to_num", &.{a});
     var step2 = mlx_array_new();
     defer _ = mlx_array_free(step2);
-    if (mlx_where(&step2, m_pos, pos_arr, step1, s) != 0) return -1;
+    if (mlx_where(&step2, m_pos, pos_arr, step1, s) != 0) return failOpInner("mlx_nan_to_num", &.{a});
 
     var m_neg = mlx_array_new();
     defer _ = mlx_array_free(m_neg);
-    if (mlx_isneginf(&m_neg, a, s) != 0) return -1;
+    if (mlx_isneginf(&m_neg, a, s) != 0) return failOpInner("mlx_nan_to_num", &.{a});
     return mlx_where(res, m_neg, neg_arr, step2, s);
 }
 
 /// Stock's eye (ops.cpp): N x M matrix with ones on the k-th diagonal (col - row == k) and zeros elsewhere.
 pub fn mlx_eye(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     if (n < 0 or m < 0) return failErr("[eye] N and M must be positive integers.");
-    _ = toQsDType(dtype) catch return -1;
+    _ = toQsDType(dtype) catch |err_val| return failOpErr("mlx_eye", err_val, &.{});
     const dims = [_]c_int{ n, m };
     const n64: i64 = n;
     const m64: i64 = m;
@@ -13053,28 +13319,28 @@ pub fn mlx_eye(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, 
 
     var rows_1d = mlx_array_new();
     defer _ = mlx_array_free(rows_1d);
-    if (mlx_arange(&rows_1d, 0.0, @floatFromInt(n64), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&rows_1d, 0.0, @floatFromInt(n64), 1.0, idx_dt, s) != 0) return failOp("mlx_eye", "invalid argument", &.{});
     var rows = mlx_array_new();
     defer _ = mlx_array_free(rows);
-    if (mlx_expand_dims(&rows, rows_1d, 1, s) != 0) return -1;
+    if (mlx_expand_dims(&rows, rows_1d, 1, s) != 0) return failOp("mlx_eye", "invalid argument", &.{});
 
     var cols_1d = mlx_array_new();
     defer _ = mlx_array_free(cols_1d);
-    if (mlx_arange(&cols_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&cols_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return failOp("mlx_eye", "invalid argument", &.{});
     var cols = mlx_array_new();
     defer _ = mlx_array_free(cols);
-    if (mlx_expand_dims(&cols, cols_1d, 0, s) != 0) return -1;
+    if (mlx_expand_dims(&cols, cols_1d, 0, s) != 0) return failOp("mlx_eye", "invalid argument", &.{});
 
     var mask = mlx_array_new();
     defer _ = mlx_array_free(mask);
-    if (mlx_equal(&mask, rows, cols, s) != 0) return -1;
+    if (mlx_equal(&mask, rows, cols, s) != 0) return failOp("mlx_eye", "invalid argument", &.{});
     if (dtype == .bool_) return mlx_array_set(res, mask);
     return mlx_astype(res, mask, dtype, s);
 }
 
 fn runTriMask(comptime is_upper: bool, res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) c_int {
     const op_name = if (is_upper) "triu" else "tril";
-    const src = deviceBoxFromArr(op_name, x) orelse return -1;
+    const src = deviceBoxFromArr(op_name, x) orelse return failDeviceBox("runTriMask", x);
     if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
     const nd: usize = src.meta().ndim;
     if (nd < 2) return failErr("[" ++ op_name ++ "] array must be at least 2-D");
@@ -13097,26 +13363,26 @@ fn runTriMask(comptime is_upper: bool, res: *mlx_array, x: mlx_array, k: c_int, 
 
     var l_1d = mlx_array_new();
     defer _ = mlx_array_free(l_1d);
-    if (mlx_arange(&l_1d, 0.0, @floatFromInt(h), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&l_1d, 0.0, @floatFromInt(h), 1.0, idx_dt, s) != 0) return failOp("runTriMask", "invalid argument", &.{x});
     var l = mlx_array_new();
     defer _ = mlx_array_free(l);
-    if (mlx_expand_dims(&l, l_1d, 1, s) != 0) return -1;
+    if (mlx_expand_dims(&l, l_1d, 1, s) != 0) return failOp("runTriMask", "invalid argument", &.{x});
 
     var r_1d = mlx_array_new();
     defer _ = mlx_array_free(r_1d);
-    if (mlx_arange(&r_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return -1;
+    if (mlx_arange(&r_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return failOp("runTriMask", "invalid argument", &.{x});
     var r = mlx_array_new();
     defer _ = mlx_array_free(r);
-    if (mlx_expand_dims(&r, r_1d, 0, s) != 0) return -1;
+    if (mlx_expand_dims(&r, r_1d, 0, s) != 0) return failOp("runTriMask", "invalid argument", &.{x});
 
     var mask = mlx_array_new();
     defer _ = mlx_array_free(mask);
     const cmp_rc = if (is_upper) mlx_less_equal(&mask, l, r, s) else mlx_greater_equal(&mask, l, r, s);
-    if (cmp_rc != 0) return -1;
+    if (cmp_rc != 0) return failOp("runTriMask", "invalid argument", &.{x});
 
     var zero = mlx_array_new();
     defer _ = mlx_array_free(zero);
-    if (mlx_zeros(&zero, null, 0, fromQsDType(src.meta().dtype), s) != 0) return -1;
+    if (mlx_zeros(&zero, null, 0, fromQsDType(src.meta().dtype), s) != 0) return failOp("runTriMask", "invalid argument", &.{x});
     return mlx_where(res, mask, x, zero, s);
 }
 
@@ -13231,19 +13497,19 @@ fn readScalarBitsAsDType(vb: *LogicalBox, target_dt: ext.DType) ext.Error!u64 {
 }
 
 pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    const vb = logicalBoxFromArr("mlx_full", val) orelse return -1;
-    if (vb.isEmpty() or shape_num > ext.types.MAX_DIMS) return -1;
+    const vb = logicalBoxFromArr("mlx_full", val) orelse return failOp("mlx_full", "null array handle", &.{val});
+    if (vb.isEmpty() or shape_num > ext.types.MAX_DIMS) return failOp("mlx_full", "empty array", &.{val});
     if (vb.meta().dtype == .complex64 or dtype == .complex64) return failErr("[full] complex64 is not supported");
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     if (shape_num > 0) {
-        const sp = shape orelse return -1;
+        const sp = shape orelse return failOp("mlx_full", "null shape pointer", &.{val});
         for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
     }
     if (dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[full] float64 is not supported on the GPU");
         if (vb.meta().elemCount() == 1) {
-            const v = readScalarF64(vb) catch return -1;
-            const out = allocHostF64Box(dims[0..shape_num]) catch return -1;
+            const v = readScalarF64(vb) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
+            const out = allocHostF64Box(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
             const total = out.meta().elemCount();
             if (total > 0) {
                 const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
@@ -13254,16 +13520,16 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
         }
         var v_f64 = mlx_array_new();
         defer _ = mlx_array_free(v_f64);
-        if (mlx_astype(&v_f64, val, .float64, s) != 0) return -1;
+        if (mlx_astype(&v_f64, val, .float64, s) != 0) return failOpInner("mlx_full", &.{val});
         var bcast = mlx_array_new();
         defer _ = mlx_array_free(bcast);
-        if (mlx_broadcast_to(&bcast, v_f64, shape, shape_num, s) != 0) return -1;
-        const bcast_box = logicalBoxFromArr("mlx_full", bcast) orelse return -1;
-        const out = copyHostF64Contiguous(bcast_box) catch return -1;
+        if (mlx_broadcast_to(&bcast, v_f64, shape, shape_num, s) != 0) return failOpInner("mlx_full", &.{val});
+        const bcast_box = logicalBoxFromArr("mlx_full", bcast) orelse return failOp("mlx_full", "null array handle", &.{bcast});
+        const out = copyHostF64Contiguous(bcast_box) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
         assignLogicalResult(res, out);
         return 0;
     }
-    const dt = toQsDType(dtype) catch return -1;
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
     const can_cpu_scalar = (vb.meta().elemCount() == 1 and
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb.raw(), sess)) else false) and
         (vb.isLazy() or vb.hostPtrAfterEnsure() != null));
@@ -13272,31 +13538,31 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
         // Stock's GPU copy kernel (`s_copy`/`sn_copy`/`s2_copy`) instead of on the CPU so GPU-family
         // conversion semantics (e.g. float32 NaN -> bfloat16) agree on every host Mac.
         const use_gpu_cast = (!isCpuStream(s) and vb.meta().dtype != .float64);
-        const src_dt: ext.DType = if (use_gpu_cast) (toQsDType(vb.meta().dtype) catch return -1) else dt;
-        const bits = readScalarBitsAsDType(vb, src_dt) catch return -1;
+        const src_dt: ext.DType = if (use_gpu_cast) (toQsDType(vb.meta().dtype) catch |err_val| return failOpErr("mlx_full", err_val, &.{val})) else dt;
+        const bits = readScalarBitsAsDType(vb, src_dt) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
         const out = (if (tls_session == null and shape_num > 0)
             makeLazyFillBoxScalar(dims[0..shape_num], src_dt, dt, bits)
         else
-            allocFillBoxScalar(dims[0..shape_num], src_dt, dt, bits)) catch return -1;
+            allocFillBoxScalar(dims[0..shape_num], src_dt, dt, bits)) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
         assignResult(res, out);
         return 0;
     }
     if (vb.meta().dtype == .float64) {
         var v_cast_arr = mlx_array_new();
         defer _ = mlx_array_free(v_cast_arr);
-        if (mlx_astype(&v_cast_arr, val, dtype, mlx_default_cpu_stream_new()) != 0) return -1;
+        if (mlx_astype(&v_cast_arr, val, dtype, mlx_default_cpu_stream_new()) != 0) return failOpInner("mlx_full", &.{val});
         var bcast = mlx_array_new();
         defer _ = mlx_array_free(bcast);
-        if (mlx_broadcast_to(&bcast, v_cast_arr, shape, shape_num, mlx_default_gpu_stream_new()) != 0) return -1;
+        if (mlx_broadcast_to(&bcast, v_cast_arr, shape, shape_num, mlx_default_gpu_stream_new()) != 0) return failOpInner("mlx_full", &.{val});
         return mlx_copy(res, bcast, mlx_default_gpu_stream_new());
     }
     // Non-scalar or GPU-dynamic scalar val: cast on GPU then broadcast + copy (100% recordable).
-    const vb_dev = vb.asDevice("full") orelse return -1;
-    const v_cast = castBox(vb_dev, dt) catch return -1;
+    const vb_dev = vb.asDevice("full") orelse return failDeviceBox("mlx_full", vb.toArray());
+    const v_cast = castBox(vb_dev, dt) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
     defer v_cast.release();
     var bcast = mlx_array_new();
     defer _ = mlx_array_free(bcast);
-    if (mlx_broadcast_to(&bcast, arrFromBox(v_cast), shape, shape_num, mlx_default_gpu_stream_new()) != 0) return -1;
+    if (mlx_broadcast_to(&bcast, arrFromBox(v_cast), shape, shape_num, mlx_default_gpu_stream_new()) != 0) return failOpInner("mlx_full", &.{val});
     return mlx_copy(res, bcast, mlx_default_gpu_stream_new());
 }
 
@@ -13322,7 +13588,7 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
     if (std.math.isInf(step) and ((step > 0 and start < stop) or (step < 0 and start > stop))) {
         const one = arangeScalars(dt, start, 0)[0]; // array({start}, dtype)
         const out = mlx_array_new_data(&one, &[_]c_int{1}, 1, dtype);
-        if (out.ctx == null) return -1;
+        if (out.ctx == null) return failOp("mlx_arange", "invalid argument", &.{});
         assignResult(res, deviceBoxFromArr("arange", out).?);
         return 0;
     }
@@ -13389,28 +13655,28 @@ pub fn mlx_pad(
     mode: ?[*:0]const u8,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const src = deviceBoxFromArr("pad", a) orelse return -1;
-    if (src.storage == .empty) return -1;
+    const src = deviceBoxFromArr("pad", a) orelse return failDeviceBox("mlx_pad", a);
+    if (src.storage == .empty) return failOp("mlx_pad", "empty array", &.{ a, pad_value });
     const nd: usize = src.meta().ndim;
-    if (axes_num != low_pad_num or axes_num != high_pad_num or axes_num > nd) return -1;
+    if (axes_num != low_pad_num or axes_num != high_pad_num or axes_num > nd) return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
 
     var mode_id: u32 = 0;
     if (mode) |m| {
         const ms = std.mem.span(m);
-        if (std.mem.eql(u8, ms, "edge")) mode_id = 1 else if (!std.mem.eql(u8, ms, "constant")) return -1;
+        if (std.mem.eql(u8, ms, "edge")) mode_id = 1 else if (!std.mem.eql(u8, ms, "constant")) return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
     }
 
     var out_dims = src.meta().shape;
     var low_arr: [ext.types.MAX_DIMS]i32 = @splat(0);
     if (axes_num > 0) {
-        const ap = axes orelse return -1;
-        const lp = low_pad orelse return -1;
-        const hp = high_pad orelse return -1;
+        const ap = axes orelse return failOp("mlx_pad", "null axes pointer", &.{ a, pad_value });
+        const lp = low_pad orelse return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
+        const hp = high_pad orelse return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
         for (0..axes_num) |i| {
-            const ax = normAxis(ap[i], nd) orelse return -1;
+            const ax = normAxis(ap[i], nd) orelse return failOp("mlx_pad", "axis out of bounds", &.{ a, pad_value });
             const lo: i32 = @intCast(lp[i]);
             const hi: i32 = @intCast(hp[i]);
-            if (lo < 0 or hi < 0) return -1;
+            if (lo < 0 or hi < 0) return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
             low_arr[ax] = lo;
             out_dims[ax] = src.meta().shape[ax] + lo + hi;
         }
@@ -13422,13 +13688,13 @@ pub fn mlx_pad(
         if (!pvb.isEmpty()) {
             if (pvb.meta().elemCount() == 1 and (pvb.isLazy() or pvb.hostPtrAfterEnsure() != null)) {
                 const use_gpu_cast = (mode_id == 0 and !isCpuStream(s) and pvb.meta().dtype != .float64);
-                pad_src_dt = if (use_gpu_cast) (toQsDType(pvb.meta().dtype) catch return -1) else src.meta().dtype;
-                pad_bits = readScalarBitsAsDType(pvb, pad_src_dt) catch return -1;
+                pad_src_dt = if (use_gpu_cast) (toQsDType(pvb.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value })) else src.meta().dtype;
+                pad_bits = readScalarBitsAsDType(pvb, pad_src_dt) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
             } else {
-                const pvb_dev = pvb.asDevice("pad") orelse return -1;
-                const pv_cast = castBox(pvb_dev, src.meta().dtype) catch return -1;
+                const pvb_dev = pvb.asDevice("pad") orelse return failDeviceBox("mlx_pad", pvb.toArray());
+                const pv_cast = castBox(pvb_dev, src.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
                 defer pv_cast.release();
-                ensureHostReadable(pv_cast) catch return -1;
+                ensureHostReadable(pv_cast) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
                 if (pv_cast.hostPtrAfterEnsure()) |pp| {
                     for (0..src.meta().dtype.byteSize()) |i| pad_bits |= @as(u64, pp[i]) << @intCast(i * 8);
                 }
@@ -13436,10 +13702,10 @@ pub fn mlx_pad(
         }
     }
 
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], src.meta().dtype) catch return -1;
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
     const total_u64 = out_tmp.elemCount();
     if (total_u64 == 0) {
-        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         assignResult(res, out_empty);
         return 0;
     }
@@ -13447,17 +13713,17 @@ pub fn mlx_pad(
     // Stock MLX pad_gpu (`slicing.cpp:19-40`): constant mode uses fill_gpu + copy_gpu_inplace(GeneralGeneral).
     if (mode_id == 0) {
         const dt = src.meta().dtype;
-        const fill_plan = stock_copy.planCopy(pad_src_dt, dt, out_dims[0..nd], &.{}, &.{}, 1, total_u64, .Scalar, false) catch return -1;
+        const fill_plan = stock_copy.planCopy(pad_src_dt, dt, out_dims[0..nd], &.{}, &.{}, 1, total_u64, .Scalar, false) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         const src_elems = src.meta().elemCount();
         var low_off_elems: usize = 0;
         for (0..nd) |d| {
             low_off_elems = std.math.add(
                 usize,
                 low_off_elems,
-                std.math.mul(usize, @intCast(low_arr[d]), @intCast(out_tmp.strides[d])) catch return -1,
-            ) catch return -1;
+                std.math.mul(usize, @intCast(low_arr[d]), @intCast(out_tmp.strides[d])) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value }),
+            ) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         }
-        const low_off_bytes = std.math.mul(usize, low_off_elems, dt.byteSize()) catch return -1;
+        const low_off_bytes = std.math.mul(usize, low_off_elems, dt.byteSize()) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         const copy_plan: ?stock_copy.CopyPlan = if (src_elems > 0)
             (stock_copy.planCopy(
                 dt,
@@ -13469,7 +13735,7 @@ pub fn mlx_pad(
                 total_u64,
                 .GeneralGeneral,
                 false,
-            ) catch return -1)
+            ) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value }))
         else
             null;
         const RunnerPadConst = struct {
@@ -13483,18 +13749,18 @@ pub fn mlx_pad(
                 }
             }
         };
-        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..nd], .dt = dt }, RunnerPadConst.run, .{ (src.gpuTensor() catch return -1), pad_bits, fill_plan, copy_plan, low_off_bytes }) catch return -1;
+        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..nd], .dt = dt }, RunnerPadConst.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value })), pad_bits, fill_plan, copy_plan, low_off_bytes }) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         assignResult(res, out);
         return 0;
     }
 
-    const total: u32 = std.math.cast(u32, total_u64) orelse return -1;
+    const total: u32 = std.math.cast(u32, total_u64) orelse return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
     const fn_name: [:0]const u8 = switch (src.meta().dtype.byteSize()) {
         1 => "qs_pad_u8",
         2 => "qs_pad_u16",
         4 => "qs_pad_u32",
         8 => "qs_pad_u64",
-        else => return -1,
+        else => return failOp("mlx_pad", "unsupported case", &.{ a, pad_value }),
     };
     const params: QsPadParams = .{
         .total = total,
@@ -13516,14 +13782,14 @@ pub fn mlx_pad(
             try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..nd], .dt = src.meta().dtype }, Runner.run, .{ (src.gpuTensor() catch return -1), params, fn_name }) catch return -1;
+    const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..nd], .dt = src.meta().dtype }, Runner.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value })), params, fn_name }) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
     assignResult(res, out);
     return 0;
 }
 
 pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    const ab = logicalBoxFromArr("mlx_astype", a) orelse return -1;
-    if (ab.isEmpty()) return -1;
+    const ab = logicalBoxFromArr("mlx_astype", a) orelse return failDeviceBox("mlx_astype", a);
+    if (ab.isEmpty()) return failOp("mlx_astype", "invalid argument", &.{a});
     if (ab.meta().dtype == .complex64 or dtype == .complex64) {
         if (ab.meta().dtype == .complex64 and dtype == .complex64) return mlx_array_set(res, a);
         return stock_fft.astypeComplex64(res, ab, dtype, s);
@@ -13533,14 +13799,14 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
     if (src_f64 or dst_f64) {
         if (src_f64 and dst_f64) return mlx_array_set(res, a);
         if (!isCpuStream(s)) return failErr("[astype] float64 is not supported on the GPU");
-        if (!src_f64) ab.ensureHostReadable() catch return -1;
+        if (!src_f64) ab.ensureHostReadable() catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
         const total = ab.meta().elemCount();
         const shp = ab.meta().shapeSlice();
         const str = ab.meta().stridesSlice();
         if (dst_f64) {
             // Match stock `set_unary_output_data`: preserve contiguous layout (data_size/strides/flags).
             if (ab.meta().flags.contiguous) {
-                const out = allocHostF64BoxWithLayout(ab.layout()) catch return -1;
+                const out = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
                 const ds = ab.meta().data_size;
                 if (ds > 0) {
                     const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
@@ -13549,7 +13815,7 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
                 assignLogicalResult(res, out);
                 return 0;
             }
-            const out = allocHostF64Box(shp) catch return -1;
+            const out = allocHostF64Box(shp) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
             if (total > 0) {
                 const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
                 for (0..total) |i| {
@@ -13560,12 +13826,12 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
             assignLogicalResult(res, out);
             return 0;
         }
-        const dt = toQsDType(dtype) catch return -1;
-        const out = allocHostBox(shp, dt) catch return -1;
+        const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+        const out = allocHostBox(shp, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
         if (total > 0) {
             const dst_ptr = out.hostPtrAfterEnsure() orelse {
                 out.release();
-                return -1;
+                return failOp("mlx_astype", "unsupported dtype", &.{a});
             };
             const is_rc = ab.meta().flags.row_contiguous;
             for (0..total) |i| {
@@ -13576,9 +13842,9 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
         assignResult(res, out);
         return 0;
     }
-    const dev = ab.asDevice("astype") orelse return -1;
-    const dt = toQsDType(dtype) catch return -1;
-    const out = castBox(dev, dt) catch return -1;
+    const dev = ab.asDevice("astype") orelse return failDeviceBox("mlx_astype", ab.toArray());
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+    const out = castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     assignResult(res, out);
     return 0;
 }
@@ -13602,14 +13868,14 @@ fn needsLargeIndex(m: TensorMeta) bool {
 
 /// Stock's unary primitives: `require_float` is `at_least_float` plus the cast of the input.
 fn runStockUnary(comptime op_name: []const u8, op: stock_unary.UnaryOp, res: *mlx_array, a: mlx_array, require_float: bool) c_int {
-    const ab_raw = deviceBoxFromArr(op_name, a) orelse return -1;
-    if (ab_raw.storage == .empty) return -1;
+    const ab_raw = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
+    if (ab_raw.storage == .empty) return failOp(op_name, "invalid argument", &.{a});
     const target_dt: ext.DType = if (require_float and !isFloatDType(ab_raw.meta().dtype)) .float32 else ab_raw.meta().dtype;
-    const ab = castBox(ab_raw, target_dt) catch return -1;
+    const ab = castBox(ab_raw, target_dt) catch |err_val| return failOpErr("runStockUnary", err_val, &.{a});
     defer ab.release();
     const m = ab.meta();
     if (m.elemCount() == 0) {
-        const out_empty = allocOutputBox(m.shapeSlice(), target_dt) catch return -1;
+        const out_empty = allocOutputBox(m.shapeSlice(), target_dt) catch |err_val| return failOpErr(op_name, err_val, &.{a});
         assignResult(res, out_empty);
         return 0;
     }
@@ -13628,8 +13894,8 @@ fn runStockUnary(comptime op_name: []const u8, op: stock_unary.UnaryOp, res: *ml
         &.{ab},
         .{ .dims = m.shapeSlice(), .dt = target_dt, .layout = if (contig) in_layout else null },
         Runner.run,
-        .{ (ab.gpuTensor() catch return -1), plan },
-    ) catch return -1;
+        .{ (ab.gpuTensor() catch |err_val| return failOpErr(op_name, err_val, &.{a})), plan },
+    ) catch |err_val| return failOpErr(op_name, err_val, &.{a});
     assignResult(res, out);
     return 0;
 }
@@ -13649,27 +13915,27 @@ pub fn mlx_tanh(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int
     return runStockUnary("tanh", .Tanh, res, a, true);
 }
 pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("abs", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("abs", a) orelse return failDeviceBox("mlx_exp", a);
+    if (ab.storage == .empty) return failOp("mlx_exp", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     return runStockUnary("abs", .Abs, res, a, false);
 }
 pub fn mlx_sqrt(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("sqrt", .Sqrt, res, a, true); }
 pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("rsqrt", .Rsqrt, res, a, true); }
 pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("sign", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("sign", a) orelse return failDeviceBox("mlx_sqrt", a);
+    if (ab.storage == .empty) return failOp("mlx_sqrt", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     return runStockUnary("sign", .Sign, res, a, false);
 }
 pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = logicalBoxFromArr("mlx_negative", a) orelse return -1;
-    if (ab.isEmpty()) return -1;
+    const ab = logicalBoxFromArr("mlx_negative", a) orelse return failOp("mlx_negative", "invalid argument", &.{a});
+    if (ab.isEmpty()) return failOp("mlx_negative", "invalid argument", &.{a});
     if (ab.meta().dtype == .complex64) return failErr("[negative] complex64 is not supported");
     if (ab.meta().dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[negative] float64 is not supported on the GPU");
         if (ab.meta().flags.contiguous) {
-            const out = allocHostF64BoxWithLayout(ab.layout()) catch return -1;
+            const out = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr("mlx_negative", err_val, &.{a});
             const ds = ab.meta().data_size;
             if (ds > 0) {
                 const src_p: [*]const f64 = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
@@ -13681,7 +13947,7 @@ pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
         }
         const shp = ab.meta().shapeSlice();
         const str = ab.meta().stridesSlice();
-        const out = allocHostF64Box(shp) catch return -1;
+        const out = allocHostF64Box(shp) catch |err_val| return failOpErr("mlx_negative", err_val, &.{a});
         const total = ab.meta().elemCount();
         if (total > 0) {
             const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
@@ -13693,7 +13959,7 @@ pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
         assignLogicalResult(res, out);
         return 0;
     }
-    const dev = ab.asDevice("negative") orelse return -1;
+    const dev = ab.asDevice("negative") orelse return failOp("mlx_negative", "invalid argument", &.{a});
     if (dev.meta().dtype == .bool_) return failErr("[negative] Not supported for bool, use logical_not instead.");
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.negative, res, a)) |rc| return rc;
@@ -13703,8 +13969,8 @@ pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
 pub fn mlx_cos(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("cos", .Cos, res, a, true); }
 pub fn mlx_sin(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("sin", .Sin, res, a, true); }
 pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("square", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("square", a) orelse return failDeviceBox("mlx_cos", a);
+    if (ab.storage == .empty) return failOp("mlx_cos", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.square, res, a)) |rc| return rc;
@@ -13712,14 +13978,14 @@ pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_i
     return runStockUnary("square", .Square, res, a, false);
 }
 pub fn mlx_floor(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("floor", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("floor", a) orelse return failDeviceBox("mlx_floor", a);
+    if (ab.storage == .empty) return failOp("mlx_floor", "invalid argument", &.{a});
     if (!isFloatDType(ab.meta().dtype)) return mlx_copy(res, a, s);
     return runStockUnary("floor", .Floor, res, a, true);
 }
 pub fn mlx_ceil(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("ceil", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("ceil", a) orelse return failDeviceBox("mlx_ceil", a);
+    if (ab.storage == .empty) return failOp("mlx_ceil", "invalid argument", &.{a});
     if (!isFloatDType(ab.meta().dtype)) return mlx_copy(res, a, s);
     return runStockUnary("ceil", .Ceil, res, a, true);
 }
@@ -13744,8 +14010,8 @@ pub fn mlx_log10(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_in
 
 /// A 0-d array of `a`'s dtype, or float32 when `a` is not a float (stock's `array(v, at_least_float(a.dtype()))`).
 fn floatScalarLike(res: *mlx_array, v: f32, a: mlx_array, s: mlx_stream) c_int {
-    const ab = deviceBoxFromArr("scalar", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("scalar", a) orelse return failDeviceBox("floatScalarLike", a);
+    if (ab.storage == .empty) return failOp("floatScalarLike", "invalid argument", &.{a});
     const f = mlx_array_new_float(v);
     defer _ = mlx_array_free(f);
     return mlx_astype(res, f, if (isFloatDType(ab.meta().dtype)) fromQsDType(ab.meta().dtype) else .float32, s);
@@ -13755,7 +14021,7 @@ fn floatScalarLike(res: *mlx_array, v: f32, a: mlx_array, s: mlx_stream) c_int {
 pub fn mlx_reciprocal(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     var one = mlx_array_new();
     defer _ = mlx_array_free(one);
-    if (floatScalarLike(&one, 1.0, a, s) != 0) return -1;
+    if (floatScalarLike(&one, 1.0, a, s) != 0) return failOpInner("mlx_reciprocal", &.{a});
     return mlx_divide(res, one, a, s);
 }
 
@@ -13763,20 +14029,20 @@ pub fn mlx_reciprocal(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c)
 pub fn mlx_degrees(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     var k = mlx_array_new();
     defer _ = mlx_array_free(k);
-    if (floatScalarLike(&k, @floatCast(180.0 / std.math.pi), a, s) != 0) return -1;
+    if (floatScalarLike(&k, @floatCast(180.0 / std.math.pi), a, s) != 0) return failOpInner("mlx_degrees", &.{a});
     return mlx_multiply(res, a, k, s);
 }
 pub fn mlx_radians(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     var k = mlx_array_new();
     defer _ = mlx_array_free(k);
-    if (floatScalarLike(&k, @floatCast(std.math.pi / 180.0), a, s) != 0) return -1;
+    if (floatScalarLike(&k, @floatCast(std.math.pi / 180.0), a, s) != 0) return failOpInner("mlx_radians", &.{a});
     return mlx_multiply(res, a, k, s);
 }
 
 /// Stock's trunc (`ops.cpp:3503`): integers and bool unchanged, else where(a < 0, ceil(a), floor(a)).
 pub fn mlx_trunc(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("trunc", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("trunc", a) orelse return failDeviceBox("mlx_trunc", a);
+    if (ab.storage == .empty) return failOp("mlx_trunc", "invalid argument", &.{a});
     if (!isFloatDType(ab.meta().dtype) and ab.meta().dtype != .bool_) return mlx_array_set(res, a);
     var zero = mlx_array_new();
     defer _ = mlx_array_free(zero);
@@ -13788,9 +14054,9 @@ pub fn mlx_trunc(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
     defer _ = mlx_array_free(down);
     const z = mlx_array_new_float(0);
     defer _ = mlx_array_free(z);
-    if (mlx_astype(&zero, z, fromQsDType(ab.meta().dtype), s) != 0) return -1;
-    if (mlx_less(&neg, a, zero, s) != 0) return -1;
-    if (mlx_ceil(&up, a, s) != 0 or mlx_floor(&down, a, s) != 0) return -1;
+    if (mlx_astype(&zero, z, fromQsDType(ab.meta().dtype), s) != 0) return failOpInner("mlx_trunc", &.{a});
+    if (mlx_less(&neg, a, zero, s) != 0) return failOpInner("mlx_trunc", &.{a});
+    if (mlx_ceil(&up, a, s) != 0 or mlx_floor(&down, a, s) != 0) return failOpInner("mlx_trunc", &.{a});
     return mlx_where(res, neg, up, down, s);
 }
 
@@ -13815,8 +14081,8 @@ pub fn mlx_erfinv(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_i
 /// Stock's bitwise_invert: integers are inverted in their own dtype, bool is logical_not, and
 /// floats are refused.
 pub fn mlx_bitwise_invert(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("bitwise_invert", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("bitwise_invert", a) orelse return failDeviceBox("mlx_log2", a);
+    if (ab.storage == .empty) return failOp("mlx_log2", "invalid argument", &.{a});
     if (isFloatDType(ab.meta().dtype)) return failErr("[bitwise_invert] Bitwise inverse only allowed on integer types.");
     if (ab.meta().dtype == .bool_) return mlx_logical_not(res, a, s);
     return runStockUnary("bitwise_invert", .BitwiseInvert, res, a, false);
@@ -13824,8 +14090,8 @@ pub fn mlx_bitwise_invert(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv
 
 /// Stock's isnan: false everywhere for integer and bool inputs, otherwise not_equal(a, a).
 pub fn mlx_isnan(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("isnan", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("isnan", a) orelse return failDeviceBox("mlx_isnan", a);
+    if (ab.storage == .empty) return failOp("mlx_isnan", "empty array", &.{a});
     if (!isFloatDType(ab.meta().dtype)) {
         var dims: [ext.types.MAX_DIMS]c_int = undefined;
         for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
@@ -13836,21 +14102,21 @@ pub fn mlx_isnan(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 
 /// Stock's stop_gradient: the same values, dtype and shape; the result shares the input's data.
 pub fn mlx_stop_gradient(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const src = logicalBoxFromArr("mlx_stop_gradient", a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = logicalBoxFromArr("mlx_stop_gradient", a) orelse return failOp("mlx_stop_gradient", "null array handle", &.{a});
+    if (src.isEmpty()) return failOp("mlx_stop_gradient", "empty array", &.{a});
     if (src.meta().dtype == .complex64) return failErr("[stop_gradient] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[stop_gradient] float64 is not supported on the GPU");
     if (tls_compile_scope != null and src.meta().dtype != .float64) {
         if (tryRecordCompileUnary(.stop_gradient, res, a)) |rc| return rc;
     }
-    const view = makeLogicalView(src, src.layout()) catch return -1;
+    const view = makeLogicalView(src, src.layout()) catch |err_val| return failOpErr("mlx_stop_gradient", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
 }
 
 pub fn mlx_round(res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) callconv(.c) c_int {
-    const ab_raw = deviceBoxFromArr("round", a) orelse return -1;
-    if (ab_raw.storage == .empty) return -1;
+    const ab_raw = deviceBoxFromArr("round", a) orelse return failDeviceBox("mlx_round", a);
+    if (ab_raw.storage == .empty) return failOp("mlx_round", "invalid argument", &.{a});
     if (decimals == 0) {
         if (!isFloatDType(ab_raw.meta().dtype)) return mlx_copy(res, a, s);
         return runStockUnary("round", .Round, res, a, true);
@@ -13864,7 +14130,7 @@ pub fn mlx_round(res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) 
     //   return astype(result, a.dtype(), s);
     const orig_dt = ab_raw.meta().dtype;
     const target_dt: ext.DType = if (!isFloatDType(orig_dt)) .float32 else orig_dt;
-    const ab = castBox(ab_raw, target_dt) catch return -1;
+    const ab = castBox(ab_raw, target_dt) catch |err_val| return failOpErr("mlx_round", err_val, &.{a});
     defer ab.release();
     const scale_f: f32 = @floatCast(std.math.pow(f64, 10.0, @floatFromInt(decimals)));
     const inv_scale_f: f32 = 1.0 / scale_f;
@@ -13882,29 +14148,29 @@ pub fn mlx_round(res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) 
         inv_scale_arr = inv_scale_f32;
         inv_scale_f32 = mlx_array_new();
     } else {
-        if (mlx_astype(&scale_arr, scale_f32, fromQsDType(target_dt), s) != 0) return -1;
-        if (mlx_astype(&inv_scale_arr, inv_scale_f32, fromQsDType(target_dt), s) != 0) return -1;
+        if (mlx_astype(&scale_arr, scale_f32, fromQsDType(target_dt), s) != 0) return failOp("mlx_round", "invalid argument", &.{a});
+        if (mlx_astype(&inv_scale_arr, inv_scale_f32, fromQsDType(target_dt), s) != 0) return failOp("mlx_round", "invalid argument", &.{a});
     }
     var scaled = mlx_array_new();
     defer _ = mlx_array_free(scaled);
     var rounded = mlx_array_new();
     defer _ = mlx_array_free(rounded);
-    if (mlx_multiply(&scaled, arrFromBox(ab), scale_arr, s) != 0) return -1;
-    if (runStockUnary("round", .Round, &rounded, scaled, true) != 0) return -1;
+    if (mlx_multiply(&scaled, arrFromBox(ab), scale_arr, s) != 0) return failOpInner("mlx_round", &.{a});
+    if (runStockUnary("round", .Round, &rounded, scaled, true) != 0) return failOpInner("mlx_round", &.{a});
     if (orig_dt == target_dt) {
         return mlx_multiply(res, rounded, inv_scale_arr, s);
     }
     var unscaled = mlx_array_new();
     defer _ = mlx_array_free(unscaled);
-    if (mlx_multiply(&unscaled, rounded, inv_scale_arr, s) != 0) return -1;
+    if (mlx_multiply(&unscaled, rounded, inv_scale_arr, s) != 0) return failOp("mlx_round", "invalid argument", &.{a});
     return mlx_astype(res, unscaled, fromQsDType(orig_dt), s);
 }
 
 pub fn mlx_logical_not(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    const ab_raw = deviceBoxFromArr("logical_not", a) orelse return -1;
-    if (ab_raw.storage == .empty) return -1;
-    const ab = castBox(ab_raw, .bool_) catch return -1;
+    const ab_raw = deviceBoxFromArr("logical_not", a) orelse return failDeviceBox("mlx_logical_not", a);
+    if (ab_raw.storage == .empty) return failOp("mlx_logical_not", "invalid argument", &.{a});
+    const ab = castBox(ab_raw, .bool_) catch |err_val| return failOpErr("mlx_logical_not", err_val, &.{a});
     defer ab.release();
     return runStockUnary("logical_not", .LogicalNot, res, arrFromBox(ab), false);
 }
@@ -13917,16 +14183,16 @@ pub fn mlx_sigmoid(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_
 }
 
 pub fn mlx_isfinite(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("isfinite", a) orelse return -1;
-    if (ab.storage == .empty) return -1;
-    const total: u32 = std.math.cast(u32, ab.meta().elemCount()) orelse return -1;
+    const ab = deviceBoxFromArr("isfinite", a) orelse return failDeviceBox("mlx_isfinite", a);
+    if (ab.storage == .empty) return failOp("mlx_isfinite", "empty array", &.{a});
+    const total: u32 = std.math.cast(u32, ab.meta().elemCount()) orelse return failOp("mlx_isfinite", "integer overflow", &.{a});
     if (total == 0) {
-        const out_empty = allocOutputBox(ab.meta().shapeSlice(), .bool_) catch return -1;
+        const out_empty = allocOutputBox(ab.meta().shapeSlice(), .bool_) catch |err_val| return failOpErr("mlx_isfinite", err_val, &.{a});
         assignResult(res, out_empty);
         return 0;
     }
     if (!isFloatDType(ab.meta().dtype)) {
-        const out = allocFillBoxConstant(ab.meta().shapeSlice(), .bool_, 1.0, 1) catch return -1;
+        const out = allocFillBoxConstant(ab.meta().shapeSlice(), .bool_, 1.0, 1) catch |err_val| return failOpErr("mlx_isfinite", err_val, &.{a});
         assignResult(res, out);
         return 0;
     }
@@ -13962,7 +14228,7 @@ pub fn mlx_isfinite(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c
             try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
         }
     };
-    const out = encodeOpAlloc1(&.{ab}, .{ .dims = ab.meta().shapeSlice(), .dt = .bool_ }, Runner.run, .{ (ab.gpuTensor() catch |e| return failErr(@errorName(e))), params, fn_name }) catch return -1;
+    const out = encodeOpAlloc1(&.{ab}, .{ .dims = ab.meta().shapeSlice(), .dt = .bool_ }, Runner.run, .{ (ab.gpuTensor() catch |e| return failOpErr("mlx_isfinite", e, &.{a})), params, fn_name }) catch |err_val| return failOpErr("mlx_isfinite", err_val, &.{a});
     assignResult(res, out);
     return 0;
 }
@@ -14002,17 +14268,19 @@ fn compileTapeOpFromBinaryCode(op: u32) ?compile_fuse.TapeOp {
 }
 
 fn runStockBinaryDirect(
+    op_name: []const u8,
     res: *mlx_array,
     ab: *ArrayBox,
     bb: *ArrayBox,
     dt: ext.DType,
     bin_op: stock_binary.BinaryOp,
 ) c_int {
-    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch return -1;
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
+    const ops_arr = [_]mlx_array{ arrFromBox(ab), arrFromBox(bb) };
+    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
+    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return failOp(op_name, "invalid argument", &ops_arr);
     if (total == 0) {
-        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], dt) catch return -1;
+        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], dt) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
         assignResult(res, out_empty);
         return 0;
     }
@@ -14028,13 +14296,13 @@ fn runStockBinaryDirect(
         binaryLayout(la),
         binaryLayout(lb),
         total,
-    ) orelse return -1;
+    ) orelse return failOp(op_name, "invalid argument", &ops_arr);
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
             return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
         }
     };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), (bb.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), plan }) catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{});
     assignResult(res, out);
     return 0;
 }
@@ -14049,26 +14317,26 @@ fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: m
 }
 
 fn runBinaryOpEager(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool) c_int {
-    const ab_raw = deviceBoxFromArr(op_name, a) orelse return -1;
-    const bb_raw = deviceBoxFromArr(op_name, b) orelse return -1;
-    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
+    const ab_raw = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
+    const bb_raw = deviceBoxFromArr(op_name, b) orelse return failDeviceBox(op_name, b);
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failOp(op_name, "invalid argument", &.{ a, b });
 
     // The result dtype is stock's per-op rule (mlx/ops.cpp): promote_types; at_least_float for
     // divide and logaddexp (force_float); uint8 for shifts of bools. The kernel computes in it.
     var dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
     if (force_float and !isFloatDType(dt)) dt = .float32;
     checkBinaryOpDType(op, dt) catch {
-        return failErr("mlx binary bitwise/shift op is unsupported for floating-point dtype");
+        return failOp(op_name, "mlx binary bitwise/shift op is unsupported for floating-point dtype", &.{ a, b });
     };
     if ((op == 12 or op == 13) and dt == .bool_) dt = .uint8;
 
-    const ab = castBox(ab_raw, dt) catch return -1;
+    const ab = castBox(ab_raw, dt) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
     defer ab.release();
-    const bb = castBox(bb_raw, dt) catch return -1;
+    const bb = castBox(bb_raw, dt) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
     defer bb.release();
 
-    const bin_op = stock_binary.BinaryOp.fromBinaryCode(op) orelse return -1;
-    return runStockBinaryDirect(res, ab, bb, dt, bin_op);
+    const bin_op = stock_binary.BinaryOp.fromBinaryCode(op) orelse return failOp(op_name, "invalid argument", &.{ a, b });
+    return runStockBinaryDirect(op_name, res, ab, bb, dt, bin_op);
 }
 
 const HostF64BinaryMode = enum {
@@ -14187,23 +14455,23 @@ inline fn offsetF64Ptr(base: [*]const f64, elem_off: i64) [*]const f64 {
     return if (elem_off >= 0) base + @as(usize, @intCast(elem_off)) else base - @as(usize, @intCast(-elem_off));
 }
 
-fn runBinaryOpHostF64(res: *mlx_array, ab_raw: *LogicalBox, bb_raw: *LogicalBox, op: u32) c_int {
+fn runBinaryOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *LogicalBox, bb_raw: *LogicalBox, op: u32) c_int {
     switch (op) {
         0, 1, 2, 3, 5, 6, 8 => {},
         else => return failErr("[binary] float64 is not supported for this op"),
     }
-    const ab = ensureHostF64Box(ab_raw) catch return -1;
+    const ab = ensureHostF64Box(ab_raw) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
     defer ab.release();
-    const bb = ensureHostF64Box(bb_raw) catch return -1;
+    const bb = ensureHostF64Box(bb_raw) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
     defer bb.release();
 
-    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
+    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
     const out_shape = bc.shape[0..bc.ndim];
     const a_bc = broadcastLayout(ab.layout(), out_shape);
     const b_bc = broadcastLayout(bb.layout(), out_shape);
     const total = a_bc.elemCount();
     if (total == 0) {
-        const out_empty = allocHostF64Box(out_shape) catch return -1;
+        const out_empty = allocHostF64Box(out_shape) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
         assignLogicalResult(res, out_empty);
         return 0;
     }
@@ -14221,28 +14489,28 @@ fn runBinaryOpHostF64(res: *mlx_array, ab_raw: *LogicalBox, bb_raw: *LogicalBox,
                 .strides = a_bc.strides,
                 .data_size = 1,
                 .flags = a_bc.flags,
-            }) catch return -1;
+            }) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
             const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
             dst[0] = opScalarF64(op, a_ptr[0], b_ptr[0]);
             assignLogicalResult(res, out);
             return 0;
         },
         .scalar_vector => {
-            const out = allocHostF64BoxWithLayout(b_bc) catch return -1;
+            const out = allocHostF64BoxWithLayout(b_bc) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
             const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
             applyVecOpF64(op, a_ptr, b_ptr, dst, b_bc.data_size, .scalar_vector);
             assignLogicalResult(res, out);
             return 0;
         },
         .vector_scalar => {
-            const out = allocHostF64BoxWithLayout(a_bc) catch return -1;
+            const out = allocHostF64BoxWithLayout(a_bc) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
             const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
             applyVecOpF64(op, a_ptr, b_ptr, dst, a_bc.data_size, .vector_scalar);
             assignLogicalResult(res, out);
             return 0;
         },
         .vector_vector => {
-            const out = allocHostF64BoxWithLayout(a_bc) catch return -1;
+            const out = allocHostF64BoxWithLayout(a_bc) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
             const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
             applyVecOpF64(op, a_ptr, b_ptr, dst, a_bc.data_size, .vector_vector);
             assignLogicalResult(res, out);
@@ -14251,7 +14519,7 @@ fn runBinaryOpHostF64(res: *mlx_array, ab_raw: *LogicalBox, bb_raw: *LogicalBox,
         .general => {},
     }
 
-    const out = allocHostF64Box(out_shape) catch return -1;
+    const out = allocHostF64Box(out_shape) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
     const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
 
     // General path: collapse contiguous dimensions (stock collapse_contiguous_dims) and check for a
@@ -14345,16 +14613,15 @@ fn runBinaryOpHostF64(res: *mlx_array, ab_raw: *LogicalBox, bb_raw: *LogicalBox,
 }
 
 fn runBinaryOpLogical(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool, s: mlx_stream) c_int {
-    const ab = logicalBoxFromArr(op_name, a) orelse return -1;
-    const bb = logicalBoxFromArr(op_name, b) orelse return -1;
-    if (ab.isEmpty() or bb.isEmpty()) return -1;
+    const ab = logicalBoxFromArr(op_name, a) orelse return failOp(op_name, "null array handle", &.{ a, b });
+    const bb = logicalBoxFromArr(op_name, b) orelse return failOp(op_name, "null array handle", &.{ a, b });
+    if (ab.isEmpty() or bb.isEmpty()) return failOp(op_name, "empty array", &.{ a, b });
     if (ab.meta().dtype == .complex64 or bb.meta().dtype == .complex64) {
-        recordUnsupportedDTypeError(op_name, .complex64);
-        return -1;
+        return failOp(op_name, "complex64 is not supported", &.{ a, b });
     }
     if (ab.meta().dtype == .float64 or bb.meta().dtype == .float64) {
-        if (!isCpuStream(s)) return failErr("[" ++ op_name ++ "] float64 is not supported on the GPU");
-        return runBinaryOpHostF64(res, ab, bb, op);
+        if (!isCpuStream(s)) return failOp(op_name, "float64 is not supported on the GPU", &.{ a, b });
+        return runBinaryOpHostF64(op_name, res, ab, bb, op);
     }
     return runBinaryOp(op_name, res, a, b, op, force_float);
 }
@@ -14374,14 +14641,14 @@ pub fn mlx_multiply(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) 
 
 /// Stock's outer (ops.cpp): outer product of two 1-D arrays via reshape(a, (M, 1)) * b.
 pub fn mlx_outer(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("outer", a) orelse return -1;
-    const bb = deviceBoxFromArr("outer", b) orelse return -1;
+    const ab = deviceBoxFromArr("outer", a) orelse return failDeviceBox("mlx_add", a);
+    const bb = deviceBoxFromArr("outer", b) orelse return failDeviceBox("mlx_add", b);
     if (ab.storage == .empty or bb.storage == .empty) return failErr("[outer] the array handle is empty");
     if (ab.meta().ndim != 1 or bb.meta().ndim != 1) return failErr("[outer] Inputs must be 1-D arrays.");
     const a_shape = [_]c_int{ @intCast(ab.meta().shape[0]), 1 };
     var a_col = mlx_array_new();
     defer _ = mlx_array_free(a_col);
-    if (mlx_reshape(&a_col, a, &a_shape, 2, s) != 0) return -1;
+    if (mlx_reshape(&a_col, a, &a_shape, 2, s) != 0) return failOp("mlx_add", "invalid argument", &.{ a, b });
     return mlx_multiply(res, a_col, b, s);
 }
 pub fn mlx_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_divide", res, a, b, 3, true, s); }
@@ -14399,26 +14666,26 @@ pub fn mlx_right_shift(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_strea
 pub fn mlx_arctan2(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("arctan2", res, a, b, 15, true); }
 
 fn runCompareOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
-    const ab_raw = deviceBoxFromArr(op_name, a) orelse return -1;
-    const bb_raw = deviceBoxFromArr(op_name, b) orelse return -1;
-    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
+    const ab_raw = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
+    const bb_raw = deviceBoxFromArr(op_name, b) orelse return failDeviceBox(op_name, b);
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failOp(op_name, "invalid argument", &.{ a, b });
     const dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
 
-    const ab = castBox(ab_raw, dt) catch return -1;
+    const ab = castBox(ab_raw, dt) catch |err_val| return failOpErr("mlx_divide", err_val, &.{ a, b });
     defer ab.release();
-    const bb = castBox(bb_raw, dt) catch return -1;
+    const bb = castBox(bb_raw, dt) catch |err_val| return failOpErr("mlx_divide", err_val, &.{ a, b });
     defer bb.release();
 
-    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], .bool_) catch return -1;
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
+    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr("mlx_divide", err_val, &.{ a, b });
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr("mlx_divide", err_val, &.{ a, b });
+    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return failOp("mlx_divide", "invalid argument", &.{ a, b });
     if (total == 0) {
-        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], .bool_) catch return -1;
+        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr("mlx_divide", err_val, &.{ a, b });
         assignResult(res, out_empty);
         return 0;
     }
 
-    const cmp_op = stock_binary.BinaryOp.fromCompareCode(op, dt) orelse return -1;
+    const cmp_op = stock_binary.BinaryOp.fromCompareCode(op, dt) orelse return failOp(op_name, "invalid argument", &.{ a, b });
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
     const plan = stock_binary.planBinary(
@@ -14431,13 +14698,13 @@ fn runCompareOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: 
         binaryLayout(la),
         binaryLayout(lb),
         total,
-    ) orelse return -1;
+    ) orelse return failOp("mlx_divide", "invalid argument", &.{ a, b });
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
             return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
         }
     };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch |err_val| return failOpErr(op_name, err_val, &.{ a, b })), (bb.gpuTensor() catch |err_val| return failOpErr(op_name, err_val, &.{ a, b })), plan }) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
     assignResult(res, out);
     return 0;
 }
@@ -14462,38 +14729,38 @@ pub fn mlx_not_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream)
 }
 
 pub fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("array_equal", a) orelse return -1;
-    const bb = deviceBoxFromArr("array_equal", b) orelse return -1;
-    if (ab.storage == .empty or bb.storage == .empty) return -1;
+    const ab = deviceBoxFromArr("array_equal", a) orelse return failDeviceBox("mlx_array_equal", a);
+    const bb = deviceBoxFromArr("array_equal", b) orelse return failDeviceBox("mlx_array_equal", b);
+    if (ab.storage == .empty or bb.storage == .empty) return failOp("mlx_array_equal", "empty array", &.{ a, b });
     if (ab.meta().ndim != bb.meta().ndim or !std.mem.eql(i32, ab.meta().shapeSlice(), bb.meta().shapeSlice())) {
         const f_arr = mlx_array_new_bool(false);
-        if (f_arr.ctx == null) return -1;
+        if (f_arr.ctx == null) return failOp("mlx_array_equal", "allocation failed", &.{ a, b });
         assignResult(res, deviceBoxFromArr("array_equal", f_arr).?);
         return 0;
     }
     var eq = mlx_array_new();
     defer _ = mlx_array_free(eq);
-    if (runCompareOp("array_equal", &eq, a, b, if (equal_nan) 6 else 0) != 0) return -1;
+    if (runCompareOp("array_equal", &eq, a, b, if (equal_nan) 6 else 0) != 0) return failOpInner("mlx_array_equal", &.{ a, b });
     return mlx_all(res, eq, false, s);
 }
 
 fn runLogicalOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
-    const ab_raw = deviceBoxFromArr("logical", a) orelse return -1;
-    const bb_raw = deviceBoxFromArr("logical", b) orelse return -1;
-    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-    const ab = castBox(ab_raw, .bool_) catch return -1;
+    const ab_raw = deviceBoxFromArr("logical", a) orelse return failDeviceBox("runLogicalOp", a);
+    const bb_raw = deviceBoxFromArr("logical", b) orelse return failDeviceBox("runLogicalOp", b);
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failOp("runLogicalOp", "invalid argument", &.{ a, b });
+    const ab = castBox(ab_raw, .bool_) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
     defer ab.release();
-    const bb = castBox(bb_raw, .bool_) catch return -1;
+    const bb = castBox(bb_raw, .bool_) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
     defer bb.release();
-    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], .bool_) catch return -1;
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
+    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
+    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return failOp("runLogicalOp", "invalid argument", &.{ a, b });
     if (total == 0) {
-        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], .bool_) catch return -1;
+        const out_empty = allocOutputBox(bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
         assignResult(res, out_empty);
         return 0;
     }
-    const log_op = stock_binary.BinaryOp.fromLogicalCode(op) orelse return -1;
+    const log_op = stock_binary.BinaryOp.fromLogicalCode(op) orelse return failOp("runLogicalOp", "invalid argument", &.{ a, b });
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
     const plan = stock_binary.planBinary(
@@ -14506,13 +14773,13 @@ fn runLogicalOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
         binaryLayout(la),
         binaryLayout(lb),
         total,
-    ) orelse return -1;
+    ) orelse return failOp("runLogicalOp", "invalid argument", &.{ a, b });
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
             return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
         }
     };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b })), (bb.gpuTensor() catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b })), plan }) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
     assignResult(res, out);
     return 0;
 }
@@ -14554,24 +14821,24 @@ fn broadcastShapes(shapes: []const []const i32) ?BroadcastShape {
 
 /// Stock's `where` (mlx/ops.cpp:2139-2154) and `Select::eval_gpu` (mlx/backend/metal/ternary.cpp:161).
 pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    const cb_raw = deviceBoxFromArr("where", condition) orelse return -1;
-    const xb_raw = deviceBoxFromArr("where", x) orelse return -1;
-    const yb_raw = deviceBoxFromArr("where", y) orelse return -1;
+    const cb_raw = deviceBoxFromArr("where", condition) orelse return failDeviceBox("mlx_where", condition);
+    const xb_raw = deviceBoxFromArr("where", x) orelse return failDeviceBox("mlx_where", x);
+    const yb_raw = deviceBoxFromArr("where", y) orelse return failDeviceBox("mlx_where", y);
     if (cb_raw.storage == .empty or xb_raw.storage == .empty or yb_raw.storage == .empty) return failErr("[where] an array handle is empty");
 
     const dt = dtype_rules.promote(xb_raw.meta().dtype, yb_raw.meta().dtype);
-    const cb = castBox(cb_raw, .bool_) catch |e| return failErr(@errorName(e));
+    const cb = castBox(cb_raw, .bool_) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
     defer cb.release();
-    const xb = castBox(xb_raw, dt) catch |e| return failErr(@errorName(e));
+    const xb = castBox(xb_raw, dt) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
     defer xb.release();
-    const yb = castBox(yb_raw, dt) catch |e| return failErr(@errorName(e));
+    const yb = castBox(yb_raw, dt) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
     defer yb.release();
 
     const bs = broadcastShapes(&.{ cb.meta().shapeSlice(), xb.meta().shapeSlice(), yb.meta().shapeSlice() }) orelse
         return failErr("[broadcast_shapes] Shapes cannot be broadcast.");
     const shape = bs.slice();
     for (shape) |d| if (d == 0) {
-        assignResult(res, allocOutputBox(shape, dt) catch |e| return failErr(@errorName(e)));
+        assignResult(res, allocOutputBox(shape, dt) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y }));
         return 0;
     };
     const cl = broadcastLayout(cb.layout(), shape);
@@ -14591,9 +14858,9 @@ pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_arr
     };
     const out = encodeOpAlloc1(&.{ cb, xb, yb }, .{ .dims = shape, .dt = dt, .layout = if (d.out_like_b) xl else null }, Runner.run, .{
         d,
-        cb.gpuTensor() catch |e| return failErr(@errorName(e)),
-        xb.gpuTensor() catch |e| return failErr(@errorName(e)),
-        yb.gpuTensor() catch |e| return failErr(@errorName(e)),
+        cb.gpuTensor() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y }),
+        xb.gpuTensor() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y }),
+        yb.gpuTensor() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y }),
     }) catch |e| return failStockKernel(d.name.sliceZ(), e);
     assignResult(res, out);
     return 0;
@@ -14602,21 +14869,21 @@ pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_arr
 pub fn mlx_clip(res: *mlx_array, a: mlx_array, a_min: mlx_array, a_max: mlx_array, s: mlx_stream) callconv(.c) c_int {
     var cur = mlx_array_new();
     defer _ = mlx_array_free(cur);
-    if (mlx_array_set(&cur, a) != 0) return -1;
+    if (mlx_array_set(&cur, a) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
     if (deviceBoxFromArr("clip", a_min)) |mb| {
         if (mb.storage != .empty) {
             var tmp = mlx_array_new();
             defer _ = mlx_array_free(tmp);
-            if (mlx_maximum(&tmp, cur, a_min, s) != 0) return -1;
-            if (mlx_array_set(&cur, tmp) != 0) return -1;
+            if (mlx_maximum(&tmp, cur, a_min, s) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
+            if (mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
         }
     }
     if (deviceBoxFromArr("clip", a_max)) |mb| {
         if (mb.storage != .empty) {
             var tmp = mlx_array_new();
             defer _ = mlx_array_free(tmp);
-            if (mlx_minimum(&tmp, cur, a_max, s) != 0) return -1;
-            if (mlx_array_set(&cur, tmp) != 0) return -1;
+            if (mlx_minimum(&tmp, cur, a_max, s) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
+            if (mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
         }
     }
     return mlx_array_set(res, cur);
@@ -14720,7 +14987,7 @@ fn runStockReduceAxes(
     comptime op: stock_reduce.ReduceOp,
     s: mlx_stream,
 ) c_int {
-    const src = deviceBoxFromArr(op_name, a) orelse return -1;
+    const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
     if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
     const nd: usize = src.meta().ndim;
 
@@ -14779,7 +15046,7 @@ fn runStockReduceAxes(
         const casted = if (src.meta().dtype == out_dt) blk_ret: {
             src.retain();
             break :blk_ret src;
-        } else (castBox(src, out_dt) catch return -1);
+        } else (castBox(src, out_dt) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a}));
         defer casted.release();
         if (keepdims) {
             assignRetained(res, casted);
@@ -14791,7 +15058,7 @@ fn runStockReduceAxes(
     }
 
     if (out_size == 0) {
-        const out_empty = allocOutputBox(final_shape, out_dt) catch return -1;
+        const out_empty = allocOutputBox(final_shape, out_dt) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a});
         assignResult(res, out_empty);
         return 0;
     }
@@ -14824,14 +15091,14 @@ fn runStockReduceAxes(
         };
         const out = encodeOpAlloc1(&.{}, .{ .dims = final_shape, .dt = out_dt }, InitRunner.run, .{
             full_out_shape, full_out_strides, nd, out_size,
-        }) catch return -1;
+        }) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a});
         assignResult(res, out);
         return 0;
     }
 
     // Materialize if any non-singleton stride is negative, or if Stock `get_reduction_plan` selects `GeneralReduce`.
     var work_src: *ArrayBox = if (hasNegativeNonSingletonStride(src.meta()))
-        (ensureContiguousBox(src) catch return -1)
+        (ensureContiguousBox(src) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a}))
     else blk_keep: {
         src.retain();
         break :blk_keep src;
@@ -14841,7 +15108,7 @@ fn runStockReduceAxes(
     var in_meta = buildStockReduceMeta(work_src.meta());
     var plan = stock_reduce.get_reduction_plan(in_meta, sorted_axes[0..n_sorted]);
     if (plan.plan_type == .GeneralReduce) {
-        const contig = ensureContiguousBox(work_src) catch return -1;
+        const contig = ensureContiguousBox(work_src) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a});
         work_src.release();
         work_src = contig;
         in_meta = buildStockReduceMeta(work_src.meta());
@@ -14849,7 +15116,7 @@ fn runStockReduceAxes(
     }
 
     const dec = stock_reduce.decideReduce(op, in_meta, out_size, sorted_axes[0..n_sorted], plan);
-    const in_t = work_src.gpuTensor() catch return -1;
+    const in_t = work_src.gpuTensor() catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a});
     const out_spec: OutputSpec = .{ .dims = final_shape, .dt = out_dt };
 
     const ReduceRunner = struct {
@@ -14879,12 +15146,12 @@ fn runStockReduceAxes(
             out_spec,
         }, ReduceRunner.run, .{
             dec, in_t, in_meta.size, full_out_shape, full_out_strides, nd, out_size,
-        }) catch return -1;
+        }) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a});
         outs[0].release();
         break :blk_sc outs[1];
     } else encodeOpAlloc1(&.{work_src}, out_spec, ReduceRunner.run, .{
         dec, in_t, in_meta.size, full_out_shape, full_out_strides, nd, out_size,
-    }) catch return -1;
+    }) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a});
 
     assignResult(res, out);
     return 0;
@@ -14898,7 +15165,7 @@ fn runStockReduceAll(
     comptime op: stock_reduce.ReduceOp,
     s: mlx_stream,
 ) c_int {
-    const src = deviceBoxFromArr(op_name, a) orelse return -1;
+    const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox("runStockReduceAll", a);
     if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
@@ -14994,7 +15261,7 @@ fn logSumExpLastAxis(x: *ArrayBox) ext.Error!*ArrayBox {
 
 /// Stock's `logsumexp(a, axes, keepdims)` (mlx/ops.cpp:3211-3257).
 pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("logsumexp_axes", a) orelse return -1;
+    const src = deviceBoxFromArr("logsumexp_axes", a) orelse return failDeviceBox("mlx_logsumexp_axes", a);
     if (src.storage == .empty) return failErr("[logsumexp] the array handle is empty");
     if (src.meta().elemCount() == 0) return failErr("[logsumexp] Received empty array.");
     const nd: usize = src.meta().ndim;
@@ -15014,9 +15281,9 @@ pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, 
         }
     }
     if (reduce_last_dim) {
-        const x = castBox(src, if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32) catch |e| return failErr(@errorName(e));
+        const x = castBox(src, if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a});
         defer x.release();
-        const out = logSumExpLastAxis(x) catch return -1;
+        const out = logSumExpLastAxis(x) catch |err_val| return failOpErr("mlx_logsumexp_axes", err_val, &.{a});
         defer out.release();
         if (!keepdims) return mlx_squeeze_axes(res, arrFromBox(out), axes, axes_num, s);
         assignRetained(res, out);
@@ -15105,7 +15372,7 @@ const Chain = struct {
 };
 
 pub fn mlx_logsumexp(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("logsumexp", a) orelse return -1;
+    const src = deviceBoxFromArr("logsumexp", a) orelse return failDeviceBox("mlx_logsumexp", a);
     if (src.storage == .empty) return failErr("[logsumexp] the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
@@ -15122,7 +15389,7 @@ pub fn mlx_sum_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
     return runStockReduceAxes("sum", res, a, axes, axes_num, keepdims, .sum, s);
 }
 pub fn mlx_mean(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("mean", a) orelse return -1;
+    const src = deviceBoxFromArr("mean", a) orelse return failDeviceBox("mlx_mean", a);
     if (src.storage == .empty) return failErr("[mean] the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
@@ -15143,27 +15410,27 @@ pub fn mlx_any(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) cal
 }
 
 pub fn mlx_mean_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("mean_axes", a) orelse return -1;
-    if (src.storage == .empty) return -1;
+    const src = deviceBoxFromArr("mean_axes", a) orelse return failDeviceBox("mlx_mean_axes", a);
+    if (src.storage == .empty) return failOp("mlx_mean_axes", "empty array", &.{a});
     const out_dt: ext.DType = if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32;
     if (axes_num == 0) {
         if (src.meta().dtype == out_dt) return mlx_copy(res, a, s);
-        const casted = castBox(src, out_dt) catch return -1;
+        const casted = castBox(src, out_dt) catch |err_val| return failOpErr("mlx_mean_axes", err_val, &.{a});
         assignResult(res, casted);
         return 0;
     }
-    const ap = axes orelse return -1;
+    const ap = axes orelse return failOp("mlx_mean_axes", "null axes pointer", &.{a});
     const nd: usize = src.meta().ndim;
-    if (axes_num > nd) return -1;
+    if (axes_num > nd) return failOp("mlx_mean_axes", "invalid argument", &.{a});
     var norm: [ext.types.MAX_DIMS]usize = @splat(0);
-    for (0..axes_num) |i| norm[i] = normAxis(ap[i], nd) orelse return -1;
+    for (0..axes_num) |i| norm[i] = normAxis(ap[i], nd) orelse return failOp("mlx_mean_axes", "axis out of bounds", &.{a});
     std.sort.insertion(usize, norm[0..axes_num], {}, struct {
         fn gt(_: void, lhs: usize, rhs: usize) bool {
             return lhs > rhs;
         }
     }.gt);
     for (1..axes_num) |i| {
-        if (norm[i] == norm[i - 1]) return -1;
+        if (norm[i] == norm[i - 1]) return failOp("mlx_mean_axes", "invalid argument", &.{a});
     }
 
     // Match Stock MLX `ops.cpp:2402-2404`: `multiply(sum(a, axes, keepdims), normalizer)`
@@ -15175,11 +15442,11 @@ pub fn mlx_mean_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_
 
     var sum_arr = mlx_array_new();
     defer _ = mlx_array_free(sum_arr);
-    if (mlx_sum_axes(&sum_arr, a, axes, axes_num, keepdims, s) != 0) return -1;
+    if (mlx_sum_axes(&sum_arr, a, axes, axes_num, keepdims, s) != 0) return failOpInner("mlx_mean_axes", &.{a});
 
     const inv_f64: f64 = 1.0 / numel_f64;
     const norm_arr = floatScalar(inv_f64, out_dt);
-    if (norm_arr.ctx == null) return -1;
+    if (norm_arr.ctx == null) return failOp("mlx_mean_axes", "allocation failed", &.{a});
     defer _ = mlx_array_free(norm_arr);
     return mlx_multiply(res, sum_arr, norm_arr, s);
 }
@@ -15194,7 +15461,7 @@ pub fn mlx_any_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
 ///   if ddof == 0 and numel > 0: mean(v, axes, keepdims)
 ///   else: divide(sum(v, axes, keepdims), scalar(max(0, numel - ddof), out_dt))
 pub fn mlx_var_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("var", a) orelse return -1;
+    const src = deviceBoxFromArr("var", a) orelse return failDeviceBox("mlx_var_axes", a);
     if (src.storage == .empty) return failErr("[var] the array handle is empty");
     const nd: usize = src.meta().ndim;
     const out_dt: ext.DType = if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32;
@@ -15212,37 +15479,37 @@ pub fn mlx_var_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
 
     var mu = mlx_array_new();
     defer _ = mlx_array_free(mu);
-    if (mlx_mean_axes(&mu, a, axes, axes_num, true, s) != 0) return -1;
+    if (mlx_mean_axes(&mu, a, axes, axes_num, true, s) != 0) return failOpInner("mlx_var_axes", &.{a});
     var diff = mlx_array_new();
     defer _ = mlx_array_free(diff);
-    if (mlx_subtract(&diff, a, mu, s) != 0) return -1;
+    if (mlx_subtract(&diff, a, mu, s) != 0) return failOpInner("mlx_var_axes", &.{a});
     var sq = mlx_array_new();
     defer _ = mlx_array_free(sq);
-    if (mlx_square(&sq, diff, s) != 0) return -1;
+    if (mlx_square(&sq, diff, s) != 0) return failOpInner("mlx_var_axes", &.{a});
 
     if (ddof == 0 and numel > 0.0) {
         return mlx_mean_axes(res, sq, axes, axes_num, keepdims, s);
     }
     var v_sum = mlx_array_new();
     defer _ = mlx_array_free(v_sum);
-    if (mlx_sum_axes(&v_sum, sq, axes, axes_num, keepdims, s) != 0) return -1;
+    if (mlx_sum_axes(&v_sum, sq, axes, axes_num, keepdims, s) != 0) return failOpInner("mlx_var_axes", &.{a});
     // Match stock ops.cpp:2536-2544: round numel and ddof to `out_dt` first, then subtract
     // and clamp with `maximum(..., 0)` in `out_dt`.
     const numel_arr = floatScalar(numel, out_dt);
-    if (numel_arr.ctx == null) return -1;
+    if (numel_arr.ctx == null) return failOp("mlx_var_axes", "allocation failed", &.{a});
     defer _ = mlx_array_free(numel_arr);
     const ddof_arr = floatScalar(@floatFromInt(ddof), out_dt);
-    if (ddof_arr.ctx == null) return -1;
+    if (ddof_arr.ctx == null) return failOp("mlx_var_axes", "allocation failed", &.{a});
     defer _ = mlx_array_free(ddof_arr);
     const zero_arr = floatScalar(0.0, out_dt);
-    if (zero_arr.ctx == null) return -1;
+    if (zero_arr.ctx == null) return failOp("mlx_var_axes", "allocation failed", &.{a});
     defer _ = mlx_array_free(zero_arr);
     var sub_denom = mlx_array_new();
     defer _ = mlx_array_free(sub_denom);
-    if (mlx_subtract(&sub_denom, numel_arr, ddof_arr, s) != 0) return -1;
+    if (mlx_subtract(&sub_denom, numel_arr, ddof_arr, s) != 0) return failOpInner("mlx_var_axes", &.{a});
     var denom = mlx_array_new();
     defer _ = mlx_array_free(denom);
-    if (mlx_maximum(&denom, sub_denom, zero_arr, s) != 0) return -1;
+    if (mlx_maximum(&denom, sub_denom, zero_arr, s) != 0) return failOpInner("mlx_var_axes", &.{a});
     return mlx_divide(res, v_sum, denom, s);
 }
 
@@ -15252,7 +15519,7 @@ pub fn mlx_var_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, 
 }
 
 pub fn mlx_var(res: *mlx_array, a: mlx_array, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("var", a) orelse return -1;
+    const src = deviceBoxFromArr("var", a) orelse return failDeviceBox("mlx_var", a);
     if (src.storage == .empty) return failErr("[var] the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
@@ -15263,7 +15530,7 @@ pub fn mlx_var(res: *mlx_array, a: mlx_array, keepdims: bool, ddof: c_int, s: ml
 pub fn mlx_std_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int {
     var v = mlx_array_new();
     defer _ = mlx_array_free(v);
-    if (mlx_var_axes(&v, a, axes, axes_num, keepdims, ddof, s) != 0) return -1;
+    if (mlx_var_axes(&v, a, axes, axes_num, keepdims, ddof, s) != 0) return failOpInner("mlx_std_axes", &.{a});
     return mlx_sqrt(res, v, s);
 }
 
@@ -15273,7 +15540,7 @@ pub fn mlx_std_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, 
 }
 
 pub fn mlx_std(res: *mlx_array, a: mlx_array, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("std", a) orelse return -1;
+    const src = deviceBoxFromArr("std", a) orelse return failDeviceBox("mlx_std", a);
     if (src.storage == .empty) return failErr("[std] the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
@@ -15313,14 +15580,14 @@ fn denseRowsTensor(t: ext.Tensor, data_size: usize, last: i32) ext.Error!ext.Ten
 
 fn softmaxLastDimKernel(res: *mlx_array, src_raw: *ArrayBox, precise: bool) c_int {
     const nd: usize = src_raw.meta().ndim;
-    if (nd == 0) return -1;
+    if (nd == 0) return failOp("softmaxLastDimKernel", "invalid argument", &.{});
 
     // Match Stock MLX `at_least_float(a.dtype())`: preserve f16/bf16/f32 natively,
     // promote integer/bool inputs to f32.
     const work_dt: ext.DType = if (isFloatDType(src_raw.meta().dtype)) src_raw.meta().dtype else .float32;
-    const cast = castBox(src_raw, work_dt) catch return -1;
+    const cast = castBox(src_raw, work_dt) catch |err_val| return failOpErr("softmaxLastDimKernel", err_val, &.{});
     defer cast.release();
-    const src = denseLastAxisBox(cast, false) catch return -1;
+    const src = denseLastAxisBox(cast, false) catch |err_val| return failOpErr("softmaxLastDimKernel", err_val, &.{});
     defer src.release();
     const l = src.layout();
     const last = l.shape[nd - 1];
@@ -15330,7 +15597,7 @@ fn softmaxLastDimKernel(res: *mlx_array, src_raw: *ArrayBox, precise: bool) c_in
             return ext.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, enc, try denseRowsTensor(st, n, w), try denseRowsTensor(outs[0].outputTensor(), n, w), 1, prec, abi_order);
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt, .layout = l }, Runner.run, .{ (src.gpuTensor() catch return -1), l.data_size, last, precise }) catch return -1;
+    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt, .layout = l }, Runner.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("softmaxLastDimKernel", err_val, &.{})), l.data_size, last, precise }) catch |err_val| return failOpErr("softmaxLastDimKernel", err_val, &.{});
     assignResult(res, out);
     return 0;
 }
@@ -15341,13 +15608,13 @@ pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: boo
 }
 
 fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool) c_int {
-    const src_raw = deviceBoxFromArr(name, a) orelse return -1;
-    if (src_raw.storage == .empty) return -1;
+    const src_raw = deviceBoxFromArr(name, a) orelse return failDeviceBox(name, a);
+    if (src_raw.storage == .empty) return failOp(name, "invalid argument", &.{a});
     if (src_raw.meta().elemCount() == 0) {
         return failErr("[" ++ name ++ "] Cannot " ++ name ++ " reduce zero size array.");
     }
     const nd: usize = src_raw.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return -1;
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_argmax_axis", "invalid argument", &.{a});
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const out_nd = reduceOutputShape(src_raw.meta().shapeSlice(), ax, keepdims, &out_dims);
@@ -15359,8 +15626,8 @@ fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, ax
             return f(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor(), ax_u);
         }
     };
-    const st = src_raw.gpuTensor() catch return -1;
-    const out = encodeOpAlloc1(&.{src_raw}, out_spec, Runner.run, .{ st, ax }) catch return -1;
+    const st = src_raw.gpuTensor() catch |err_val| return failOpErr("mlx_argmax_axis", err_val, &.{a});
+    const out = encodeOpAlloc1(&.{src_raw}, out_spec, Runner.run, .{ st, ax }) catch |err_val| return failOpErr("mlx_argmax_axis", err_val, &.{a});
     assignResult(res, out);
     return 0;
 }
@@ -15368,16 +15635,16 @@ fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, ax
 /// Stock's argmax (ops.cpp): flattens `a` to 1-D, reduces along axis 0, and preserves `a.ndim()`
 /// singleton dims when `keepdims && a.ndim() > 0` (0-d always squeezes to 0-d).
 fn runArgReduce(comptime name: []const u8, res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) c_int {
-    const src = deviceBoxFromArr(name, a) orelse return -1;
+    const src = deviceBoxFromArr(name, a) orelse return failDeviceBox(name, a);
     if (src.storage == .empty) return failErr("[" ++ name ++ "] the array handle is empty");
     if (src.meta().elemCount() == 0) return failErr("[" ++ name ++ "] Cannot " ++ name ++ " reduce zero size array.");
     const nd: usize = src.meta().ndim;
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return failOp("mlx_argmax", "invalid argument", &.{a});
     var idx = mlx_array_new();
     defer _ = mlx_array_free(idx);
-    if (runArgReduceAxis(name, &idx, flat, 0, true) != 0) return -1;
+    if (runArgReduceAxis(name, &idx, flat, 0, true) != 0) return failOpInner(name, &.{a});
     if (keepdims and nd > 0) {
         var out_shape: [ext.types.MAX_DIMS]c_int = @splat(1);
         return mlx_reshape(res, idx, &out_shape, nd, s);
@@ -15392,7 +15659,7 @@ pub fn mlx_argmin(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) 
 
 /// `Scan` (mlx/ops.cpp:4426-4576, mlx/backend/metal/scan.cpp). `dtype` is stock's astype before the scan.
 fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, op: stock_scan.ReduceType, dtype: mlx_optional_dtype) c_int {
-    const src = deviceBoxFromArr(op_name, a) orelse return -1;
+    const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
     if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
     const ax = normAxis(axis, src.meta().ndim) orelse return failErr("[" ++ op_name ++ "] Axis is out of bounds for the array.");
     var in_dt = src.meta().dtype;
@@ -15403,28 +15670,28 @@ fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_
     }
     const out_dt: ext.DType = if (op == .sum and in_dt == .bool_) .int32 else in_dt;
     if (src.meta().elemCount() == 0) {
-        assignResult(res, allocOutputBox(src.meta().shapeSlice(), out_dt) catch |e| return failErr(@errorName(e)));
+        assignResult(res, allocOutputBox(src.meta().shapeSlice(), out_dt) catch |e| return failOpErr(op_name, e, &.{a}));
         return 0;
     }
-    const x = castBox(src, in_dt) catch |e| return failErr(@errorName(e));
+    const x = castBox(src, in_dt) catch |e| return failOpErr(op_name, e, &.{a});
     defer x.release();
     // `Scan::eval_gpu` (scan.cpp:122-145): only a gapless input whose axis is not broadcast is scanned in place.
     const in = if (x.layout_flags.contiguous and x.meta().strides[ax] != 0) blk: {
         x.retain();
         break :blk x;
-    } else copyBoxContiguous(x) catch |e| return failErr(@errorName(e));
+    } else copyBoxContiguous(x) catch |e| return failOpErr(op_name, e, &.{a});
     defer in.release();
 
     const m = in.meta();
-    const dec = stock_scan.decideScan(op, in_dt, out_dt, m.shapeSlice(), m.stridesSlice(), in.data_size, ax, reverse, inclusive) catch |e| return failErr(@errorName(e));
+    const dec = stock_scan.decideScan(op, in_dt, out_dt, m.shapeSlice(), m.stridesSlice(), in.data_size, ax, reverse, inclusive) catch |e| return failOpErr(op_name, e, &.{a});
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, d: *const stock_scan.ScanDecision) ext.Error!void {
             return stock_scan.encodeScan(ctx, enc, d, it, outs[0].outputTensor());
         }
     };
-    const in_t = in.gpuTensor() catch |e| return failErr(@errorName(e));
+    const in_t = in.gpuTensor() catch |e| return failOpErr(op_name, e, &.{a});
     // The output keeps the input's strides, data size and flags (scan.cpp:135-139).
-    const out = encodeOpAlloc1(&.{in}, .{ .dims = m.shapeSlice(), .dt = out_dt, .layout = in.layout() }, Runner.run, .{ in_t, &dec }) catch |e| return failErr(@errorName(e));
+    const out = encodeOpAlloc1(&.{in}, .{ .dims = m.shapeSlice(), .dt = out_dt, .layout = in.layout() }, Runner.run, .{ in_t, &dec }) catch |e| return failOpErr(op_name, e, &.{a});
     assignResult(res, out);
     return 0;
 }
@@ -15436,7 +15703,7 @@ pub fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool
 pub fn mlx_cumsum(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return failOp("mlx_cumsum", "invalid argument", &.{a});
     return mlx_cumsum_axis(res, flat, 0, reverse, inclusive, dtype, s);
 }
 
@@ -15447,7 +15714,7 @@ pub fn mlx_cumprod_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: boo
 pub fn mlx_cumprod(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return failOpInner("mlx_cumprod", &.{a});
     return mlx_cumprod_axis(res, flat, 0, reverse, inclusive, dtype, s);
 }
 
@@ -15458,7 +15725,7 @@ pub fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool
 pub fn mlx_cummax(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return failOpInner("mlx_cummax", &.{a});
     return mlx_cummax_axis(res, flat, 0, reverse, inclusive, s);
 }
 
@@ -15469,7 +15736,7 @@ pub fn mlx_cummin_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool
 pub fn mlx_cummin(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return failOpInner("mlx_cummin", &.{a});
     return mlx_cummin_axis(res, flat, 0, reverse, inclusive, s);
 }
 
@@ -15480,7 +15747,7 @@ pub fn mlx_logcumsumexp_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse
 pub fn mlx_logcumsumexp(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return failOpInner("mlx_logcumsumexp", &.{a});
     return mlx_logcumsumexp_axis(res, flat, 0, reverse, inclusive, s);
 }
 
@@ -15519,8 +15786,8 @@ fn buildStockIndexingMeta(m: TensorMeta) stock_indexing.ArrayMeta {
 
 /// Stock `ops.cpp:3939-3982`: `take(a, indices, axis)` via `gather` + optional `transpose` + `squeeze`.
 pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const t_raw = deviceBoxFromArr("take_axis", table) orelse return -1;
-    const id_raw = deviceBoxFromArr("take_axis", ids) orelse return -1;
+    const t_raw = deviceBoxFromArr("take_axis", table) orelse return failDeviceBox("mlx_take_axis", table);
+    const id_raw = deviceBoxFromArr("take_axis", ids) orelse return failDeviceBox("mlx_take_axis", ids);
     if (t_raw.storage == .empty or id_raw.storage == .empty) return failErr("[take] empty array handle");
     const nd: usize = t_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[take] Received invalid axis for array dimensions.");
@@ -15537,7 +15804,7 @@ pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_
 
     var gathered = mlx_array_new();
     defer _ = mlx_array_free(gathered);
-    if (mlx_gather(&gathered, table, vec, &ax_c, 1, &slice_sizes, nd, s) != 0) return -1;
+    if (mlx_gather(&gathered, table, vec, &ax_c, 1, &slice_sizes, nd, s) != 0) return failOpInner("mlx_take_axis", &.{ table, ids });
 
     const id_nd: usize = id_raw.meta().ndim;
     if (ax != 0) {
@@ -15548,7 +15815,7 @@ pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_
         for (ax..nd) |i| t_axes[id_nd + i] = @intCast(id_nd + i);
         var transposed = mlx_array_new();
         defer _ = mlx_array_free(transposed);
-        if (mlx_transpose_axes(&transposed, gathered, &t_axes, g_nd, s) != 0) return -1;
+        if (mlx_transpose_axes(&transposed, gathered, &t_axes, g_nd, s) != 0) return failOpInner("mlx_take_axis", &.{ table, ids });
         return mlx_squeeze_axis(res, transposed, @intCast(id_nd + ax), s);
     }
     return mlx_squeeze_axis(res, gathered, @intCast(id_nd + ax), s);
@@ -15566,37 +15833,37 @@ pub fn mlx_embed_take_tile(
     out_ndim: usize,
     _: mlx_stream,
 ) callconv(.c) c_int {
-    if (tile_copies < 1 or out_ndim == 0 or out_ndim > ext.types.MAX_DIMS) return -1;
-    const t_raw = deviceBoxFromArr("embed_take_tile", table) orelse return -1;
-    const id_raw = deviceBoxFromArr("embed_take_tile", ids) orelse return -1;
-    if (t_raw.storage == .empty or id_raw.storage == .empty) return -1;
-    if (t_raw.meta().ndim != 2 or !t_raw.meta().isRowContiguous()) return -1;
-    if (t_raw.meta().dtype != .bfloat16 and t_raw.meta().dtype != .float32) return -1;
-    if (id_raw.meta().dtype != .int32) return -1;
+    if (tile_copies < 1 or out_ndim == 0 or out_ndim > ext.types.MAX_DIMS) return failOp("mlx_embed_take_tile", "ndim exceeds MAX_DIMS", &.{ table, ids });
+    const t_raw = deviceBoxFromArr("embed_take_tile", table) orelse return failDeviceBox("mlx_embed_take_tile", table);
+    const id_raw = deviceBoxFromArr("embed_take_tile", ids) orelse return failDeviceBox("mlx_embed_take_tile", ids);
+    if (t_raw.storage == .empty or id_raw.storage == .empty) return failOp("mlx_embed_take_tile", "empty array", &.{ table, ids });
+    if (t_raw.meta().ndim != 2 or !t_raw.meta().isRowContiguous()) return failOp("mlx_embed_take_tile", "invalid rank", &.{ table, ids });
+    if (t_raw.meta().dtype != .bfloat16 and t_raw.meta().dtype != .float32) return failOp("mlx_embed_take_tile", "unsupported dtype", &.{ table, ids });
+    if (id_raw.meta().dtype != .int32) return failOp("mlx_embed_take_tile", "unsupported dtype", &.{ table, ids });
 
-    const id_c = ensureContiguousBox(id_raw) catch return -1;
+    const id_c = ensureContiguousBox(id_raw) catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids });
     defer id_c.release();
-    if (id_c.meta().elemCount() > std.math.maxInt(u32)) return -1;
+    if (id_c.meta().elemCount() > std.math.maxInt(u32)) return failOp("mlx_embed_take_tile", "invalid argument", &.{ table, ids });
 
     const tc_u32: u32 = @intCast(tile_copies);
     const expected_elems = std.math.mul(
         usize,
         id_c.meta().elemCount(),
-        std.math.mul(usize, @as(usize, tc_u32), @intCast(t_raw.meta().shape[1])) catch return -1,
-    ) catch return -1;
+        std.math.mul(usize, @as(usize, tc_u32), @intCast(t_raw.meta().shape[1])) catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids }),
+    ) catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids });
 
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_elems: usize = 1;
     for (0..out_ndim) |i| {
         const d: i32 = @intCast(out_dims_ptr[i]);
-        if (d < 0) return -1;
+        if (d < 0) return failOp("mlx_embed_take_tile", "invalid argument", &.{ table, ids });
         dims[i] = d;
-        out_elems = std.math.mul(usize, out_elems, @intCast(d)) catch return -1;
+        out_elems = std.math.mul(usize, out_elems, @intCast(d)) catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids });
     }
-    if (out_elems != expected_elems) return -1;
+    if (out_elems != expected_elems) return failOp("mlx_embed_take_tile", "invalid argument", &.{ table, ids });
 
     if (out_elems == 0) {
-        const out_empty = allocOutputBox(dims[0..out_ndim], t_raw.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(dims[0..out_ndim], t_raw.meta().dtype) catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids });
         assignResult(res, out_empty);
         return 0;
     }
@@ -15606,7 +15873,7 @@ pub fn mlx_embed_take_tile(
             return ext.ops.mlx_abi.embedTakeTile(ctx.dev, &ctx.pipelines, enc, tbl, id_t, outs[0].outputTensor(), tc);
         }
     };
-    const out = encodeOpAlloc1(&.{ t_raw, id_c }, .{ .dims = dims[0..out_ndim], .dt = t_raw.meta().dtype }, Runner.run, .{ (t_raw.gpuTensor() catch return -1), (id_c.gpuTensor() catch return -1), tc_u32 }) catch return -1;
+    const out = encodeOpAlloc1(&.{ t_raw, id_c }, .{ .dims = dims[0..out_ndim], .dt = t_raw.meta().dtype }, Runner.run, .{ (t_raw.gpuTensor() catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids })), (id_c.gpuTensor() catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids })), tc_u32 }) catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids });
     assignResult(res, out);
     return 0;
 }
@@ -15614,7 +15881,7 @@ pub fn mlx_embed_take_tile(
 /// Stock `ops.cpp:3821-3911` + `indexing.cpp:62-237` (`Gather::eval_gpu`):
 /// routes through `stock_indexing.decideGather` / `encodeGather` (`gather_front` or `gather`).
 pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes: ?[*]const c_int, axes_num: usize, slice_sizes: ?[*]const c_int, slice_sizes_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("gather", a) orelse return -1;
+    const src = deviceBoxFromArr("gather", a) orelse return failDeviceBox("mlx_gather", a);
     if (src.storage == .empty) return failErr("[gather] the array handle is empty");
     const nd: usize = src.meta().ndim;
     const n_idx = mlx_vector_array_size(indices);
@@ -15639,8 +15906,8 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     for (0..n_idx) |k| {
         idx[k] = mlx_array_new();
         n_got += 1;
-        if (mlx_vector_array_get(&idx[k], indices, k) != 0) return -1;
-        const ib = deviceBoxFromArr("gather", idx[k]) orelse return -1;
+        if (mlx_vector_array_get(&idx[k], indices, k) != 0) return failOpInner("mlx_gather", &.{a});
+        const ib = deviceBoxFromArr("gather", idx[k]) orelse return failDeviceBox("mlx_gather", idx[k]);
         if (ib.meta().dtype == .bool_) return failErr("[Gather] Boolean indices not supported.");
         if (isFloatDType(ib.meta().dtype)) return failErr("[gather] Got indices with invalid dtype. Indices must be integral.");
         promoted_idx_dt = if (promoted_idx_dt) |prev| dtype_rules.promote(prev, ib.meta().dtype) else ib.meta().dtype;
@@ -15695,7 +15962,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     if (a_size == 0 and b_size != 0 and slice_total != 0)
         return failErr("[gather] If the input is empty, either the indices must be empty or the total slice size must be 0.");
     if (b_size == 0 or slice_total == 0) {
-        const out_empty = allocOutputBox(out_dims[0..out_nd], src.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(out_dims[0..out_nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
         assignResult(res, out_empty);
         return 0;
     }
@@ -15710,19 +15977,19 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     var in_boxes: [1 + ext.types.MAX_DIMS]*ArrayBox = undefined;
     var in_tensors: [1 + ext.types.MAX_DIMS]ext.Tensor = undefined;
     in_boxes[0] = src;
-    in_tensors[0] = src.gpuTensor() catch return -1;
+    in_tensors[0] = src.gpuTensor() catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
     const target_idx_dt = promoted_idx_dt orelse .int32;
     for (0..n_idx) |k| {
         var cur = idx[k];
         var bcast_tmp = mlx_array_new();
         defer _ = mlx_array_free(bcast_tmp);
         if (b_nd > 0) {
-            if (mlx_broadcast_to(&bcast_tmp, cur, &b_dims, b_nd, s) != 0) return -1;
+            if (mlx_broadcast_to(&bcast_tmp, cur, &b_dims, b_nd, s) != 0) return failOpInner("mlx_gather", &.{a});
             cur = bcast_tmp;
         }
-        const cur_box = deviceBoxFromArr("gather", cur) orelse return -1;
+        const cur_box = deviceBoxFromArr("gather", cur) orelse return failDeviceBox("mlx_gather", cur);
         const casted = if (cur_box.meta().dtype != target_idx_dt)
-            (castBox(cur_box, target_idx_dt) catch return -1)
+            (castBox(cur_box, target_idx_dt) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a}))
         else blk_ret: {
             cur_box.retain();
             break :blk_ret cur_box;
@@ -15731,7 +15998,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         n_idx_boxes += 1;
         idx_metas[k] = buildStockIndexingMeta(casted.meta());
         in_boxes[1 + k] = casted;
-        in_tensors[1 + k] = casted.gpuTensor() catch return -1;
+        in_tensors[1 + k] = casted.gpuTensor() catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
     }
 
     const src_meta = buildStockIndexingMeta(src.meta());
@@ -15743,8 +16010,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         slice_i32[0..nd],
         out_size,
     ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("mlx_gather", e, &.{a});
     };
 
     const Runner = struct {
@@ -15780,8 +16046,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         Runner.run,
         .{ in_tensors[0 .. 1 + n_idx], src_meta, idx_metas[0..n_idx], axes_i32[0..n_idx], slice_i32[0..nd], plan },
     ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("mlx_gather", e, &.{a});
     };
     assignResult(res, out);
     return 0;
@@ -15789,25 +16054,26 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
 
 /// Stock `ops.cpp:3984-3986`: `take(a, indices) = take(flatten(a), indices, 0)`.
 pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("take", a) orelse return -1;
+    const ab = deviceBoxFromArr("take", a) orelse return failDeviceBox("mlx_take", a);
     if (ab.storage == .empty) return failErr("[take] empty array handle");
     const flat_sh = [_]c_int{@intCast(ab.meta().elemCount())};
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_reshape(&flat, a, &flat_sh, 1, s) != 0) return -1;
-    return mlx_take_axis(res, flat, indices, 0, s);
+    if (mlx_reshape(&flat, a, &flat_sh, 1, s) != 0) return failOpInner("mlx_take", &.{ a, indices });
+    if (mlx_take_axis(res, flat, indices, 0, s) != 0) return failOpInner("mlx_take", &.{ a, indices });
+    return 0;
 }
 
 /// Stock `ops.cpp:4019-4047` + `indexing.cpp:427-504` (`GatherAxis::eval_gpu`).
 pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src_raw = deviceBoxFromArr("take_along_axis", a) orelse return -1;
-    const idx_raw = deviceBoxFromArr("take_along_axis", indices) orelse return -1;
-    if (src_raw.storage == .empty or idx_raw.storage == .empty) return failErr("[take_along_axis] empty array handle");
+    const src_raw = deviceBoxFromArr("take_along_axis", a) orelse return failDeviceBox("mlx_take_along_axis", a);
+    const idx_raw = deviceBoxFromArr("take_along_axis", indices) orelse return failDeviceBox("mlx_take_along_axis", indices);
+    if (src_raw.storage == .empty or idx_raw.storage == .empty) return failOp("mlx_take_along_axis", "empty array handle", &.{ a, indices });
     const nd: usize = src_raw.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return failErr("[take_along_axis] axis out of bounds");
-    if (idx_raw.meta().ndim != nd) return failErr("[take_along_axis] Indices dimension does not match array dimension.");
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_take_along_axis", "axis out of bounds", &.{ a, indices });
+    if (idx_raw.meta().ndim != nd) return failOp("mlx_take_along_axis", "Indices dimension does not match array dimension.", &.{ a, indices });
     if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype))
-        return failErr("[take_along_axis] Indices must be integral.");
+        return failOp("mlx_take_along_axis", "Indices must be integral.", &.{ a, indices });
 
     // Broadcast a and indices ignoring `ax` (ops.cpp:4034).
     var src_target: [ext.types.MAX_DIMS]c_int = @splat(0);
@@ -15819,7 +16085,7 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
             src_target[d] = @intCast(sd);
             idx_target[d] = @intCast(id);
         } else {
-            if (sd != id and sd != 1 and id != 1) return failErr("[take_along_axis] Shapes are not broadcastable.");
+            if (sd != id and sd != 1 and id != 1) return failOp("mlx_take_along_axis", "Shapes are not broadcastable.", &.{ a, indices });
             const bdim: c_int = @intCast(@max(sd, id));
             src_target[d] = bdim;
             idx_target[d] = bdim;
@@ -15827,17 +16093,17 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     }
     var src_b = mlx_array_new();
     defer _ = mlx_array_free(src_b);
-    if (mlx_broadcast_to(&src_b, a, &src_target, nd, s) != 0) return -1;
+    if (mlx_broadcast_to(&src_b, a, &src_target, nd, s) != 0) return failOpInner("mlx_take_along_axis", &.{ a, indices });
     var idx_b = mlx_array_new();
     defer _ = mlx_array_free(idx_b);
-    if (mlx_broadcast_to(&idx_b, indices, &idx_target, nd, s) != 0) return -1;
+    if (mlx_broadcast_to(&idx_b, indices, &idx_target, nd, s) != 0) return failOpInner("mlx_take_along_axis", &.{ a, indices });
 
-    const src_box = deviceBoxFromArr("take_along_axis", src_b) orelse return -1;
-    const idx_box = deviceBoxFromArr("take_along_axis", idx_b) orelse return -1;
+    const src_box = deviceBoxFromArr("take_along_axis", src_b) orelse return failDeviceBox("mlx_take_along_axis", src_b);
+    const idx_box = deviceBoxFromArr("take_along_axis", idx_b) orelse return failDeviceBox("mlx_take_along_axis", idx_b);
     if (src_box.meta().shape[ax] == 0 and idx_box.meta().elemCount() != 0)
-        return failErr("[take_along_axis] Cannot do a non-empty take from an empty axis.");
+        return failOp("mlx_take_along_axis", "Cannot do a non-empty take from an empty axis.", &.{ a, indices });
     if (idx_box.meta().elemCount() == 0) {
-        const out_empty = allocOutputBox(idx_box.meta().shapeSlice(), src_box.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(idx_box.meta().shapeSlice(), src_box.meta().dtype) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         assignResult(res, out_empty);
         return 0;
     }
@@ -15845,8 +16111,7 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     const src_meta = buildStockIndexingMeta(src_box.meta());
     const idx_meta = buildStockIndexingMeta(idx_box.meta());
     const plan = stock_indexing.decideGatherAxis(src_meta, idx_meta, ax) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("mlx_take_along_axis", e, &.{ a, indices });
     };
     const Runner = struct {
         fn run(
@@ -15876,10 +16141,9 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
         &.{ src_box, idx_box },
         .{ .dims = idx_box.meta().shapeSlice(), .dt = src_box.meta().dtype },
         Runner.run,
-        .{ (src_box.gpuTensor() catch return -1), (idx_box.gpuTensor() catch return -1), src_meta, idx_meta, plan },
+        .{ (src_box.gpuTensor() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices })), (idx_box.gpuTensor() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices })), src_meta, idx_meta, plan },
     ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("mlx_take_along_axis", e, &.{ a, indices });
     };
     assignResult(res, out);
     return 0;
@@ -15887,9 +16151,9 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
 
 /// Stock `ops.cpp:4049-4120` + `indexing.cpp:506-629` (`ScatterAxis::eval_gpu`).
 fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, op: stock_indexing.ScatterOp, s: mlx_stream) c_int {
-    const src_raw = deviceBoxFromArr("scatter_axis", a) orelse return -1;
-    const idx_raw = deviceBoxFromArr("scatter_axis", indices) orelse return -1;
-    const val_raw = deviceBoxFromArr("scatter_axis", values) orelse return -1;
+    const src_raw = deviceBoxFromArr("scatter_axis", a) orelse return failDeviceBox("runStockScatterAxis", a);
+    const idx_raw = deviceBoxFromArr("scatter_axis", indices) orelse return failDeviceBox("runStockScatterAxis", indices);
+    const val_raw = deviceBoxFromArr("scatter_axis", values) orelse return failDeviceBox("runStockScatterAxis", values);
     if (src_raw.storage == .empty or idx_raw.storage == .empty or val_raw.storage == .empty)
         return failErr("[scatter_axis] empty array handle");
     const nd: usize = src_raw.meta().ndim;
@@ -15902,7 +16166,7 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
 
     // Cast values to a.dtype and squeeze leading singletons if upd.ndim > indices.ndim (ops.cpp:4066-4073).
     const upd_cast = if (val_raw.meta().dtype != src_raw.meta().dtype)
-        (castBox(val_raw, src_raw.meta().dtype) catch return -1)
+        (castBox(val_raw, src_raw.meta().dtype) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values }))
     else blk_ret: {
         val_raw.retain();
         break :blk_ret val_raw;
@@ -15919,10 +16183,10 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
         }
         var new_sh: [ext.types.MAX_DIMS]c_int = @splat(0);
         for (0..nd) |d| new_sh[d] = @intCast(upd_cast.meta().shape[extra + d]);
-        if (mlx_reshape(&upd_sq, upd_cur, &new_sh, nd, s) != 0) return -1;
+        if (mlx_reshape(&upd_sq, upd_cur, &new_sh, nd, s) != 0) return failOpInner("runStockScatterAxis", &.{ a, indices, values });
         upd_cur = upd_sq;
     }
-    const upd_box_pre = deviceBoxFromArr("scatter_axis", upd_cur) orelse return -1;
+    const upd_box_pre = deviceBoxFromArr("scatter_axis", upd_cur) orelse return failDeviceBox("runStockScatterAxis", upd_cur);
 
     // Step 1: broadcast {indices, upd} together (ops.cpp:4075).
     const upd_nd = upd_box_pre.meta().ndim;
@@ -15953,27 +16217,27 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
 
     var src_b = mlx_array_new();
     defer _ = mlx_array_free(src_b);
-    if (mlx_broadcast_to(&src_b, a, &src_target, nd, s) != 0) return -1;
+    if (mlx_broadcast_to(&src_b, a, &src_target, nd, s) != 0) return failOpInner("runStockScatterAxis", &.{ a, indices, values });
     var idx_b = mlx_array_new();
     defer _ = mlx_array_free(idx_b);
-    if (mlx_broadcast_to(&idx_b, indices, &iu_target, nd, s) != 0) return -1;
+    if (mlx_broadcast_to(&idx_b, indices, &iu_target, nd, s) != 0) return failOpInner("runStockScatterAxis", &.{ a, indices, values });
     var upd_b = mlx_array_new();
     defer _ = mlx_array_free(upd_b);
-    if (mlx_broadcast_to(&upd_b, upd_cur, &iu_target, nd, s) != 0) return -1;
+    if (mlx_broadcast_to(&upd_b, upd_cur, &iu_target, nd, s) != 0) return failOpInner("runStockScatterAxis", &.{ a, indices, values });
 
-    const src_box = deviceBoxFromArr("scatter_axis", src_b) orelse return -1;
-    const idx_box = deviceBoxFromArr("scatter_axis", idx_b) orelse return -1;
-    const upd_box = deviceBoxFromArr("scatter_axis", upd_b) orelse return -1;
+    const src_box = deviceBoxFromArr("scatter_axis", src_b) orelse return failDeviceBox("runStockScatterAxis", src_b);
+    const idx_box = deviceBoxFromArr("scatter_axis", idx_b) orelse return failDeviceBox("runStockScatterAxis", idx_b);
+    const upd_box = deviceBoxFromArr("scatter_axis", upd_b) orelse return failDeviceBox("runStockScatterAxis", upd_b);
 
     if (src_raw.meta().shape[ax] == 0 and idx_box.meta().elemCount() != 0)
         return failErr("[scatter_axis] Cannot do a non-empty scatter into an empty axis.");
     if (src_raw.meta().elemCount() == 0) {
-        const out_empty = allocOutputBox(src_raw.meta().shapeSlice(), src_raw.meta().dtype) catch return -1;
+        const out_empty = allocOutputBox(src_raw.meta().shapeSlice(), src_raw.meta().dtype) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         assignResult(res, out_empty);
         return 0;
     }
 
-    const out = copyBoxContiguous(src_box) catch return -1;
+    const out = copyBoxContiguous(src_box) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
     defer out.release();
     if (upd_box.meta().elemCount() == 0) {
         assignRetained(res, out);
@@ -15984,8 +16248,7 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
     const idx_meta = buildStockIndexingMeta(idx_box.meta());
     const upd_meta = buildStockIndexingMeta(upd_box.meta());
     const plan = stock_indexing.decideScatterAxis(src_meta, idx_meta, upd_meta, ax, op) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("runStockScatterAxis", e, &.{ a, indices, values });
     };
     const Runner = struct {
         fn run(
@@ -16017,10 +16280,9 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
         &.{ upd_box, idx_box },
         &.{out},
         Runner.run,
-        .{ (upd_box.gpuTensor() catch return -1), (idx_box.gpuTensor() catch return -1), out.outputTensor(), upd_meta, idx_meta, out.meta().shape[ax], plan },
+        .{ (upd_box.gpuTensor() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values })), (idx_box.gpuTensor() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values })), out.outputTensor(), upd_meta, idx_meta, out.meta().shape[ax], plan },
     ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("runStockScatterAxis", e, &.{ a, indices, values });
     };
     assignRetained(res, out);
     return 0;
@@ -16045,8 +16307,8 @@ fn runStockScatter(
     op: stock_indexing.ScatterOp,
     s: mlx_stream,
 ) c_int {
-    const src = deviceBoxFromArr("scatter", a) orelse return -1;
-    const upd_raw = deviceBoxFromArr("scatter", updates) orelse return -1;
+    const src = deviceBoxFromArr("scatter", a) orelse return failDeviceBox("runStockScatter", a);
+    const upd_raw = deviceBoxFromArr("scatter", updates) orelse return failDeviceBox("runStockScatter", updates);
     if (src.storage == .empty or upd_raw.storage == .empty) return failErr("[scatter] empty array handle");
     const nd: usize = src.meta().ndim;
     const n_idx = mlx_vector_array_size(indices);
@@ -16071,8 +16333,8 @@ fn runStockScatter(
     for (0..n_idx) |k| {
         idx[k] = mlx_array_new();
         n_got += 1;
-        if (mlx_vector_array_get(&idx[k], indices, k) != 0) return -1;
-        const ib = deviceBoxFromArr("scatter", idx[k]) orelse return -1;
+        if (mlx_vector_array_get(&idx[k], indices, k) != 0) return failOpInner("runStockScatter", &.{ a, updates });
+        const ib = deviceBoxFromArr("scatter", idx[k]) orelse return failDeviceBox("runStockScatter", idx[k]);
         if (ib.meta().dtype == .bool_) return failErr("[scatter] Boolean indices not supported.");
         if (isFloatDType(ib.meta().dtype)) return failErr("[scatter] Got indices with invalid dtype. Indices must be integral.");
         promoted_idx_dt = if (promoted_idx_dt) |prev| dtype_rules.promote(prev, ib.meta().dtype) else ib.meta().dtype;
@@ -16117,7 +16379,7 @@ fn runStockScatter(
     if (src.meta().dtype.byteSize() == 8)
         return failErr("[scatter] GPU scatter does not yet support 64-bit output dtype.");
 
-    const out = copyBoxContiguous(src) catch return -1;
+    const out = copyBoxContiguous(src) catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
     defer out.release();
     if (upd_raw.meta().elemCount() == 0) {
         assignRetained(res, out);
@@ -16125,7 +16387,7 @@ fn runStockScatter(
     }
 
     const upd_box = if (upd_raw.meta().dtype != src.meta().dtype)
-        (castBox(upd_raw, src.meta().dtype) catch return -1)
+        (castBox(upd_raw, src.meta().dtype) catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates }))
     else blk_ret: {
         upd_raw.retain();
         break :blk_ret upd_raw;
@@ -16141,19 +16403,19 @@ fn runStockScatter(
     var in_boxes: [1 + ext.types.MAX_DIMS]*ArrayBox = undefined;
     var in_tensors: [1 + ext.types.MAX_DIMS]ext.Tensor = undefined;
     in_boxes[0] = upd_box;
-    in_tensors[0] = upd_box.gpuTensor() catch return -1;
+    in_tensors[0] = upd_box.gpuTensor() catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
     const target_idx_dt = promoted_idx_dt orelse .int32;
     for (0..n_idx) |k| {
         var cur = idx[k];
         var bcast_tmp = mlx_array_new();
         defer _ = mlx_array_free(bcast_tmp);
         if (idx_nd > 0) {
-            if (mlx_broadcast_to(&bcast_tmp, cur, &idx_dims, idx_nd, s) != 0) return -1;
+            if (mlx_broadcast_to(&bcast_tmp, cur, &idx_dims, idx_nd, s) != 0) return failOpInner("runStockScatter", &.{ a, updates });
             cur = bcast_tmp;
         }
-        const cur_box = deviceBoxFromArr("scatter", cur) orelse return -1;
+        const cur_box = deviceBoxFromArr("scatter", cur) orelse return failDeviceBox("runStockScatter", cur);
         const casted = if (cur_box.meta().dtype != target_idx_dt)
-            (castBox(cur_box, target_idx_dt) catch return -1)
+            (castBox(cur_box, target_idx_dt) catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates }))
         else blk_ret: {
             cur_box.retain();
             break :blk_ret cur_box;
@@ -16162,14 +16424,13 @@ fn runStockScatter(
         n_idx_boxes += 1;
         idx_metas[k] = buildStockIndexingMeta(casted.meta());
         in_boxes[1 + k] = casted;
-        in_tensors[1 + k] = casted.gpuTensor() catch return -1;
+        in_tensors[1 + k] = casted.gpuTensor() catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
     }
 
     const out_meta = buildStockIndexingMeta(out.meta());
     const upd_meta = buildStockIndexingMeta(upd_box.meta());
     const plan = stock_indexing.decideScatter(out_meta, idx_metas[0..n_idx], upd_meta, axes_i32[0..n_idx], op) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("runStockScatter", e, &.{ a, updates });
     };
     const Runner = struct {
         fn run(
@@ -16204,8 +16465,7 @@ fn runStockScatter(
         Runner.run,
         .{ in_tensors[0 .. 1 + n_idx], out.outputTensor(), upd_meta, out_meta, idx_metas[0..n_idx], axes_i32[0..n_idx], plan },
     ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("runStockScatter", e, &.{ a, updates });
     };
     assignRetained(res, out);
     return 0;
@@ -16233,9 +16493,9 @@ pub fn mlx_scatter_prod(res: *mlx_array, a: mlx_array, indices: mlx_vector_array
 
 /// Stock `ops.cpp:4262-4337` + `indexing.cpp:631-715` (`MaskedScatter::eval_gpu`).
 pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const a_box = deviceBoxFromArr("masked_scatter", a) orelse return -1;
-    const mask_box = deviceBoxFromArr("masked_scatter", mask) orelse return -1;
-    const src_box = deviceBoxFromArr("masked_scatter", src) orelse return -1;
+    const a_box = deviceBoxFromArr("masked_scatter", a) orelse return failDeviceBox("mlx_masked_scatter", a);
+    const mask_box = deviceBoxFromArr("masked_scatter", mask) orelse return failDeviceBox("mlx_masked_scatter", mask);
+    const src_box = deviceBoxFromArr("masked_scatter", src) orelse return failDeviceBox("mlx_masked_scatter", src);
     if (a_box.storage == .empty or mask_box.storage == .empty or src_box.storage == .empty)
         return failErr("[masked_scatter] empty array handle");
     if (mask_box.meta().dtype != .bool_)
@@ -16264,16 +16524,16 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
     if (unmasked_dims > 0) {
         var m_sh: [ext.types.MAX_DIMS]c_int = @splat(1);
         for (0..mask_nd) |d| m_sh[d] = @intCast(mask_box.meta().shape[d]);
-        if (mlx_reshape(&mask_reshaped, mask, &m_sh, a_nd, s) != 0) return -1;
+        if (mlx_reshape(&mask_reshaped, mask, &m_sh, a_nd, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
         var a_sh: [ext.types.MAX_DIMS]c_int = @splat(0);
         for (0..a_nd) |d| a_sh[d] = @intCast(a_box.meta().shape[d]);
-        if (mlx_broadcast_to(&mask_bcast, mask_reshaped, &a_sh, a_nd, s) != 0) return -1;
+        if (mlx_broadcast_to(&mask_bcast, mask_reshaped, &a_sh, a_nd, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
         exp_mask = mask_bcast;
     }
 
     // Cast value to a.dtype and broadcast per ops.cpp:4302-4323.
     const val_cast = if (src_box.meta().dtype != a_box.meta().dtype)
-        (castBox(src_box, a_box.meta().dtype) catch return -1)
+        (castBox(src_box, a_box.meta().dtype) catch |err_val| return failOpErr("mlx_masked_scatter", err_val, &.{ a, mask, src }))
     else blk_ret: {
         src_box.retain();
         break :blk_ret src_box;
@@ -16290,10 +16550,10 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
         var v_sh: [ext.types.MAX_DIMS]c_int = @splat(1);
         const pad = v_target_nd - val_nd;
         for (0..val_nd) |d| v_sh[pad + d] = @intCast(val_cast.meta().shape[d]);
-        if (mlx_reshape(&val_reshaped, exp_val, &v_sh, v_target_nd, s) != 0) return -1;
+        if (mlx_reshape(&val_reshaped, exp_val, &v_sh, v_target_nd, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
         v_sh[0] = @intCast(mask_box.meta().elemCount());
         for (1..v_target_nd) |i| v_sh[i] = @intCast(a_box.meta().shape[mask_nd + i - 1]);
-        if (mlx_broadcast_to(&val_bcast, val_reshaped, &v_sh, v_target_nd, s) != 0) return -1;
+        if (mlx_broadcast_to(&val_bcast, val_reshaped, &v_sh, v_target_nd, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
         exp_val = val_bcast;
     } else {
         var differs = false;
@@ -16307,7 +16567,7 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
             var v_sh: [ext.types.MAX_DIMS]c_int = @splat(0);
             v_sh[0] = @intCast(val_cast.meta().shape[0]);
             for (1..v_target_nd) |i| v_sh[i] = @intCast(a_box.meta().shape[mask_nd + i - 1]);
-            if (mlx_broadcast_to(&val_bcast, exp_val, &v_sh, v_target_nd, s) != 0) return -1;
+            if (mlx_broadcast_to(&val_bcast, exp_val, &v_sh, v_target_nd, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
             exp_val = val_bcast;
         }
     }
@@ -16319,15 +16579,15 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
     defer _ = mlx_array_free(mask_exp);
     var val_exp = mlx_array_new();
     defer _ = mlx_array_free(val_exp);
-    if (mlx_expand_dims(&a_exp, a, 0, s) != 0) return -1;
-    if (mlx_expand_dims(&mask_exp, exp_mask, 0, s) != 0) return -1;
-    if (mlx_expand_dims(&val_exp, exp_val, 0, s) != 0) return -1;
+    if (mlx_expand_dims(&a_exp, a, 0, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
+    if (mlx_expand_dims(&mask_exp, exp_mask, 0, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
+    if (mlx_expand_dims(&val_exp, exp_val, 0, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
 
-    const a_exp_box = deviceBoxFromArr("masked_scatter", a_exp) orelse return -1;
-    const mask_exp_box = deviceBoxFromArr("masked_scatter", mask_exp) orelse return -1;
-    const val_exp_box = deviceBoxFromArr("masked_scatter", val_exp) orelse return -1;
+    const a_exp_box = deviceBoxFromArr("masked_scatter", a_exp) orelse return failDeviceBox("mlx_masked_scatter", a_exp);
+    const mask_exp_box = deviceBoxFromArr("masked_scatter", mask_exp) orelse return failDeviceBox("mlx_masked_scatter", mask_exp);
+    const val_exp_box = deviceBoxFromArr("masked_scatter", val_exp) orelse return failDeviceBox("mlx_masked_scatter", val_exp);
 
-    const out_exp = copyBoxContiguous(a_exp_box) catch return -1;
+    const out_exp = copyBoxContiguous(a_exp_box) catch |err_val| return failOpErr("mlx_masked_scatter", err_val, &.{ a, mask, src });
     defer out_exp.release();
     const total = mask_exp_box.meta().elemCount();
     if (total == 0 or val_exp_box.meta().elemCount() == 0) {
@@ -16337,24 +16597,23 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
     // mask_flat = [mask_exp.shape[0], total / mask_exp.shape[0]] contiguous (indexing.cpp:645-652).
     const m0 = mask_exp_box.meta().shape[0];
     const m_flat_dims = [_]c_int{ @intCast(m0), @intCast(total / @as(usize, @intCast(m0))) };
-    const mask_exp_c = ensureContiguousBox(mask_exp_box) catch return -1;
+    const mask_exp_c = ensureContiguousBox(mask_exp_box) catch |err_val| return failOpErr("mlx_masked_scatter", err_val, &.{ a, mask, src });
     defer mask_exp_c.release();
     var mask_flat = mlx_array_new();
     defer _ = mlx_array_free(mask_flat);
-    if (mlx_reshape(&mask_flat, arrFromBox(mask_exp_c), &m_flat_dims, 2, s) != 0) return -1;
-    const mask_flat_box = deviceBoxFromArr("masked_scatter", mask_flat) orelse return -1;
+    if (mlx_reshape(&mask_flat, arrFromBox(mask_exp_c), &m_flat_dims, 2, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
+    const mask_flat_box = deviceBoxFromArr("masked_scatter", mask_flat) orelse return failDeviceBox("mlx_masked_scatter", mask_flat);
 
     // Exclusive uint32 prefix sum of mask_flat along axis 1 via mlx_cumsum_axis (indexing.cpp:654-667).
     var scatter_offsets = mlx_array_new();
     defer _ = mlx_array_free(scatter_offsets);
     if (mlx_cumsum_axis(&scatter_offsets, mask_flat, 1, false, false, .{ .value = .uint32, .has_value = true }, s) != 0)
-        return -1;
-    const offsets_box = deviceBoxFromArr("masked_scatter", scatter_offsets) orelse return -1;
+        return failOp("mlx_masked_scatter", "invalid argument", &.{ a, mask, src });
+    const offsets_box = deviceBoxFromArr("masked_scatter", scatter_offsets) orelse return failDeviceBox("mlx_masked_scatter", scatter_offsets);
 
     const val_meta = buildStockIndexingMeta(val_exp_box.meta());
     const plan = stock_indexing.decideMaskedScatter(out_exp.meta().dtype, total, m0, val_meta) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("mlx_masked_scatter", e, &.{ a, mask, src });
     };
     const Runner = struct {
         fn run(
@@ -16374,10 +16633,9 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
         &.{ mask_flat_box, offsets_box, val_exp_box },
         &.{out_exp},
         Runner.run,
-        .{ (mask_flat_box.gpuTensor() catch return -1), (offsets_box.gpuTensor() catch return -1), (val_exp_box.gpuTensor() catch return -1), out_exp.outputTensor(), val_meta, plan },
+        .{ (mask_flat_box.gpuTensor() catch |err_val| return failOpErr("mlx_masked_scatter", err_val, &.{ a, mask, src })), (offsets_box.gpuTensor() catch |err_val| return failOpErr("mlx_masked_scatter", err_val, &.{ a, mask, src })), (val_exp_box.gpuTensor() catch |err_val| return failOpErr("mlx_masked_scatter", err_val, &.{ a, mask, src })), out_exp.outputTensor(), val_meta, plan },
     ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
+        return failOpErr("mlx_masked_scatter", e, &.{ a, mask, src });
     };
     return mlx_squeeze_axis(res, arrFromBox(out_exp), 0, s);
 }
@@ -16405,33 +16663,33 @@ pub fn floatToSortKey(v: f32) u32 {
 /// Stock MLX v0.33.0 `gpu_merge_sort` (`mlx/backend/metal/sort.cpp:290-335`) backing
 /// `mlx_sort_axis`, `mlx_argsort_axis`, and `mlx_argpartition_axis`.
 fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int, argsort: bool, s: mlx_stream) c_int {
-    const src_raw = deviceBoxFromArr("runStockSortAxis", a) orelse return -1;
-    if (src_raw.storage == .empty) return -1;
+    const src_raw = deviceBoxFromArr("runStockSortAxis", a) orelse return failDeviceBox("runStockSortAxis", a);
+    if (src_raw.storage == .empty) return failOp("runStockSortAxis", "invalid argument", &.{a});
     const nd: usize = src_raw.meta().ndim;
-    if (nd == 0) return -1;
-    const ax = normAxis(axis, nd) orelse return -1;
+    if (nd == 0) return failOp(if (kth_opt != null) "mlx_argpartition_axis" else "mlx_argsort_axis", "invalid argument", &.{a});
+    const ax = normAxis(axis, nd) orelse return failOp(if (kth_opt != null) "mlx_argpartition_axis" else "mlx_argsort_axis", "axis out of bounds", &.{a});
     const axis_len: c_int = @intCast(src_raw.meta().shape[ax]);
     if (kth_opt) |kv| {
         const nk = if (kv < 0) kv + axis_len else kv;
-        if (nk < 0 or nk >= axis_len) return -1;
+        if (nk < 0 or nk >= axis_len) return failOp("runStockSortAxis", "invalid argument", &.{a});
     }
 
     const out_dt: ext.DType = if (argsort) .uint32 else src_raw.meta().dtype;
     if (src_raw.meta().elemCount() == 0) {
-        const out = allocOutputBox(src_raw.meta().shapeSlice(), out_dt) catch return -1;
+        const out = allocOutputBox(src_raw.meta().shapeSlice(), out_dt) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
         assignResult(res, out);
         return 0;
     }
 
     // Stock `sort.cpp:39,138` passes `int` stride along `axis`; materialize contiguous if stride overflows i32.
     const need_contig_stride = std.math.cast(i32, src_raw.meta().strides[ax]) == null;
-    const src = if (need_contig_stride) (ensureContiguousBox(src_raw) catch return -1) else blk: {
+    const src = if (need_contig_stride) (ensureContiguousBox(src_raw) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a})) else blk: {
         src_raw.retain();
         break :blk src_raw;
     };
     defer src.release();
 
-    const out_meta_tmp = ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), out_dt) catch return -1;
+    const out_meta_tmp = ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), out_dt) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
     const plan = stock_sort.planSort(
         src.meta().dtype,
         src.meta().shapeSlice(),
@@ -16440,7 +16698,7 @@ fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int,
         src.layout_flags.contiguous,
         ax,
         argsort,
-    ) catch return -1;
+    ) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
 
     if (!plan.multi_block) {
         const RunnerSingle = struct {
@@ -16452,8 +16710,8 @@ fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int,
             &.{src},
             .{ .dims = src.meta().shapeSlice(), .dt = out_dt },
             RunnerSingle.run,
-            .{ (src.gpuTensor() catch return -1), plan },
-        ) catch return -1;
+            .{ (src.gpuTensor() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a})), plan },
+        ) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
         assignResult(res, out);
         return 0;
     }
@@ -16497,8 +16755,8 @@ fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int,
         &.{src},
         specs,
         RunnerMulti.run,
-        .{ (src.gpuTensor() catch return -1), plan },
-    ) catch return -1;
+        .{ (src.gpuTensor() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a})), plan },
+    ) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
 
     const winner = outs[win_idx];
     for (0..5) |i| {
@@ -16524,7 +16782,7 @@ fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int,
 
     var reshaped = mlx_array_new();
     defer _ = mlx_array_free(reshaped);
-    if (mlx_reshape(&reshaped, arrFromBox(winner), &rshape, nd, s) != 0) return -1;
+    if (mlx_reshape(&reshaped, arrFromBox(winner), &rshape, nd, s) != 0) return failOpInner("runStockSortAxis", &.{a});
 
     var perm: [ext.types.MAX_DIMS]c_int = @splat(0);
     var src_nc: usize = 0;
@@ -16538,7 +16796,7 @@ fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int,
     }
     var transposed = mlx_array_new();
     defer _ = mlx_array_free(transposed);
-    if (mlx_transpose_axes(&transposed, reshaped, &perm, nd, s) != 0) return -1;
+    if (mlx_transpose_axes(&transposed, reshaped, &perm, nd, s) != 0) return failOpInner("runStockSortAxis", &.{a});
     return mlx_contiguous(res, transposed, false, s);
 }
 
@@ -16562,7 +16820,7 @@ pub fn mlx_partition_axis(res: *mlx_array, a: mlx_array, kth: c_int, axis: c_int
 fn runStockSortFlat(res: *mlx_array, a: mlx_array, kth: ?c_int, argsort: bool, s: mlx_stream) c_int {
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
-    if (mlx_reshape(&flat, a, &[_]c_int{std.math.cast(c_int, mlx_array_size(a)) orelse return -1}, 1, s) != 0) return -1;
+    if (mlx_reshape(&flat, a, &[_]c_int{std.math.cast(c_int, mlx_array_size(a)) orelse return failOp("runStockSortFlat", "invalid argument", &.{a})}, 1, s) != 0) return failOpInner("runStockSortFlat", &.{a});
     return runStockSortAxis(res, flat, 0, kth, argsort, s);
 }
 pub fn mlx_sort(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runStockSortFlat(res, a, null, false, s); }
@@ -16571,12 +16829,12 @@ pub fn mlx_partition(res: *mlx_array, a: mlx_array, kth: c_int, s: mlx_stream) c
 pub fn mlx_argpartition(res: *mlx_array, a: mlx_array, kth: c_int, s: mlx_stream) callconv(.c) c_int { return runStockSortFlat(res, a, kth, true, s); }
 
 pub fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("topk_axis", a) orelse return -1;
-    if (src.storage == .empty or k < 0) return -1;
+    const src = deviceBoxFromArr("topk_axis", a) orelse return failDeviceBox("mlx_topk_axis", a);
+    if (src.storage == .empty or k < 0) return failOp("mlx_topk_axis", "empty array", &.{a});
     const nd: usize = src.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return -1;
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_topk_axis", "axis out of bounds", &.{a});
     const dim: c_int = @intCast(src.meta().shape[ax]);
-    if (k > dim) return -1;
+    if (k > dim) return failOp("mlx_topk_axis", "invalid argument", &.{a});
     // Stock MLX `ops.cpp:3052`: return input early (unsorted) when k == dim.
     if (k == dim) {
         assignRetained(res, src);
@@ -16584,7 +16842,7 @@ pub fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: ml
     }
     var sorted = mlx_array_new();
     defer _ = mlx_array_free(sorted);
-    if (mlx_sort_axis(&sorted, a, axis, s) != 0) return -1;
+    if (mlx_sort_axis(&sorted, a, axis, s) != 0) return failOpInner("mlx_topk_axis", &.{a});
     var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
     var stops: [ext.types.MAX_DIMS]c_int = @splat(0);
     var steps: [ext.types.MAX_DIMS]c_int = @splat(1);
@@ -16596,7 +16854,7 @@ pub fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: ml
 pub fn mlx_topk(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int {
     var flat: mlx_array = .{};
     defer _ = mlx_array_free(flat);
-    if (mlx_reshape(&flat, a, &.{-1}, 1, s) != 0) return -1;
+    if (mlx_reshape(&flat, a, &.{-1}, 1, s) != 0) return failOpInner("mlx_topk", &.{a});
     return mlx_topk_axis(res, flat, k, 0, s);
 }
 
@@ -16675,7 +16933,7 @@ pub var quant_dequantized_rows: std.atomic.Value(u64) = .init(0);
 
 fn quantRefuse(op: QuantOp, msg: []const u8) ?QuantDims {
     var buf: [256]u8 = undefined;
-    recordError(std.fmt.bufPrint(&buf, "mlx_{t}: {s}", .{ op, msg }) catch msg);
+    setFrameCause(null, std.fmt.bufPrint(&buf, "mlx_{t}: {s}", .{ op, msg }) catch msg);
     return null;
 }
 
@@ -16966,15 +17224,15 @@ fn gatherDequantizeSelected(qd: QuantDims, gi: GatherIndices, w: mlx_array, scal
             _ = mlx_array_free(p);
         };
         for ([3]mlx_array{ w, scales, biases }, &parts) |src, *dst| {
-            if (mlx_take_axis(dst, src, rhs, 0, s) != 0) return -1;
+            if (mlx_take_axis(dst, src, rhs, 0, s) != 0) return failOpInner("mlx_gather_qmm", &.{ w, scales, biases });
         }
-        const wd = dequantizeAdmitted(qd.expertRows(gi.count), parts[0], parts[1], parts[2]) catch return -1;
+        const wd = dequantizeAdmitted(qd.expertRows(gi.count), parts[0], parts[1], parts[2]) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ w, scales, biases });
         defer wd.release();
         return mlx_swapaxes(b_sel, arrFromBox(wd), -1, -2, s);
     }
-    const wd = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
+    const wd = dequantizeAdmitted(qd, w, scales, biases) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ w, scales, biases });
     defer wd.release();
-    if (mlx_swapaxes(&wd_t, arrFromBox(wd), -1, -2, s) != 0) return -1;
+    if (mlx_swapaxes(&wd_t, arrFromBox(wd), -1, -2, s) != 0) return failOpInner("mlx_gather_qmm", &.{ w, scales, biases });
     return mlx_take_axis(b_sel, wd_t, rhs, 0, s);
 }
 
@@ -17012,7 +17270,7 @@ pub fn mlx_quantize(
     if (deviceBoxFromArr("quantize", global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
     }
-    const qd = quantAdmit(.{ .op = .quantize, .w = w, .group_size = group_size, .bits = bits, .mode = mode }) orelse return -1;
+    const qd = quantAdmit(.{ .op = .quantize, .w = w, .group_size = group_size, .bits = bits, .mode = mode }) orelse return failOpInner("mlx_quantize", &.{ w, global_scale });
 
     const wb_raw = deviceBoxFromArr("quantize", w).?;
     if (tls_session == null and wb_raw.isLazy()) {
@@ -17022,7 +17280,7 @@ pub fn mlx_quantize(
         var sb_dims = wb_raw.meta().shape;
         sb_dims[nd - 1] = qd.groups_dim;
 
-        const group = std.heap.c_allocator.create(LazyQuantGroup) catch return -1;
+        const group = std.heap.c_allocator.create(LazyQuantGroup) catch |err_val| return failOpErr("mlx_quantize", err_val, &.{ w, global_scale });
         wb_raw.retain();
         group.* = .{
             .refs = .init(3),
@@ -17049,7 +17307,7 @@ pub fn mlx_quantize(
                     if (b_opt) |b| b.release();
                 }
                 for (built..3) |_| group.release();
-                return -1;
+                return failOp("mlx_quantize", "invalid argument", &.{ w, global_scale });
             };
             spec.* = .{ .op = .{ .quant_out = .{ .group = group, .slot = @intCast(slot) } } };
             lazy_boxes[slot] = makeLazyInitBox(out_specs[slot].dims, out_specs[slot].dt, spec) catch {
@@ -17058,7 +17316,7 @@ pub fn mlx_quantize(
                     if (b_opt) |b| b.release();
                 }
                 for (built + 1..3) |_| group.release();
-                return -1;
+                return failOp("mlx_quantize", "shape mismatch", &.{ w, global_scale });
             };
             built += 1;
         }
@@ -17071,13 +17329,13 @@ pub fn mlx_quantize(
             arrFromBox(lazy_boxes[2].?),
         };
         const out_vec = mlx_vector_array_new_data(&out_arrs, 3);
-        if (out_vec.ctx == null) return -1;
+        if (out_vec.ctx == null) return failOp("mlx_quantize", "allocation failed", &.{ w, global_scale });
         if (res.ctx != null) _ = mlx_vector_array_free(res.*);
         res.* = out_vec;
         return 0;
     }
 
-    const outs = materializeAffineQuantGroup(wb_raw, qd) catch return -1;
+    const outs = materializeAffineQuantGroup(wb_raw, qd) catch |err_val| return failOpErr("mlx_quantize", err_val, &.{ w, global_scale });
     defer {
         outs[0].release();
         outs[1].release();
@@ -17086,7 +17344,7 @@ pub fn mlx_quantize(
 
     const out_arrs = [_]mlx_array{ arrFromBox(outs[0]), arrFromBox(outs[1]), arrFromBox(outs[2]) };
     const out_vec = mlx_vector_array_new_data(&out_arrs, 3);
-    if (out_vec.ctx == null) return -1;
+    if (out_vec.ctx == null) return failOp("mlx_quantize", "allocation failed", &.{ w, global_scale });
     if (res.ctx != null) _ = mlx_vector_array_free(res.*);
     res.* = out_vec;
     return 0;
@@ -17115,8 +17373,8 @@ pub fn mlx_dequantize(
     if (deviceBoxFromArr("dequantize", global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_dequantize: global_scale is unsupported");
     }
-    const qd = quantAdmit(.{ .op = .dequantize, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .dtype = dtype }) orelse return -1;
-    const out = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
+    const qd = quantAdmit(.{ .op = .dequantize, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .dtype = dtype }) orelse return failOpInner("mlx_dequantize", &.{ w, scales, biases, global_scale });
+    const out = dequantizeAdmitted(qd, w, scales, biases) catch |err_val| return failOpErr("mlx_dequantize", err_val, &.{ w, scales, biases, global_scale });
     assignResult(res, out);
     return 0;
 }
@@ -17141,7 +17399,7 @@ pub fn mlx_quantized_matmul(
             return mxfpQuantizedMatmul(res, x, w, scales, transpose, group_size, bits, fp_mode, s);
         }
     }
-    const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return -1;
+    const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return failOp("mlx_quantized_matmul", "invalid argument", &.{ x, w, scales, biases });
     const dt = qd.out_dtype;
     const out_c_dt: mlx_dtype = switch (dt) {
         .float32 => .float32,
@@ -17149,7 +17407,7 @@ pub fn mlx_quantized_matmul(
         .bfloat16 => .bfloat16,
         else => return failErr("mlx_quantized_matmul: unsupported output dtype"),
     };
-    const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
+    const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
     defer xb.release();
     var out_dims: [ext.types.MAX_DIMS]i32 = xb.meta().shape;
     const out_last = if (transpose) qd.n_dim else qd.k_dim;
@@ -17160,19 +17418,19 @@ pub fn mlx_quantized_matmul(
         for (0..xb.meta().ndim) |i| sh[i] = @intCast(out_dims[i]);
         return mlx_zeros(res, &sh, xb.meta().ndim, out_c_dt, s);
     }
-    const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch return -1;
+    const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
     defer wb.release();
-    const sb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", scales).?) catch return -1;
+    const sb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", scales).?) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
     defer sb.release();
-    const bb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", biases).?) catch return -1;
+    const bb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", biases).?) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
     defer bb.release();
-    const x_dt = castBox(xb, dt) catch return -1;
+    const x_dt = castBox(xb, dt) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
     defer x_dt.release();
-    const s_dt = castBox(sb, dt) catch return -1;
+    const s_dt = castBox(sb, dt) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
     defer s_dt.release();
-    const b_dt = castBox(bb, dt) catch return -1;
+    const b_dt = castBox(bb, dt) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
     defer b_dt.release();
-    const out = (qmmStock(qd, transpose, x_dt, wb, s_dt, b_dt, out_spec, s) catch return -1) orelse return -1;
+    const out = (qmmStock(qd, transpose, x_dt, wb, s_dt, b_dt, out_spec, s) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases })) orelse return failOp("mlx_quantized_matmul", "invalid argument", &.{ x, w, scales, biases });
     assignResult(res, out);
     return 0;
 }
@@ -17252,7 +17510,10 @@ fn qmmStockForMode(
         defer inter.release();
         var summed = mlx_array_new();
         defer _ = mlx_array_free(summed);
-        if (mlx_sum_axis(&summed, arrFromBox(inter), 0, false, s) != 0) return ext.Error.CommandBufferExecutionFailed;
+        if (mlx_sum_axis(&summed, arrFromBox(inter), 0, false, s) != 0) {
+            tagFrameCause(ext.Error.CommandBufferExecutionFailed);
+            return ext.Error.CommandBufferExecutionFailed;
+        }
         if (spec.dims.len == 2) {
             const out_box = deviceBoxFromArr("qmmStock", summed) orelse return ext.Error.CommandBufferExecutionFailed;
             out_box.retain();
@@ -17262,7 +17523,10 @@ fn qmmStockForMode(
         for (0..spec.dims.len) |i| sh[i] = @intCast(spec.dims[i]);
         var reshaped = mlx_array_new();
         defer _ = mlx_array_free(reshaped);
-        if (mlx_reshape(&reshaped, summed, &sh, spec.dims.len, s) != 0) return ext.Error.CommandBufferExecutionFailed;
+        if (mlx_reshape(&reshaped, summed, &sh, spec.dims.len, s) != 0) {
+            tagFrameCause(ext.Error.CommandBufferExecutionFailed);
+            return ext.Error.CommandBufferExecutionFailed;
+        }
         const out_box = deviceBoxFromArr("qmmStock", reshaped) orelse return ext.Error.CommandBufferExecutionFailed;
         out_box.retain();
         return out_box;
@@ -17554,34 +17818,34 @@ fn dotStock(a: *ArrayBox, b: *ArrayBox, a_t: ext.Tensor, b_t: ext.Tensor, dtype:
 
 /// `matmul` and `addmm` of `mlx/ops.cpp` (:3738 and :6154): checks, type promotion, 1-D
 /// operands, broadcasting and the flattening of a, then `matmulStock`.
-fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
+fn runMatmulImpl(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
     const max_dims = ext.types.MAX_DIMS;
     const gpu_s = mlx_default_gpu_stream_new();
-    const a_in = deviceBoxFromArr("runMatmulImpl", a) orelse return -1;
-    const b_in = deviceBoxFromArr("runMatmulImpl", b) orelse return -1;
-    if (a_in.storage == .empty or b_in.storage == .empty) return failErr("[matmul] the array handle is empty");
+    const a_in = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
+    const b_in = deviceBoxFromArr(op_name, b) orelse return failDeviceBox(op_name, b);
+    if (a_in.storage == .empty or b_in.storage == .empty) return failOp(op_name, "the array handle is empty", &.{ a, b });
     const a_nd: usize = a_in.meta().ndim;
     const b_nd: usize = b_in.meta().ndim;
-    if (a_nd == 0 or b_nd == 0) return failErr("[matmul] Got 0 dimension input. Inputs must have at least one dimension.");
+    if (a_nd == 0 or b_nd == 0) return failOp(op_name, "Got 0 dimension input. Inputs must have at least one dimension.", &.{ a, b });
     var dt = dtype_rules.promote(a_in.meta().dtype, b_in.meta().dtype);
     const c_in: ?*ArrayBox = if (c_opt) |ca| blk: {
-        const cb = deviceBoxFromArr("runMatmulImpl", ca) orelse return -1;
-        if (cb.storage == .empty) return failErr("[addmm] the array handle is empty");
+        const cb = deviceBoxFromArr(op_name, ca) orelse return failDeviceBox(op_name, ca);
+        if (cb.storage == .empty) return failOp(op_name, "the array handle is empty", &.{ ca, a, b });
         dt = dtype_rules.promote(dt, cb.meta().dtype);
         break :blk cb;
     } else null;
     const dtype = stock_route.FloatDType.fromDType(dt) orelse
-        return failErr("[matmul] Only real floating point types are supported.");
-    if (@max(a_nd, b_nd, 2) > max_dims) return -1;
+        return failOp(op_name, "Only real floating point types are supported.", &.{ a, b });
+    if (@max(a_nd, b_nd, 2) > max_dims) return failOp(op_name, "invalid argument", &.{ a, b });
 
-    var a_op = MatmulOperand.init(castBox(a_in, dt) catch return -1);
+    var a_op = MatmulOperand.init(castBox(a_in, dt) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b }));
     defer a_op.box.release();
-    var b_op = MatmulOperand.init(castBox(b_in, dt) catch return -1);
+    var b_op = MatmulOperand.init(castBox(b_in, dt) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b }));
     defer b_op.box.release();
     if (a_nd == 1) a_op.expand(0);
     if (b_nd == 1) b_op.expand(1);
     if (a_op.col() != b_op.row()) {
-        return failErr("[matmul] Last dimension of first input must match second to last dimension of second input.");
+        return failOp(op_name, "Last dimension of first input must match second to last dimension of second input.", &.{ a, b });
     }
 
     // The result's shape as the caller sees it, without the axes of size 1 that 1-D operands add.
@@ -17592,7 +17856,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     for (0..batch_nd) |i| {
         const da: i32 = if (i + a_op.nd >= batch_nd + 2) a_op.shape[i + a_op.nd - batch_nd - 2] else 1;
         const db: i32 = if (i + b_op.nd >= batch_nd + 2) b_op.shape[i + b_op.nd - batch_nd - 2] else 1;
-        if (da != db and da != 1 and db != 1) return failErr("[matmul] the batch dimensions do not broadcast");
+        if (da != db and da != 1 and db != 1) return failOp(op_name, "the batch dimensions do not broadcast", &.{ a, b });
         batch[i] = if (da == 1) db else da;
     }
     var out_dims: [max_dims]i32 = @splat(1);
@@ -17611,17 +17875,17 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     for (0..out_nd) |i| out_sh[i] = out_dims[i];
 
     var out_elems: u64 = 1;
-    for (out_dims[0..out_nd]) |d| out_elems = std.math.mul(u64, out_elems, @intCast(d)) catch return -1;
+    for (out_dims[0..out_nd]) |d| out_elems = std.math.mul(u64, out_elems, @intCast(d)) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
     const k = a_op.col();
     if (c_in == null and out_elems != 0 and k == 0) return mlx_zeros(res, &out_sh, out_nd, fromQsDType(dt), gpu_s);
 
     if (flatten_a and out_elems != 0 and k != 0) {
-        const rows = std.math.cast(c_int, a_op.box.meta().elemCount() / @as(usize, @intCast(k))) orelse return -1;
+        const rows = std.math.cast(c_int, a_op.box.meta().elemCount() / @as(usize, @intCast(k))) orelse return failOp(op_name, "invalid argument", &.{ a, b });
         const flat_sh = [2]c_int{ rows, k };
         var flat = mlx_array_new();
         defer _ = mlx_array_free(flat);
-        if (mlx_reshape(&flat, arrFromBox(a_op.box), &flat_sh, 2, gpu_s) != 0) return -1;
-        const flat_box = deviceBoxFromArr("runMatmulImpl", flat) orelse return -1;
+        if (mlx_reshape(&flat, arrFromBox(a_op.box), &flat_sh, 2, gpu_s) != 0) return failOpInner(op_name, &.{ a, b });
+        const flat_box = deviceBoxFromArr(op_name, flat) orelse return failDeviceBox(op_name, flat);
         flat_box.retain();
         a_op.box.release();
         a_op = .init(flat_box);
@@ -17633,34 +17897,34 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     var c_op: ?MatmulOperand = null;
     defer if (c_op) |c| c.box.release();
     if (c_in) |cb| {
-        const c_cast = castBox(cb, dt) catch return -1;
+        const c_cast = castBox(cb, dt) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
         defer c_cast.release();
         // c broadcasts to the output, or to a's flattened rows when a was flattened.
         var c_sh = out_sh;
         var c_sh_nd = out_nd;
         if (flatten_a) {
-            const rows = std.math.cast(c_int, if (b_op.col() == 0) 0 else out_elems / @as(u64, @intCast(b_op.col()))) orelse return -1;
+            const rows = std.math.cast(c_int, if (b_op.col() == 0) 0 else out_elems / @as(u64, @intCast(b_op.col()))) orelse return failOp(op_name, "invalid argument", &.{ a, b });
             c_sh[0] = rows;
             c_sh[1] = b_op.col();
             c_sh_nd = 2;
         }
-        if (c_nd > c_sh_nd) return failErr("[addmm] input c must broadcast to the output shape");
+        if (c_nd > c_sh_nd) return failOp(op_name, "input c must broadcast to the output shape", &.{ c_opt.?, a, b });
         var c_bc = mlx_array_new();
         defer _ = mlx_array_free(c_bc);
-        if (mlx_broadcast_to(&c_bc, arrFromBox(c_cast), &c_sh, c_sh_nd, gpu_s) != 0) return -1;
-        const c_box = deviceBoxFromArr("runMatmulImpl", c_bc) orelse return -1;
+        if (mlx_broadcast_to(&c_bc, arrFromBox(c_cast), &c_sh, c_sh_nd, gpu_s) != 0) return failOpInner(op_name, &.{ c_opt.?, a, b });
+        const c_box = deviceBoxFromArr(op_name, c_bc) orelse return failDeviceBox(op_name, c_bc);
         if (k == 0 and out_elems != 0) {
             var scaled = mlx_array_new();
             defer _ = mlx_array_free(scaled);
             if (beta == 1.0) {
-                const copy = ensureContiguousBox(c_box) catch return -1;
+                const copy = ensureContiguousBox(c_box) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
                 assignResult(&scaled, copy);
             } else {
                 const beta_f32 = mlx_array_new_float(beta);
                 defer _ = mlx_array_free(beta_f32);
-                const beta_dt = castBox(deviceBoxFromArr("runMatmulImpl", beta_f32) orelse return -1, dt) catch return -1;
+                const beta_dt = castBox(deviceBoxFromArr(op_name, beta_f32) orelse return failDeviceBox(op_name, beta_f32), dt) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
                 defer beta_dt.release();
-                if (mlx_multiply(&scaled, arrFromBox(c_box), arrFromBox(beta_dt), gpu_s) != 0) return -1;
+                if (mlx_multiply(&scaled, arrFromBox(c_box), arrFromBox(beta_dt), gpu_s) != 0) return failOpInner(op_name, &.{ c_opt.?, a, b });
             }
             return mlx_reshape(res, scaled, &out_sh, out_nd, gpu_s);
         }
@@ -17679,22 +17943,22 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     }
 
     if (out_elems == 0) {
-        assignResult(res, allocOutputBox(spec.dims, dt) catch return -1);
+        assignResult(res, allocOutputBox(spec.dims, dt) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b }));
         return 0;
     }
-    const out = matmulStock(&a_op, &b_op, if (c_op) |*c| c else null, dtype, spec, alpha, beta) catch return -1;
+    const out = matmulStock(&a_op, &b_op, if (c_op) |*c| c else null, dtype, spec, alpha, beta) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
     assignResult(res, out);
     return 0;
 }
 
 pub fn mlx_matmul(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    return runMatmulImpl(res, a, b, null, 1.0, 0.0);
+    return runMatmulImpl("mlx_matmul", res, a, b, null, 1.0, 0.0);
 }
 
 pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alpha: f32, beta: f32, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    return runMatmulImpl(res, a, b, c, alpha, beta);
+    return runMatmulImpl("mlx_addmm", res, a, b, c, alpha, beta);
 }
 
 /// Result dtype of an affine quantized matmul, as stock computes it (ops.cpp
@@ -17717,7 +17981,7 @@ fn bf16KernelAdmits(out_dt: ext.DType) bool {
 fn gatherMatmulRows(res: *mlx_array, a_rows: mlx_array, b_sel: mlx_array, gi: GatherIndices, s: mlx_stream) c_int {
     var a_sel = mlx_array_new();
     defer _ = mlx_array_free(a_sel);
-    if (mlx_take_axis(&a_sel, a_rows, arrFromBox(gi.lhs), 0, s) != 0) return -1;
+    if (mlx_take_axis(&a_sel, a_rows, arrFromBox(gi.lhs), 0, s) != 0) return failOpInner("mlx_gather_mm", &.{ a_rows, b_sel });
     return mlx_matmul(res, a_sel, b_sel, s);
 }
 
@@ -17759,7 +18023,10 @@ fn gatherIndexOrDefault(given: ?*ArrayBox, batch: []const i32) ext.Error!*ArrayB
     for (batch) |d| total = std.math.mul(usize, total, @intCast(d)) catch return ext.Error.InvalidShape;
     var r = mlx_array_new();
     defer _ = mlx_array_free(r);
-    if (mlx_arange(&r, 0, @floatFromInt(total), 1, .uint32, .{}) != 0) return ext.Error.InvalidShape;
+    if (mlx_arange(&r, 0, @floatFromInt(total), 1, .uint32, .{}) != 0) {
+        tagFrameCause(ext.Error.InvalidShape);
+        return ext.Error.InvalidShape;
+    }
     const flat = deviceBoxFromArr("gatherIndexOrDefault", r) orelse return ext.Error.InvalidShape;
     const t = flat.viewBaseTensor().tryReshapeView(batch) orelse return ext.Error.InvalidShape;
     return makeViewBox(flat, t);
@@ -17816,13 +18083,22 @@ fn normalizeGatherIndexU32(box: *ArrayBox, dim: i32, s: mlx_stream) ext.Error!*A
     defer _ = mlx_array_free(dim_arr);
     var is_neg = mlx_array_new();
     defer _ = mlx_array_free(is_neg);
-    if (mlx_less(&is_neg, arrFromBox(box), zero, s) != 0) return ext.Error.InvalidShape;
+    if (mlx_less(&is_neg, arrFromBox(box), zero, s) != 0) {
+        tagFrameCause(ext.Error.InvalidShape);
+        return ext.Error.InvalidShape;
+    }
     var shifted = mlx_array_new();
     defer _ = mlx_array_free(shifted);
-    if (mlx_add(&shifted, arrFromBox(box), dim_arr, s) != 0) return ext.Error.InvalidShape;
+    if (mlx_add(&shifted, arrFromBox(box), dim_arr, s) != 0) {
+        tagFrameCause(ext.Error.InvalidShape);
+        return ext.Error.InvalidShape;
+    }
     var wrapped = mlx_array_new();
     defer _ = mlx_array_free(wrapped);
-    if (mlx_where(&wrapped, is_neg, shifted, arrFromBox(box), s) != 0) return ext.Error.InvalidShape;
+    if (mlx_where(&wrapped, is_neg, shifted, arrFromBox(box), s) != 0) {
+        tagFrameCause(ext.Error.InvalidShape);
+        return ext.Error.InvalidShape;
+    }
     const wb_idx = deviceBoxFromArr("gather_qmm", wrapped) orelse return ext.Error.InvalidShape;
     return castBox(wb_idx, .uint32);
 }
@@ -17846,12 +18122,12 @@ pub fn mlx_gather_mm(
     s: mlx_stream,
 ) callconv(.c) c_int {
     // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
-    const lhs_opt = optionalDeviceBox("gather_mm", lhs_indices) catch return -1;
-    const rhs_opt = optionalDeviceBox("gather_mm", rhs_indices) catch return -1;
-    if (lhs_opt == null and rhs_opt == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
-    const ab_raw = deviceBoxFromArr("gather_mm", a) orelse return -1;
-    const bb_raw = deviceBoxFromArr("gather_mm", b) orelse return -1;
-    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
+    const lhs_opt = optionalDeviceBox("gather_mm", lhs_indices) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
+    const rhs_opt = optionalDeviceBox("gather_mm", rhs_indices) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
+    if (lhs_opt == null and rhs_opt == null) return runMatmulImpl("mlx_gather_mm", res, a, b, null, 1.0, 0.0);
+    const ab_raw = deviceBoxFromArr("gather_mm", a) orelse return failDeviceBox("mlx_gather_mm", a);
+    const bb_raw = deviceBoxFromArr("gather_mm", b) orelse return failDeviceBox("mlx_gather_mm", b);
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failOp("mlx_gather_mm", "invalid argument", &.{ a, b, lhs_indices, rhs_indices });
     if (ab_raw.meta().ndim < 2 or bb_raw.meta().ndim < 2) return failErr("mlx_gather_mm: inputs must have ndim >= 2");
     const out_dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
     const fdt = stock_matmul_ext.FloatDType.fromDType(out_dt) orelse return failErr("mlx_gather_mm: the result dtype must be a real floating type");
@@ -17878,11 +18154,11 @@ pub fn mlx_gather_mm(
     const K: u32 = @intCast(K_i32);
     const N: u32 = @intCast(N_i32);
     if (gi.count == 0 or M == 0 or N == 0) {
-        assignResult(res, allocOutputBox(out_dims[0..out_nd], out_dt) catch return -1);
+        assignResult(res, allocOutputBox(out_dims[0..out_nd], out_dt) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices }));
         return 0;
     }
     if (K == 0 or ab_raw.meta().elemCount() == 0 or bb_raw.meta().elemCount() == 0) {
-        const zero_box = allocFillBoxConstant(out_dims[0..out_nd], out_dt, 0.0, null) catch return -1;
+        const zero_box = allocFillBoxConstant(out_dims[0..out_nd], out_dt, 0.0, null) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
         assignResult(res, zero_box);
         return 0;
     }
@@ -17890,22 +18166,22 @@ pub fn mlx_gather_mm(
     const ab_dt = if (ab_raw.meta().dtype == out_dt) blk: {
         ab_raw.retain();
         break :blk ab_raw;
-    } else (castBox(ab_raw, out_dt) catch return -1);
+    } else (castBox(ab_raw, out_dt) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices }));
     defer ab_dt.release();
     const bb_dt = if (bb_raw.meta().dtype == out_dt) blk: {
         bb_raw.retain();
         break :blk bb_raw;
-    } else (castBox(bb_raw, out_dt) catch return -1);
+    } else (castBox(bb_raw, out_dt) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices }));
     defer bb_dt.release();
 
-    const a_batch_elems: i32 = std.math.cast(i32, ab_dt.meta().elemCount() / (@as(u64, M) * @as(u64, K))) orelse return -1;
-    const b_batch_elems: i32 = std.math.cast(i32, bb_dt.meta().elemCount() / (@as(u64, K) * @as(u64, N))) orelse return -1;
-    const lhs_u32 = normalizeGatherIndexU32(gi.lhs, a_batch_elems, s) catch return -1;
+    const a_batch_elems: i32 = std.math.cast(i32, ab_dt.meta().elemCount() / (@as(u64, M) * @as(u64, K))) orelse return failOp("mlx_gather_mm", "invalid argument", &.{ a, b, lhs_indices, rhs_indices });
+    const b_batch_elems: i32 = std.math.cast(i32, bb_dt.meta().elemCount() / (@as(u64, K) * @as(u64, N))) orelse return failOp("mlx_gather_mm", "invalid argument", &.{ a, b, lhs_indices, rhs_indices });
+    const lhs_u32 = normalizeGatherIndexU32(gi.lhs, a_batch_elems, s) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
     defer lhs_u32.release();
-    const rhs_u32 = normalizeGatherIndexU32(gi.rhs, b_batch_elems, s) catch return -1;
+    const rhs_u32 = normalizeGatherIndexU32(gi.rhs, b_batch_elems, s) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
     defer rhs_u32.release();
 
-    const ac = activeContext() catch return -1;
+    const ac = activeContext() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
     defer ac.release();
     const dev = ac.ctx.dev;
     const arch_gen = root.capability.archGen(dev.info.observation);
@@ -17917,7 +18193,7 @@ pub fn mlx_gather_mm(
     const right_sorted = sorted_indices and (lhs_opt == null) and (rhs_opt != null);
     if (M == 1 and right_sorted) {
         const a_rhs: *ArrayBox = if (a_batch_elems == @as(i32, @intCast(gi.count)))
-            (ensureContiguousBox(ab_dt) catch return -1)
+            (ensureContiguousBox(ab_dt) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices }))
         else blk_bc: {
             var a_bc_dims: [ext.types.MAX_DIMS]c_int = @splat(0);
             for (0..gi.ndim) |i| a_bc_dims[i] = @intCast(gi.shape[i]);
@@ -17925,16 +18201,16 @@ pub fn mlx_gather_mm(
             a_bc_dims[gi.ndim + 1] = @intCast(K);
             var a_bc = mlx_array_new();
             defer _ = mlx_array_free(a_bc);
-            if (mlx_broadcast_to(&a_bc, arrFromBox(ab_dt), &a_bc_dims, @intCast(gi.ndim + 2), s) != 0) return -1;
-            const a_bc_box = deviceBoxFromArr("gather_mm_rhs", a_bc) orelse return -1;
-            break :blk_bc ensureContiguousBox(a_bc_box) catch return -1;
+            if (mlx_broadcast_to(&a_bc, arrFromBox(ab_dt), &a_bc_dims, @intCast(gi.ndim + 2), s) != 0) return failOpInner("mlx_gather_mm", &.{ a, b, lhs_indices, rhs_indices });
+            const a_bc_box = deviceBoxFromArr("gather_mm_rhs", a_bc) orelse return failDeviceBox("mlx_gather_mm", a_bc);
+            break :blk_bc ensureContiguousBox(a_bc_box) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
         };
         defer a_rhs.release();
 
         var b_op = MatmulOperand.init(bb_dt);
         bb_dt.retain();
         defer b_op.box.release();
-        const b_lay = b_op.checkTranspose(false) catch return -1;
+        const b_lay = b_op.checkTranspose(false) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
         const b_contig_batch = blk_cb: {
             if (b_op.nd <= 2) break :blk_cb true;
             const mat_stride = b_op.strides[b_op.nd - 3];
@@ -17951,7 +18227,7 @@ pub fn mlx_gather_mm(
             break :blk_cb ok;
         };
         const b_trans: bool = if (b_contig_batch) b_lay.transposed else blk_fb: {
-            b_op.copyContiguous() catch return -1;
+            b_op.copyContiguous() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
             break :blk_fb false;
         };
         const ldb: i32 = if (b_contig_batch) b_lay.ld else b_op.col();
@@ -17979,8 +18255,8 @@ pub fn mlx_gather_mm(
             &.{ a_rhs, b_op.box, rhs_u32 },
             .{ .{ .dims = &off_dims, .dt = .int32 }, .{ .dims = out_dims[0..out_nd], .dt = out_dt } },
             Runner.run,
-            .{ plan, fdt, (a_rhs.gpuTensor() catch return -1), (b_op.box.gpuTensor() catch return -1), (rhs_u32.gpuTensor() catch return -1), gi.count, N, K, ldb, b_stride_batch, num_groups },
-        ) catch return -1;
+            .{ plan, fdt, (a_rhs.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (rhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), gi.count, N, K, ldb, b_stride_batch, num_groups },
+        ) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
         outs[0].release();
         assignResult(res, outs[1]);
         return 0;
@@ -18019,8 +18295,8 @@ pub fn mlx_gather_mm(
     // 2. Vector gather route (`matmul.cpp:2983-2990`): M == 1 or N == 1.
     if (M == 1 or N == 1) {
         const is_mv = (M != 1);
-        const a_lay = a_op.checkTranspose(!is_mv or M == 1) catch return -1;
-        const b_lay = b_op.checkTranspose(is_mv or N == 1) catch return -1;
+        const a_lay = a_op.checkTranspose(!is_mv or M == 1) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
+        const b_lay = b_op.checkTranspose(is_mv or N == 1) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
         const mat_trans = if (is_mv) a_lay.transposed else b_lay.transposed;
         const mat_ld = if (is_mv) a_lay.ld else b_lay.ld;
         const out_vec_len = if (is_mv) M else N;
@@ -18035,8 +18311,8 @@ pub fn mlx_gather_mm(
             &.{ a_op.box, b_op.box, lhs_u32, rhs_u32 },
             .{ .dims = out_dims[0..out_nd], .dt = out_dt },
             Runner.run,
-            .{ plan, fdt, (a_op.box.gpuTensor() catch return -1), (b_op.box.gpuTensor() catch return -1), (lhs_u32.gpuTensor() catch return -1), (rhs_u32.gpuTensor() catch return -1), mat_ld, out_elems, meta },
-        ) catch return -1;
+            .{ plan, fdt, (a_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (lhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (rhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), mat_ld, out_elems, meta },
+        ) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
         assignResult(res, out);
         return 0;
     }
@@ -18060,8 +18336,8 @@ pub fn mlx_gather_mm(
                         step *= a_op.shape[i];
                     }
                 }
-                const a_off: usize = if (a_direct) (a_op.box.gpuTensor() catch return -1).byteOffset() else 0;
-                const b_off: usize = (b_op.box.gpuTensor() catch return -1).byteOffset();
+                const a_off: usize = if (a_direct) (a_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })).byteOffset() else 0;
+                const b_off: usize = (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })).byteOffset();
                 if (stock_matmul_ext.planGatherMmWide(
                     fdt,
                     M,
@@ -18076,7 +18352,7 @@ pub fn mlx_gather_mm(
                     b_op.strides[0 .. b_op.nd - 2],
                     arch_gen,
                 )) |wide_plan| {
-                    if (!a_direct) a_op.copyContiguous() catch return -1;
+                    if (!a_direct) a_op.copyContiguous() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
                     const meta = buildMeta(&a_op, &b_op, lhs_u32, rhs_u32, out_dims, out_nd, gi.ndim);
                     const Runner = struct {
                         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_matmul_ext.GatherMmWidePlan, dt_: stock_matmul_ext.FloatDType, at: ext.Tensor, bt: ext.Tensor, li: ext.Tensor, ri: ext.Tensor, m_: u32, n_: u32, k_: u32, lda_: i32, ldb_: i32, oe: u64, mt: stock_matmul_ext.GatherBatchMeta) ext.Error!void {
@@ -18087,8 +18363,8 @@ pub fn mlx_gather_mm(
                         &.{ a_op.box, b_op.box, lhs_u32, rhs_u32 },
                         .{ .dims = out_dims[0..out_nd], .dt = out_dt },
                         Runner.run,
-                        .{ wide_plan, fdt, (a_op.box.gpuTensor() catch return -1), (b_op.box.gpuTensor() catch return -1), (lhs_u32.gpuTensor() catch return -1), (rhs_u32.gpuTensor() catch return -1), M, N, K, lda_wide, ldb_wide, out_elems, meta },
-                    ) catch return -1;
+                        .{ wide_plan, fdt, (a_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (lhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (rhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), M, N, K, lda_wide, ldb_wide, out_elems, meta },
+                    ) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
                     assignResult(res, out);
                     return 0;
                 }
@@ -18097,8 +18373,8 @@ pub fn mlx_gather_mm(
     }
 
     // 4. General Steel gather_mm (`matmul.cpp:2998`).
-    const a_lay = a_op.checkTranspose(false) catch return -1;
-    const b_lay = b_op.checkTranspose(false) catch return -1;
+    const a_lay = a_op.checkTranspose(false) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
+    const b_lay = b_op.checkTranspose(false) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
     const plan = stock_matmul_ext.planGatherMmSteel(fdt, M, N, K, @intCast(gi.ndim), gi.count, a_lay.transposed, b_lay.transposed, arch_size);
     const meta = buildMeta(&a_op, &b_op, lhs_u32, rhs_u32, out_dims, out_nd, gi.ndim);
     const Runner = struct {
@@ -18110,8 +18386,8 @@ pub fn mlx_gather_mm(
         &.{ a_op.box, b_op.box, lhs_u32, rhs_u32 },
         .{ .dims = out_dims[0..out_nd], .dt = out_dt },
         Runner.run,
-        .{ plan, fdt, (a_op.box.gpuTensor() catch return -1), (b_op.box.gpuTensor() catch return -1), (lhs_u32.gpuTensor() catch return -1), (rhs_u32.gpuTensor() catch return -1), M, N, K, a_lay.ld, b_lay.ld, out_elems, meta },
-    ) catch return -1;
+        .{ plan, fdt, (a_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (lhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (rhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), M, N, K, a_lay.ld, b_lay.ld, out_elems, meta },
+    ) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
     assignResult(res, out);
     return 0;
 }
@@ -18143,8 +18419,8 @@ pub fn mlx_gather_qmm(
     if (deviceBoxFromArr("gather_qmm", global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
     }
-    const lhs_q_opt = optionalDeviceBox("gather_qmm", lhs_indices) catch return -1;
-    const rhs_q_opt = optionalDeviceBox("gather_qmm", rhs_indices) catch return -1;
+    const lhs_q_opt = optionalDeviceBox("gather_qmm", lhs_indices) catch return failDeviceBox("mlx_gather_qmm", lhs_indices);
+    const rhs_q_opt = optionalDeviceBox("gather_qmm", rhs_indices) catch return failDeviceBox("mlx_gather_qmm", rhs_indices);
     const has_lhs_idx = lhs_q_opt != null;
     const has_rhs_idx = rhs_q_opt != null;
     const qd = quantAdmit(.{
@@ -18158,11 +18434,11 @@ pub fn mlx_gather_qmm(
         .mode = mode,
         .transpose = transpose_w,
         .has_indices = has_lhs_idx or has_rhs_idx,
-    }) orelse return -1;
+    }) orelse return failOpInner("mlx_gather_qmm", &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
 
-    const xb_c = ensureContiguousBox(deviceBoxFromArr("gather_qmm", x).?) catch return -1;
+    const xb_c = ensureContiguousBox(deviceBoxFromArr("gather_qmm", x).?) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer xb_c.release();
-    const xb = castBox(xb_c, qd.out_dtype) catch return -1;
+    const xb = castBox(xb_c, qd.out_dtype) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer xb.release();
 
     const wt = deviceBoxFromArr("gather_qmm", w).?.meta();
@@ -18176,23 +18452,23 @@ pub fn mlx_gather_qmm(
     if (!bf16KernelAdmits(qd.out_dtype) and gi.count > 0 and qd.n_len > 0) {
         var b_sel = mlx_array_new();
         defer _ = mlx_array_free(b_sel);
-        if (gatherDequantizeSelected(qd, gi, w, scales, biases, &b_sel, s) != 0) return -1;
+        if (gatherDequantizeSelected(qd, gi, w, scales, biases, &b_sel, s) != 0) return failOpInner("mlx_gather_qmm", &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
         const rows_sh = [_]c_int{ qd.x_rows_dim, 1, qd.k_dim };
         var a_rows = mlx_array_new();
         defer _ = mlx_array_free(a_rows);
-        if (mlx_reshape(&a_rows, arrFromBox(xb), &rows_sh, rows_sh.len, s) != 0) return -1;
+        if (mlx_reshape(&a_rows, arrFromBox(xb), &rows_sh, rows_sh.len, s) != 0) return failOpInner("mlx_gather_qmm", &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
         return gatherMatmulRows(res, a_rows, b_sel, gi, s);
     }
 
-    const wb = ensureContiguousBox(deviceBoxFromArr("gather_qmm", w).?) catch return -1;
+    const wb = ensureContiguousBox(deviceBoxFromArr("gather_qmm", w).?) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer wb.release();
-    const sb_c = ensureContiguousBox(deviceBoxFromArr("gather_qmm", scales).?) catch return -1;
+    const sb_c = ensureContiguousBox(deviceBoxFromArr("gather_qmm", scales).?) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer sb_c.release();
-    const sb = castBox(sb_c, .bfloat16) catch return -1;
+    const sb = castBox(sb_c, .bfloat16) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer sb.release();
-    const bb_c = ensureContiguousBox(deviceBoxFromArr("gather_qmm", biases).?) catch return -1;
+    const bb_c = ensureContiguousBox(deviceBoxFromArr("gather_qmm", biases).?) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer bb_c.release();
-    const bb = castBox(bb_c, .bfloat16) catch return -1;
+    const bb = castBox(bb_c, .bfloat16) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer bb.release();
 
     // Route-class (#579): single route owner selects stock MLX 0.33.0's grouped
@@ -18206,7 +18482,7 @@ pub fn mlx_gather_qmm(
         const fdt = stock_route.FloatDType.fromDType(qd.out_dtype) orelse break :blk_route;
         {
             const supports_nax = blk_nax: {
-                const ac = activeContext() catch return -1;
+                const ac = activeContext() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                 defer ac.release();
                 break :blk_nax ac.ctx.dev.info.supportsNax();
             };
@@ -18242,13 +18518,13 @@ pub fn mlx_gather_qmm(
                         bcast_x[gi.ndim + 1] = qd.k_dim;
                         var xv = mlx_array_new();
                         defer _ = mlx_array_free(xv);
-                        if (mlx_broadcast_to(&xv, arrFromBox(xb), &bcast_x, gi.ndim + 2, s) != 0) return -1;
-                        const xvb = deviceBoxFromArr("gather_qmm", xv) orelse return -1;
-                        break :blk_x ensureContiguousBox(xvb) catch return -1;
+                        if (mlx_broadcast_to(&xv, arrFromBox(xb), &bcast_x, gi.ndim + 2, s) != 0) return failOpInner("mlx_gather_qmm", &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                        const xvb = deviceBoxFromArr("gather_qmm", xv) orelse return failDeviceBox("mlx_gather_qmm", xv);
+                        break :blk_x ensureContiguousBox(xvb) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     };
                     defer x_rc.release();
 
-                    const rhs_u32 = castBox(gi.rhs, .uint32) catch return -1;
+                    const rhs_u32 = castBox(gi.rhs, .uint32) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     defer rhs_u32.release();
 
                     const m_rows: i32 = b_i32;
@@ -18288,11 +18564,11 @@ pub fn mlx_gather_qmm(
                             );
                         }
                     };
-                    const x_t = x_rc.gpuTensor() catch return -1;
-                    const w_t = wb.gpuTensor() catch return -1;
-                    const s_t = sb.gpuTensor() catch return -1;
-                    const b_t = bb.gpuTensor() catch return -1;
-                    const idx_t = rhs_u32.gpuTensor() catch return -1;
+                    const x_t = x_rc.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const w_t = wb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const s_t = sb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const b_t = bb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const idx_t = rhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     const outs = encodeOpAllocN(
                         2,
                         &.{ x_rc, wb, sb, bb, rhs_u32 },
@@ -18302,16 +18578,16 @@ pub fn mlx_gather_qmm(
                         },
                         Runner.run,
                         .{ plan, x_t, w_t, s_t, b_t, idx_t, m_rows, qd.n_dim, qd.k_dim, e_dim },
-                    ) catch return -1;
+                    ) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     outs[0].release();
                     defer outs[1].release();
                     assignRetained(res, outs[1]);
                     return 0;
                 },
                 .qmv => |plan| {
-                    const lhs_u32 = normalizeGatherIndexU32(gi.lhs, qd.x_rows_dim, s) catch return -1;
+                    const lhs_u32 = normalizeGatherIndexU32(gi.lhs, qd.x_rows_dim, s) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     defer lhs_u32.release();
-                    const rhs_u32 = normalizeGatherIndexU32(gi.rhs, qd.e_dim, s) catch return -1;
+                    const rhs_u32 = normalizeGatherIndexU32(gi.rhs, qd.e_dim, s) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     defer rhs_u32.release();
 
                     const m_dim = xb.meta().shape[xb.meta().ndim - 2];
@@ -18354,18 +18630,18 @@ pub fn mlx_gather_qmm(
                             );
                         }
                     };
-                    const x_t = xb.gpuTensor() catch return -1;
-                    const w_t = wb.gpuTensor() catch return -1;
-                    const s_t = sb.gpuTensor() catch return -1;
-                    const b_t = bb.gpuTensor() catch return -1;
-                    const l_t = lhs_u32.gpuTensor() catch return -1;
-                    const r_t = rhs_u32.gpuTensor() catch return -1;
+                    const x_t = xb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const w_t = wb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const s_t = sb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const b_t = bb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const l_t = lhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const r_t = rhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     const out_qmv = encodeOpAlloc1(
                         &.{ xb, wb, sb, bb, lhs_u32, rhs_u32 },
                         .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype },
                         RunnerQmv.run,
                         .{ plan, x_t, w_t, s_t, b_t, l_t, r_t, qd.x_rows_dim, m_dim, b_i32, qd.e_dim, qd.n_dim, qd.k_dim },
-                    ) catch return -1;
+                    ) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     defer out_qmv.release();
                     assignRetained(res, out_qmv);
                     return 0;
@@ -18375,7 +18651,7 @@ pub fn mlx_gather_qmm(
         }
     }
 
-    const out = QuantKernel.gatherQmm(qd, gi, xb, wb, sb, bb, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype }) catch return -1;
+    const out = QuantKernel.gatherQmm(qd, gi, xb, wb, sb, bb, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype }) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
     defer out.release();
     assignRetained(res, out);
     return 0;
@@ -18885,8 +19161,8 @@ fn runConvGeneral(
     flip: bool,
     s: mlx_stream,
 ) c_int {
-    const in0 = deviceBoxFromArr("conv", input) orelse return -1;
-    const wt0 = deviceBoxFromArr("conv", weight) orelse return -1;
+    const in0 = deviceBoxFromArr("conv", input) orelse return failDeviceBox("runConvGeneral", input);
+    const wt0 = deviceBoxFromArr("conv", weight) orelse return failDeviceBox("runConvGeneral", weight);
     if (in0.storage == .empty or wt0.storage == .empty) return failErr("[conv] the array handle is empty");
     const im = in0.meta();
     const wm = wt0.meta();
@@ -18965,7 +19241,7 @@ fn runConvGeneral(
     const dt = dtype_rules.promote(im.dtype, wm.dtype);
     const out_empty = dims[0] == 0 or dims[spatial + 1] == 0;
     if (out_empty) {
-        assignResult(res, allocOutputBox(out_dims, dt) catch |e| return failErr(@errorName(e)));
+        assignResult(res, allocOutputBox(out_dims, dt) catch |e| return failOpErr("runConvGeneral", e, &.{ input, weight }));
         return 0;
     }
     if (only_padding or in_empty or wm.elemCount() == 0) return mlx_zeros(res, out_dims.ptr, out_dims.len, fromQsDType(dt), s);
@@ -18994,8 +19270,8 @@ fn runConvGeneral(
         }
     };
     const out = Run.run(in0, wt0, dt, if (has_neg_padding) .{ &starts, &stops } else null, out_dims, &args, s) catch |e| switch (e) {
-        ext.Error.CommandBufferExecutionFailed => return -1,
-        else => return failErr(@errorName(e)),
+        ext.Error.CommandBufferExecutionFailed => return failOp("runConvGeneral", "invalid argument", &.{ input, weight }),
+        else => return failOpErr("runConvGeneral", e, &.{ input, weight }),
     };
     assignResult(res, out);
     return 0;
@@ -19014,8 +19290,8 @@ fn runConvTranspose(
     groups: c_int,
     s: mlx_stream,
 ) c_int {
-    const in = deviceBoxFromArr("conv", input) orelse return -1;
-    const wt = deviceBoxFromArr("conv", weight) orelse return -1;
+    const in = deviceBoxFromArr("conv", input) orelse return failDeviceBox("runConvTranspose", input);
+    const wt = deviceBoxFromArr("conv", weight) orelse return failDeviceBox("runConvTranspose", weight);
     if (in.storage == .empty or wt.storage == .empty) return failErr("[conv] the array handle is empty");
     if (in.meta().ndim != spatial + 2 or wt.meta().ndim != spatial + 2) return failErr("[conv] Invalid input or weight dimensions for the transposed convolution.");
     var lo: [spatial]c_int = undefined;
@@ -19066,7 +19342,7 @@ pub fn mlx_conv_transpose3d(res: *mlx_array, input: mlx_array, weight: mlx_array
 
 /// `hadamard_transform` (mlx/ops.cpp:542-569).
 pub fn mlx_hadamard_transform(res: *mlx_array, a: mlx_array, scale_: mlx_optional_float, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("hadamard_transform", a) orelse return -1;
+    const src = deviceBoxFromArr("hadamard_transform", a) orelse return failDeviceBox("mlx_hadamard_transform", a);
     if (src.storage == .empty) return failErr("[hadamard_transform] the array handle is empty");
     const size = src.meta().elemCount();
     if (size == 0) return failErr("[hadamard_transform] Does not support empty arrays.");
@@ -19080,29 +19356,29 @@ pub fn mlx_hadamard_transform(res: *mlx_array, a: mlx_array, scale_: mlx_optiona
         defer _ = mlx_array_free(scale_f32);
         var factor = mlx_array_new();
         defer _ = mlx_array_free(factor);
-        if (mlx_astype(&factor, scale_f32, fromQsDType(dt), s) != 0) return -1;
+        if (mlx_astype(&factor, scale_f32, fromQsDType(dt), s) != 0) return failOpInner("mlx_hadamard_transform", &.{a});
         return mlx_multiply(res, a, factor, s);
     }
     const plan = stock_hadamard.decompose(@intCast(n)) orelse return failErr("[hadamard] Only supports n = m*2^k where m in (1, 12, 20, 28) and k <= 26.");
     const fdt = stock_route.FloatDType.fromDType(dt) orelse return failErr("[hadamard_transform] unsupported dtype");
-    const cast = castBox(src, dt) catch |e| return failErr(@errorName(e));
+    const cast = castBox(src, dt) catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
     defer cast.release();
-    const in = ensureContiguousBox(cast) catch |e| return failErr(@errorName(e));
+    const in = ensureContiguousBox(cast) catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
     defer in.release();
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, f: stock_route.FloatDType, p: stock_hadamard.Plan, total: u64, sc: f32, it: ext.Tensor) ext.Error!void {
             return stock_hadamard.encode(ctx, enc, f, p, total, sc, it, outs[0].outputTensor());
         }
     };
-    const in_t = in.gpuTensor() catch |e| return failErr(@errorName(e));
-    const out = encodeOpAlloc1(&.{in}, .{ .dims = in.meta().shapeSlice(), .dt = dt }, Runner.run, .{ fdt, plan, size, scale, in_t }) catch |e| return failErr(@errorName(e));
+    const in_t = in.gpuTensor() catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
+    const out = encodeOpAlloc1(&.{in}, .{ .dims = in.meta().shapeSlice(), .dt = dt }, Runner.run, .{ fdt, plan, size, scale, in_t }) catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
     assignResult(res, out);
     return 0;
 }
 
 /// `fftshift_impl` (mlx/fft.cpp:228-256): a roll by half of each axis, which takes every dtype.
 fn runFftShift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, inverse: bool, s: mlx_stream) c_int {
-    const src = deviceBoxFromArr("fftshift", a) orelse return -1;
+    const src = deviceBoxFromArr("fftshift", a) orelse return failDeviceBox("runFftShift", a);
     if (src.storage == .empty) return failErr("[fftshift] the array handle is empty");
     if (axes_num == 0) return mlx_array_set(res, a);
     const ax = (axes orelse return failErr("[fftshift] the axes pointer is null"))[0..axes_num];
@@ -19132,17 +19408,17 @@ fn runFftFreq(res: *mlx_array, n: c_int, d: f64, real: bool, s: mlx_stream) c_in
     var freqs = mlx_array_new();
     defer _ = mlx_array_free(freqs);
     if (real) {
-        if (mlx_arange(&freqs, 0, @floatFromInt(@divTrunc(n, 2) + 1), 1, .float32, s) != 0) return -1;
+        if (mlx_arange(&freqs, 0, @floatFromInt(@divTrunc(n, 2) + 1), 1, .float32, s) != 0) return failOpInner("runFftFreq", &.{});
     } else {
         var pos = mlx_array_new();
         defer _ = mlx_array_free(pos);
         var neg = mlx_array_new();
         defer _ = mlx_array_free(neg);
-        if (mlx_arange(&pos, 0, @floatFromInt(@divTrunc(@as(i64, n) + 1, 2)), 1, .float32, s) != 0) return -1;
-        if (mlx_arange(&neg, @floatFromInt(-@divTrunc(n, 2)), 0, 1, .float32, s) != 0) return -1;
+        if (mlx_arange(&pos, 0, @floatFromInt(@divTrunc(@as(i64, n) + 1, 2)), 1, .float32, s) != 0) return failOpInner("runFftFreq", &.{});
+        if (mlx_arange(&neg, @floatFromInt(-@divTrunc(n, 2)), 0, 1, .float32, s) != 0) return failOpInner("runFftFreq", &.{});
         const parts = mlx_vector_array_new_data(&[_]mlx_array{ pos, neg }, 2);
         defer _ = mlx_vector_array_free(parts);
-        if (mlx_concatenate_axis(&freqs, parts, 0, s) != 0) return -1;
+        if (mlx_concatenate_axis(&freqs, parts, 0, s) != 0) return failOpInner("runFftFreq", &.{});
     }
     const scale = mlx_array_new_float(@floatCast(1.0 / (len * d)));
     defer _ = mlx_array_free(scale);
@@ -19256,12 +19532,12 @@ fn bindStockNormParam(enc: *ext.Encoder, tensor_opt: ?ext.Tensor, dt: ext.DType,
 }
 
 pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int {
-    const xb_raw = (optionalDeviceBox("rms_norm", x) catch return -1) orelse return -1;
+    const xb_raw = (optionalDeviceBox("rms_norm", x) catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight })) orelse return failOp("mlx_fast_rms_norm", "invalid argument", &.{ x, weight });
     // Stock MLX fast.cpp:60-89: x must have rank >= 1; optional weight must be 1-D with size x.shape[-1];
     // result_type(x, weight) must be floating; empty x returns empty output of promoted dtype (#318).
     if (xb_raw.meta().ndim == 0) return failErr("mlx_fast_rms_norm: x must have at least 1 dimension");
     const last_dim = xb_raw.meta().shape[xb_raw.meta().ndim - 1];
-    const wb_raw = optionalDeviceBox("rms_norm", weight) catch return -1;
+    const wb_raw = optionalDeviceBox("rms_norm", weight) catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight });
     if (wb_raw) |w| {
         if (w.meta().ndim != 1 or w.meta().shape[0] != last_dim) {
             return failErr("mlx_fast_rms_norm: weight must be 1-D with size x.shape[-1]");
@@ -19273,19 +19549,19 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
         return mlx_astype(res, x, fromQsDType(dt), s);
     }
     const axis_size: u32 = std.math.cast(u32, last_dim) orelse return failErr("mlx_fast_rms_norm: axis_size exceeds u32");
-    const xc = castBox(xb_raw, dt) catch return -1;
+    const xc = castBox(xb_raw, dt) catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight });
     defer xc.release();
-    const xb = denseLastAxisBox(xc, true) catch return -1;
+    const xb = denseLastAxisBox(xc, true) catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight });
     defer xb.release();
     const wp: ?PreparedNormParam = if (wb_raw) |w_raw|
-        (prepareStockNormParam(w_raw, dt) catch return -1)
+        (prepareStockNormParam(w_raw, dt) catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight }))
     else
         null;
     defer if (wp) |p| p.box.release();
-    const w_tensor: ?ext.Tensor = if (wp) |p| (p.box.gpuTensor() catch return -1) else null;
+    const w_tensor: ?ext.Tensor = if (wp) |p| (p.box.gpuTensor() catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight })) else null;
     const w_stride: u32 = if (wp) |p| p.stride else 0;
     const n_rows: usize = xb.layout().data_size / @as(usize, axis_size);
-    const xt = xb.gpuTensor() catch return -1;
+    const xt = xb.gpuTensor() catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight });
 
     const Runner = struct {
         fn run(
@@ -19329,9 +19605,9 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
         }
     };
     const out = if (wp) |p|
-        encodeOpAlloc1(&.{ xb, p.box }, .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch return -1
+        encodeOpAlloc1(&.{ xb, p.box }, .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight })
     else
-        encodeOpAlloc1(&.{xb}, .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch return -1;
+        encodeOpAlloc1(&.{xb}, .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch |err_val| return failOpErr("mlx_fast_rms_norm", err_val, &.{ x, weight });
     assignResult(res, out);
     return 0;
 }
@@ -19381,14 +19657,14 @@ fn runRopeImpl(
     dyn_offset_opt: ?mlx_array,
     freqs: mlx_array,
 ) c_int {
-    const xb_raw = deviceBoxFromArr("runRopeImpl", x) orelse return -1;
-    if (xb_raw.storage == .empty or xb_raw.meta().ndim < 2 or dims <= 0 or @rem(dims, 2) != 0) return -1;
+    const xb_raw = deviceBoxFromArr("runRopeImpl", x) orelse return failDeviceBox("mlx_fast_rope", x);
+    if (xb_raw.storage == .empty or xb_raw.meta().ndim < 2 or dims <= 0 or @rem(dims, 2) != 0) return failOp("mlx_fast_rope", "empty array", &.{x});
     const work_dt: ext.DType = switch (xb_raw.meta().dtype) {
         .bfloat16 => .bfloat16,
         .float16 => .float16,
         else => .float32,
     };
-    const xb = castBox(xb_raw, work_dt) catch return -1;
+    const xb = castBox(xb_raw, work_dt) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
     defer xb.release();
 
     const nd = xb.meta().ndim;
@@ -19399,9 +19675,9 @@ fn runRopeImpl(
     }
     const T: u32 = @intCast(xb.meta().shape[nd - 2]);
     const D: u32 = @intCast(xb.meta().shape[nd - 1]);
-    if (@as(u32, @intCast(dims)) > D) return -1;
+    if (@as(u32, @intCast(dims)) > D) return failOp("mlx_fast_rope", "shape mismatch", &.{x});
 
-    const fb_raw = optionalDeviceBox("rope", freqs) catch return -1;
+    const fb_raw = optionalDeviceBox("rope", freqs) catch return failDeviceBox("mlx_fast_rope", freqs);
     const has_freqs = (fb_raw != null);
     var fb_f32: ?*ArrayBox = null;
     defer if (fb_f32) |f| f.release();
@@ -19410,13 +19686,13 @@ fn runRopeImpl(
         if (fb.meta().ndim != 1 or fb.meta().shape[0] != @divExact(dims, 2)) {
             return failErr("mlx_fast_rope: freqs must be 1-D with size dims/2");
         }
-        fb_f32 = castBox(fb, .float32) catch return -1;
+        fb_f32 = castBox(fb, .float32) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
     }
 
     var off_i32: ?*ArrayBox = null;
     defer if (off_i32) |o| o.release();
     if (dyn_offset_opt) |da| {
-        const ob = (optionalDeviceBox("rope", da) catch return -1) orelse return -1;
+        const ob = (optionalDeviceBox("rope", da) catch return failDeviceBox("mlx_fast_rope", da)) orelse return failOp("mlx_fast_rope", "missing required array", &.{da});
         // Stock MLX fast.cpp:486-502: offset must be an integer scalar or 1-D vector of length 1 or B.
         if (ob.meta().ndim > 1 or !integerIndex(ob)) {
             return failErr("mlx_fast_rope_dynamic: offset must be an integer scalar or 1-D vector");
@@ -19425,14 +19701,14 @@ fn runRopeImpl(
         if (off_n != 1 and off_n != B) {
             return failErr("mlx_fast_rope_dynamic: offset must have 1 or B elements");
         }
-        const oc = castBox(ob, .int32) catch return -1;
+        const oc = castBox(ob, .int32) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
         defer oc.release();
-        off_i32 = ensureContiguousBox(oc) catch return -1;
+        off_i32 = ensureContiguousBox(oc) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
     }
 
     const rope_spec: OutputSpec = .{ .dims = xb.meta().shapeSlice(), .dt = work_dt };
     if (xb.meta().elemCount() == 0) {
-        const out_empty = allocOutputBox(rope_spec.dims, rope_spec.dt) catch return -1;
+        const out_empty = allocOutputBox(rope_spec.dims, rope_spec.dt) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
         assignResult(res, out_empty);
         return 0;
     }
@@ -19466,9 +19742,9 @@ fn runRopeImpl(
 
     const src_box: *ArrayBox = if (@as(u32, @intCast(dims)) < D) blk_p: {
         // Partial RoPE: copy input to output so [dims..D) stay intact, then rotate [0..dims) from a read-only source.
-        const sc = ensureContiguousBox(xb) catch return -1;
+        const sc = ensureContiguousBox(xb) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
         src_owned = sc;
-        prealloc_out = copyBoxContiguous(sc) catch return -1;
+        prealloc_out = copyBoxContiguous(sc) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
         break :blk_p sc;
     } else if (xb.meta().isRowContiguous()) blk_c: {
         break :blk_c xb;
@@ -19487,7 +19763,7 @@ fn runRopeImpl(
         strides = .{ xb.meta().strides[1], xb.meta().strides[2], xb.meta().strides[3] };
         break :blk_hst xb;
     } else blk_gen: {
-        const sc = copyBoxContiguous(xb) catch return -1;
+        const sc = copyBoxContiguous(xb) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
         src_owned = sc;
         break :blk_gen sc;
     };
@@ -19508,9 +19784,9 @@ fn runRopeImpl(
     const n_head_i32: i32 = @intCast(N);
     const static_off_i32: i32 = @intCast(static_offset);
 
-    const xt = src_box.gpuTensor() catch |e| return failErr(@errorName(e));
-    const off_t_opt: ?ext.Tensor = if (off_i32) |o| (o.gpuTensor() catch |e| return failErr(@errorName(e))) else null;
-    const freq_t_opt: ?ext.Tensor = if (fb_f32) |f| (f.gpuTensor() catch |e| return failErr(@errorName(e))) else null;
+    const xt = src_box.gpuTensor() catch |e| return failOpErr("mlx_fast_rope", e, &.{x});
+    const off_t_opt: ?ext.Tensor = if (off_i32) |o| (o.gpuTensor() catch |e| return failOpErr("mlx_fast_rope", e, &.{x})) else null;
+    const freq_t_opt: ?ext.Tensor = if (fb_f32) |f| (f.gpuTensor() catch |e| return failOpErr("mlx_fast_rope", e, &.{x})) else null;
 
     const RopeDispatch = struct {
         fn_name: [:0]const u8,
@@ -19621,14 +19897,14 @@ fn runRopeImpl(
     }
 
     const out: *ArrayBox = if (prealloc_out) |po| blk_po: {
-        encodeOp(ins_buf[0..n_ins], &.{po}, RopeDispatch.runPrealloc, .{ po.outputTensor(), disp }) catch return -1;
+        encodeOp(ins_buf[0..n_ins], &.{po}, RopeDispatch.runPrealloc, .{ po.outputTensor(), disp }) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
         prealloc_out = null;
         break :blk_po po;
-    } else encodeOpAlloc1(ins_buf[0..n_ins], rope_spec, RopeDispatch.runAlloc, .{disp}) catch return -1;
+    } else encodeOpAlloc1(ins_buf[0..n_ins], rope_spec, RopeDispatch.runAlloc, .{disp}) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
     defer out.release();
 
     if (work_dt != xb_raw.meta().dtype) {
-        const casted = castBox(out, xb_raw.meta().dtype) catch return -1;
+        const casted = castBox(out, xb_raw.meta().dtype) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
         assignResult(res, casted);
         return 0;
     }
@@ -19772,44 +20048,44 @@ fn runUnfusedSdpaMlx(
             const offset_i64: i64 = @as(i64, SK) - @as(i64, SQ);
             var q_idx_1d = mlx_array_new();
             defer _ = mlx_array_free(q_idx_1d);
-            if (mlx_arange(&q_idx_1d, @floatFromInt(offset_i64), @floatFromInt(offset_i64 + @as(i64, SQ)), 1.0, .int32, s) != 0) return -1;
+            if (mlx_arange(&q_idx_1d, @floatFromInt(offset_i64), @floatFromInt(offset_i64 + @as(i64, SQ)), 1.0, .int32, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
 
             var k_idx_1d = mlx_array_new();
             defer _ = mlx_array_free(k_idx_1d);
-            if (mlx_arange(&k_idx_1d, 0.0, @floatFromInt(SK), 1.0, .int32, s) != 0) return -1;
+            if (mlx_arange(&k_idx_1d, 0.0, @floatFromInt(SK), 1.0, .int32, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
 
             var q_idx = mlx_array_new();
             defer _ = mlx_array_free(q_idx);
-            if (mlx_expand_dims(&q_idx, q_idx_1d, 1, s) != 0) return -1;
+            if (mlx_expand_dims(&q_idx, q_idx_1d, 1, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
 
             var k_idx = mlx_array_new();
             defer _ = mlx_array_free(k_idx);
-            if (mlx_expand_dims(&k_idx, k_idx_1d, 0, s) != 0) return -1;
+            if (mlx_expand_dims(&k_idx, k_idx_1d, 0, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
 
             if (window_size > 0) {
                 var diff_idx = mlx_array_new();
                 defer _ = mlx_array_free(diff_idx);
-                if (mlx_subtract(&diff_idx, q_idx, k_idx, s) != 0) return -1;
+                if (mlx_subtract(&diff_idx, q_idx, k_idx, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                 var dist_idx = mlx_array_new();
                 defer _ = mlx_array_free(dist_idx);
-                if (mlx_abs(&dist_idx, diff_idx, s) != 0) return -1;
+                if (mlx_abs(&dist_idx, diff_idx, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                 const empty_shape = [_]c_int{};
                 const win_i32: i32 = @intCast(window_size);
                 const win_arr = mlx_array_new_data(@ptrCast(&win_i32), &empty_shape, 0, .int32);
-                if (win_arr.ctx == null) return -1;
+                if (win_arr.ctx == null) return failOp("runUnfusedSdpaMlx", "invalid argument", &.{});
                 defer _ = mlx_array_free(win_arr);
-                if (mlx_less(&mask_arr, dist_idx, win_arr, s) != 0) return -1;
+                if (mlx_less(&mask_arr, dist_idx, win_arr, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                 if (is_causal) {
                     var causal_m = mlx_array_new();
                     defer _ = mlx_array_free(causal_m);
-                    if (mlx_greater_equal(&causal_m, q_idx, k_idx, s) != 0) return -1;
+                    if (mlx_greater_equal(&causal_m, q_idx, k_idx, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                     var both_m = mlx_array_new();
                     defer _ = mlx_array_free(both_m);
-                    if (mlx_logical_and(&both_m, mask_arr, causal_m, s) != 0) return -1;
-                    if (mlx_array_set(&mask_arr, both_m) != 0) return -1;
+                    if (mlx_logical_and(&both_m, mask_arr, causal_m, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+                    if (mlx_array_set(&mask_arr, both_m) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                 }
             } else {
-                if (mlx_greater_equal(&mask_arr, q_idx, k_idx, s) != 0) return -1;
+                if (mlx_greater_equal(&mask_arr, q_idx, k_idx, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             }
             mask_is_bool = true;
 
@@ -19817,39 +20093,39 @@ fn runUnfusedSdpaMlx(
                 const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == dt) blk_mt: {
                     mb.retain();
                     break :blk_mt mb;
-                } else (castBox(mb, dt) catch return -1);
+                } else (castBox(mb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{}));
                 defer m_typed.release();
                 var combined = mlx_array_new();
                 defer _ = mlx_array_free(combined);
                 if (m_typed.meta().dtype == .bool_) {
-                    if (mlx_logical_and(&combined, mask_arr, arrFromBox(m_typed), s) != 0) return -1;
+                    if (mlx_logical_and(&combined, mask_arr, arrFromBox(m_typed), s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                     mask_is_bool = true;
                 } else {
                     const min_arr = makeSdpaFiniteMinArray(dt);
                     if (min_arr.ctx == null) return failErr("mlx_fast_sdpa: unfused finite_min allocation failed");
                     defer _ = mlx_array_free(min_arr);
-                    if (mlx_where(&combined, mask_arr, arrFromBox(m_typed), min_arr, s) != 0) return -1;
+                    if (mlx_where(&combined, mask_arr, arrFromBox(m_typed), min_arr, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                     mask_is_bool = false;
                 }
-                if (mlx_array_set(&mask_arr, combined) != 0) return -1;
+                if (mlx_array_set(&mask_arr, combined) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             }
         } else if (mask_box_opt) |mb| {
             const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == dt) blk_mt2: {
                 mb.retain();
                 break :blk_mt2 mb;
-            } else (castBox(mb, dt) catch return -1);
+            } else (castBox(mb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{}));
             defer m_typed.release();
-            if (mlx_array_set(&mask_arr, arrFromBox(m_typed)) != 0) return -1;
+            if (mlx_array_set(&mask_arr, arrFromBox(m_typed)) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             mask_is_bool = (m_typed.meta().dtype == .bool_);
         }
 
-        const mask_box_cur = deviceBoxFromArr("runUnfusedSdpaMlx.mask", mask_arr) orelse return -1;
+        const mask_box_cur = deviceBoxFromArr("runUnfusedSdpaMlx.mask", mask_arr) orelse return failDeviceBox("runUnfusedSdpaMlx", mask_arr);
         if (n_repeats > 1 and mask_box_cur.meta().ndim >= 3) {
             const m_nd = mask_box_cur.meta().ndim;
             var mask_work = mlx_array_new();
             defer _ = mlx_array_free(mask_work);
             if (mask_box_cur.meta().shape[m_nd - 3] == 1) {
-                if (mlx_expand_dims(&mask_work, mask_arr, -3, s) != 0) return -1;
+                if (mlx_expand_dims(&mask_work, mask_arr, -3, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             } else if (m_nd == 4) {
                 const m_5d = [_]c_int{
                     @intCast(mask_box_cur.meta().shape[0]),
@@ -19858,7 +20134,7 @@ fn runUnfusedSdpaMlx(
                     @intCast(mask_box_cur.meta().shape[2]),
                     @intCast(mask_box_cur.meta().shape[3]),
                 };
-                if (mlx_reshape(&mask_work, mask_arr, &m_5d, 5, s) != 0) return -1;
+                if (mlx_reshape(&mask_work, mask_arr, &m_5d, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             } else {
                 const m_4d = [_]c_int{
                     HKV,
@@ -19866,16 +20142,16 @@ fn runUnfusedSdpaMlx(
                     @intCast(mask_box_cur.meta().shape[1]),
                     @intCast(mask_box_cur.meta().shape[2]),
                 };
-                if (mlx_reshape(&mask_work, mask_arr, &m_4d, 4, s) != 0) return -1;
+                if (mlx_reshape(&mask_work, mask_arr, &m_4d, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             }
-            if (mlx_array_set(&mask_arr, mask_work) != 0) return -1;
+            if (mlx_array_set(&mask_arr, mask_work) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
         }
 
         var masked = mlx_array_new();
         defer _ = mlx_array_free(masked);
         if (mask_is_bool) {
             if (!has_sinks) {
-                if (mlx_any_axis(&has_visible_key, mask_arr, -1, true, s) != 0) return -1;
+                if (mlx_any_axis(&has_visible_key, mask_arr, -1, true, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                 have_visible_key = true;
             }
             const min_arr = makeSdpaFiniteMinArray(dt);
@@ -19889,7 +20165,7 @@ fn runUnfusedSdpaMlx(
     }
 
     if (sinks_box_opt) |sb| {
-        const sb_cast = castBox(sb, dt) catch return -1;
+        const sb_cast = castBox(sb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{});
         defer sb_cast.release();
         var sinks_rs = mlx_array_new();
         defer _ = mlx_array_free(sinks_rs);
@@ -19898,21 +20174,21 @@ fn runUnfusedSdpaMlx(
         if (n_repeats > 1) {
             const s_5d = [_]c_int{ 1, HKV, n_repeats, 1, 1 };
             const bc_5d = [_]c_int{ B, HKV, n_repeats, SQ, 1 };
-            if (mlx_reshape(&sinks_rs, arrFromBox(sb_cast), &s_5d, 5, s) != 0) return -1;
-            if (mlx_broadcast_to(&sinks_bc, sinks_rs, &bc_5d, 5, s) != 0) return -1;
+            if (mlx_reshape(&sinks_rs, arrFromBox(sb_cast), &s_5d, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+            if (mlx_broadcast_to(&sinks_bc, sinks_rs, &bc_5d, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
         } else {
             const s_4d = [_]c_int{ 1, HQ, 1, 1 };
             const bc_4d = [_]c_int{ B, HQ, SQ, 1 };
-            if (mlx_reshape(&sinks_rs, arrFromBox(sb_cast), &s_4d, 4, s) != 0) return -1;
-            if (mlx_broadcast_to(&sinks_bc, sinks_rs, &bc_4d, 4, s) != 0) return -1;
+            if (mlx_reshape(&sinks_rs, arrFromBox(sb_cast), &s_4d, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+            if (mlx_broadcast_to(&sinks_bc, sinks_rs, &bc_4d, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
         }
         const cat_arrs = [_]mlx_array{ sinks_bc, scores };
         const cat_vec = mlx_vector_array_new_data(&cat_arrs, 2);
         defer _ = mlx_vector_array_free(cat_vec);
         var cat_scores = mlx_array_new();
         defer _ = mlx_array_free(cat_scores);
-        if (mlx_concatenate_axis(&cat_scores, cat_vec, -1, s) != 0) return -1;
-        if (mlx_array_set(&scores, cat_scores) != 0) return -1;
+        if (mlx_concatenate_axis(&cat_scores, cat_vec, -1, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+        if (mlx_array_set(&scores, cat_scores) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
     }
 
     var probs = mlx_array_new();
@@ -19925,17 +20201,17 @@ fn runUnfusedSdpaMlx(
 
     var probs_nan = mlx_array_new();
     defer _ = mlx_array_free(probs_nan);
-    if (mlx_isnan(&probs_nan, probs, s) != 0) return -1;
+    if (mlx_isnan(&probs_nan, probs, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
     var probs_clean = mlx_array_new();
     defer _ = mlx_array_free(probs_clean);
-    if (mlx_where(&probs_clean, probs_nan, zero_arr, probs, s) != 0) return -1;
-    if (mlx_array_set(&probs, probs_clean) != 0) return -1;
+    if (mlx_where(&probs_clean, probs_nan, zero_arr, probs, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+    if (mlx_array_set(&probs, probs_clean) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
 
     if (have_visible_key) {
         var probs_vis = mlx_array_new();
         defer _ = mlx_array_free(probs_vis);
-        if (mlx_where(&probs_vis, has_visible_key, probs, zero_arr, s) != 0) return -1;
-        if (mlx_array_set(&probs, probs_vis) != 0) return -1;
+        if (mlx_where(&probs_vis, has_visible_key, probs, zero_arr, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+        if (mlx_array_set(&probs, probs_vis) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
     }
 
     if (has_sinks) {
@@ -19945,14 +20221,14 @@ fn runUnfusedSdpaMlx(
             const st = [_]c_int{ 0, 0, 0, 0, 1 };
             const sp = [_]c_int{ B, HKV, n_repeats, SQ, SK + 1 };
             const sr = [_]c_int{ 1, 1, 1, 1, 1 };
-            if (mlx_slice(&sliced, probs, &st, 5, &sp, 5, &sr, 5, s) != 0) return -1;
+            if (mlx_slice(&sliced, probs, &st, 5, &sp, 5, &sr, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
         } else {
             const st = [_]c_int{ 0, 0, 0, 1 };
             const sp = [_]c_int{ B, HQ, SQ, SK + 1 };
             const sr = [_]c_int{ 1, 1, 1, 1 };
-            if (mlx_slice(&sliced, probs, &st, 4, &sp, 4, &sr, 4, s) != 0) return -1;
+            if (mlx_slice(&sliced, probs, &st, 4, &sp, 4, &sr, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
         }
-        if (mlx_array_set(&probs, sliced) != 0) return -1;
+        if (mlx_array_set(&probs, sliced) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
     }
 
     var out_arr = mlx_array_new();
@@ -20319,12 +20595,12 @@ fn runStockSdpaF16F32(
             const k_use: *ArrayBox = if (B == 1 or HKV == 1 or kb.meta().strides[0] == @as(i64, @intCast(HKV)) * kb.meta().strides[1]) blk_ku: {
                 kb.retain();
                 break :blk_ku kb;
-            } else (ensureContiguousBox(kb) catch return -1);
+            } else (ensureContiguousBox(kb) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{}));
             defer k_use.release();
             const v_use: *ArrayBox = if (B == 1 or HKV == 1 or vb.meta().strides[0] == @as(i64, @intCast(HKV)) * vb.meta().strides[1]) blk_vu: {
                 vb.retain();
                 break :blk_vu vb;
-            } else (ensureContiguousBox(vb) catch return -1);
+            } else (ensureContiguousBox(vb) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{}));
             defer v_use.release();
 
             var mask_ready: ?*ArrayBox = null;
@@ -20335,7 +20611,7 @@ fn runStockSdpaF16F32(
                 const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == work_dt) blk_mt: {
                     mb.retain();
                     break :blk_mt mb;
-                } else (castBox(mb, work_dt) catch return -1);
+                } else (castBox(mb, work_dt) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{}));
                 defer m_typed.release();
                 bool_mask = (m_typed.meta().dtype == .bool_);
 
@@ -20369,9 +20645,9 @@ fn runStockSdpaF16F32(
                     const target_4d = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
                     var bcast_arr = mlx_array_new();
                     defer _ = mlx_array_free(bcast_arr);
-                    if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return -1;
-                    const bc_box = deviceBoxFromArr("sdpa_vec_mask_bcast", bcast_arr) orelse return -1;
-                    const mc = ensureContiguousBox(bc_box) catch return -1;
+                    if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return failOpInner("runStockSdpaF16F32", &.{});
+                    const bc_box = deviceBoxFromArr("sdpa_vec_mask_bcast", bcast_arr) orelse return failDeviceBox("runStockSdpaF16F32", bcast_arr);
+                    const mc = ensureContiguousBox(bc_box) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
                     mask_ready = mc;
                     const mcm = mc.meta();
                     const ch_raw: i64 = if (mcm.shape[1] > 1) mcm.strides[1] else if (mcm.shape[0] > 1) mcm.strides[0] else 0;
@@ -20386,9 +20662,9 @@ fn runStockSdpaF16F32(
             var sinks_ready: ?*ArrayBox = null;
             defer if (sinks_ready) |sb| sb.release();
             if (sb_raw) |sb| {
-                const sc = castBox(sb, work_dt) catch return -1;
+                const sc = castBox(sb, work_dt) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
                 defer sc.release();
-                sinks_ready = ensureContiguousBox(sc) catch return -1;
+                sinks_ready = ensureContiguousBox(sc) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
             }
 
             var ins: [5]*ArrayBox = undefined;
@@ -20408,11 +20684,11 @@ fn runStockSdpaF16F32(
                 n_ins += 1;
             }
 
-            const qt = qb.gpuTensor() catch return -1;
-            const kt = k_use.gpuTensor() catch return -1;
-            const vt = v_use.gpuTensor() catch return -1;
-            const mt_opt: ?ext.Tensor = if (mask_ready) |m| (m.gpuTensor() catch return -1) else null;
-            const st_opt: ?ext.Tensor = if (sinks_ready) |sb| (sb.gpuTensor() catch return -1) else null;
+            const qt = qb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+            const kt = k_use.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+            const vt = v_use.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+            const mt_opt: ?ext.Tensor = if (mask_ready) |m| (m.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
+            const st_opt: ?ext.Tensor = if (sinks_ready) |sb| (sb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
 
             const use_1p: bool = switch (choice) {
                 .vector_1pass => |v1| stock.vector1PassFits(
@@ -20426,7 +20702,7 @@ fn runStockSdpaF16F32(
                     has_sinks,
                     @intCast(window_size),
                     .mlx_abi,
-                ) catch return -1,
+                ) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{}),
                 else => false,
             };
 
@@ -20437,7 +20713,7 @@ fn runStockSdpaF16F32(
                         return stock.dispatchVector1Pass(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), sc, csl_b, win, ms, .mlx_abi);
                     }
                 };
-                const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ qt, kt, vt, mt_opt, st_opt, scale, csl, @as(i32, @intCast(window_size)), vm_strides }) catch return -1;
+                const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ qt, kt, vt, mt_opt, st_opt, scale, csl, @as(i32, @intCast(window_size)), vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
                 defer out.release();
                 assignRetained(res, out);
                 return 0;
@@ -20457,7 +20733,7 @@ fn runStockSdpaF16F32(
                 .vector_2pass => |v2| v2.use_gqa_p1,
                 else => false,
             };
-            const scr = stock.scratchFor2Pass(work_dt, B, HQ, SQ, blocks, D) catch return -1;
+            const scr = stock.scratchFor2Pass(work_dt, B, HQ, SQ, blocks, D) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
             const RunnerVec2P = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, s_t: ?ext.Tensor, sc: f32, csl_b: bool, blks: u32, gqa_p1: bool, win: i32, ms: stock.VectorMaskStrides) ext.Error!void {
                     return stock.dispatchVector2Pass(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, csl_b, blks, gqa_p1, win, ms, .mlx_abi);
@@ -20468,7 +20744,7 @@ fn runStockSdpaF16F32(
                 .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
                 .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
                 sdpa_spec,
-            }, RunnerVec2P.run, .{ qt, kt, vt, mt_opt, st_opt, scale, csl, blocks, use_gqa_p1, @as(i32, @intCast(window_size)), vm_strides }) catch return -1;
+            }, RunnerVec2P.run, .{ qt, kt, vt, mt_opt, st_opt, scale, csl, blocks, use_gqa_p1, @as(i32, @intCast(window_size)), vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
             outs[0].release();
             outs[1].release();
             outs[2].release();
@@ -20486,7 +20762,7 @@ fn runStockSdpaF16F32(
             const wm: u32 = if (is_nax) 1 else choice.split_steel.wm;
             const wn: u32 = if (is_nax) choice.split_nax.wn else choice.split_steel.wn;
 
-            const scr = stock.scratchForSplit(B, HQ, SQ, blocks, D) catch return -1;
+            const scr = stock.scratchForSplit(B, HQ, SQ, blocks, D) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
             const RunnerSplit = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, sc: f32, caus: bool, nax_b: bool, blks: u32, sblks: u32, rg: u32, bq_v: u32, bk_v: u32, wm_v: u32, wn_v: u32) ext.Error!void {
                     return stock.dispatchSplit(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, caus, nax_b, blks, sblks, rg, bq_v, bk_v, wm_v, wn_v, .mlx_abi);
@@ -20498,9 +20774,9 @@ fn runStockSdpaF16F32(
                 .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
                 sdpa_spec,
             }, RunnerSplit.run, .{
-                (qb.gpuTensor() catch return -1),
-                (kb.gpuTensor() catch return -1),
-                (vb.gpuTensor() catch return -1),
+                (qb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})),
+                (kb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})),
+                (vb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})),
                 scale,
                 is_causal,
                 is_nax,
@@ -20511,7 +20787,7 @@ fn runStockSdpaF16F32(
                 bk,
                 wm,
                 wn,
-            }) catch return -1;
+            }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
             outs[0].release();
             outs[1].release();
             outs[2].release();
@@ -20533,7 +20809,7 @@ fn runStockSdpaF16F32(
                 const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == work_dt) blk_mt: {
                     mb.retain();
                     break :blk_mt mb;
-                } else (castBox(mb, work_dt) catch return -1);
+                } else (castBox(mb, work_dt) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{}));
                 defer m_typed.release();
 
                 const mm = m_typed.meta();
@@ -20550,12 +20826,12 @@ fn runStockSdpaF16F32(
                     const target_4d = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
                     var bcast_arr = mlx_array_new();
                     defer _ = mlx_array_free(bcast_arr);
-                    if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return -1;
-                    const bc_box = deviceBoxFromArr("sdpa_full_mask_bcast", bcast_arr) orelse return -1;
-                    break :blk_mbc ensureContiguousBox(bc_box) catch return -1;
+                    if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return failOpInner("runStockSdpaF16F32", &.{});
+                    const bc_box = deviceBoxFromArr("sdpa_full_mask_bcast", bcast_arr) orelse return failDeviceBox("runStockSdpaF16F32", bcast_arr);
+                    break :blk_mbc ensureContiguousBox(bc_box) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
                 };
                 mask_ready = mr;
-                const mt_gpu = mr.gpuTensor() catch return -1;
+                const mt_gpu = mr.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
                 const m_nd = mt_gpu.ndim;
                 const m_sq: i64 = if (m_nd >= 2 and mt_gpu.shape[m_nd - 2] == @as(i32, @intCast(SQ))) mt_gpu.strides[m_nd - 2] else 0;
                 const m_sh: i64 = if (m_nd >= 3 and mt_gpu.shape[m_nd - 3] == @as(i32, @intCast(HQ))) mt_gpu.strides[m_nd - 3] else 0;
@@ -20566,9 +20842,9 @@ fn runStockSdpaF16F32(
             var sinks_ready: ?*ArrayBox = null;
             defer if (sinks_ready) |sb| sb.release();
             if (sb_raw) |sb| {
-                const sc = castBox(sb, work_dt) catch return -1;
+                const sc = castBox(sb, work_dt) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
                 defer sc.release();
-                sinks_ready = ensureContiguousBox(sc) catch return -1;
+                sinks_ready = ensureContiguousBox(sc) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
             }
 
             var ins: [5]*ArrayBox = undefined;
@@ -20588,8 +20864,8 @@ fn runStockSdpaF16F32(
                 n_ins += 1;
             }
 
-            const mt_opt: ?ext.Tensor = if (mask_ready) |m| (m.gpuTensor() catch return -1) else null;
-            const st_opt: ?ext.Tensor = if (sinks_ready) |sb| (sb.gpuTensor() catch return -1) else null;
+            const mt_opt: ?ext.Tensor = if (mask_ready) |m| (m.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
+            const st_opt: ?ext.Tensor = if (sinks_ready) |sb| (sb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
 
             const RunnerFull = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, ms: [3]i64, s_t: ?ext.Tensor, sc: f32, caus: bool, win: i32, nax_b: bool, bq_v: u32, bk_v: u32, wm_v: u32, wn_v: u32) ext.Error!void {
@@ -20597,9 +20873,9 @@ fn runStockSdpaF16F32(
                 }
             };
             const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerFull.run, .{
-                (qb.gpuTensor() catch return -1),
-                (kb.gpuTensor() catch return -1),
-                (vb.gpuTensor() catch return -1),
+                (qb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})),
+                (kb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})),
+                (vb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})),
                 mt_opt,
                 m_strides,
                 st_opt,
@@ -20611,7 +20887,7 @@ fn runStockSdpaF16F32(
                 bk,
                 wm,
                 wn,
-            }) catch return -1;
+            }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
             defer out.release();
             assignRetained(res, out);
             return 0;
@@ -20905,9 +21181,9 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 var s_ready_opt: ?*ArrayBox = null;
                 defer if (s_ready_opt) |sr| sr.release();
                 if (has_sinks) {
-                    const sc = castBox(sb_raw.?, .bfloat16) catch return -1;
+                    const sc = castBox(sb_raw.?, .bfloat16) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                     defer sc.release();
-                    s_ready_opt = ensureContiguousBox(sc) catch return -1;
+                    s_ready_opt = ensureContiguousBox(sc) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                 }
 
                 var nax_ins: [5]*ArrayBox = undefined;
@@ -20926,8 +21202,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                     nax_ins[n_ins] = sr;
                     n_ins += 1;
                 }
-                const mt_opt: ?ext.Tensor = if (m_ready_opt) |mr| (mr.gpuTensor() catch return -1) else null;
-                const st_opt: ?ext.Tensor = if (s_ready_opt) |sr| (sr.gpuTensor() catch return -1) else null;
+                const mt_opt: ?ext.Tensor = if (m_ready_opt) |mr| (mr.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })) else null;
+                const st_opt: ?ext.Tensor = if (s_ready_opt) |sr| (sr.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })) else null;
 
                 if (kernel == .full_steel) {
                     const RunnerSdpaMlxFullSteel = struct {
@@ -20974,12 +21250,12 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 const kb_vec: *ArrayBox = if (kb_batch_ok) blk_kv: {
                     kb.retain();
                     break :blk_kv kb;
-                } else (ensureContiguousBox(kb) catch return -1);
+                } else (ensureContiguousBox(kb) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks }));
                 defer kb_vec.release();
                 const vb_vec: *ArrayBox = if (vb_batch_ok) blk_vv: {
                     vb.retain();
                     break :blk_vv vb;
-                } else (ensureContiguousBox(vb) catch return -1);
+                } else (ensureContiguousBox(vb) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks }));
                 defer vb_vec.release();
 
                 var stock_mask_box: ?*ArrayBox = null;
@@ -20992,10 +21268,10 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                     const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16) blk_mt: {
                         mb.retain();
                         break :blk_mt mb;
-                    } else (castBox(mb, .bfloat16) catch return -1);
+                    } else (castBox(mb, .bfloat16) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks }));
                     defer m_typed.release();
 
-                    const mt_s = m_typed.gpuTensor() catch return -1;
+                    const mt_s = m_typed.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                     const m_nd = mt_s.ndim;
                     var raw_sk: i64 = 0;
                     var raw_sq: i64 = 0;
@@ -21021,23 +21297,23 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                         const target_4d = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
                         var bcast_arr = mlx_array_new();
                         defer _ = mlx_array_free(bcast_arr);
-                        if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return -1;
-                        const bc_box = deviceBoxFromArr("sdpa_vec_mask_bcast", bcast_arr) orelse return -1;
-                        const m_contig = ensureContiguousBox(bc_box) catch return -1;
+                        if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return failOpInner("mlx_fast_scaled_dot_product_attention_window", &.{ queries, keys, values, mask_arr, sinks });
+                        const bc_box = deviceBoxFromArr("sdpa_vec_mask_bcast", bcast_arr) orelse return failDeviceBox("mlx_fast_scaled_dot_product_attention_window", bcast_arr);
+                        const m_contig = ensureContiguousBox(bc_box) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                         stock_mask_box = m_contig;
-                        const mc_t = m_contig.gpuTensor() catch return -1;
-                        sm_sk = std.math.cast(i32, mc_t.strides[3]) orelse return -1;
-                        sm_sq = std.math.cast(i32, mc_t.strides[2]) orelse return -1;
-                        sm_sh = std.math.cast(i32, mc_t.strides[1]) orelse return -1;
+                        const mc_t = m_contig.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
+                        sm_sk = std.math.cast(i32, mc_t.strides[3]) orelse return failOp("mlx_fast_scaled_dot_product_attention_window", "invalid argument", &.{ queries, keys, values, mask_arr, sinks });
+                        sm_sq = std.math.cast(i32, mc_t.strides[2]) orelse return failOp("mlx_fast_scaled_dot_product_attention_window", "invalid argument", &.{ queries, keys, values, mask_arr, sinks });
+                        sm_sh = std.math.cast(i32, mc_t.strides[1]) orelse return failOp("mlx_fast_scaled_dot_product_attention_window", "invalid argument", &.{ queries, keys, values, mask_arr, sinks });
                     }
                 }
 
                 var stock_sink_box: ?*ArrayBox = null;
                 defer if (stock_sink_box) |s_b| s_b.release();
                 if (has_sinks) {
-                    const sc = castBox(sb_raw.?, .bfloat16) catch return -1;
+                    const sc = castBox(sb_raw.?, .bfloat16) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                     defer sc.release();
-                    stock_sink_box = ensureContiguousBox(sc) catch return -1;
+                    stock_sink_box = ensureContiguousBox(sc) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                 }
 
                 var stock_ins: [5]*ArrayBox = undefined;
@@ -21057,8 +21333,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                     n_sins += 1;
                 }
 
-                const mt_opt: ?ext.Tensor = if (stock_mask_box) |m| (m.gpuTensor() catch return -1) else null;
-                const st_opt: ?ext.Tensor = if (stock_sink_box) |sb| (sb.gpuTensor() catch return -1) else null;
+                const mt_opt: ?ext.Tensor = if (stock_mask_box) |m| (m.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })) else null;
+                const st_opt: ?ext.Tensor = if (stock_sink_box) |sb| (sb.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })) else null;
                 const mp: ext.ops.SdpaVectorMaskParams = .{
                     .is_causal = is_causal,
                     .window_size = @intCast(window_size),
@@ -21068,7 +21344,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 };
                 break :blk_vec_extra if (kernel == .two_pass) blk_sm2p: {
                     const blocks = kernel.two_pass;
-                    const scr = (ext.ops.sdpaMlxBf16Scratch(.{ .two_pass = blocks }, B, HQ, SQ, D) catch return -1).?;
+                    const scr = (ext.ops.sdpaMlxBf16Scratch(.{ .two_pass = blocks }, B, HQ, SQ, D) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })).?;
                     const RunnerStockM2P = struct {
                         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, so: ?ext.Tensor, sc: f32, blks: u32, mpar: ext.ops.SdpaVectorMaskParams) ext.Error!void {
                             return ext.ops.mlx_abi.sdpaVectorMasked2PassBf16(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, mo, so, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, blks, mpar);
@@ -21079,7 +21355,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                         .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
                         .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
                         sdpa_spec,
-                    }, RunnerStockM2P.run, .{ (qb.gpuTensor() catch return -1), (kb_vec.gpuTensor() catch return -1), (vb_vec.gpuTensor() catch return -1), mt_opt, st_opt, scale, blocks, mp }) catch return -1;
+                    }, RunnerStockM2P.run, .{ (qb.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })), (kb_vec.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })), (vb_vec.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })), mt_opt, st_opt, scale, blocks, mp }) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                     outs[0].release();
                     outs[1].release();
                     outs[2].release();
@@ -21090,7 +21366,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                             return ext.ops.mlx_abi.sdpaVectorMaskedBf16(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, mo, so, outs[0].outputTensor(), sc, mpar);
                         }
                     };
-                    break :blk_sm1p encodeOpAlloc1(stock_ins[0..n_sins], sdpa_spec, RunnerStockM1P.run, .{ (qb.gpuTensor() catch return -1), (kb_vec.gpuTensor() catch return -1), (vb_vec.gpuTensor() catch return -1), mt_opt, st_opt, scale, mp }) catch return -1;
+                    break :blk_sm1p encodeOpAlloc1(stock_ins[0..n_sins], sdpa_spec, RunnerStockM1P.run, .{ (qb.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })), (kb_vec.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })), (vb_vec.gpuTensor() catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks })), mt_opt, st_opt, scale, mp }) catch |err_val| return failOpErr("mlx_fast_scaled_dot_product_attention_window", err_val, &.{ queries, keys, values, mask_arr, sinks });
                 };
             } else blk_unmasked: {
                 const RunnerSdpaMlx = struct {
@@ -21349,11 +21625,11 @@ fn captureRandomKey(key: mlx_array) ext.Error!LazyKey {
         if (kb.storage != .empty) {
             const km = kb.meta();
             if (km.dtype != .uint32) {
-                recordError("[bits] Expected key type uint32.");
+                setFrameCause(null, "[bits] Expected key type uint32.");
                 return ext.Error.InvalidDType;
             }
             if (km.ndim != 1 or km.shape[0] != 2) {
-                recordError("[bits] Expected key shape (2).");
+                setFrameCause(null, "[bits] Expected key shape (2).");
                 return ext.Error.InvalidShape;
             }
             if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasWriteEpochInActiveRuntime()) {
@@ -21380,7 +21656,7 @@ pub fn mlx_random_key(res: *mlx_array, seed: u64) callconv(.c) c_int {
     const words = [_]u32{ @truncate(seed >> 32), @truncate(seed) };
     const sh = [_]c_int{2};
     const arr = mlx_array_new_data(&words, &sh, 1, .uint32);
-    if (arr.ctx == null) return -1;
+    if (arr.ctx == null) return failOp("mlx_random_key", "invalid argument", &.{});
     assignResult(res, deviceBoxFromArr("random_key", arr).?);
     return 0;
 }
@@ -21389,7 +21665,7 @@ pub fn mlx_random_key(res: *mlx_array, seed: u64) callconv(.c) c_int {
 pub fn mlx_random_split(res_0: *mlx_array, res_1: *mlx_array, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
     var both: mlx_array = .{};
     defer _ = mlx_array_free(both);
-    if (mlx_random_split_num(&both, key, 2, s) != 0) return -1;
+    if (mlx_random_split_num(&both, key, 2, s) != 0) return failOpInner("mlx_random_split", &.{key});
     var rows: [2]mlx_array = @splat(.{});
     defer for (rows) |r| {
         _ = mlx_array_free(r);
@@ -21399,9 +21675,9 @@ pub fn mlx_random_split(res_0: *mlx_array, res_1: *mlx_array, key: mlx_array, s:
         var row: mlx_array = .{};
         defer _ = mlx_array_free(row);
         if (mlx_slice(&row, both, &[_]c_int{ lo, 0 }, 2, &[_]c_int{ lo + 1, 2 }, 2, &[_]c_int{ 1, 1 }, 2, s) != 0 or
-            mlx_reshape(r, row, &[_]c_int{2}, 1, s) != 0) return -1;
+            mlx_reshape(r, row, &[_]c_int{2}, 1, s) != 0) return failOpInner("mlx_random_split", &.{key});
     }
-    if (mlx_array_set(res_0, rows[0]) != 0) return -1;
+    if (mlx_array_set(res_0, rows[0]) != 0) return failOpInner("mlx_random_split", &.{key});
     return mlx_array_set(res_1, rows[1]);
 }
 
@@ -21410,16 +21686,16 @@ fn randomShape(shape: ?[*]const c_int, shape_num: usize) ?BroadcastShape {
     var out: BroadcastShape = .{ .ndim = shape_num };
     if (shape_num == 0) return out;
     if (shape_num > ext.types.MAX_DIMS) {
-        recordError("[random] the shape has too many dimensions");
+        setFrameCause(null, "[random] the shape has too many dimensions");
         return null;
     }
     const sp = shape orelse {
-        recordError("[random] the shape pointer is null");
+        setFrameCause(null, "[random] the shape pointer is null");
         return null;
     };
     for (sp[0..shape_num], out.dims[0..shape_num]) |d, *o| {
         if (d < 0) {
-            recordError("[bits] Negative dimensions not allowed.");
+            setFrameCause(null, "[bits] Negative dimensions not allowed.");
             return null;
         }
         o.* = d;
@@ -21453,8 +21729,8 @@ fn randomBits(dims: []const i32, dt: ext.DType, key: LazyKey) ext.Error!*ArrayBo
 }
 
 pub fn mlx_random_bits(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, width: c_int, key: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    const dims = randomShape(shape, shape_num) orelse return -1;
-    const k = captureRandomKey(key) catch return -1;
+    const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_bits", "invalid argument", &.{key});
+    const k = captureRandomKey(key) catch |err_val| return failOpErr("mlx_random_bits", err_val, &.{key});
     defer k.deinit();
     const dt: ext.DType = switch (width) {
         1 => .uint8,
@@ -21462,7 +21738,7 @@ pub fn mlx_random_bits(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize
         4 => .uint32,
         else => return failErr("[bits] Bit width must be in {1, 2, 4}."),
     };
-    assignResult(res, randomBits(dims.slice(), dt, k) catch |e| return failErr(@errorName(e)));
+    assignResult(res, randomBits(dims.slice(), dt, k) catch |e| return failOpErr("mlx_random_bits", e, &.{key}));
     return 0;
 }
 
@@ -21563,23 +21839,23 @@ pub fn mlx_random_uniform(
 ) callconv(.c) c_int {
     const dt = toQsDType(dtype) catch return failErr("[uniform] float64 and complex64 samples are not supported on the GPU");
     if (!isFloatDType(dt)) return failErr("[uniform] Can only generate uniform numbers with real floating point type.");
-    const dims = randomShape(shape, shape_num) orelse return -1;
-    const lo_raw = deviceBoxFromArr("random_uniform", low) orelse return -1;
-    const hi_raw = deviceBoxFromArr("random_uniform", high) orelse return -1;
+    const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_uniform", "invalid argument", &.{ low, high, key });
+    const lo_raw = deviceBoxFromArr("random_uniform", low) orelse return failDeviceBox("mlx_random_uniform", low);
+    const hi_raw = deviceBoxFromArr("random_uniform", high) orelse return failDeviceBox("mlx_random_uniform", high);
     if (lo_raw.storage == .empty or hi_raw.storage == .empty) return failErr("[uniform] an array handle is empty");
     if (!canBroadcastInto(lo_raw.meta(), dims.slice()) or !canBroadcastInto(hi_raw.meta(), dims.slice())) {
         return failErr("[uniform] Cannot generate random values of the shape from the broadcasted shape of low and high.");
     }
 
-    const key_cap = captureRandomKey(key) catch return -1;
+    const key_cap = captureRandomKey(key) catch |err_val| return failOpErr("mlx_random_uniform", err_val, &.{ low, high, key });
     const lo_cap = captureUniformBound(lo_raw, dt, shape_num) catch |e| {
         key_cap.deinit();
-        return failErr(@errorName(e));
+        return failOpErr("mlx_random_uniform", e, &.{ low, high, key });
     };
     const hi_cap = captureUniformBound(hi_raw, dt, shape_num) catch |e| {
         lo_cap.deinit();
         key_cap.deinit();
-        return failErr(@errorName(e));
+        return failOpErr("mlx_random_uniform", e, &.{ low, high, key });
     };
     return lazyOrNow(res, dims.slice(), dt, .{ .op = .{ .uniform = .{ .key = key_cap, .low = lo_cap, .high = hi_cap } } });
 }
@@ -21595,12 +21871,12 @@ fn lazyOrNow(res: *mlx_array, dims: []const i32, dt: ext.DType, spec: LazyInitSp
     if (tls_session == null) {
         assignResult(res, makeLazyInitBox(dims, dt, held) catch |e| {
             held.deinit();
-            return failErr(@errorName(e));
+            return failOpErr("lazyOrNow", e, &.{});
         });
         return 0;
     }
     defer held.deinit();
-    assignResult(res, materializeLazySpec(dims, dt, held) catch |e| return failErr(@errorName(e)));
+    assignResult(res, materializeLazySpec(dims, dt, held) catch |e| return failOpErr("lazyOrNow", e, &.{}));
     return 0;
 }
 
@@ -21641,18 +21917,18 @@ pub fn mlx_random_normal_broadcast(
     key: mlx_array,
     _: mlx_stream,
 ) callconv(.c) c_int {
-    const dims = randomShape(shape, shape_num) orelse return -1;
+    const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_normal_broadcast", "invalid argument", &.{ loc, scale, key });
     var bounds: [2]?*ArrayBox = @splat(null);
     for (&bounds, [_]mlx_array{ loc, scale }) |*b, arr| {
         if (arr.ctx == null) continue;
-        const box = deviceBoxFromArr("random_normal_broadcast", arr) orelse return -1;
+        const box = deviceBoxFromArr("random_normal_broadcast", arr) orelse return failDeviceBox("mlx_random_normal_broadcast", arr);
         if (box.storage == .empty) continue;
         if (!broadcastsInto(box, dims.slice())) return failErr("[normal] Cannot generate random values of the shape from the broadcasted shape of loc and scale.");
         b.* = box;
     }
     const dt = toQsDType(dtype) catch return failErr("[normal] float64 and complex64 samples are not supported on the GPU");
     if (!isFloatDType(dt)) return failErr("[normal] Only floating point and complex64 types are supported.");
-    const key_cap = captureRandomKey(key) catch return -1;
+    const key_cap = captureRandomKey(key) catch |err_val| return failOpErr("mlx_random_normal_broadcast", err_val, &.{ loc, scale, key });
     for (bounds) |b| if (b) |box| box.retain();
     return lazyOrNow(res, dims.slice(), dt, .{ .op = .{ .normal = .{ .key = key_cap, .loc = bounds[0], .scale = bounds[1] } } });
 }
@@ -21693,27 +21969,27 @@ pub fn mlx_random_randint(
     if (isFloatDType(dt)) return failErr("[randint] randint only accepts integer dtypes and bool.");
     var u: mlx_array = .{};
     defer _ = mlx_array_free(u);
-    if (mlx_random_uniform(&u, low, high, shape, shape_num, .float32, key, s) != 0) return -1;
+    if (mlx_random_uniform(&u, low, high, shape, shape_num, .float32, key, s) != 0) return failOpInner("mlx_random_randint", &.{ low, high, key });
     var c: Chain = .{ .s = s };
     defer c.deinit();
     const out = c.astype(c.unary(mlx_floor, u), dt);
     // low and high may not be exact in float32, so the samples are clamped to [low, high - 1].
     const one_i32 = c.keep(0, mlx_array_new_int(1));
-    const one = c.astype(one_i32, (deviceBoxFromArr("random_randint", high) orelse return -1).meta().dtype);
+    const one = c.astype(one_i32, (deviceBoxFromArr("random_randint", high) orelse return failDeviceBox("mlx_random_randint", high)).meta().dtype);
     const hi = c.astype(c.binary(mlx_subtract, high, one), dt);
     return c.finish(res, c.binary(mlx_maximum, c.binary(mlx_minimum, out, hi), c.astype(low, dt)));
 }
 
 /// Stock's `bernoulli` (random.cpp:320-343).
 pub fn mlx_random_bernoulli(res: *mlx_array, p: mlx_array, shape: ?[*]const c_int, shape_num: usize, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const pb = deviceBoxFromArr("random_bernoulli", p) orelse return -1;
+    const pb = deviceBoxFromArr("random_bernoulli", p) orelse return failDeviceBox("mlx_random_bernoulli", p);
     if (pb.storage == .empty) return failErr("[bernoulli] the array handle is empty");
     if (!isFloatDType(pb.meta().dtype)) return failErr("[bernoulli] bernoulli probability `p` must be a float type.");
-    const dims = randomShape(shape, shape_num) orelse return -1;
+    const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_bernoulli", "invalid argument", &.{ p, key });
     if (!canBroadcastInto(pb.meta(), dims.slice())) return failErr("[bernoulli] shape of `p` is incompatible with argument `shape`.");
     var raw: mlx_array = .{};
     defer _ = mlx_array_free(raw);
-    if (mlx_random_bits(&raw, shape, shape_num, 4, key, s) != 0) return -1;
+    if (mlx_random_bits(&raw, shape, shape_num, 4, key, s) != 0) return failOpInner("mlx_random_bernoulli", &.{ p, key });
     var c: Chain = .{ .s = s };
     defer c.deinit();
     // nextafter(float(UINT32_MAX)), so p >= 1 gives all true.
@@ -21732,7 +22008,7 @@ pub fn mlx_random_truncated_normal(res: *mlx_array, lower: mlx_array, upper: mlx
     const upper_t = c.astype(upper, dt);
     const a = c.unary(mlx_erf, c.binary(mlx_divide, lower_t, sqrt2));
     const b = c.unary(mlx_erf, c.binary(mlx_divide, upper_t, sqrt2));
-    if (c.failed) return -1;
+    if (c.failed) return failOp("mlx_random_truncated_normal", "invalid argument", &.{ lower, upper, key });
     var u: mlx_array = .{};
     const rc = mlx_random_uniform(&u, a, b, shape, shape_num, dtype, key, s);
     const out = c.binary(mlx_multiply, sqrt2, c.unary(mlx_erfinv, c.keep(rc, u)));
@@ -21748,8 +22024,8 @@ fn chainGumbel(c: *Chain, dims: []const i32, dt: ext.DType, key: LazyKey) mlx_ar
 pub fn mlx_random_gumbel(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const dt = toQsDType(dtype) catch return failErr("[uniform] float64 and complex64 samples are not supported on the GPU");
     if (!isFloatDType(dt)) return failErr("[uniform] Can only generate uniform numbers with real floating point type.");
-    const dims = randomShape(shape, shape_num) orelse return -1;
-    const k = captureRandomKey(key) catch return -1;
+    const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_gumbel", "invalid argument", &.{key});
+    const k = captureRandomKey(key) catch |err_val| return failOpErr("mlx_random_gumbel", err_val, &.{key});
     defer k.deinit();
     var c: Chain = .{ .s = s };
     defer c.deinit();
@@ -21760,8 +22036,8 @@ pub fn mlx_random_gumbel(res: *mlx_array, shape: ?[*]const c_int, shape_num: usi
 pub fn mlx_random_laplace(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, loc: f32, scale: f32, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const dt = toQsDType(dtype) catch return failErr("[laplace] float64 and complex64 samples are not supported on the GPU");
     if (!isFloatDType(dt)) return failErr("[laplace] Only real floating point types are supported.");
-    const dims = randomShape(shape, shape_num) orelse return -1;
-    const k = captureRandomKey(key) catch return -1;
+    const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_laplace", "invalid argument", &.{key});
+    const k = captureRandomKey(key) catch |err_val| return failOpErr("mlx_random_laplace", err_val, &.{key});
     defer k.deinit();
     var c: Chain = .{ .s = s };
     defer c.deinit();
@@ -21777,7 +22053,7 @@ pub fn mlx_random_laplace(res: *mlx_array, shape: ?[*]const c_int, shape_num: us
 pub fn mlx_random_permutation_arange(res: *mlx_array, x: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
     var raw: mlx_array = .{};
     defer _ = mlx_array_free(raw);
-    if (mlx_random_bits(&raw, &[_]c_int{x}, 1, 4, key, s) != 0) return -1;
+    if (mlx_random_bits(&raw, &[_]c_int{x}, 1, 4, key, s) != 0) return failOpInner("mlx_random_permutation_arange", &.{key});
     return mlx_argsort_axis(res, raw, 0, s);
 }
 
@@ -21787,7 +22063,7 @@ pub fn mlx_random_permutation(res: *mlx_array, x: mlx_array, axis: c_int, key: m
     const ax = normAxis(axis, dims.len) orelse return failErr("[permutation] axis is out of bounds");
     var order: mlx_array = .{};
     defer _ = mlx_array_free(order);
-    if (mlx_random_permutation_arange(&order, dims[ax], key, s) != 0) return -1;
+    if (mlx_random_permutation_arange(&order, dims[ax], key, s) != 0) return failOpInner("mlx_random_permutation", &.{ x, key });
     return mlx_take_axis(res, x, order, axis, s);
 }
 
@@ -21815,7 +22091,7 @@ fn chainInverseCdf(c: *Chain, logits: mlx_array, n: c_int, dims: []const i32, ke
 
 /// `categorical_impl` (random.cpp:440-457). `axis` is normalized.
 fn categoricalImpl(res: *mlx_array, logits: mlx_array, axis: usize, dims: []const i32, key: mlx_array, s: mlx_stream) c_int {
-    const k = captureRandomKey(key) catch return -1;
+    const k = captureRandomKey(key) catch |err_val| return failOpErr("categoricalImpl", err_val, &.{ logits, key });
     defer k.deinit();
     var c: Chain = .{ .s = s };
     defer c.deinit();
@@ -21831,7 +22107,7 @@ fn categoricalImpl(res: *mlx_array, logits: mlx_array, axis: usize, dims: []cons
     gumbel_shape[offset] = n;
     @memcpy(gumbel_shape[offset + 1 .. dims.len + 1], dims[offset..]);
     const sum = c.binary(mlx_add, chainGumbel(&c, gumbel_shape[0 .. dims.len + 1], .float32, k), logits);
-    if (c.failed) return -1;
+    if (c.failed) return failOp("categoricalImpl", "invalid argument", &.{ logits, key });
     return mlx_argmax_axis(res, sum, @intCast(offset), false, s);
 }
 
@@ -21839,11 +22115,11 @@ fn categoricalImpl(res: *mlx_array, logits: mlx_array, axis: usize, dims: []cons
 fn categoricalAxis(logits: mlx_array, axis: c_int) ?usize {
     const lb = deviceBoxFromArr("random_categorical", logits) orelse return null;
     if (lb.storage == .empty) {
-        recordError("[categorical] the array handle is empty");
+        setFrameCause(null, "[categorical] the array handle is empty");
         return null;
     }
     return normAxis(axis, lb.meta().ndim) orelse {
-        recordError("[categorical] Invalid axis for logits.");
+        setFrameCause(null, "[categorical] Invalid axis for logits.");
         return null;
     };
 }
@@ -21860,15 +22136,15 @@ fn categoricalShape(logits: mlx_array, axis: usize) BroadcastShape {
 
 /// Stock's `categorical(logits, axis)` (random.cpp:496-505).
 pub fn mlx_random_categorical(res: *mlx_array, logits: mlx_array, axis: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ax = categoricalAxis(logits, axis) orelse return -1;
+    const ax = categoricalAxis(logits, axis) orelse return failOp("mlx_random_categorical", "invalid argument", &.{ logits, key });
     const dims = categoricalShape(logits, ax);
     return categoricalImpl(res, logits, ax, dims.slice(), key, s);
 }
 
 /// Stock's `categorical(logits, axis, shape)` (random.cpp:459-480).
 pub fn mlx_random_categorical_shape(res: *mlx_array, logits: mlx_array, axis: c_int, shape: ?[*]const c_int, n: usize, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ax = categoricalAxis(logits, axis) orelse return -1;
-    const dims = randomShape(shape, n) orelse return -1;
+    const ax = categoricalAxis(logits, axis) orelse return failOp("mlx_random_categorical_shape", "invalid argument", &.{ logits, key });
+    const dims = randomShape(shape, n) orelse return failOp("mlx_random_categorical_shape", "invalid argument", &.{ logits, key });
     const reduced = categoricalShape(logits, ax);
     const both = broadcastShapes(&.{ dims.slice(), reduced.slice() });
     if (both == null or !std.mem.eql(i32, both.?.slice(), dims.slice())) {
@@ -21879,11 +22155,11 @@ pub fn mlx_random_categorical_shape(res: *mlx_array, logits: mlx_array, axis: c_
 
 /// Stock's `categorical(logits, axis, num_samples)` (random.cpp:482-494).
 pub fn mlx_random_categorical_num_samples(res: *mlx_array, logits_: mlx_array, axis: c_int, num_samples: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ax = categoricalAxis(logits_, axis) orelse return -1;
+    const ax = categoricalAxis(logits_, axis) orelse return failOp("mlx_random_categorical_num_samples", "invalid argument", &.{ logits_, key });
     if (num_samples < 0) return failErr("[bits] Negative dimensions not allowed.");
     var logits: mlx_array = .{};
     defer _ = mlx_array_free(logits);
-    if (mlx_expand_dims(&logits, logits_, -1, s) != 0) return -1;
+    if (mlx_expand_dims(&logits, logits_, -1, s) != 0) return failOpInner("mlx_random_categorical_num_samples", &.{ logits_, key });
     var dims = categoricalShape(logits, ax);
     dims.dims[dims.ndim - 1] = num_samples;
     return categoricalImpl(res, logits, ax, dims.slice(), key, s);
@@ -21892,8 +22168,8 @@ pub fn mlx_random_categorical_num_samples(res: *mlx_array, logits_: mlx_array, a
 /// Stock's `searchsorted` (mlx/ops.cpp:2975-3004) and `SearchSorted::eval_gpu`
 /// (mlx/backend/metal/sort.cpp:391-441).
 pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx_array, side: ?[*:0]const u8, _: mlx_stream) callconv(.c) c_int {
-    const a_raw = deviceBoxFromArr("searchsorted", sorted_sequence) orelse return -1;
-    const v_raw = deviceBoxFromArr("searchsorted", values) orelse return -1;
+    const a_raw = deviceBoxFromArr("searchsorted", sorted_sequence) orelse return failDeviceBox("mlx_searchsorted", sorted_sequence);
+    const v_raw = deviceBoxFromArr("searchsorted", values) orelse return failDeviceBox("mlx_searchsorted", values);
     if (a_raw.storage == .empty or v_raw.storage == .empty) return failErr("[searchsorted] an array handle is empty");
     const side_s = std.mem.span(side orelse return failErr("[searchsorted] the side is null"));
     const right = std.mem.eql(u8, side_s, "right");
@@ -21902,17 +22178,17 @@ pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx
 
     const shape = v_raw.meta().shapeSlice();
     if (v_raw.meta().elemCount() == 0) {
-        assignResult(res, allocOutputBox(shape, .uint32) catch |e| return failErr(@errorName(e)));
+        assignResult(res, allocOutputBox(shape, .uint32) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values }));
         return 0;
     }
     if (a_raw.meta().elemCount() == 0) return mlx_zeros(res, v_raw.shapePtr(), shape.len, .uint32, gpuStream());
 
     const dt = dtype_rules.promote(a_raw.meta().dtype, v_raw.meta().dtype);
-    const a = castBox(a_raw, dt) catch |e| return failErr(@errorName(e));
+    const a = castBox(a_raw, dt) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
     defer a.release();
-    const v_cast = castBox(v_raw, dt) catch |e| return failErr(@errorName(e));
+    const v_cast = castBox(v_raw, dt) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
     defer v_cast.release();
-    const v = ensureContiguousBox(v_cast) catch |e| return failErr(@errorName(e));
+    const v = ensureContiguousBox(v_cast) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
     defer v.release();
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, vt: ext.Tensor, r: bool) ext.Error!void {
@@ -21920,8 +22196,8 @@ pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx
         }
     };
     const out = encodeOpAlloc1(&.{ a, v }, .{ .dims = shape, .dt = .uint32 }, Runner.run, .{
-        a.gpuTensor() catch |e| return failErr(@errorName(e)),
-        v.gpuTensor() catch |e| return failErr(@errorName(e)),
+        a.gpuTensor() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values }),
+        v.gpuTensor() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values }),
         right,
     }) catch |e| return failStockKernel(stock_searchsorted.kernelName(dt, right).sliceZ(), e);
     assignResult(res, out);
@@ -21930,13 +22206,13 @@ pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx
 
 /// Stock's `divmod` (mlx/ops.cpp:3449-3462) and `DivMod::eval_gpu` (mlx/backend/metal/binary.cpp).
 pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    const ab_raw = deviceBoxFromArr("divmod", a) orelse return -1;
-    const bb_raw = deviceBoxFromArr("divmod", b) orelse return -1;
+    const ab_raw = deviceBoxFromArr("divmod", a) orelse return failDeviceBox("mlx_divmod", a);
+    const bb_raw = deviceBoxFromArr("divmod", b) orelse return failDeviceBox("mlx_divmod", b);
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failErr("[divmod] an array handle is empty");
     const dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
-    const ab = castBox(ab_raw, dt) catch |e| return failErr(@errorName(e));
+    const ab = castBox(ab_raw, dt) catch |e| return failOpErr("mlx_divmod", e, &.{ a, b });
     defer ab.release();
-    const bb = castBox(bb_raw, dt) catch |e| return failErr(@errorName(e));
+    const bb = castBox(bb_raw, dt) catch |e| return failOpErr("mlx_divmod", e, &.{ a, b });
     defer bb.release();
     const bs = broadcastShapes(&.{ ab.meta().shapeSlice(), bb.meta().shapeSlice() }) orelse
         return failErr("[broadcast_shapes] Shapes cannot be broadcast.");
@@ -21946,10 +22222,10 @@ pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, _: mlx_str
 
     var outs: [2]*ArrayBox = undefined;
     if (std.mem.indexOfScalar(i32, shape, 0) != null) {
-        outs[0] = allocOutputBox(shape, dt) catch |e| return failErr(@errorName(e));
+        outs[0] = allocOutputBox(shape, dt) catch |e| return failOpErr("mlx_divmod", e, &.{ a, b });
         outs[1] = allocOutputBox(shape, dt) catch |e| {
             outs[0].release();
-            return failErr(@errorName(e));
+            return failOpErr("mlx_divmod", e, &.{ a, b });
         };
     } else {
         const d = stock_binary_two.decideDivMod(
@@ -21966,8 +22242,8 @@ pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, _: mlx_str
         };
         outs = encodeOpAllocN(2, &.{ ab, bb }, .{ spec, spec }, Runner.run, .{
             d,
-            ab.gpuTensor() catch |e| return failErr(@errorName(e)),
-            bb.gpuTensor() catch |e| return failErr(@errorName(e)),
+            ab.gpuTensor() catch |e| return failOpErr("mlx_divmod", e, &.{ a, b }),
+            bb.gpuTensor() catch |e| return failOpErr("mlx_divmod", e, &.{ a, b }),
         }) catch |e| return failStockKernel(d.name.sliceZ(), e);
     }
     defer for (outs) |o| o.release();
@@ -21981,8 +22257,8 @@ pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, _: mlx_str
 /// Stock's `fast::cross_entropy` (mlx/fast.cpp:190-241) and `CrossEntropy::eval_gpu`
 /// (mlx/backend/metal/cross_entropy.cpp:46-86).
 pub fn mlx_fast_cross_entropy(res: *mlx_array, logits: mlx_array, targets: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    const lb = deviceBoxFromArr("cross_entropy", logits) orelse return -1;
-    const tb = deviceBoxFromArr("cross_entropy", targets) orelse return -1;
+    const lb = deviceBoxFromArr("cross_entropy", logits) orelse return failDeviceBox("mlx_fast_cross_entropy", logits);
+    const tb = deviceBoxFromArr("cross_entropy", targets) orelse return failDeviceBox("mlx_fast_cross_entropy", targets);
     if (lb.storage == .empty or tb.storage == .empty) return failErr("[cross_entropy] an array handle is empty");
     if (lb.meta().ndim < 1) return failErr("[cross_entropy] logits must have at least 1 dimension but got input with 0 dimensions.");
     const rows = lb.meta().shapeSlice()[0 .. lb.meta().ndim - 1];
@@ -21991,11 +22267,11 @@ pub fn mlx_fast_cross_entropy(res: *mlx_array, logits: mlx_array, targets: mlx_a
     if (isFloatDType(tb.meta().dtype) or tb.meta().dtype == .bool_) return failErr("[cross_entropy] targets must be integer class indices.");
     if (lb.meta().elemCount() == 0) return failErr("[cross_entropy] Received empty array.");
 
-    const in = ensureContiguousBox(lb) catch |e| return failErr(@errorName(e));
+    const in = ensureContiguousBox(lb) catch |e| return failOpErr("mlx_fast_cross_entropy", e, &.{ logits, targets });
     defer in.release();
-    const t_cast = castBox(tb, .int32) catch |e| return failErr(@errorName(e));
+    const t_cast = castBox(tb, .int32) catch |e| return failOpErr("mlx_fast_cross_entropy", e, &.{ logits, targets });
     defer t_cast.release();
-    const t = ensureContiguousBox(t_cast) catch |e| return failErr(@errorName(e));
+    const t = ensureContiguousBox(t_cast) catch |e| return failOpErr("mlx_fast_cross_entropy", e, &.{ logits, targets });
     defer t.release();
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, tt: ext.Tensor) ext.Error!void {
@@ -22003,8 +22279,8 @@ pub fn mlx_fast_cross_entropy(res: *mlx_array, logits: mlx_array, targets: mlx_a
         }
     };
     const out = encodeOpAlloc1(&.{ in, t }, .{ .dims = rows, .dt = .float32 }, Runner.run, .{
-        in.gpuTensor() catch |e| return failErr(@errorName(e)),
-        t.gpuTensor() catch |e| return failErr(@errorName(e)),
+        in.gpuTensor() catch |e| return failOpErr("mlx_fast_cross_entropy", e, &.{ logits, targets }),
+        t.gpuTensor() catch |e| return failOpErr("mlx_fast_cross_entropy", e, &.{ logits, targets }),
     }) catch |e| return failStockKernel(stock_cross_entropy.kernelName(in.meta().dtype).sliceZ(), e);
     assignResult(res, out);
     return 0;
@@ -22224,27 +22500,27 @@ pub fn mlx_fast_metal_kernel_config_free(c: mlx_fast_metal_kernel_config) callco
 }
 
 pub fn mlx_fast_metal_kernel_config_set_grid(c: mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    if (x <= 0 or y <= 0 or z <= 0) return -1;
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_set_grid", "null handle", &.{})));
+    if (x <= 0 or y <= 0 or z <= 0) return failOp("mlx_fast_metal_kernel_config_set_grid", "invalid argument", &.{});
     cfg.grid = .{ @intCast(x), @intCast(y), @intCast(z) };
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_set_thread_group(c: mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    if (x <= 0 or y <= 0 or z <= 0) return -1;
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_set_thread_group", "null handle", &.{})));
+    if (x <= 0 or y <= 0 or z <= 0) return failOp("mlx_fast_metal_kernel_config_set_thread_group", "invalid argument", &.{});
     cfg.tg = .{ @intCast(x), @intCast(y), @intCast(z) };
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_set_init_value(c: mlx_fast_metal_kernel_config, val: f32) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_set_init_value", "null handle", &.{})));
     cfg.init_value = val;
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_set_verbose(c: mlx_fast_metal_kernel_config, verbose: bool) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_set_verbose", "null handle", &.{})));
     cfg.verbose = verbose;
     return 0;
 }
@@ -22255,51 +22531,51 @@ pub fn mlx_fast_metal_kernel_config_add_output_arg(
     dim: usize,
     dtype: mlx_dtype,
 ) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    if (dim > ext.types.MAX_DIMS) return -1;
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_add_output_arg", "null handle", &.{})));
+    if (dim > ext.types.MAX_DIMS) return failOp("mlx_fast_metal_kernel_config_add_output_arg", "ndim exceeds MAX_DIMS", &.{});
     var spec: OutSpec = .{
         .ndim = @intCast(dim),
-        .dtype = toQsDType(dtype) catch return -1,
+        .dtype = toQsDType(dtype) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_output_arg", err_val, &.{}),
     };
     if (dim > 0) {
-        const sp = shape orelse return -1;
+        const sp = shape orelse return failOp("mlx_fast_metal_kernel_config_add_output_arg", "null shape pointer", &.{});
         for (0..dim) |i| spec.shape[i] = @intCast(sp[i]);
     }
-    cfg.outputs.append(std.heap.c_allocator, spec) catch return -1;
+    cfg.outputs.append(std.heap.c_allocator, spec) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_output_arg", err_val, &.{});
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_add_template_arg_int(c: mlx_fast_metal_kernel_config, name: [*:0]const u8, val: c_int) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch return -1;
-    cfg.template_names.append(std.heap.c_allocator, nm) catch {
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_add_template_arg_int", "null handle", &.{})));
+    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_int", err_val, &.{});
+    cfg.template_names.append(std.heap.c_allocator, nm) catch |err_val| {
         std.heap.c_allocator.free(nm);
-        return -1;
+        return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_int", err_val, &.{});
     };
-    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .int = @intCast(val) } }) catch return -1;
+    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .int = @intCast(val) } }) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_int", err_val, &.{});
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_add_template_arg_bool(c: mlx_fast_metal_kernel_config, name: [*:0]const u8, val: bool) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch return -1;
-    cfg.template_names.append(std.heap.c_allocator, nm) catch {
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_add_template_arg_bool", "null handle", &.{})));
+    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_bool", err_val, &.{});
+    cfg.template_names.append(std.heap.c_allocator, nm) catch |err_val| {
         std.heap.c_allocator.free(nm);
-        return -1;
+        return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_bool", err_val, &.{});
     };
-    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .bool_ = val } }) catch return -1;
+    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .bool_ = val } }) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_bool", err_val, &.{});
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(c: mlx_fast_metal_kernel_config, name: [*:0]const u8, dt: mlx_dtype) callconv(.c) c_int {
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    const qdt = toQsDType(dt) catch return -1;
-    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch return -1;
-    cfg.template_names.append(std.heap.c_allocator, nm) catch {
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_add_template_arg_dtype", "null handle", &.{})));
+    const qdt = toQsDType(dt) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
+    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
+    cfg.template_names.append(std.heap.c_allocator, nm) catch |err_val| {
         std.heap.c_allocator.free(nm);
-        return -1;
+        return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
     };
-    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .dtype = qdt } }) catch return -1;
+    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .dtype = qdt } }) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
     return 0;
 }
 
@@ -22311,9 +22587,9 @@ pub fn mlx_fast_metal_kernel_apply(
     s: mlx_stream,
 ) callconv(.c) c_int {
     _ = s;
-    const kb: *KernelBox = @ptrCast(@alignCast(k.ctx orelse return -1));
-    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    const iv: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return -1));
+    const kb: *KernelBox = @ptrCast(@alignCast(k.ctx orelse return failOp("mlx_fast_metal_kernel_apply", "null handle", &.{})));
+    const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_apply", "null handle", &.{})));
+    const iv: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return failOp("mlx_fast_metal_kernel_apply", "null handle", &.{})));
 
     var orig_boxes: [ext.types.MAX_METAL_BUFFERS]*ArrayBox = undefined;
     var in_tensors: [ext.types.MAX_METAL_BUFFERS]ext.Tensor = undefined;
@@ -22322,16 +22598,16 @@ pub fn mlx_fast_metal_kernel_apply(
     var out_specs: [16]OutputSpec = undefined;
     var out_boxes: [16]*ArrayBox = undefined;
     if (iv.items.items.len != kb.input_names.len or cfg.outputs.items.len != kb.output_names.len or
-        iv.items.items.len > in_tensors.len or cfg.outputs.items.len > out_specs.len) return -1;
+        iv.items.items.len > in_tensors.len or cfg.outputs.items.len > out_specs.len) return failOp("mlx_fast_metal_kernel_apply", "shape mismatch", &.{});
 
     const n_orig = iv.items.items.len;
     for (iv.items.items, 0..) |a, i| {
-        const b = deviceBoxFromArr("fast_metal_kernel_apply", a) orelse return -1;
-        if (b.storage == .empty) return -1;
+        const b = deviceBoxFromArr("fast_metal_kernel_apply", a) orelse return failDeviceBox("mlx_fast_metal_kernel_apply", a);
+        if (b.storage == .empty) return failOp("mlx_fast_metal_kernel_apply", "empty array", &.{});
         orig_boxes[i] = b;
     }
 
-    const ac_ck = activeContext() catch return -1;
+    const ac_ck = activeContext() catch |err_val| return failOpErr("mlx_fast_metal_kernel_apply", err_val, &.{});
     defer ac_ck.release();
     const pso_ctx = ac_ck.ctx;
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);
@@ -22342,10 +22618,7 @@ pub fn mlx_fast_metal_kernel_apply(
     // Validate original inputs ONCE before any `copyBoxContiguous` copy or output allocation (#813, #875).
     // Refuses declared writes to `.managed_payload`, `.tiny_const`, inline-only inputs, and
     // (under `QUICKSILVER_STRICT_COW=1`) shared CPU-owned inputs.
-    validateCustomWriteInputs(orig_boxes[0..n_orig], write_inputs, true, pso_ctx.dev.env.strict_cow) catch |e| {
-        recordError(@errorName(e));
-        return -1;
-    };
+    validateCustomWriteInputs(orig_boxes[0..n_orig], write_inputs, true, pso_ctx.dev.env.strict_cow) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
 
     var n_in: usize = 0;
     defer for (in_boxes[0..n_in], is_temp_copy[0..n_in]) |ib, owned| {
@@ -22354,10 +22627,7 @@ pub fn mlx_fast_metal_kernel_apply(
     for (orig_boxes[0..n_orig], 0..) |b, i| {
         // Match MLX semantics: `ensure_row_contiguous` materializes non-contiguous inputs!
         if (kb.ensure_row_contiguous and !b.meta().isRowContiguous()) {
-            in_boxes[i] = copyBoxContiguous(b) catch |e| {
-                recordError(@errorName(e));
-                return -1;
-            };
+            in_boxes[i] = copyBoxContiguous(b) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
             is_temp_copy[i] = true;
         } else {
             // Borrow directly from `iv.items` (which already retains `b` for the call duration).
@@ -22365,20 +22635,14 @@ pub fn mlx_fast_metal_kernel_apply(
             is_temp_copy[i] = false;
         }
         n_in = i + 1;
-        in_tensors[i] = in_boxes[i].gpuTensor() catch |e| {
-            recordError(@errorName(e));
-            return -1;
-        };
+        in_tensors[i] = in_boxes[i].gpuTensor() catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
     }
 
     const n_alloc = cfg.outputs.items.len;
     var dummy_out_tensors: [16]ext.Tensor = undefined;
     for (cfg.outputs.items, 0..) |*spec, i| {
         out_specs[i] = .{ .dims = spec.shape[0..spec.ndim], .dt = spec.dtype };
-        dummy_out_tensors[i] = ext.Tensor.initContiguous(null, 0, null, spec.shape[0..spec.ndim], spec.dtype) catch |e| {
-            recordError(@errorName(e));
-            return -1;
-        };
+        dummy_out_tensors[i] = ext.Tensor.initContiguous(null, 0, null, spec.shape[0..spec.ndim], spec.dtype) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
     }
 
     var in_name_slices: [ext.types.MAX_METAL_BUFFERS][]const u8 = undefined;
@@ -22457,10 +22721,7 @@ pub fn mlx_fast_metal_kernel_apply(
             in_tensors[0..n_in],
             dummy_out_tensors[0..n_alloc],
             cfg.templates.items,
-        ) catch |e| {
-            recordError(@errorName(e));
-            return -1;
-        };
+        ) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
         defer gen.deinit(std.heap.c_allocator);
         const compiled = ext.custom_kernel.compileGenerated(pso_ctx.dev, &pso_ctx.pipelines, &gen, desc.math_mode) catch |e| {
             var err_buf: [512]u8 = undefined;
@@ -22488,10 +22749,7 @@ pub fn mlx_fast_metal_kernel_apply(
         pso,
         in_tensors[0..n_in],
         kb.shape_infos[0..n_in],
-    ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
-    };
+    ) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
 
     const Runner = struct {
         fn run(
@@ -22542,16 +22800,13 @@ pub fn mlx_fast_metal_kernel_apply(
             cfg.tg,
             cfg.init_value,
         },
-    ) catch |e| {
-        recordError(@errorName(e));
-        return -1;
-    };
+    ) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
 
     var out_arrs: [16]mlx_array = undefined;
     for (out_boxes[0..n_alloc], 0..) |ob, i| out_arrs[i] = arrFromBox(ob);
     const out_vec = mlx_vector_array_new_data(&out_arrs, n_alloc);
     for (out_boxes[0..n_alloc]) |ob| ob.release();
-    if (out_vec.ctx == null) return -1;
+    if (out_vec.ctx == null) return failOp("mlx_fast_metal_kernel_apply", "allocation failed", &.{});
     if (res.ctx != null) _ = mlx_vector_array_free(res.*);
     res.* = out_vec;
     return 0;
@@ -22575,7 +22830,7 @@ pub fn mlx_dtype_size(dtype: mlx_dtype) callconv(.c) usize {
 }
 
 fn replaceArray(dst: *mlx_array, owned: mlx_array) c_int {
-    if (owned.ctx == null) return -1;
+    if (owned.ctx == null) return failOp("mlx_array_set", "allocation failed", &.{owned});
     _ = mlx_array_free(dst.*);
     dst.* = owned;
     return 0;
@@ -22594,13 +22849,13 @@ pub fn mlx_array_data_int16(arr: mlx_array) callconv(.c) ?[*]const i16 {
 }
 
 fn scalarBits(comptime op_name: []const u8, comptime T: type, res: *T, arr: mlx_array, dtype: mlx_dtype) c_int {
-    const box = logicalBoxFromArr(op_name, arr) orelse return -1;
-    if (box.isEmpty() or box.meta().elemCount() != 1) return -1;
+    const box = logicalBoxFromArr(op_name, arr) orelse return failOp(op_name, "null array handle", &.{arr});
+    if (box.isEmpty() or box.meta().elemCount() != 1) return failOp(op_name, "empty array", &.{arr});
     const is_f64 = box.meta().dtype == .float64;
-    if (!is_f64 and box.meta().dtype != dtype) return -1;
-    if (is_f64 and @sizeOf(T) > 8) return -1;
-    box.ensureHostReadable() catch return -1;
-    const bytes = box.hostPtrAfterEnsure() orelse return -1;
+    if (!is_f64 and box.meta().dtype != dtype) return failOp(op_name, "unsupported dtype", &.{arr});
+    if (is_f64 and @sizeOf(T) > 8) return failOp(op_name, "invalid argument", &.{arr});
+    box.ensureHostReadable() catch |err_val| return failOpErr(op_name, err_val, &.{arr});
+    const bytes = box.hostPtrAfterEnsure() orelse return failOp(op_name, "no host pointer", &.{arr});
     @memcpy(std.mem.asBytes(res), bytes[0..@sizeOf(T)]);
     return 0;
 }
@@ -22615,14 +22870,14 @@ pub fn mlx_device_set(dst: *mlx_device, src: mlx_device) callconv(.c) c_int {
 }
 
 pub fn mlx_device_get_index(index: *c_int, device: mlx_device) callconv(.c) c_int {
-    if (device.ctx == null) return -1;
+    if (device.ctx == null) return failOp("mlx_device_get_index", "allocation failed", &.{});
     index.* = 0;
     return 0;
 }
 
 pub fn mlx_device_count(count: *c_int, dtype: mlx_device_type) callconv(.c) c_int {
     var available: bool = false;
-    if (mlx_device_is_available(&available, mlx_device_new_type(dtype, 0)) != 0) return -1;
+    if (mlx_device_is_available(&available, mlx_device_new_type(dtype, 0)) != 0) return failOpInner("mlx_device_count", &.{});
     count.* = @intFromBool(available);
     return 0;
 }
@@ -22691,7 +22946,7 @@ pub fn mlx_fast_metal_kernel_config_free_c(config: mlx_fast_metal_kernel_config)
 
 // Metal inference compatibility operations.
 pub fn mlx_get_default_stream(out: *mlx_stream, device: mlx_device) callconv(.c) c_int {
-    if (device.ctx == null) return -1;
+    if (device.ctx == null) return failOp("mlx_get_default_stream", "allocation failed", &.{});
     if (device.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_device_token))) {
         out.* = mlx_default_cpu_stream_new();
     } else {
@@ -22764,23 +23019,22 @@ pub fn mlx_metal_stop_capture() callconv(.c) c_int {
     return 0;
 }
 
-fn optionalDeviceBox(comptime op_name: []const u8, a: mlx_array) ext.Error!?*ArrayBox {
+fn optionalDeviceBox(comptime _: []const u8, a: mlx_array) ext.Error!?*ArrayBox {
     const b = rawBoxFromArr(a) orelse return null;
     _ = toQsDType(b.logical_dtype) catch {
-        recordUnsupportedDTypeError(op_name, b.logical_dtype);
-        return ext.Error.InvalidDType;
+        return ext.Error.UnsupportedDType;
     };
     return if (b.storage == .empty) null else b;
 }
 
 pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bias: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int {
-    const x_raw = (optionalDeviceBox("layer_norm", a) catch return -1) orelse return -1;
+    const x_raw = (optionalDeviceBox("layer_norm", a) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias })) orelse return failOp("mlx_fast_layer_norm", "invalid argument", &.{ a, weight, bias });
     // Stock MLX fast.cpp:299-344: x rank >= 1; optional weight/bias 1-D with size x.shape[-1];
     // out_type = has_weight ? (has_bias ? promote(x, w, b) : promote(x, w)) : x.dtype; must be floating.
     if (x_raw.meta().ndim == 0) return failErr("mlx_fast_layer_norm: x must have at least 1 dimension");
     const last_dim = x_raw.meta().shape[x_raw.meta().ndim - 1];
-    const w_raw = optionalDeviceBox("layer_norm", weight) catch return -1;
-    const b_raw = optionalDeviceBox("layer_norm", bias) catch return -1;
+    const w_raw = optionalDeviceBox("layer_norm", weight) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias });
+    const b_raw = optionalDeviceBox("layer_norm", bias) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias });
     var dt = x_raw.meta().dtype;
     if (w_raw) |w| {
         if (w.meta().ndim != 1 or w.meta().shape[0] != last_dim) {
@@ -22798,18 +23052,18 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
     if (x_raw.meta().elemCount() == 0) return mlx_astype(out, a, fromQsDType(dt), s);
     const axis_size: u32 = std.math.cast(u32, last_dim) orelse return failErr("mlx_fast_layer_norm: axis_size exceeds u32");
 
-    const xc = castBox(x_raw, dt) catch return -1;
+    const xc = castBox(x_raw, dt) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias });
     defer xc.release();
-    const xb = denseLastAxisBox(xc, true) catch return -1;
+    const xb = denseLastAxisBox(xc, true) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias });
     defer xb.release();
-    const wp: ?PreparedNormParam = if (w_raw) |w| (prepareStockNormParam(w, dt) catch return -1) else null;
+    const wp: ?PreparedNormParam = if (w_raw) |w| (prepareStockNormParam(w, dt) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias })) else null;
     defer if (wp) |p| p.box.release();
-    const bp: ?PreparedNormParam = if (b_raw) |b| (prepareStockNormParam(b, dt) catch return -1) else null;
+    const bp: ?PreparedNormParam = if (b_raw) |b| (prepareStockNormParam(b, dt) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias })) else null;
     defer if (bp) |p| p.box.release();
 
-    const xt = xb.gpuTensor() catch return -1;
-    const wt: ?ext.Tensor = if (wp) |p| (p.box.gpuTensor() catch return -1) else null;
-    const bt: ?ext.Tensor = if (bp) |p| (p.box.gpuTensor() catch return -1) else null;
+    const xt = xb.gpuTensor() catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias });
+    const wt: ?ext.Tensor = if (wp) |p| (p.box.gpuTensor() catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias })) else null;
+    const bt: ?ext.Tensor = if (bp) |p| (p.box.gpuTensor() catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias })) else null;
     const w_stride: u32 = if (wp) |p| p.stride else 0;
     const b_stride: u32 = if (bp) |p| p.stride else 0;
     const n_rows: usize = xb.layout().data_size / @as(usize, axis_size);
@@ -22877,7 +23131,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
         .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() },
         Runner.run,
         .{ xt, wt, bt, dt, eps, axis_size, w_stride, b_stride, n_rows },
-    ) catch return -1;
+    ) catch |err_val| return failOpErr("mlx_fast_layer_norm", err_val, &.{ a, weight, bias });
     assignResult(out, res_box);
     return 0;
 }
@@ -22890,25 +23144,25 @@ pub fn mlx_softmax(out: *mlx_array, a: mlx_array, precise: bool, s: mlx_stream) 
 }
 
 pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n: usize, precise: bool, s: mlx_stream) callconv(.c) c_int {
-    const src_raw = deviceBoxFromArr("softmax", a) orelse return -1;
-    if (src_raw.storage == .empty) return -1;
+    const src_raw = deviceBoxFromArr("softmax", a) orelse return failDeviceBox("mlx_softmax_axes", a);
+    if (src_raw.storage == .empty) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
     if (src_raw.meta().elemCount() == 0) return mlx_array_set(out, a);
     const shape = src_raw.meta().shapeSlice();
     if (shape.len == 0 and n > 0) {
         return failErr("[softmax] Received non-empty axes for array with 0 dimensions.");
     }
-    if (n > shape.len) return -1;
+    if (n > shape.len) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
 
     // Match Stock MLX 0.33.0 (`mlx/ops.cpp:softmax`): dispatch the verbatim Metal Softmax kernel
     // iff `axes` is non-empty, ends at the last dim (`nd - 1` or `-1`), and any preceding axes in
     // `axes` are contiguous with unit extent (`shape[axes[i]] == 1`).
     var reduce_last_dim = false;
     if (n > 0) {
-        const list = axes orelse return -1;
+        const list = axes orelse return failOp("mlx_softmax_axes", "invalid argument", &.{a});
         var seen: [ext.types.MAX_DIMS]bool = @splat(false);
         for (list[0..n]) |axis| {
-            const d = normAxis(axis, shape.len) orelse return -1;
-            if (seen[d]) return -1;
+            const d = normAxis(axis, shape.len) orelse return failOp("mlx_softmax_axes", "invalid argument", &.{a});
+            if (seen[d]) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
             seen[d] = true;
         }
         reduce_last_dim = (list[n - 1] == @as(c_int, @intCast(shape.len - 1)) or list[n - 1] == -1);
@@ -22933,9 +23187,9 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
     var work = mlx_array_new();
     defer _ = mlx_array_free(work);
     if (upcast) {
-        if (mlx_astype(&work, a, .float32, s) != 0) return -1;
+        if (mlx_astype(&work, a, .float32, s) != 0) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
     } else {
-        if (mlx_array_set(&work, a) != 0) return -1;
+        if (mlx_array_set(&work, a) != 0) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
     }
     var parts: [5]mlx_array = @splat(.{});
     defer for (parts) |part| {
@@ -22945,7 +23199,7 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
         mlx_subtract(&parts[1], work, parts[0], s) != 0 or
         mlx_exp(&parts[2], parts[1], s) != 0 or
         mlx_sum_axes(&parts[3], parts[2], axes, n, true, s) != 0 or
-        mlx_divide(&parts[4], parts[2], parts[3], s) != 0) return -1;
+        mlx_divide(&parts[4], parts[2], parts[3], s) != 0) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
     if (mlx_array_dtype(parts[4]) != orig_mlx_dt) return mlx_astype(out, parts[4], orig_mlx_dt, s);
     return mlx_array_set(out, parts[4]);
 }
@@ -22989,28 +23243,28 @@ fn denseAs(a: *ArrayBox, dt: ext.DType) ext.Error!*ArrayBox {
 }
 
 fn finishFloat(out: *mlx_array, value: *ArrayBox, dt: ext.DType) c_int {
-    const cast = castBox(value, dt) catch return -1;
+    const cast = castBox(value, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{arrFromBox(value)});
     assignResult(out, cast);
     return 0;
 }
 
 pub fn mlx_to_fp8(out: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    const x = (optionalDeviceBox("to_fp8", a) catch return -1) orelse return -1;
-    if (!isFloatDType(x.meta().dtype)) return -1;
-    const src = denseAs(x, .float32) catch return -1;
+    const x = (optionalDeviceBox("to_fp8", a) catch return failDeviceBox("mlx_to_fp8", a)) orelse return failOp("mlx_to_fp8", "missing required array", &.{a});
+    if (!isFloatDType(x.meta().dtype)) return failOp("mlx_to_fp8", "unsupported dtype", &.{a});
+    const src = denseAs(x, .float32) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
     defer src.release();
-    const outs = dispatchInferenceAlloc(1, "qs_encode_fp8", &.{src}, .{.{ .dims = src.meta().shapeSlice(), .dt = .uint8 }}, @splat(0), src.meta().elemCount()) catch return -1;
+    const outs = dispatchInferenceAlloc(1, "qs_encode_fp8", &.{src}, .{.{ .dims = src.meta().shapeSlice(), .dt = .uint8 }}, @splat(0), src.meta().elemCount()) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
     assignResult(out, outs[0]);
     return 0;
 }
 
 pub fn mlx_from_fp8(out: *mlx_array, a: mlx_array, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
-    const x = (optionalDeviceBox("from_fp8", a) catch return -1) orelse return -1;
-    const dt = toQsDType(dtype) catch return -1;
-    if (!isFloatDType(dt) or x.meta().dtype != .uint8) return -1;
-    const src = ensureContiguousBox(x) catch return -1;
+    const x = (optionalDeviceBox("from_fp8", a) catch return failDeviceBox("mlx_from_fp8", a)) orelse return failOp("mlx_from_fp8", "missing required array", &.{a});
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
+    if (!isFloatDType(dt) or x.meta().dtype != .uint8) return failOp("mlx_from_fp8", "unsupported dtype", &.{a});
+    const src = ensureContiguousBox(x) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
     defer src.release();
-    const outs = dispatchInferenceAlloc(1, "qs_decode_fp8", &.{src}, .{.{ .dims = src.meta().shapeSlice(), .dt = .float32 }}, @splat(0), src.meta().elemCount()) catch return -1;
+    const outs = dispatchInferenceAlloc(1, "qs_decode_fp8", &.{src}, .{.{ .dims = src.meta().shapeSlice(), .dt = .float32 }}, @splat(0), src.meta().elemCount()) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
     defer outs[0].release();
     return finishFloat(out, outs[0], dt);
 }
@@ -23046,27 +23300,27 @@ fn runGatedDeltaFallbackMlx(
     defer _ = mlx_array_free(k_work);
     if (hv != hk) {
         const rep = @divExact(hv, hk);
-        if (mlx_repeat_axis(&q_work, arrFromBox(q_in), rep, 2, s) != 0) return -1;
-        if (mlx_repeat_axis(&k_work, arrFromBox(k_in), rep, 2, s) != 0) return -1;
+        if (mlx_repeat_axis(&q_work, arrFromBox(q_in), rep, 2, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (mlx_repeat_axis(&k_work, arrFromBox(k_in), rep, 2, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
     } else {
-        if (mlx_array_set(&q_work, arrFromBox(q_in)) != 0) return -1;
-        if (mlx_array_set(&k_work, arrFromBox(k_in)) != 0) return -1;
+        if (mlx_array_set(&q_work, arrFromBox(q_in)) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (mlx_array_set(&k_work, arrFromBox(k_in)) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
     }
 
     var state = mlx_array_new();
     defer _ = mlx_array_free(state);
-    if (mlx_array_set(&state, arrFromBox(h0_in)) != 0) return -1;
+    if (mlx_array_set(&state, arrFromBox(h0_in)) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
     const zero = mlx_array_new_float(0.0);
     defer _ = mlx_array_free(zero);
 
     const outputs_vec = mlx_vector_array_new();
-    if (outputs_vec.ctx == null) return -1;
+    if (outputs_vec.ctx == null) return failOp("runGatedDeltaFallbackMlx", "invalid argument", &.{});
     defer _ = mlx_vector_array_free(outputs_vec);
 
     const sliceTimeStep = struct {
         fn getT(dst: *mlx_array, src: mlx_array, t_idx: c_int, stream: mlx_stream) c_int {
-            const box = deviceBoxFromArr("gd_fb_t", src) orelse return -1;
+            const box = deviceBoxFromArr("gd_fb_t", src) orelse return failDeviceBox("runGatedDeltaFallbackMlx", src);
             const sh = box.meta().shapeSlice();
             var start: [ext.types.MAX_DIMS]c_int = @splat(0);
             var stop: [ext.types.MAX_DIMS]c_int = @splat(0);
@@ -23076,7 +23330,7 @@ fn runGatedDeltaFallbackMlx(
             stop[1] = t_idx + 1;
             var sl = mlx_array_new();
             defer _ = mlx_array_free(sl);
-            if (mlx_slice(&sl, src, &start, sh.len, &stop, sh.len, &ones, sh.len, stream) != 0) return -1;
+            if (mlx_slice(&sl, src, &start, sh.len, &stop, sh.len, &ones, sh.len, stream) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
             return mlx_squeeze_axis(dst, sl, 1, stream);
         }
     }.getT;
@@ -23096,13 +23350,13 @@ fn runGatedDeltaFallbackMlx(
         defer _ = mlx_array_free(beta_t);
         defer _ = mlx_array_free(mask_t);
 
-        if (sliceTimeStep(&q_t, q_work, t_idx, s) != 0) return -1;
-        if (sliceTimeStep(&k_t, k_work, t_idx, s) != 0) return -1;
-        if (sliceTimeStep(&v_t, arrFromBox(v_in), t_idx, s) != 0) return -1;
-        if (sliceTimeStep(&g_t, arrFromBox(g_in), t_idx, s) != 0) return -1;
-        if (sliceTimeStep(&beta_t, arrFromBox(beta_in), t_idx, s) != 0) return -1;
+        if (sliceTimeStep(&q_t, q_work, t_idx, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (sliceTimeStep(&k_t, k_work, t_idx, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (sliceTimeStep(&v_t, arrFromBox(v_in), t_idx, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (sliceTimeStep(&g_t, arrFromBox(g_in), t_idx, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (sliceTimeStep(&beta_t, arrFromBox(beta_in), t_idx, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         if (mask_in) |mb| {
-            if (sliceTimeStep(&mask_t, arrFromBox(mb), t_idx, s) != 0) return -1;
+            if (sliceTimeStep(&mask_t, arrFromBox(mb), t_idx, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         }
 
         // decay: [B,H,1,1] if scalar g else [B,H,1,Dk]
@@ -23111,51 +23365,51 @@ fn runGatedDeltaFallbackMlx(
         if (g_in.meta().ndim == 3) {
             var d1 = mlx_array_new();
             defer _ = mlx_array_free(d1);
-            if (mlx_expand_dims(&d1, g_t, -1, s) != 0) return -1;
-            if (mlx_expand_dims(&decay, d1, -1, s) != 0) return -1;
+            if (mlx_expand_dims(&d1, g_t, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+            if (mlx_expand_dims(&decay, d1, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         } else {
-            if (mlx_expand_dims(&decay, g_t, -2, s) != 0) return -1;
+            if (mlx_expand_dims(&decay, g_t, -2, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         }
 
         var state_next = mlx_array_new();
         defer _ = mlx_array_free(state_next);
-        if (mlx_multiply(&state_next, state, decay, s) != 0) return -1;
+        if (mlx_multiply(&state_next, state, decay, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var k_exp = mlx_array_new();
         defer _ = mlx_array_free(k_exp);
-        if (mlx_expand_dims(&k_exp, k_t, -2, s) != 0) return -1;
+        if (mlx_expand_dims(&k_exp, k_t, -2, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var sk_prod = mlx_array_new();
         defer _ = mlx_array_free(sk_prod);
-        if (mlx_multiply(&sk_prod, state_next, k_exp, s) != 0) return -1;
+        if (mlx_multiply(&sk_prod, state_next, k_exp, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var kv = mlx_array_new();
         defer _ = mlx_array_free(kv);
-        if (mlx_sum_axis(&kv, sk_prod, -1, false, s) != 0) return -1;
+        if (mlx_sum_axis(&kv, sk_prod, -1, false, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var delta0 = mlx_array_new();
         defer _ = mlx_array_free(delta0);
-        if (mlx_subtract(&delta0, v_t, kv, s) != 0) return -1;
+        if (mlx_subtract(&delta0, v_t, kv, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var beta_exp = mlx_array_new();
         defer _ = mlx_array_free(beta_exp);
-        if (mlx_expand_dims(&beta_exp, beta_t, -1, s) != 0) return -1;
+        if (mlx_expand_dims(&beta_exp, beta_t, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var delta = mlx_array_new();
         defer _ = mlx_array_free(delta);
-        if (mlx_multiply(&delta, delta0, beta_exp, s) != 0) return -1;
+        if (mlx_multiply(&delta, delta0, beta_exp, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var delta_exp = mlx_array_new();
         defer _ = mlx_array_free(delta_exp);
-        if (mlx_expand_dims(&delta_exp, delta, -1, s) != 0) return -1;
+        if (mlx_expand_dims(&delta_exp, delta, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var upd = mlx_array_new();
         defer _ = mlx_array_free(upd);
-        if (mlx_multiply(&upd, delta_exp, k_exp, s) != 0) return -1;
+        if (mlx_multiply(&upd, delta_exp, k_exp, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var state_upd = mlx_array_new();
         defer _ = mlx_array_free(state_upd);
-        if (mlx_add(&state_upd, state_next, upd, s) != 0) return -1;
+        if (mlx_add(&state_upd, state_next, upd, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         if (mask_in != null) {
             var m1 = mlx_array_new();
@@ -23164,55 +23418,55 @@ fn runGatedDeltaFallbackMlx(
             defer _ = mlx_array_free(m1);
             defer _ = mlx_array_free(m2);
             defer _ = mlx_array_free(m3);
-            if (mlx_expand_dims(&m1, mask_t, -1, s) != 0) return -1;
-            if (mlx_expand_dims(&m2, m1, -1, s) != 0) return -1;
-            if (mlx_expand_dims(&m3, m2, -1, s) != 0) return -1;
+            if (mlx_expand_dims(&m1, mask_t, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+            if (mlx_expand_dims(&m2, m1, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+            if (mlx_expand_dims(&m3, m2, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
             var state_masked = mlx_array_new();
             defer _ = mlx_array_free(state_masked);
-            if (mlx_where(&state_masked, m3, state_upd, state, s) != 0) return -1;
-            if (mlx_array_set(&state, state_masked) != 0) return -1;
+            if (mlx_where(&state_masked, m3, state_upd, state, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+            if (mlx_array_set(&state, state_masked) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         } else {
-            if (mlx_array_set(&state, state_upd) != 0) return -1;
+            if (mlx_array_set(&state, state_upd) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         }
 
         var q_exp = mlx_array_new();
         defer _ = mlx_array_free(q_exp);
-        if (mlx_expand_dims(&q_exp, q_t, -2, s) != 0) return -1;
+        if (mlx_expand_dims(&q_exp, q_t, -2, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var sq_prod = mlx_array_new();
         defer _ = mlx_array_free(sq_prod);
-        if (mlx_multiply(&sq_prod, state, q_exp, s) != 0) return -1;
+        if (mlx_multiply(&sq_prod, state, q_exp, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         var o_t = mlx_array_new();
         defer _ = mlx_array_free(o_t);
-        if (mlx_sum_axis(&o_t, sq_prod, -1, false, s) != 0) return -1;
+        if (mlx_sum_axis(&o_t, sq_prod, -1, false, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
         if (mask_in != null) {
             var om1 = mlx_array_new();
             var om2 = mlx_array_new();
             defer _ = mlx_array_free(om1);
             defer _ = mlx_array_free(om2);
-            if (mlx_expand_dims(&om1, mask_t, -1, s) != 0) return -1;
-            if (mlx_expand_dims(&om2, om1, -1, s) != 0) return -1;
+            if (mlx_expand_dims(&om1, mask_t, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+            if (mlx_expand_dims(&om2, om1, -1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
             var o_masked = mlx_array_new();
             defer _ = mlx_array_free(o_masked);
-            if (mlx_where(&o_masked, om2, o_t, zero, s) != 0) return -1;
-            if (mlx_array_set(&o_t, o_masked) != 0) return -1;
+            if (mlx_where(&o_masked, om2, o_t, zero, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+            if (mlx_array_set(&o_t, o_masked) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         }
 
         var o_cast = mlx_array_new();
         defer _ = mlx_array_free(o_cast);
-        if (mlx_astype(&o_cast, o_t, out_mlx_dt, s) != 0) return -1;
-        if (mlx_vector_array_append_value(outputs_vec, o_cast) != 0) return -1;
+        if (mlx_astype(&o_cast, o_t, out_mlx_dt, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (mlx_vector_array_append_value(outputs_vec, o_cast) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
     }
 
     var y_out = mlx_array_new();
     defer _ = mlx_array_free(y_out);
-    if (mlx_stack_axis(&y_out, outputs_vec, 1, s) != 0) return -1;
+    if (mlx_stack_axis(&y_out, outputs_vec, 1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
     const pair = [_]mlx_array{ y_out, state };
     const result = mlx_vector_array_new_data(&pair, 2);
-    if (result.ctx == null) return -1;
+    if (result.ctx == null) return failOp("runGatedDeltaFallbackMlx", "invalid argument", &.{});
     _ = mlx_vector_array_free(out.*);
     out.* = result;
     return 0;
@@ -23229,61 +23483,61 @@ pub fn testRunGatedDeltaNonNax(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
 }
 
 fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream, force_non_nax: bool) c_int {
-    const qb = (optionalDeviceBox("gated_delta_update", q) catch return -1) orelse return -1;
-    const kb = (optionalDeviceBox("gated_delta_update", k) catch return -1) orelse return -1;
-    const vb = (optionalDeviceBox("gated_delta_update", v) catch return -1) orelse return -1;
-    const gb = (optionalDeviceBox("gated_delta_update", gates) catch return -1) orelse return -1;
-    const bb = (optionalDeviceBox("gated_delta_update", beta) catch return -1) orelse return -1;
-    const init_box = optionalDeviceBox("gated_delta_update", initial) catch return -1;
-    const mb = optionalDeviceBox("gated_delta_update", mask) catch return -1;
+    const qb = (optionalDeviceBox("gated_delta_update", q) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    const kb = (optionalDeviceBox("gated_delta_update", k) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    const vb = (optionalDeviceBox("gated_delta_update", v) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    const gb = (optionalDeviceBox("gated_delta_update", gates) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    const bb = (optionalDeviceBox("gated_delta_update", beta) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    const init_box = optionalDeviceBox("gated_delta_update", initial) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
+    const mb = optionalDeviceBox("gated_delta_update", mask) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
 
     const qs_dims = qb.meta().shapeSlice();
     const vs = vb.meta().shapeSlice();
     if (qs_dims.len != 4 or vs.len != 4 or !hasDims(kb, qs_dims) or
-        !std.mem.eql(i32, qs_dims[0..2], vs[0..2])) return -1;
+        !std.mem.eql(i32, qs_dims[0..2], vs[0..2])) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
     const B = vs[0];
     const T = vs[1];
     const hk = qs_dims[2];
     const dk = qs_dims[3];
     const hv = vs[2];
     const dv = vs[3];
-    if (B < 0 or T < 0 or hk <= 0 or hv <= 0 or @rem(hv, hk) != 0 or dv <= 0 or dk <= 0) return -1;
+    if (B < 0 or T < 0 or hk <= 0 or hv <= 0 or @rem(hv, hk) != 0 or dv <= 0 or dk <= 0) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
     const state_shape = [_]i32{ B, hv, dv, dk };
-    if (!hasDims(bb, vs[0..3]) or (!hasDims(gb, vs[0..3]) and !hasDims(gb, &.{ B, T, hv, dk }))) return -1;
-    if (init_box) |ib| if (!hasDims(ib, &state_shape)) return -1;
-    if (mb) |m| if (!hasDims(m, vs[0..2])) return -1;
+    if (!hasDims(bb, vs[0..3]) or (!hasDims(gb, vs[0..3]) and !hasDims(gb, &.{ B, T, hv, dk }))) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    if (init_box) |ib| if (!hasDims(ib, &state_shape)) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    if (mb) |m| if (!hasDims(m, vs[0..2])) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
 
     // Dtype promotion (`mlx/fast.cpp:1105-1117`): q/k/v -> out_dtype, g/beta/h0 -> float32, mask -> bool.
     const promoted = dtype_rules.promote(qb.meta().dtype, kb.meta().dtype);
     const out_dt: ext.DType = if (isFloatDType(promoted)) promoted else dtype_rules.promote(promoted, .float32);
-    const fdt = stock_gated_delta.FloatDType.fromDType(out_dt) orelse return -1;
+    const fdt = stock_gated_delta.FloatDType.fromDType(out_dt) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
 
-    const q_typed = castBox(qb, out_dt) catch return -1;
+    const q_typed = castBox(qb, out_dt) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
     defer q_typed.release();
-    const k_typed = castBox(kb, out_dt) catch return -1;
+    const k_typed = castBox(kb, out_dt) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
     defer k_typed.release();
-    const v_typed = castBox(vb, out_dt) catch return -1;
+    const v_typed = castBox(vb, out_dt) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
     defer v_typed.release();
-    const g_typed = castBox(gb, .float32) catch return -1;
+    const g_typed = castBox(gb, .float32) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
     defer g_typed.release();
-    const b_typed = castBox(bb, .float32) catch return -1;
+    const b_typed = castBox(bb, .float32) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
     defer b_typed.release();
 
     const s = if (stream.ctx != null) stream else mlx_default_gpu_stream_new();
     const h0_typed: *ArrayBox = if (init_box) |ib|
-        castBox(ib, .float32) catch return -1
+        castBox(ib, .float32) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })
     else blk_z: {
         var z_arr = mlx_array_new();
         defer _ = mlx_array_free(z_arr);
         const z_dims = [_]c_int{ @intCast(B), @intCast(hv), @intCast(dv), @intCast(dk) };
-        if (mlx_zeros(&z_arr, &z_dims, 4, .float32, s) != 0) return -1;
-        const zb = deviceBoxFromArr("gd_h0_zeros", z_arr) orelse return -1;
+        if (mlx_zeros(&z_arr, &z_dims, 4, .float32, s) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
+        const zb = deviceBoxFromArr("gd_h0_zeros", z_arr) orelse return failDeviceBox("mlxFastGatedDeltaUpdateImpl", z_arr);
         zb.retain();
         break :blk_z zb;
     };
     defer h0_typed.release();
 
-    const m_typed: ?*ArrayBox = if (mb) |m| (castBox(m, .bool_) catch return -1) else null;
+    const m_typed: ?*ArrayBox = if (mb) |m| (castBox(m, .bool_) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) else null;
     defer if (m_typed) |mt| mt.release();
 
     // Empty sequence or batch (`gated_delta_update.cpp:103-112`): y is empty, hf = copy(h0).
@@ -23291,20 +23545,20 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
         var y_empty = mlx_array_new();
         defer _ = mlx_array_free(y_empty);
         const y_dims = [_]c_int{ @intCast(B), @intCast(T), @intCast(hv), @intCast(dv) };
-        if (mlx_zeros(&y_empty, &y_dims, 4, fromQsDType(out_dt), s) != 0) return -1;
+        if (mlx_zeros(&y_empty, &y_dims, 4, fromQsDType(out_dt), s) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
         var hf_arr = mlx_array_new();
         defer _ = mlx_array_free(hf_arr);
         if (B == 0) {
             const st_dims = [_]c_int{ 0, @intCast(hv), @intCast(dv), @intCast(dk) };
-            if (mlx_zeros(&hf_arr, &st_dims, 4, .float32, s) != 0) return -1;
+            if (mlx_zeros(&hf_arr, &st_dims, 4, .float32, s) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
         } else {
-            const hf_copy = ensureContiguousBox(h0_typed) catch return -1;
+            const hf_copy = ensureContiguousBox(h0_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer hf_copy.release();
-            if (mlx_array_set(&hf_arr, arrFromBox(hf_copy)) != 0) return -1;
+            if (mlx_array_set(&hf_arr, arrFromBox(hf_copy)) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
         }
         const pair = [_]mlx_array{ y_empty, hf_arr };
         const result = mlx_vector_array_new_data(&pair, 2);
-        if (result.ctx == null) return -1;
+        if (result.ctx == null) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
         _ = mlx_vector_array_free(out.*);
         out.* = result;
         return 0;
@@ -23331,33 +23585,33 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
         .env_ckpt = 16,
         .env_fallback = false,
         .is_gpu = true,
-    }) catch return -1;
+    }) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
 
     switch (plan) {
         .fallback => return runGatedDeltaFallbackMlx(out, q_typed, k_typed, v_typed, g_typed, b_typed, h0_typed, m_typed, out_dt, s),
         .kernel => |kp| {
-            const q_rc = ensureContiguousBox(q_typed) catch return -1;
+            const q_rc = ensureContiguousBox(q_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer q_rc.release();
-            const k_rc = ensureContiguousBox(k_typed) catch return -1;
+            const k_rc = ensureContiguousBox(k_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer k_rc.release();
-            const v_rc = ensureContiguousBox(v_typed) catch return -1;
+            const v_rc = ensureContiguousBox(v_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer v_rc.release();
-            const h0_rc = ensureContiguousBox(h0_typed) catch return -1;
+            const h0_rc = ensureContiguousBox(h0_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer h0_rc.release();
-            const g_rc = ensureContiguousBox(g_typed) catch return -1;
+            const g_rc = ensureContiguousBox(g_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer g_rc.release();
-            const b_rc = ensureContiguousBox(b_typed) catch return -1;
+            const b_rc = ensureContiguousBox(b_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer b_rc.release();
-            const m_rc: ?*ArrayBox = if (m_typed) |mt| (ensureContiguousBox(mt) catch return -1) else null;
+            const m_rc: ?*ArrayBox = if (m_typed) |mt| (ensureContiguousBox(mt) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) else null;
             defer if (m_rc) |mr| mr.release();
 
-            const qt = q_rc.gpuTensor() catch return -1;
-            const kt = k_rc.gpuTensor() catch return -1;
-            const vt = v_rc.gpuTensor() catch return -1;
-            const h0t = h0_rc.gpuTensor() catch return -1;
-            const gt = g_rc.gpuTensor() catch return -1;
-            const bt = b_rc.gpuTensor() catch return -1;
-            const mt: ?ext.Tensor = if (m_rc) |mr| (mr.gpuTensor() catch return -1) else null;
+            const qt = q_rc.gpuTensor() catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
+            const kt = k_rc.gpuTensor() catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
+            const vt = v_rc.gpuTensor() catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
+            const h0t = h0_rc.gpuTensor() catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
+            const gt = g_rc.gpuTensor() catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
+            const bt = b_rc.gpuTensor() catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
+            const mt: ?ext.Tensor = if (m_rc) |mr| (mr.gpuTensor() catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) else null;
 
             const Runner = struct {
                 fn run(
@@ -23411,7 +23665,7 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
                     .{ y_spec, hf_spec, .{ .dims = &dummy_dims, .dt = .float32 } },
                     Runner.run,
                     .{ kp, qt, kt, vt, h0t, gt, bt, mt },
-                ) catch return -1;
+                ) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
                 y_box = outs[0];
                 hf_box = outs[1];
                 outs[2].release();
@@ -23422,7 +23676,7 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
                     .{ y_spec, hf_spec },
                     Runner.run,
                     .{ kp, qt, kt, vt, h0t, gt, bt, mt },
-                ) catch return -1;
+                ) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
                 y_box = outs[0];
                 hf_box = outs[1];
             }
@@ -23431,7 +23685,7 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
 
             const pair = [_]mlx_array{ arrFromBox(y_box), arrFromBox(hf_box) };
             const result = mlx_vector_array_new_data(&pair, 2);
-            if (result.ctx == null) return -1;
+            if (result.ctx == null) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
             _ = mlx_vector_array_free(out.*);
             out.* = result;
             return 0;
@@ -23456,7 +23710,10 @@ fn matrixBatch(buf: *MatrixShape, a: []const c_int, b: []const c_int) ?usize {
 fn matrixView(a: mlx_array, shape: []const c_int, dt: ext.DType, s: mlx_stream) ?*ArrayBox {
     var view: mlx_array = .{};
     defer _ = mlx_array_free(view);
-    if (mlx_broadcast_to(&view, a, shape.ptr, shape.len, s) != 0) return null;
+    if (mlx_broadcast_to(&view, a, shape.ptr, shape.len, s) != 0) {
+        tagFrameCause(null);
+        return null;
+    }
     return denseAs(deviceBoxFromArr("matrixView", view) orelse return null, dt) catch null;
 }
 
@@ -23465,21 +23722,21 @@ fn integerIndex(x: *ArrayBox) bool {
 }
 
 pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    const x = (optionalDeviceBox("segmented_mm", a) catch return -1) orelse return -1;
-    const w = (optionalDeviceBox("segmented_mm", b) catch return -1) orelse return -1;
-    const idx = (optionalDeviceBox("segmented_mm", segments) catch return -1) orelse return -1;
+    const x = (optionalDeviceBox("segmented_mm", a) catch return failDeviceBox("mlx_segmented_mm", a)) orelse return failOp("mlx_segmented_mm", "missing required array", &.{a});
+    const w = (optionalDeviceBox("segmented_mm", b) catch return failDeviceBox("mlx_segmented_mm", b)) orelse return failOp("mlx_segmented_mm", "missing required array", &.{b});
+    const idx = (optionalDeviceBox("segmented_mm", segments) catch return failDeviceBox("mlx_segmented_mm", segments)) orelse return failOp("mlx_segmented_mm", "missing required array", &.{segments});
     const l = getShape(a);
     const r = getShape(b);
     const ranges = getShape(segments);
     const dt = dtype_rules.promote(x.meta().dtype, w.meta().dtype);
-    const fdt = stock_matmul_ext.FloatDType.fromDType(dt) orelse return -1;
-    if (l.len != 2 or r.len != 2 or l[1] != r[0] or !integerIndex(idx)) return -1;
-    if (ranges.len == 0 or ranges.len >= ext.types.MAX_DIMS or ranges[ranges.len - 1] != 2) return -1;
+    const fdt = stock_matmul_ext.FloatDType.fromDType(dt) orelse return failOp("mlx_segmented_mm", "invalid argument", &.{ a, b, segments });
+    if (l.len != 2 or r.len != 2 or l[1] != r[0] or !integerIndex(idx)) return failOp("mlx_segmented_mm", "invalid argument", &.{ a, b, segments });
+    if (ranges.len == 0 or ranges.len >= ext.types.MAX_DIMS or ranges[ranges.len - 1] != 2) return failOp("mlx_segmented_mm", "invalid argument", &.{ a, b, segments });
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var batch_size_u64: u64 = 1;
     for (0 .. ranges.len - 1) |i| {
-        if (ranges[i] < 0) return -1;
+        if (ranges[i] < 0) return failOp("mlx_segmented_mm", "invalid argument", &.{ a, b, segments });
         out_dims[i] = @intCast(ranges[i]);
         batch_size_u64 *= @as(u64, @intCast(ranges[i]));
     }
@@ -23491,23 +23748,23 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
     const out_nd = ranges.len + 1;
 
     if (batch_size_u64 == 0 or M_i32 == 0 or N_i32 == 0) {
-        assignResult(out, allocOutputBox(out_dims[0..out_nd], dt) catch return -1);
+        assignResult(out, allocOutputBox(out_dims[0..out_nd], dt) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments }));
         return 0;
     }
     if (K_i32 == 0) {
-        assignResult(out, allocFillBoxConstant(out_dims[0..out_nd], dt, 0.0, null) catch return -1);
+        assignResult(out, allocFillBoxConstant(out_dims[0..out_nd], dt, 0.0, null) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments }));
         return 0;
     }
 
     const a_dt = if (x.meta().dtype == dt) blk: {
         x.retain();
         break :blk x;
-    } else (castBox(x, dt) catch return -1);
+    } else (castBox(x, dt) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments }));
     defer a_dt.release();
     const b_dt = if (w.meta().dtype == dt) blk: {
         w.retain();
         break :blk w;
-    } else (castBox(w, dt) catch return -1);
+    } else (castBox(w, dt) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments }));
     defer b_dt.release();
 
     var a_op = MatmulOperand.init(a_dt);
@@ -23516,14 +23773,14 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
     var b_op = MatmulOperand.init(b_dt);
     b_dt.retain();
     defer b_op.box.release();
-    const a_lay = a_op.checkTranspose(false) catch return -1;
-    const b_lay = b_op.checkTranspose(false) catch return -1;
+    const a_lay = a_op.checkTranspose(false) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments });
+    const b_lay = b_op.checkTranspose(false) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments });
 
     // `check_segments_layout` (`matmul.cpp:3021-3043`): preserve contiguous or stride[-1]==stride[-2]==1 view.
     const seg_dt_box: *ArrayBox = if (idx.meta().dtype == .uint32 or idx.meta().dtype == .int32) blk: {
         idx.retain();
         break :blk idx;
-    } else (castBox(idx, .uint32) catch return -1);
+    } else (castBox(idx, .uint32) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments }));
     defer seg_dt_box.release();
     const seg_m = seg_dt_box.meta();
     var seg_contig: bool = seg_m.isRowContiguous();
@@ -23544,16 +23801,16 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
             break :blk seg_dt_box;
         }
         seg_contig = true;
-        break :blk ensureContiguousBox(seg_dt_box) catch return -1;
+        break :blk ensureContiguousBox(seg_dt_box) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments });
     };
     defer seg_box.release();
 
-    const batch_size = std.math.cast(u32, batch_size_u64) orelse return -1;
+    const batch_size = std.math.cast(u32, batch_size_u64) orelse return failOp("mlx_segmented_mm", "invalid argument", &.{ a, b, segments });
     const M: u32 = @intCast(M_i32);
     const N: u32 = @intCast(N_i32);
     const K: u32 = @intCast(K_i32);
 
-    const ac = activeContext() catch return -1;
+    const ac = activeContext() catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments });
     defer ac.release();
     const dev = ac.ctx.dev;
     const plan = stock_matmul_ext.planSegmentedMm(.{
@@ -23579,34 +23836,34 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
         &.{ a_op.box, b_op.box, seg_box },
         .{ .dims = out_dims[0..out_nd], .dt = dt },
         Runner.run,
-        .{ plan, fdt, (a_op.box.gpuTensor() catch return -1), (b_op.box.gpuTensor() catch return -1), (seg_box.gpuTensor() catch return -1), M, N, K, a_lay.ld, b_lay.ld, batch_size },
-    ) catch return -1;
+        .{ plan, fdt, (a_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments })), (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments })), (seg_box.gpuTensor() catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments })), M, N, K, a_lay.ld, b_lay.ld, batch_size },
+    ) catch |err_val| return failOpErr("mlx_segmented_mm", err_val, &.{ a, b, segments });
     assignResult(out, res_box);
     return 0;
 }
 
 pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c_int, om: mlx_array, lm: mlx_array, rm: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const x = (optionalDeviceBox("block_masked_mm", a) catch return -1) orelse return -1;
-    const w = (optionalDeviceBox("block_masked_mm", b) catch return -1) orelse return -1;
-    const om_opt = optionalDeviceBox("block_masked_mm", om) catch return -1;
-    const lm_opt = optionalDeviceBox("block_masked_mm", lm) catch return -1;
-    const rm_opt = optionalDeviceBox("block_masked_mm", rm) catch return -1;
+    const x = (optionalDeviceBox("block_masked_mm", a) catch return failDeviceBox("mlx_block_masked_mm", a)) orelse return failOp("mlx_block_masked_mm", "missing required array", &.{a});
+    const w = (optionalDeviceBox("block_masked_mm", b) catch return failDeviceBox("mlx_block_masked_mm", b)) orelse return failOp("mlx_block_masked_mm", "missing required array", &.{b});
+    const om_opt = optionalDeviceBox("block_masked_mm", om) catch return failDeviceBox("mlx_block_masked_mm", om);
+    const lm_opt = optionalDeviceBox("block_masked_mm", lm) catch return failDeviceBox("mlx_block_masked_mm", lm);
+    const rm_opt = optionalDeviceBox("block_masked_mm", rm) catch return failDeviceBox("mlx_block_masked_mm", rm);
     if (om_opt == null and lm_opt == null and rm_opt == null) return mlx_matmul(out, a, b, s);
     const dt = dtype_rules.promote(x.meta().dtype, w.meta().dtype);
-    const fdt = stock_matmul_ext.FloatDType.fromDType(dt) orelse return -1;
-    if (block != 32 and block != 64) return -1;
+    const fdt = stock_matmul_ext.FloatDType.fromDType(dt) orelse return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
+    if (block != 32 and block != 64) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
     const bs: u32 = @intCast(block);
 
     const l = getShape(a);
     const r = getShape(b);
-    if (l.len == 0 or r.len == 0) return -1;
+    if (l.len == 0 or r.len == 0) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
     const a_was_1d = (l.len == 1);
     const b_was_1d = (r.len == 1);
     const M_i32: i32 = if (a_was_1d) 1 else @intCast(l[l.len - 2]);
     const K_i32: i32 = @intCast(l[l.len - 1]);
     const K_b: i32 = @intCast(r[if (b_was_1d) 0 else r.len - 2]);
     const N_i32: i32 = if (b_was_1d) 1 else @intCast(r[r.len - 1]);
-    if (K_i32 != K_b or M_i32 < 0 or K_i32 < 0 or N_i32 < 0) return -1;
+    if (K_i32 != K_b or M_i32 < 0 or K_i32 < 0 or N_i32 < 0) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
 
     // Broadcast batch dims across a, b, and all supplied masks.
     const a_b_nd = if (a_was_1d) 0 else l.len - 2;
@@ -23624,7 +23881,7 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
             if (mb.meta().ndim > mat_nd) batch_nd = @max(batch_nd, mb.meta().ndim - mat_nd);
         }
     }
-    if (batch_nd + 2 > ext.types.MAX_DIMS) return -1;
+    if (batch_nd + 2 > ext.types.MAX_DIMS) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
 
     const mergeBatch = struct {
         fn f(dst: *[ext.types.MAX_DIMS]i32, bnd: usize, src: []const i32) bool {
@@ -23641,12 +23898,12 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
         }
     }.f;
 
-    if (!mergeBatch(&batch_shape, batch_nd, x.meta().shape[0..a_b_nd])) return -1;
-    if (!mergeBatch(&batch_shape, batch_nd, w.meta().shape[0..b_b_nd])) return -1;
+    if (!mergeBatch(&batch_shape, batch_nd, x.meta().shape[0..a_b_nd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
+    if (!mergeBatch(&batch_shape, batch_nd, w.meta().shape[0..b_b_nd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
     for (mask_opts, mask_1d_drop) |m_opt, mat_nd| {
         if (m_opt) |mb| {
             const mb_bnd = if (mb.meta().ndim > mat_nd) mb.meta().ndim - mat_nd else 0;
-            if (!mergeBatch(&batch_shape, batch_nd, mb.meta().shape[0..mb_bnd])) return -1;
+            if (!mergeBatch(&batch_shape, batch_nd, mb.meta().shape[0..mb_bnd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
         }
     }
 
@@ -23682,9 +23939,9 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
         var u_i32: [ext.types.MAX_DIMS]i32 = @splat(0);
         for (0..user_nd) |i| u_i32[i] = @intCast(user_dims[i]);
         const zb = if (batch_size_u64 == 0 or M == 0 or N == 0)
-            (allocOutputBox(u_i32[0..user_nd], dt) catch return -1)
+            (allocOutputBox(u_i32[0..user_nd], dt) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm }))
         else
-            (allocFillBoxConstant(u_i32[0..user_nd], dt, 0.0, null) catch return -1);
+            (allocFillBoxConstant(u_i32[0..user_nd], dt, 0.0, null) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm }));
         assignResult(out, zb);
         return 0;
     }
@@ -23692,12 +23949,12 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
     const a_dt = if (x.meta().dtype == dt) blk: {
         x.retain();
         break :blk x;
-    } else (castBox(x, dt) catch return -1);
+    } else (castBox(x, dt) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm }));
     defer a_dt.release();
     const b_dt = if (w.meta().dtype == dt) blk: {
         w.retain();
         break :blk w;
-    } else (castBox(w, dt) catch return -1);
+    } else (castBox(w, dt) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm }));
     defer b_dt.release();
 
     var a_op = MatmulOperand.init(a_dt);
@@ -23705,14 +23962,14 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
     defer a_op.box.release();
     if (a_was_1d) a_op.expand(0);
     a_op.broadcastBatch(batch_shape[0..batch_nd]);
-    const a_lay = a_op.checkTranspose(M == 1) catch return -1;
+    const a_lay = a_op.checkTranspose(M == 1) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm });
 
     var b_op = MatmulOperand.init(b_dt);
     b_dt.retain();
     defer b_op.box.release();
     if (b_was_1d) b_op.expand(b_op.nd);
     b_op.broadcastBatch(batch_shape[0..batch_nd]);
-    const b_lay = b_op.checkTranspose(N == 1) catch return -1;
+    const b_lay = b_op.checkTranspose(N == 1) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm });
 
     // Prepare masks: cast non-bool masks to `dt`, synthesize broadcast 1-element mask when only one of lm/rm is given.
     const has_op_mask = (lm_opt != null or rm_opt != null);
@@ -23765,11 +24022,11 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
     const bm_c: i32 = @intCast(ceilDiv(N, bs));
     const bk_b: i32 = @intCast(ceilDiv(K, bs));
 
-    const om_v: ?MaskView = if (out_mask_dt) |odt| (prepMask(om_opt, odt, batch_nd, batch_shape, bm_r, bm_c, a_was_1d, b_was_1d) catch return -1) else null;
+    const om_v: ?MaskView = if (out_mask_dt) |odt| (prepMask(om_opt, odt, batch_nd, batch_shape, bm_r, bm_c, a_was_1d, b_was_1d) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })) else null;
     defer if (om_v) |v| v.deinit();
-    const lm_v: ?MaskView = if (op_mask_dt) |opdt| (prepMask(lm_opt, opdt, batch_nd, batch_shape, bm_r, bk_b, a_was_1d, false) catch return -1) else null;
+    const lm_v: ?MaskView = if (op_mask_dt) |opdt| (prepMask(lm_opt, opdt, batch_nd, batch_shape, bm_r, bk_b, a_was_1d, false) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })) else null;
     defer if (lm_v) |v| v.deinit();
-    const rm_v: ?MaskView = if (op_mask_dt) |opdt| (prepMask(rm_opt, opdt, batch_nd, batch_shape, bk_b, bm_c, false, b_was_1d) catch return -1) else null;
+    const rm_v: ?MaskView = if (op_mask_dt) |opdt| (prepMask(rm_opt, opdt, batch_nd, batch_shape, bk_b, bm_c, false, b_was_1d) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })) else null;
     defer if (rm_v) |v| v.deinit();
 
     const eff_batch_nd: u32 = if (batch_nd > 0) @intCast(batch_nd) else 1;
@@ -23782,12 +24039,12 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
         @memcpy(b_bstr[0..batch_nd], b_op.strides[0..batch_nd]);
     }
 
-    const batch_size = std.math.cast(u32, batch_size_u64) orelse return -1;
+    const batch_size = std.math.cast(u32, batch_size_u64) orelse return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
     const plan = stock_matmul_ext.planBlockMaskedMm(.{
         .dtype = fdt,
         .block_size = bs,
-        .out_mask = stock_matmul_ext.MaskKind.fromOptDType(out_mask_dt) orelse return -1,
-        .op_mask = stock_matmul_ext.MaskKind.fromOptDType(op_mask_dt) orelse return -1,
+        .out_mask = stock_matmul_ext.MaskKind.fromOptDType(out_mask_dt) orelse return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm }),
+        .op_mask = stock_matmul_ext.MaskKind.fromOptDType(op_mask_dt) orelse return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm }),
         .m = M,
         .n = N,
         .k = K,
@@ -23881,14 +24138,14 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
         Runner.run,
         .{
             plan,
-            (a_op.box.gpuTensor() catch return -1),
-            (b_op.box.gpuTensor() catch return -1),
-            if (om_v) |v| (v.box.gpuTensor() catch return -1) else null,
-            if (lm_v) |v| (v.box.gpuTensor() catch return -1) else null,
-            if (rm_v) |v| (v.box.gpuTensor() catch return -1) else null,
+            (a_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })),
+            (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })),
+            if (om_v) |v| (v.box.gpuTensor() catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })) else null,
+            if (lm_v) |v| (v.box.gpuTensor() catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })) else null,
+            if (rm_v) |v| (v.box.gpuTensor() catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm })) else null,
             ea,
         },
-    ) catch return -1;
+    ) catch |err_val| return failOpErr("mlx_block_masked_mm", err_val, &.{ a, b, om, lm, rm });
     if (!a_was_1d and !b_was_1d) {
         assignResult(out, res2d);
         return 0;
@@ -23929,42 +24186,46 @@ fn qqIndex(index: mlx_array, batch: []const c_int, shape: []const c_int, s: mlx_
     var view: mlx_array = .{};
     defer _ = mlx_array_free(view);
     if (mlx_arange(&ids, 0, @floatFromInt(len), 1, .uint32, s) != 0 or
-        mlx_reshape(&view, ids, batch.ptr, batch.len, s) != 0) return null;
+        mlx_reshape(&view, ids, batch.ptr, batch.len, s) != 0)
+    {
+        tagFrameCause(null);
+        return null;
+    }
     return matrixView(view, shape, .uint32, s);
 }
 
 fn qqProduct(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_array, li: mlx_array, ri: mlx_array, group: mlx_optional_int, bits: mlx_optional_int, mode: ?[*:0]const u8, gx: mlx_array, gw: mlx_array, gather: bool, s: mlx_stream) c_int {
-    const x = (optionalDeviceBox("qqmm", a) catch return -1) orelse return -1;
-    const w = (optionalDeviceBox("qqmm", b) catch return -1) orelse return -1;
-    const sc = optionalDeviceBox("qqmm", scales) catch return -1;
+    const x = (optionalDeviceBox("qqmm", a) catch return failDeviceBox(if (gather) "mlx_gather_qmm" else "mlx_qqmm", a)) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "missing required array", &.{a});
+    const w = (optionalDeviceBox("qqmm", b) catch return failDeviceBox(if (gather) "mlx_gather_qmm" else "mlx_qqmm", b)) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "missing required array", &.{b});
+    const sc = optionalDeviceBox("qqmm", scales) catch return failDeviceBox(if (gather) "mlx_gather_qmm" else "mlx_qqmm", scales);
     const name = if (mode) |str| std.mem.span(str) else "nvfp4";
     const nv = std.mem.eql(u8, name, "nvfp4");
     const eight = std.mem.eql(u8, name, "mxfp8");
-    if (!nv and !eight and !std.mem.eql(u8, name, "mxfp4")) return -1;
+    if (!nv and !eight and !std.mem.eql(u8, name, "mxfp4")) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "invalid argument", &.{ a, b });
     const size: u32 = if (nv) 16 else 32;
     const nb: u32 = if (eight) 8 else 4;
-    if ((group.has_value and group.value != size) or (bits.has_value and bits.value != nb)) return -1;
-    const gx_opt = optionalDeviceBox("qqmm", gx) catch return -1;
-    const gw_opt = optionalDeviceBox("qqmm", gw) catch return -1;
-    if ((gx_opt == null) != (gw_opt == null)) return -1;
+    if ((group.has_value and group.value != size) or (bits.has_value and bits.value != nb)) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "invalid argument", &.{ a, b });
+    const gx_opt = optionalDeviceBox("qqmm", gx) catch return failDeviceBox(if (gather) "mlx_gather_qmm" else "mlx_qqmm", gx);
+    const gw_opt = optionalDeviceBox("qqmm", gw) catch return failDeviceBox(if (gather) "mlx_gather_qmm" else "mlx_qqmm", gw);
+    if ((gx_opt == null) != (gw_opt == null)) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "null argument", &.{ a, b });
     for ([_]?*ArrayBox{ gx_opt, gw_opt }) |opt_g| {
         if (opt_g) |g| {
-            if (!nv or g.meta().dtype != .float32 or g.meta().elemCount() != 1) return -1;
+            if (!nv or g.meta().dtype != .float32 or g.meta().elemCount() != 1) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "unsupported dtype", &.{ a, b });
         }
     }
     const l = getShape(a);
     const r = getShape(b);
     if (!isFloatDType(x.meta().dtype) or l.len == 0 or r.len < 2 or
-        (gather and l.len < 2) or (!gather and r.len != 2)) return -1;
+        (gather and l.len < 2) or (!gather and r.len != 2)) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "unsupported dtype", &.{ a, b });
     const k: u32 = @intCast(l[l.len - 1]);
     const n: u32 = @intCast(r[r.len - 2]);
-    if (k == 0 or n == 0 or k % size != 0 or x.meta().elemCount() == 0 or w.meta().elemCount() == 0) return -1;
+    if (k == 0 or n == 0 or k % size != 0 or x.meta().elemCount() == 0 or w.meta().elemCount() == 0) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "invalid argument", &.{ a, b });
     if (sc) |scale| {
         const dims = getShape(scales);
         if (w.meta().dtype != .uint32 or scale.meta().dtype != .uint8 or dims.len != r.len or
-            !std.mem.eql(i32, dims[0 .. dims.len - 1], r[0 .. r.len - 1]) or dims[dims.len - 1] != k / size or r[r.len - 1] != k / (32 / nb)) return -1;
-    } else if (!isFloatDType(w.meta().dtype) or r[r.len - 1] != k) return -1;
-    const m = std.math.cast(u32, if (gather) @as(usize, @intCast(l[l.len - 2])) else x.meta().elemCount() / k) orelse return -1;
+            !std.mem.eql(i32, dims[0 .. dims.len - 1], r[0 .. r.len - 1]) or dims[dims.len - 1] != k / size or r[r.len - 1] != k / (32 / nb)) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "unsupported dtype", &.{ a, b });
+    } else if (!isFloatDType(w.meta().dtype) or r[r.len - 1] != k) return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "unsupported dtype", &.{ a, b });
+    const m = std.math.cast(u32, if (gather) @as(usize, @intCast(l[l.len - 2])) else x.meta().elemCount() / k) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "integer overflow", &.{ a, b });
     const lb = l[0..l.len -| 2];
     const rb = r[0 .. r.len - 2];
     var shape: MatrixShape = undefined;
@@ -23974,19 +24235,19 @@ fn qqProduct(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_array, li:
     var rhs: ?*ArrayBox = null;
     defer if (rhs) |item| item.release();
     if (gather) {
-        const li_opt = optionalDeviceBox("qqmm", li) catch return -1;
-        const ri_opt = optionalDeviceBox("qqmm", ri) catch return -1;
-        const rank = matrixBatch(&shape, if (li_opt != null) getShape(li) else lb, if (ri_opt != null) getShape(ri) else rb) orelse return -1;
-        lhs = qqIndex(li, lb, shape[0..rank], s) orelse return -1;
-        rhs = qqIndex(ri, rb, shape[0..rank], s) orelse return -1;
+        const li_opt = optionalDeviceBox("qqmm", li) catch return failDeviceBox(if (gather) "mlx_gather_qmm" else "mlx_qqmm", li);
+        const ri_opt = optionalDeviceBox("qqmm", ri) catch return failDeviceBox(if (gather) "mlx_gather_qmm" else "mlx_qqmm", ri);
+        const rank = matrixBatch(&shape, if (li_opt != null) getShape(li) else lb, if (ri_opt != null) getShape(ri) else rb) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "null shape pointer", &.{ a, b });
+        lhs = qqIndex(li, lb, shape[0..rank], s) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "null shape pointer", &.{ a, b });
+        rhs = qqIndex(ri, rb, shape[0..rank], s) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "null shape pointer", &.{ a, b });
         shape[rank] = @intCast(m);
         len = rank + 2;
     } else @memcpy(shape[0..len], l);
     shape[len - 1] = @intCast(n);
     const dt = x.meta().dtype;
-    const left = qqGroups(x, null, gx_opt, size, nb, dt) orelse return -1;
+    const left = qqGroups(x, null, gx_opt, size, nb, dt) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "invalid argument", &.{ a, b });
     defer left.release();
-    const right = qqGroups(w, sc, gw_opt, size, nb, dt) orelse return -1;
+    const right = qqGroups(w, sc, gw_opt, size, nb, dt) orelse return failOp(if (gather) "mlx_gather_qmm" else "mlx_qqmm", "invalid argument", &.{ a, b });
     defer right.release();
     var p: InferenceParams = @splat(0);
     p[0] = m;
@@ -23995,8 +24256,8 @@ fn qqProduct(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_array, li:
     p[3] = @intFromBool(gather);
     p[4] = @intCast(left.meta().elemCount() / m / k);
     p[5] = @intCast(right.meta().elemCount() / n / k);
-    const y_tmp = ext.Tensor.initContiguous(null, 0, null, shape[0..len], .float32) catch return -1;
-    const outs = dispatchInferenceAlloc(1, "qs_qq_dot", &.{ left, right, lhs orelse left, rhs orelse right }, .{.{ .dims = shape[0..len], .dt = .float32 }}, p, y_tmp.elemCount()) catch return -1;
+    const y_tmp = ext.Tensor.initContiguous(null, 0, null, shape[0..len], .float32) catch |err_val| return failOpErr(if (gather) "mlx_gather_qmm" else "mlx_qqmm", err_val, &.{ a, b });
+    const outs = dispatchInferenceAlloc(1, "qs_qq_dot", &.{ left, right, lhs orelse left, rhs orelse right }, .{.{ .dims = shape[0..len], .dt = .float32 }}, p, y_tmp.elemCount()) catch |err_val| return failOpErr(if (gather) "mlx_gather_qmm" else "mlx_qqmm", err_val, &.{ a, b });
     defer outs[0].release();
     return finishFloat(out, outs[0], dt);
 }
@@ -24012,6 +24273,9 @@ pub fn mlx_gather_qqmm(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_
 /// Test-only harness exposing `ActiveStream`'s open-slot, wait-table, and completion-handler
 /// state machine for unit and TSan tests in `src/slice_a_epoch_tests.zig`.
 pub const slice_a_test = struct {
+    pub fn activeErrFrameForTest() bool {
+        return tls_err_frame != null;
+    }
     pub const EpochStream = ActiveStream;
     pub const Kind = ExternalKind;
     pub const EPOCH_NONE_VAL: u64 = EPOCH_NONE;
@@ -24130,6 +24394,16 @@ pub const slice_a_test = struct {
         return rt.pool;
     }
 
+    pub fn beginCaptureWithRawEncoderForTest(
+        ng: *NativeGraph,
+        cap_arena_bytes: usize,
+        const_arena_bytes: usize,
+        initial_raw: ?*anyopaque,
+    ) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        return ng.beginCaptureWithInitialRawEncoder(cap_arena_bytes, const_arena_bytes, initial_raw);
+    }
+
     /// Headless Rule-2 (V2) verification: invokes the real `wrapPooledBox` and binds
     /// `box.tensor` onto `enc` so headless CI tests can verify `box.release()` returns the slab
     /// to MemPool immediately while the CB retains `pb.buf.ownerHold()` (kills mutant v5).
@@ -24226,7 +24500,14 @@ pub const slice_a_test = struct {
 
     pub fn sync(self: *EpochStream) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        try self.sync();
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        self.sync() catch |err| {
+            if (frame.len == 0) setZigErrorWithCause(err, "");
+            finalizeErrFrame("", &frame, true);
+            return err;
+        };
     }
 
     pub fn syncTerminal(self: *EpochStream) void {
@@ -24236,7 +24517,14 @@ pub const slice_a_test = struct {
 
     pub fn waitForEpoch(self: *EpochStream, ep: u64) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        try self.waitForEpoch(ep);
+        var frame: ErrFrame = .{ .prev = tls_err_frame };
+        tls_err_frame = &frame;
+        defer tls_err_frame = frame.prev;
+        self.waitForEpoch(ep) catch |err| {
+            if (frame.len == 0) setZigErrorWithCause(err, "");
+            finalizeErrFrame("", &frame, true);
+            return err;
+        };
     }
 
     pub fn waitForEpochTerminal(self: *EpochStream, ep: u64) void {
@@ -24656,7 +24944,7 @@ fn mxfpQuantize(
         return 0;
     }
 
-    const outs = materializeMxfpQuantGroup(wb_raw, mode, rows, K) catch |e| return failErr(@errorName(e));
+    const outs = materializeMxfpQuantGroup(wb_raw, mode, rows, K) catch |e| return failOpErr("mlx_quantize", e, &.{w});
     defer {
         outs[0].release();
         outs[1].release();
@@ -24692,7 +24980,7 @@ fn mxfpDequantize(
             if (mode != .nvfp4 or gs_box.meta().dtype != .float32 or gs_box.meta().elemCount() != 1) {
                 return failErr("mlx_dequantize: global_scale requires nvfp4 float32 scalar");
             }
-            gs_c = ensureContiguousBox(gs_box) catch |e| return failErr(@errorName(e));
+            gs_c = ensureContiguousBox(gs_box) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
         }
     }
 
@@ -24702,7 +24990,7 @@ fn mxfpDequantize(
     if (wb_raw.meta().ndim < 2 or sb_raw.meta().ndim != wb_raw.meta().ndim or sb_raw.meta().dtype != .uint8) return failErr("mlx_dequantize: invalid weight/scales rank or dtype");
 
     const nd = wb_raw.meta().ndim;
-    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.meta().dtype, wb_raw.meta().shape[nd - 1]) catch |e| return failErr(@errorName(e));
+    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.meta().dtype, wb_raw.meta().shape[nd - 1]) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
     const ng: i32 = @intCast(K / gs);
     for (0..nd - 1) |i| {
         if (sb_raw.meta().shape[i] != wb_raw.meta().shape[i]) return failErr("mlx_dequantize: scales shape mismatch");
@@ -24710,12 +24998,12 @@ fn mxfpDequantize(
     if (sb_raw.meta().shape[nd - 1] != ng) return failErr("mlx_dequantize: scales group dim mismatch");
 
     // Match Stock MLX 0.33.0 `validate_mode_with_type`: non-affine modes default to `bfloat16`.
-    const out_dt: ext.DType = if (dtype.has_value) (toQsDType(dtype.value) catch |e| return failErr(@errorName(e))) else .bfloat16;
+    const out_dt: ext.DType = if (dtype.has_value) (toQsDType(dtype.value) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales })) else .bfloat16;
     if (!isFloatDType(out_dt)) return failErr("mlx_dequantize: output dtype must be floating-point");
 
-    const wb = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+    const wb = ensureContiguousBox(wb_raw) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
     defer wb.release();
-    const sb = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+    const sb = ensureContiguousBox(sb_raw) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
     defer sb.release();
 
     const w_last: usize = @intCast(wb.meta().shape[nd - 1]);
@@ -24723,11 +25011,11 @@ fn mxfpDequantize(
     var out_dims = wb.meta().shape;
     out_dims[nd - 1] = @intCast(K);
 
-    const out = allocOutputBox(out_dims[0..nd], out_dt) catch |e| return failErr(@errorName(e));
+    const out = allocOutputBox(out_dims[0..nd], out_dt) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
     defer out.release();
 
     if (rows > 0) {
-        const gs_t: ?ext.Tensor = if (gs_c) |gb| (gb.gpuTensor() catch |e| return failErr(@errorName(e))) else null;
+        const gs_t: ?ext.Tensor = if (gs_c) |gb| (gb.gpuTensor() catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales })) else null;
         const Runner = struct {
             fn run(
                 ctx: *root.Context,
@@ -24744,9 +25032,9 @@ fn mxfpDequantize(
             }
         };
         if (gs_c) |gb| {
-            encodeOp(&.{ wb, sb, gb }, &.{out}, Runner.run, .{ mode, (wb.gpuTensor() catch |e| return failErr(@errorName(e))), (sb.gpuTensor() catch |e| return failErr(@errorName(e))), gs_t, out.outputTensor(), rows, K }) catch |e| return failErr(@errorName(e));
+            encodeOp(&.{ wb, sb, gb }, &.{out}, Runner.run, .{ mode, (wb.gpuTensor() catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales })), (sb.gpuTensor() catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales })), gs_t, out.outputTensor(), rows, K }) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
         } else {
-            encodeOp(&.{ wb, sb }, &.{out}, Runner.run, .{ mode, (wb.gpuTensor() catch |e| return failErr(@errorName(e))), (sb.gpuTensor() catch |e| return failErr(@errorName(e))), null, out.outputTensor(), rows, K }) catch |e| return failErr(@errorName(e));
+            encodeOp(&.{ wb, sb }, &.{out}, Runner.run, .{ mode, (wb.gpuTensor() catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales })), (sb.gpuTensor() catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales })), null, out.outputTensor(), rows, K }) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
         }
     }
 
@@ -24798,15 +25086,15 @@ fn mxfpQuantizedMatmul(
             const m_dim_nt = std.math.cast(i32, m_nt) orelse break :blk_nt_stock;
             const n_dim_nt = std.math.cast(i32, n_unpacked) orelse break :blk_nt_stock;
             if (m_nt == 0 or n_unpacked == 0) break :blk_nt_stock;
-            const xb_nt = ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e));
+            const xb_nt = ensureContiguousBox(xb_raw) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
             defer xb_nt.release();
-            const wb_nt = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+            const wb_nt = ensureContiguousBox(wb_raw) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
             defer wb_nt.release();
-            const sb_nt = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+            const sb_nt = ensureContiguousBox(sb_raw) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
             defer sb_nt.release();
             var out_dims_nt: [ext.types.MAX_DIMS]i32 = xb_nt.meta().shape;
             out_dims_nt[x_nd_nt - 1] = n_dim_nt;
-            const out_nt = qmmStockForMode(sm, b, gs, m_nt, m_dim_nt, n_unpacked, n_dim_nt, k_len_nt, k_dim_nt, false, xb_nt, wb_nt, sb_nt, sb_nt, .{ .dims = out_dims_nt[0..x_nd_nt], .dt = xb_nt.meta().dtype }, s) catch |e| return failErr(@errorName(e));
+            const out_nt = qmmStockForMode(sm, b, gs, m_nt, m_dim_nt, n_unpacked, n_dim_nt, k_len_nt, k_dim_nt, false, xb_nt, wb_nt, sb_nt, sb_nt, .{ .dims = out_dims_nt[0..x_nd_nt], .dt = xb_nt.meta().dtype }, s) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
             if (out_nt) |out_box| {
                 assignResult(res, out_box);
                 return 0;
@@ -24820,7 +25108,7 @@ fn mxfpQuantizedMatmul(
         var wd = mlx_array_new();
         defer _ = mlx_array_free(wd);
         const dt_opt = mlx_optional_dtype.some(fromQsDType(xb_raw.meta().dtype));
-        if (mlx_dequantize(&wd, w, scales, .{ .ctx = null }, group_size, bits, mode_cstr, .{ .ctx = null }, dt_opt, s) != 0) return -1;
+        if (mlx_dequantize(&wd, w, scales, .{ .ctx = null }, group_size, bits, mode_cstr, .{ .ctx = null }, dt_opt, s) != 0) return failOpInner("mlx_quantized_matmul", &.{ x, w, scales });
         return mlx_matmul(res, x, wd, s);
     }
 
@@ -24828,7 +25116,7 @@ fn mxfpQuantizedMatmul(
     const w_nd = wb_raw.meta().ndim;
     if (x_nd < 2 or (w_nd != 2 and w_nd != 3) or sb_raw.meta().ndim != w_nd) return failErr("mlx_quantized_matmul: invalid operand ranks");
 
-    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.meta().dtype, wb_raw.meta().shape[w_nd - 1]) catch |e| return failErr(@errorName(e));
+    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.meta().dtype, wb_raw.meta().shape[w_nd - 1]) catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales });
     if (xb_raw.meta().shape[x_nd - 1] != @as(i32, @intCast(K))) return failErr("mlx_quantized_matmul: K dimension mismatch");
     const ng: i32 = @intCast(K / gs);
 
@@ -24862,11 +25150,11 @@ fn mxfpQuantizedMatmul(
     const xb = if (x_can_strided) blk: {
         xb_raw.retain();
         break :blk xb_raw;
-    } else (ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e)));
+    } else (ensureContiguousBox(xb_raw) catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales }));
     defer xb.release();
-    const wb = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+    const wb = ensureContiguousBox(wb_raw) catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales });
     defer wb.release();
-    const sb = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+    const sb = ensureContiguousBox(sb_raw) catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales });
     defer sb.release();
 
     // Non-NAX 2-D plain MXFP8 / MXFP4 transposed quantized_matmul via stock MLX 0.33.0 (#1000).
@@ -24875,9 +25163,9 @@ fn mxfpQuantizedMatmul(
             const m_dim = std.math.cast(i32, M) orelse return failErr("mlx_quantized_matmul: M overflow");
             const n_dim = std.math.cast(i32, N) orelse return failErr("mlx_quantized_matmul: N overflow");
             const k_dim = std.math.cast(i32, K) orelse return failErr("mlx_quantized_matmul: K overflow");
-            const xb_c = ensureContiguousBox(xb) catch |e| return failErr(@errorName(e));
+            const xb_c = ensureContiguousBox(xb) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
             defer xb_c.release();
-            const stock_out = qmmStockForMode(sm, b, gs, M, m_dim, N, n_dim, K, k_dim, true, xb_c, wb, sb, sb, .{ .dims = out_dims[0..x_nd], .dt = xb_c.meta().dtype }, s) catch |e| return failErr(@errorName(e));
+            const stock_out = qmmStockForMode(sm, b, gs, M, m_dim, N, n_dim, K, k_dim, true, xb_c, wb, sb, sb, .{ .dims = out_dims[0..x_nd], .dt = xb_c.meta().dtype }, s) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
             if (stock_out) |out_box| {
                 assignResult(res, out_box);
                 return 0;
@@ -24885,7 +25173,7 @@ fn mxfpQuantizedMatmul(
         }
     }
 
-    const out = allocOutputBox(out_dims[0..x_nd], xb.meta().dtype) catch |e| return failErr(@errorName(e));
+    const out = allocOutputBox(out_dims[0..x_nd], xb.meta().dtype) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
     defer out.release();
 
     if (B > 0 and M > 0 and N > 0) {
@@ -24906,7 +25194,7 @@ fn mxfpQuantizedMatmul(
                 return root.mlx_mxfp.mlx_abi.qmm(ctx.dev, &ctx.pipelines, enc, m, xt, wt, st, null, ot, bv, mv, nv, kv, abi_order);
             }
         };
-        encodeOp(&.{ xb, wb, sb }, &.{out}, Runner.run, .{ mode, (xb.gpuTensor() catch |e| return failErr(@errorName(e))), (wb.gpuTensor() catch |e| return failErr(@errorName(e))), (sb.gpuTensor() catch |e| return failErr(@errorName(e))), out.outputTensor(), B, M, N, K }) catch |e| return failErr(@errorName(e));
+        encodeOp(&.{ xb, wb, sb }, &.{out}, Runner.run, .{ mode, (xb.gpuTensor() catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales })), (wb.gpuTensor() catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales })), (sb.gpuTensor() catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales })), out.outputTensor(), B, M, N, K }) catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales });
     }
 
     assignRetained(res, out);
@@ -24926,7 +25214,10 @@ fn prepareGatherIndexBox(arr: mlx_array, bcast_shape: ?[]const c_int, s: mlx_str
         if (!std.mem.eql(c_int, cur, shp)) {
             var view: mlx_array = .{};
             defer _ = mlx_array_free(view);
-            if (mlx_broadcast_to(&view, arr, shp.ptr, shp.len, s) != 0) return null;
+            if (mlx_broadcast_to(&view, arr, shp.ptr, shp.len, s) != 0) {
+                tagFrameCause(null);
+                return null;
+            }
             const vb = deviceBoxFromArr("prepareGatherIndexBox", view) orelse return null;
             const vc = ensureContiguousBox(vb) catch return null;
             defer vc.release();
@@ -24973,14 +25264,14 @@ fn mxfpGatherQmm(
             if (mode != .nvfp4 or gs_box.meta().dtype != .float32 or gs_box.meta().ndim != 1 or gs_box.meta().shape[0] != wb_raw.meta().shape[0]) {
                 return failErr("mlx_gather_qmm: global_scale requires nvfp4 float32 shape w.shape[:-2]");
             }
-            gs_c = ensureContiguousBox(gs_box) catch |e| return failErr(@errorName(e));
+            gs_c = ensureContiguousBox(gs_box) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
         }
     }
 
     if (wb_raw.meta().shape[0] <= 0 or wb_raw.meta().shape[1] < 0) return failErr("mlx_gather_qmm: invalid expert dims");
     const E: u32 = @intCast(wb_raw.meta().shape[0]);
     const N: u32 = @intCast(wb_raw.meta().shape[1]);
-    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.meta().dtype, wb_raw.meta().shape[2]) catch |e| return failErr(@errorName(e));
+    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.meta().dtype, wb_raw.meta().shape[2]) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
     const ng: i32 = @intCast(K / gs);
     if (sb_raw.meta().shape[0] != wb_raw.meta().shape[0] or sb_raw.meta().shape[1] != wb_raw.meta().shape[1] or sb_raw.meta().shape[2] != ng) return failErr("mlx_gather_qmm: scales shape mismatch");
 
@@ -25048,7 +25339,7 @@ fn mxfpGatherQmm(
         const k_i32 = std.math.cast(i32, K) orelse break :blk_mxfp_route;
         const x_rows_i32 = std.math.cast(i32, lhs_batches) orelse break :blk_mxfp_route;
         const supports_nax = blk_nax: {
-            const ac = activeContext() catch |e| return failErr(@errorName(e));
+            const ac = activeContext() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
             defer ac.release();
             break :blk_nax ac.ctx.dev.info.supportsNax();
         };
@@ -25070,12 +25361,12 @@ fn mxfpGatherQmm(
         });
         switch (route) {
             .rhs => |plan| {
-                const wb_s = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+                const wb_s = ensureContiguousBox(wb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer wb_s.release();
-                const sb_s = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+                const sb_s = ensureContiguousBox(sb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer sb_s.release();
                 const x_rc = if (lhs_batches == M_batch)
-                    (ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e)))
+                    (ensureContiguousBox(xb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales }))
                 else blk_x: {
                     var bcast_x: [ext.types.MAX_DIMS]c_int = @splat(0);
                     for (0..batch_nd) |i| bcast_x[i] = @intCast(out_dims[i]);
@@ -25083,13 +25374,13 @@ fn mxfpGatherQmm(
                     bcast_x[batch_nd + 1] = k_i32;
                     var xv = mlx_array_new();
                     defer _ = mlx_array_free(xv);
-                    if (mlx_broadcast_to(&xv, x, &bcast_x, batch_nd + 2, s) != 0) return failErr("mlx_gather_qmm: x broadcast failed");
+                    if (mlx_broadcast_to(&xv, x, &bcast_x, batch_nd + 2, s) != 0) return failOpInner("mlx_gather_qmm", &.{ x, w, scales });
                     const xvb = deviceBoxFromArr("mxfpGatherQmm", xv) orelse return failErr("mlx_gather_qmm: null x_view");
-                    break :blk_x ensureContiguousBox(xvb) catch |e| return failErr(@errorName(e));
+                    break :blk_x ensureContiguousBox(xvb) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 };
                 defer x_rc.release();
 
-                const rhs_u32 = castBox(rhs_c.?, .uint32) catch |e| return failErr(@errorName(e));
+                const rhs_u32 = castBox(rhs_c.?, .uint32) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer rhs_u32.release();
 
                 const offset_dims = [_]i32{e_i32};
@@ -25126,10 +25417,10 @@ fn mxfpGatherQmm(
                         );
                     }
                 };
-                const x_t = x_rc.gpuTensor() catch |e| return failErr(@errorName(e));
-                const w_t = wb_s.gpuTensor() catch |e| return failErr(@errorName(e));
-                const s_t = sb_s.gpuTensor() catch |e| return failErr(@errorName(e));
-                const idx_t = rhs_u32.gpuTensor() catch |e| return failErr(@errorName(e));
+                const x_t = x_rc.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const w_t = wb_s.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const s_t = sb_s.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const idx_t = rhs_u32.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 const outs = encodeOpAllocN(
                     2,
                     &.{ x_rc, wb_s, sb_s, rhs_u32 },
@@ -25139,18 +25430,18 @@ fn mxfpGatherQmm(
                     },
                     RunnerRhs.run,
                     .{ plan, x_t, w_t, s_t, idx_t, b_i32, n_i32, k_i32, e_i32 },
-                ) catch |e| return failErr(@errorName(e));
+                ) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 outs[0].release();
                 defer outs[1].release();
                 assignRetained(res, outs[1]);
                 return 0;
             },
             .qmv => |plan| {
-                const xb_s = ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e));
+                const xb_s = ensureContiguousBox(xb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer xb_s.release();
-                const wb_s = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+                const wb_s = ensureContiguousBox(wb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer wb_s.release();
-                const sb_s = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+                const sb_s = ensureContiguousBox(sb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer sb_s.release();
 
                 const lhs_q_opt: ?*ArrayBox = if (has_lhs) lhs_b_raw else null;
@@ -25159,9 +25450,9 @@ fn mxfpGatherQmm(
                     return failErr("mlx_gather_qmm: indices must be integer and broadcast together");
                 };
                 defer gi.release();
-                const lhs_u32 = normalizeGatherIndexU32(gi.lhs, x_rows_i32, s) catch |e| return failErr(@errorName(e));
+                const lhs_u32 = normalizeGatherIndexU32(gi.lhs, x_rows_i32, s) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer lhs_u32.release();
-                const rhs_u32 = normalizeGatherIndexU32(gi.rhs, e_i32, s) catch |e| return failErr(@errorName(e));
+                const rhs_u32 = normalizeGatherIndexU32(gi.rhs, e_i32, s) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer rhs_u32.release();
 
                 const RunnerQmv = struct {
@@ -25201,17 +25492,17 @@ fn mxfpGatherQmm(
                         );
                     }
                 };
-                const x_t = xb_s.gpuTensor() catch |e| return failErr(@errorName(e));
-                const w_t = wb_s.gpuTensor() catch |e| return failErr(@errorName(e));
-                const s_t = sb_s.gpuTensor() catch |e| return failErr(@errorName(e));
-                const l_t = lhs_u32.gpuTensor() catch |e| return failErr(@errorName(e));
-                const r_t = rhs_u32.gpuTensor() catch |e| return failErr(@errorName(e));
+                const x_t = xb_s.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const w_t = wb_s.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const s_t = sb_s.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const l_t = lhs_u32.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const r_t = rhs_u32.gpuTensor() catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 const out_qmv = encodeOpAlloc1(
                     &.{ xb_s, wb_s, sb_s, lhs_u32, rhs_u32 },
                     .{ .dims = out_dims[0..out_nd], .dt = .bfloat16 },
                     RunnerQmv.run,
                     .{ plan, x_t, w_t, s_t, l_t, r_t, x_rows_i32, b_i32, e_i32, n_i32, k_i32 },
-                ) catch |e| return failErr(@errorName(e));
+                ) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer out_qmv.release();
                 assignRetained(res, out_qmv);
                 return 0;
@@ -25253,25 +25544,25 @@ fn mxfpGatherQmm(
         bcast_x_dims[batch_nd + 1] = @intCast(K);
         var x_view: mlx_array = .{};
         defer _ = mlx_array_free(x_view);
-        if (mlx_broadcast_to(&x_view, x, &bcast_x_dims, batch_nd + 2, s) != 0) return failErr("mlx_gather_qmm: x broadcast failed");
+        if (mlx_broadcast_to(&x_view, x, &bcast_x_dims, batch_nd + 2, s) != 0) return failOpInner("mlx_gather_qmm", &.{ x, w, scales });
         const xvb = deviceBoxFromArr("mxfpGatherQmm", x_view) orelse return failErr("mlx_gather_qmm: null x_view");
-        xb = ensureContiguousBox(xvb) catch |e| return failErr(@errorName(e));
+        xb = ensureContiguousBox(xvb) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
         eff_lhs_batches = M_batch;
     } else {
-        xb = ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e));
+        xb = ensureContiguousBox(xb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
     }
     defer xb.release();
-    const wb = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+    const wb = ensureContiguousBox(wb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
     defer wb.release();
-    const sb = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+    const sb = ensureContiguousBox(sb_raw) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
     defer sb.release();
 
-    const out = allocOutputBox(out_dims[0..out_nd], xb.meta().dtype) catch |e| return failErr(@errorName(e));
+    const out = allocOutputBox(out_dims[0..out_nd], xb.meta().dtype) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
     defer out.release();
 
     if (M_batch > 0 and R > 0 and N > 0) {
         if (eff_lhs_batches == 0) return failErr("mlx_gather_qmm: zero lhs_batches");
-        const io_dt = root.mlx_mxfp.dtypeCode(xb.meta().dtype) catch |e| return failErr(@errorName(e));
+        const io_dt = root.mlx_mxfp.dtypeCode(xb.meta().dtype) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
         const has_lhs_mode: u32 = if (lhs_c != null)
             1
         else if (M_batch > eff_lhs_batches and (M_batch % eff_lhs_batches) == 0)
@@ -25292,9 +25583,9 @@ fn mxfpGatherQmm(
             .io_dtype = io_dt,
             .has_global_scale = if (mode == .nvfp4 and gs_c != null) 1 else 0,
         };
-        const lt: ?ext.Tensor = if (lhs_c) |lc| (lc.gpuTensor() catch return -1) else null;
-        const rt_t: ?ext.Tensor = if (rhs_c) |rc| (rc.gpuTensor() catch return -1) else null;
-        const gs_t: ?ext.Tensor = if (gs_c) |gb| (gb.gpuTensor() catch return -1) else null;
+        const lt: ?ext.Tensor = if (lhs_c) |lc| (lc.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales })) else null;
+        const rt_t: ?ext.Tensor = if (rhs_c) |rc| (rc.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales })) else null;
+        const gs_t: ?ext.Tensor = if (gs_c) |gb| (gb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales })) else null;
         const Runner = struct {
             fn run(
                 ctx: *root.Context,
@@ -25332,7 +25623,7 @@ fn mxfpGatherQmm(
             ins_buf[n_ins] = gb;
             n_ins += 1;
         }
-        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ mode, (xb.gpuTensor() catch return -1), (wb.gpuTensor() catch return -1), (sb.gpuTensor() catch return -1), lt, rt_t, gs_t, out.outputTensor(), params }) catch |e| return failErr(@errorName(e));
+        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ mode, (xb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales })), (wb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales })), (sb.gpuTensor() catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales })), lt, rt_t, gs_t, out.outputTensor(), params }) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
     }
 
     assignRetained(res, out);
@@ -25396,16 +25687,16 @@ pub fn qsRowQmv(
             if (bb_raw.meta().shape[i] != sb_raw.meta().shape[i]) return failErr("qsRowQmv: biases shape mismatch");
         }
 
-        const xb = ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e));
+        const xb = ensureContiguousBox(xb_raw) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
         defer xb.release();
-        const wb = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+        const wb = ensureContiguousBox(wb_raw) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
         defer wb.release();
-        const sb = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+        const sb = ensureContiguousBox(sb_raw) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
         defer sb.release();
-        const bb = ensureContiguousBox(bb_raw) catch |e| return failErr(@errorName(e));
+        const bb = ensureContiguousBox(bb_raw) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
         defer bb.release();
 
-        const out = allocOutputBox(out_dims[0..x_nd], .bfloat16) catch |e| return failErr(@errorName(e));
+        const out = allocOutputBox(out_dims[0..x_nd], .bfloat16) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
         defer out.release();
 
         if (B > 0 and M > 0 and N > 0) {
@@ -25427,7 +25718,7 @@ pub fn qsRowQmv(
                     return root.mlx_mxfp.mlx_abi.affineQmvRowInv(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, bv, mv, nv, kv, gsv, abi_order);
                 }
             };
-            encodeOp(&.{ xb, wb, sb, bb }, &.{out}, RunnerAff.run, .{ (xb.gpuTensor() catch |e| return failErr(@errorName(e))), (wb.gpuTensor() catch |e| return failErr(@errorName(e))), (sb.gpuTensor() catch |e| return failErr(@errorName(e))), (bb.gpuTensor() catch |e| return failErr(@errorName(e))), out.outputTensor(), B, M, N, K, gs }) catch |e| return failErr(@errorName(e));
+            encodeOp(&.{ xb, wb, sb, bb }, &.{out}, RunnerAff.run, .{ (xb.gpuTensor() catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales })), (wb.gpuTensor() catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales })), (sb.gpuTensor() catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales })), (bb.gpuTensor() catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales })), out.outputTensor(), B, M, N, K, gs }) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
         }
         assignRetained(res, out);
         return 0;
@@ -25436,7 +25727,7 @@ pub fn qsRowQmv(
     const fp_mode = root.mlx_mxfp.Mode.parse(mode_span) orelse return failErr("qsRowQmv: unsupported mode");
     if (bits != @as(c_int, @intCast(fp_mode.bits())) or group_size != @as(c_int, @intCast(fp_mode.groupSize()))) return failErr("qsRowQmv: invalid mxfp bits/group_size");
     if (sb_raw.meta().dtype != .uint8) return failErr("qsRowQmv: mxfp requires uint8 scales");
-    const K = root.mlx_mxfp.computeWeightK(fp_mode, wb_raw.meta().dtype, wb_raw.meta().shape[w_nd - 1]) catch |e| return failErr(@errorName(e));
+    const K = root.mlx_mxfp.computeWeightK(fp_mode, wb_raw.meta().dtype, wb_raw.meta().shape[w_nd - 1]) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
     if (K != @as(u32, @intCast(K_x))) return failErr("qsRowQmv: K mismatch");
     const ng: i32 = @intCast(K / fp_mode.groupSize());
     if (sb_raw.meta().shape[w_nd - 1] != ng) return failErr("qsRowQmv: scales group count mismatch");
@@ -25450,14 +25741,14 @@ pub fn qsRowQmv(
     const xb = if (x_can_strided) blk: {
         xb_raw.retain();
         break :blk xb_raw;
-    } else (ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e)));
+    } else (ensureContiguousBox(xb_raw) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales }));
     defer xb.release();
-    const wb = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+    const wb = ensureContiguousBox(wb_raw) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
     defer wb.release();
-    const sb = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+    const sb = ensureContiguousBox(sb_raw) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
     defer sb.release();
 
-    const out = allocOutputBox(out_dims[0..x_nd], .bfloat16) catch |e| return failErr(@errorName(e));
+    const out = allocOutputBox(out_dims[0..x_nd], .bfloat16) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
     defer out.release();
 
     if (B > 0 and M > 0 and N > 0) {
@@ -25478,7 +25769,7 @@ pub fn qsRowQmv(
                 return root.mlx_mxfp.mlx_abi.qmv(ctx.dev, &ctx.pipelines, enc, m, xt, wt, st, null, ot, bv, mv, nv, kv, abi_order);
             }
         };
-        encodeOp(&.{ xb, wb, sb }, &.{out}, RunnerFp.run, .{ fp_mode, (xb.gpuTensor() catch return -1), (wb.gpuTensor() catch return -1), (sb.gpuTensor() catch return -1), out.outputTensor(), B, M, N, K }) catch |e| return failErr(@errorName(e));
+        encodeOp(&.{ xb, wb, sb }, &.{out}, RunnerFp.run, .{ fp_mode, (xb.gpuTensor() catch |err_val| return failOpErr("qsRowQmv", err_val, &.{ x, w, scales })), (wb.gpuTensor() catch |err_val| return failOpErr("qsRowQmv", err_val, &.{ x, w, scales })), (sb.gpuTensor() catch |err_val| return failOpErr("qsRowQmv", err_val, &.{ x, w, scales })), out.outputTensor(), B, M, N, K }) catch |e| return failOpErr("qsRowQmv", e, &.{ x, w, scales });
     }
 
     assignRetained(res, out);
@@ -25488,7 +25779,7 @@ pub fn qsRowQmv(
 /// Allocate an uninitialized pooled/arena GPU array with zero GPU fill dispatch.
 pub fn qsAllocUninit(res: *mlx_array, shape: ?[*]const c_int, ndim: usize, dtype: mlx_dtype) c_int {
     if (ndim > ext.types.MAX_DIMS) return failErr("qsAllocUninit: ndim exceeds MAX_DIMS");
-    const dt = toQsDType(dtype) catch |e| return failErr(@errorName(e));
+    const dt = toQsDType(dtype) catch |e| return failOpErr("qsAllocUninit", e, &.{});
     if (ndim == 0) {
         const zero_bytes: [8]u8 = @splat(0);
         const scalar_arr = mlx_array_new_data(&zero_bytes, null, 0, dtype);
@@ -25502,7 +25793,7 @@ pub fn qsAllocUninit(res: *mlx_array, shape: ?[*]const c_int, ndim: usize, dtype
         if (sp[i] < 0) return failErr("qsAllocUninit: negative dim");
         dims[i] = @intCast(sp[i]);
     }
-    const out = allocOutputBox(dims[0..ndim], dt) catch |e| return failErr(@errorName(e));
+    const out = allocOutputBox(dims[0..ndim], dt) catch |e| return failOpErr("qsAllocUninit", e, &.{});
     assignResult(res, out);
     return 0;
 }
@@ -25521,13 +25812,13 @@ pub fn qsGemmNtWiden(res: *mlx_array, a: mlx_array, b: mlx_array, kblk: u32, _: 
     const N_i: i32 = bb_raw.meta().shape[0];
     if (M_i < 0 or N_i < 0 or K_i < 0 or bb_raw.meta().shape[1] != K_i) return failErr("qsGemmNtWiden: shape mismatch");
 
-    const ab = ensureContiguousBox(ab_raw) catch |e| return failErr(@errorName(e));
+    const ab = ensureContiguousBox(ab_raw) catch |e| return failOpErr("qsGemmNtWiden", e, &.{ a, b });
     defer ab.release();
-    const bb = ensureContiguousBox(bb_raw) catch |e| return failErr(@errorName(e));
+    const bb = ensureContiguousBox(bb_raw) catch |e| return failOpErr("qsGemmNtWiden", e, &.{ a, b });
     defer bb.release();
 
     const out_dims = [_]i32{ M_i, N_i };
-    const out = allocOutputBox(&out_dims, .float32) catch |e| return failErr(@errorName(e));
+    const out = allocOutputBox(&out_dims, .float32) catch |e| return failOpErr("qsGemmNtWiden", e, &.{ a, b });
     defer out.release();
 
     if (M_i > 0 and N_i > 0) {
@@ -25549,7 +25840,7 @@ pub fn qsGemmNtWiden(res: *mlx_array, a: mlx_array, b: mlx_array, kblk: u32, _: 
                 return root.mlx_mxfp.mlx_abi.gemmNtWiden(ctx.dev, &ctx.pipelines, enc, at, bt, ot, mv, nv, kv, kb, abi_order);
             }
         };
-        encodeOp(&.{ ab, bb }, &.{out}, Runner.run, .{ (ab.gpuTensor() catch |e| return failErr(@errorName(e))), (bb.gpuTensor() catch |e| return failErr(@errorName(e))), out.outputTensor(), M, N, K, kblk }) catch |e| return failErr(@errorName(e));
+        encodeOp(&.{ ab, bb }, &.{out}, Runner.run, .{ (ab.gpuTensor() catch |e| return failOpErr("qsGemmNtWiden", e, &.{ a, b })), (bb.gpuTensor() catch |e| return failOpErr("qsGemmNtWiden", e, &.{ a, b })), out.outputTensor(), M, N, K, kblk }) catch |e| return failOpErr("qsGemmNtWiden", e, &.{ a, b });
     }
 
     assignRetained(res, out);

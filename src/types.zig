@@ -22,6 +22,7 @@ pub const Error = error{
     QueueCreateFailed,
     BufferAllocFailed,
     BufferWrapFailed,
+    NoBackingBuffer,
     PipelineCompileFailed,
     SharedEventCreateFailed,
     CommandBufferBeginFailed,

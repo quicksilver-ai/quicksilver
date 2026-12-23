@@ -264,7 +264,7 @@ pub fn primitiveRoot(n: i32) i32 {
         }
         if (found) return r;
     }
-    return -1;
+    return mlx.failOp("primitiveRoot", "invalid argument", &.{});
 }
 
 /// Stock `fft_supports_inplace(n)` (`mlx/backend/metal/fft.cpp:967-973`).
@@ -742,7 +742,7 @@ pub fn astypeComplex64(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype, s: 
     if (mlx.isCpuStream(s)) return astypeComplex64Cpu(res, src, dst_dt);
 
     const src_gpu = if (sm.dtype == .complex64)
-        (mlx.ensureGpuComplex64Box(src) catch return -1)
+        (mlx.ensureGpuComplex64Box(src) catch |err_val| return mlx.failOpErr("astypeComplex64", err_val, &.{}))
     else blk: {
         src.retain();
         break :blk src;
@@ -750,13 +750,13 @@ pub fn astypeComplex64(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype, s: 
     defer src_gpu.release();
 
     const use_vec = sm.flags.contiguous and sm.data_size > 0;
-    const out_layout = if (use_vec) src_gpu.layout() else (contiguousLayout(sm.shapeSlice()) catch return -1);
-    const out = allocLogicalGpuWithLayout(out_layout, dst_dt, true) catch return -1;
+    const out_layout = if (use_vec) src_gpu.layout() else (contiguousLayout(sm.shapeSlice()) catch |err_val| return mlx.failOpErr("astypeComplex64", err_val, &.{}));
+    const out = allocLogicalGpuWithLayout(out_layout, dst_dt, true) catch |err_val| return mlx.failOpErr("astypeComplex64", err_val, &.{});
     errdefer out.release();
     if (out.meta().elemCount() > 0) {
         gpuCopyInplace(src_gpu, out, if (use_vec) .Vector else .General) catch {
             out.release();
-            return -1;
+            return mlx.failOp("astypeComplex64", "invalid argument", &.{});
         };
     }
     mlx.assignLogicalResultPub(res, out);
@@ -822,17 +822,17 @@ fn writeRealFromF32(dst_ptr: [*]u8, idx: usize, dt: mlx_dtype, v: f32) void {
 }
 
 fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_int {
-    src.ensureHostReadable() catch return -1;
+    src.ensureHostReadable() catch |err_val| return mlx.failOpErr("astypeComplex64Cpu", err_val, &.{});
     const sm = src.meta();
     const total = sm.elemCount();
     const shp = sm.shapeSlice();
     const str = sm.stridesSlice();
     if (dst_dt == .complex64) {
-        const out = mlx.allocGpuComplex64Box(shp, false) catch return -1;
+        const out = mlx.allocGpuComplex64Box(shp, false) catch |err_val| return mlx.failOpErr("astypeComplex64Cpu", err_val, &.{});
         if (total > 0) {
             const sp = src.hostPtrAfterEnsure() orelse {
                 out.release();
-                return -1;
+                return mlx.failOp("astypeComplex64Cpu", "invalid argument", &.{});
             };
             const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
             for (0..total) |i| {
@@ -847,7 +847,7 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
         var c_dims: [MAX_DIMS]c_int = @splat(0);
         for (shp, 0..) |d, i| c_dims[i] = d;
         var out_arr = mlx.mlx_array_new();
-        if (mlx.mlx_zeros(&out_arr, if (shp.len > 0) &c_dims else null, shp.len, .float64, mlx.mlx_default_cpu_stream_new()) != 0) return -1;
+        if (mlx.mlx_zeros(&out_arr, if (shp.len > 0) &c_dims else null, shp.len, .float64, mlx.mlx_default_cpu_stream_new()) != 0) return mlx.failOpInner("astypeComplex64Cpu", &.{});
         if (total > 0) {
             const ob = mlx.logicalBoxFromArrPub(out_arr).?;
             const sp = src.hostPtrAfterEnsure().?;
@@ -860,15 +860,15 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
         res.* = out_arr;
         return 0;
     }
-    const out = allocLogicalGpuContiguous(shp, dst_dt, false) catch return -1;
+    const out = allocLogicalGpuContiguous(shp, dst_dt, false) catch |err_val| return mlx.failOpErr("astypeComplex64Cpu", err_val, &.{});
     if (total > 0) {
         const sp = src.hostPtrAfterEnsure() orelse {
             out.release();
-            return -1;
+            return mlx.failOp("astypeComplex64Cpu", "invalid argument", &.{});
         };
         const dp = out.hostPtrAfterEnsure() orelse {
             out.release();
-            return -1;
+            return mlx.failOp("astypeComplex64Cpu", "invalid argument", &.{});
         };
         for (0..total) |i| {
             const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(shp, str, i);
@@ -1050,14 +1050,14 @@ fn gpuUnaryComplex64(src_in: *LogicalBox, comptime op: ComplexUnaryOp) ext.Error
 }
 
 pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp, s: mlx_stream) c_int {
-    const src = mlx.logicalBoxFromArrPub(a) orelse return -1;
-    if (src.isEmpty()) return -1;
+    const src = mlx.logicalBoxFromArrPub(a) orelse return mlx.failOp("unaryComplex64", "invalid argument", &.{a});
+    if (src.isEmpty()) return mlx.failOp("unaryComplex64", "invalid argument", &.{a});
     if (mlx.isCpuStream(s)) {
-        src.ensureHostReadable() catch return -1;
+        src.ensureHostReadable() catch |err_val| return mlx.failOpErr("unaryComplex64", err_val, &.{a});
         const sm = src.meta();
         const total = sm.elemCount();
         const out_mlx: mlx_dtype = if (op == .Conjugate) .complex64 else .float32;
-        const out = allocLogicalGpuContiguous(sm.shapeSlice(), out_mlx, false) catch return -1;
+        const out = allocLogicalGpuContiguous(sm.shapeSlice(), out_mlx, false) catch |err_val| return mlx.failOpErr("unaryComplex64", err_val, &.{a});
         if (total > 0) {
             const sp: [*]const Complex = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
             if (op == .Conjugate) {
@@ -1077,7 +1077,7 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
         mlx.assignLogicalResultPub(res, out);
         return 0;
     }
-    const out = gpuUnaryComplex64(src, op) catch return -1;
+    const out = gpuUnaryComplex64(src, op) catch |err_val| return mlx.failOpErr("unaryComplex64", err_val, &.{a});
     mlx.assignLogicalResultPub(res, out);
     return 0;
 }
@@ -1375,23 +1375,23 @@ pub fn multiplyComplex64(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_str
     defer _ = mlx.mlx_array_free(bc);
 
     if (mlx.mlx_array_dtype(a) == .complex64) {
-        if (mlx.mlx_array_set(&ac, a) != 0) return -1;
+        if (mlx.mlx_array_set(&ac, a) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
     } else {
-        if (mlx.mlx_astype(&ac, a, .complex64, s) != 0) return -1;
+        if (mlx.mlx_astype(&ac, a, .complex64, s) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
     }
     if (mlx.mlx_array_dtype(b) == .complex64) {
-        if (mlx.mlx_array_set(&bc, b) != 0) return -1;
+        if (mlx.mlx_array_set(&bc, b) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
     } else {
-        if (mlx.mlx_astype(&bc, b, .complex64, s) != 0) return -1;
+        if (mlx.mlx_astype(&bc, b, .complex64, s) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
     }
 
-    const ab = mlx.logicalBoxFromArrPub(ac) orelse return -1;
-    const bb = mlx.logicalBoxFromArrPub(bc) orelse return -1;
+    const ab = mlx.logicalBoxFromArrPub(ac) orelse return mlx.failOp("multiplyComplex64", "invalid argument", &.{ a, b });
+    const bb = mlx.logicalBoxFromArrPub(bc) orelse return mlx.failOp("multiplyComplex64", "invalid argument", &.{ a, b });
     if (mlx.isCpuStream(s)) {
-        ab.ensureHostReadable() catch return -1;
-        bb.ensureHostReadable() catch return -1;
-        const bcast = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
-        const out = mlx.allocGpuComplex64Box(bcast.shape[0..bcast.ndim], false) catch return -1;
+        ab.ensureHostReadable() catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
+        bb.ensureHostReadable() catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
+        const bcast = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
+        const out = mlx.allocGpuComplex64Box(bcast.shape[0..bcast.ndim], false) catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
         const total = out.meta().elemCount();
         if (total > 0) {
             const ap: [*]const Complex = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
@@ -1410,7 +1410,7 @@ pub fn multiplyComplex64(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_str
         return 0;
     }
 
-    const out = gpuMultiplyComplex64Inplace(ab, bb, null) catch return -1;
+    const out = gpuMultiplyComplex64Inplace(ab, bb, null) catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
     mlx.assignLogicalResultPub(res, out);
     return 0;
 }
@@ -2670,7 +2670,7 @@ fn fftImpl(
     norm: mlx_fft_norm,
     s: mlx_stream,
 ) c_int {
-    const src = mlx.logicalBoxFromArrPub(a) orelse return -1;
+    const src = mlx.logicalBoxFromArrPub(a) orelse return mlx.failOp("fftImpl", "invalid argument", &.{a});
     if (src.isEmpty()) return mlx.failErr("[fftn] Empty array.");
     const sm = src.meta();
     const nd: usize = sm.ndim;
@@ -2720,7 +2720,7 @@ fn fftImpl(
 
     var cur = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cur);
-    if (mlx.mlx_array_set(&cur, a) != 0) return -1;
+    if (mlx.mlx_array_set(&cur, a) != 0) return mlx.failOpInner("fftImpl", &.{a});
 
     if (any_less) {
         var starts: [MAX_DIMS]c_int = @splat(0);
@@ -2730,7 +2730,7 @@ fn fftImpl(
         var sliced = mlx.mlx_array_new();
         if (mlx.mlx_slice(&sliced, cur, &starts, nd, &stops, nd, &strides_one, nd, s) != 0) {
             _ = mlx.mlx_array_free(sliced);
-            return -1;
+            return mlx.failOp("fftImpl", "invalid argument", &.{a});
         }
         _ = mlx.mlx_array_free(cur);
         cur = sliced;
@@ -2738,11 +2738,11 @@ fn fftImpl(
 
     if (any_greater) {
         // Zero-pad into `in_shape` (matching `mlx/fft.cpp:97-100`: `tmp = zeros(in_shape, a.dtype); slice_update(tmp, in, 0..in.shape)`).
-        var cur_box = mlx.logicalBoxFromArrPub(cur) orelse return -1;
+        var cur_box = mlx.logicalBoxFromArrPub(cur) orelse return mlx.failOp("fftImpl", "invalid argument", &.{a});
         const pad_box = if (sm.dtype == .complex64) blk: {
             if (mlx.isCpuStream(s)) {
-                cur_box.ensureHostReadable() catch return -1;
-                const tmp_b = allocLogicalGpuContiguous(in_shape[0..nd], .complex64, false) catch return -1;
+                cur_box.ensureHostReadable() catch |err_val| return mlx.failOpErr("fftImpl", err_val, &.{a});
+                const tmp_b = allocLogicalGpuContiguous(in_shape[0..nd], .complex64, false) catch |err_val| return mlx.failOpErr("fftImpl", err_val, &.{a});
                 const nb = tmp_b.meta().nbytes();
                 if (nb > 0) @memset(tmp_b.hostPtrAfterEnsure().?[0..nb], 0);
                 // Copy interior on host.
@@ -2771,12 +2771,12 @@ fn fftImpl(
                 }
                 break :blk tmp_b;
             }
-            const tmp_b = allocZeroComplex64Gpu(in_shape[0..nd]) catch return -1;
+            const tmp_b = allocZeroComplex64Gpu(in_shape[0..nd]) catch |err_val| return mlx.failOpErr("fftImpl", err_val, &.{a});
             errdefer tmp_b.release();
             if (cur_box.meta().elemCount() > 0) {
                 gpuCopyInplaceWithByteOffset(cur_box, tmp_b, 0, .GeneralGeneral) catch {
                     tmp_b.release();
-                    return -1;
+                    return mlx.failOp("fftImpl", "invalid argument", &.{a});
                 };
             }
             break :blk tmp_b;
@@ -2790,11 +2790,11 @@ fn fftImpl(
             }
             var zero_val = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(zero_val);
-            if (mlx.mlx_zeros(&zero_val, null, 0, sm.dtype, s) != 0) return -1;
+            if (mlx.mlx_zeros(&zero_val, null, 0, sm.dtype, s) != 0) return mlx.failOpInner("fftImpl", &.{a});
             var padded = mlx.mlx_array_new();
             if (mlx.mlx_pad(&padded, cur, &pad_axes, nd, &low_pad, nd, &high_pad, nd, zero_val, "constant", s) != 0) {
                 _ = mlx.mlx_array_free(padded);
-                return -1;
+                return mlx.failOp("fftImpl", "invalid argument", &.{a});
             }
             _ = mlx.mlx_array_free(cur);
             cur = padded;
@@ -2819,24 +2819,24 @@ fn fftImpl(
     var typed_in = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(typed_in);
     if (mlx.mlx_array_dtype(cur) == in_type) {
-        if (mlx.mlx_array_set(&typed_in, cur) != 0) return -1;
+        if (mlx.mlx_array_set(&typed_in, cur) != 0) return mlx.failOpInner("fftImpl", &.{a});
     } else {
-        if (mlx.mlx_astype(&typed_in, cur, in_type, s) != 0) return -1;
+        if (mlx.mlx_astype(&typed_in, cur, in_type, s) != 0) return mlx.failOpInner("fftImpl", &.{a});
     }
 
-    const in_box = mlx.logicalBoxFromArrPub(typed_in) orelse return -1;
+    const in_box = mlx.logicalBoxFromArrPub(typed_in) orelse return mlx.failOp("fftImpl", "invalid argument", &.{a});
 
     var out_elems: usize = 1;
     for (out_shape[0..nd]) |d| out_elems *= @intCast(d);
 
     const out_box: *LogicalBox = if (out_elems == 0)
-        (allocLogicalGpuContiguous(out_shape[0..nd], out_type, !mlx.isCpuStream(s)) catch return -1)
+        (allocLogicalGpuContiguous(out_shape[0..nd], out_type, !mlx.isCpuStream(s)) catch |err_val| return mlx.failOpErr("fftImpl", err_val, &.{a}))
     else if (mlx.isCpuStream(s))
-        (evalFftCpu(in_box, out_shape[0..nd], out_type, valid_axes[0..axes_num], inverse, real) catch return -1)
+        (evalFftCpu(in_box, out_shape[0..nd], out_type, valid_axes[0..axes_num], inverse, real) catch |err_val| return mlx.failOpErr("fftImpl", err_val, &.{a}))
     else if (axes_num > 1)
-        (ndFftOpGpu(in_box, out_shape[0..nd], out_type, valid_axes[0..axes_num], inverse, real) catch return -1)
+        (ndFftOpGpu(in_box, out_shape[0..nd], out_type, valid_axes[0..axes_num], inverse, real) catch |err_val| return mlx.failOpErr("fftImpl", err_val, &.{a}))
     else
-        (fftOpAlloc(in_box, out_shape[0..nd], out_type, valid_axes[0], inverse, real, .{}, null) catch return -1);
+        (fftOpAlloc(in_box, out_shape[0..nd], out_type, valid_axes[0], inverse, real, .{}, null) catch |err_val| return mlx.failOpErr("fftImpl", err_val, &.{a}));
 
     const scale = fftScaleFactor(n_vals[0..axes_num], norm, inverse) catch {
         out_box.release();
@@ -2855,7 +2855,7 @@ fn fftImpl(
             const sc_c64 = Complex{ .r = @floatCast(scale), .i = 0.0 };
             scale_arr = mlx.mlx_array_new_data(&sc_c64, null, 0, .complex64);
         }
-        if (scale_arr.ctx == null) return -1;
+        if (scale_arr.ctx == null) return mlx.failOp("fftImpl", "invalid argument", &.{a});
         return mlx.mlx_multiply(res, out_arr, scale_arr, s);
     }
 

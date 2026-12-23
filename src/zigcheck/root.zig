@@ -305,6 +305,7 @@ pub const Rule = union(enum) {
     /// outside owners so shape-product guards go through a checked helper (#1140).
     no_raw_mul_in_len_guard: void,
     no_literal_launch_size: NoLiteralLaunchSize,
+    no_unrecorded_neg_one_return: void,
     require_twin_namespace: RequireTwinNamespace,
     error_path_coverage: ErrorPathCoverage,
 };

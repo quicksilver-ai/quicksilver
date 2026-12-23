@@ -63,10 +63,10 @@ pub fn mlx_full_like(res: *mlx_array, a: mlx_array, vals: mlx_array, dtype: mlx_
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var bc_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(bc_vec);
-    if (mlx.mlx_broadcast_arrays(&bc_vec, in_vec, s) != 0) return -1;
+    if (mlx.mlx_broadcast_arrays(&bc_vec, in_vec, s) != 0) return mlx.failOpInner("mlx_full_like", &.{ a, vals });
     var bc_val = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(bc_val);
-    if (mlx.mlx_vector_array_get(&bc_val, bc_vec, 1) != 0) return -1;
+    if (mlx.mlx_vector_array_get(&bc_val, bc_vec, 1) != 0) return mlx.failOpInner("mlx_full_like", &.{ a, vals });
     const nd = mlx.mlx_array_ndim(bc_val);
     if (nd > MAX_DIMS) return mlx.failErr("[full_like] rank exceeds MAX_DIMS");
     var sh: [MAX_DIMS]c_int = @splat(0);
@@ -82,11 +82,11 @@ pub fn mlx_concatenate(res: *mlx_array, arrays: mlx_vector_array, s: mlx_stream)
     for (0..n) |i| {
         var elem = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(elem);
-        if (mlx.mlx_vector_array_get(&elem, arrays, i) != 0) return -1;
+        if (mlx.mlx_vector_array_get(&elem, arrays, i) != 0) return mlx.failOpInner("mlx_concatenate", &.{});
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
-        if (mlx.mlx_flatten(&flat, elem, 0, -1, s) != 0) return -1;
-        if (mlx.mlx_vector_array_append_value(flat_vec, flat) != 0) return -1;
+        if (mlx.mlx_flatten(&flat, elem, 0, -1, s) != 0) return mlx.failOpInner("mlx_concatenate", &.{});
+        if (mlx.mlx_vector_array_append_value(flat_vec, flat) != 0) return mlx.failOpInner("mlx_concatenate", &.{});
     }
     return mlx.mlx_concatenate_axis(res, flat_vec, 0, s);
 }
@@ -108,7 +108,7 @@ pub fn mlx_unstack_axis(res: *mlx_vector_array, a: mlx_array, axis: c_int, s: ml
         defer _ = mlx.mlx_vector_array_free(parts);
         if (mlx.mlx_split(&parts, a, n, ax, s) != 0) {
             _ = mlx.mlx_vector_array_free(out_vec);
-            return -1;
+            return mlx.failOp("mlx_unstack_axis", "invalid argument", &.{a});
         }
         const count = mlx.mlx_vector_array_size(parts);
         for (0..count) |i| {
@@ -116,17 +116,17 @@ pub fn mlx_unstack_axis(res: *mlx_vector_array, a: mlx_array, axis: c_int, s: ml
             defer _ = mlx.mlx_array_free(part);
             if (mlx.mlx_vector_array_get(&part, parts, i) != 0) {
                 _ = mlx.mlx_vector_array_free(out_vec);
-                return -1;
+                return mlx.failOp("mlx_unstack_axis", "invalid argument", &.{a});
             }
             var sq = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(sq);
             if (mlx.mlx_squeeze_axis(&sq, part, ax, s) != 0) {
                 _ = mlx.mlx_vector_array_free(out_vec);
-                return -1;
+                return mlx.failOp("mlx_unstack_axis", "invalid argument", &.{a});
             }
             if (mlx.mlx_vector_array_append_value(out_vec, sq) != 0) {
                 _ = mlx.mlx_vector_array_free(out_vec);
-                return -1;
+                return mlx.failOp("mlx_unstack_axis", "invalid argument", &.{a});
             }
         }
     }
@@ -187,27 +187,27 @@ pub fn mlx_isclose(
 
     var abs_b = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(abs_b);
-    if (mlx.mlx_abs(&abs_b, b, s) != 0) return -1;
+    if (mlx.mlx_abs(&abs_b, b, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var rtol_b = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rtol_b);
-    if (mlx.mlx_multiply(&rtol_b, rtol_arr, abs_b, s) != 0) return -1;
+    if (mlx.mlx_multiply(&rtol_b, rtol_arr, abs_b, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var rhs = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rhs);
-    if (mlx.mlx_add(&rhs, atol_arr, rtol_b, s) != 0) return -1;
+    if (mlx.mlx_add(&rhs, atol_arr, rtol_b, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var diff = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(diff);
-    if (mlx.mlx_subtract(&diff, a, b, s) != 0) return -1;
+    if (mlx.mlx_subtract(&diff, a, b, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var lhs = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(lhs);
-    if (mlx.mlx_abs(&lhs, diff, s) != 0) return -1;
+    if (mlx.mlx_abs(&lhs, diff, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var out = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(out);
-    if (mlx.mlx_less_equal(&out, lhs, rhs, s) != 0) return -1;
+    if (mlx.mlx_less_equal(&out, lhs, rhs, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var a_pos = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a_pos);
@@ -217,10 +217,10 @@ pub fn mlx_isclose(
     defer _ = mlx.mlx_array_free(a_neg);
     var b_neg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b_neg);
-    if (mlx.mlx_isposinf(&a_pos, a, s) != 0) return -1;
-    if (mlx.mlx_isposinf(&b_pos, b, s) != 0) return -1;
-    if (mlx.mlx_isneginf(&a_neg, a, s) != 0) return -1;
-    if (mlx.mlx_isneginf(&b_neg, b, s) != 0) return -1;
+    if (mlx.mlx_isposinf(&a_pos, a, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+    if (mlx.mlx_isposinf(&b_pos, b, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+    if (mlx.mlx_isneginf(&a_neg, a, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+    if (mlx.mlx_isneginf(&b_neg, b, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var a_inf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a_inf);
@@ -228,9 +228,9 @@ pub fn mlx_isclose(
     defer _ = mlx.mlx_array_free(b_inf);
     var any_inf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(any_inf);
-    if (mlx.mlx_logical_or(&a_inf, a_pos, a_neg, s) != 0) return -1;
-    if (mlx.mlx_logical_or(&b_inf, b_pos, b_neg, s) != 0) return -1;
-    if (mlx.mlx_logical_or(&any_inf, a_inf, b_inf, s) != 0) return -1;
+    if (mlx.mlx_logical_or(&a_inf, a_pos, a_neg, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+    if (mlx.mlx_logical_or(&b_inf, b_pos, b_neg, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+    if (mlx.mlx_logical_or(&any_inf, a_inf, b_inf, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var both_pos = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(both_pos);
@@ -238,21 +238,21 @@ pub fn mlx_isclose(
     defer _ = mlx.mlx_array_free(both_neg);
     var both_inf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(both_inf);
-    if (mlx.mlx_logical_and(&both_pos, a_pos, b_pos, s) != 0) return -1;
-    if (mlx.mlx_logical_and(&both_neg, a_neg, b_neg, s) != 0) return -1;
-    if (mlx.mlx_logical_or(&both_inf, both_pos, both_neg, s) != 0) return -1;
+    if (mlx.mlx_logical_and(&both_pos, a_pos, b_pos, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+    if (mlx.mlx_logical_and(&both_neg, a_neg, b_neg, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+    if (mlx.mlx_logical_or(&both_inf, both_pos, both_neg, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var not_any_inf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(not_any_inf);
-    if (mlx.mlx_logical_not(&not_any_inf, any_inf, s) != 0) return -1;
+    if (mlx.mlx_logical_not(&not_any_inf, any_inf, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
-    if (mlx.mlx_logical_and(&masked, out, not_any_inf, s) != 0) return -1;
+    if (mlx.mlx_logical_and(&masked, out, not_any_inf, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     var res_arr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(res_arr);
-    if (mlx.mlx_logical_or(&res_arr, masked, both_inf, s) != 0) return -1;
+    if (mlx.mlx_logical_or(&res_arr, masked, both_inf, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
 
     if (equal_nan) {
         var na = mlx.mlx_array_new();
@@ -261,9 +261,9 @@ pub fn mlx_isclose(
         defer _ = mlx.mlx_array_free(nb);
         var both_nan = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(both_nan);
-        if (mlx.mlx_isnan(&na, a, s) != 0) return -1;
-        if (mlx.mlx_isnan(&nb, b, s) != 0) return -1;
-        if (mlx.mlx_logical_and(&both_nan, na, nb, s) != 0) return -1;
+        if (mlx.mlx_isnan(&na, a, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+        if (mlx.mlx_isnan(&nb, b, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
+        if (mlx.mlx_logical_and(&both_nan, na, nb, s) != 0) return mlx.failOpInner("mlx_isclose", &.{ a, b });
         return mlx.mlx_logical_or(res, res_arr, both_nan, s);
     }
     return mlx.mlx_array_set(res, res_arr);
@@ -280,7 +280,7 @@ pub fn mlx_allclose(
 ) callconv(.c) c_int {
     var ic = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ic);
-    if (mlx_isclose(&ic, a, b, rtol, atol, equal_nan, s) != 0) return -1;
+    if (mlx_isclose(&ic, a, b, rtol, atol, equal_nan, s) != 0) return mlx.failOpInner("mlx_allclose", &.{ a, b });
     return mlx.mlx_all(res, ic, false, s);
 }
 
@@ -295,14 +295,14 @@ pub fn mlx_count_nonzero_axes(
     s: mlx_stream,
 ) callconv(.c) c_int {
     if (a.ctx == null) return mlx.failErr("[count_nonzero] null input");
-    const zero = scalarZero(mlx.mlx_array_dtype(a), s) orelse return -1;
+    const zero = scalarZero(mlx.mlx_array_dtype(a), s) orelse return mlx.failOp("mlx_count_nonzero_axes", "invalid argument", &.{a});
     defer _ = mlx.mlx_array_free(zero);
     var neq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(neq);
-    if (mlx.mlx_not_equal(&neq, a, zero, s) != 0) return -1;
+    if (mlx.mlx_not_equal(&neq, a, zero, s) != 0) return mlx.failOpInner("mlx_count_nonzero_axes", &.{a});
     var nz = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(nz);
-    if (mlx.mlx_astype(&nz, neq, .int32, s) != 0) return -1;
+    if (mlx.mlx_astype(&nz, neq, .int32, s) != 0) return mlx.failOpInner("mlx_count_nonzero_axes", &.{a});
     if (axes_num == 0) {
         return mlx.mlx_array_set(res, nz);
     }
@@ -386,7 +386,7 @@ pub fn mlx_bartlett(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int
     }
     var n = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n);
-    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return -1;
+    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return mlx.failOpInner("mlx_bartlett", &.{});
 
     const factor = mlx.mlx_array_new_float(2.0 / @as(f32, @floatFromInt(M - 1)));
     defer _ = mlx.mlx_array_free(factor);
@@ -395,15 +395,15 @@ pub fn mlx_bartlett(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int
 
     var prod = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prod);
-    if (mlx.mlx_multiply(&prod, factor, n, s) != 0) return -1;
+    if (mlx.mlx_multiply(&prod, factor, n, s) != 0) return mlx.failOpInner("mlx_bartlett", &.{});
 
     var term = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(term);
-    if (mlx.mlx_subtract(&term, prod, one, s) != 0) return -1;
+    if (mlx.mlx_subtract(&term, prod, one, s) != 0) return mlx.failOpInner("mlx_bartlett", &.{});
 
     var ab = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ab);
-    if (mlx.mlx_abs(&ab, term, s) != 0) return -1;
+    if (mlx.mlx_abs(&ab, term, s) != 0) return mlx.failOpInner("mlx_bartlett", &.{});
 
     return mlx.mlx_subtract(res, one, ab, s);
 }
@@ -420,18 +420,18 @@ pub fn mlx_hanning(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int 
     }
     var n = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n);
-    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return -1;
+    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return mlx.failOpInner("mlx_hanning", &.{});
 
     const factor = mlx.mlx_array_new_float(@floatCast(std.math.pi / @as(f64, @floatFromInt(M - 1))));
     defer _ = mlx.mlx_array_free(factor);
 
     var arg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(arg);
-    if (mlx.mlx_multiply(&arg, factor, n, s) != 0) return -1;
+    if (mlx.mlx_multiply(&arg, factor, n, s) != 0) return mlx.failOpInner("mlx_hanning", &.{});
 
     var sn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sn);
-    if (mlx.mlx_sin(&sn, arg, s) != 0) return -1;
+    if (mlx.mlx_sin(&sn, arg, s) != 0) return mlx.failOpInner("mlx_hanning", &.{});
 
     return mlx.mlx_square(res, sn, s);
 }
@@ -448,7 +448,7 @@ pub fn mlx_hamming(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int 
     }
     var n = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n);
-    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return -1;
+    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return mlx.failOpInner("mlx_hamming", &.{});
 
     const factor = mlx.mlx_array_new_float(@floatCast((2.0 * std.math.pi) / @as(f64, @floatFromInt(M - 1))));
     defer _ = mlx.mlx_array_free(factor);
@@ -459,15 +459,15 @@ pub fn mlx_hamming(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int 
 
     var arg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(arg);
-    if (mlx.mlx_multiply(&arg, factor, n, s) != 0) return -1;
+    if (mlx.mlx_multiply(&arg, factor, n, s) != 0) return mlx.failOpInner("mlx_hamming", &.{});
 
     var cs = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cs);
-    if (mlx.mlx_cos(&cs, arg, s) != 0) return -1;
+    if (mlx.mlx_cos(&cs, arg, s) != 0) return mlx.failOpInner("mlx_hamming", &.{});
 
     var prod = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prod);
-    if (mlx.mlx_multiply(&prod, c_right, cs, s) != 0) return -1;
+    if (mlx.mlx_multiply(&prod, c_right, cs, s) != 0) return mlx.failOpInner("mlx_hamming", &.{});
 
     return mlx.mlx_subtract(res, c_left, prod, s);
 }
@@ -484,7 +484,7 @@ pub fn mlx_blackman(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int
     }
     var n = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n);
-    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return -1;
+    if (mlx.mlx_arange(&n, 0.0, @floatFromInt(M), 1.0, .float32, s) != 0) return mlx.failOpInner("mlx_blackman", &.{});
 
     const factor = mlx.mlx_array_new_float(@floatCast((2.0 * std.math.pi) / @as(f64, @floatFromInt(M - 1))));
     defer _ = mlx.mlx_array_free(factor);
@@ -497,27 +497,27 @@ pub fn mlx_blackman(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int
 
     var x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x);
-    if (mlx.mlx_multiply(&x, factor, n, s) != 0) return -1;
+    if (mlx.mlx_multiply(&x, factor, n, s) != 0) return mlx.failOpInner("mlx_blackman", &.{});
 
     var cos_x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cos_x);
-    if (mlx.mlx_cos(&cos_x, x, s) != 0) return -1;
+    if (mlx.mlx_cos(&cos_x, x, s) != 0) return mlx.failOpInner("mlx_blackman", &.{});
 
     var term1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(term1);
-    if (mlx.mlx_multiply(&term1, beta, cos_x, s) != 0) return -1;
+    if (mlx.mlx_multiply(&term1, beta, cos_x, s) != 0) return mlx.failOpInner("mlx_blackman", &.{});
 
     var cos_sq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cos_sq);
-    if (mlx.mlx_square(&cos_sq, cos_x, s) != 0) return -1;
+    if (mlx.mlx_square(&cos_sq, cos_x, s) != 0) return mlx.failOpInner("mlx_blackman", &.{});
 
     var term2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(term2);
-    if (mlx.mlx_multiply(&term2, gamma, cos_sq, s) != 0) return -1;
+    if (mlx.mlx_multiply(&term2, gamma, cos_sq, s) != 0) return mlx.failOpInner("mlx_blackman", &.{});
 
     var diff = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(diff);
-    if (mlx.mlx_subtract(&diff, alpha, term1, s) != 0) return -1;
+    if (mlx.mlx_subtract(&diff, alpha, term1, s) != 0) return mlx.failOpInner("mlx_blackman", &.{});
 
     return mlx.mlx_add(res, diff, term2, s);
 }
@@ -561,15 +561,15 @@ pub fn mlx_kron(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) call
 
     var ra = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ra);
-    if (mlx.mlx_reshape(&ra, a, if (nd > 0) &a_sh else null, 2 * nd, s) != 0) return -1;
+    if (mlx.mlx_reshape(&ra, a, if (nd > 0) &a_sh else null, 2 * nd, s) != 0) return mlx.failOpInner("mlx_kron", &.{ a, b });
 
     var rb = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rb);
-    if (mlx.mlx_reshape(&rb, b, if (nd > 0) &b_sh else null, 2 * nd, s) != 0) return -1;
+    if (mlx.mlx_reshape(&rb, b, if (nd > 0) &b_sh else null, 2 * nd, s) != 0) return mlx.failOpInner("mlx_kron", &.{ a, b });
 
     var prod = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prod);
-    if (mlx.mlx_multiply(&prod, ra, rb, s) != 0) return -1;
+    if (mlx.mlx_multiply(&prod, ra, rb, s) != 0) return mlx.failOpInner("mlx_kron", &.{ a, b });
 
     return mlx.mlx_reshape(res, prod, if (nd > 0) &out_sh else null, nd, s);
 }
@@ -660,30 +660,30 @@ pub fn mlx_tensordot(
     var xt = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xt);
     if (a_nd > 0) {
-        if (mlx.mlx_transpose_axes(&xt, a, &t1, t1_len, s) != 0) return -1;
+        if (mlx.mlx_transpose_axes(&xt, a, &t1, t1_len, s) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
     } else {
-        if (mlx.mlx_array_set(&xt, a) != 0) return -1;
+        if (mlx.mlx_array_set(&xt, a) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
     }
     const x_sh = [_]c_int{ @intCast(size1), @intCast(csize) };
     var xr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xr);
-    if (mlx.mlx_reshape(&xr, xt, &x_sh, 2, s) != 0) return -1;
+    if (mlx.mlx_reshape(&xr, xt, &x_sh, 2, s) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
 
     var yt = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(yt);
     if (b_nd > 0) {
-        if (mlx.mlx_transpose_axes(&yt, b, &t2, t2_len, s) != 0) return -1;
+        if (mlx.mlx_transpose_axes(&yt, b, &t2, t2_len, s) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
     } else {
-        if (mlx.mlx_array_set(&yt, b) != 0) return -1;
+        if (mlx.mlx_array_set(&yt, b) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
     }
     const y_sh = [_]c_int{ @intCast(csize), @intCast(size2) };
     var yr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(yr);
-    if (mlx.mlx_reshape(&yr, yt, &y_sh, 2, s) != 0) return -1;
+    if (mlx.mlx_reshape(&yr, yt, &y_sh, 2, s) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
 
     var mm = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mm);
-    if (mlx.mlx_matmul(&mm, xr, yr, s) != 0) return -1;
+    if (mlx.mlx_matmul(&mm, xr, yr, s) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
 
     return mlx.mlx_reshape(res, mm, if (r_len > 0) &rshape else null, r_len, s);
 }
@@ -746,7 +746,7 @@ pub fn mlx_vecdot(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int, s: m
     }
     var prod = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prod);
-    if (mlx.mlx_multiply(&prod, a, b, s) != 0) return -1;
+    if (mlx.mlx_multiply(&prod, a, b, s) != 0) return mlx.failOpInner("mlx_vecdot", &.{ a, b });
     return mlx.mlx_sum_axis(res, prod, @intCast(ax), false, s);
 }
 
@@ -771,7 +771,7 @@ pub fn mlx_unique(
 
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
-    if (mlx.mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    if (mlx.mlx_flatten(&flat, a, 0, -1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     const n: c_int = @intCast(mlx.mlx_array_size(flat));
     const flat_dt = mlx.mlx_array_dtype(flat);
 
@@ -791,38 +791,38 @@ pub fn mlx_unique(
             return mlx.failErr("[unique] A fill value is required for an empty input with a non-zero size.");
         }
         if (size == 0) {
-            if (mlx.mlx_vector_array_append_value(out_vec, flat) != 0) return -1;
+            if (mlx.mlx_vector_array_append_value(out_vec, flat) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
         } else {
             var fv0 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(fv0);
-            if (mlx.mlx_reshape(&fv0, fill_value, null, 0, s) != 0) return -1;
+            if (mlx.mlx_reshape(&fv0, fill_value, null, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
             var fv_cast = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(fv_cast);
-            if (mlx.mlx_astype(&fv_cast, fv0, flat_dt, s) != 0) return -1;
+            if (mlx.mlx_astype(&fv_cast, fv0, flat_dt, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
             const sh = [_]c_int{size};
             var vals = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(vals);
-            if (mlx.mlx_full(&vals, &sh, 1, fv_cast, flat_dt, s) != 0) return -1;
-            if (mlx.mlx_vector_array_append_value(out_vec, vals) != 0) return -1;
+            if (mlx.mlx_full(&vals, &sh, 1, fv_cast, flat_dt, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+            if (mlx.mlx_vector_array_append_value(out_vec, vals) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
         }
         const sz_sh = [_]c_int{size};
         if (return_index) {
             var idx = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(idx);
-            if (mlx.mlx_zeros(&idx, &sz_sh, 1, .uint32, s) != 0) return -1;
-            if (mlx.mlx_vector_array_append_value(out_vec, idx) != 0) return -1;
+            if (mlx.mlx_zeros(&idx, &sz_sh, 1, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+            if (mlx.mlx_vector_array_append_value(out_vec, idx) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
         }
         if (return_inverse) {
             var inv = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(inv);
-            if (mlx.mlx_zeros(&inv, if (a_nd > 0) &a_sh else null, a_nd, .uint32, s) != 0) return -1;
-            if (mlx.mlx_vector_array_append_value(out_vec, inv) != 0) return -1;
+            if (mlx.mlx_zeros(&inv, if (a_nd > 0) &a_sh else null, a_nd, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+            if (mlx.mlx_vector_array_append_value(out_vec, inv) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
         }
         if (return_counts) {
             var cnt = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(cnt);
-            if (mlx.mlx_zeros(&cnt, &sz_sh, 1, .int32, s) != 0) return -1;
-            if (mlx.mlx_vector_array_append_value(out_vec, cnt) != 0) return -1;
+            if (mlx.mlx_zeros(&cnt, &sz_sh, 1, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+            if (mlx.mlx_vector_array_append_value(out_vec, cnt) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
         }
         ok = true;
         if (res.ctx != null) _ = mlx.mlx_vector_array_free(res.*);
@@ -835,10 +835,10 @@ pub fn mlx_unique(
     var sorted = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sorted);
     if (return_index or return_inverse) {
-        if (mlx.mlx_argsort_axis(&order, flat, 0, s) != 0) return -1;
-        if (mlx.mlx_take_axis(&sorted, flat, order, 0, s) != 0) return -1;
+        if (mlx.mlx_argsort_axis(&order, flat, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_take_axis(&sorted, flat, order, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     } else {
-        if (mlx.mlx_sort_axis(&sorted, flat, 0, s) != 0) return -1;
+        if (mlx.mlx_sort_axis(&sorted, flat, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     }
 
     // boundary = concat({[true], sorted[1..n] != sorted[0..n-1]}, axis=0)
@@ -850,7 +850,7 @@ pub fn mlx_unique(
     var boundary = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(boundary);
     if (n == 1) {
-        if (mlx.mlx_array_set(&boundary, first_true) != 0) return -1;
+        if (mlx.mlx_array_set(&boundary, first_true) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     } else {
         const st1 = [_]c_int{1};
         const sp1 = [_]c_int{n};
@@ -861,44 +861,44 @@ pub fn mlx_unique(
         defer _ = mlx.mlx_array_free(s_hi);
         var s_lo = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(s_lo);
-        if (mlx.mlx_slice(&s_hi, sorted, &st1, 1, &sp1, 1, &str1, 1, s) != 0) return -1;
-        if (mlx.mlx_slice(&s_lo, sorted, &st0, 1, &sp0, 1, &str1, 1, s) != 0) return -1;
+        if (mlx.mlx_slice(&s_hi, sorted, &st1, 1, &sp1, 1, &str1, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_slice(&s_lo, sorted, &st0, 1, &sp0, 1, &str1, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
         var neq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(neq);
-        if (mlx.mlx_not_equal(&neq, s_hi, s_lo, s) != 0) return -1;
+        if (mlx.mlx_not_equal(&neq, s_hi, s_lo, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
         const pair = [_]mlx_array{ first_true, neq };
         const pvec = mlx.mlx_vector_array_new_data(&pair, 2);
         defer _ = mlx.mlx_vector_array_free(pvec);
-        if (mlx.mlx_concatenate_axis(&boundary, pvec, 0, s) != 0) return -1;
+        if (mlx.mlx_concatenate_axis(&boundary, pvec, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     }
 
     // group = cumsum(astype(boundary, uint32), axis=0, reverse=false, inclusive=true) - 1
     var b_u32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b_u32);
-    if (mlx.mlx_astype(&b_u32, boundary, .uint32, s) != 0) return -1;
+    if (mlx.mlx_astype(&b_u32, boundary, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var cs = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cs);
-    if (mlx.mlx_cumsum_axis(&cs, b_u32, 0, false, true, .{ .value = .uint32, .has_value = false }, s) != 0) return -1;
+    if (mlx.mlx_cumsum_axis(&cs, b_u32, 0, false, true, .{ .value = .uint32, .has_value = false }, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     const one_u32 = scalarU32(1);
     defer _ = mlx.mlx_array_free(one_u32);
     var group = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(group);
-    if (mlx.mlx_subtract(&group, cs, one_u32, s) != 0) return -1;
+    if (mlx.mlx_subtract(&group, cs, one_u32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var fill = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(fill);
     if (has_fill) {
         var fv0 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(fv0);
-        if (mlx.mlx_reshape(&fv0, fill_value, null, 0, s) != 0) return -1;
-        if (mlx.mlx_astype(&fill, fv0, flat_dt, s) != 0) return -1;
+        if (mlx.mlx_reshape(&fv0, fill_value, null, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_astype(&fill, fv0, flat_dt, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     } else {
         const st0 = [_]c_int{0};
         const sp1 = [_]c_int{1};
         const str1 = [_]c_int{1};
-        if (mlx.mlx_slice(&fill, sorted, &st0, 1, &sp1, 1, &str1, 1, s) != 0) return -1;
+        if (mlx.mlx_slice(&fill, sorted, &st0, 1, &sp1, 1, &str1, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     }
 
     // For each group g, exactly one sorted index i has boundary[i]==true, so
@@ -908,61 +908,61 @@ pub fn mlx_unique(
     const buf_sh = [_]c_int{buffer_size};
     var z_buf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(z_buf);
-    if (mlx.mlx_zeros(&z_buf, &buf_sh, 1, .int32, s) != 0) return -1;
+    if (mlx.mlx_zeros(&z_buf, &buf_sh, 1, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var ar_i32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ar_i32);
-    if (mlx.mlx_arange(&ar_i32, 1.0, @floatFromInt(n + 1), 1.0, .int32, s) != 0) return -1;
+    if (mlx.mlx_arange(&ar_i32, 1.0, @floatFromInt(n + 1), 1.0, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     const zero_i32 = mlx.mlx_array_new_int(0);
     defer _ = mlx.mlx_array_free(zero_i32);
     var cand = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cand);
-    if (mlx.mlx_where(&cand, boundary, ar_i32, zero_i32, s) != 0) return -1;
+    if (mlx.mlx_where(&cand, boundary, ar_i32, zero_i32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var slots_full = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(slots_full);
-    if (mlx.mlx_scatter_add_axis(&slots_full, z_buf, group, cand, 0, s) != 0) return -1;
+    if (mlx.mlx_scatter_add_axis(&slots_full, z_buf, group, cand, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     const sl_st = [_]c_int{0};
     const sl_sp = [_]c_int{size};
     const sl_str = [_]c_int{1};
     var slots_i32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(slots_i32);
-    if (mlx.mlx_slice(&slots_i32, slots_full, &sl_st, 1, &sl_sp, 1, &sl_str, 1, s) != 0) return -1;
+    if (mlx.mlx_slice(&slots_i32, slots_full, &sl_st, 1, &sl_sp, 1, &sl_str, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var slots = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(slots);
-    if (mlx.mlx_astype(&slots, slots_i32, .uint32, s) != 0) return -1;
+    if (mlx.mlx_astype(&slots, slots_i32, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     const zero_u32 = scalarU32(0);
     defer _ = mlx.mlx_array_free(zero_u32);
     var used = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(used);
-    if (mlx.mlx_greater(&used, slots, zero_u32, s) != 0) return -1;
+    if (mlx.mlx_greater(&used, slots, zero_u32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var slots_clamped = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(slots_clamped);
-    if (mlx.mlx_maximum(&slots_clamped, slots, one_u32, s) != 0) return -1;
+    if (mlx.mlx_maximum(&slots_clamped, slots, one_u32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var positions = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(positions);
-    if (mlx.mlx_subtract(&positions, slots_clamped, one_u32, s) != 0) return -1;
+    if (mlx.mlx_subtract(&positions, slots_clamped, one_u32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var taken_vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(taken_vals);
-    if (mlx.mlx_take_axis(&taken_vals, sorted, positions, 0, s) != 0) return -1;
+    if (mlx.mlx_take_axis(&taken_vals, sorted, positions, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     var unique_vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(unique_vals);
-    if (mlx.mlx_where(&unique_vals, used, taken_vals, fill, s) != 0) return -1;
-    if (mlx.mlx_vector_array_append_value(out_vec, unique_vals) != 0) return -1;
+    if (mlx.mlx_where(&unique_vals, used, taken_vals, fill, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+    if (mlx.mlx_vector_array_append_value(out_vec, unique_vals) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     if (return_index) {
         var idx_out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(idx_out);
-        if (mlx.mlx_take_axis(&idx_out, order, positions, 0, s) != 0) return -1;
-        if (mlx.mlx_vector_array_append_value(out_vec, idx_out) != 0) return -1;
+        if (mlx.mlx_take_axis(&idx_out, order, positions, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_vector_array_append_value(out_vec, idx_out) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     }
 
     if (return_inverse) {
@@ -970,37 +970,37 @@ pub fn mlx_unique(
         defer _ = mlx.mlx_array_free(max_g);
         var clamped = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(clamped);
-        if (mlx.mlx_minimum(&clamped, group, max_g, s) != 0) return -1;
+        if (mlx.mlx_minimum(&clamped, group, max_g, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         const n_sh = [_]c_int{n};
         var z_inv = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(z_inv);
-        if (mlx.mlx_zeros(&z_inv, &n_sh, 1, .uint32, s) != 0) return -1;
+        if (mlx.mlx_zeros(&z_inv, &n_sh, 1, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         var inv_flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inv_flat);
-        if (mlx.mlx_put_along_axis(&inv_flat, z_inv, order, clamped, 0, s) != 0) return -1;
+        if (mlx.mlx_put_along_axis(&inv_flat, z_inv, order, clamped, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         var inv_out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inv_out);
-        if (mlx.mlx_reshape(&inv_out, inv_flat, if (a_nd > 0) &a_sh else null, a_nd, s) != 0) return -1;
-        if (mlx.mlx_vector_array_append_value(out_vec, inv_out) != 0) return -1;
+        if (mlx.mlx_reshape(&inv_out, inv_flat, if (a_nd > 0) &a_sh else null, a_nd, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_vector_array_append_value(out_vec, inv_out) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     }
 
     if (return_counts) {
         const n_sh = [_]c_int{n};
         var ones_n = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ones_n);
-        if (mlx.mlx_ones(&ones_n, &n_sh, 1, .int32, s) != 0) return -1;
+        if (mlx.mlx_ones(&ones_n, &n_sh, 1, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         var cnt_full = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cnt_full);
-        if (mlx.mlx_scatter_add_axis(&cnt_full, z_buf, group, ones_n, 0, s) != 0) return -1;
+        if (mlx.mlx_scatter_add_axis(&cnt_full, z_buf, group, ones_n, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         var cnt_out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cnt_out);
-        if (mlx.mlx_slice(&cnt_out, cnt_full, &sl_st, 1, &sl_sp, 1, &sl_str, 1, s) != 0) return -1;
-        if (mlx.mlx_vector_array_append_value(out_vec, cnt_out) != 0) return -1;
+        if (mlx.mlx_slice(&cnt_out, cnt_full, &sl_st, 1, &sl_sp, 1, &sl_str, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_vector_array_append_value(out_vec, cnt_out) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     }
 
     ok = true;
@@ -1507,7 +1507,7 @@ pub fn mlx_einsum(
     };
     for (0..n_ops) |i| {
         var tmp = mlx.mlx_array_new();
-        if (mlx.mlx_vector_array_get(&tmp, operands, i) != 0) return -1;
+        if (mlx.mlx_vector_array_get(&tmp, operands, i) != 0) return mlx.failOpInner("mlx_einsum", &.{});
         op_arrs[op_len] = tmp;
         op_len += 1;
     }
@@ -1733,7 +1733,7 @@ pub fn mlx_einsum(
     var active_len: usize = n_ops;
     for (0..n_ops) |i| {
         active[i] = mlx.mlx_array_new();
-        if (mlx.mlx_array_set(&active[i], op_arrs[i]) != 0) return -1;
+        if (mlx.mlx_array_set(&active[i], op_arrs[i]) != 0) return mlx.failOpInner("mlx_einsum", &.{});
     }
     defer for (active[0..active_len]) |arr| {
         _ = mlx.mlx_array_free(arr);
@@ -1745,7 +1745,7 @@ pub fn mlx_einsum(
         for (0..st.in_len) |i| {
             if (@popCount(st.in_subs[i].mask) < st.in_subs[i].len) {
                 const p = st.pos[i];
-                const collapsed = collapseRepeats(active[p], &st.in_subs[i], s) catch return -1;
+                const collapsed = collapseRepeats(active[p], &st.in_subs[i], s) catch |err_val| return mlx.failOpErr("mlx_einsum", err_val, &.{});
                 _ = mlx.mlx_array_free(active[p]);
                 active[p] = collapsed;
             }
@@ -1787,7 +1787,7 @@ pub fn mlx_einsum(
                 var summed = mlx.mlx_array_new();
                 if (mlx.mlx_sum_axes(&summed, active[p], &sum_ax, sum_len, false, s) != 0) {
                     _ = mlx.mlx_array_free(summed);
-                    return -1;
+                    return mlx.failOp("mlx_einsum", "invalid argument", &.{});
                 }
                 _ = mlx.mlx_array_free(active[p]);
                 active[p] = summed;
@@ -1861,20 +1861,20 @@ pub fn mlx_einsum(
                 b_batch[0..ab_len],
                 b_concat[0..bk_len],
                 s,
-            ) catch return -1;
+            ) catch |err_val| return mlx.failOpErr("mlx_einsum", err_val, &.{});
             defer _ = mlx.mlx_array_free(td);
 
             if (out_s.len > 0) {
                 var reorder: [MAX_DIMS]c_int = @splat(0);
                 for (out_s.slice(), 0..) |c, i| reorder[i] = char_map[charBit(c).?];
-                if (mlx.mlx_transpose_axes(&step_res, td, &reorder, out_s.len, s) != 0) return -1;
+                if (mlx.mlx_transpose_axes(&step_res, td, &reorder, out_s.len, s) != 0) return mlx.failOpInner("mlx_einsum", &.{});
             } else {
-                if (mlx.mlx_array_set(&step_res, td) != 0) return -1;
+                if (mlx.mlx_array_set(&step_res, td) != 0) return mlx.failOpInner("mlx_einsum", &.{});
             }
         } else {
             var step_arrs: [32]mlx_array = undefined;
             for (0..st.in_len) |i| step_arrs[i] = active[st.pos[i]];
-            step_res = einsumNaive(st.in_subs[0..st.in_len], &st.out_sub, step_arrs[0..st.in_len], s) catch return -1;
+            step_res = einsumNaive(st.in_subs[0..st.in_len], &st.out_sub, step_arrs[0..st.in_len], s) catch |err_val| return mlx.failOpErr("mlx_einsum", err_val, &.{});
         }
 
         // Remove used positions (sorted increasing) and append step_res.
