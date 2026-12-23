@@ -118,4 +118,35 @@ instantiate_scatter_reduce_type(int32, int32_t)
 instantiate_scatter_reduce_type(float16, half)
 instantiate_scatter_reduce_type(float32, float)
 instantiate_scatter_reduce_type(bfloat16, bfloat16_t)
+
+// `slice_update_op_kernel` (jit/indexing.h:78) for the float sums and products; the rest compiles at run time.
+#define instantiate_slice_update_op(tname, T, opname, Op, oc, updc, upds, nw, nd) \
+  template [[host_name("slice_update_" #opname "_" #tname "int_oc_" #oc "_updc_" #updc "_upds_" #upds "_nw" #nw "_nd" #nd)]] \
+  [[kernel]] decltype(slice_update_op_impl<T, int, Op<T>, oc, updc, upds, nw, nd>) \
+  slice_update_op_impl<T, int, Op<T>, oc, updc, upds, nw, nd>;
+
+#define instantiate_slice_update_nd(tname, T, opname, Op, nw, nd) \
+  instantiate_slice_update_op(tname, T, opname, Op, false, true, false, nw, nd) \
+  instantiate_slice_update_op(tname, T, opname, Op, false, false, true, nw, nd) \
+  instantiate_slice_update_op(tname, T, opname, Op, false, false, false, nw, nd)
+
+#define instantiate_slice_update_nw(tname, T, opname, Op, nw) \
+  instantiate_slice_update_op(tname, T, opname, Op, true, true, false, nw, 1) \
+  instantiate_slice_update_op(tname, T, opname, Op, true, false, true, nw, 1) \
+  instantiate_slice_update_nd(tname, T, opname, Op, nw, 0) \
+  instantiate_slice_update_nd(tname, T, opname, Op, nw, 1) \
+  instantiate_slice_update_nd(tname, T, opname, Op, nw, 2) \
+  instantiate_slice_update_nd(tname, T, opname, Op, nw, 3)
+
+#define instantiate_slice_update_type(tname, T) \
+  instantiate_slice_update_nw(tname, T, sum, Sum, 1) \
+  instantiate_slice_update_nw(tname, T, sum, Sum, 2) \
+  instantiate_slice_update_nw(tname, T, sum, Sum, 4) \
+  instantiate_slice_update_nw(tname, T, prod, Prod, 1) \
+  instantiate_slice_update_nw(tname, T, prod, Prod, 2) \
+  instantiate_slice_update_nw(tname, T, prod, Prod, 4)
+
+instantiate_slice_update_type(float16, half)
+instantiate_slice_update_type(float32, float)
+instantiate_slice_update_type(bfloat16, bfloat16_t)
 // clang-format on

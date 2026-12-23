@@ -11,6 +11,7 @@
 //!    - `decideGatherAxis` (`GatherAxis::eval_gpu`, `indexing.cpp:427-504`)
 //!    - `decideScatterAxis` (`ScatterAxis::eval_gpu`, `indexing.cpp:506-629`)
 //!    - `decideMaskedScatter` (`MaskedScatter::eval_gpu`, `indexing.cpp:631-715`)
+//!    - `decideSliceUpdateOp` (`SliceUpdate::eval_gpu` with a reduce type, `indexing.cpp:749-860`)
 //! 2. Stage 2 — Separate mapping & encoding step that maps Stock's chosen kernel onto the
 //!    precompiled AOT Metal units (`kg_ops_mlx_indexing_*`, `.mlx_stock`, `.metal3_2`) validated
 //!    through `op_contract`, or compiles the verbatim Stock `jit_indexing.h` template at runtime
@@ -23,6 +24,7 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_binary = @import("stock_binary.zig");
+const stock_kernel = @import("stock_kernel.zig");
 const stock_reduce = @import("stock_reduce.zig");
 
 pub const MAX_DIMS: usize = ext.types.MAX_DIMS;
@@ -593,6 +595,98 @@ pub fn decideMaskedScatter(
     };
 }
 
+pub const SliceUpdateOpPlan = struct {
+    dtype: ext.DType,
+    op: ScatterOp,
+    large: bool,
+    out_contiguous: bool,
+    upd_contiguous: bool,
+    upd_scalar: bool,
+    nwork: u32,
+    ndim_constant: usize,
+    dims: stock_kernel.Collapsed(2),
+    size: i64,
+    grid_dims: [3]u32,
+    group_dims: [3]u32,
+    kernel_name: KernelName,
+    backing: KernelBacking,
+};
+
+/// Stock MLX v0.33.0 `SliceUpdate::eval_gpu` past the copy, reduce type set (`indexing.cpp:749-860`). `shape` is the
+/// slice; `upd_strides` are the update's over it (0 where broadcast), `out_strides` the output's times the steps.
+pub fn decideSliceUpdateOp(
+    dtype: ext.DType,
+    op: ScatterOp,
+    shape: []const i32,
+    upd_strides: stock_kernel.Strides,
+    out_strides: stock_kernel.Strides,
+    upd_row_contiguous: bool,
+    upd_data_size: u64,
+    out_data_size: u64,
+    out_size: u64,
+) ext.Error!SliceUpdateOpPlan {
+    if (op == .none) return ext.Error.UnsupportedOperation;
+    const upd_scalar = upd_data_size == 1;
+    const dims = stock_kernel.collapse_contiguous_dims(2, shape, .{ if (upd_scalar) out_strides else upd_strides, out_strides });
+    const nd = dims.ndim;
+    const ndim_constant: usize = if (nd > 3) 0 else nd;
+    const last = dims.shape[nd - 1];
+    const nwork: u32 = if (@rem(last, 4) == 0) 4 else if (@rem(last, 2) == 0) 2 else 1;
+
+    // check_contiguity(shape, strides[1]).second (common/utils.h:197-214)
+    var out_contiguous = true;
+    var expect: i64 = 1;
+    var i = nd;
+    while (i > 0) {
+        i -= 1;
+        if (dims.shape[i] != 1 and dims.strides[1][i] != expect) out_contiguous = false;
+        expect *= dims.shape[i];
+    }
+
+    var size: u64 = 1;
+    for (shape) |d| size *= @intCast(d);
+    const int_max = std.math.maxInt(i32);
+    const large = size > int_max or upd_data_size > int_max or out_size > int_max or out_data_size > int_max;
+    const kname = KernelName.print("slice_update_{s}_{s}{s}_{s}_{s}_{s}_nw{d}_nd{d}", .{
+        op.opName(),
+        type_to_name(dtype),
+        if (large) "int64_t" else "int",
+        if (out_contiguous) "oc_true" else "oc_false",
+        if (upd_row_contiguous) "updc_true" else "updc_false",
+        if (upd_scalar) "upds_true" else "upds_false",
+        nwork,
+        ndim_constant,
+    });
+
+    const dim0: u64 = @intCast(last);
+    const dim1: u64 = if (nd > 1) @intCast(dims.shape[nd - 2]) else 1;
+    const grid: [3]u32 = .{
+        @intCast(dim0 / nwork),
+        @intCast(dim1),
+        std.math.cast(u32, size / (dim0 * dim1)) orelse return ext.Error.InvalidShape,
+    };
+    const precompiled = !large and (op == .sum or op == .prod) and
+        (dtype == .float32 or dtype == .float16 or dtype == .bfloat16) and
+        !(upd_row_contiguous and upd_scalar) and
+        (!out_contiguous or (nd == 1 and (upd_row_contiguous or upd_scalar)));
+    return .{
+        .dtype = dtype,
+        .op = op,
+        .large = large,
+        .out_contiguous = out_contiguous,
+        .upd_contiguous = upd_row_contiguous,
+        .upd_scalar = upd_scalar,
+        .nwork = nwork,
+        .ndim_constant = ndim_constant,
+        .dims = dims,
+        .size = @intCast(size),
+        .grid_dims = grid,
+        .group_dims = stock_binary.get_block_dims_common(grid[0], grid[1], grid[2], 10),
+        .kernel_name = kname,
+        .backing = if (precompiled) .{ .precompiled = .kg_ops_mlx_indexing_scatter_reduce } else .jit_tail,
+    };
+}
+
 // ============================================================================
 // Stage 2: Verbatim Stock JIT-Tail Template Builders (indexing.cpp + jit_indexing.h)
 // ============================================================================
@@ -749,6 +843,26 @@ fn buildScatterJitSource(alloc: std.mem.Allocator, plan: *const ScatterPlan) ![]
         \\}}
         \\
     , .{ out_t, idx_t, op_t, plan.nidx, updc_str, plan.nwork, loc_str });
+    return aw.toOwnedSlice();
+}
+
+fn buildSliceUpdateOpJitSource(alloc: std.mem.Allocator, plan: *const SliceUpdateOpPlan) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(metal_units.INDEXING_JIT_PREAMBLE_MSL);
+    const t = get_type_string(plan.dtype);
+    var op_buf: [32]u8 = undefined;
+    const op_t = plan.op.makeOpType(&op_buf, t);
+    var args_buf: [160]u8 = undefined;
+    const args = try std.fmt.bufPrint(&args_buf, "{s}, {s}, {s}, {}, {}, {}, {d}, {d}", .{
+        t,                   if (plan.large) "int64_t" else "int", op_t,       plan.out_contiguous,
+        plan.upd_contiguous, plan.upd_scalar,                      plan.nwork, plan.ndim_constant,
+    });
+    try w.print(
+        \\template [[host_name("{s}")]] [[kernel]] decltype(slice_update_op_impl<{s}>) slice_update_op_impl<{s}>;
+        \\
+    , .{ plan.kernel_name.slice(), args, args });
     return aw.toOwnedSlice();
 }
 
@@ -913,12 +1027,44 @@ fn comptimeMaskedScatterKernelList(comptime dt: ext.DType) []const [:0]const u8 
     }
 }
 
+fn comptimeSliceUpdateOpKernelList(comptime op: ScatterOp, comptime dt: ext.DType) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        const pre = "slice_update_" ++ op.opName() ++ "_" ++ type_to_name(dt) ++ "int_";
+        const upd = [_][:0]const u8{ "updc_true_upds_false", "updc_false_upds_true", "updc_false_upds_false" };
+        var list: [42][:0]const u8 = undefined;
+        var i: usize = 0;
+        for ([_][:0]const u8{ "1", "2", "4" }) |nw| {
+            for (upd[0..2]) |u| {
+                list[i] = pre ++ "oc_true_" ++ u ++ "_nw" ++ nw ++ "_nd1";
+                i += 1;
+            }
+            for (upd) |u| for ([_][:0]const u8{ "0", "1", "2", "3" }) |nd| {
+                list[i] = pre ++ "oc_false_" ++ u ++ "_nw" ++ nw ++ "_nd" ++ nd;
+                i += 1;
+            };
+        }
+        const final = list;
+        return &final;
+    }
+}
+
 fn srcOutContract(comptime dt: ext.DType, comptime kernels: []const [:0]const u8, comptime src_layout: op_contract.Layout) op_contract.OpContract(
     SrcOutArg,
     SingleRoute,
     SrcOutScalars,
     SrcOutDims,
 ) {
+    return srcOutContractRole(dt, kernels, src_layout, .buffer_wo, .row_contiguous);
+}
+
+fn srcOutContractRole(
+    comptime dt: ext.DType,
+    comptime kernels: []const [:0]const u8,
+    comptime src_layout: op_contract.Layout,
+    comptime out_role: op_contract.OperandRole,
+    comptime out_layout: op_contract.Layout,
+) op_contract.OpContract(SrcOutArg, SingleRoute, SrcOutScalars, SrcOutDims) {
     @setEvalBranchQuota(1_000_000);
     return .{
         .args = .init(.{
@@ -933,12 +1079,12 @@ fn srcOutContract(comptime dt: ext.DType, comptime kernels: []const [:0]const u8
                 .in_place_with = null,
             },
             .out = .{
-                .role = .buffer_wo,
+                .role = out_role,
                 .required = true,
                 .rank = op_contract.Rank.any,
                 .dtypes = op_contract.DTypeSet.only(dt),
                 .dtype_as = null,
-                .layout = .init(.{ .stock = .row_contiguous }),
+                .layout = .init(.{ .stock = out_layout }),
                 .extent = .exact,
                 .in_place_with = null,
             },
@@ -1455,3 +1601,66 @@ pub fn encodeMaskedScatter(
     }
 }
 
+fn bindAndLaunchSliceUpdateOp(
+    enc: *ext.Encoder,
+    ticket: anytype,
+    pso: root.Pipeline,
+    upd_t: ext.Tensor,
+    out_t: ext.Tensor,
+    out_offset: i64,
+    plan: *const SliceUpdateOpPlan,
+) ext.Error!void {
+    const nd = plan.dims.ndim;
+    var ndim_i32: i32 = @intCast(nd);
+    var size = plan.size;
+    var off = out_offset;
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(upd_t, 0);
+    try enc.setTensor(out_t, 1);
+    try enc.setBytes(@ptrCast(&plan.dims.shape), nd * @sizeOf(i32), 2);
+    try enc.setBytes(@ptrCast(&plan.dims.strides[0]), nd * @sizeOf(i64), 3);
+    try enc.setValue(i32, &ndim_i32, 4);
+    try enc.setValue(i64, &size, 5);
+    try enc.setBytes(@ptrCast(&plan.dims.strides[1]), nd * @sizeOf(i64), 6);
+    try enc.setValue(i64, &off, 7);
+    try enc.launchThreads(ticket, plan.grid_dims, plan.group_dims);
+}
+
+/// Encode the reducing `SliceUpdate::eval_gpu` (`mlx_slice_update_{add,prod,max,min}`).
+/// Caller must have already copied `src` into `out_t`; `out_offset` is the slice's first element in it.
+pub fn encodeSliceUpdateOp(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    jit_ticket: anytype,
+    upd_t: ext.Tensor,
+    out_t: ext.Tensor,
+    out_offset: i64,
+    plan: *const SliceUpdateOpPlan,
+) ext.Error!void {
+    if (plan.backing == .jit_tail) {
+        recordJitTail(plan.kernel_name.slice());
+        const src_msl = buildSliceUpdateOpJitSource(ctx.allocator, plan) catch return ext.Error.OutOfMemory;
+        defer ctx.allocator.free(src_msl);
+        const pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, src_msl, plan.kernel_name.sliceZ(), .mlx_stock);
+        return bindAndLaunchSliceUpdateOp(enc, jit_ticket, pso, upd_t, out_t, out_offset, plan);
+    }
+    const pso = try ctx.pipelines.getOrCompileStatic(
+        ctx.dev,
+        .msl,
+        metal_units.get(plan.backing.precompiled).source,
+        plan.kernel_name.sliceZ(),
+        .mlx_stock,
+    );
+    const facts: op_contract.Facts(SrcOutArg) = .init(.{ .src = upd_t.facts(), .out = out_t.facts() });
+    switch (plan.op) {
+        inline .sum, .prod => |op| switch (plan.dtype) {
+            inline .float32, .float16, .bfloat16 => |dt| {
+                const contract = comptime srcOutContractRole(dt, comptimeSliceUpdateOpKernelList(op, dt), .strided, .buffer_rw, .strided);
+                const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_t.elemCount() });
+                return bindAndLaunchSliceUpdateOp(enc, v.ticket(), pso, upd_t, out_t, out_offset, plan);
+            },
+            else => return ext.Error.UnsupportedOperation,
+        },
+        else => return ext.Error.UnsupportedOperation,
+    }
+}

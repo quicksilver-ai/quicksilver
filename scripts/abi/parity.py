@@ -109,6 +109,7 @@ FORMS = {
     'prod_special': (0, (2, 2), (0, 1)), 'stock_red': (1, (2, 4), tuple(range(15))),
     'reduce_new_refusals': (1, (3, 3), None),
     'slice_update_op': (2, (2, 2), tuple(range(24))),
+    'slice_update_op_tr': (2, (4, 4), tuple(range(8))),
     'slice_update_neg': (2, (2, 2), (0, 1)),
     'slice_update_op_special': (0, (2, 2), (0, 1, 2, 3)),
     'slice_update_op_nan_bits': (0, (2, 2), (0, 1, 2, 3)),

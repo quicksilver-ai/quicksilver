@@ -6457,3 +6457,67 @@ test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity,
         try case.finish();
     }
 }
+
+test "mlx_slice_update_{add,prod,max}: one in-place kernel after the copy, source layout kept" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const B = 2;
+    const S = 5;
+    const H = 4;
+    const D = 16;
+    var data: [B * S * H * D]f32 = undefined;
+    for (&data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 37)) - 18.0;
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1369_0601 });
+    defer case.deinit();
+    const x = (try case.mlxInput("x", .float32, &.{ B, S, H, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &data } })).mlx_arr.?;
+    var tr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(tr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&tr, x, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+    _ = try case.dimsAllow(.{ .one = 1 }, .{ .one = &.{.one} });
+    const two = (try case.mlxInput("two", .float32, &.{1}, .{ .set = .{ .literal_f32 = &.{2.0} } })).mlx_arr.?;
+    const row = [_]f32{ 3, -5, 7, 0.5 };
+    const row_arr = (try case.mlxInput("row", .float32, &.{4}, .{ .set = .{ .literal_f32 = &row } })).mlx_arr.?;
+
+    const Case = struct { op: enum { add, prod, max }, upd: m.mlx_array, start: c_int, stop: c_int, step: c_int };
+    const cases = [_]Case{
+        .{ .op = .prod, .upd = two, .start = 0, .stop = D / 2, .step = 1 },
+        .{ .op = .add, .upd = row_arr, .start = 1, .stop = 9, .step = 2 },
+        .{ .op = .prod, .upd = row_arr, .start = 15, .stop = 7, .step = -2 },
+        .{ .op = .max, .upd = row_arr, .start = 4, .stop = 8, .step = 1 }, // compiled at run time
+        .{ .op = .add, .upd = two, .start = 0, .stop = D, .step = 1 }, // full slice: the plain binary op
+    };
+    for (cases) |c| {
+        const start = [_]c_int{ 0, 0, 0, c.start };
+        const stop = [_]c_int{ B, H, S, c.stop };
+        const step = [_]c_int{ 1, 1, 1, c.step };
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const f = switch (c.op) {
+            .add => &m.mlx_slice_update_add,
+            .prod => &m.mlx_slice_update_prod,
+            .max => &m.mlx_slice_update_max,
+        };
+        try std.testing.expectEqual(@as(c_int, 0), f(&out, tr, c.upd, &start, 4, &stop, 4, &step, 4, s));
+        // MLX's copy keeps a contiguous source's strides.
+        try std.testing.expectEqualSlices(usize, m.mlx_array_strides(tr)[0..4], m.mlx_array_strides(out)[0..4]);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        const n: usize = @intCast(@divTrunc(@as(c_int, @intCast(@abs(c.stop - c.start))) + @as(c_int, @intCast(@abs(c.step))) - 1, @as(c_int, @intCast(@abs(c.step)))));
+        var want = data;
+        for (0..B * S * H) |r| for (0..n) |k| {
+            const at: usize = @intCast(c.start + @as(c_int, @intCast(k)) * c.step);
+            const u: f32 = if (c.upd.ctx == two.ctx) 2.0 else row[k];
+            const p = &want[r * D + at];
+            p.* = switch (c.op) {
+                .add => p.* + u,
+                .prod => p.* * u,
+                .max => @max(p.*, u),
+            };
+        };
+        try std.testing.expectEqualSlices(f32, &want, got[0..want.len]);
+    }
+    for (data, 0..) |v, i| try std.testing.expectEqual(v, m.mlx_array_data_float32(x).?[i]);
+    try case.finish();
+}

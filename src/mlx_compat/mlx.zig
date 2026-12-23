@@ -9921,6 +9921,12 @@ fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
         src.retain();
         return src;
     }
+    return copyBoxStock(src, target_dt);
+}
+
+/// Stock `copy_gpu(in, out, contiguous && size == data_size ? Vector : General)`: unlike `copyBoxContiguous`, a
+/// contiguous input keeps its strides.
+fn copyBoxStock(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
     const total = src.meta().elemCount();
     if (total == 0) return allocOutputBox(src.meta().shapeSlice(), target_dt);
 
@@ -10909,8 +10915,6 @@ pub fn mlx_slice_update(
     return 0;
 }
 
-const SliceUpdateOp = enum { add, max, min, prod };
-
 fn runSliceUpdateOp(
     comptime op_name: []const u8,
     res: *mlx_array,
@@ -10922,7 +10926,7 @@ fn runSliceUpdateOp(
     stop_num: usize,
     strides: ?[*]const c_int,
     strides_num: usize,
-    comptime op: SliceUpdateOp,
+    comptime op: stock_indexing.ScatterOp,
     s: mlx_stream,
 ) c_int {
     const src = deviceBoxFromArr(op_name, src_arr) orelse return -1;
@@ -10935,6 +10939,7 @@ fn runSliceUpdateOp(
     const sr_p = strides orelse return -1;
 
     var slice_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var starts: [ext.types.MAX_DIMS]i64 = @splat(0);
     var total: u32 = 1;
     var has_neg_strides = false;
     var full_slice = true;
@@ -10946,6 +10951,7 @@ fn runSliceUpdateOp(
         const len: i64 = if (step > 0) blk_p: {
             const s0 = clampSliceIdx(st_p[d], dim);
             const s1 = clampSliceIdx(sp_p[d], dim);
+            starts[d] = s0;
             break :blk_p if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
         } else blk_n: {
             var s0: i64 = st_p[d];
@@ -10954,6 +10960,7 @@ fn runSliceUpdateOp(
             var s1: i64 = sp_p[d];
             if (s1 < 0) s1 += dim;
             s1 = std.math.clamp(s1, -1, dim - 1);
+            starts[d] = s0;
             const astep = -step;
             break :blk_n if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
         };
@@ -10974,47 +10981,62 @@ fn runSliceUpdateOp(
         return 0;
     }
 
-    var upd_cast = mlx_array_new();
-    defer _ = mlx_array_free(upd_cast);
-    const src_mlx_dt = fromQsDType(src.meta().dtype);
-    if (upd_raw.meta().dtype != src.meta().dtype) {
-        if (mlx_astype(&upd_cast, update_arr, src_mlx_dt, s) != 0) return -1;
-    } else {
-        if (mlx_array_set(&upd_cast, update_arr) != 0) return -1;
+    // ops.cpp:988-1001: a full slice with positive steps is the plain binary op.
+    if (!has_neg_strides and full_slice) {
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, fromQsDType(src.meta().dtype), s) != 0) return -1;
+        return switch (op) {
+            .sum => mlx_add(res, src_arr, upd_cast, s),
+            .max => mlx_maximum(res, src_arr, upd_cast, s),
+            .min => mlx_minimum(res, src_arr, upd_cast, s),
+            .prod => mlx_multiply(res, src_arr, upd_cast, s),
+            .none => comptime unreachable,
+        };
     }
 
-    var combined = mlx_array_new();
-    defer _ = mlx_array_free(combined);
-    {
-        var cur = mlx_array_new();
-        defer _ = mlx_array_free(cur);
-        if (mlx_slice(&cur, src_arr, start, start_num, stop, stop_num, strides, strides_num, s) != 0) return -1;
-        const bin_rc = switch (op) {
-            .add => mlx_add(&combined, cur, upd_cast, s),
-            .max => mlx_maximum(&combined, cur, upd_cast, s),
-            .min => mlx_minimum(&combined, cur, upd_cast, s),
-            .prod => mlx_multiply(&combined, cur, upd_cast, s),
-        };
-        if (bin_rc != 0) return -1;
+    const upd = castBox(upd_raw, src.meta().dtype) catch return -1;
+    defer upd.release();
+    upd.materializeIfLazy() catch return -1;
+    const upd_nd: usize = upd.meta().ndim;
+    var upd_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (nd - upd_nd..nd) |d| {
+        const ui = d - (nd - upd_nd);
+        if (upd.meta().shape[ui] == slice_dims[d]) upd_strides[d] = upd.meta().strides[ui];
     }
-    // Match stock ops.cpp:988-1001 + reduction/ops.h Max/Min: full positive-stride slices run
-    // binary maximum/minimum (preserving input NaN bits); partial or negative-stride slices run
-    // SliceUpdate with reduction Max/Min, which canonicalizes any NaN result to quiet NaN.
-    const is_full_pos_slice = !has_neg_strides and full_slice;
-    if (!is_full_pos_slice and (op == .max or op == .min) and isFloatDType(src.meta().dtype)) {
-        var is_nan = mlx_array_new();
-        defer _ = mlx_array_free(is_nan);
-        if (mlx_isnan(&is_nan, combined, s) != 0) return -1;
-        const qnan = floatScalar(std.math.nan(f64), src.meta().dtype);
-        if (qnan.ctx == null) return -1;
-        defer _ = mlx_array_free(qnan);
-        var canonical = mlx_array_new();
-        defer _ = mlx_array_free(canonical);
-        if (mlx_where(&canonical, is_nan, qnan, combined, s) != 0) return -1;
-        if (mlx_array_set(&combined, canonical) != 0) return -1;
+
+    // SliceUpdate::eval_gpu (indexing.cpp:733-860): copy the source, then one kernel updates the slice in place.
+    const out = copyBoxStock(src, src.meta().dtype) catch return -1;
+    defer out.release();
+    var out_offset: i64 = 0;
+    var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (0..nd) |d| {
+        out_offset += starts[d] * out.meta().strides[d];
+        out_strides[d] = out.meta().strides[d] * sr_p[d];
     }
-    // `cur` is now released, so `mlx_slice_update` can still donate `src_arr` if `res.ctx == src_arr.ctx`.
-    return mlx_slice_update(res, src_arr, combined, start, start_num, stop, stop_num, strides, strides_num, s);
+    const plan = stock_indexing.decideSliceUpdateOp(
+        src.meta().dtype,
+        op,
+        slice_dims[0..nd],
+        upd_strides,
+        out_strides,
+        // broadcast_to clears the flag when it grows the array
+        upd.layout().flags.row_contiguous and upd.meta().elemCount() == total,
+        upd.layout().data_size,
+        out.layout().data_size,
+        out.meta().elemCount(),
+    ) catch return -1;
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off: i64, pl: stock_indexing.SliceUpdateOpPlan) ext.Error!void {
+            return stock_indexing.encodeSliceUpdateOp(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, ot, off, &pl);
+        }
+    };
+    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch return -1), out.outputTensor(), out_offset, plan }) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    assignRetained(res, out);
+    return 0;
 }
 
 pub fn mlx_slice_update_add(
@@ -11029,7 +11051,7 @@ pub fn mlx_slice_update_add(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    return runSliceUpdateOp("slice_update_add", res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, .add, s);
+    return runSliceUpdateOp("slice_update_add", res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, .sum, s);
 }
 
 pub fn mlx_slice_update_max(

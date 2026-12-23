@@ -6921,6 +6921,16 @@ static void f_slice_update_neg(const row *r) {
     }
     release(src);
 }
+// param: op (0=add,1=max,2=min,3=prod) + 4 for an array update instead of a scalar. The source is a transposed view, half
+// of its last axis is updated: the scaled long-context RoPE (`x.at[..., :dim].multiply(scale)`).
+static void f_slice_update_op_tr(const row *r) {
+    mlx_array x=signed_in(r,0),src=mlx_array_new(),upd;
+    OK(mlx_transpose_axes(&src,x,(int[]){0,2,1,3},4,s));
+    int half=r->dims[3]/2, ud[4]={r->dims[0],r->dims[2],r->dims[1],half};
+    upd=make_with(r->dt,ud,r->param<4?0:4,r->seeds[1],signed_value);
+    RUN(call_slice_update_op(r->param%4,&y,src,upd,(int[]){0,0,0,0},4,ud,4,(int[]){1,1,1,1},4));
+    release(upd); release(src); release(x);
+}
 static void f_slice_update_op_special(const row *r) {
     static const float svals[8]={-0.0f, 0.0f, NAN, 1.5f, -2.0f, INFINITY, -0.0f, 3.0f};
     static const float uvals[4]={0.0f, -0.0f, 2.0f, NAN};

@@ -2656,6 +2656,12 @@ slice_update_prod.scalar.f16	mlx_slice_update_prod	slice_update_op	20	float16	6x
 slice_update_prod.bcast1d.i32	mlx_slice_update_prod	slice_update_op	21	int32	6x8	19,29
 slice_update_prod.mixed.i32	mlx_slice_update_prod	slice_update_op	22	int32	6x8	23,31
 slice_update_prod.empty.f32	mlx_slice_update_prod	slice_update_op	23	float32	6x8	29,37
+slice_update_prod.transposed_scalar.f16	mlx_slice_update_prod+mlx_transpose_axes	slice_update_op_tr	3	float16	1x5x4x16	11,17
+slice_update_prod.transposed_scalar.bf16	mlx_slice_update_prod+mlx_transpose_axes	slice_update_op_tr	3	bfloat16	2x5x4x16	11,17
+slice_update_add.transposed_scalar.f32	mlx_slice_update_add+mlx_transpose_axes	slice_update_op_tr	0	float32	1x5x4x12	11,17
+slice_update_add.transposed_array.bf16	mlx_slice_update_add+mlx_transpose_axes	slice_update_op_tr	4	bfloat16	1x5x4x16	11,17
+slice_update_max.transposed_array.f32	mlx_slice_update_max+mlx_transpose_axes	slice_update_op_tr	5	float32	2x5x4x6	11,17
+slice_update_prod.transposed_array.i32	mlx_slice_update_prod+mlx_transpose_axes	slice_update_op_tr	7	int32	1x5x4x16	11,17
 slice_update_op_special.add.f32	mlx_slice_update_add	slice_update_op_special	0	float32	2x4	-
 slice_update_op_special.max.f32	mlx_slice_update_max	slice_update_op_special	1	float32	2x4	-
 slice_update_op_special.min.bf16	mlx_slice_update_min	slice_update_op_special	2	bfloat16	2x4	-
