@@ -224,7 +224,7 @@ FORMS = {
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
     'softmax_multi': (1, (1, 4), (0, 1, 2, 3, 4, 5)),
     'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),
-    'sdpa_causal_sinks': (4, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
+    'sdpa_causal_sinks': (4, (4, 4), None), 'sdpa_gqa': (3, (4, 4), 'int'), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
     'gather_qmm_sorted': (2, (3, 3), tuple(range(16))),
     'gather_qmv': (2, (3, 3), tuple(range(13))),
