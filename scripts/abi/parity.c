@@ -2174,6 +2174,86 @@ static void f_mxfp_gather_qmm(const row *r) {
     release(packed); release(scales); release(a); release(ids);
     release(pw); release(sw);
 }
+// Sorted and route-boundary bf16 MXFP8 gather_qmm cases (#1337):
+// shape = Bx1xK (x), seeds = (w_seed, x_seed).
+// Multi-scale bf16 values spanning 2^-6..2^6 per 32-element group so f32 summation order across
+// K groups (NAX MMA vs 32-lane qmv vs 8-lane scalar) is non-associative and sensitive to rounding.
+static mlx_array make_bf16_multiscale(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    uint16_t *data=malloc(n*sizeof(uint16_t));
+    for(size_t i=0;i<n;i++) {
+        uint32_t g=(uint32_t)(i>>5);
+        uint32_t hg=mix32(g^mix32((uint32_t)seed));
+        uint32_t h=mix32((uint32_t)i^mix32((uint32_t)seed*3u+17u));
+        int exp_shift=(int)((hg>>20)%13u)-6; // 2^-6 .. 2^6 per 32-elem group
+        float mant=1.f+(float)(h&127u)/128.f;
+        float v=ldexpf(mant,exp_shift);
+        if(h>>31) v=-v;
+        data[i]=bf16_bits(v);
+    }
+    mlx_array a=mlx_array_new_data(data,dims,rank,MLX_BFLOAT16);
+    free(data);
+    return a;
+}
+static void f_mxfp8_gather_qmm_sorted(const row *r) {
+    static const int canary_counts[8]={70,0,5,33,64,17,140,11};
+    static const int bm64_counts[8]={0,1,129,0,64,15,290,61};
+    static const int ak_counts[8]={0,1,12,0,15,1,7,4};
+    static const int below_counts[16]={0,1,7,0,5,1,0,8,4,0,6,1,9,0,3,3};
+    note_input(r,r->dt);
+    int B=r->dims[0], K=r->dims[2];
+    int E=8, N=128;
+    bool sorted=true, bcast_i32=false;
+    uint32_t *ids=malloc((size_t)B*sizeof(uint32_t));
+    int pos=0;
+    switch(r->param) {
+        case 0: E=8; N=128;  for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break; // bm=32 aligned
+        case 1: E=8; N=96;   for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break; // bm=32 align_N=0
+        case 2: E=8; N=80;   for(int e=0;e<8;e++) for(int i=0;i<ak_counts[e];i++) ids[pos++]=(uint32_t)e; break;     // bm=32 align_N=0, align_K=0 (K=96)
+        case 3: E=8; N=1024; for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;   // bm=64 gate_up (B/E=70>=64)
+        case 4: E=8; N=2048; for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;   // bm=64 down (B/E=70>=64)
+        case 5: // E=64, B=264 (B/E=4 exact threshold boundary), uneven with empty & 1-row experts
+            E=64; N=512;
+            for(int e=0;e<64;e++) {
+                int cnt=(e%4==0)?0:((e%4==1)?1:((e%4==2)?4:11)); // 16*(0+1+4+11)=256; +8 on e=7 -> 264
+                if(e==7) cnt+=8;
+                for(int i=0;i<cnt;i++) ids[pos++]=(uint32_t)e;
+            }
+            break;
+        case 6: E=16; N=128; for(int e=0;e<16;e++) for(int i=0;i<below_counts[e];i++) ids[pos++]=(uint32_t)e; break; // B/E=3<4 -> qmv_fast
+        case 7: E=2; N=128; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)(i>=3?1:0); break;                             // B=8<16 -> qmv_fast
+        case 8: E=8; N=128; sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*5+3)%E); break;              // unsorted -> qmv_fast
+        case 9: E=8; N=68;  sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*3+1)%E); break;              // N%8!=0 -> qmv slow
+        case 10: E=8; N=64; sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*3+1)%E); break;              // K=128%256!=0 -> qmv slow
+        case 11: E=16; N=128; sorted=false; bcast_i32=true; pos=B; break;                                            // explicit lhs+rhs int32 -> qmv_fast
+        default: fprintf(stderr,"bad mxfp8_gather_qmm_sorted param %d\n",r->param); exit(3);
+    }
+    if(pos!=B) { fprintf(stderr,"mxfp8_gather_qmm_sorted count mismatch %d != %d\n",pos,B); exit(3); }
+    mlx_array x=make_bf16_multiscale(r->dims,r->rank,r->seeds[1]);
+    mlx_array w=make_bf16_multiscale((int[]){E,N,K},3,r->seeds[0]);
+    mlx_vector_array parts=mlx_vector_array_new();
+    OK(mlx_quantize(&parts,w,mxfp_group(0),mxfp_bits(0),"mxfp8",none,s));
+    mlx_array pw=mlx_array_new(), sw=mlx_array_new();
+    OK(mlx_vector_array_get(&pw,parts,0));
+    OK(mlx_vector_array_get(&sw,parts,1));
+    OK(mlx_vector_array_free(parts));
+    release(w);
+    if(bcast_i32) {
+        static const int32_t lhs_i32[4]={3,0,2,1};
+        static const int32_t rhs_i32[8]={15,3,0,15,7,14,4,1};
+        mlx_array lhs=mlx_array_new_data(lhs_i32,(int[]){4,1},2,MLX_INT32);
+        mlx_array rhs=mlx_array_new_data(rhs_i32,(int[]){4,2},2,MLX_INT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,none,lhs,rhs,true,mxfp_group(0),mxfp_bits(0),"mxfp8",none,false,s));
+        release(lhs); release(rhs);
+    } else {
+        mlx_array idx=mlx_array_new_data(ids,&B,1,MLX_UINT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,none,none,idx,true,mxfp_group(0),mxfp_bits(0),"mxfp8",none,sorted,s));
+        release(idx);
+    }
+    free(ids);
+    release(x); release(pw); release(sw);
+}
 static void ignore_error(const char *msg,void *data) { (void)msg; (void)data; }
 typedef struct { int calls; char last[256]; } err_capture;
 static void noop_dtor(void *data) { (void)data; }

@@ -16599,7 +16599,7 @@ pub fn mlx_gather_qmm(
             if (deviceBoxFromArr("gather_qmm", biases)) |bb| {
                 if (bb.storage != .empty) return failErr("mlx_gather_qmm: Biases must be null for quantization mode");
             }
-            return mxfpGatherQmm(res, x, w, scales, lhs_indices, rhs_indices, transpose_w, group_size, bits, fp_mode, global_scale, s);
+            return mxfpGatherQmm(res, x, w, scales, lhs_indices, rhs_indices, transpose_w, group_size, bits, fp_mode, global_scale, sorted_indices, s);
         }
     }
     if (deviceBoxFromArr("gather_qmm", global_scale)) |gs_box| {
@@ -20356,6 +20356,7 @@ fn mxfpGatherQmm(
     bits: mlx_optional_int,
     mode: root.mlx_mxfp.Mode,
     global_scale: mlx_array,
+    sorted_indices: bool,
     s: mlx_stream,
 ) c_int {
     if (!transpose_w) return failErr("mlx_gather_qmm: mxfp requires transpose=true");
@@ -20437,6 +20438,190 @@ fn mxfpGatherQmm(
         (std.math.cast(u32, lc.meta().elemCount()) orelse return failErr("mlx_gather_qmm: M_batch overflow"))
     else
         lhs_batches;
+
+    // Stock MLX 0.33.0 single route owner (#1337) for bf16 MXFP8 R==1 gather_qmm:
+    // - sorted grouped `mxfp8_gather_qmm_rhs_nax` (NAX, bm 32/64) or `mxfp8_gather_qmm_rhs`
+    //   (non-NAX, bm 16) when `B >= 16 && sorted_indices && !has_lhs && has_rhs && B/E >= 4`;
+    // - Metal 3.2 `mxfp8_gather_qmv{,_fast}` otherwise (both NAX and non-NAX).
+    if (mode == .mxfp8 and M_batch > 0 and R == 1 and N > 0 and gs_c == null and xb_raw.meta().dtype == .bfloat16) blk_mxfp_route: {
+        if (lhs_batches == 0) return failErr("mlx_gather_qmm: zero lhs_batches");
+        const b_i32 = std.math.cast(i32, M_batch) orelse break :blk_mxfp_route;
+        const e_i32 = std.math.cast(i32, E) orelse break :blk_mxfp_route;
+        const n_i32 = std.math.cast(i32, N) orelse break :blk_mxfp_route;
+        const k_i32 = std.math.cast(i32, K) orelse break :blk_mxfp_route;
+        const x_rows_i32 = std.math.cast(i32, lhs_batches) orelse break :blk_mxfp_route;
+        const supports_nax = blk_nax: {
+            const ac = activeContext() catch |e| return failErr(@errorName(e));
+            defer ac.release();
+            break :blk_nax ac.ctx.dev.info.supportsNax();
+        };
+        const route = stock_route.routeGatherQmm(.{
+            .mode = .mxfp8,
+            .dtype = .bfloat16,
+            .bits = 8,
+            .group_size = 32,
+            .transpose = transpose_w,
+            .m = 1,
+            .b = b_i32,
+            .e = e_i32,
+            .n = n_i32,
+            .k = k_i32,
+            .sorted_indices = sorted_indices,
+            .has_lhs_indices = has_lhs,
+            .has_rhs_indices = has_rhs,
+            .supports_nax = supports_nax,
+        });
+        switch (route) {
+            .rhs => |plan| {
+                const wb_s = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+                defer wb_s.release();
+                const sb_s = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+                defer sb_s.release();
+                const x_rc = if (lhs_batches == M_batch)
+                    (ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e)))
+                else blk_x: {
+                    var bcast_x: [ext.types.MAX_DIMS]c_int = @splat(0);
+                    for (0..batch_nd) |i| bcast_x[i] = @intCast(out_dims[i]);
+                    bcast_x[batch_nd] = 1;
+                    bcast_x[batch_nd + 1] = k_i32;
+                    var xv = mlx_array_new();
+                    defer _ = mlx_array_free(xv);
+                    if (mlx_broadcast_to(&xv, x, &bcast_x, batch_nd + 2, s) != 0) return failErr("mlx_gather_qmm: x broadcast failed");
+                    const xvb = deviceBoxFromArr("mxfpGatherQmm", xv) orelse return failErr("mlx_gather_qmm: null x_view");
+                    break :blk_x ensureContiguousBox(xvb) catch |e| return failErr(@errorName(e));
+                };
+                defer x_rc.release();
+
+                const rhs_u32 = castBox(rhs_c.?, .uint32) catch |e| return failErr(@errorName(e));
+                defer rhs_u32.release();
+
+                const offset_dims = [_]i32{e_i32};
+                const RunnerRhs = struct {
+                    fn run(
+                        ctx: *root.Context,
+                        enc: *ext.Encoder,
+                        outs: []const *ArrayBox,
+                        pl: stock_route.RhsPlan,
+                        xt: ext.Tensor,
+                        wt_: ext.Tensor,
+                        st: ext.Tensor,
+                        idx: ext.Tensor,
+                        m_r: i32,
+                        n_d: i32,
+                        k_d: i32,
+                        e_d: i32,
+                    ) ext.Error!void {
+                        try stock_route.encodeGatherQmmRhs(
+                            ctx,
+                            enc,
+                            pl,
+                            xt,
+                            wt_,
+                            st,
+                            null,
+                            idx,
+                            outs[0].outputTensor(),
+                            outs[1].outputTensor(),
+                            m_r,
+                            n_d,
+                            k_d,
+                            e_d,
+                        );
+                    }
+                };
+                const x_t = x_rc.gpuTensor() catch |e| return failErr(@errorName(e));
+                const w_t = wb_s.gpuTensor() catch |e| return failErr(@errorName(e));
+                const s_t = sb_s.gpuTensor() catch |e| return failErr(@errorName(e));
+                const idx_t = rhs_u32.gpuTensor() catch |e| return failErr(@errorName(e));
+                const outs = encodeOpAllocN(
+                    2,
+                    &.{ x_rc, wb_s, sb_s, rhs_u32 },
+                    .{
+                        .{ .dims = &offset_dims, .dt = .int32 },
+                        .{ .dims = out_dims[0..out_nd], .dt = .bfloat16 },
+                    },
+                    RunnerRhs.run,
+                    .{ plan, x_t, w_t, s_t, idx_t, b_i32, n_i32, k_i32, e_i32 },
+                ) catch |e| return failErr(@errorName(e));
+                outs[0].release();
+                defer outs[1].release();
+                assignRetained(res, outs[1]);
+                return 0;
+            },
+            .qmv => |plan| {
+                const xb_s = ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e));
+                defer xb_s.release();
+                const wb_s = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+                defer wb_s.release();
+                const sb_s = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+                defer sb_s.release();
+
+                const lhs_q_opt: ?*ArrayBox = if (has_lhs) lhs_b_raw else null;
+                const rhs_q_opt: ?*ArrayBox = if (has_rhs) rhs_b_raw else null;
+                const gi = gatherBroadcastIndices(lhs_q_opt, rhs_q_opt, xb_s.meta().shape[0 .. x_nd - 2], wb_s.meta().shape[0..1]) catch {
+                    return failErr("mlx_gather_qmm: indices must be integer and broadcast together");
+                };
+                defer gi.release();
+                const lhs_u32 = normalizeGatherIndexU32(gi.lhs, x_rows_i32, s) catch |e| return failErr(@errorName(e));
+                defer lhs_u32.release();
+                const rhs_u32 = normalizeGatherIndexU32(gi.rhs, e_i32, s) catch |e| return failErr(@errorName(e));
+                defer rhs_u32.release();
+
+                const RunnerQmv = struct {
+                    fn run(
+                        ctx: *root.Context,
+                        enc: *ext.Encoder,
+                        outs: []const *ArrayBox,
+                        pl: stock_route.GatherQmvPlan,
+                        xt: ext.Tensor,
+                        wt_: ext.Tensor,
+                        st: ext.Tensor,
+                        lt: ext.Tensor,
+                        rt_idx: ext.Tensor,
+                        xr: i32,
+                        b_d: i32,
+                        e_d: i32,
+                        n_d: i32,
+                        k_d: i32,
+                    ) ext.Error!void {
+                        try stock_route.encodeGatherQmv(
+                            ctx,
+                            enc,
+                            pl,
+                            xt,
+                            wt_,
+                            st,
+                            null,
+                            lt,
+                            rt_idx,
+                            outs[0].outputTensor(),
+                            xr,
+                            1,
+                            b_d,
+                            e_d,
+                            n_d,
+                            k_d,
+                        );
+                    }
+                };
+                const x_t = xb_s.gpuTensor() catch |e| return failErr(@errorName(e));
+                const w_t = wb_s.gpuTensor() catch |e| return failErr(@errorName(e));
+                const s_t = sb_s.gpuTensor() catch |e| return failErr(@errorName(e));
+                const l_t = lhs_u32.gpuTensor() catch |e| return failErr(@errorName(e));
+                const r_t = rhs_u32.gpuTensor() catch |e| return failErr(@errorName(e));
+                const out_qmv = encodeOpAlloc1(
+                    &.{ xb_s, wb_s, sb_s, lhs_u32, rhs_u32 },
+                    .{ .dims = out_dims[0..out_nd], .dt = .bfloat16 },
+                    RunnerQmv.run,
+                    .{ plan, x_t, w_t, s_t, l_t, r_t, x_rows_i32, b_i32, e_i32, n_i32, k_i32 },
+                ) catch |e| return failErr(@errorName(e));
+                defer out_qmv.release();
+                assignRetained(res, out_qmv);
+                return 0;
+            },
+            .legacy_fallback => {},
+        }
+    }
 
     var xb: *ArrayBox = undefined;
     var eff_lhs_batches: u32 = lhs_batches;

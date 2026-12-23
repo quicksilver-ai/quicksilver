@@ -210,6 +210,7 @@ FORMS = {
     'mxfp_dequantize': (1, (2, 2), (0, 1, 2, 3, 4, 5, 6)),
     'mxfp_qmm': (2, (2, 2), tuple(range(14))),
     'mxfp_gather_qmm': (2, (2, 2), (0, 1, 2, 3)),
+    'mxfp8_gather_qmm_sorted': (2, (3, 3), tuple(range(12))),
     'mxfp_refusals': (1, (2, 2), None),
     'moveaxis': (1, (3, 3), (0, 1, 2)),
     # param: the fixture tensor (st_tensors in parity.c) or the .npy case (npy_cases).

@@ -3756,6 +3756,160 @@ test "#579 slice 3: non-NAX affine_gather_qmm_rhs direct dispatch across bits 2/
     }
 }
 
+test "gpu: stock_route non-NAX mxfp8_gather_qmm_rhs parity across aligned and unaligned N/K" {
+    const a = std.testing.allocator;
+    var ctx = try qs.Context.init(a);
+    defer ctx.deinit();
+
+    const sr = qs.mlx.stock_route;
+    const E: usize = 8;
+    const counts = [E]usize{ 0, 1, 12, 0, 15, 1, 7, 4 };
+    const B: usize = 40; // B >= 16, B/E = 5 >= 4, empty & 1-row experts
+    var rhs_ids: [B]u32 = undefined;
+    {
+        var pos: usize = 0;
+        for (0..E) |e| {
+            for (0..counts[e]) |_| {
+                rhs_ids[pos] = @intCast(e);
+                pos += 1;
+            }
+        }
+    }
+
+    const Cfg = struct { n: usize, k: usize };
+    const configs = [_]Cfg{
+        .{ .n = 64, .k = 128 }, // align_N=true,  align_K=true  (bn=32, bk=32)
+        .{ .n = 48, .k = 96 }, // align_N=false, align_K=true
+        .{ .n = 80, .k = 64 }, // align_N=false, align_K=true
+    };
+
+    const decodeE4M3 = struct {
+        fn f(byte: u8) f32 {
+            const sign: f32 = if ((byte & 0x80) != 0) -1.0 else 1.0;
+            const exp: i32 = @intCast((byte >> 3) & 0x0f);
+            const man: u32 = byte & 0x07;
+            if (exp == 0) {
+                return sign * (@as(f32, @floatFromInt(man)) / 8.0) * std.math.ldexp(@as(f32, 1.0), -6);
+            }
+            return sign * (1.0 + @as(f32, @floatFromInt(man)) / 8.0) * std.math.ldexp(@as(f32, 1.0), exp - 7);
+        }
+    }.f;
+
+    for (configs, 0..) |cfg, ci| {
+        const N = cfg.n;
+        const K = cfg.k;
+        const kw = K / 4;
+        const kg = K / 32;
+
+        const plan = sr.routeGatherQmm(.{
+            .mode = .mxfp8,
+            .dtype = .bfloat16,
+            .bits = 8,
+            .group_size = 32,
+            .transpose = true,
+            .m = 1,
+            .b = @intCast(B),
+            .e = @intCast(E),
+            .n = @intCast(N),
+            .k = @intCast(K),
+            .sorted_indices = true,
+            .has_lhs_indices = false,
+            .has_rhs_indices = true,
+            .supports_nax = false,
+        }).rhs;
+        try std.testing.expect(!plan.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, plan.unit);
+
+        const x_bf = try a.alloc(u16, B * K);
+        defer a.free(x_bf);
+        const w_u32 = try a.alloc(u32, E * N * kw);
+        defer a.free(w_u32);
+        const s_u8 = try a.alloc(u8, E * N * kg);
+        defer a.free(s_u8);
+
+        var rng = test_operands.Rng.init(0x1337_0400 + @as(u64, ci));
+        const nextF01 = struct {
+            fn f(r_ptr: *test_operands.Rng) f32 {
+                return @as(f32, @floatFromInt(r_ptr.nextU64() >> 40)) / @as(f32, @floatFromInt(@as(u32, 1) << 24));
+            }
+        }.f;
+        for (x_bf) |*v| v.* = qs.f32ToBf16((nextF01(&rng) - 0.5) * 1.5);
+        for (w_u32) |*v| {
+            var word: u32 = 0;
+            for (0..4) |bi| {
+                // Keep exponent in 2..11 (normal finite E4M3, never NaN).
+                const r64 = rng.nextU64();
+                const sign: u8 = @intCast((r64 & 1) << 7);
+                const exp: u8 = @intCast((2 + ((r64 >> 1) % 10)) << 3);
+                const man: u8 = @intCast((r64 >> 5) & 7);
+                word |= @as(u32, sign | exp | man) << @intCast(bi * 8);
+            }
+            v.* = word;
+        }
+        for (s_u8) |*v| v.* = @intCast(124 + (rng.nextU64() % 5)); // E8M0: 2^-3 .. 2^1
+
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1337_1400 + @as(u64, ci) });
+        defer case.deinit();
+        const op_x = try case.input("x", .bfloat16, &.{ @intCast(B), @intCast(K) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = x_bf } });
+        const op_w = try case.input("w", .uint32, &.{ @intCast(E), @intCast(N), @intCast(kw) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = w_u32 } });
+        const op_s = try case.input("scales", .uint8, &.{ @intCast(E), @intCast(N), @intCast(kg) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = s_u8 } });
+        const op_idx = try case.input("rhs_idx", .uint32, &.{@intCast(B)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &rhs_ids } });
+        const op_off = try case.scratch("offsets", .int32, &.{@intCast(E)}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y", .bfloat16, &.{ @intCast(B), @intCast(N) }, .{ .layout = .packed_no_contract });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try sr.encodeGatherQmmRhs(
+            &ctx,
+            &enc,
+            plan,
+            op_x.tensor,
+            op_w.tensor,
+            op_s.tensor,
+            null,
+            op_idx.tensor,
+            op_off.tensor,
+            op_y.tensor,
+            @intCast(B),
+            @intCast(N),
+            @intCast(K),
+            @intCast(E),
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const want = try a.alloc(u16, B * N);
+        defer a.free(want);
+        const floors = try a.alloc(f32, B * N);
+        defer a.free(floors);
+        const gamma_k: f64 = test_operands.fp32Gamma(K);
+
+        for (0..B) |bi| {
+            const e: usize = rhs_ids[bi];
+            const x_row = x_bf[bi * K .. (bi + 1) * K];
+            for (0..N) |ni| {
+                const w_row = w_u32[(e * N + ni) * kw ..][0..kw];
+                const s_row = s_u8[(e * N + ni) * kg ..][0..kg];
+                var acc: f64 = 0.0;
+                var abs_sum: f64 = 0.0;
+                for (0..K) |ki| {
+                    const q_byte: u8 = @truncate(w_row[ki / 4] >> @intCast((ki % 4) * 8));
+                    const scale_f32: f32 = std.math.ldexp(@as(f32, 1.0), @as(i32, s_row[ki / 32]) - 127);
+                    const w_f32: f32 = qs.bf16ToF32(qs.f32ToBf16(decodeE4M3(q_byte) * scale_f32));
+                    const xv: f64 = qs.bf16ToF32(x_row[ki]);
+                    const wv: f64 = w_f32;
+                    acc += xv * wv;
+                    abs_sum += @abs(xv * wv);
+                }
+                want[bi * N + ni] = qs.f32ToBf16(@floatCast(acc));
+                floors[bi * N + ni] = @floatCast(4.0 * gamma_k * abs_sum + 1e-6);
+            }
+        }
+        try op_y.expectBf16Floors(want, floors, test_operands.BF16_1ULP_REL);
+        try case.finish();
+    }
+}
+
 // ── mlx_load / mlx_load_safetensors / map iterators / mlx_moveaxis ──────────────
 
 fn loadTmpPath(tmp: anytype, name: []const u8) ![:0]u8 {
