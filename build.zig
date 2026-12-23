@@ -826,6 +826,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         root_mod.linkFramework("Foundation", .{});
         root_mod.linkFramework("IOKit", .{});
         root_mod.linkFramework("CoreFoundation", .{});
+        root_mod.linkFramework("Accelerate", .{});
     }
 
     var test_qs_metal_c_opt: ?*std.Build.Module = null;
@@ -883,6 +884,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             mod.linkFramework("Foundation", .{});
             mod.linkFramework("IOKit", .{});
             mod.linkFramework("CoreFoundation", .{});
+            mod.linkFramework("Accelerate", .{});
         }
         break :blk mod;
     } else root_mod;

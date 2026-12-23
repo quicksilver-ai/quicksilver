@@ -1952,6 +1952,7 @@ pub fn runExternGateFixture(
         .{ .path = "src/backend/metal.zig", .src = "pub extern \"c\" fn qs_buffer_create() void;\n" },
         .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct { pub extern \"c\" fn qd_observe(p: ?*anyopaque) c_int; };\n" },
         .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
+        .{ .path = "src/mlx_compat/linalg.zig", .src = "const accel = struct { extern \"c\" fn @\"spotrf$NEWLAPACK\"() void; };\n" },
         .{ .path = "src/plugin_boundary.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
     };
 

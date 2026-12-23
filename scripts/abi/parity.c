@@ -93,9 +93,10 @@ static void release(mlx_array a) { OK(mlx_array_free(a)); }
 // Each output is a line "<row id> <dtype>,<dims...> <byte count>" followed by its raw bytes.
 static void emit(const char *name,mlx_array out){
     mlx_array dense=mlx_array_new();
-    OK(mlx_contiguous(&dense,out,false,mlx_array_dtype(out)==MLX_FLOAT64?cpu_s:s));
+    mlx_dtype odt=mlx_array_dtype(out);
+    OK(mlx_contiguous(&dense,out,false,(odt==MLX_FLOAT64||odt==MLX_COMPLEX64)?cpu_s:s));
     OK(mlx_array_eval(dense));
-    printf("%s %d",name,mlx_array_dtype(out));
+    printf("%s %d",name,odt);
     for(int i=0;i<mlx_array_ndim(out);i++) printf(",%d",mlx_array_dim(out,i));
     const unsigned char *raw=NULL;
 #define DATA(dt,suffix) case MLX_##dt: raw=(const unsigned char*)mlx_array_data_##suffix(dense); break
@@ -104,6 +105,7 @@ static void emit(const char *name,mlx_array out){
         DATA(INT32,int32); DATA(UINT32,uint32); DATA(UINT16,uint16); DATA(UINT8,uint8);
         DATA(INT64,int64); DATA(UINT64,uint64); DATA(INT16,int16); DATA(INT8,int8);
         DATA(BOOL,bool);
+        case MLX_COMPLEX64: raw=(const unsigned char*)mlx_array_data_uint8(dense); break;
         default: exit(3);
     }
     if(!raw) exit(4);
@@ -1791,6 +1793,497 @@ static void categorical_form(const row *r,int which) {
 static void f_random_categorical(const row *r) { categorical_form(r,0); }
 static void f_random_categorical_shape(const row *r) { categorical_form(r,1); }
 static void f_random_categorical_num_samples(const row *r) { categorical_form(r,2); }
+// #1369 random.cpp extensions: 0=bernoulli(scalar p), 1=bernoulli(array p), 2=gumbel, 3=laplace,
+// 4=truncated_normal, 5=permutation_arange, 6=permutation(axis=0), 7=permutation(axis=1).
+static void f_random_ext_1369(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    int p=r->param;
+    if(p==0) {
+        note_input(r,r->dt);
+        mlx_array prob=mlx_array_new_float(0.35f), prob_dt=mlx_array_new();
+        OK(mlx_astype(&prob_dt,prob,r->dt,s));
+        RUN(mlx_random_bernoulli(&y,prob_dt,r->dims,(size_t)r->rank,key,s));
+        release(prob); release(prob_dt);
+    } else if(p==1) {
+        note_input(r,r->dt);
+        float pv[4]={0.0f,0.25f,0.75f,1.0f};
+        mlx_array p0=mlx_array_new_data(pv,(int[]){1,4},2,MLX_FLOAT32), pd=mlx_array_new();
+        OK(mlx_astype(&pd,p0,r->dt,s));
+        RUN(mlx_random_bernoulli(&y,pd,r->dims,(size_t)r->rank,key,s));
+        release(p0); release(pd);
+    } else if(p==2) {
+        RUN(mlx_random_gumbel(&y,r->dims,(size_t)r->rank,r->dt,key,s));
+    } else if(p==3) {
+        RUN(mlx_random_laplace(&y,r->dims,(size_t)r->rank,r->dt,0.5f,2.0f,key,s));
+    } else if(p==4) {
+        mlx_array lo=mlx_array_new_float(-1.25f), hi=mlx_array_new_float(1.75f);
+        RUN(mlx_random_truncated_normal(&y,lo,hi,r->dims,(size_t)r->rank,r->dt,key,s));
+        release(lo); release(hi);
+    } else if(p==5) {
+        RUN(mlx_random_permutation_arange(&y,r->dims[0],key,s));
+    } else {
+        mlx_array x=in(r,1);
+        RUN(mlx_random_permutation(&y,x,p==6?0:1,key,s));
+        release(x);
+    }
+    release(key);
+}
+// #1369 ops.cpp misc compositions:
+// 0=identity, 1=full_like(scalar), 2=full_like(bcast), 3=concatenate(no-axis), 4=stack(no-axis),
+// 5=unstack(no-axis), 6=unstack_axis(-1), 7=pad_symmetric(constant), 8=pad_symmetric(edge),
+// 9=isclose(equal_nan=false, edge inf/nan), 10=isclose(equal_nan=true),
+// 11=allclose(false), 12=allclose(true), 13=count_nonzero, 14=count_nonzero_axis,
+// 15=count_nonzero_axes, 16=number_of_elements(normal), 17=number_of_elements(inverted).
+static void f_ops_misc_1369(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        RUN(mlx_identity(&y,r->dims[0],r->dt,s));
+    } else if(p==1||p==2) {
+        mlx_array a=in(r,0);
+        mlx_array v=(p==1)?mlx_array_new_float(3.25f):RAMP(MLX_FLOAT32,r->seeds[1],1,r->dims[r->rank-1]);
+        RUN(mlx_full_like(&y,a,v,r->dt,s));
+        release(a); release(v);
+    } else if(p==3||p==4) {
+        mlx_array a=in(r,0), b=in(r,1);
+        mlx_vector_array vec=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        if(p==3) RUN(mlx_concatenate(&y,vec,s));
+        else RUN(mlx_stack(&y,vec,s));
+        OK(mlx_vector_array_free(vec));
+        release(a); release(b);
+    } else if(p==5||p==6) {
+        mlx_array a=in(r,0);
+        mlx_vector_array out=mlx_vector_array_new();
+        if(p==5) OK(mlx_unstack(&out,a,s));
+        else OK(mlx_unstack_axis(&out,a,-1,s));
+        RUN(mlx_vector_array_get(&y,out,p==5?0:1));
+        OK(mlx_vector_array_free(out));
+        release(a);
+    } else if(p==7||p==8) {
+        mlx_array a=in(r,0), pv=mlx_array_new_float(-2.0f);
+        RUN(mlx_pad_symmetric(&y,a,2,pv,p==7?"constant":"edge",s));
+        release(a); release(pv);
+    } else if(p>=9&&p<=12) {
+        note_input(r,r->dt);
+        if(r->dt==MLX_INT32) {
+            int32_t ad[6]={0,1,2,100,1000,10000}, bd[6]={0,1,3,100,1000,10001};
+            mlx_array a=mlx_array_new_data(ad,(int[]){2,3},2,MLX_INT32), b=mlx_array_new_data(bd,(int[]){2,3},2,MLX_INT32);
+            if(p<=10) RUN(mlx_isclose(&y,a,b,1e-5,1e-8,p==10,s));
+            else RUN(mlx_allclose(&y,a,b,1e-5,1e-8,p==12,s));
+            release(a); release(b);
+        } else {
+            float inf=1.0f/0.0f, nanv=0.0f/0.0f;
+            float ad[8]={1.0f,1.000001f,2.0f,inf,-inf,inf,nanv,0.0f};
+            float bd[8]={1.0f,1.0f,     2.5f,inf,-inf,-inf,nanv,1e-9f};
+            mlx_array a0=mlx_array_new_data(ad,(int[]){2,4},2,MLX_FLOAT32), b0=mlx_array_new_data(bd,(int[]){2,4},2,MLX_FLOAT32);
+            mlx_array a=mlx_array_new(), b=mlx_array_new();
+            OK(mlx_astype(&a,a0,r->dt,s)); OK(mlx_astype(&b,b0,r->dt,s));
+            if(p<=10) RUN(mlx_isclose(&y,a,b,1e-4,1e-6,p==10,s));
+            else RUN(mlx_allclose(&y,a,b,1e-4,1e-6,p==12,s));
+            release(a0); release(b0); release(a); release(b);
+        }
+    } else if(p>=13&&p<=15) {
+        mlx_array a0=in(r,0), zero=mlx_array_new_int(0), mask=mlx_array_new(), a=mlx_array_new();
+        mlx_array zdt=mlx_array_new(); OK(mlx_astype(&zdt,zero,r->dt,s));
+        // Zero out ~half the elements so count_nonzero exercises both zero and nonzero.
+        mlx_array thr=mlx_array_new_float(0.0f), thr_dt=mlx_array_new();
+        OK(mlx_astype(&thr_dt,thr,r->dt,s));
+        OK(mlx_greater(&mask,a0,thr_dt,s));
+        OK(mlx_where(&a,mask,a0,zdt,s));
+        if(p==13) RUN(mlx_count_nonzero(&y,a,false,s));
+        else if(p==14) RUN(mlx_count_nonzero_axis(&y,a,1,true,s));
+        else RUN(mlx_count_nonzero_axes(&y,a,(int[]){0,2},2,false,s));
+        release(a0); release(zero); release(zdt); release(thr); release(thr_dt); release(mask); release(a);
+    } else {
+        mlx_array a=in(r,0);
+        int ax[2]={0,2};
+        RUN(mlx_number_of_elements(&y,a,ax,2,p==17,p==17?MLX_FLOAT32:r->dt,s));
+        release(a);
+    }
+}
+// #1369 window functions: 0=bartlett, 1=hanning, 2=hamming, 3=blackman, 4=bartlett(0).
+static void f_windows_1369(const row *r) {
+    int p=r->param;
+    if(p==4) { RUN_EMPTY(mlx_bartlett(&y,0,s)); return; }
+    int M=r->dims[0];
+    if(p==0) RUN(mlx_bartlett(&y,M,s));
+    else if(p==1) RUN(mlx_hanning(&y,M,s));
+    else if(p==2) RUN(mlx_hamming(&y,M,s));
+    else RUN(mlx_blackman(&y,M,s));
+}
+// #1369 tensor/contraction ops:
+// 0=kron, 1=tensordot, 2=tensordot_axis, 3=inner, 4=vecdot,
+// 5=einsum("ij,jk->ik"), 6=einsum("bij,bjk->bik"), 7=einsum("ii->i"),
+// 8=einsum("...ij,...jk->...ik"), 9=einsum("ij,jk,kl->il"), 10=einsum("ij,kj").
+static void f_tensor_ops_1369(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],2,3);
+        RUN(mlx_kron(&y,a,b,s));
+        release(a); release(b);
+    } else if(p==1) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[1],r->dims[2],5);
+        RUN(mlx_tensordot(&y,a,b,(int[]){1,2},2,(int[]){0,1},2,s));
+        release(a); release(b);
+    } else if(p==2) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[1],r->dims[2],5);
+        RUN(mlx_tensordot_axis(&y,a,b,2,s));
+        release(a); release(b);
+    } else if(p==3) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],4,r->dims[1]);
+        RUN(mlx_inner(&y,a,b,s));
+        release(a); release(b);
+    } else if(p==4) {
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_vecdot(&y,a,b,-1,s));
+        release(a); release(b);
+    } else if(p==5||p==10) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],p==5?r->dims[1]:5,p==5?5:r->dims[1]);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        RUN(mlx_einsum(&y,p==5?"ij,jk->ik":"ij,kj",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a); release(b);
+    } else if(p==6||p==8) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[0],r->dims[2],5);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        RUN(mlx_einsum(&y,p==6?"bij,bjk->bik":"...ij,...jk->...ik",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a); release(b);
+    } else if(p==7) {
+        mlx_array a=in(r,0);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a},1);
+        RUN(mlx_einsum(&y,"ii->i",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a);
+    } else {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[1],6), c=RAMP(r->dt,r->seeds[0]+r->seeds[1],6,4);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a,b,c},3);
+        RUN(mlx_einsum(&y,"ij,jk,kl->il",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a); release(b); release(c);
+    }
+}
+// #1369 unique: 0=vals(default fill), 1=vals(custom fill), 2=return_index, 3=return_inverse, 4=return_counts, 5=all(counts).
+static void f_unique_1369(const row *r) {
+    int p=r->param;
+    note_input(r,r->dt);
+    int32_t d[8]={5,2,5,1,2,5,3,1};
+    mlx_array a0=mlx_array_new_data(d,(int[]){2,4},2,MLX_INT32), a=mlx_array_new();
+    OK(mlx_astype(&a,a0,r->dt,s));
+    mlx_array fv=(p==1)?mlx_array_new_int(-9):none;
+    mlx_vector_array out=mlx_vector_array_new();
+    bool ri=(p==2||p==5), rinv=(p==3||p==5), rc=(p==4||p==5);
+    OK(mlx_unique(&out,a,6,ri,rinv,rc,fv,s));
+    size_t pick=(p<=1)?0:(p==5?3:1);
+    RUN(mlx_vector_array_get(&y,out,pick));
+    OK(mlx_vector_array_free(out));
+    release(a0); release(a);
+    if(p==1) release(fv);
+}
+static mlx_array make_la_mat(mlx_dtype dt,const double *vals,const int *dims,int rank) {
+    size_t n=1; for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    if(dt==MLX_FLOAT64) return mlx_array_new_data(vals,dims,rank,MLX_FLOAT64);
+    float tmp[64];
+    for(size_t i=0;i<n;i++) tmp[i]=(float)vals[i];
+    return mlx_array_new_data(tmp,dims,rank,MLX_FLOAT32);
+}
+static mlx_array make_la_c64_herm(void) {
+    // 3x3 Hermitian positive-definite matrix (re,im interleaved)
+    const float v[18]={
+        4.0f, 0.0f,  1.0f,-0.5f,  0.5f, 0.25f,
+        1.0f, 0.5f,  5.0f, 0.0f,  0.75f,-0.5f,
+        0.5f,-0.25f, 0.75f, 0.5f, 6.0f, 0.0f
+    };
+    return mlx_array_new_data(v,(int[]){3,3},2,MLX_COMPLEX64);
+}
+static mlx_array make_la_c64_gen(void) {
+    const float v[18]={
+        2.5f, 0.5f, -1.0f, 0.25f, 0.5f,-0.75f,
+        0.75f,-0.5f, 3.0f, 1.0f, -0.25f, 0.5f,
+       -0.5f, 0.25f, 1.25f,-0.5f, 4.0f,-0.25f
+    };
+    return mlx_array_new_data(v,(int[]){3,3},2,MLX_COMPLEX64);
+}
+// #1369 CPU linalg ops (f32 / f64 / complex64):
+// 0=cholesky(L), 1=cholesky(U), 2=cholesky_inv(L), 3=cholesky_inv(U),
+// 4=inv, 5=tri_inv(L), 6=tri_inv(U), 7=qr(Q), 8=qr(R), 9=qr_wide(R),
+// 10=lu_factor(LU), 11=lu_factor(piv), 12=lu(P), 13=lu(L), 14=lu(U),
+// 15=svd(S_only), 16=svd(U), 17=svd(S), 18=svd(Vt),
+// 19=eigh(vals,L), 20=eigh(vecs,L), 21=eigh(vals,U), 22=eigvalsh(L),
+// 23=eig(vals), 24=eig(vecs), 25=eigvals,
+// 26=pinv(4x3), 27=solve_tri(L,2D), 28=solve_tri(U,1D), 29=solve(2D), 30=solve(1D),
+// 31=det(2x2), 32=det(3x3), 33=det(4x4), 34=slogdet_sign(4x4), 35=slogdet_log(4x4),
+// 36=slogdet_singular(log), 37=norm_mat(ord=2), 38=norm_mat(ord=-2), 39=norm_matrix("nuc"),
+// 40=svd_c64(U), 41=eigh_c64(vecs), 42=eigvalsh_c64, 43=eig_c64(vecs), 44=eigvals_c64.
+static void f_linalg_cpu_1369(const row *r) {
+    static const double spd4[16]={
+        4.0, 1.0, 0.5, 0.25,
+        1.0, 5.0, 0.75, 0.5,
+        0.5, 0.75, 6.0, 1.0,
+        0.25, 0.5, 1.0, 7.0
+    };
+    static const double gen4[16]={
+        3.5, 1.25,-0.5, 0.75,
+       -1.0, 4.25, 1.5,-0.25,
+        0.5,-0.75, 5.0, 1.25,
+        0.25, 1.0,-1.25, 3.75
+    };
+    static const double low4[16]={
+        2.0, 0.0, 0.0, 0.0,
+        0.5, 3.0, 0.0, 0.0,
+       -0.25, 0.75, 2.5, 0.0,
+        1.0,-0.5, 0.25, 4.0
+    };
+    static const double up4[16]={
+        2.0, 0.5,-0.25, 1.0,
+        0.0, 3.0, 0.75,-0.5,
+        0.0, 0.0, 2.5, 0.25,
+        0.0, 0.0, 0.0, 4.0
+    };
+    static const double rect43[12]={
+        1.5,-0.5, 2.0,
+        0.25, 3.0,-1.0,
+       -2.0, 1.25, 0.75,
+        0.5, 0.75, 2.5
+    };
+    static const double rhs42[8]={1.0,-2.0, 3.5, 0.5,-1.25, 2.25, 0.75,-0.5};
+    static const double rhs4[4]={1.5,-2.5, 3.0, 0.75};
+    static const double sing4[16]={
+        1.0, 2.0, 3.0, 4.0,
+        2.0, 4.0, 6.0, 8.0,
+        0.5,-1.0, 2.0, 1.0,
+       -1.0, 0.5, 1.5, 3.0
+    };
+    int p=r->param;
+    mlx_dtype dt=r->dt;
+    if(r->rank>0) note_input(r,dt);
+    if(p>=40) {
+        mlx_array a=(p==41||p==42)?make_la_c64_herm():make_la_c64_gen();
+        if(p==40) {
+            mlx_vector_array v=mlx_vector_array_new();
+            OK(mlx_linalg_svd(&v,a,true,cpu_s));
+            RUN(mlx_vector_array_get(&y,v,0));
+            OK(mlx_vector_array_free(v));
+        } else if(p==41) {
+            mlx_array w=mlx_array_new();
+            RUN(mlx_linalg_eigh(&w,&y,a,"L",cpu_s));
+            release(w);
+        } else if(p==42) {
+            RUN(mlx_linalg_eigvalsh(&y,a,"L",cpu_s));
+        } else if(p==43) {
+            mlx_array w=mlx_array_new();
+            RUN(mlx_linalg_eig(&w,&y,a,cpu_s));
+            release(w);
+        } else {
+            RUN(mlx_linalg_eigvals(&y,a,cpu_s));
+        }
+        release(a);
+        return;
+    }
+    if(p==0||p==1) {
+        mlx_array a=make_la_mat(dt,spd4,(int[]){4,4},2);
+        RUN(mlx_linalg_cholesky(&y,a,p==1,cpu_s));
+        release(a);
+    } else if(p==2||p==3) {
+        mlx_array a=make_la_mat(dt,p==2?low4:up4,(int[]){4,4},2);
+        RUN(mlx_linalg_cholesky_inv(&y,a,p==3,cpu_s));
+        release(a);
+    } else if(p==4) {
+        mlx_array a=make_la_mat(dt,gen4,(int[]){4,4},2);
+        RUN(mlx_linalg_inv(&y,a,cpu_s));
+        release(a);
+    } else if(p==5||p==6) {
+        mlx_array a=make_la_mat(dt,p==5?low4:up4,(int[]){4,4},2);
+        RUN(mlx_linalg_tri_inv(&y,a,p==6,cpu_s));
+        release(a);
+    } else if(p>=7&&p<=9) {
+        mlx_array a=make_la_mat(dt,rect43,(p==9)?(int[]){3,4}:(int[]){4,3},2);
+        mlx_array q=mlx_array_new(), rm=mlx_array_new();
+        OK(mlx_linalg_qr(&q,&rm,a,cpu_s));
+        RUN(mlx_array_set(&y,p==7?q:rm));
+        release(a); release(q); release(rm);
+    } else if(p==10||p==11) {
+        mlx_array a=make_la_mat(dt,gen4,(int[]){4,4},2);
+        mlx_array lu=mlx_array_new(), piv=mlx_array_new();
+        OK(mlx_linalg_lu_factor(&lu,&piv,a,cpu_s));
+        RUN(mlx_array_set(&y,p==10?lu:piv));
+        release(a); release(lu); release(piv);
+    } else if(p>=12&&p<=14) {
+        mlx_array a=make_la_mat(dt,rect43,(int[]){4,3},2);
+        mlx_vector_array v=mlx_vector_array_new();
+        OK(mlx_linalg_lu(&v,a,cpu_s));
+        RUN(mlx_vector_array_get(&y,v,(size_t)(p-12)));
+        OK(mlx_vector_array_free(v));
+        release(a);
+    } else if(p>=15&&p<=18) {
+        mlx_array a=make_la_mat(dt,rect43,(int[]){4,3},2);
+        mlx_vector_array v=mlx_vector_array_new();
+        OK(mlx_linalg_svd(&v,a,p!=15,cpu_s));
+        RUN(mlx_vector_array_get(&y,v,p==15?0:(size_t)(p-16)));
+        OK(mlx_vector_array_free(v));
+        release(a);
+    } else if(p>=19&&p<=22) {
+        mlx_array a=make_la_mat(dt,spd4,(int[]){4,4},2);
+        if(p==22) {
+            RUN(mlx_linalg_eigvalsh(&y,a,"L",cpu_s));
+        } else {
+            mlx_array w=mlx_array_new(), vec=mlx_array_new();
+            OK(mlx_linalg_eigh(&w,&vec,a,p==21?"U":"L",cpu_s));
+            RUN(mlx_array_set(&y,p==20?vec:w));
+            release(w); release(vec);
+        }
+        release(a);
+    } else if(p>=23&&p<=25) {
+        mlx_array a=make_la_mat(dt,gen4,(int[]){4,4},2);
+        if(p==25) {
+            RUN(mlx_linalg_eigvals(&y,a,cpu_s));
+        } else {
+            mlx_array w=mlx_array_new(), vec=mlx_array_new();
+            OK(mlx_linalg_eig(&w,&vec,a,cpu_s));
+            RUN(mlx_array_set(&y,p==23?w:vec));
+            release(w); release(vec);
+        }
+        release(a);
+    } else if(p==26) {
+        mlx_array a=make_la_mat(dt,rect43,(int[]){4,3},2);
+        RUN(mlx_linalg_pinv(&y,a,cpu_s));
+        release(a);
+    } else if(p==27||p==28) {
+        mlx_array a=make_la_mat(dt,p==27?low4:up4,(int[]){4,4},2);
+        mlx_array b=(p==27)?make_la_mat(dt,rhs42,(int[]){4,2},2):make_la_mat(dt,rhs4,(int[]){4},1);
+        RUN(mlx_linalg_solve_triangular(&y,a,b,p==28,cpu_s));
+        release(a); release(b);
+    } else if(p==29||p==30) {
+        mlx_array a=make_la_mat(dt,gen4,(int[]){4,4},2);
+        mlx_array b=(p==29)?make_la_mat(dt,rhs42,(int[]){4,2},2):make_la_mat(dt,rhs4,(int[]){4},1);
+        RUN(mlx_linalg_solve(&y,a,b,cpu_s));
+        release(a); release(b);
+    } else if(p>=31&&p<=33) {
+        int n=(p==31)?2:((p==32)?3:4);
+        mlx_array a=make_la_mat(dt,gen4,(int[]){n,n},2);
+        RUN(mlx_linalg_det(&y,a,cpu_s));
+        release(a);
+    } else if(p>=34&&p<=36) {
+        mlx_array a=make_la_mat(dt,p==36?sing4:gen4,(int[]){4,4},2);
+        mlx_array sg=mlx_array_new(), lg=mlx_array_new();
+        OK(mlx_linalg_slogdet(&sg,&lg,a,cpu_s));
+        RUN(mlx_array_set(&y,p==34?sg:lg));
+        release(a); release(sg); release(lg);
+    } else if(p==37||p==38) {
+        mlx_array a=make_la_mat(dt,rect43,(int[]){4,3},2);
+        RUN(mlx_linalg_norm(&y,a,p==37?2.0:-2.0,(int[]){0,1},2,false,cpu_s));
+        release(a);
+    } else {
+        mlx_array a=make_la_mat(dt,rect43,(int[]){4,3},2);
+        RUN(mlx_linalg_norm_matrix(&y,a,"nuc",(int[]){0,1},2,true,cpu_s));
+        release(a);
+    }
+}
+// #1369 GPU-supported linalg ops (norm_l2, norm, norm_matrix, cross):
+// 0=norm_l2(null,kd=0), 1=norm_l2(null,kd=1), 2=norm_l2(ax=-1), 3=norm(vec,ord=0),
+// 4=norm(vec,ord=1), 5=norm(vec,ord=2), 6=norm(vec,ord=inf), 7=norm(vec,ord=-inf),
+// 8=norm(vec,ord=3), 9=norm(mat,ord=1), 10=norm(mat,ord=-1), 11=norm(mat,ord=inf),
+// 12=norm(mat,ord=-inf), 13=norm_matrix("fro"), 14=cross(3D,3D,ax=-1),
+// 15=cross(2D,3D,ax=-1), 16=cross(2D,2D,ax=-1), 17=cross(3D,3D,ax=0).
+static void f_linalg_gpu_1369(const row *r) {
+    int p=r->param;
+    if(p<=2) {
+        mlx_array a=in(r,0);
+        if(p<=1) RUN(mlx_linalg_norm_l2(&y,a,NULL,0,p==1,s));
+        else RUN(mlx_linalg_norm_l2(&y,a,(int[]){-1},1,false,s));
+        release(a);
+    } else if(p<=8) {
+        mlx_array a=in(r,0);
+        double ord=(p==3)?0.0:(p==4)?1.0:(p==5)?2.0:(p==6)?(1.0/0.0):(p==7)?(-1.0/0.0):3.0;
+        RUN(mlx_linalg_norm(&y,a,ord,(int[]){-1},1,false,s));
+        release(a);
+    } else if(p<=12) {
+        mlx_array a=in(r,0);
+        double ord=(p==9)?1.0:(p==10)?-1.0:(p==11)?(1.0/0.0):(-1.0/0.0);
+        RUN(mlx_linalg_norm(&y,a,ord,(int[]){0,1},2,p==12,s));
+        release(a);
+    } else if(p==13) {
+        mlx_array a=in(r,0);
+        RUN(mlx_linalg_norm_matrix(&y,a,"fro",(int[]){0,1},2,false,s));
+        release(a);
+    } else if(p==14||p==17) {
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_linalg_cross(&y,a,b,p==14?-1:0,s));
+        release(a); release(b);
+    } else {
+        note_input(r,r->dt);
+        mlx_array a=RAMP(r->dt,r->seeds[0],2,2);
+        mlx_array b=(p==15)?RAMP(r->dt,r->seeds[1],2,3):RAMP(r->dt,r->seeds[1],2,2);
+        RUN(mlx_linalg_cross(&y,a,b,-1,s));
+        release(a); release(b);
+    }
+}
+static int g_la_gpu_msg_hit = 0;
+static void count_la_gpu_error(const char *msg, void *data) {
+    (void)data;
+    if (msg && strstr(msg, "This op is not yet supported on the GPU. Explicitly pass a CPU stream to run it.")) {
+        g_la_gpu_msg_hit = 1;
+    }
+}
+static int check_la_gpu_refused(int rc) {
+    int ok = (rc != 0) && (g_la_gpu_msg_hit != 0);
+    g_la_gpu_msg_hit = 0;
+    return ok;
+}
+// #1369 GPU-stream refusal parity for all CPU-only linalg ops + multivariate_normal.
+static void f_linalg_refuse_1369(const row *r) {
+    static const double spd2[4]={4.0,1.0,1.0,5.0};
+    static const double rhs2[2]={1.0,2.0};
+    mlx_array a=make_la_mat(MLX_FLOAT32,spd2,(int[]){2,2},2);
+    mlx_array b=make_la_mat(MLX_FLOAT32,rhs2,(int[]){2},1);
+    mlx_array key=key_of(r->seeds[0]);
+    mlx_array o0=mlx_array_new(), o1=mlx_array_new();
+    mlx_vector_array ov=mlx_vector_array_new();
+    g_la_gpu_msg_hit=0;
+    mlx_set_error_handler(count_la_gpu_error,NULL,NULL);
+    int32_t refused[20];
+    refused[0]=check_la_gpu_refused(mlx_linalg_cholesky(&o0,a,false,s));
+    refused[1]=check_la_gpu_refused(mlx_linalg_cholesky_inv(&o0,a,false,s));
+    refused[2]=check_la_gpu_refused(mlx_linalg_inv(&o0,a,s));
+    refused[3]=check_la_gpu_refused(mlx_linalg_tri_inv(&o0,a,false,s));
+    refused[4]=check_la_gpu_refused(mlx_linalg_qr(&o0,&o1,a,s));
+    refused[5]=check_la_gpu_refused(mlx_linalg_lu(&ov,a,s));
+    refused[6]=check_la_gpu_refused(mlx_linalg_lu_factor(&o0,&o1,a,s));
+    refused[7]=check_la_gpu_refused(mlx_linalg_svd(&ov,a,true,s));
+    refused[8]=check_la_gpu_refused(mlx_linalg_eigh(&o0,&o1,a,"L",s));
+    refused[9]=check_la_gpu_refused(mlx_linalg_eigvalsh(&o0,a,"L",s));
+    refused[10]=check_la_gpu_refused(mlx_linalg_eig(&o0,&o1,a,s));
+    refused[11]=check_la_gpu_refused(mlx_linalg_eigvals(&o0,a,s));
+    refused[12]=check_la_gpu_refused(mlx_linalg_pinv(&o0,a,s));
+    refused[13]=check_la_gpu_refused(mlx_linalg_solve(&o0,a,b,s));
+    refused[14]=check_la_gpu_refused(mlx_linalg_solve_triangular(&o0,a,b,false,s));
+    refused[15]=check_la_gpu_refused(mlx_linalg_det(&o0,a,s));
+    refused[16]=check_la_gpu_refused(mlx_linalg_slogdet(&o0,&o1,a,s));
+    refused[17]=check_la_gpu_refused(mlx_linalg_norm(&o0,a,2.0,(int[]){0,1},2,false,s));
+    refused[18]=check_la_gpu_refused(mlx_linalg_norm_matrix(&o0,a,"nuc",(int[]){0,1},2,false,s));
+    refused[19]=check_la_gpu_refused(mlx_random_multivariate_normal(&o0,b,a,(int[]){3},1,MLX_FLOAT32,key,s));
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,20);
+    OK(mlx_vector_array_free(ov));
+    release(o0); release(o1); release(key); release(a); release(b);
+}
+// #1369 random::multivariate_normal on CPU stream (0=single, 1=batched).
+static void f_mvnormal_1369(const row *r) {
+    static const double mean3[3]={0.5,-1.0,2.25};
+    static const double cov3[9]={
+        4.0, 0.8, 0.2,
+        0.8, 3.0, 0.5,
+        0.2, 0.5, 2.5
+    };
+    mlx_array key=key_of(r->seeds[0]);
+    mlx_array mu=make_la_mat(MLX_FLOAT32,mean3,(int[]){3},1);
+    mlx_array cv=make_la_mat(MLX_FLOAT32,cov3,(int[]){3,3},2);
+    if(r->param==0) {
+        RUN(mlx_random_multivariate_normal(&y,mu,cv,(int[]){4},1,MLX_FLOAT32,key,cpu_s));
+    } else {
+        RUN(mlx_random_multivariate_normal(&y,mu,cv,(int[]){2,3},2,MLX_FLOAT32,key,cpu_s));
+    }
+    release(mu); release(cv); release(key);
+}
 
 // A key that is a view. param/10: 0 step 2, 1 offset 1 (still dense), 2 the default key sequence's
 // second key. param%10: the width in bytes. No reversed key: stock's rbits computes its location in
