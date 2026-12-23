@@ -28,6 +28,7 @@ NOT normalized (strictly enforced):
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -95,6 +96,82 @@ def find_first_dump_commit(repo_root: str) -> str:
     return "the first commit introducing build step 'dump-metal-units' (#1297)"
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_unit_record(
+    unit: object,
+    idx: int,
+    dump_path: Path,
+    dump_root: Path,
+    label: str,
+) -> None:
+    if not isinstance(unit, dict):
+        raise BaselineError(f"{label}: malformed unit dump manifest (units[{idx}] is not a JSON object)")
+
+    name = unit.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise BaselineError(f"{label}: malformed unit dump manifest (units[{idx}] missing non-empty string 'name')")
+
+    uid = unit.get("id")
+    if uid is not None and (not isinstance(uid, str) or not uid.strip()):
+        raise BaselineError(f"{label}: unit {name!r} has invalid 'id' (expected null or non-empty string)")
+
+    std_flag = unit.get("std_flag")
+    if not isinstance(std_flag, str) or not std_flag.strip():
+        raise BaselineError(f"{label}: unit {name!r} missing non-empty string 'std_flag'")
+
+    source_file = unit.get("source_file")
+    if not isinstance(source_file, str) or not source_file.strip():
+        raise BaselineError(f"{label}: unit {name!r} missing non-empty string 'source_file'")
+    rel_path = Path(source_file)
+    if "\x00" in source_file or rel_path.is_absolute() or ".." in rel_path.parts:
+        raise BaselineError(f"{label}: unit {name!r} source_file {source_file!r} escapes dump directory")
+    cand_path = dump_path / rel_path
+    if cand_path.is_symlink():
+        raise BaselineError(f"{label}: unit {name!r} source_file {source_file!r} must not be a symlink")
+    try:
+        resolved_path = cand_path.resolve(strict=True)
+    except OSError as exc:
+        raise BaselineError(
+            f"{label}: unit {name!r} source_file {source_file!r} not found in dump directory: {exc}"
+        ) from exc
+    if not resolved_path.is_relative_to(dump_root) or not resolved_path.is_file():
+        raise BaselineError(
+            f"{label}: unit {name!r} source_file {source_file!r} escapes dump directory or is not a regular file"
+        )
+
+    source_sha256 = unit.get("source_sha256")
+    if not isinstance(source_sha256, str) or not _SHA256_HEX_RE.fullmatch(source_sha256):
+        raise BaselineError(f"{label}: unit {name!r} missing valid 64-hex 'source_sha256'")
+    try:
+        actual_sha256 = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise BaselineError(f"{label}: unit {name!r} cannot read {source_file!r}: {exc}") from exc
+    if actual_sha256 != source_sha256:
+        raise BaselineError(
+            f"{label}: unit {name!r} source_sha256 mismatch for {source_file!r} "
+            f"(expected {source_sha256}, got {actual_sha256})"
+        )
+
+    entries = unit.get("entries")
+    if not isinstance(entries, list) or any(not isinstance(e, str) or not e.strip() for e in entries):
+        raise BaselineError(f"{label}: unit {name!r} missing valid string list 'entries'")
+
+    modes = unit.get("modes")
+    if not isinstance(modes, list) or not modes:
+        raise BaselineError(f"{label}: unit {name!r} missing non-empty list 'modes'")
+    for mi, m in enumerate(modes):
+        if not isinstance(m, dict):
+            raise BaselineError(f"{label}: unit {name!r} modes[{mi}] is not a JSON object")
+        m_name = m.get("mode")
+        if not isinstance(m_name, str) or not m_name.strip():
+            raise BaselineError(f"{label}: unit {name!r} modes[{mi}] missing non-empty string 'mode'")
+        cli_flags = m.get("cli_flags")
+        if not isinstance(cli_flags, list) or any(not isinstance(f, str) for f in cli_flags):
+            raise BaselineError(f"{label}: unit {name!r} modes[{mi}] missing valid string list 'cli_flags'")
+
+
 def load_unit_dump(dump_dir: str | Path, label: str) -> dict:
     dump_path = Path(dump_dir)
     manifest_path = dump_path / "manifest.json"
@@ -110,9 +187,12 @@ def load_unit_dump(dump_dir: str | Path, label: str) -> dict:
             f"{label}: unsupported unit dump format {got!r} (expected {UNIT_DUMP_FORMAT!r})"
         )
     units = data.get("units")
-    if not isinstance(units, list):
-        raise BaselineError(f"{label}: malformed unit dump manifest (missing units list)")
-    return {"dir": dump_path, "units": units}
+    if not isinstance(units, list) or not units:
+        raise BaselineError(f"{label}: malformed unit dump manifest (missing or empty units list)")
+    dump_root = dump_path.resolve()
+    for idx, unit in enumerate(units):
+        _validate_unit_record(unit, idx, dump_path, dump_root, label)
+    return {"dir": dump_root, "units": units}
 
 
 def build_unit_dump(worktree_dir: str | Path, prefix_dir: str | Path, label: str, baseline_sha: str | None = None, repo_root: str | None = None) -> dict:
@@ -133,8 +213,11 @@ def build_unit_dump(worktree_dir: str | Path, prefix_dir: str | Path, label: str
     if res.returncode != 0:
         combined = "\n".join(p for p in (res.stderr.strip(), res.stdout.strip()) if p)
         if baseline_sha is not None:
-            first_commit = find_first_dump_commit(repo_root or str(worktree_dir))
-            if "no step named 'dump-metal-units'" in combined or "dump-metal-units" in combined:
+            if (
+                "no step named 'dump-metal-units'" in combined
+                or "no such step: dump-metal-units" in combined
+            ):
+                first_commit = find_first_dump_commit(repo_root or str(worktree_dir))
                 raise BaselineError(
                     f"baseline commit {baseline_sha[:12]} ({baseline_sha}) predates build step "
                     f"'dump-metal-units' ({UNIT_DUMP_FORMAT}); first accepted commit: {first_commit}. "
@@ -142,8 +225,7 @@ def build_unit_dump(worktree_dir: str | Path, prefix_dir: str | Path, label: str
                     f"at or after {first_commit}, or pass --baseline-dump)."
                 )
             raise BaselineError(
-                f"baseline commit {baseline_sha[:12]} ({baseline_sha}) failed 'zig build dump-metal-units' "
-                f"(first accepted commit: {first_commit}; old baselines are refused with no fallback):\n{combined}"
+                f"baseline commit {baseline_sha[:12]} ({baseline_sha}) failed 'zig build dump-metal-units':\n{combined}"
             )
         raise BaselineError(f"{label}: 'zig build dump-metal-units' failed:\n{combined}")
 
@@ -632,44 +714,48 @@ def main() -> int:
                 continue
 
             disp = unit_display_name(cand_u)
-            base_entries = list(base_u.get("entries", []))
-            cand_entries = list(cand_u.get("entries", []))
+            base_entries = list(base_u["entries"])
+            cand_entries = list(cand_u["entries"])
+            if not base_entries:
+                all_ok = False
+                print(f"[FAIL] {disp}: baseline unit dump has no declared entries")
+            if not cand_entries:
+                all_ok = False
+                print(f"[FAIL] {disp}: candidate unit dump has no declared entries")
+            if base_entries != cand_entries:
+                all_ok = False
+                print(f"[FAIL] {disp}: emitted entry-point list mismatch:")
+                print(f"  baseline:  {base_entries}")
+                print(f"  candidate: {cand_entries}")
+
             if explicit_entries is not None:
                 entries_to_check = explicit_entries
                 for fn_name in explicit_entries:
-                    if base_entries and fn_name not in base_entries:
+                    if fn_name not in base_entries:
                         all_ok = False
                         print(f"[FAIL] {disp}:{fn_name}: entry missing from baseline emitted entries {base_entries}")
-                    if cand_entries and fn_name not in cand_entries:
+                    if fn_name not in cand_entries:
                         all_ok = False
                         print(f"[FAIL] {disp}:{fn_name}: entry missing from candidate emitted entries {cand_entries}")
             else:
                 entries_to_check = list(dict.fromkeys([*base_entries, *cand_entries]))
                 if not entries_to_check:
-                    all_ok = False
-                    print(f"[FAIL] {disp}: unit dump has no declared entries")
                     continue
-                if base_entries != cand_entries:
-                    all_ok = False
-                    print(f"[FAIL] {disp}: emitted entry-point list mismatch:")
-                    print(f"  baseline:  {base_entries}")
-                    print(f"  candidate: {cand_entries}")
 
-            base_modes = list(base_u.get("modes", []))
-            cand_modes = list(cand_u.get("modes", []))
-            if not base_modes or not cand_modes:
-                all_ok = False
-                print(f"[FAIL] {disp}: unit dump has empty modes list")
-                continue
+            base_modes = list(base_u["modes"])
+            cand_modes = list(cand_u["modes"])
             if len(base_modes) != len(cand_modes):
                 all_ok = False
                 print(f"[FAIL] {disp}: mode count mismatch (baseline={len(base_modes)}, candidate={len(cand_modes)})")
 
+            if base_u["std_flag"] != cand_u["std_flag"]:
+                all_ok = False
+                print(
+                    f"[FAIL] {disp}: emitted std_flag mismatch "
+                    f"(baseline={base_u['std_flag']!r}, candidate={cand_u['std_flag']!r})"
+                )
             base_std_flags = std_flags_for_unit(args.metal_std, base_u["std_flag"])
             cand_std_flags = std_flags_for_unit(args.metal_std, cand_u["std_flag"])
-            if base_std_flags != cand_std_flags:
-                all_ok = False
-                print(f"[FAIL] {disp}: emitted metal_std mismatch (baseline={base_std_flags}, candidate={cand_std_flags})")
 
             mode_pairs = list(zip(base_modes, cand_modes))
             base_src_path = base_dump["dir"] / base_u["source_file"]

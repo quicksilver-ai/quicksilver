@@ -10,12 +10,20 @@ if [[ ! -f LICENSE ]] || ! grep -Fq 'Apache License' LICENSE || ! grep -Fq 'Vers
   fail=1
 fi
 while IFS= read -r manifest; do
-  if ! awk '
+  if awk '
     /^[^ #]/ { in_package = ($0 == "package:") }
     in_package && /^  license:[[:space:]]*Apache-2\.0[[:space:]]*$/ { found = 1 }
     END { exit found ? 0 : 1 }
   ' "$manifest"; then
-    echo "Missing 'license: Apache-2.0' in the package block of $manifest" >&2
+    continue
+  elif awk '
+    /^[^ #]/ { in_package = ($0 == "package:") }
+    in_package && /^  license:[[:space:]]*Apache-2\.0 AND MIT[[:space:]]*$/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$manifest" && [[ -f "$(dirname "$manifest")/NOTICE" ]]; then
+    continue
+  else
+    echo "Missing 'license: Apache-2.0' (or 'Apache-2.0 AND MIT' with NOTICE) in the package block of $manifest" >&2
     fail=1
   fi
 done < <(find . -name quickpack.yaml -not -path './.git/*' -not -path './.quickpack/*' -not -path './zig-out/*' -not -path './.zig-cache/*' -not -path './zig-cache/*' | LC_ALL=C sort)

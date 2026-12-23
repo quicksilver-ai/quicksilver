@@ -13,15 +13,7 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "src/metal_units.zig" },
         },
-        .allow = &.{
-            .{
-                .site = .{ .path = "src/custom_kernel.zig", .decl = "PRELUDE_MSL" },
-                .name = "@" ++ "embedFile",
-                .count = 1,
-                .reason = "N01 custom-kernel user-template prelude header (JIT by design)",
-                .remover = "none: N01 custom-kernel prelude",
-            },
-        },
+        .allow = &.{},
         .rule = .{ .no_embed_suffixes = &metal_units.METAL_SOURCE_SUFFIXES },
     },
 };

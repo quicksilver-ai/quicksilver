@@ -200,7 +200,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         };
         var ro_gen = try qs.custom_kernel.generateSource(std.testing.allocator, ro_desc, &.{in_t}, &.{ck_out_t}, &.{});
         defer ro_gen.deinit(std.testing.allocator);
-        const ro_pso = try ctx.pipelines.getOrCompile(ctx.dev, ro_gen.source, ro_gen.fn_name_z, .fast);
+        const ro_pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &ro_gen, .fast);
         try std.testing.expect(ro_pso.written_slots != null);
         try std.testing.expectEqual(
             @as(u32, 0),
@@ -238,7 +238,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         };
         var rw_gen = try qs.custom_kernel.generateSource(std.testing.allocator, rw_desc, &.{in_t}, &.{ck_out_t}, &.{});
         defer rw_gen.deinit(std.testing.allocator);
-        const rw_pso = try ctx.pipelines.getOrCompile(ctx.dev, rw_gen.source, rw_gen.fn_name_z, .fast);
+        const rw_pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &rw_gen, .fast);
         try std.testing.expect(rw_pso.written_slots != null);
         try std.testing.expectEqual(
             @as(u32, 0b1),

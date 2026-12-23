@@ -521,16 +521,19 @@ fn runInstallWithGen(
     var expected_fingerprint: ?[64]u8 = null;
     var expected_section_key: ?[]const u8 = null;
     var sort_lists = true;
+    var effective_run_builds = (mode == .install) and (request == null) and !no_build;
     if (locked_mode) {
+        const fixed_builds: ?bool = if (no_build) false else if (allow_builds) true else null;
         const fm = try resolution.checkFingerprint(
             &lf,
             m,
             triple,
-            allow_builds,
+            fixed_builds,
             "qpk",
         );
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
+        effective_run_builds = fm.builds;
         switch (try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, offline)) {
             .warm => {
                 try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, fm.section, "qpk install");
@@ -563,7 +566,9 @@ fn runInstallWithGen(
         .{
             .allow_update = allow_update,
             .allow_resolution = allow_resolution,
-            .run_builds = allow_builds,
+            .run_builds = effective_run_builds,
+            .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
+            .prompt_approval = (mode == .install) and (request == null) and effective_run_builds,
             .request = if (request) |*r| r else null,
             .target_triple = triple,
             .earlier_v4 = lock_policy.earlier_v4,
