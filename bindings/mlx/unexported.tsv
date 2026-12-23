@@ -101,9 +101,6 @@ mlx_logcumsumexp	logcumsumexp
 mlx_logcumsumexp_axis	logcumsumexp
 mlx_logical_xor	logical_xor
 mlx_masked_scatter	masked_scatter
-mlx_metal_set_metallib_path	metal::set_metallib_path
-mlx_metal_start_capture	metal::start_capture
-mlx_metal_stop_capture	metal::stop_capture
 mlx_number_of_elements	number_of_elements
 mlx_pad_symmetric	pad
 mlx_partition	partition

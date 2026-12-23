@@ -68,6 +68,7 @@ mlx_to_fp8	mlx_to_fp8	unary	-	float32	2x17	23
 mlx_transpose	mlx_transpose	unary	-	float32	2x17	23
 runtime.device	mlx_device_new_type+mlx_device_get_index+mlx_device_get_type+mlx_metal_is_available+mlx_device_free	device	-	-	-	-
 runtime.nax	mlx_metal_is_nax_available	nax	-	-	-	-
+runtime.metal_capture	mlx_metal_set_metallib_path+mlx_metal_start_capture+mlx_metal_stop_capture+mlx_set_error_handler	metal_capture	-	-	-	-
 runtime.limits	mlx_set_cache_limit+mlx_set_memory_limit+mlx_set_wired_limit	limits	-	-	-	-
 runtime.error_handler	mlx_set_error_handler+mlx_bitwise_and	error_handler	-	float32	2x17	23
 closure.depends	mlx_closure_new_func_payload+mlx_compile+mlx_closure_free+mlx_vector_array_new_value+mlx_vector_array_new+mlx_closure_apply+mlx_depends+mlx_vector_array_size+mlx_vector_array_get+mlx_vector_array_free	compile_closure	-	float32	2x17	23

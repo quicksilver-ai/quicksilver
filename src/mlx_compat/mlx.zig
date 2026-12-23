@@ -19634,6 +19634,46 @@ pub fn mlx_metal_is_nax_available(out: *bool) callconv(.c) c_int {
     return 0;
 }
 
+/// Accepted for mlx-c ABI compatibility; no effect because Quicksilver's Metal kernels are
+/// embedded inside the library rather than loaded from an external metallib path.
+pub fn mlx_metal_set_metallib_path(path: ?[*:0]const u8) callconv(.c) c_int {
+    _ = path;
+    return 0;
+}
+
+/// Mirrors `mlx::core::metal::start_capture` (`mlx/backend/metal/metal.cpp:20-44`):
+/// starts an `MTLCaptureManager` capture on our active Metal device (`path` empty = no URL).
+pub fn mlx_metal_start_capture(path: ?[*:0]const u8) callconv(.c) c_int {
+    if (comptime !builtin.os.tag.isDarwin()) {
+        return failErr("[metal::start_capture] Failed to start: Metal backend is not available");
+    }
+    const ac = activeContext() catch |err| {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "[metal::start_capture] Failed to start: {s}", .{@errorName(err)}) catch "[metal::start_capture] Failed to start";
+        return failErr(msg);
+    };
+    defer ac.release();
+    const path_slice: [:0]const u8 = if (path) |p| std.mem.span(p) else "";
+    ac.ctx.dev.startCapture(path_slice) catch |err| {
+        if (err == root.Error.UnsupportedOperation) {
+            return failErr("[metal::start_capture] Failed to start: unsupported backend");
+        }
+        const msg = ac.ctx.dev.vt.lastError();
+        if (msg.len > 0) return failErr(msg);
+        return failErr("[metal::start_capture] Failed to start");
+    };
+    return 0;
+}
+
+/// Mirrors `mlx::core::metal::stop_capture` (`mlx/backend/metal/metal.cpp:46-50`).
+pub fn mlx_metal_stop_capture() callconv(.c) c_int {
+    if (comptime !builtin.os.tag.isDarwin()) return 0;
+    const ac = activeContext() catch return 0;
+    defer ac.release();
+    ac.ctx.dev.stopCapture();
+    return 0;
+}
+
 fn optionalDeviceBox(comptime op_name: []const u8, a: mlx_array) ext.Error!?*ArrayBox {
     const b = rawBoxFromArr(a) orelse return null;
     _ = toQsDType(b.logical_dtype) catch {

@@ -181,6 +181,15 @@ pub const Device = struct {
         return "";
     }
 
+    pub fn startCapture(self: Device, path: [:0]const u8) Error!void {
+        const f = self.vt.captureStart orelse return Error.UnsupportedOperation;
+        return f(self.raw, path);
+    }
+
+    pub fn stopCapture(self: Device) void {
+        if (self.vt.captureStop) |f| f(self.raw);
+    }
+
     pub fn createStream(self: Device) Error!Stream {
         const raw = try self.vt.streamCreate(self.raw);
         return .{ .vt = self.vt, .raw = raw };

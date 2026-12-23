@@ -2374,6 +2374,8 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
             .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
             .residencyAdd = null,

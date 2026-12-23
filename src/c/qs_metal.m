@@ -426,6 +426,43 @@ QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
     return (int)written;
 }
 
+// Mirrors `mlx::core::metal::start_capture` / `stop_capture` (mlx/backend/metal/metal.cpp:20-53).
+QS_HIDDEN int qs_metal_start_capture(void* dev, const char* path) {
+    if (dev == NULL) {
+        set_err("[metal::start_capture] Failed to start: null device");
+        return -1;
+    }
+    @autoreleasepool {
+        MTLCaptureDescriptor* descriptor = [[MTLCaptureDescriptor alloc] init];
+        descriptor.captureObject = (__bridge id<MTLDevice>)dev;
+        if (path != NULL && path[0] != '\0') {
+            NSString* ns_path = [NSString stringWithUTF8String:path];
+            if (ns_path == nil) {
+                set_err("[metal::start_capture] Failed to start: invalid UTF-8 path");
+                return -1;
+            }
+            descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
+            descriptor.outputURL = [NSURL fileURLWithPath:ns_path];
+        }
+        MTLCaptureManager* manager = [MTLCaptureManager sharedCaptureManager];
+        NSError* error = nil;
+        BOOL started = [manager startCaptureWithDescriptor:descriptor error:&error];
+        if (!started) {
+            set_err_ns("[metal::start_capture] Failed to start", error);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+QS_HIDDEN void qs_metal_stop_capture(void* dev) {
+    (void)dev;
+    @autoreleasepool {
+        MTLCaptureManager* manager = [MTLCaptureManager sharedCaptureManager];
+        [manager stopCapture];
+    }
+}
+
 // Single-owner residency-set wrapper (#392 R01, #481, #575).
 // The command queue owns one QsResidencyState (one mutex, one _Atomic dirty flag,
 // one timer). Command buffers hold NO `rs` reference: Zig's `CommandBuffer` enforces

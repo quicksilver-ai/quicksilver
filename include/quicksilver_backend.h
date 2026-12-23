@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 6`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 7`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 6u
+#define QS_BACKEND_ABI_VERSION 7u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -251,6 +251,10 @@ typedef struct QsBackendVTable {
     void (*device_release)(void* dev);
     // Optional (mandatory for QS_BACKEND_METAL): writes NUL-terminated architecture name, returns length or <0.
     int (*device_arch_name)(void* dev, char* out_buf, size_t cap);
+    // Optional (mandatory for QS_BACKEND_METAL): start/stop a GPU capture on `dev`.
+    // Empty or NULL `path` captures without an output URL; returns 0 on success, non-zero on error.
+    int (*capture_start)(void* dev, const char* path);
+    void (*capture_stop)(void* dev);
     int (*stream_create)(void* dev, void** out_stream);
     void (*stream_release)(void* stream);
 
