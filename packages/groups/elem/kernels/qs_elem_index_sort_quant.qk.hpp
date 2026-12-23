@@ -934,6 +934,23 @@ inline T qs_uniform_narrow(
     return T(float(scaled) + float(lo));
 }
 
+template <>
+inline bfloat16_t qs_uniform_narrow<bfloat16_t>(
+    uint2 key,
+    uint tid,
+    uint total,
+    float upper,
+    const device bfloat16_t* lo_p,
+    const device bfloat16_t* hi_p,
+    uint flags) {
+    const bfloat16_t u = as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(qs_unit_clamped(key, tid, total, upper)));
+    const bfloat16_t lo = ((flags & 1u) != 0u) ? lo_p[0] : lo_p[tid];
+    const bfloat16_t hi = ((flags & 2u) != 0u) ? hi_p[0] : hi_p[tid];
+    const bfloat16_t range = hi - lo;
+    const bfloat16_t scaled = range * u;
+    return scaled + lo;
+}
+
 // Stock MLX random.h:107-110 + random.cpp:219-231:
 // Host pre-rounds loc_t and applied_scale_t = T(sqrt(2)) * T(scale) in T (flags bit 0 = loc != 0).
 // Device casts erfinv sample to T, multiplies by applied_scale_t in T, and adds loc_t in T when flags & 1.
@@ -947,6 +964,15 @@ inline T qs_normal_narrow(float sample_f, float loc_t_f32, float applied_scale_t
     const T sample_t = T(sample_f);
     const T scaled = T(applied_scale_t_f32 * float(sample_t));
     return ((flags & 1u) != 0u) ? T(loc_t_f32 + float(scaled)) : scaled;
+}
+
+template <>
+inline bfloat16_t qs_normal_narrow<bfloat16_t>(float sample_f, float loc_t_f32, float applied_scale_t_f32, uint flags) {
+    const bfloat16_t sample_t = as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(sample_f));
+    const bfloat16_t loc_t = as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(loc_t_f32));
+    const bfloat16_t scale_t = as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(applied_scale_t_f32));
+    const bfloat16_t scaled = scale_t * sample_t;
+    return ((flags & 1u) != 0u) ? (loc_t + scaled) : scaled;
 }
 
 #include "qs_erfinv.h"

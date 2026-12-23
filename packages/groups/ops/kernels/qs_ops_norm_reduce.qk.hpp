@@ -968,6 +968,150 @@ inline bfloat16_t qs_store_reduce_mlx_order<bfloat16_t>(float v) {
 }
 
 template <typename InT, typename OutT>
+inline void qs_reduce_small_minmax_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 gid) {
+    const uint i = gid.x;
+    const uint o = gid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    if (p.op == 2u) {
+        float acc = -INFINITY;
+        float nan_chk = 0.0f;
+        for (uint r = 0; r < R; ++r) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmax(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = -INFINITY;
+            for (uint r = 0; r < R; ++r) {
+                acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(r) * step]));
+            }
+        }
+        dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(acc);
+    } else {
+        float acc = INFINITY;
+        float nan_chk = 0.0f;
+        for (uint r = 0; r < R; ++r) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmin(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = INFINITY;
+            for (uint r = 0; r < R; ++r) {
+                acc = qs_fmin_mlx_le(acc, float(src[base + size_t(r) * step]));
+            }
+        }
+        dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(acc);
+    }
+}
+
+template <typename InT, typename OutT>
+inline void qs_reduce_tree_minmax_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 tgid,
+    uint tid,
+    uint lane,
+    uint sgi,
+    threadgroup float* sg_buf) {
+    const uint i = tgid.x;
+    const uint o = tgid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    if (p.op == 2u) {
+        float a0 = -INFINITY, a1 = -INFINITY, a2 = -INFINITY, a3 = -INFINITY;
+        float nan_chk = 0.0f;
+        uint r = tid;
+        for (; r + 768u < R; r += 1024u) {
+            const float v0 = float(src[base + size_t(r) * step]);
+            const float v1 = float(src[base + size_t(r + 256u) * step]);
+            const float v2 = float(src[base + size_t(r + 512u) * step]);
+            const float v3 = float(src[base + size_t(r + 768u) * step]);
+            a0 = metal::fmax(a0, v0);
+            a1 = metal::fmax(a1, v1);
+            a2 = metal::fmax(a2, v2);
+            a3 = metal::fmax(a3, v3);
+            nan_chk = metal::fma(v0, 0.0f, nan_chk);
+            nan_chk = metal::fma(v1, 0.0f, nan_chk);
+            nan_chk = metal::fma(v2, 0.0f, nan_chk);
+            nan_chk = metal::fma(v3, 0.0f, nan_chk);
+        }
+        float acc = metal::fmax(metal::fmax(a0, a1), metal::fmax(a2, a3));
+        for (; r < R; r += 256u) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmax(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = -INFINITY;
+            for (uint rk = tid; rk < R; rk += 256u) {
+                acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(rk) * step]));
+            }
+        }
+        const float sg = qs_simd32_max_mlx_f32(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmax_mlx_ge(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(tot);
+        }
+    } else {
+        float a0 = INFINITY, a1 = INFINITY, a2 = INFINITY, a3 = INFINITY;
+        float nan_chk = 0.0f;
+        uint r = tid;
+        for (; r + 768u < R; r += 1024u) {
+            const float v0 = float(src[base + size_t(r) * step]);
+            const float v1 = float(src[base + size_t(r + 256u) * step]);
+            const float v2 = float(src[base + size_t(r + 512u) * step]);
+            const float v3 = float(src[base + size_t(r + 768u) * step]);
+            a0 = metal::fmin(a0, v0);
+            a1 = metal::fmin(a1, v1);
+            a2 = metal::fmin(a2, v2);
+            a3 = metal::fmin(a3, v3);
+            nan_chk = metal::fma(v0, 0.0f, nan_chk);
+            nan_chk = metal::fma(v1, 0.0f, nan_chk);
+            nan_chk = metal::fma(v2, 0.0f, nan_chk);
+            nan_chk = metal::fma(v3, 0.0f, nan_chk);
+        }
+        float acc = metal::fmin(metal::fmin(a0, a1), metal::fmin(a2, a3));
+        for (; r < R; r += 256u) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmin(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = INFINITY;
+            for (uint rk = tid; rk < R; rk += 256u) {
+                acc = qs_fmin_mlx_le(acc, float(src[base + size_t(rk) * step]));
+            }
+        }
+        const float sg = qs_simd32_min_mlx_f32(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmin_mlx_le(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(tot);
+        }
+    }
+}
+
+template <typename InT, typename OutT>
 inline void qs_reduce_small_float_impl(
     const device InT* src,
     device OutT* dst,
@@ -1204,6 +1348,15 @@ kernel void qs_reduce_axis_small_bf16(
     qs_reduce_small_float_impl(src, dst, p, gid);
 }
 
+// Dedicated 0-fptrunc bf16 small max/min reduction (canonical 0x7FC0 on NaN).
+kernel void qs_reduce_axis_small_minmax_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]) {
+    qs_reduce_small_minmax_impl(src, dst, p, gid);
+}
+
 kernel void qs_reduce_axis_small_bf16_to_f32(
     const device bfloat16_t* src [[buffer(0)]],
     device float* dst            [[buffer(1)]],
@@ -1262,6 +1415,19 @@ kernel void qs_reduce_axis_bf16(
     qs_reduce_tree_float_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
 }
 
+// Dedicated 0-fptrunc bf16 tree max/min reduction (canonical 0x7FC0 on NaN).
+kernel void qs_reduce_axis_minmax_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_reduce_tree_minmax_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
 // Plan parameters computed by single owner `stockMlxReducePlan` in `src/ops.zig`
 // (matching Stock MLX 0.33.0 `mlx/backend/metal/reduce.cpp`).
 // Kernels execute the host-provided plan verbatim and never re-decide Stock MLX thresholds.
@@ -1279,16 +1445,24 @@ struct QsMlxReduceParams {
 };
 
 inline bfloat16_t qs_mlx_reduce_add(bfloat16_t a, bfloat16_t b) {
-    return bfloat16_t(float(a) + float(b));
+    return a + b;
 }
 inline float qs_mlx_reduce_add(float a, float b) {
     return a + b;
 }
 inline bfloat16_t qs_mlx_reduce_mul(bfloat16_t a, bfloat16_t b) {
-    return bfloat16_t(float(a) * float(b));
+    return a * b;
 }
 inline float qs_mlx_reduce_mul(float a, float b) {
     return a * b;
+}
+template <typename T>
+inline T qs_mlx_reduce_inv(uint n) {
+    return T(1.0f / float(n));
+}
+template <>
+inline bfloat16_t qs_mlx_reduce_inv<bfloat16_t>(uint n) {
+    return as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(1.0f / float(n)));
 }
 // Exact match to Stock MLX `bf16_math.h` (`instantiate_metal_simd_reduction_funcs(bfloat16_t, bfloat16_t, float)`),
 // where `metal::simd_sum(bfloat16_t)` is defined as `static_cast<bfloat16_t>(__metal_simd_sum(static_cast<float>(data)))`.
@@ -1337,7 +1511,7 @@ inline void qs_reduce_mlx_small_impl(
         }
     }
     if (p.op == 1u) {
-        const T inv = T(1.0f / float(R));
+        const T inv = qs_mlx_reduce_inv<T>(R);
         acc = qs_mlx_reduce_mul(acc, inv);
     }
     dst[size_t(o) * size_t(p.inner) + size_t(i)] = acc;
@@ -1414,7 +1588,7 @@ inline void qs_reduce_mlx_col_impl(
             T tot = qs_mlx_reduce_simd_sum(acc);
             if (lane == 0u) {
                 if (p.op == 1u) {
-                    tot = qs_mlx_reduce_mul(tot, T(1.0f / float(R)));
+                    tot = qs_mlx_reduce_mul(tot, qs_mlx_reduce_inv<T>(R));
                 }
                 dst[size_t(o) * size_t(p.inner) + size_t(i)] = tot;
             }
@@ -1464,7 +1638,7 @@ inline void qs_reduce_mlx_col_impl(
             T tot = qs_mlx_reduce_simd_sum(tile[lane * 33u + sgi]);
             if (lane == 0u) {
                 if (p.op == 1u) {
-                    tot = qs_mlx_reduce_mul(tot, T(1.0f / float(p.chunk_len)));
+                    tot = qs_mlx_reduce_mul(tot, qs_mlx_reduce_inv<T>(p.chunk_len));
                 }
                 dst[size_t(o) * size_t(p.inner) + size_t(i_out)] = tot;
             }
@@ -1610,7 +1784,7 @@ inline void qs_reduce_mlx_row_impl(
 
     if (tid == 0u) {
         if (p.op == 1u) {
-            const T inv = T(1.0f / float(p.chunk_len));
+            const T inv = qs_mlx_reduce_inv<T>(p.chunk_len);
             total = qs_mlx_reduce_mul(total, inv);
         }
         dst[o] = total;

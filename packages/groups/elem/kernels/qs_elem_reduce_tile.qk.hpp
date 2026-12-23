@@ -562,6 +562,68 @@ kernel void qs_cum_axis_f32(
     }
 }
 
+// Native bfloat16 cummax combine matching Stock MLX contig_scan_inclusive_max_bfloat16_bfloat16
+// AIR instruction-for-instruction (0 fptrunc, canonical 0x7FC0 on NaN, native bfloat >= + select).
+inline bfloat16_t qs_fmax_mlx_ge_bf16(bfloat16_t a, bfloat16_t b) {
+    const bool na = (as_type<ushort>(a) & 0x7FFFu) > 0x7F80u;
+    const bool nb = (as_type<ushort>(b) & 0x7FFFu) > 0x7F80u;
+    const bfloat16_t m = (a >= b) ? a : b;
+    return (na | nb) ? as_type<bfloat16_t>(ushort(0x7FC0u)) : m;
+}
+
+// Dedicated bf16 cummax kernel: native bfloat16 scan (0 runtime float->bfloat fptrunc,
+// matching Stock MLX contig_scan_inclusive_max_bfloat16_bfloat16 on all edge values).
+kernel void qs_cummax_axis_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    device bfloat16_t* out     [[buffer(1)]],
+    constant QsCumParams& p    [[buffer(2)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]]) {
+    threadgroup bfloat16_t scratch[256];
+    const uint total_lanes = p.outer * p.inner;
+    if (tgid >= total_lanes) return;
+    const uint o = tgid / p.inner;
+    const uint inn = tgid - o * p.inner;
+    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
+    const size_t stride = size_t(p.inner);
+    const bool rev = (p.flags & 1u) != 0u;
+    const bool incl = (p.flags & 2u) != 0u;
+    const bfloat16_t ident = as_type<bfloat16_t>(ushort(0xFF80u)); // -inf
+
+    bfloat16_t carry = ident;
+
+    for (uint blk = 0u; blk < p.axis_len; blk += 256u) {
+        const uint idx_in_dir = blk + tid;
+        const bool active = idx_in_dir < p.axis_len;
+        const uint k = rev ? (p.axis_len - 1u - idx_in_dir) : idx_in_dir;
+        scratch[tid] = active ? x[base + size_t(k) * stride] : ident;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint off = 1u; off < 256u; off <<= 1) {
+            const bfloat16_t prev = (tid >= off) ? scratch[tid - off] : ident;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid >= off) {
+                scratch[tid] = qs_fmax_mlx_ge_bf16(scratch[tid], prev);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (active) {
+            bfloat16_t val;
+            if (incl) {
+                val = qs_fmax_mlx_ge_bf16(scratch[tid], carry);
+            } else {
+                const bfloat16_t excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
+                val = qs_fmax_mlx_ge_bf16(excl_local, carry);
+            }
+            out[base + size_t(k) * stride] = val;
+        }
+        carry = qs_fmax_mlx_ge_bf16(scratch[255], carry);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Float-accumulating bf16 cumsum / cumprod (matching Stock MLX contig_scan_inclusive_{sum,prod}_bfloat16_bfloat16).
 kernel void qs_cum_axis_bf16(
     const device bfloat16_t* x [[buffer(0)]],
     device bfloat16_t* out     [[buffer(1)]],
@@ -589,23 +651,21 @@ kernel void qs_cum_axis_bf16(
     const size_t stride = size_t(p.inner);
     const bool rev = (p.flags & 1u) != 0u;
     const bool incl = (p.flags & 2u) != 0u;
-    const bool is_max = (p.flags & 4u) != 0u;
-    const float ident = is_max ? -INFINITY : 0.0f;
 
-    float carry = ident;
+    float carry = 0.0f;
 
     for (uint blk = 0u; blk < p.axis_len; blk += 256u) {
         const uint idx_in_dir = blk + tid;
         const bool active = idx_in_dir < p.axis_len;
         const uint k = rev ? (p.axis_len - 1u - idx_in_dir) : idx_in_dir;
-        scratch[tid] = active ? float(x[base + size_t(k) * stride]) : ident;
+        scratch[tid] = active ? float(x[base + size_t(k) * stride]) : 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint off = 1u; off < 256u; off <<= 1) {
-            const float prev = (tid >= off) ? scratch[tid - off] : ident;
+            const float prev = (tid >= off) ? scratch[tid - off] : 0.0f;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? qs_fmax_mlx_ge(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = scratch[tid] + prev;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -613,16 +673,14 @@ kernel void qs_cum_axis_bf16(
         if (active) {
             float val;
             if (incl) {
-                val = is_max ? qs_fmax_mlx_ge(scratch[tid], carry) : (carry + scratch[tid]);
+                val = carry + scratch[tid];
             } else {
-                const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? qs_fmax_mlx_ge(excl_local, carry) : (carry + excl_local);
+                const float excl_local = (tid == 0u) ? 0.0f : scratch[tid - 1u];
+                val = carry + excl_local;
             }
-            out[base + size_t(k) * stride] = is_max
-                ? as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(val))
-                : bfloat16_t(val);
+            out[base + size_t(k) * stride] = bfloat16_t(val);
         }
-        carry = is_max ? qs_fmax_mlx_ge(scratch[255], carry) : (carry + scratch[255]);
+        carry = carry + scratch[255];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

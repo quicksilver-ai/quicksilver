@@ -8850,9 +8850,13 @@ fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
         .shape = shp,
         .strides = str,
     };
+    const cast_fn: [:0]const u8 = if (target_dt == .bfloat16 and src.meta().dtype != .float32)
+        "qs_cast_to_bf16_native"
+    else
+        "qs_cast_any";
     const RunnerAny = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, p: QsCastAnyParams) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_cast_any");
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, p: QsCastAnyParams, nm: [:0]const u8) ext.Error!void {
+            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
             enc.setPipeline(pso);
             try enc.setTensorReadOnly(st, 0);
             try enc.setTensor(outs[0].outputTensor(), 1);
@@ -8860,7 +8864,7 @@ fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
             try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
         }
     };
-    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = target_dt }, RunnerAny.run, .{ (try src.gpuTensor()), params });
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = target_dt }, RunnerAny.run, .{ (try src.gpuTensor()), params, cast_fn });
 }
 
 const BcastInfo2 = struct {
@@ -11064,6 +11068,7 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
     }
     const dt = toQsDType(dtype) catch return -1;
     const can_cpu_scalar = (vb.meta().elemCount() == 1 and
+        !(vb.meta().dtype == .float32 and dt == .bfloat16) and
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb.raw(), sess)) else false) and
         (vb.isLazy() or vb.hostPtrAfterEnsure() != null));
     if (can_cpu_scalar) {
@@ -11367,8 +11372,9 @@ fn runUnaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, op: u
         return 0;
     }
 
+    const is_bf16_native_unary = (op == 7 or op == 8 or op == 11);
     const fn_name: [:0]const u8 = switch (target_dt) {
-        .bfloat16 => "qs_unary_bf16",
+        .bfloat16 => if (is_bf16_native_unary) "qs_unary_bf16_native" else "qs_unary_bf16",
         .float32 => "qs_unary_f32",
         .float16 => "qs_unary_f16",
         .uint8 => "qs_unary_u8",
@@ -11682,9 +11688,11 @@ fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: m
             .a_strides = o_ast,
             .b_strides = o_bst,
         };
+        const is_bf16_native_bin = (op <= 3 or op == 5 or op == 6);
+        const v8_fn: [:0]const u8 = if (is_bf16_native_bin) "qs_bin_bf16_bcast_v8_native" else "qs_bin_bf16_bcast_v8";
         const RunnerV8 = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, p: QsBinBf16BcastV8Params) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_bin_bf16_bcast_v8");
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, p: QsBinBf16BcastV8Params, nm: [:0]const u8) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
                 const tg_x: u32 = @min(p.cols_v8, 256);
                 const tg_y: u32 = @min(p.outer_rows, @max(@as(u32, 1), 256 / tg_x));
                 enc.setPipeline(pso);
@@ -11695,13 +11703,14 @@ fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: m
                 try enc.dispatchThreads(.{ p.cols_v8, p.outer_rows, 1 }, .{ tg_x, tg_y, 1 });
             }
         };
-        const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, RunnerV8.run, .{ (ab.gpuTensor() catch |e| return failErr(@errorName(e))), (bb.gpuTensor() catch |e| return failErr(@errorName(e))), v8p }) catch return -1;
+        const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, RunnerV8.run, .{ (ab.gpuTensor() catch |e| return failErr(@errorName(e))), (bb.gpuTensor() catch |e| return failErr(@errorName(e))), v8p, v8_fn }) catch return -1;
         assignResult(res, out);
         return 0;
     }
 
+    const is_bf16_native_bin = (op <= 3 or op == 5 or op == 6);
     const fn_name: [:0]const u8 = switch (dt) {
-        .bfloat16 => "qs_bin_bf16",
+        .bfloat16 => if (is_bf16_native_bin) "qs_bin_bf16_native" else "qs_bin_bf16",
         .float32 => "qs_bin_f32",
         .float16 => "qs_bin_f16",
         .bool_ => "qs_bin_bool",
@@ -13071,7 +13080,7 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
     defer src.release();
 
     const fn_name: [:0]const u8 = switch (work_dt) {
-        .bfloat16 => "qs_cum_axis_bf16",
+        .bfloat16 => if (is_max) "qs_cummax_axis_bf16" else "qs_cum_axis_bf16",
         .float32 => "qs_cum_axis_f32",
         .float16 => "qs_cum_axis_f16",
         .int32 => "qs_cum_axis_i32",

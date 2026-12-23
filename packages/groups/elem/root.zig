@@ -30,6 +30,7 @@ pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
 pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
+    "qs_unary_bf16_native",
     "qs_unary_bf16",
     "qs_unary_f32",
     "qs_unary_f16",
@@ -45,7 +46,9 @@ pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
     "qs_isfinite_bf16",
     "qs_isfinite_f32",
     "qs_isfinite_f16",
+    "qs_bin_bf16_native",
     "qs_bin_bf16",
+    "qs_bin_bf16_bcast_v8_native",
     "qs_bin_bf16_bcast_v8",
     "qs_bin_f32",
     "qs_bin_f16",
@@ -67,6 +70,7 @@ pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
     "qs_cmp_u64",
     "qs_cmp_u8",
     "qs_logical_bool",
+    "qs_cast_to_bf16_native",
     "qs_cast_any",
     "qs_copy_strided_u64",
 };
@@ -124,6 +128,7 @@ pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
     "qs_argmax_axis_bf16",
     "qs_argmax_axis_i32",
     "qs_cum_axis_f32",
+    "qs_cummax_axis_bf16",
     "qs_cum_axis_bf16",
     "qs_cum_axis_f16",
     "qs_cum_axis_i32",

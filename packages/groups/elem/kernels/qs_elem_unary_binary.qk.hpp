@@ -260,6 +260,25 @@ struct QsUnaryParams {
     int64_t strides[8];
 };
 
+// Native bfloat unary ops where Stock MLX 0.33.0 emits zero float->bfloat fptrunc:
+// sign (7: `(x > 0) - (x < 0)` -> 0.0 on NaN, matching v_Signbfloat16bfloat16),
+// neg (8: `-x`), square (11: `x * x`), and copy (default: `x`).
+kernel void qs_unary_bf16_native(
+    const device bfloat16_t* x [[buffer(0)]],
+    device bfloat16_t* out     [[buffer(1)]],
+    constant QsUnaryParams& p  [[buffer(2)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    const int64_t off = (p.is_contig != 0u) ? int64_t(tid) : qs_elem_offset(tid, p.ndim, p.shape, p.strides);
+    const bfloat16_t v = x[off];
+    switch (p.op) {
+        case 7u: out[tid] = bfloat16_t(int(v > bfloat16_t(0)) - int(v < bfloat16_t(0))); break;
+        case 8u: out[tid] = -v; break;
+        case 11u: out[tid] = v * v; break;
+        default: out[tid] = v; break;
+    }
+}
+
 kernel void qs_unary_bf16(
     const device bfloat16_t* x [[buffer(0)]],
     device bfloat16_t* out     [[buffer(1)]],
@@ -437,6 +456,34 @@ inline void qs_decode_bcast2(
     }
 }
 
+// Native bfloat binary ops where Stock MLX 0.33.0 emits zero float->bfloat fptrunc:
+// add (0), sub (1), mul (2), div (3), maximum (5), minimum (6).
+inline bfloat16_t qs_apply_bin_bf16_native(bfloat16_t a, bfloat16_t b, uint op) {
+    switch (op) {
+        case 0u: return a + b;
+        case 1u: return a - b;
+        case 2u: return a * b;
+        case 3u: return a / b;
+        case 5u: return qs_fmax_mlx_gt_bf16(a, b);
+        case 6u: return qs_fmin_mlx_lt_bf16(a, b);
+        default: return a;
+    }
+}
+
+kernel void qs_bin_bf16_native(
+    const device bfloat16_t* a [[buffer(0)]],
+    const device bfloat16_t* b [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsBinaryParams& p [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    int64_t oa, ob;
+    qs_decode_bcast2(tid, p, oa, ob);
+    out[tid] = qs_apply_bin_bf16_native(a[oa], b[ob], p.op);
+}
+
+// Float-converting bf16 binary ops where Stock MLX 0.33.0 also emits fptrunc float->bfloat:
+// floor_divide (4), logaddexp (7), pow (8), remainder (9).
 kernel void qs_bin_bf16(
     const device bfloat16_t* a [[buffer(0)]],
     const device bfloat16_t* b [[buffer(1)]],
@@ -448,10 +495,8 @@ kernel void qs_bin_bf16(
     qs_decode_bcast2(tid, p, oa, ob);
     const bfloat16_t va = a[oa];
     const bfloat16_t vb = b[ob];
-    if (p.op == 5u) {
-        out[tid] = qs_fmax_mlx_gt_bf16(va, vb);
-    } else if (p.op == 6u) {
-        out[tid] = qs_fmin_mlx_lt_bf16(va, vb);
+    if (p.op == 4u) {
+        out[tid] = bfloat16_t(metal::floor(float(va / vb)));
     } else if (p.op == 7u) {
         out[tid] = qs_logaddexp_bf16(va, vb);
     } else {
@@ -471,8 +516,79 @@ struct QsBinBf16BcastV8Params {
     int64_t b_strides[8];
 };
 
-// 128-bit coalesced (8 bfloat16/thread) binary op for contiguous or row/col broadcast bf16.
-// Runs the exact same per-lane float math as qs_bin_bf16 -> 0-ULP bit-exact.
+// 128-bit coalesced (8 bfloat16/thread) native bfloat binary ops (add/sub/mul/div/max/min, 0 fptrunc).
+kernel void qs_bin_bf16_bcast_v8_native(
+    const device bfloat16_t* a         [[buffer(0)]],
+    const device bfloat16_t* b         [[buffer(1)]],
+    device bfloat16_t* out             [[buffer(2)]],
+    constant QsBinBf16BcastV8Params& p [[buffer(3)]],
+    uint2 gid                          [[thread_position_in_grid]]) {
+    const uint col_v8 = gid.x;
+    const uint row = gid.y;
+    if (col_v8 >= p.cols_v8 || row >= p.outer_rows) return;
+
+    uint rem = row;
+    int64_t oa_row = 0;
+    int64_t ob_row = 0;
+    for (int d = int(p.outer_ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        oa_row += int64_t(idx) * p.a_strides[d];
+        ob_row += int64_t(idx) * p.b_strides[d];
+    }
+
+    const int64_t col8 = int64_t(col_v8) * 8;
+    vec<bfloat16_t, 4> a0, a1, b0, b1;
+    if (p.a_stride_last != 0u) {
+        a0 = *(const device vec<bfloat16_t, 4>*)(a + oa_row + col8);
+        a1 = *(const device vec<bfloat16_t, 4>*)(a + oa_row + col8 + 4);
+    } else {
+        const bfloat16_t av = a[oa_row];
+        a0 = vec<bfloat16_t, 4>(av);
+        a1 = vec<bfloat16_t, 4>(av);
+    }
+    if (p.b_stride_last != 0u) {
+        b0 = *(const device vec<bfloat16_t, 4>*)(b + ob_row + col8);
+        b1 = *(const device vec<bfloat16_t, 4>*)(b + ob_row + col8 + 4);
+    } else {
+        const bfloat16_t bv = b[ob_row];
+        b0 = vec<bfloat16_t, 4>(bv);
+        b1 = vec<bfloat16_t, 4>(bv);
+    }
+
+    vec<bfloat16_t, 4> r0, r1;
+    if (p.op == 0u) {
+        r0 = a0 + b0;
+        r1 = a1 + b1;
+    } else if (p.op == 1u) {
+        r0 = a0 - b0;
+        r1 = a1 - b1;
+    } else if (p.op == 2u) {
+        r0 = a0 * b0;
+        r1 = a1 * b1;
+    } else if (p.op == 3u) {
+        r0 = a0 / b0;
+        r1 = a1 / b1;
+    } else if (p.op == 5u) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            r0[i] = qs_fmax_mlx_gt_bf16(a0[i], b0[i]);
+            r1[i] = qs_fmax_mlx_gt_bf16(a1[i], b1[i]);
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            r0[i] = qs_fmin_mlx_lt_bf16(a0[i], b0[i]);
+            r1[i] = qs_fmin_mlx_lt_bf16(a1[i], b1[i]);
+        }
+    }
+    const uint64_t out_off = (uint64_t(row) * uint64_t(p.cols_v8) + uint64_t(col_v8)) * 8ul;
+    *(device vec<bfloat16_t, 4>*)(out + out_off) = r0;
+    *(device vec<bfloat16_t, 4>*)(out + out_off + 4ul) = r1;
+}
+
+// 128-bit coalesced (8 bfloat16/thread) float-converting binary ops (floor_divide/logaddexp/pow/remainder).
 kernel void qs_bin_bf16_bcast_v8(
     const device bfloat16_t* a         [[buffer(0)]],
     const device bfloat16_t* b         [[buffer(1)]],
@@ -514,17 +630,11 @@ kernel void qs_bin_bf16_bcast_v8(
     }
 
     vec<bfloat16_t, 4> r0, r1;
-    if (p.op == 5u) {
+    if (p.op == 4u) {
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 4u; ++i) {
-            r0[i] = qs_fmax_mlx_gt_bf16(a0[i], b0[i]);
-            r1[i] = qs_fmax_mlx_gt_bf16(a1[i], b1[i]);
-        }
-    } else if (p.op == 6u) {
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 4u; ++i) {
-            r0[i] = qs_fmin_mlx_lt_bf16(a0[i], b0[i]);
-            r1[i] = qs_fmin_mlx_lt_bf16(a1[i], b1[i]);
+            r0[i] = bfloat16_t(metal::floor(float(a0[i] / b0[i])));
+            r1[i] = bfloat16_t(metal::floor(float(a1[i] / b1[i])));
         }
     } else if (p.op == 7u) {
         #pragma clang loop unroll(full)
@@ -859,6 +969,32 @@ struct QsCastAnyParams {
     int shape[8];
     int64_t strides[8];
 };
+
+// Direct cast to bfloat16 for all non-float32 source dtypes (0 fptrunc float->bfloat):
+// matches Stock MLX v_copyfloat16bfloat16 (air.convert.f.bf16.f.f16), v_copybfloat16bfloat16,
+// and v_copy{int,uint,bool}*bfloat16.
+kernel void qs_cast_to_bf16_native(
+    const device uchar* src     [[buffer(0)]],
+    device bfloat16_t* dst      [[buffer(1)]],
+    constant QsCastAnyParams& p [[buffer(2)]],
+    uint tid                    [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    const int64_t off = (p.is_contig != 0u) ? int64_t(tid) : qs_elem_offset(tid, p.ndim, p.shape, p.strides);
+    switch (p.src_dt) {
+        case 0u: dst[tid] = bfloat16_t((src[off] != 0u) ? 1u : 0u); break;
+        case 1u: dst[tid] = bfloat16_t(src[off]); break;
+        case 2u: dst[tid] = bfloat16_t((reinterpret_cast<const device ushort*>(src))[off]); break;
+        case 3u: dst[tid] = bfloat16_t((reinterpret_cast<const device uint*>(src))[off]); break;
+        case 4u: dst[tid] = bfloat16_t((reinterpret_cast<const device uint64_t*>(src))[off]); break;
+        case 5u: dst[tid] = bfloat16_t((reinterpret_cast<const device char*>(src))[off]); break;
+        case 6u: dst[tid] = bfloat16_t((reinterpret_cast<const device short*>(src))[off]); break;
+        case 7u: dst[tid] = bfloat16_t((reinterpret_cast<const device int*>(src))[off]); break;
+        case 8u: dst[tid] = bfloat16_t((reinterpret_cast<const device int64_t*>(src))[off]); break;
+        case 9u: dst[tid] = bfloat16_t((reinterpret_cast<const device half*>(src))[off]); break;
+        case 11u: dst[tid] = (reinterpret_cast<const device bfloat16_t*>(src))[off]; break;
+        default: dst[tid] = bfloat16_t(0); break;
+    }
+}
 
 kernel void qs_cast_any(
     const device uchar* src     [[buffer(0)]],
