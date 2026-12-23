@@ -568,12 +568,19 @@ fn fullSdpaMlxNaxStockImpl(
     o: Tensor,
     mask_opt: ?Tensor,
     mask_strides: [3]i64,
+    sinks_opt: ?Tensor,
     scale: f32,
     is_causal: bool,
+    window_size: i32,
     ql_off: i32,
     caller: MathCaller,
 ) Error!void {
     if (is_causal and mask_opt != null) return Error.InvalidShape;
+    if (window_size == 0 or window_size < -1) return Error.InvalidShape;
+    if (sinks_opt) |sb| {
+        if (sb.dtype != .bfloat16) return Error.UnsupportedDType;
+        if (sb.ndim != 1 or sb.shape[0] != @as(i32, @intCast(dims.HQ)) or sb.strides[0] != 1) return Error.InvalidShape;
+    }
     const bq: u32 = 64;
     const bk: u32 = 32;
     const nq: u32 = ceilDiv(dims.SQ, bq);
@@ -600,7 +607,7 @@ fn fullSdpaMlxNaxStockImpl(
         .NK_aligned = @intCast(nk_aligned),
         .qL_rem = @intCast(ql_rem),
         .kL_rem = @intCast(kl_rem),
-        .qL_off = if (is_causal) ql_off else 0,
+        .qL_off = if (is_causal or window_size > 0) ql_off else 0,
         .Q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
         .K_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
         .V_strides = .{ v.strides[0], v.strides[1], v.strides[2] },
@@ -617,9 +624,9 @@ fn fullSdpaMlxNaxStockImpl(
     try fc.putBool(201, kl_rem == 0);
     try fc.putBool(300, mask_opt != null);
     try fc.putBool(301, is_causal);
-    try fc.putBool(302, false);
+    try fc.putBool(302, sinks_opt != null);
     try fc.putBool(303, false);
-    try fc.putInt32(304, -1);
+    try fc.putInt32(304, window_size);
 
     const pso = try cache.getOrCompileStaticFc(
         dev,
@@ -639,6 +646,9 @@ fn fullSdpaMlxNaxStockImpl(
         const mparams: StockAttnMaskParams = .{ .M_strides = mask_strides };
         try enc.setValue(StockAttnMaskParams, &mparams, 5);
         try enc.setTensorReadOnly(m, 6);
+    }
+    if (sinks_opt) |sb| {
+        try enc.setTensorReadOnly(sb, 7);
     }
     try enc.launchThreadgroups(t, .{ nq, dims.HQ, dims.B }, .{ 32, wm, wn });
 }
@@ -664,9 +674,10 @@ fn dispatchFullSdpaNaxMetal(
 }
 
 /// Stock MLX 0.33.0 NAX full self-attention (`steel_attention_nax` for `D in {64, 96, 128}`,
-/// `steel_attention_dsplit` for `D == 256`), with optional bool/bfloat16 array mask.
+/// `steel_attention_dsplit` for `D == 256`), with optional bool/bfloat16 array mask,
+/// optional 1D bfloat16 sinks (FC 302, buffer 7), and optional sliding window (FC 304).
 /// Always dispatches the vendored Stock MLX kernel (no D=96 special case).
-pub fn fullSdpaMlxNaxStockCaller(
+pub fn fullSdpaMlxNaxStockWithOptsCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -676,8 +687,10 @@ pub fn fullSdpaMlxNaxStockCaller(
     o: Tensor,
     mask_opt: ?Tensor,
     mask_strides: [3]i64,
+    sinks_opt: ?Tensor,
     scale: f32,
     is_causal: bool,
+    window_size: i32,
     caller: MathCaller,
 ) Error!void {
     if (mask_opt) |m| {
@@ -695,8 +708,25 @@ pub fn fullSdpaMlxNaxStockCaller(
     if (!supportsFullNaxMlx(d.D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
     switch (val.route) {
-        .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, mask_opt, mask_strides, scale, is_causal, val.dims.ql_off, caller),
+        .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, val.dims.ql_off, caller),
     }
+}
+
+pub fn fullSdpaMlxNaxStockCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    mask_opt: ?Tensor,
+    mask_strides: [3]i64,
+    scale: f32,
+    is_causal: bool,
+    caller: MathCaller,
+) Error!void {
+    return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, null, scale, is_causal, -1, caller);
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -1116,7 +1146,10 @@ pub const mlx_abi = struct {
         return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, .mlx_abi);
     }
     pub fn fullSdpaMlxNaxStock(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, scale: f32, is_causal: bool) Error!void {
-        return fullSdpaMlxNaxStockCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, scale, is_causal, .mlx_abi);
+        return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, null, scale, is_causal, -1, .mlx_abi);
+    }
+    pub fn fullSdpaMlxNaxStockWithOpts(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, sinks_opt: ?Tensor, scale: f32, is_causal: bool, window_size: i32) Error!void {
+        return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, .mlx_abi);
     }
     pub fn splitSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, partials: Tensor, sums: Tensor, maxs: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
         return splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, order, .mlx_abi);

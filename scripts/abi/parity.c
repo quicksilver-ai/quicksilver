@@ -2566,6 +2566,132 @@ static void f_sdpa_gqa(const row *r) {
     RUN(sdpa_call(q,k,v,scale,mask,none,none,false));
     release(q); release(k); release(v);
 }
+// Masked / sinks vector & 2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// gqa=2, sq=2; param: 0=bool mask, 1=float/bf16 mask, 2=bool+sinks, 3=float/bf16+sinks,
+// 4=B>=2 nonstandard batch-stride K/V & bool mask (swapaxes 0<->1) to verify contiguous copy.
+static void f_sdpa_masked_vec(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2, sq=2, sk=d[2];
+    bool is_bool=(r->param==0 || r->param==2 || r->param==4);
+    bool use_sinks=(r->param==2 || r->param==3);
+    bool nonstd_batch=(r->param==4);
+    mlx_array k=none, v=none;
+    if(nonstd_batch) {
+        mlx_array kr=make_with(r->dt,(int[]){d[1],d[0],sk,d[3]},4,r->seeds[0],signed_value);
+        mlx_array vr=make_with(r->dt,(int[]){d[1],d[0],sk,d[3]},4,r->seeds[2],signed_value);
+        OK(mlx_swapaxes(&k,kr,0,1,s));
+        OK(mlx_swapaxes(&v,vr,0,1,s));
+        release(kr); release(vr);
+    } else {
+        k=signed_in(r,0); v=signed_in(r,2);
+    }
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    int mdims[4]={d[0],hq,sq,sk};
+    size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+    mlx_array mask=none;
+    if(is_bool) {
+        bool *mdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            mdata[i]=(s_k <= sk - sq + s_q) && (((s_k + s_q*5 + (int)r->seeds[3]) % 19) != 0);
+        }
+        if(nonstd_batch) {
+            int rmdims[4]={hq,d[0],sq,sk};
+            mlx_array mr=mlx_array_new_data(mdata,rmdims,4,MLX_BOOL);
+            OK(mlx_swapaxes(&mask,mr,0,1,s));
+            release(mr);
+        } else {
+            mask=mlx_array_new_data(mdata,mdims,4,MLX_BOOL);
+        }
+        free(mdata);
+    } else {
+        unsigned char *mdata=malloc(mn*4);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            bool masked=(s_k > sk - sq + s_q) || (((s_k + s_q*5 + (int)r->seeds[3]) % 19) == 0);
+            float mv=masked ? -INFINITY : (0.5f*signed_value(i,r->seeds[3]));
+            if(r->dt==MLX_FLOAT32) ((float*)mdata)[i]=mv;
+            else if(r->dt==MLX_FLOAT16) ((_Float16*)mdata)[i]=(_Float16)mv;
+            else ((uint16_t*)mdata)[i]=bf16_bits(mv);
+        }
+        mask=mlx_array_new_data(mdata,mdims,4,r->dt);
+        free(mdata);
+    }
+    mlx_array sinks=use_sinks ? make_with(r->dt,&hq,1,r->seeds[3]+17,sk>=1024 ? sdpa_sink_value : signed_value) : none;
+    float scale=(float)(1.0/sqrt((double)d[3]));
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,"array",mask,sinks,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,-1,"array",mask,sinks,false,s));
+#endif
+    release(q); release(k); release(v); release(mask);
+    if(use_sinks) release(sinks);
+}
+// Sliding-window causal vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// gqa=2, sq=2, window_size=param, causal="causal". Compared bit-for-bit against stock's window call.
+static void f_sdpa_window_vec(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2, sq=2;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,"causal",none,none,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,r->param,"causal",none,none,false,s));
+#endif
+    release(q); release(k); release(v);
+}
+// Sinks GQA SDPA (prefill NAX FC 302, decode 1-pass/2-pass, and unfused shapes):
+// k, v are (B,HKV,SK,D) (seeds[0], seeds[2]); param = gqa * 10000 + sq * 10 + mode
+// (mode: 0=nomask, 1=causal, 2=bool_mask [B,1,SQ,SK]); sinks (HQ) from seeds[3].
+static void f_sdpa_sinks_gqa(const row *r) {
+    const int *d=r->dims;
+    int mode=r->param%10, sq=(r->param/10)%1000, gqa=r->param/10000;
+    int hq=gqa*d[1], sk=d[2];
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3],sk>=1024 ? sdpa_sink_value : signed_value);
+    mlx_array mask_arr=none;
+    const char *mm="";
+    if(mode==1) {
+        mm="causal";
+    } else if(mode==2) {
+        mm="array";
+        int mdims[4]={d[0],1,sq,sk};
+        size_t mn=(size_t)d[0]*(size_t)sq*(size_t)sk;
+        bool *mdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            mdata[i]=(s_k <= sk - sq + s_q) && (((s_k + s_q*7 + (int)r->seeds[3]) % 17) != 0);
+        }
+        mask_arr=mlx_array_new_data(mdata,mdims,4,MLX_BOOL);
+        free(mdata);
+    }
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,mm,mask_arr,sinks,false));
+    release(q); release(k); release(v); release(sinks);
+    if(mode==2) release(mask_arr);
+}
+// Sliding-window + sinks GQA=8 SDPA (gpt-oss prefill FC 302+304 and decode FC 25+27):
+// k, v are (B,HKV,SK,D) (seeds[0], seeds[2]); param = window_size * 10000 + sq * 10 + causal_bit;
+// sinks (8*HKV) from seeds[3].
+static void f_sdpa_window_sinks(const row *r) {
+    const int *d=r->dims;
+    int causal=r->param%10, sq=(r->param/10)%1000, win=r->param/10000;
+    int hq=8*d[1], sk=d[2];
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3],sk>=1024 ? sdpa_sink_value : signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mm=causal ? "causal" : "";
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mm,none,sinks,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,win,mm,none,sinks,false,s));
+#endif
+    release(q); release(k); release(v); release(sinks);
+}
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {

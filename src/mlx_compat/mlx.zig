@@ -16970,7 +16970,9 @@ fn runUnfusedSdpaMlxBf16(
     vb: *ArrayBox,
     scale: f32,
     is_causal: bool,
+    window_size: i32,
     mask_box_opt: ?*ArrayBox,
+    sinks_box_opt: ?*ArrayBox,
 ) c_int {
     const s = mlx_default_gpu_stream_new();
     const B: c_int = @intCast(qb.meta().shape[0]);
@@ -16980,6 +16982,7 @@ fn runUnfusedSdpaMlxBf16(
     const HKV: c_int = @intCast(kb.meta().shape[1]);
     const SK: c_int = @intCast(kb.meta().shape[2]);
     const n_repeats: c_int = @divExact(HQ, HKV);
+    const has_sinks = sinks_box_opt != null;
 
     const scale_bf16: u16 = ext.types.f32ToBf16(scale);
     const empty_shape = [_]c_int{};
@@ -17016,74 +17019,199 @@ fn runUnfusedSdpaMlxBf16(
     defer _ = mlx_array_free(scores);
     if (mlx_matmul(&scores, q_work, k_t, s) != 0) return -1;
 
-    if (is_causal) {
-        const offset_i64: i64 = @as(i64, SK) - @as(i64, SQ);
-        var q_idx_1d = mlx_array_new();
-        defer _ = mlx_array_free(q_idx_1d);
-        if (mlx_arange(&q_idx_1d, @floatFromInt(offset_i64), @floatFromInt(offset_i64 + @as(i64, SQ)), 1.0, .int32, s) != 0) return -1;
+    // IEEE-754 bfloat16 lowest finite value (`finfo(bfloat16).min`, bits 0xFF7F) and zero (0x0000).
+    const bf16_min_bits: u16 = 0xFF7F;
+    const min_arr = mlx_array_new_data(@ptrCast(&bf16_min_bits), &empty_shape, 0, .bfloat16);
+    if (min_arr.ctx == null) return -1;
+    defer _ = mlx_array_free(min_arr);
 
-        var k_idx_1d = mlx_array_new();
-        defer _ = mlx_array_free(k_idx_1d);
-        if (mlx_arange(&k_idx_1d, 0.0, @floatFromInt(SK), 1.0, .int32, s) != 0) return -1;
+    var has_visible_key = mlx_array_new();
+    var have_visible_key = false;
+    defer _ = mlx_array_free(has_visible_key);
 
-        var q_idx = mlx_array_new();
-        defer _ = mlx_array_free(q_idx);
-        if (mlx_expand_dims(&q_idx, q_idx_1d, 1, s) != 0) return -1;
-
-        var k_idx = mlx_array_new();
-        defer _ = mlx_array_free(k_idx);
-        if (mlx_expand_dims(&k_idx, k_idx_1d, 0, s) != 0) return -1;
-
+    if (is_causal or window_size > 0 or mask_box_opt != null) {
         var mask = mlx_array_new();
         defer _ = mlx_array_free(mask);
-        if (mlx_greater_equal(&mask, q_idx, k_idx, s) != 0) return -1;
+        var mask_is_bool = false;
 
-        // IEEE-754 bfloat16 lowest finite value (`finfo(bfloat16).min`, bits 0xFF7F).
-        const bf16_min_bits: u16 = 0xFF7F;
-        const min_arr = mlx_array_new_data(@ptrCast(&bf16_min_bits), &empty_shape, 0, .bfloat16);
-        if (min_arr.ctx == null) return -1;
-        defer _ = mlx_array_free(min_arr);
+        if (is_causal or window_size > 0) {
+            const offset_i64: i64 = @as(i64, SK) - @as(i64, SQ);
+            var q_idx_1d = mlx_array_new();
+            defer _ = mlx_array_free(q_idx_1d);
+            if (mlx_arange(&q_idx_1d, @floatFromInt(offset_i64), @floatFromInt(offset_i64 + @as(i64, SQ)), 1.0, .int32, s) != 0) return -1;
 
-        var masked = mlx_array_new();
-        defer _ = mlx_array_free(masked);
-        if (mlx_where(&masked, mask, scores, min_arr, s) != 0) return -1;
-        if (mlx_array_set(&scores, masked) != 0) return -1;
-    } else if (mask_box_opt) |mb| {
-        var mask_work = mlx_array_new();
-        defer _ = mlx_array_free(mask_work);
-        if (n_repeats > 1 and mb.meta().ndim == 4) {
-            if (mb.meta().shape[1] == 1) {
-                if (mlx_expand_dims(&mask_work, arrFromBox(mb), 2, s) != 0) return -1;
+            var k_idx_1d = mlx_array_new();
+            defer _ = mlx_array_free(k_idx_1d);
+            if (mlx_arange(&k_idx_1d, 0.0, @floatFromInt(SK), 1.0, .int32, s) != 0) return -1;
+
+            var q_idx = mlx_array_new();
+            defer _ = mlx_array_free(q_idx);
+            if (mlx_expand_dims(&q_idx, q_idx_1d, 1, s) != 0) return -1;
+
+            var k_idx = mlx_array_new();
+            defer _ = mlx_array_free(k_idx);
+            if (mlx_expand_dims(&k_idx, k_idx_1d, 0, s) != 0) return -1;
+
+            if (window_size > 0) {
+                var diff = mlx_array_new();
+                defer _ = mlx_array_free(diff);
+                if (mlx_subtract(&diff, q_idx, k_idx, s) != 0) return -1;
+
+                var dist = mlx_array_new();
+                defer _ = mlx_array_free(dist);
+                if (mlx_abs(&dist, diff, s) != 0) return -1;
+
+                const win_i32: i32 = window_size;
+                const win_arr = mlx_array_new_data(@ptrCast(&win_i32), &empty_shape, 0, .int32);
+                if (win_arr.ctx == null) return -1;
+                defer _ = mlx_array_free(win_arr);
+
+                if (mlx_less(&mask, dist, win_arr, s) != 0) return -1;
+                if (is_causal) {
+                    var causal_mask = mlx_array_new();
+                    defer _ = mlx_array_free(causal_mask);
+                    if (mlx_greater_equal(&causal_mask, q_idx, k_idx, s) != 0) return -1;
+                    var combined = mlx_array_new();
+                    defer _ = mlx_array_free(combined);
+                    if (mlx_logical_and(&combined, mask, causal_mask, s) != 0) return -1;
+                    if (mlx_array_set(&mask, combined) != 0) return -1;
+                }
             } else {
-                const m_5d = [_]c_int{
-                    @intCast(mb.meta().shape[0]),
-                    HKV,
-                    n_repeats,
-                    @intCast(mb.meta().shape[2]),
-                    @intCast(mb.meta().shape[3]),
-                };
-                if (mlx_reshape(&mask_work, arrFromBox(mb), &m_5d, 5, s) != 0) return -1;
+                if (mlx_greater_equal(&mask, q_idx, k_idx, s) != 0) return -1;
             }
-        } else {
-            if (mlx_array_set(&mask_work, arrFromBox(mb)) != 0) return -1;
+            mask_is_bool = true;
+
+            if (mask_box_opt) |mb| {
+                var combined = mlx_array_new();
+                defer _ = mlx_array_free(combined);
+                if (mb.meta().dtype == .bool_) {
+                    if (mlx_logical_and(&combined, mask, arrFromBox(mb), s) != 0) return -1;
+                } else {
+                    if (mlx_where(&combined, mask, arrFromBox(mb), min_arr, s) != 0) return -1;
+                    mask_is_bool = false;
+                }
+                if (mlx_array_set(&mask, combined) != 0) return -1;
+            }
+        } else if (mask_box_opt) |mb| {
+            if (mlx_array_set(&mask, arrFromBox(mb)) != 0) return -1;
+            mask_is_bool = (mb.meta().dtype == .bool_);
         }
+
+        const mask_box_cur = deviceBoxFromArr("runUnfusedSdpaMlxBf16.mask", mask) orelse return -1;
+        if (n_repeats > 1 and mask_box_cur.meta().ndim >= 3) {
+            const m_nd = mask_box_cur.meta().ndim;
+            var mask_work = mlx_array_new();
+            defer _ = mlx_array_free(mask_work);
+            if (mask_box_cur.meta().shape[m_nd - 3] == 1) {
+                if (mlx_expand_dims(&mask_work, mask, -3, s) != 0) return -1;
+            } else {
+                var m_shape: [5]c_int = @splat(1);
+                if (m_nd == 4) {
+                    m_shape = .{
+                        @intCast(mask_box_cur.meta().shape[0]),
+                        HKV,
+                        n_repeats,
+                        @intCast(mask_box_cur.meta().shape[2]),
+                        @intCast(mask_box_cur.meta().shape[3]),
+                    };
+                    if (mlx_reshape(&mask_work, mask, &m_shape, 5, s) != 0) return -1;
+                } else {
+                    const m_4d = [_]c_int{
+                        HKV,
+                        n_repeats,
+                        @intCast(mask_box_cur.meta().shape[1]),
+                        @intCast(mask_box_cur.meta().shape[2]),
+                    };
+                    if (mlx_reshape(&mask_work, mask, &m_4d, 4, s) != 0) return -1;
+                }
+            }
+            if (mlx_array_set(&mask, mask_work) != 0) return -1;
+        }
+
         var masked = mlx_array_new();
         defer _ = mlx_array_free(masked);
-        if (mb.meta().dtype == .bool_) {
-            const bf16_min_bits: u16 = 0xFF7F;
-            const min_arr = mlx_array_new_data(@ptrCast(&bf16_min_bits), &empty_shape, 0, .bfloat16);
-            if (min_arr.ctx == null) return -1;
-            defer _ = mlx_array_free(min_arr);
-            if (mlx_where(&masked, mask_work, scores, min_arr, s) != 0) return -1;
+        if (mask_is_bool) {
+            if (!has_sinks) {
+                if (mlx_any_axis(&has_visible_key, mask, -1, true, s) != 0) return -1;
+                have_visible_key = true;
+            }
+            if (mlx_where(&masked, mask, scores, min_arr, s) != 0) return -1;
         } else {
-            if (mlx_add(&masked, scores, mask_work, s) != 0) return -1;
+            if (mlx_add(&masked, scores, mask, s) != 0) return -1;
         }
         if (mlx_array_set(&scores, masked) != 0) return -1;
+    }
+
+    if (sinks_box_opt) |sb| {
+        const sb_bf16 = castBox(sb, .bfloat16) catch return -1;
+        defer sb_bf16.release();
+
+        var sinks_view = mlx_array_new();
+        defer _ = mlx_array_free(sinks_view);
+        var sinks_bcast = mlx_array_new();
+        defer _ = mlx_array_free(sinks_bcast);
+
+        if (n_repeats > 1) {
+            const s_5d = [_]c_int{ 1, HKV, n_repeats, 1, 1 };
+            const b_5d = [_]c_int{ B, HKV, n_repeats, SQ, 1 };
+            if (mlx_reshape(&sinks_view, arrFromBox(sb_bf16), &s_5d, 5, s) != 0) return -1;
+            if (mlx_broadcast_to(&sinks_bcast, sinks_view, &b_5d, 5, s) != 0) return -1;
+        } else {
+            const s_4d = [_]c_int{ 1, HQ, 1, 1 };
+            const b_4d = [_]c_int{ B, HQ, SQ, 1 };
+            if (mlx_reshape(&sinks_view, arrFromBox(sb_bf16), &s_4d, 4, s) != 0) return -1;
+            if (mlx_broadcast_to(&sinks_bcast, sinks_view, &b_4d, 4, s) != 0) return -1;
+        }
+
+        const cat_pair = [_]mlx_array{ sinks_bcast, scores };
+        const cat_vec = mlx_vector_array_new_data(&cat_pair, 2);
+        defer _ = mlx_vector_array_free(cat_vec);
+        var cat_scores = mlx_array_new();
+        defer _ = mlx_array_free(cat_scores);
+        if (mlx_concatenate_axis(&cat_scores, cat_vec, -1, s) != 0) return -1;
+        if (mlx_array_set(&scores, cat_scores) != 0) return -1;
     }
 
     var probs = mlx_array_new();
     defer _ = mlx_array_free(probs);
     if (mlx_softmax_axis(&probs, scores, -1, true, s) != 0) return -1;
+
+    const bf16_zero_bits: u16 = 0;
+    const zero_arr = mlx_array_new_data(@ptrCast(&bf16_zero_bits), &empty_shape, 0, .bfloat16);
+    if (zero_arr.ctx == null) return -1;
+    defer _ = mlx_array_free(zero_arr);
+
+    var probs_nan = mlx_array_new();
+    defer _ = mlx_array_free(probs_nan);
+    if (mlx_isnan(&probs_nan, probs, s) != 0) return -1;
+    var probs_clean = mlx_array_new();
+    defer _ = mlx_array_free(probs_clean);
+    if (mlx_where(&probs_clean, probs_nan, zero_arr, probs, s) != 0) return -1;
+    if (mlx_array_set(&probs, probs_clean) != 0) return -1;
+
+    if (have_visible_key) {
+        var probs_vis = mlx_array_new();
+        defer _ = mlx_array_free(probs_vis);
+        if (mlx_where(&probs_vis, has_visible_key, probs, zero_arr, s) != 0) return -1;
+        if (mlx_array_set(&probs, probs_vis) != 0) return -1;
+    }
+
+    if (has_sinks) {
+        var sliced = mlx_array_new();
+        defer _ = mlx_array_free(sliced);
+        if (n_repeats > 1) {
+            const st = [_]c_int{ 0, 0, 0, 0, 1 };
+            const sp = [_]c_int{ B, HKV, n_repeats, SQ, SK + 1 };
+            const sr = [_]c_int{ 1, 1, 1, 1, 1 };
+            if (mlx_slice(&sliced, probs, &st, 5, &sp, 5, &sr, 5, s) != 0) return -1;
+        } else {
+            const st = [_]c_int{ 0, 0, 0, 1 };
+            const sp = [_]c_int{ B, HQ, SQ, SK + 1 };
+            const sr = [_]c_int{ 1, 1, 1, 1 };
+            if (mlx_slice(&sliced, probs, &st, 4, &sp, 4, &sr, 4, s) != 0) return -1;
+        }
+        if (mlx_array_set(&probs, sliced) != 0) return -1;
+    }
 
     var out_arr = mlx_array_new();
     defer _ = mlx_array_free(out_arr);
@@ -17221,67 +17349,235 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     defer ac_sdpa.release();
     const ctx_sdpa = ac_sdpa.ctx;
 
-    // Single-owner BF16 SDPA routing (`ops.sdpaMlxBf16Kernel` / `ops.sdpaMlxBf16Scratch` / `ops.mlx_abi.sdpaMlxBf16`, #562/#1302/#1358):
-    // ops decides the kernel and sizes/dispatches the fused ones (including masked NAX full attention);
+    // Single-owner BF16 SDPA routing (`ops.sdpaMlxBf16KernelWithOpts` / `ops.sdpaMlxBf16Scratch`, #562/#1302/#1358/#1345):
+    // ops decides the kernel once for ALL bf16 calls (unmasked, causal, bool/bf16 mask, sinks, sliding window);
     // unfused stays once in `runUnfusedSdpaMlxBf16`.
-    if (window_size < 0 and work_dt == .bfloat16 and !has_sinks) {
-        if (ext.ops.sdpaMlxBf16Kernel(ctx_sdpa.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, force_fused)) |kernel| {
+    if (work_dt == .bfloat16) {
+        if (ext.ops.sdpaMlxBf16KernelWithOpts(ctx_sdpa.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused)) |kernel| {
             if (kernel == .unfused) {
-                return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, if (has_mask_arr) mb_raw else null);
+                return runUnfusedSdpaMlxBf16(
+                    res,
+                    qb,
+                    kb,
+                    vb,
+                    scale,
+                    is_causal,
+                    @intCast(window_size),
+                    if (has_mask_arr) mb_raw else null,
+                    if (has_sinks) sb_raw else null,
+                );
             }
             const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
-            const out: *ArrayBox = if (has_mask_arr) blk_nax_mask: {
-                const mb = mb_raw.?;
-                const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16) blk_mt: {
-                    mb.retain();
-                    break :blk_mt mb;
-                } else (castBox(mb, .bfloat16) catch return -1);
-                defer m_typed.release();
+            const has_extra = has_mask_arr or has_sinks or window_size > 0;
+            const out: *ArrayBox = if (kernel == .full_nax_stock) blk_nax_stock: {
+                var m_ready_opt: ?*ArrayBox = null;
+                defer if (m_ready_opt) |mr| mr.release();
+                var m_strides = [3]i64{ 0, 0, 0 };
+                if (has_mask_arr) {
+                    const mb = mb_raw.?;
+                    const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16) blk_mt: {
+                        mb.retain();
+                        break :blk_mt mb;
+                    } else (castBox(mb, .bfloat16) catch return -1);
+                    defer m_typed.release();
 
-                // Stock MLX `steel_attention_nax.h` loads mask rows with unit inner stride (`kL` stride == 1).
-                // Materialize broadcast-along-SK, non-unit-inner-stride, or negative-stride masks to [B, HQ, SQ, SK].
-                const m_meta0 = m_typed.meta();
-                const m_nd0 = m_meta0.ndim;
-                var neg_stride = false;
-                for (0..m_nd0) |mi| {
-                    if (m_meta0.strides[mi] < 0) neg_stride = true;
+                    // Stock MLX `steel_attention_nax.h` loads mask rows with unit inner stride (`kL` stride == 1).
+                    // Materialize broadcast-along-SK, non-unit-inner-stride, or negative-stride masks to [B, HQ, SQ, SK].
+                    const m_meta0 = m_typed.meta();
+                    const m_nd0 = m_meta0.ndim;
+                    var neg_stride = false;
+                    for (0..m_nd0) |mi| {
+                        if (m_meta0.strides[mi] < 0) neg_stride = true;
+                    }
+                    const last_ok = m_nd0 >= 1 and m_meta0.shape[m_nd0 - 1] == @as(i32, @intCast(SK)) and m_meta0.strides[m_nd0 - 1] == 1 and !neg_stride;
+                    const m_ready: *ArrayBox = if (last_ok) blk_mr: {
+                        m_typed.retain();
+                        break :blk_mr m_typed;
+                    } else blk_mbc: {
+                        const target_4d = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
+                        var bcast_arr = mlx_array_new();
+                        defer _ = mlx_array_free(bcast_arr);
+                        if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return -1;
+                        const bc_box = deviceBoxFromArr("sdpa_mask_bcast", bcast_arr) orelse return -1;
+                        break :blk_mbc ensureContiguousBox(bc_box) catch return -1;
+                    };
+                    m_ready_opt = m_ready;
+                    const mt_gpu = m_ready.gpuTensor() catch return -1;
+                    const m_nd = mt_gpu.ndim;
+                    const m_sq: i64 = if (m_nd >= 2 and mt_gpu.shape[m_nd - 2] == @as(i32, @intCast(SQ))) mt_gpu.strides[m_nd - 2] else 0;
+                    const m_sh: i64 = if (m_nd >= 3 and mt_gpu.shape[m_nd - 3] == @as(i32, @intCast(HQ))) mt_gpu.strides[m_nd - 3] else 0;
+                    const m_sb: i64 = if (m_nd >= 4 and mt_gpu.shape[m_nd - 4] == @as(i32, @intCast(B))) mt_gpu.strides[m_nd - 4] else 0;
+                    m_strides = .{ m_sb, m_sh, m_sq };
                 }
-                const last_ok = m_nd0 >= 1 and m_meta0.shape[m_nd0 - 1] == @as(i32, @intCast(SK)) and m_meta0.strides[m_nd0 - 1] == 1 and !neg_stride;
-                const m_ready: *ArrayBox = if (last_ok) blk_mr: {
-                    m_typed.retain();
-                    break :blk_mr m_typed;
-                } else blk_mbc: {
-                    const target_4d = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
-                    var bcast_arr = mlx_array_new();
-                    defer _ = mlx_array_free(bcast_arr);
-                    if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return -1;
-                    const bc_box = deviceBoxFromArr("sdpa_mask_bcast", bcast_arr) orelse return -1;
-                    break :blk_mbc ensureContiguousBox(bc_box) catch return -1;
-                };
-                defer m_ready.release();
 
-                const mt_gpu = m_ready.gpuTensor() catch return -1;
-                const m_nd = mt_gpu.ndim;
-                const m_sq: i64 = if (m_nd >= 2 and mt_gpu.shape[m_nd - 2] == @as(i32, @intCast(SQ))) mt_gpu.strides[m_nd - 2] else 0;
-                const m_sh: i64 = if (m_nd >= 3 and mt_gpu.shape[m_nd - 3] == @as(i32, @intCast(HQ))) mt_gpu.strides[m_nd - 3] else 0;
-                const m_sb: i64 = if (m_nd >= 4 and mt_gpu.shape[m_nd - 4] == @as(i32, @intCast(B))) mt_gpu.strides[m_nd - 4] else 0;
-                const m_strides = [3]i64{ m_sb, m_sh, m_sq };
+                var s_ready_opt: ?*ArrayBox = null;
+                defer if (s_ready_opt) |sr| sr.release();
+                if (has_sinks) {
+                    const sc = castBox(sb_raw.?, .bfloat16) catch return -1;
+                    defer sc.release();
+                    s_ready_opt = ensureContiguousBox(sc) catch return -1;
+                }
 
-                const RunnerSdpaMlxMasked = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, m_t: ext.Tensor, ms: [3]i64, kern: ext.ops.SdpaMlxBf16Kernel, sc: f32, caus: bool) ext.Error!void {
-                        return ext.ops.mlx_abi.sdpaMlxBf16Masked(ctx.dev, &ctx.pipelines, enc, kern, qt, kt, vt, .{ null, null, null }, outs[0].outputTensor(), m_t, ms, sc, caus, abi_order);
+                var nax_ins: [5]*ArrayBox = undefined;
+                var n_ins: usize = 0;
+                nax_ins[n_ins] = qb;
+                n_ins += 1;
+                nax_ins[n_ins] = kb;
+                n_ins += 1;
+                nax_ins[n_ins] = vb;
+                n_ins += 1;
+                if (m_ready_opt) |mr| {
+                    nax_ins[n_ins] = mr;
+                    n_ins += 1;
+                }
+                if (s_ready_opt) |sr| {
+                    nax_ins[n_ins] = sr;
+                    n_ins += 1;
+                }
+                const mt_opt: ?ext.Tensor = if (m_ready_opt) |mr| (mr.gpuTensor() catch return -1) else null;
+                const st_opt: ?ext.Tensor = if (s_ready_opt) |sr| (sr.gpuTensor() catch return -1) else null;
+
+                const RunnerSdpaMlxFullNaxStock = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, ms: [3]i64, so: ?ext.Tensor, sc: f32, caus: bool, win: i32) ext.Error!void {
+                        return ext.ops.mlx_abi.sdpaMlxBf16FullNaxStock(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, outs[0].outputTensor(), mo, ms, so, sc, caus, win);
                     }
                 };
-                break :blk_nax_mask encodeOpAlloc1(&.{ qb, kb, vb, m_ready }, sdpa_spec, RunnerSdpaMlxMasked.run, .{
+                break :blk_nax_stock encodeOpAlloc1(nax_ins[0..n_ins], sdpa_spec, RunnerSdpaMlxFullNaxStock.run, .{
                     (qb.gpuTensor() catch return -1),
                     (kb.gpuTensor() catch return -1),
                     (vb.gpuTensor() catch return -1),
-                    mt_gpu,
+                    mt_opt,
                     m_strides,
-                    kernel,
+                    st_opt,
                     scale,
                     is_causal,
+                    @as(i32, @intCast(window_size)),
                 }) catch return -1;
+            } else if (has_extra and (kernel == .vector or kernel == .two_pass)) blk_vec_extra: {
+                // Match Stock MLX: materialize K/V to contiguous when B > 1 has a nonstandard batch stride.
+                const kb_batch_ok = (B == 1) or (kb.meta().strides[0] == @as(i64, @intCast(HKV)) * kb.meta().strides[1]);
+                const vb_batch_ok = (B == 1) or (vb.meta().strides[0] == @as(i64, @intCast(HKV)) * vb.meta().strides[1]);
+                const kb_vec: *ArrayBox = if (kb_batch_ok) blk_kv: {
+                    kb.retain();
+                    break :blk_kv kb;
+                } else (ensureContiguousBox(kb) catch return -1);
+                defer kb_vec.release();
+                const vb_vec: *ArrayBox = if (vb_batch_ok) blk_vv: {
+                    vb.retain();
+                    break :blk_vv vb;
+                } else (ensureContiguousBox(vb) catch return -1);
+                defer vb_vec.release();
+
+                var stock_mask_box: ?*ArrayBox = null;
+                defer if (stock_mask_box) |m| m.release();
+                var sm_sk: i32 = 0;
+                var sm_sq: i32 = 0;
+                var sm_sh: i32 = 0;
+                if (has_mask_arr) {
+                    const mb = mb_raw.?;
+                    const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16) blk_mt: {
+                        mb.retain();
+                        break :blk_mt mb;
+                    } else (castBox(mb, .bfloat16) catch return -1);
+                    defer m_typed.release();
+
+                    const mt_s = m_typed.gpuTensor() catch return -1;
+                    const m_nd = mt_s.ndim;
+                    var raw_sk: i64 = 0;
+                    var raw_sq: i64 = 0;
+                    var raw_sh: i64 = 0;
+                    var raw_sb: i64 = 0;
+                    if (m_nd >= 1) raw_sk = if (mt_s.shape[m_nd - 1] == @as(i32, @intCast(SK))) mt_s.strides[m_nd - 1] else 0;
+                    if (m_nd >= 2) raw_sq = if (mt_s.shape[m_nd - 2] == @as(i32, @intCast(SQ))) mt_s.strides[m_nd - 2] else 0;
+                    if (m_nd >= 3) raw_sh = if (mt_s.shape[m_nd - 3] == @as(i32, @intCast(HQ))) mt_s.strides[m_nd - 3] else 0;
+                    if (m_nd >= 4) raw_sb = if (mt_s.shape[m_nd - 4] == @as(i32, @intCast(B))) mt_s.strides[m_nd - 4] else 0;
+                    const batch_ok = (B == 1) or (raw_sb == @as(i64, @intCast(HQ)) * raw_sh);
+                    const strides_fit = batch_ok and
+                        std.math.cast(i32, raw_sk) != null and
+                        std.math.cast(i32, raw_sq) != null and
+                        std.math.cast(i32, raw_sh) != null;
+                    if (strides_fit) {
+                        m_typed.retain();
+                        stock_mask_box = m_typed;
+                        sm_sk = @intCast(raw_sk);
+                        sm_sq = @intCast(raw_sq);
+                        sm_sh = @intCast(raw_sh);
+                    } else {
+                        // Nonstandard batch stride or i32 stride overflow: broadcast + copy contiguous like Stock MLX.
+                        const target_4d = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
+                        var bcast_arr = mlx_array_new();
+                        defer _ = mlx_array_free(bcast_arr);
+                        if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return -1;
+                        const bc_box = deviceBoxFromArr("sdpa_vec_mask_bcast", bcast_arr) orelse return -1;
+                        const m_contig = ensureContiguousBox(bc_box) catch return -1;
+                        stock_mask_box = m_contig;
+                        const mc_t = m_contig.gpuTensor() catch return -1;
+                        sm_sk = std.math.cast(i32, mc_t.strides[3]) orelse return -1;
+                        sm_sq = std.math.cast(i32, mc_t.strides[2]) orelse return -1;
+                        sm_sh = std.math.cast(i32, mc_t.strides[1]) orelse return -1;
+                    }
+                }
+
+                var stock_sink_box: ?*ArrayBox = null;
+                defer if (stock_sink_box) |s_b| s_b.release();
+                if (has_sinks) {
+                    const sc = castBox(sb_raw.?, .bfloat16) catch return -1;
+                    defer sc.release();
+                    stock_sink_box = ensureContiguousBox(sc) catch return -1;
+                }
+
+                var stock_ins: [5]*ArrayBox = undefined;
+                var n_sins: usize = 0;
+                stock_ins[n_sins] = qb;
+                n_sins += 1;
+                stock_ins[n_sins] = kb_vec;
+                n_sins += 1;
+                stock_ins[n_sins] = vb_vec;
+                n_sins += 1;
+                if (stock_mask_box) |m| {
+                    stock_ins[n_sins] = m;
+                    n_sins += 1;
+                }
+                if (stock_sink_box) |sb| {
+                    stock_ins[n_sins] = sb;
+                    n_sins += 1;
+                }
+
+                const mt_opt: ?ext.Tensor = if (stock_mask_box) |m| (m.gpuTensor() catch return -1) else null;
+                const st_opt: ?ext.Tensor = if (stock_sink_box) |sb| (sb.gpuTensor() catch return -1) else null;
+                const mp: ext.ops.SdpaVectorMaskParams = .{
+                    .is_causal = is_causal,
+                    .window_size = @intCast(window_size),
+                    .m_sk = sm_sk,
+                    .m_sq = sm_sq,
+                    .m_sh = sm_sh,
+                };
+                break :blk_vec_extra if (kernel == .two_pass) blk_sm2p: {
+                    const blocks = kernel.two_pass;
+                    const scr = (ext.ops.sdpaMlxBf16Scratch(.{ .two_pass = blocks }, B, HQ, SQ, D) catch return -1).?;
+                    const RunnerStockM2P = struct {
+                        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, so: ?ext.Tensor, sc: f32, blks: u32, mpar: ext.ops.SdpaVectorMaskParams) ext.Error!void {
+                            return ext.ops.mlx_abi.sdpaVectorMasked2PassBf16(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, mo, so, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, blks, mpar);
+                        }
+                    };
+                    const outs = encodeOpAllocN(4, stock_ins[0..n_sins], .{
+                        .{ .dims = scr[0].shape(), .dt = scr[0].dtype },
+                        .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
+                        .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
+                        sdpa_spec,
+                    }, RunnerStockM2P.run, .{ (qb.gpuTensor() catch return -1), (kb_vec.gpuTensor() catch return -1), (vb_vec.gpuTensor() catch return -1), mt_opt, st_opt, scale, blocks, mp }) catch return -1;
+                    outs[0].release();
+                    outs[1].release();
+                    outs[2].release();
+                    break :blk_sm2p outs[3];
+                } else blk_sm1p: {
+                    const RunnerStockM1P = struct {
+                        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, so: ?ext.Tensor, sc: f32, mpar: ext.ops.SdpaVectorMaskParams) ext.Error!void {
+                            return ext.ops.mlx_abi.sdpaVectorMaskedBf16(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, mo, so, outs[0].outputTensor(), sc, mpar);
+                        }
+                    };
+                    break :blk_sm1p encodeOpAlloc1(stock_ins[0..n_sins], sdpa_spec, RunnerStockM1P.run, .{ (qb.gpuTensor() catch return -1), (kb_vec.gpuTensor() catch return -1), (vb_vec.gpuTensor() catch return -1), mt_opt, st_opt, scale, mp }) catch return -1;
+                };
             } else blk_unmasked: {
                 const RunnerSdpaMlx = struct {
                     fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, kern: ext.ops.SdpaMlxBf16Kernel, sc: f32, caus: bool) ext.Error!void {
