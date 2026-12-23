@@ -1517,30 +1517,48 @@ static void f_gather_qmm_routes(const row *r) {
 }
 // Grouped-query attention, 8 query heads per kv head: k, v are the row (B,Hkv,Lk,D) (seeds[0],
 // seeds[2]); q is (B,8*Hkv,param=Lq,D) (seeds[1]); scale D^-0.5; causal when Lq > 1, else no mask.
-// The call itself; returns its rc. sinks may be none.
-static int sdpa_call(mlx_array q,mlx_array k,mlx_array v,float scale,const char *mask,mlx_array sinks,bool fused) {
+// The call itself; returns its rc. mask_arr and sinks may be none.
+static int sdpa_call(mlx_array q,mlx_array k,mlx_array v,float scale,const char *mask,mlx_array mask_arr,mlx_array sinks,bool fused) {
 #ifdef OLD_SDPA
-    return mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mask,none,sinks,fused,s);
+    return mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mask,mask_arr,sinks,fused,s);
 #else
-    return mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,-1,mask,none,sinks,fused,s);
+    return mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,-1,mask,mask_arr,sinks,fused,s);
 #endif
 }
 // Grouped-query inputs: k, v are the row (B,Hkv,Lk,D) (seeds[0], seeds[2]); q is
 // (B,8*Hkv,param=Lq,D) (seeds[1]).
-static void sdpa_gqa8(const row *r,bool fused,bool refusal) {
+static void sdpa_gqa8_mode(const row *r,const char *mask,mlx_array mask_arr,bool fused,bool refusal) {
     const int *d=r->dims;
     mlx_array k=signed_in(r,0),v=signed_in(r,2);
     mlx_array q=make_with(r->dt,(int[]){d[0],8*d[1],r->param,d[3]},4,r->seeds[1],signed_value);
     float scale=(float)(1.0/sqrt((double)d[3]));
-    const char *mask=r->param>1 ? "causal" : "";
-    if(refusal) REFUSAL(sdpa_call(q,k,v,scale,mask,none,fused));
-    else RUN(sdpa_call(q,k,v,scale,mask,none,fused));
+    if(refusal) REFUSAL(sdpa_call(q,k,v,scale,mask,mask_arr,none,fused));
+    else RUN(sdpa_call(q,k,v,scale,mask,mask_arr,none,fused));
     release(q); release(k); release(v);
 }
-static void f_sdpa_gqa8_causal(const row *r) { sdpa_gqa8(r,false,false); }
+static void f_sdpa_gqa8_causal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,false,false); }
+static void f_sdpa_gqa8_nocausal(const row *r) { sdpa_gqa8_mode(r,"",none,false,false); }
+static void f_sdpa_gqa8_masked(const row *r) {
+    const int *d=r->dims;
+    int hq=8*d[1],sq=r->param,sk=d[2];
+    int mdims[4]={d[0],hq,sq,sk};
+    size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+    unsigned char *mdata=malloc(mn*4);
+    for(size_t i=0;i<mn;i++) {
+        int s_q=(int)((i/(size_t)sk)%(size_t)sq),s_k=(int)(i%(size_t)sk);
+        float mv=(s_k>(sk-sq)+s_q) ? -INFINITY : (0.6f*signed_value(i,r->seeds[3]));
+        if(r->dt==MLX_FLOAT32) ((float*)mdata)[i]=mv;
+        else if(r->dt==MLX_FLOAT16) ((_Float16*)mdata)[i]=(_Float16)mv;
+        else ((uint16_t*)mdata)[i]=bf16_bits(mv);
+    }
+    mlx_array mask_arr=mlx_array_new_data(mdata,mdims,4,r->dt);
+    free(mdata);
+    sdpa_gqa8_mode(r,"array",mask_arr,false,false);
+    release(mask_arr);
+}
 // More queries than keys under the causal mask: the layout sdpa256_attention.py:264-268 keeps
 // away from the fused kernel. The row compares whether each provider refuses it.
-static void f_sdpa_gqa8_fused_refusal(const row *r) { sdpa_gqa8(r,true,true); }
+static void f_sdpa_gqa8_fused_refusal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,true,true); }
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {

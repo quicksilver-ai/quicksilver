@@ -155,7 +155,7 @@ const CheckSigVisitor = struct {
     pub fn onNodeInOrder(self: *CheckSigVisitor, info: tree.WalkNodeInfo) anyerror!void {
         const nc = info.node.contract;
         const tp = self.pair_stack[info.depth];
-        try self.w.print("// Node: {s}\n", .{info.node.id});
+        try self.w.print("// Node: {s} (granularity=.{s})\n", .{ info.node.id, @tagName(nc.granularity) });
         try self.w.print("template <typename Qs__HookT>\nstruct {s}__CheckSig {{\n", .{nc.cpp_symbol});
         if (nc.in_arity == 0) {
             try self.w.print("    typedef {s} (*qs__expected_fn_t)(const ::qs_hooks::{s}__Ctx&);\n", .{
@@ -176,11 +176,35 @@ const CheckSigVisitor = struct {
                 "    static int qs__match_apply(...);\n" ++
                 "    QS_STATIC_CONSTEXPR bool qs__sig_ok = (sizeof(qs__match_apply<Qs__HookT>(0)) == sizeof(char));\n",
         );
-        try self.w.print(
-            "    QS_STATIC_ASSERT(qs__sig_ok, \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
-            .{info.node.id},
-        );
-        try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = qs__sig_ok;\n};\n\n");
+        if (nc.granularity == .element) {
+            try self.w.print(
+                "    QS_STATIC_ASSERT(qs__sig_ok, \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
+                .{info.node.id},
+            );
+            try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = qs__sig_ok;\n};\n\n");
+        } else {
+            // Non-element hooks (.block_1d, .tile_2d, .row_segment) expose collective/tile methods
+            // instantiated directly by their enclosing Core and do NOT require a scalar `apply()`.
+            // If a non-element hook chooses to define `apply` (e.g. `x1_fwht256_quant_i8` or
+            // `x2_row_prepass_rmsnorm` via `Binding::eval_<slot>`), its signature is still strictly
+            // checked against the matched TypePair.
+            try self.w.writeAll(
+                "    struct Qs__ApplyFallback { int apply; };\n" ++
+                    "    template <typename Qs__H> struct Qs__ApplyProbe : Qs__H, Qs__ApplyFallback {};\n" ++
+                    "    template <typename Qs__H>\n" ++
+                    "    static char qs__no_apply_member(decltype(&Qs__ApplyProbe<Qs__H>::apply)*);\n" ++
+                    "    template <typename Qs__H>\n" ++
+                    "    static int qs__no_apply_member(...);\n" ++
+                    "    QS_STATIC_CONSTEXPR bool qs__has_apply = (sizeof(qs__no_apply_member<Qs__HookT>(0)) != sizeof(char));\n" ++
+                    "    QS_STATIC_CONSTEXPR bool qs__complete = (sizeof(Qs__HookT) > 0u);\n",
+            );
+            try self.w.print(
+                "    QS_STATIC_ASSERT(qs__complete, \"{s}: non-element HookT must be a complete type\");\n" ++
+                    "    QS_STATIC_ASSERT(!qs__has_apply || qs__sig_ok, \"{s}: non-element HookT::apply signature mismatch vs matched TypePair\");\n",
+                .{ info.node.id, info.node.id },
+            );
+            try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = qs__complete && (!qs__has_apply || qs__sig_ok);\n};\n\n");
+        }
     }
 };
 

@@ -68,6 +68,7 @@ pub const FetchError = error{
     InvalidLockfile,
     UnsupportedArchive,
     UnsupportedBackendLibrary,
+    UnsupportedTargetOs,
     UnsupportedEndpoint,
     ArchiveTooLarge,
     IoFailed,
@@ -967,10 +968,96 @@ pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: 
 }
 
 // At most the single declared entrypoint shared library produced by an approved build
-// (any package kind) is exempted from `unexpected-native-binary`. Pre-build scans,
-// `--no-build` installs, symlinks (`symlink-detected`), and any second native binary
-// produced by the build's process group (killed by `tools.zig` before `admitTree` and
-// post-build scanning) still use the strict policy.
+// (any package kind) is exempted from `unexpected-native-binary`, and only after
+// `verifyBuiltSharedLibrary` confirms it exists as a regular file whose header identifies
+// a shared library for the install target OS (`MH_DYLIB` on macOS, `ET_DYN` with no
+// `PT_INTERP` on Linux — file-kind check only, not full structural validation). Pre-build
+// scans, `--no-build` installs, symlinks (`symlink-detected`), non-shared binaries, missing
+// declared outputs, and any second native binary produced by the build's process group
+// (killed by `tools.zig` before `admitTree` and post-build scanning) still use the strict policy.
+fn verifyBuiltSharedLibrary(
+    allocator: Allocator,
+    install_rel: []const u8,
+    lib_rel: []const u8,
+    dep_name: []const u8,
+    require_exists: bool,
+    format: scanner.SharedLibFormat,
+) FetchError!bool {
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    const st_opt = fsopen.statOptional(allocator, pkg.fd, lib_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        fsopen.Error.NotRegular => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is not a regular file\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to inspect declared entrypoint library '{s}' for '{s}' ({s})\n",
+                .{ lib_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    const st = st_opt orelse {
+        if (!require_exists) return false;
+        std.debug.print(
+            "qpk: approved build for '{s}' did not produce declared entrypoint library '{s}'\n",
+            .{ dep_name, lib_rel },
+        );
+        return FetchError.SecurityScanFailed;
+    };
+    if (st.size == 0) {
+        std.debug.print(
+            "qpk: built entrypoint '{s}' for '{s}' is not a valid shared library\n",
+            .{ lib_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    var mapped = fsopen.mapReadOnly(allocator, pkg.fd, lib_rel, .{
+        .source = .project,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to map declared entrypoint library '{s}' for '{s}' ({s})\n",
+                .{ lib_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    defer mapped.close();
+    if (!scanner.isValidSharedLibraryBytes(mapped.data, format)) {
+        std.debug.print(
+            "qpk: built entrypoint '{s}' for '{s}' is not a valid shared library\n",
+            .{ lib_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    return true;
+}
+
 fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
@@ -1228,24 +1315,69 @@ pub fn selectBuildCommand(
     };
 }
 
-/// Returns the host-resolved relative library path (within the installed package directory)
+/// Resolved built-library expectation for an approved build, with both path suffix and
+/// expected binary format derived from the single `manifest.sharedLibTargetForOs(target_os)` call.
+pub const ExpectedBuiltLibrary = struct {
+    rel_path: []u8,
+    source: manifest.ResolvedDepEntrypoint.Source,
+    format: ?scanner.SharedLibFormat,
+
+    pub fn deinit(self: *ExpectedBuiltLibrary, allocator: Allocator) void {
+        allocator.free(self.rel_path);
+    }
+};
+
+/// Returns whether the selected built entrypoint was explicitly declared (native `quickpack.yaml`,
+/// consumer `dep.entrypoints`, or an overlay entrypoint/library matching the chosen slot) rather
+/// than synthesized heuristically by the auto-adapter.
+fn isExplicitBuiltEntrypoint(
+    source: manifest.ResolvedDepEntrypoint.Source,
+    is_adapted: bool,
+    overlay_ptr: ?*const adapter.AdapterOverlay,
+) bool {
+    return switch (source) {
+        .consumer_specific, .consumer_default, .package_specific => true,
+        .package_default => !is_adapted or
+            (if (overlay_ptr) |ov| ov.library != null or ov.entrypoints.contains("default") else false),
+    };
+}
+
+/// Returns the target-resolved relative library path, entrypoint source, and expected binary
+/// format for an approved build using required `target_os` (no host default).
+pub fn selectExpectedBuiltLibraryAlloc(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) (Allocator.Error || error{UnsupportedTargetOs})!?ExpectedBuiltLibrary {
+    const ep_res = manifest.resolveDepEntrypointWithSource(dep, pkg_manifest, active_endpoint) orelse return null;
+    const lib_target = manifest.sharedLibTargetForOs(target_os) orelse return error.UnsupportedTargetOs;
+    const resolved = try manifest.resolveLibraryPathAlloc(allocator, ep_res.spec.library, target_os);
+    errdefer allocator.free(resolved);
+    if (manifest.isSafeRelPath(resolved) and std.mem.endsWith(u8, resolved, lib_target.suffix)) {
+        return .{
+            .rel_path = resolved,
+            .source = ep_res.source,
+            .format = lib_target.format,
+        };
+    }
+    allocator.free(resolved);
+    return null;
+}
+
+/// Returns the target-resolved relative library path (within the installed package directory)
 /// expected from an approved build, using the canonical dependency entrypoint selector
-/// (`manifest.resolveDepEntrypoint`) and `{ext}` expansion (`manifest.resolveLibraryPathAlloc`).
+/// (`manifest.resolveDepEntrypointWithSource`) and required `target_os` (`{ext}` expansion).
 pub fn selectExpectedBuiltLibraryRelAlloc(
     allocator: Allocator,
     dep: *const manifest.DepSpec,
     pkg_manifest: ?*const manifest.Manifest,
     active_endpoint: []const u8,
-) Allocator.Error!?[]u8 {
-    const ep = manifest.resolveDepEntrypoint(dep, pkg_manifest, active_endpoint) orelse return null;
-    const resolved = try manifest.resolveLibraryPathAlloc(allocator, ep.library, null);
-    errdefer allocator.free(resolved);
-    const suffix = builtin.target.dynamicLibSuffix();
-    if (manifest.isSafeRelPath(resolved) and std.mem.endsWith(u8, resolved, suffix)) {
-        return resolved;
-    }
-    allocator.free(resolved);
-    return null;
+    target_os: []const u8,
+) (Allocator.Error || error{UnsupportedTargetOs})!?[]u8 {
+    const sel = (try selectExpectedBuiltLibraryAlloc(allocator, dep, pkg_manifest, active_endpoint, target_os)) orelse return null;
+    return sel.rel_path;
 }
 
 fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -2773,9 +2905,20 @@ pub fn installDepWithOptions(
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
         if (ran_build and options.enforce_approval) {
-            if (try selectExpectedBuiltLibraryRelAlloc(allocator, dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
-                defer allocator.free(lib_rel);
-                built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
+            if (try selectExpectedBuiltLibraryAlloc(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os)) |sel_val| {
+                var sel = sel_val;
+                defer sel.deinit(allocator);
+                const fmt = sel.format orelse {
+                    std.debug.print(
+                        "qpk: target OS '{s}' has no supported shared-library format verifier; refusing built library '{s}' for '{s}'\n",
+                        .{ options.target_triple.os, sel.rel_path, dep.name },
+                    );
+                    return FetchError.SecurityScanFailed;
+                };
+                const has_explicit_entrypoint = isExplicitBuiltEntrypoint(sel.source, adapted.manifest != null, overlay_ptr);
+                if (try verifyBuiltSharedLibrary(allocator, install_rel, sel.rel_path, dep.name, has_explicit_entrypoint, fmt)) {
+                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, sel.rel_path });
+                }
             }
         }
         try scanPackage(allocator, install_rel, dep.name, built_library);
@@ -2785,8 +2928,8 @@ pub fn installDepWithOptions(
     }
     // Standalone API callers have no transaction to publish the runtime copies.
     if (!options.defer_wiring) {
-        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
-        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends");
+        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins", options.target_triple.os);
+        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends", options.target_triple.os);
     }
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
@@ -4285,8 +4428,8 @@ const GraphResolver = struct {
                 defer a.free(plugins_dir);
                 cwd.createDirPath(self.io, backends_dir) catch return FetchError.IoFailed;
                 cwd.createDirPath(self.io, plugins_dir) catch return FetchError.IoFailed;
-                if (node.kind == .kernel) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "plugins");
-                if (node.kind == .backend) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "backends");
+                if (node.kind == .kernel) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "plugins", self.options.target_triple.os);
+                if (node.kind == .backend) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "backends", self.options.target_triple.os);
             }
         }
     }
@@ -4602,8 +4745,9 @@ fn wireSharedLibsIn(
     store_root: []const u8,
     install_rel: []const u8,
     target_subdir: []const u8,
+    target_os: []const u8,
 ) FetchError!void {
-    const suffix = builtin.target.dynamicLibSuffix();
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
     defer pkg.close();
     var files = try collectFilesInDir(allocator, &pkg);
@@ -5127,13 +5271,19 @@ fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
 }
 
+fn lockfileDefaultOs(lf: *const manifest.Lockfile) []const u8 {
+    if (!lf.isLegacy() and lf.sections.items.len > 0) return lf.sections.items[0].os;
+    return backend_catalog.osNameFromTag(builtin.os.tag);
+}
+
 fn storeHasExtraPackages(
     a: Allocator,
     st: *const store.Store,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     report_unexpected: bool,
 ) !bool {
-    const suffix = builtin.target.dynamicLibSuffix();
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
 
     for (manifest.DepKind.ALL) |kind| {
         const prefix = kind.sectionPrefix();
@@ -5203,9 +5353,10 @@ fn verifyStoreHasNoExtraPackages(
     a: Allocator,
     st: *const store.Store,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     report_unexpected: bool,
 ) !void {
-    if (try storeHasExtraPackages(a, st, entries, report_unexpected)) {
+    if (try storeHasExtraPackages(a, st, entries, target_os, report_unexpected)) {
         return error.HashMismatch;
     }
 }
@@ -5218,6 +5369,7 @@ fn verifyStoreHasNoExtraPackages(
 fn liveStoreMatchesTargetSection(
     a: Allocator,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
 ) !bool {
     var opened_st = try store.Store.openOptional(a, ".", .live);
     defer opened_st.deinit(a);
@@ -5226,7 +5378,7 @@ fn liveStoreMatchesTargetSection(
         .missing => return entries.len == 0,
         .wrong_type, .unreadable => return false,
     };
-    if (try storeHasExtraPackages(a, live_st, entries, false)) return false;
+    if (try storeHasExtraPackages(a, live_st, entries, target_os, false)) return false;
     for (entries) |*e| {
         var opened_pkg = try live_st.openPackage(e.kind, e.name);
         defer opened_pkg.deinit(a);
@@ -5251,18 +5403,19 @@ fn verifySectionAgainstStore(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     report_unexpected: bool,
 ) !void {
-    try verifyGenerationEntries(a, root, entries, &manifest.DepKind.ALL);
+    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     switch (opened_st) {
-        .ok => |*st| try verifyStoreHasNoExtraPackages(a, st, entries, report_unexpected),
+        .ok => |*st| try verifyStoreHasNoExtraPackages(a, st, entries, target_os, report_unexpected),
         .missing => {},
         .wrong_type => return error.PathEscape,
         .unreadable => return error.IoFailed,
     }
-    try runtimeLibrariesEntries(a, root, entries, null, null);
+    try runtimeLibrariesEntries(a, root, entries, target_os, null, null);
 }
 
 /// Prints any unexpected store entries against the first section when multi-section
@@ -5276,7 +5429,7 @@ fn reportUnexpectedOnTotalFailure(
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     switch (opened_st) {
-        .ok => |*st| _ = try storeHasExtraPackages(a, st, sections[0].entries.items, true),
+        .ok => |*st| _ = try storeHasExtraPackages(a, st, sections[0].entries.items, sections[0].os, true),
         .missing => {},
         .wrong_type => return error.PathEscape,
         .unreadable => return error.IoFailed,
@@ -5292,12 +5445,12 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
     });
     defer lf.deinit();
     if (lf.isLegacy()) {
-        try verifySectionAgainstStore(a, live_dir, lf.entries.items, true);
+        try verifySectionAgainstStore(a, live_dir, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
         return;
     }
     const report_unexpected = lf.sections.items.len <= 1;
     for (lf.sections.items) |*sec| {
-        verifySectionAgainstStore(a, live_dir, sec.entries.items, report_unexpected) catch continue;
+        verifySectionAgainstStore(a, live_dir, sec.entries.items, sec.os, report_unexpected) catch continue;
         return;
     }
     if (!report_unexpected) {
@@ -5490,6 +5643,7 @@ fn runtimeLibrariesImpl(
     allocator: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     write_io: ?std.Io,
     out_trusted: ?*std.StringHashMapUnmanaged(void),
     cmd_prefix: ?[]const u8,
@@ -5497,7 +5651,7 @@ fn runtimeLibrariesImpl(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const suffix = builtin.target.dynamicLibSuffix();
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     const st: *const store.Store = switch (opened_st) {
@@ -5632,10 +5786,11 @@ pub fn runtimeLibrariesEntries(
     allocator: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     write_io: ?std.Io,
     out_trusted: ?*std.StringHashMapUnmanaged(void),
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, entries, write_io, out_trusted, null);
+    return runtimeLibrariesImpl(allocator, root, entries, target_os, write_io, out_trusted, null);
 }
 
 // The loader searches a flat directory. Every name must have exactly one
@@ -5643,11 +5798,11 @@ pub fn runtimeLibrariesEntries(
 // Read mode opens every package and the flat folder through handles; write mode
 // (under the writer lock) keeps `cp` on the package paths.
 pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
-    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), write_io, null, null);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), lockfileDefaultOs(lf), write_io, null, null);
 }
 
 pub fn runtimeLibrariesForSection(allocator: Allocator, root: []const u8, sec: *const manifest.LockSection, write_io: ?std.Io) !void {
-    return runtimeLibrariesImpl(allocator, root, sec.entries.items, write_io, null, null);
+    return runtimeLibrariesImpl(allocator, root, sec.entries.items, sec.os, write_io, null, null);
 }
 
 pub fn runtimeLibrariesForSectionCmd(
@@ -5656,7 +5811,7 @@ pub fn runtimeLibrariesForSectionCmd(
     sec: *const manifest.LockSection,
     cmd_prefix: []const u8,
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, sec.entries.items, null, null, cmd_prefix);
+    return runtimeLibrariesImpl(allocator, root, sec.entries.items, sec.os, null, null, cmd_prefix);
 }
 
 /// Verifies every wired runtime library in read mode and populates `out_trusted` with
@@ -5668,7 +5823,7 @@ pub fn verifyRuntimeLibrariesTrusted(
     lf: *const manifest.Lockfile,
     out_trusted: *std.StringHashMapUnmanaged(void),
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), null, out_trusted, null);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), lockfileDefaultOs(lf), null, out_trusted, null);
 }
 
 fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) bool {
@@ -5687,11 +5842,21 @@ pub fn verifyGenerationEntries(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     kinds: ?[]const manifest.DepKind,
 ) !void {
+    var sec_buf = [_]manifest.LockSection{.{
+        .key = @constCast(""),
+        .backend = @constCast(""),
+        .os = @constCast(target_os),
+        .arch = @constCast(""),
+    }};
+    var sec_list = std.ArrayListUnmanaged(manifest.LockSection).initBuffer(&sec_buf);
+    sec_list.items.len = sec_buf.len;
     const view: manifest.Lockfile = .{
         .allocator = a,
         .entries = borrowedEntryList(entries),
+        .sections = sec_list,
     };
     return verifyGenerationKinds(a, root, &view, kinds);
 }
@@ -5744,7 +5909,7 @@ pub fn verifyGenerationKinds(
         }
     }
     if (kinds == null) {
-        try verifyStoreHasNoExtraPackages(a, st, entries, true);
+        try verifyStoreHasNoExtraPackages(a, st, entries, lockfileDefaultOs(lf), true);
     }
 }
 
@@ -5885,7 +6050,7 @@ pub fn installTransactional(
     // pins (#953 R3).
     const full_rewrite = lf.isLegacy() or lf.earlier_v4_dropped_sections > 0;
     const cross_section_store = (filter.len != 0 or options.remove_root != null) and
-        !try liveStoreMatchesTargetSection(a, working_lock.entries.items);
+        !try liveStoreMatchesTargetSection(a, working_lock.entries.items, triple.os);
     const use_clean_remove = options.remove_root != null and cross_section_store;
     const effective_filter: []const []const u8 = if ((full_rewrite or cross_section_store) and options.remove_root == null) &.{} else filter;
     const is_partial = effective_filter.len != 0 and options.remove_root == null;
@@ -5946,8 +6111,8 @@ pub fn installTransactional(
         return count;
     }
 
-    try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, io, null);
-    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, null);
+    try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
+    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
     // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
@@ -6157,14 +6322,14 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
     if (slot_lock.lock.isLegacy()) {
-        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, true);
+        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
     } else {
         // #953 R2: a section passes only if every entry verifies AND the store holds no
         // package outside that section (so a zero-entry section passes only for an empty store).
         const report_unexpected = slot_lock.lock.sections.items.len <= 1;
         var matched = false;
         for (slot_lock.lock.sections.items) |*sec| {
-            verifySectionAgainstStore(allocator, stage, sec.entries.items, report_unexpected) catch continue;
+            verifySectionAgainstStore(allocator, stage, sec.entries.items, sec.os, report_unexpected) catch continue;
             matched = true;
             break;
         }
@@ -7009,7 +7174,8 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const suffix = builtin.target.dynamicLibSuffix();
+    const target_os: []const u8 = "linux";
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     const lib_a = try std.fmt.allocPrint(gpa, "libalpha{s}", .{suffix});
     defer gpa.free(lib_a);
     const lib_b = try std.fmt.allocPrint(gpa, "libbeta{s}", .{suffix});
@@ -7060,7 +7226,7 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
         var base_wiring = try collectKindWiringMap(gpa, st, &entries, .backend, suffix, null);
         defer base_wiring.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 2), base_wiring.expected.count());
-        try runtimeLibrariesEntries(gpa, store_root, &entries, null, null);
+        try runtimeLibrariesEntries(gpa, store_root, &entries, target_os, null, null);
     }
 
     const runs_direct = try qsgate.run(struct {
@@ -7080,7 +7246,7 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
     try std.testing.expect(runs_direct >= 2);
 
     const runs_entries = try qsgate.run(struct {
-        fn callEntries(a: Allocator, sroot: []const u8, ents: []const manifest.LockEntry) !void {
+        fn callEntries(a: Allocator, sroot: []const u8, ents: []const manifest.LockEntry, tos: []const u8) !void {
             const fd_before = testProbeLowestFd();
             defer {
                 const fd_after = testProbeLowestFd();
@@ -7088,9 +7254,9 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
                     @panic("runtimeLibrariesEntries leaked a package Dir fd on OOM");
                 }
             }
-            try runtimeLibrariesEntries(a, sroot, ents, null, null);
+            try runtimeLibrariesEntries(a, sroot, ents, tos, null, null);
         }
-    }.callEntries, .{ store_root, &entries });
+    }.callEntries, .{ store_root, &entries, target_os });
     try std.testing.expect(runs_entries >= 2);
 }
 
@@ -7364,7 +7530,7 @@ fn validateBackendEntrypoint(
     active_endpoint: []const u8,
     target_os: []const u8,
 ) FetchError!void {
-    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     const entry = manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) orelse return;
     const resolved_lib = try manifest.resolveLibraryPathAlloc(allocator, entry.library, target_os);
     defer allocator.free(resolved_lib);
@@ -7392,7 +7558,7 @@ fn validateBackendLibraries(
     if (manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) != null) {
         return validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, target_os);
     }
-    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
     defer pkg.close();
     var files = try collectFilesInDir(allocator, &pkg);
@@ -7467,5 +7633,79 @@ test "error-path: validateBackendEntrypoint, validateBackendLibraries" {
             try validateBackendLibraries(a, path, d_noep, null, "metal", "macos");
         }
     }.runVal, .{ pkg_rel, dep_ep, dep_noep });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: verifyBuiltSharedLibrary, selectExpectedBuiltLibraryAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/subdir");
+    const macho_bytes = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00";
+    var elf_bytes: [64]u8 = @splat(0);
+    @memcpy(elf_bytes[0..4], "\x7fELF");
+    elf_bytes[4] = 2;
+    elf_bytes[5] = 1;
+    elf_bytes[16] = 3;
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libok_macos.dylib", .data = macho_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libok_linux.so", .data = &elf_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libtext.so", .data = "not-a-shlib" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libempty.so", .data = "" });
+    try tmp.dir.symLink(io, "libok_linux.so", "pkg/liblink.so", .{});
+
+    const pkg_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_rel);
+
+    try std.testing.expect(try verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_macos.dylib", "demo", true, .macho));
+    try std.testing.expect(try verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_linux.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_linux.so", "demo", true, .macho));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_macos.dylib", "demo", true, .elf));
+    try std.testing.expect(!try verifyBuiltSharedLibrary(gpa, pkg_rel, "missing.so", "demo", false, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "missing.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libtext.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libtext.so", "demo", false, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libempty.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "liblink.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "subdir", "demo", true, .elf));
+
+    var m_sel = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: sel-demo
+        \\  version: 0.1.0
+        \\backends:
+        \\  quickmetal:
+        \\    source: path
+        \\    path: ./pkg
+        \\    entrypoints:
+        \\      metal:
+        \\        library: zig-out/lib/libquickmetal{ext}
+        \\
+    );
+    defer m_sel.deinit();
+    const dep_sel = m_sel.findDepConst("quickmetal").?;
+    try std.testing.expectError(error.UnsupportedTargetOs, selectExpectedBuiltLibraryAlloc(gpa, dep_sel, null, "metal", "unknown"));
+    {
+        var mac_sel = (try selectExpectedBuiltLibraryAlloc(gpa, dep_sel, null, "metal", "macos")).?;
+        defer mac_sel.deinit(gpa);
+        try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", mac_sel.rel_path);
+        try std.testing.expectEqual(@as(?scanner.SharedLibFormat, .macho), mac_sel.format);
+        var lin_sel = (try selectExpectedBuiltLibraryAlloc(gpa, dep_sel, null, "metal", "linux")).?;
+        defer lin_sel.deinit(gpa);
+        try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.so", lin_sel.rel_path);
+        try std.testing.expectEqual(@as(?scanner.SharedLibFormat, .elf), lin_sel.format);
+    }
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, path: []const u8, dep: *const manifest.DepSpec) !void {
+            _ = try verifyBuiltSharedLibrary(a, path, "libok_linux.so", "demo", true, .elf);
+            if (try selectExpectedBuiltLibraryAlloc(a, dep, null, "metal", "linux")) |s_val| {
+                var s = s_val;
+                s.deinit(a);
+            }
+        }
+    }.runCheck, .{ pkg_rel, dep_sel });
     try std.testing.expect(runs >= 2);
 }

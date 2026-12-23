@@ -12,6 +12,8 @@
 //!   `qpk-resolution-v4` fingerprint checks to the single owner in `manifest.zig` (#822).
 
 const std = @import("std");
+const builtin = @import("builtin");
+const backend_catalog = @import("backend_catalog");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
@@ -270,7 +272,7 @@ pub fn resolvePackage(
     };
 }
 
-/// Resolves an installed package's active entrypoint for `endpoint`.
+/// Resolves an installed package's active entrypoint for `endpoint` to load into this process.
 /// - Reads optional `<project_dir>/quickpack.yaml` for consumer overrides and declared `DepKind`.
 /// - Opens `<project_dir>/.quickpack/<kind>/<name>` under `fsopen` containment.
 /// - Delegates entrypoint selection to the canonical selector (`dep_manifest.loadDepEntrypoint` ->
@@ -359,7 +361,7 @@ pub fn resolveEntrypoint(
     defer if (lf_opt) |*lf| lf.deinit();
 
     const adapter_kind = dep_manifest.adapterKindForEntry(if (lf_opt) |*lf| lf else null, null, dep_opt, name);
-    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, adapter_kind) catch |err| switch (err) {
+    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, backend_catalog.osNameFromTag(builtin.os.tag), adapter_kind) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileTooBig => return error.FileTooBig,
         error.PathEscape => return error.PathEscape,
