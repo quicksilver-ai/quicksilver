@@ -3044,29 +3044,25 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0003 });
         defer case.deinit();
         const sf = try case.input("am_f32", .float32, &.{ @intCast(rows), @intCast(vocab) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .two_pass_f32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_f32 = f_buf },
         });
         const sbf = try case.input("am_bf16", .bfloat16, &.{ @intCast(rows), @intCast(vocab) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .two_pass_bf16),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_u16 = bf_buf },
         });
         const df = try case.output("am_f32_out", .uint32, &.{@intCast(rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .two_pass_f32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
         const dbf = try case.output("am_bf16_out", .uint32, &.{@intCast(rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .two_pass_bf16),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
-        const sc_n = try qs.ops.argmaxAxisScratchElems(ctx.dev, sf.tensor, 1);
-        try std.testing.expectEqual(@as(u32, rows * 128 * 2), sc_n);
-        const sc = try case.scratch("am_sc", .uint32, &.{@intCast(sc_n)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .scratch, .two_pass_f32),
-        });
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(ctx.dev, sf.tensor, 1));
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, sf.tensor, df.tensor, 1, sc.tensor);
-        try qs.ops.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, sbf.tensor, dbf.tensor, 1, sc.tensor);
+        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sf.tensor, df.tensor, 1);
+        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sbf.tensor, dbf.tensor, 1);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3075,7 +3071,7 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         try case.finish();
     }
 
-    // 4. ArgMax int32 2-pass ([3, 5000], negative values + ties) + strided 1-pass ([2, 37, 13] axis=1).
+    // 4. ArgMax int32 ([3, 5000], negative values + ties) on Stock MLX arg_reduce.metal (zero scratch).
     {
         const i_rows: usize = 3;
         const i_len: usize = 5000;
@@ -3091,19 +3087,16 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0004 });
         defer case.deinit();
         const si = try case.input("am_i32", .int32, &.{ @intCast(i_rows), @intCast(i_len) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .two_pass_i32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_i32 = ibuf },
         });
         const di = try case.output("am_i32_out", .uint32, &.{@intCast(i_rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .two_pass_i32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
-        const sc_n = try qs.ops.argmaxAxisScratchElems(ctx.dev, si.tensor, 1);
-        const sc = try case.scratch("am_i32_sc", .uint32, &.{@intCast(sc_n)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .scratch, .two_pass_i32),
-        });
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(ctx.dev, si.tensor, 1));
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, si.tensor, di.tensor, 1, sc.tensor);
+        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, si.tensor, di.tensor, 1);
         enc.end();
         _ = try cb.commitAndWait();
         try di.expectEqual(u32, &.{ 0, 2501, 4999 });

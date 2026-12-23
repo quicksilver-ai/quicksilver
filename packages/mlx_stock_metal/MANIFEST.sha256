@@ -3,6 +3,7 @@
 # Wheel SHA-256: a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7
 # License: MIT (Copyright Apple Inc.); see NOTICE.
 ec70ca7b8330eaf43786cdbeba2b816440611341c2ea48cfdef55ae8e4d358b1  jit/utils_preamble.metal
+036a586af92b869a94f0b67e54590abf935e87f99290db46daed86cd8941e429  mlx/backend/metal/kernels/arg_reduce.metal
 4c35ea2798a2335502865247aee878149fc9ada0d7e84c05d771baef0c7fcc60  mlx/backend/metal/kernels/atomic.h
 abd87446a310b77ac530ef52a324feae5cb285d03ec9613e3a88ebb71410fdcb  mlx/backend/metal/kernels/bf16.h
 1f374f8380f756eb89acf6a847741cb8fecbe642945e159fb6208d804cc06496  mlx/backend/metal/kernels/bf16_math.h

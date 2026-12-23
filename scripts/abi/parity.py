@@ -182,6 +182,7 @@ FORMS = {
     'order_reduce_minmax': (0, (2, 2), (0, 1)),
     'order_cummax': (0, (2, 2), (0, 1, 2, 3)),
     'order_argmax': (0, (2, 2), None),
+    'argmax_stock': (1, (1, 4), (0, 1, 2, 3, 4, 5)),
     'order_sort_op': (0, (2, 2), (0, 1, 2)),
     'order_categorical_nan': (0, (2, 2), None),
     'order_softmax': (0, (2, 2), (0, 1, 2, 3)),
