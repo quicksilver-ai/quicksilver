@@ -264,6 +264,8 @@ FORMS.update({
     'qlinear_b8g64': (3, (2, 2), (8,)), 'linear_bias': (3, (2, 2), (8,)),
     'gather_qmm_canary': (2, (3, 3), (128,)), 'gather_qmm_routes': (2, (3, 3), (1024, 2048)),
     'sdpa_gqa8_causal': (3, (4, 4), (1, 4, 6, 12, 64, 512)),
+    'sdpa_gqa4_causal': (3, (4, 4), (1, 12, 1024, 1025, 2048)),
+    'sdpa_gqa1_causal': (3, (4, 4), (1025,)),
     'sdpa_gqa8_nocausal': (3, (4, 4), (6, 12)),
     'sdpa_gqa8_masked': (4, (4, 4), (1, 6, 12)),
     'conv1d_dw_k4': (2, (3, 3), (1, 3)),
