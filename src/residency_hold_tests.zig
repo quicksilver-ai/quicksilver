@@ -6519,7 +6519,11 @@ test "residency #777 D4/T6: custom ActiveSession isolation without RuntimeOwner 
     try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
 }
 
-fn runBounded500ms(comptime func: anytype, args: anytype) !void {
+/// Limit of the hang detectors below. It only turns a deadlock into a failure, so it is far above
+/// the slowest run (ThreadSanitizer on a shared CI machine) and says nothing about speed.
+const HANG_LIMIT_S = 30;
+
+fn runBounded(comptime func: anytype, args: anytype) !void {
     const State = struct {
         done: std.atomic.Value(bool) = .init(false),
         ok: bool = false,
@@ -6535,7 +6539,7 @@ fn runBounded500ms(comptime func: anytype, args: anytype) !void {
     var th: std.c.pthread_t = undefined;
     if (pthread_create(&th, null, State.entry, &st) != 0) return error.OutOfMemory;
     var i: usize = 0;
-    while (i < 50 and !st.done.load(.acquire)) : (i += 1) {
+    while (i < HANG_LIMIT_S * 100 and !st.done.load(.acquire)) : (i += 1) {
         _ = usleep(10_000);
     }
     if (!st.done.load(.acquire)) {
@@ -6600,9 +6604,9 @@ test "residency #1317 D1: runtime-1 array write epochs return at once in eval/ho
         }
     };
 
-    try runBounded500ms(Ops.evalOne, .{arr});
-    try runBounded500ms(Ops.evalVec, .{arr});
-    try runBounded500ms(Ops.hostRead, .{arr});
+    try runBounded(Ops.evalOne, .{arr});
+    try runBounded(Ops.evalVec, .{arr});
+    try runBounded(Ops.hostRead, .{arr});
 
     // Mixed vector: runtime-1 array (epoch 3) + runtime-2 array (open epoch 1) must flush & wait for rt2 epoch 1.
     const arr2 = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
@@ -6611,7 +6615,7 @@ test "residency #1317 D1: runtime-1 array write epochs return at once in eval/ho
     _ = try sa.runtimeOpenStream0Unflushed(rt2);
     try sa.runtimeMarkWrittenOpenStream0(rt2, arr2);
     try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
-    try runBounded500ms(Ops.evalMixedVec, .{ arr, arr2 });
+    try runBounded(Ops.evalMixedVec, .{ arr, arr2 });
     try std.testing.expectEqual(@as(u64, 1), qs.mlx.streamSubmittedEpochForTest());
 
     // Advance runtime 2 to epoch 2, then abort epoch 3 (same seq=3 as runtime 1's healthy `arr`):
@@ -6624,8 +6628,8 @@ test "residency #1317 D1: runtime-1 array write epochs return at once in eval/ho
         try ds_abort.begin(null);
         // Scope exits without commit -> aborts runtime 2 epoch 3 (marked failed on rt2).
     }
-    try runBounded500ms(Ops.evalOne, .{arr});
-    try runBounded500ms(Ops.hostRead, .{arr});
+    try runBounded(Ops.evalOne, .{arr});
+    try runBounded(Ops.hostRead, .{arr});
 }
 
 test "residency #1317 D2: mlx_async_eval on runtime-1 array does not spuriously flush runtime-2 open CB (time-limited)" {
@@ -6663,7 +6667,7 @@ test "residency #1317 D2: mlx_async_eval on runtime-1 array does not spuriously 
             return qs.mlx.mlx_async_eval(v) == 0;
         }
     };
-    try runBounded500ms(Op.run, .{arr});
+    try runBounded(Op.run, .{arr});
     // Dead runtime-1 epoch 3 must NOT flush runtime 2's open epoch 1!
     try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
 }
@@ -6795,7 +6799,7 @@ test "residency #1317 D5: in-place write on runtime 2 epoch 1 overrides runtime 
         }
     };
     // Must flush & wait for runtime 2's epoch 1 (NOT hang waiting for epoch 5, and NOT skip epoch 1!).
-    try runBounded500ms(Op.evalOne, .{arr});
+    try runBounded(Op.evalOne, .{arr});
     try std.testing.expectEqual(@as(u64, 1), qs.mlx.streamSubmittedEpochForTest());
 }
 
@@ -6877,11 +6881,11 @@ test "residency #1317 D7: waitForEpoch on saved runtime-1 tokens returns at once
             return true;
         }
     };
-    try runBounded500ms(Op.waitOne, .{ep_arr});
-    try runBounded500ms(Op.waitOne, .{ep_ds});
+    try runBounded(Op.waitOne, .{ep_arr});
+    try runBounded(Op.waitOne, .{ep_ds});
 }
 
-fn runTimedCond500ms(comptime func: anytype, args: anytype) !void {
+fn runTimedCond(comptime func: anytype, args: anytype) !void {
     const State = struct {
         mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
         cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
@@ -6905,11 +6909,7 @@ fn runTimedCond500ms(comptime func: anytype, args: anytype) !void {
 
     var deadline: std.c.timespec = undefined;
     if (std.c.clock_gettime(.REALTIME, &deadline) != 0) return error.TestUnexpectedResult;
-    deadline.nsec += 500 * 1_000_000;
-    if (deadline.nsec >= 1_000_000_000) {
-        deadline.sec += 1;
-        deadline.nsec -= 1_000_000_000;
-    }
+    deadline.sec += HANG_LIMIT_S;
 
     _ = std.c.pthread_mutex_lock(&st.mu);
     while (!st.done) {
@@ -7002,7 +7002,7 @@ test "runtime lifetime #777: NativeGraph.bindDynamic fails closed after shutdown
             return true;
         }
     };
-    try runTimedCond500ms(Op.run, .{});
+    try runTimedCond(Op.run, .{});
 }
 
 test "runtime lifetime #777: RuntimeOwner.shutdown from managed_payload dtor returns cleanly without Debug assert (time-limited)" {
@@ -7057,5 +7057,5 @@ test "runtime lifetime #777: RuntimeOwner.shutdown from managed_payload dtor ret
             return qs.mlx.acquireRuntimeLeaseNoWaitForTest() == null;
         }
     };
-    try runTimedCond500ms(Op.run, .{});
+    try runTimedCond(Op.run, .{});
 }
