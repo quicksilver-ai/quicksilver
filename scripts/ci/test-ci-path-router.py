@@ -752,7 +752,7 @@ class CiPathRouterTests(unittest.TestCase):
         }
         good_jobs = lambda _rid: {"jobs": [
             {"name": "build-and-test-macos", "conclusion": "success"},
-            {"name": "fsopen-linux", "conclusion": "success"},
+            {"name": "fsopen Linux tests", "conclusion": "success"},
         ]}
         good_statuses = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "success"}]
 
