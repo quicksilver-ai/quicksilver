@@ -13125,13 +13125,142 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
     // Every other route of dispatch_qmm_t stays on the existing path.
     var calls: [6]sr.QmmCall = @splat(base);
     calls[0].m = 0;
-    calls[1].bits = 4; // mlx_nax_qmm.zig owns b4 and b2 at group 64
+    calls[1].bits = 4; // many-row b4 matrices stay on legacy cascade until PR B
     calls[2].group_size = 32;
     calls[3].transpose = false;
     calls[4].m = 1; // qmv_quad (bf16 stays legacy_fallback)
     calls[4].k = 128;
     calls[5].bits = 6; // 6-bit matrices
     for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
+}
+
+test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX decision/mapping split" {
+    const sr = qs.mlx.stock_route;
+    const base: sr.QmmCall = .{
+        .mode = .affine,
+        .dtype = .bfloat16,
+        .bits = 4,
+        .group_size = 64,
+        .transpose = true,
+        .m = 1,
+        .n = 2048,
+        .k = 2048,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+
+    // 1. Single-row bf16 4-bit and 2-bit decode (gs=64): qmv_fast (pr=0, pr=1) and qmv (K % 512 != 0),
+    //    including unaligned w_offset (4B) and x_offset (2B), on both NAX and non-NAX GPUs.
+    for ([_]struct {
+        bits: u32,
+        n: u32,
+        k: u32,
+        x_off: usize = 0,
+        w_off: usize = 0,
+        supports_nax: bool = true,
+        arch_gen: u32 = 17,
+        arch_size: u8 = 's',
+        choice: sr.MlxQmmChoice,
+        name: []const u8,
+    }{
+        .{ .bits = 4, .n = 2048, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 10240, .k = 2560, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 1003, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 4, .n = 35, .k = 2048, .w_off = 4, .x_off = 2, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 4, .n = 2048, .k = 2112, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 1003, .k = 2112, .w_off = 4, .x_off = 2, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 2048, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 1003, .k = 2048, .w_off = 4, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 2, .n = 2048, .k = 2112, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 35, .k = 2112, .supports_nax = false, .arch_gen = 14, .arch_size = 'g', .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 2048, .k = 2048, .supports_nax = false, .arch_gen = 16, .arch_size = 'g', .w_off = 4, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+    }) |c| {
+        var call = base;
+        call.bits = c.bits;
+        call.n = c.n;
+        call.k = c.k;
+        call.x_offset = c.x_off;
+        call.w_offset = c.w_off;
+        call.supports_nax = c.supports_nax;
+        call.arch_gen = c.arch_gen;
+        call.arch_size = c.arch_size;
+        try std.testing.expectEqual(c.choice, sr.chooseQmm(call));
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p.unit);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(@as(u32, 1), p.split_k);
+        try std.testing.expect(!p.takes_m);
+        try std.testing.expect(!p.copy_x);
+        try std.testing.expectEqual([3]u32{ 1, (c.n + 7) / 8, 1 }, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 2, 1 }, p.group_dims);
+    }
+
+    // 2. Layer-1 / Layer-2 separation: chooseQmm returns MLX's exact choice even when PR A leaves
+    //    that choice uninstantiated for bf16 b4/b2; mapQmmChoice declines without altering the choice.
+    {
+        // K=64 and K=128 choose qmv_quad, declined for bf16 in PR A.
+        var c_quad = base;
+        c_quad.k = 128;
+        try std.testing.expectEqual(sr.MlxQmmChoice.qmv_quad, sr.chooseQmm(c_quad));
+        try std.testing.expect(sr.mapQmmChoice(c_quad, .qmv_quad) == .legacy_fallback);
+
+        // #1358 width 32 and width 96: use_qmm_nax_splitk refuses N % 64 != 0, so MLX picks non-NAX qmm_t_splitk.
+        var c_n32 = base;
+        c_n32.m = 2048;
+        c_n32.n = 32;
+        c_n32.k = 2560;
+        const ch32 = sr.chooseQmm(c_n32);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 8, .aligned_n = true } }, ch32);
+        try std.testing.expect(sr.mapQmmChoice(c_n32, ch32) == .legacy_fallback);
+
+        var c_n96 = base;
+        c_n96.m = 64;
+        c_n96.n = 96;
+        c_n96.k = 2048;
+        const ch96 = sr.chooseQmm(c_n96);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 32, .aligned_n = true } }, ch96);
+        try std.testing.expect(sr.mapQmmChoice(c_n96, ch96) == .legacy_fallback);
+
+        // Unaligned w_offset refuses qmv_nax (M=6, N=1024, K=2048) -> falls to qmv_wide on gen >= 15.
+        var c_mma = base;
+        c_mma.m = 6;
+        c_mma.n = 1024;
+        c_mma.k = 2048;
+        try std.testing.expectEqual(sr.MlxQmmChoice.qmv_nax, sr.chooseQmm(c_mma));
+        c_mma.w_offset = 4;
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_wide = .{ .vecs_per_tg = 6 } }, sr.chooseQmm(c_mma));
+        try std.testing.expect(sr.routeQmm(c_mma) == .legacy_fallback);
+
+        // Opt-in MLX_ENABLE_INT8_QMM: Layer 1 chooses qmm_int_nax, Layer 2 declines (not instantiated).
+        var c_int8 = base;
+        c_int8.m = 128;
+        c_int8.n = 2048;
+        c_int8.k = 2048;
+        c_int8.enable_int8_qmm = true;
+        const ch_int = sr.chooseQmm(c_int8);
+        try std.testing.expect(ch_int == .qmm_int_nax);
+        try std.testing.expect(sr.mapQmmChoice(c_int8, ch_int) == .legacy_fallback);
+
+        // Other group sizes (gs=32, gs=128) for bf16 b4 stay on legacy_fallback in PR A.
+        var c_gs32 = base;
+        c_gs32.group_size = 32;
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_fast = .{ .partial_rows = false } }, sr.chooseQmm(c_gs32));
+        try std.testing.expect(sr.routeQmm(c_gs32) == .legacy_fallback);
+    }
+
+    // 3. DeviceInfo.gpuCoreCount mirrors SKU fallback without depending on mlx_nax_qmm.
+    {
+        var info: qs.device.DeviceInfo = .{};
+        info.observation.setName("Apple M5 Ultra");
+        try std.testing.expectEqual(@as(u32, 80), info.gpuCoreCount());
+        info.gpu_core_count = 64;
+        try std.testing.expectEqual(@as(u32, 64), info.gpuCoreCount());
+    }
 }
 
 test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)" {

@@ -2040,6 +2040,59 @@ static void qmm_bf16_form(const row *r,int bits,int skip) {
 static void f_qmm_b6(const row *r) { qmm_bf16_form(r,6,0); }
 static void f_qmm_b8(const row *r) { qmm_bf16_form(r,8,0); }
 static void f_qmm_b8_offset(const row *r) { qmm_bf16_form(r,8,1); }
+// General bf16 affine quantized_matmul (#1360/#1358): dims = M,K;
+// param = N*10000 + group_size*10 + bits; seeds = w,x.
+// When skip > 0, slices x, packed w, scales and biases from larger 1-D buffers so x/s/b have
+// byte offset 2*skip and w has byte offset 4*skip (unaligned to 8 and 16 for odd skip).
+static void qmm_bf16_t_form(const row *r,int skip) {
+    int N=r->param/10000, rem=r->param%10000, gs=rem/10, bits=rem%10;
+    int M=r->dims[0], K=r->dims[1];
+    note_input(r,r->dt);
+    mlx_array x,pw,sw,bw;
+    if(skip==0) {
+        x=make_bf16_hashed_shape((int[]){1,M,K},3,r->seeds[1]);
+        make_packed_affine(0,N,K,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    } else {
+        mlx_array xflat=make_bf16_hashed_shape((int[]){M*K+skip},1,r->seeds[1]), xview=mlx_array_new();
+        x=mlx_array_new();
+        OK(mlx_slice(&xview,xflat,(int[]){skip},1,(int[]){M*K+skip},1,(int[]){1},1,s));
+        OK(mlx_reshape(&x,xview,(int[]){1,M,K},3,s));
+        release(xflat); release(xview);
+        int kw=(K*bits)/32, kg=K/gs;
+        size_t nw=(size_t)N*(size_t)kw, ng=(size_t)N*(size_t)kg;
+        uint32_t *wdata=malloc((nw+(size_t)skip)*4);
+        uint16_t *sdata=malloc((ng+(size_t)skip)*2), *bdata=malloc((ng+(size_t)skip)*2);
+        assert(wdata&&sdata&&bdata);
+        uint32_t kw_key=mix32((uint32_t)r->seeds[0]), ks_key=mix32((uint32_t)r->seeds[0]^0x9e3779b9u), kb_key=mix32((uint32_t)r->seeds[0]^0x85ebca6bu);
+        for(size_t i=0;i<nw+(size_t)skip;i++) wdata[i]=mix32((uint32_t)i^kw_key);
+        for(size_t i=0;i<ng+(size_t)skip;i++) {
+            uint32_t hs=mix32((uint32_t)i^ks_key), hb=mix32((uint32_t)i^kb_key);
+            float sv=(0.05f+(float)(hs&0xfffu)/8192.f)*(float)(1u<<((hs>>12)%3u));
+            float bv=((float)(hb&0xfffu)/4096.f - 0.5f)*0.5f;
+            sdata[i]=bf16_bits(sv);
+            bdata[i]=bf16_bits(bv);
+        }
+        mlx_array wflat=mlx_array_new_data(wdata,(int[]){(int)nw+skip},1,MLX_UINT32);
+        mlx_array sflat=mlx_array_new_data(sdata,(int[]){(int)ng+skip},1,MLX_BFLOAT16);
+        mlx_array bflat=mlx_array_new_data(bdata,(int[]){(int)ng+skip},1,MLX_BFLOAT16);
+        free(wdata); free(sdata); free(bdata);
+        mlx_array wview=mlx_array_new(), sview=mlx_array_new(), bview=mlx_array_new();
+        pw=mlx_array_new(); sw=mlx_array_new(); bw=mlx_array_new();
+        OK(mlx_slice(&wview,wflat,(int[]){skip},1,(int[]){(int)nw+skip},1,(int[]){1},1,s));
+        OK(mlx_reshape(&pw,wview,(int[]){N,kw},2,s));
+        OK(mlx_slice(&sview,sflat,(int[]){skip},1,(int[]){(int)ng+skip},1,(int[]){1},1,s));
+        OK(mlx_reshape(&sw,sview,(int[]){N,kg},2,s));
+        OK(mlx_slice(&bview,bflat,(int[]){skip},1,(int[]){(int)ng+skip},1,(int[]){1},1,s));
+        OK(mlx_reshape(&bw,bview,(int[]){N,kg},2,s));
+        release(wflat); release(sflat); release(bflat);
+        release(wview); release(sview); release(bview);
+    }
+    mlx_optional_int ogs={gs,true}, ob={bits,true};
+    RUN(mlx_quantized_matmul(&y,x,pw,sw,bw,true,ogs,ob,"affine",s));
+    release(x); release(pw); release(sw); release(bw);
+}
+static void f_qmm_bf16_t(const row *r) { qmm_bf16_t_form(r,0); }
+static void f_qmm_bf16_t_offset(const row *r) { qmm_bf16_t_form(r,1); }
 // Full-mantissa float32 affine quantized_matmul (#579): dims = M,K;
 // param = N*10000 + group_size*10 + bits; seeds = w,x.
 static mlx_array make_f32_full_mantissa(const int *dims,int rank,int seed) {
