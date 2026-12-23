@@ -112,6 +112,7 @@ pub const UnitId = enum {
     kg_ops_steel_attention_nax_bf16,
     kg_ops_dequantize_mlx,
     kg_ops_fp_dequantize_mlx,
+    kg_ops_arg_reduce_mlx,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -718,6 +719,13 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_fp_dequantize_mlx,
         .name = "qs_mlx_fp_dequantize.metal",
         .source = kg_ops_steel_msl.qs_mlx_fp_dequantize,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_arg_reduce_mlx,
+        .name = "qs_mlx_arg_reduce.metal",
+        .source = kg_ops_steel_msl.qs_mlx_arg_reduce,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
     },

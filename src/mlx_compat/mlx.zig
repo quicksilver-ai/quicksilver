@@ -13819,53 +13819,23 @@ pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: boo
 pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, _: mlx_stream) callconv(.c) c_int {
     const src_raw = deviceBoxFromArr("argmax_axis", a) orelse return -1;
     if (src_raw.storage == .empty) return -1;
-    const src_c = ensureContiguousBox(src_raw) catch return -1;
-    defer src_c.release();
-    const nd: usize = src_c.meta().ndim;
+    if (src_raw.meta().elemCount() == 0) {
+        return failErr("[argmax] Cannot argmax reduce zero size array.");
+    }
+    const nd: usize = src_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return -1;
-    const oai = computeOuterAxisInner(src_c.meta().shapeSlice(), ax);
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    const out_nd = reduceOutputShape(src_c.meta().shapeSlice(), ax, keepdims, &out_dims);
-
-    const work_dt: ext.DType = switch (src_c.meta().dtype) {
-        .bfloat16 => .bfloat16,
-        .float32 => .float32,
-        .int32 => .int32,
-        else => .float32,
-    };
-    const src = castBox(src_c, work_dt) catch return -1;
-    defer src.release();
-
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
-        const out_empty = allocOutputBox(out_dims[0..out_nd], .uint32) catch return -1;
-        assignResult(res, out_empty);
-        return 0;
-    }
+    const out_nd = reduceOutputShape(src_raw.meta().shapeSlice(), ax, keepdims, &out_dims);
     const out_spec: OutputSpec = .{ .dims = out_dims[0..out_nd], .dt = .uint32 };
-    const src_meta_t = ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), src.meta().dtype) catch return -1;
-    const scratch_elems = blk_sc_n: {
-        const ac = activeContext() catch return -1;
-        defer ac.release();
-        break :blk_sc_n ext.ops.argmaxAxisScratchElems(ac.ctx.dev, src_meta_t, ax) catch 0;
-    };
+
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize) ext.Error!void {
-            const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
-            const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
-            return ext.ops.mlx_abi.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, enc, st, ot, ax_u, sc);
+            return ext.ops.mlx_abi.argmaxAxis(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor(), ax_u);
         }
     };
-    const st = src.gpuTensor() catch return -1;
-    const out: *ArrayBox = if (scratch_elems > 0) blk_sc: {
-        const s_dims = [_]i32{@intCast(scratch_elems)};
-        const outs = encodeOpAllocN(2, &.{src}, .{
-            .{ .dims = &s_dims, .dt = .uint32 },
-            out_spec,
-        }, Runner.run, .{ st, ax }) catch return -1;
-        outs[0].release();
-        break :blk_sc outs[1];
-    } else encodeOpAlloc1(&.{src}, out_spec, Runner.run, .{ st, ax }) catch return -1;
+    const st = src_raw.gpuTensor() catch return -1;
+    const out = encodeOpAlloc1(&.{src_raw}, out_spec, Runner.run, .{ st, ax }) catch return -1;
     assignResult(res, out);
     return 0;
 }
