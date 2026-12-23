@@ -114,8 +114,10 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // 3 quantize, 2 legacy conv1d and 20 indexing kernels replaced by stock MLX v0.33.0 (#1369), minus 4 qs_where and 5
     // qs_arange kernels replaced by its ternary and arange kernels, and minus the random sampler and
     // categorical kernels, composed from MLX's own as stock does, and minus the
-    // 5 qs_cum_axis kernels replaced by its scan.metal (#1369).
-    try std.testing.expectEqual(@as(usize, 32), total_entries);
+    // 5 qs_cum_axis kernels replaced by its scan.metal (#1369), and minus the 4
+    // qs_dyn_slice_update kernels replaced by its copy.metal + compute_dynamic_offset (#1369).
+    try std.testing.expectEqual(@as(usize, 28), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_dyn_slice_update_u8") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_where_u8") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_arange_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_threefry_gen") == null);

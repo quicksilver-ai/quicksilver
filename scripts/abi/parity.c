@@ -1703,6 +1703,158 @@ static void f_put_along_axis(const row *r) { scatter_form(r,0); }
 static void f_scatter_add_axis(const row *r) { scatter_form(r,1); }
 static void f_slice_update_dynamic(const row *r) { scatter_form(r,2); }
 
+static void f_slice_dynamic(const row *r) {
+    mlx_array x=signed_in(r,0);
+    if(r->param==0){
+        mlx_array st=mlx_array_new_data((int32_t[]){5},(int[]){1},1,MLX_INT32);
+        RUN(mlx_slice_dynamic(&y,x,st,(int[]){0},1,(int[]){6},1,s));
+        release(st);
+    }else if(r->param==1){
+        mlx_array st=mlx_array_new_data((int64_t[]){2,3},(int[]){2},1,MLX_INT64);
+        RUN(mlx_slice_dynamic(&y,x,st,(int[]){0,1},2,(int[]){3,4},2,s));
+        release(st);
+    }else if(r->param==2){
+        mlx_array st=mlx_array_new_data((int16_t[]){2},(int[]){1},0,MLX_INT16);
+        RUN(mlx_slice_dynamic(&y,x,st,(int[]){-2},1,(int[]){3,8},2,s));
+        release(st);
+    }else if(r->param==3){
+        mlx_array st=mlx_array_new_data((uint8_t[]){0},(int[]){0},1,MLX_UINT8);
+        RUN(mlx_slice_dynamic(&y,x,st,(int[]){0},0,(int[]){3,5},2,s));
+        release(st);
+    }else if(r->param==4){
+        mlx_array xt=mlx_array_new(), st_raw=mlx_array_new_data((uint32_t[]){1,9,2,8},(int[]){4},1,MLX_UINT32), st=mlx_array_new();
+        OK(mlx_transpose_axes(&xt,x,(int[]){1,0},2,s));
+        OK(mlx_slice(&st,st_raw,(int[]){0},1,(int[]){4},1,(int[]){2},1,s));
+        RUN(mlx_slice_dynamic(&y,xt,st,(int[]){0,1},2,(int[]){4,3},2,s));
+        release(st); release(st_raw); release(xt);
+    }else if(r->param==5){
+        mlx_array st=mlx_array_new_data((uint64_t[]){1,2},(int[]){2},1,MLX_UINT64);
+        RUN(mlx_slice_dynamic(&y,x,st,(int[]){0,2},2,(int[]){2,5,4},3,s));
+        release(st);
+    }else if(r->param==6){
+        mlx_array xt=mlx_array_new(), st=mlx_array_new_data((int8_t[]){1,2,1,2},(int[]){4},1,MLX_INT8);
+        OK(mlx_transpose_axes(&xt,x,(int[]){0,2,1,3},4,s));
+        RUN(mlx_slice_dynamic(&y,xt,st,(int[]){0,1,2,3},4,(int[]){1,2,2,2},4,s));
+        release(st); release(xt);
+    }else if(r->param==7){
+        mlx_array st=mlx_array_new_data((uint16_t[]){2},(int[]){1},1,MLX_UINT16);
+        RUN_EMPTY(mlx_slice_dynamic(&y,x,st,(int[]){0},1,(int[]){0,4},2,s));
+        release(st);
+    }else if(r->param==8){
+        mlx_array st=mlx_array_new_data((int32_t[]){2,1},(int[]){2},1,MLX_INT32);
+        RUN(mlx_slice_dynamic(&y,x,st,(int[]){1,0},2,(int[]){4,5},2,s));
+        release(st);
+    }else{
+        mlx_array st=mlx_array_new_data((int32_t[]){2,1},(int[]){2},1,MLX_INT32);
+        RUN(mlx_slice_dynamic(&y,x,st,(int[]){0,1},2,(int[]){3,4},2,s));
+        release(st);
+    }
+    release(x);
+}
+
+static void f_slice_update_dynamic_ext(const row *r) {
+    if(r->param==4){
+        note_input(r,r->dt);
+        mlx_array sc=make_with(r->dt,(int[]){1},0,r->seeds[0],signed_value), src=mlx_array_new();
+        OK(mlx_broadcast_to(&src,sc,r->dims,r->rank,s));
+        mlx_array upd=make_with(r->dt,(int[]){2,3},2,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((uint32_t[]){1,2},(int[]){2},1,MLX_UINT32);
+        RUN(mlx_slice_update_dynamic(&y,src,upd,st,(int[]){0,1},2,s));
+        release(st); release(upd); release(src); release(sc);
+        return;
+    }
+    if(r->param==5){
+        note_input(r,r->dt);
+        mlx_array row_v=make_with(r->dt,(int[]){r->dims[1]},1,r->seeds[0],signed_value), src=mlx_array_new();
+        OK(mlx_broadcast_to(&src,row_v,r->dims,r->rank,s));
+        mlx_array upd=make_with(r->dt,(int[]){2,3},2,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((uint16_t[]){3,2},(int[]){2},1,MLX_UINT16);
+        RUN(mlx_slice_update_dynamic(&y,src,upd,st,(int[]){0,1},2,s));
+        release(st); release(upd); release(src); release(row_v);
+        return;
+    }
+    mlx_array x=signed_in(r,0);
+    if(r->param==0){
+        mlx_array upd=make_with(r->dt,(int[]){5},1,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((int32_t[]){4},(int[]){1},1,MLX_INT32);
+        RUN(mlx_slice_update_dynamic(&y,x,upd,st,(int[]){0},1,s));
+        release(st); release(upd);
+    }else if(r->param==1){
+        mlx_array xt=mlx_array_new(), u_raw=make_with(r->dt,(int[]){3,4},2,r->seeds[1],signed_value), ut=mlx_array_new();
+        mlx_array st_raw=mlx_array_new_data((int64_t[]){2,9,1,8},(int[]){4},1,MLX_INT64), st=mlx_array_new();
+        OK(mlx_transpose_axes(&xt,x,(int[]){1,0},2,s));
+        OK(mlx_transpose_axes(&ut,u_raw,(int[]){1,0},2,s));
+        OK(mlx_slice(&st,st_raw,(int[]){0},1,(int[]){4},1,(int[]){2},1,s));
+        RUN(mlx_slice_update_dynamic(&y,xt,ut,st,(int[]){0,1},2,s));
+        release(st); release(st_raw); release(ut); release(u_raw); release(xt);
+    }else if(r->param==2){
+        mlx_array upd=make_with(r->dt,(int[]){1},0,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((uint8_t[]){2},(int[]){1},0,MLX_UINT8);
+        RUN(mlx_slice_update_dynamic(&y,x,upd,st,(int[]){-2},1,s));
+        release(st); release(upd);
+    }else if(r->param==3){
+        mlx_array upd=make_with(r->dt,(int[]){3},1,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((int16_t[]){2},(int[]){1},1,MLX_INT16);
+        RUN(mlx_slice_update_dynamic(&y,x,upd,st,(int[]){1},1,s));
+        release(st); release(upd);
+    }else if(r->param==6){
+        mlx_array xt=mlx_array_new(), upd=make_with(r->dt,(int[]){1,2,2,2},4,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((int8_t[]){1,2,1,2},(int[]){4},1,MLX_INT8);
+        OK(mlx_transpose_axes(&xt,x,(int[]){0,2,1,3},4,s));
+        RUN(mlx_slice_update_dynamic(&y,xt,upd,st,(int[]){0,1,2,3},4,s));
+        release(st); release(upd); release(xt);
+    }else if(r->param==7){
+        mlx_array upd=make_with(MLX_INT32,(int[]){2,3},2,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((uint64_t[]){1,3},(int[]){2},1,MLX_UINT64);
+        RUN(mlx_slice_update_dynamic(&y,x,upd,st,(int[]){0,1},2,s));
+        release(st); release(upd);
+    }else if(r->param==8){
+        mlx_array upd=make_with(r->dt,(int[]){0,4},2,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((int32_t[]){1},(int[]){1},1,MLX_INT32);
+        RUN(mlx_slice_update_dynamic(&y,x,upd,st,(int[]){0},1,s));
+        release(st); release(upd);
+    }else{
+        mlx_array upd=make_with(r->dt,(int[]){3,4},2,r->seeds[1],signed_value);
+        mlx_array st=mlx_array_new_data((int32_t[]){0},(int[]){0},1,MLX_INT32);
+        RUN(mlx_slice_update_dynamic(&y,x,upd,st,(int[]){0},0,s));
+        release(st); release(upd);
+    }
+    release(x);
+}
+
+static void f_slice_dynamic_refusals(const row *r) {
+    mlx_array src=in(r,0), out=mlx_array_new();
+    mlx_array upd=make(r->dt,(int[]){1,2},2,r->seeds[1]);
+    mlx_array upd_big1=make(r->dt,(int[]){9},1,r->seeds[1]);
+    mlx_array upd_big2=make(r->dt,(int[]){1,9},2,r->seeds[1]);
+    mlx_array st1=mlx_array_new_data((int32_t[]){1},(int[]){1},1,MLX_INT32);
+    mlx_array st2=mlx_array_new_data((int32_t[]){1,0},(int[]){2},1,MLX_INT32);
+    mlx_array st3=mlx_array_new_data((int32_t[]){1,0,0},(int[]){3},1,MLX_INT32);
+    mlx_array st_f=mlx_array_new_data((float[]){1.0f},(int[]){1},1,MLX_FLOAT32);
+    mlx_array st_b=mlx_array_new_data((bool[]){true},(int[]){1},1,MLX_BOOL);
+    mlx_array st_2d=mlx_array_new_data((int32_t[]){1},(int[]){1,1},2,MLX_INT32);
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[14];
+    refused[0]=mlx_slice_dynamic(&out,src,st3,(int[]){0,0,0},3,(int[]){1,1},2,s)!=0;
+    refused[1]=mlx_slice_dynamic(&out,src,st2,(int[]){0},1,(int[]){1,1},2,s)!=0;
+    refused[2]=mlx_slice_dynamic(&out,src,st1,(int[]){3},1,(int[]){1,1},2,s)!=0;
+    refused[3]=mlx_slice_dynamic(&out,src,st2,(int[]){0,0},2,(int[]){1,1},2,s)!=0;
+    refused[4]=mlx_slice_dynamic(&out,src,st1,(int[]){0},1,(int[]){2,9},2,s)!=0;
+    refused[5]=mlx_slice_dynamic(&out,src,st_f,(int[]){0},1,(int[]){1,1},2,s)!=0;
+    refused[6]=mlx_slice_dynamic(&out,src,st_b,(int[]){0},1,(int[]){1,1},2,s)!=0;
+    refused[7]=mlx_slice_dynamic(&out,src,st_2d,(int[]){0},1,(int[]){1,1},2,s)!=0;
+    refused[8]=mlx_slice_update_dynamic(&out,src,upd,st3,(int[]){0,0,0},3,s)!=0;
+    refused[9]=mlx_slice_update_dynamic(&out,src,upd,st2,(int[]){0},1,s)!=0;
+    refused[10]=mlx_slice_update_dynamic(&out,src,upd,st1,(int[]){3},1,s)!=0;
+    refused[11]=mlx_slice_update_dynamic(&out,src,upd,st2,(int[]){0,0},2,s)!=0;
+    refused[12]=mlx_slice_update_dynamic(&out,src,upd_big1,st1,(int[]){0},1,s)!=0;
+    refused[13]=mlx_slice_update_dynamic(&out,src,upd_big2,st1,(int[]){0},1,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,14);
+    release(st_2d); release(st_b); release(st_f); release(st3); release(st2); release(st1);
+    release(upd_big2); release(upd_big1); release(upd); release(out); release(src);
+}
+
 // Random forms: the output has the row's shape and dtype; seeds[0] is the key seed. The bits
 // forms take the width in bytes as param.
 static mlx_array key_of(int seed) {

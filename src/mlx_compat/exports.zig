@@ -408,6 +408,7 @@ pub const names = [_][]const u8{
     "mlx_sin",
     "mlx_sinh",
     "mlx_slice",
+    "mlx_slice_dynamic",
     "mlx_slice_update",
     "mlx_slice_update_add",
     "mlx_slice_update_dynamic",

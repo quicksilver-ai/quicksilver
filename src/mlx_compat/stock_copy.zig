@@ -428,6 +428,20 @@ pub fn encodeCopyInplace(
     return dispatchCopyBody(ctx, enc, plan, .{ .tensor = src_t }, dst_t, null, null);
 }
 
+/// Encodes a Stock MLX `copy_gpu_inplace` dynamic-offset dispatch (`gg*_dynamic_copy`)
+/// from `src_t` into `dst_t` with optional GPU `int64` element offsets (`mlx/backend/metal/copy.cpp:144-156`).
+pub fn encodeCopyDynamicInplace(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    src_t: ext.Tensor,
+    dst_t: ext.Tensor,
+    dynamic_i_off: ?ext.Tensor,
+    dynamic_o_off: ?ext.Tensor,
+    plan: *const CopyPlan,
+) ext.Error!void {
+    return dispatchCopyBody(ctx, enc, plan, .{ .tensor = src_t }, dst_t, dynamic_i_off, dynamic_o_off);
+}
+
 /// Encodes a Stock MLX `fill_gpu` dispatch using inline 8-byte aligned scalar bytes at `buffer(0)`.
 pub fn encodeFillScalar(
     ctx: *root.Context,

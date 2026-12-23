@@ -132,11 +132,13 @@ pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8
 }
 
 /// Single-owner Stock MLX 0.33.0 architecture suffix letter (`d.get_architecture().back()`):
-/// reads `MTLDevice.architecture.name` suffix via `DeviceInfo.archSuffix()` when observed,
+/// the last character of `MTLDevice.architecture.name` when one was observed,
 /// falling back to `skuTier()` only when no architecture string is populated (synthetic unit tests).
 pub fn stockArchChar(info: device.DeviceInfo) u8 {
-    const obs_suffix = info.archSuffix();
-    if (obs_suffix != 0) return obs_suffix;
+    // MLX takes the last character of any name (`get_architecture().back()`): "paravirtual" gives 'l', not a base GPU.
+    const observed = info.observation.archNameSlice();
+    const name = if (observed.len > 0) observed else info.archName();
+    if (name.len > 0) return name[name.len - 1];
     return switch (info.skuTier()) {
         .ultra => 'd',
         .max => 's',

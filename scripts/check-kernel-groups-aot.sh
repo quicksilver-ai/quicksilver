@@ -132,7 +132,7 @@ validate_manifest_math_modes_list() {
     IFS=','
     for tok in $list; do
         case "$tok" in
-            fast|precise|mlx_safe) ;;
+            fast|precise|mlx_safe|mlx_stock) ;;
             *)
                 IFS="$old_ifs"
                 return 1
@@ -145,7 +145,7 @@ validate_manifest_math_modes_list() {
                 ;;
         esac
         seen="${seen}${tok},"
-        if [ "$tok" = "mlx_safe" ] && ! backends_has "$backends" metal; then
+        if { [ "$tok" = "mlx_safe" ] || [ "$tok" = "mlx_stock" ]; } && ! backends_has "$backends" metal; then
             IFS="$old_ifs"
             return 1
         fi
@@ -168,14 +168,14 @@ validate_backends_tsv_row() {
         return 1
     fi
     case "$math_mode" in
-        precise|mlx_safe) ;;
+        precise|mlx_safe|mlx_stock) ;;
         *)
-            echo "ERROR: invalid math_mode for ${rel_path}: '${math_mode}' (expected precise|mlx_safe)" >&2
+            echo "ERROR: invalid math_mode for ${rel_path}: '${math_mode}' (expected precise|mlx_safe|mlx_stock)" >&2
             return 1
             ;;
     esac
-    if [ "$math_mode" = "mlx_safe" ] && [ "$backends" != "metal" ]; then
-        echo "ERROR: math_mode=mlx_safe for ${rel_path} is Metal-only (got backends='${backends}')" >&2
+    if [ "$math_mode" != "precise" ] && [ "$backends" != "metal" ]; then
+        echo "ERROR: math_mode=${math_mode} for ${rel_path} is Metal-only (got backends='${backends}')" >&2
         return 1
     fi
     return 0

@@ -4601,6 +4601,8 @@ test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per
         .{ .arch_name = "applegpu_g17p", .devc = 'p', .tgs = 160, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
         // 'c': Pro
         .{ .arch_name = "applegpu_g16c", .devc = 'c', .tgs = 320, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
+        // Virtual Macs: MLX takes the last letter of any name, so this is not a base GPU.
+        .{ .arch_name = "paravirtual", .devc = 'l', .tgs = 320, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
         // 's': Max
         .{ .arch_name = "applegpu_g17s", .devc = 's', .tgs = 320, .use_2p_1024_mha = true, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 64, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 128, .blks_ns8_sk16k = 256, .blks_ns8_sk64k = 512, .blks_ns8_sk80k = 1024 },
         // 'd': Ultra

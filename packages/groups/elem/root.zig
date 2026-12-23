@@ -28,10 +28,6 @@ pub const MOVEMENT_ENTRIES = [_][:0]const u8{
     "qs_pad_u16",
     "qs_pad_u32",
     "qs_pad_u64",
-    "qs_dyn_slice_update_u8",
-    "qs_dyn_slice_update_u16",
-    "qs_dyn_slice_update_u32",
-    "qs_dyn_slice_update_u64",
 };
 
 pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
