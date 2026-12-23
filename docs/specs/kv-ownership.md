@@ -89,8 +89,9 @@ This section owns what has landed and what is planned. These items have landed:
 Planned: Lane B, and the Lane C C-ABI items marked Planned below.
 
 - **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Landed (see the landed list above). `kTensor`, `vTensor`, flat views, `PagedKVCache`, `PagedSequence`, `allocPage`/`freePage`, public `unpin`, page generations, and `ext.llm.*ForTest` paged helpers are deleted; `recordCustom` and plugins receive no KV access.
-- **Lane B (Replay)**: Planned. Today no `pool.replay` exists; replay goes through `ReplayGraph` (`src/replay.zig`).
-  - Captured KV graphs tag the three table tensors with reserved patch IDs and record `(B, S, max_pages)`. `graph.replay` refuses KV graphs; only `pool.replay(step, graph, seqs, patches)` replays them by binding a lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`. Column padding (`max_pages`) is performed by `Ledger.bind`; batch-row padding (`B` padded to the captured shape with inert rows) belongs to `KvPool.replay`. Arena compaction does not move patch tensors.
+- **Lane B (Replay)**: Partially landed.
+  - Landed (PR 1): `ReplayGraph.isKvGraph()` identifies graphs containing any ledger-governed KV kernel (`src/kv/kernels.zig:isKvKernelId`), and `ReplayGraph.replay` / `replayWithMode` refuse them (`Error.UnsupportedOperation`, zero dispatches, unbaked and baked, live and nested).
+  - Planned (PR 2): Captured KV graphs tag the three table tensors with reserved patch IDs and record `(B, S, max_pages)`. Only `KvPool.replay(step, graph, seqs, patches)` replays them by binding a lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`. Column padding (`max_pages`) is performed by `Ledger.bind`; batch-row padding (`B` padded to the captured shape with inert rows) belongs to `KvPool.replay`. Arena compaction skips patch tensors.
 - **Lane C (`quickbatch` C ABI, `quickengine` model vtable)**:
   - Landed (`#409` step 3): `SlotPool` and `Scheduler` share one `*quickcache.Ledger`, as the landed list above says.
   - Landed: `QB_ABI_VERSION` (`packages/quickbatch/include/quickbatch.h`) and `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`) own the current versions. Slot, radix node and radix pin handles are generation-tagged `u64` values (`qslifecycle.Handle`, the same `{ slot, generation }` layout as `SeqHandle`). A stale handle returns `QB_ERR_STALE_HANDLE`.
@@ -118,7 +119,7 @@ A row marked Planned depends on a lane that has not landed ([section 5](#5-integ
 | `S09` | `block_tables`, `slot_mapping`, `seq_lens` stored in lease-owned memory. |
 | `X04`, `X05` | No KV buffers reachable from `recordCustom` or plugin invoke paths (`zigcheck` `KV-2`). |
 | `C01` | Contiguous KV unified under `contiguous_mode = true`. |
-| `R01`, `R02`, `R04` | Reserved replay patch slots; `pool.replay` binds a fresh lease; compaction skips patch tensors. Planned for Lane B. |
+| `R01`, `R02`, `R04` | `ReplayGraph.replay` / `replayWithMode` refuse KV graphs (`#225` Lane B PR 1). Reserved replay patch slots, `KvPool.replay` fresh-lease binding, and compaction skipping patch tensors are planned for Lane B PR 2. |
 | `E02`, `B05` | Automatic copy-on-write on any write into a page with `refs > 1`. |
 | `E07` | `attachPrefix` token-by-token verification against ledger tokens; `end(h, keep_len)` clamps to `min(keep_len, len)`. |
 | `B02` | Pages allocated in Phase 1 `bind` before GPU execution. |
