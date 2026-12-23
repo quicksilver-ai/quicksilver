@@ -1,0 +1,5 @@
+id = qs_mlx_nax_gemm_splitk
+backends = metal
+modes = precise, mlx_stock
+metal_std = metal4_0
+source = nax_gemm_splitk_all_msl

@@ -709,14 +709,14 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         self.assertIn("diff=", res.stdout)
 
     def test_mutant_changed_math_mode_reaches_air_comparison(self) -> None:
-        """Mutating backends.tsv math mode flows through build dump into AIR comparison with zero script edits."""
+        """Mutating a .unit sidecar math mode flows through build dump into AIR comparison with zero script edits."""
         mut_repo = _copy_worktree_for_mutant(self.tmp, "mut-math-mode")
-        tsv = mut_repo / "packages/groups/llm/backends.tsv"
-        orig = tsv.read_text(encoding="utf-8")
-        needle = "kernels/qs_llm_transcendental.qk.hpp\tmetal\tmlx_safe"
+        ufile = mut_repo / "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp.unit"
+        orig = ufile.read_text(encoding="utf-8")
+        needle = "modes = mlx_safe"
         self.assertIn(needle, orig)
-        tsv.write_text(
-            orig.replace(needle, "kernels/qs_llm_transcendental.qk.hpp\tmetal\tprecise", 1),
+        ufile.write_text(
+            orig.replace(needle, "modes = precise", 1),
             encoding="utf-8",
         )
 

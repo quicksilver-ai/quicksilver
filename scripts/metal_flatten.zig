@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Build-time Metal include flattener for kernel groups that vendor headers.
+//! Build-time kernel-unit catalog & Metal include flattener (`#1424`).
 //!
-//! `qs-aot` compiles each `metal_units.Unit.source` with no `-I`, and the runtime compiles the
-//! same bytes from source on a precompiled-library miss, so a unit's source must be
-//! self-contained. This tool inlines every quoted `#include "<prefix>..."` from `<include_root>`
-//! as the preprocessor would: a header with `#pragma once` once per wrapper, any other header at
-//! every include. `<...>` includes are left to the compiler.
+//! Reads one `.unit` sidecar per kernel unit under `packages/groups/**` and generates:
+//!   - `<out_dir>/<stem>.metal` for every `source = flatten` unit and `--preamble` file
+//!     (inlining quoted `#include "mlx/backend/metal/kernels/..."` verbatim from `<include_root>`),
+//!   - `<out_dir>/generated_units.zig` (`UnitId` enum, `INDEXING_JIT_PREAMBLE_MSL`, and
+//!     `makeStaticUnits(comptime deps: anytype)` consumed by `src/metal_units.zig`),
+//!   - `<out_dir>/backends/<group>.tsv` (sorted per-group `backends.tsv` manifests),
+//!   - `<out_dir>/bf16-fptrunc-allowlist.tsv` (sorted global `fptrunc ... bfloat` allowlist),
+//!   - `<depfile>` (Make depfile listing every `.unit`, `.metal`, and `#include`d header read).
 //!
-//! Usage: metal-flatten <include_root> <out_dir> <depfile> <wrapper.metal>...
-//! Writes `<out_dir>/<stem>.metal` per wrapper, `<out_dir>/root.zig` exposing each as
-//! `pub const <stem>: []const u8`, and a Make depfile listing every file read.
+//! Usage:
+//!   metal-flatten <include_root> <out_dir> <depfile> [--preamble <path>]... <unit_file>...
 //!
-//! Refuses (exit 1) any quoted include outside `<prefix>` and any quoted include inside a
-//! preprocessor conditional, where inlining a `#pragma once` header once would be wrong.
+//! Fails closed (exit 1) on unknown `.unit` keys, missing required fields, duplicate unit IDs,
+//! invalid backends/modes/metal_std/bf16_allow rows, quoted `#include` outside `<prefix>`, or
+//! quoted `#include` inside a preprocessor conditional.
 
 const std = @import("std");
 
 const include_prefix = "mlx/backend/metal/kernels/";
+const groups_marker = "packages/groups/";
 const max_file_bytes = 4 * 1024 * 1024;
 const max_include_depth = 32;
 
@@ -103,6 +107,29 @@ const Flattener = struct {
     }
 };
 
+const Bf16AllowRow = struct {
+    unit: []const u8,
+    kernel: []const u8,
+    category: []const u8,
+    ref: []const u8,
+};
+
+const ParsedUnit = struct {
+    unit_path: []const u8,
+    kernel_path: []const u8,
+    group: []const u8,
+    rel_path: []const u8,
+    basename: []const u8,
+    id: ?[]const u8 = null,
+    backends: []const u8 = "",
+    modes: std.ArrayListUnmanaged([]const u8) = .empty,
+    metal_std: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    entries: ?[]const u8 = null,
+    headers: ?[]const u8 = null,
+    bf16_rows: std.ArrayListUnmanaged(Bf16AllowRow) = .empty,
+};
+
 fn isPragmaOnce(directive: []const u8) bool {
     return std.mem.eql(u8, std.mem.trimEnd(u8, directive, " \t\r"), "pragma once");
 }
@@ -139,6 +166,30 @@ fn isZigIdent(s: []const u8) bool {
     return true;
 }
 
+fn isValidBackend(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "metal") or
+        std.mem.eql(u8, tok, "cuda") or
+        std.mem.eql(u8, tok, "hip") or
+        std.mem.eql(u8, tok, "rdna4_hsa");
+}
+
+fn isValidMode(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "precise") or
+        std.mem.eql(u8, tok, "mlx_safe") or
+        std.mem.eql(u8, tok, "mlx_stock") or
+        std.mem.eql(u8, tok, "fast");
+}
+
+fn isValidMetalStd(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "metal3_2") or std.mem.eql(u8, tok, "metal4_0");
+}
+
+fn isValidBf16Category(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "stock_converts") or
+        std.mem.eql(u8, tok, "native_only") or
+        std.mem.eql(u8, tok, "to_be_replaced");
+}
+
 fn writeOut(io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
     var f = try dir.createFile(io, name, .{});
     defer f.close(io);
@@ -151,6 +202,171 @@ fn appendDepPath(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), path:
         if (c == ' ' or c == '#' or c == '\\') try buf.append(gpa, '\\');
         if (c == '$') try buf.append(gpa, '$');
         try buf.append(gpa, c);
+    }
+}
+
+fn parseUnitFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    unit_path: []const u8,
+    deps: *std.ArrayListUnmanaged([]const u8),
+) FlattenError!ParsedUnit {
+    if (!std.mem.endsWith(u8, unit_path, ".unit")) {
+        std.debug.print("[metal-flatten] ERROR: expected *.unit path, got '{s}'\n", .{unit_path});
+        return error.ReportedFailure;
+    }
+    const kernel_path = unit_path[0 .. unit_path.len - ".unit".len];
+    const marker_idx = std.mem.lastIndexOf(u8, kernel_path, groups_marker) orelse {
+        std.debug.print("[metal-flatten] ERROR: unit path outside '{s}': '{s}'\n", .{ groups_marker, unit_path });
+        return error.ReportedFailure;
+    };
+    const after_groups = kernel_path[marker_idx + groups_marker.len ..];
+    const slash_idx = std.mem.indexOfScalar(u8, after_groups, '/') orelse {
+        std.debug.print("[metal-flatten] ERROR: missing group dir in '{s}'\n", .{unit_path});
+        return error.ReportedFailure;
+    };
+    const group = after_groups[0..slash_idx];
+    const rel_path = after_groups[slash_idx + 1 ..];
+    const basename = std.fs.path.basename(kernel_path);
+
+    // Fail closed if the kernel file paired with this `.unit` sidecar does not exist (orphan `.unit`).
+    std.Io.Dir.cwd().access(io, kernel_path, .{}) catch |err| {
+        std.debug.print("[metal-flatten] ERROR: orphan .unit sidecar '{s}': missing kernel file '{s}' ({s})\n", .{ unit_path, kernel_path, @errorName(err) });
+        return error.ReportedFailure;
+    };
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, unit_path, gpa, .limited(256 * 1024)) catch |err| {
+        std.debug.print("[metal-flatten] ERROR: cannot read '{s}': {s}\n", .{ unit_path, @errorName(err) });
+        return error.ReportedFailure;
+    };
+    try deps.append(gpa, try gpa.dupe(u8, unit_path));
+
+    var u: ParsedUnit = .{
+        .unit_path = unit_path,
+        .kernel_path = kernel_path,
+        .group = group,
+        .rel_path = rel_path,
+        .basename = basename,
+    };
+
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var line_no: usize = 0;
+    while (lines.next()) |raw_line| {
+        line_no += 1;
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
+            std.debug.print("[metal-flatten] ERROR: {s}:{d}: expected 'key = value'\n", .{ unit_path, line_no });
+            return error.ReportedFailure;
+        };
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        if (val.len == 0) {
+            std.debug.print("[metal-flatten] ERROR: {s}:{d}: empty value for '{s}'\n", .{ unit_path, line_no, key });
+            return error.ReportedFailure;
+        }
+        if (std.mem.eql(u8, key, "id")) {
+            if (!isZigIdent(val)) {
+                std.debug.print("[metal-flatten] ERROR: {s}:{d}: invalid id '{s}'\n", .{ unit_path, line_no, val });
+                return error.ReportedFailure;
+            }
+            u.id = val;
+        } else if (std.mem.eql(u8, key, "backends")) {
+            var bit = std.mem.splitScalar(u8, val, ',');
+            var count: usize = 0;
+            while (bit.next()) |raw_b| {
+                const b = std.mem.trim(u8, raw_b, " \t");
+                if (!isValidBackend(b)) {
+                    std.debug.print("[metal-flatten] ERROR: {s}:{d}: invalid backend '{s}'\n", .{ unit_path, line_no, b });
+                    return error.ReportedFailure;
+                }
+                count += 1;
+            }
+            if (count == 0) return error.ReportedFailure;
+            u.backends = val;
+        } else if (std.mem.eql(u8, key, "modes")) {
+            var mit = std.mem.splitScalar(u8, val, ',');
+            while (mit.next()) |raw_m| {
+                const m = std.mem.trim(u8, raw_m, " \t");
+                if (!isValidMode(m)) {
+                    std.debug.print("[metal-flatten] ERROR: {s}:{d}: invalid mode '{s}'\n", .{ unit_path, line_no, m });
+                    return error.ReportedFailure;
+                }
+                try u.modes.append(gpa, m);
+            }
+        } else if (std.mem.eql(u8, key, "metal_std")) {
+            if (!isValidMetalStd(val)) {
+                std.debug.print("[metal-flatten] ERROR: {s}:{d}: invalid metal_std '{s}'\n", .{ unit_path, line_no, val });
+                return error.ReportedFailure;
+            }
+            u.metal_std = val;
+        } else if (std.mem.eql(u8, key, "source")) {
+            u.source = val;
+        } else if (std.mem.eql(u8, key, "entries")) {
+            u.entries = val;
+        } else if (std.mem.eql(u8, key, "headers")) {
+            u.headers = val;
+        } else if (std.mem.eql(u8, key, "bf16_allow")) {
+            var cols = std.mem.splitScalar(u8, val, '\t');
+            const c_kernel = cols.next() orelse "";
+            const c_cat = cols.next() orelse "";
+            const c_ref = cols.next() orelse "";
+            if (c_kernel.len == 0 or c_cat.len == 0 or c_ref.len == 0 or cols.next() != null or !isValidBf16Category(c_cat)) {
+                std.debug.print("[metal-flatten] ERROR: {s}:{d}: invalid bf16_allow '{s}' (expected <kernel>\\t<category>\\t<ref>)\n", .{ unit_path, line_no, val });
+                return error.ReportedFailure;
+            }
+            try u.bf16_rows.append(gpa, .{
+                .unit = basename,
+                .kernel = c_kernel,
+                .category = c_cat,
+                .ref = c_ref,
+            });
+        } else {
+            std.debug.print("[metal-flatten] ERROR: {s}:{d}: unknown key '{s}'\n", .{ unit_path, line_no, key });
+            return error.ReportedFailure;
+        }
+    }
+
+    if (u.backends.len == 0 or u.modes.items.len == 0) {
+        std.debug.print("[metal-flatten] ERROR: {s}: missing required 'backends' or 'modes'\n", .{unit_path});
+        return error.ReportedFailure;
+    }
+    if (!std.mem.eql(u8, u.modes.items[0], "precise") and !std.mem.eql(u8, u.backends, "metal")) {
+        std.debug.print("[metal-flatten] ERROR: {s}: primary mode '{s}' is Metal-only (got backends='{s}')\n", .{ unit_path, u.modes.items[0], u.backends });
+        return error.ReportedFailure;
+    }
+    if (u.id != null) {
+        if (u.metal_std == null or u.source == null) {
+            std.debug.print("[metal-flatten] ERROR: {s}: unit with 'id' requires 'metal_std' and 'source'\n", .{unit_path});
+            return error.ReportedFailure;
+        }
+    } else if (u.metal_std != null or u.source != null or u.entries != null or u.headers != null) {
+        std.debug.print("[metal-flatten] ERROR: {s}: Metal unit fields require 'id'\n", .{unit_path});
+        return error.ReportedFailure;
+    }
+
+    return u;
+}
+
+fn unitLessThan(_: void, a: ParsedUnit, b: ParsedUnit) bool {
+    const gc = std.mem.order(u8, a.group, b.group);
+    if (gc != .eq) return gc == .lt;
+    return std.mem.lessThan(u8, a.rel_path, b.rel_path);
+}
+
+fn bf16LessThan(_: void, a: Bf16AllowRow, b: Bf16AllowRow) bool {
+    const uc = std.mem.order(u8, a.unit, b.unit);
+    if (uc != .eq) return uc == .lt;
+    return std.mem.lessThan(u8, a.kernel, b.kernel);
+}
+
+fn appendDepsPrefixed(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), expr: []const u8) !void {
+    if (expr.len > 0 and expr[0] == '&') {
+        try out.appendSlice(gpa, "&deps.");
+        try out.appendSlice(gpa, expr[1..]);
+    } else {
+        try out.appendSlice(gpa, "deps.");
+        try out.appendSlice(gpa, expr);
     }
 }
 
@@ -167,42 +383,227 @@ fn run(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     defer gpa.free(args);
     if (args.len < 5) {
-        std.debug.print("usage: metal-flatten <include_root> <out_dir> <depfile> <wrapper.metal>...\n", .{});
+        std.debug.print("usage: metal-flatten <include_root> <out_dir> <depfile> [--preamble <path>]... <unit_file>...\n", .{});
         std.process.exit(2);
     }
     const include_root = args[1];
     var out_dir = try std.Io.Dir.cwd().openDir(io, args[2], .{});
     defer out_dir.close(io);
 
+    var preambles: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer preambles.deinit(gpa);
+    var unit_args: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer unit_args.deinit(gpa);
+
+    var i: usize = 4;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--preamble")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("[metal-flatten] ERROR: --preamble requires a path\n", .{});
+                return error.ReportedFailure;
+            }
+            i += 1;
+            try preambles.append(gpa, args[i]);
+        } else {
+            try unit_args.append(gpa, args[i]);
+        }
+    }
+    if (unit_args.items.len == 0) {
+        std.debug.print("[metal-flatten] ERROR: no .unit files provided\n", .{});
+        return error.ReportedFailure;
+    }
+
     var deps: std.ArrayListUnmanaged([]const u8) = .empty;
     defer {
         for (deps.items) |d| gpa.free(d);
         deps.deinit(gpa);
     }
-    var root_zig: std.ArrayListUnmanaged(u8) = .empty;
-    defer root_zig.deinit(gpa);
-    try root_zig.appendSlice(gpa, "// Generated by scripts/metal_flatten.zig.\n");
 
-    for (args[4..]) |wrapper| {
-        const base = std.fs.path.basename(wrapper);
+    // 1. Parse all `.unit` files and sort deterministically by (group, rel_path).
+    var parsed: std.ArrayListUnmanaged(ParsedUnit) = .empty;
+    for (unit_args.items) |up| {
+        try parsed.append(gpa, try parseUnitFile(gpa, io, up, &deps));
+    }
+    std.mem.sort(ParsedUnit, parsed.items, {}, unitLessThan);
+
+    // 2. Validate uniqueness of unit IDs and (group, rel_path) keys, and flatten preambles + `source = flatten` units.
+    var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_ids.deinit(gpa);
+    var metal_unit_count: usize = 0;
+
+    for (preambles.items) |p_path| {
+        const base = std.fs.path.basename(p_path);
         if (!std.mem.endsWith(u8, base, ".metal") or !isZigIdent(base[0 .. base.len - ".metal".len])) {
-            std.debug.print("[metal-flatten] ERROR: wrapper name must be <identifier>.metal: '{s}'\n", .{wrapper});
+            std.debug.print("[metal-flatten] ERROR: preamble name must be <identifier>.metal: '{s}'\n", .{p_path});
             return error.ReportedFailure;
         }
-        const stem = base[0 .. base.len - ".metal".len];
         var fl: Flattener = .{ .gpa = gpa, .io = io, .include_root = include_root, .deps = &deps };
         defer fl.deinit();
-        try fl.emitFile(wrapper, null, 0);
+        try fl.emitFile(p_path, null, 0);
         try writeOut(io, out_dir, base, fl.out.items);
-        const decl = try std.fmt.allocPrint(gpa, "pub const {s}: []const u8 = @embedFile(\"{s}\");\n", .{ stem, base });
-        defer gpa.free(decl);
-        try root_zig.appendSlice(gpa, decl);
     }
-    try writeOut(io, out_dir, "root.zig", root_zig.items);
 
+    for (parsed.items, 0..) |u, idx| {
+        if (idx > 0 and std.mem.eql(u8, parsed.items[idx - 1].group, u.group) and std.mem.eql(u8, parsed.items[idx - 1].rel_path, u.rel_path)) {
+            std.debug.print("[metal-flatten] ERROR: duplicate unit '{s}/{s}'\n", .{ u.group, u.rel_path });
+            return error.ReportedFailure;
+        }
+        if (u.id) |uid| {
+            const gop = try seen_ids.getOrPut(gpa, uid);
+            if (gop.found_existing) {
+                std.debug.print("[metal-flatten] ERROR: duplicate unit id '{s}'\n", .{uid});
+                return error.ReportedFailure;
+            }
+            metal_unit_count += 1;
+            if (std.mem.eql(u8, u.source.?, "flatten")) {
+                if (!std.mem.endsWith(u8, u.basename, ".metal") or !isZigIdent(u.basename[0 .. u.basename.len - ".metal".len])) {
+                    std.debug.print("[metal-flatten] ERROR: flatten unit name must be <identifier>.metal: '{s}'\n", .{u.kernel_path});
+                    return error.ReportedFailure;
+                }
+                var fl: Flattener = .{ .gpa = gpa, .io = io, .include_root = include_root, .deps = &deps };
+                defer fl.deinit();
+                try fl.emitFile(u.kernel_path, null, 0);
+                try writeOut(io, out_dir, u.basename, fl.out.items);
+            }
+        }
+    }
+
+    // 3. Emit `<out_dir>/generated_units.zig`.
+    var gen: std.ArrayListUnmanaged(u8) = .empty;
+    defer gen.deinit(gpa);
+    try gen.appendSlice(gpa, "// Generated by scripts/metal_flatten.zig from packages/groups/**/*.unit.\n\n");
+    try gen.appendSlice(gpa, "pub const INDEXING_JIT_PREAMBLE_MSL: []const u8 = @embedFile(\"indexing_jit_preamble.metal\");\n\n");
+    try gen.appendSlice(gpa, "pub const UnitId = enum {\n");
+    for (parsed.items) |u| {
+        const uid = u.id orelse continue;
+        try gen.appendSlice(gpa, "    ");
+        try gen.appendSlice(gpa, uid);
+        try gen.appendSlice(gpa, ",\n");
+    }
+    try gen.appendSlice(gpa, "};\n\n");
+    const fn_hdr = try std.fmt.allocPrint(gpa, "pub fn makeStaticUnits(comptime deps: anytype) [{d}]deps.Unit {{\n    return .{{\n", .{metal_unit_count});
+    defer gpa.free(fn_hdr);
+    try gen.appendSlice(gpa, fn_hdr);
+    for (parsed.items) |u| {
+        const uid = u.id orelse continue;
+        try gen.appendSlice(gpa, "        .{\n");
+        try gen.appendSlice(gpa, "            .id = .");
+        try gen.appendSlice(gpa, uid);
+        try gen.appendSlice(gpa, ",\n            .name = \"");
+        try gen.appendSlice(gpa, u.basename);
+        try gen.appendSlice(gpa, "\",\n");
+        if (u.entries) |ent| {
+            try gen.appendSlice(gpa, "            .entries = ");
+            try appendDepsPrefixed(gpa, &gen, ent);
+            try gen.appendSlice(gpa, ",\n");
+        }
+        if (u.headers) |hdr| {
+            try gen.appendSlice(gpa, "            .headers = ");
+            try appendDepsPrefixed(gpa, &gen, hdr);
+            try gen.appendSlice(gpa, ",\n");
+        }
+        try gen.appendSlice(gpa, "            .source = ");
+        if (std.mem.eql(u8, u.source.?, "flatten")) {
+            try gen.appendSlice(gpa, "@embedFile(\"");
+            try gen.appendSlice(gpa, u.basename);
+            try gen.appendSlice(gpa, "\")");
+        } else {
+            try appendDepsPrefixed(gpa, &gen, u.source.?);
+        }
+        try gen.appendSlice(gpa, ",\n            .modes = &.{");
+        for (u.modes.items, 0..) |m, mi| {
+            if (mi > 0) try gen.appendSlice(gpa, ", ");
+            try gen.append(gpa, '.');
+            try gen.appendSlice(gpa, m);
+        }
+        try gen.appendSlice(gpa, "},\n            .metal_std = .");
+        try gen.appendSlice(gpa, u.metal_std.?);
+        try gen.appendSlice(gpa, ",\n        },\n");
+    }
+    try gen.appendSlice(gpa, "    };\n}\n");
+    try writeOut(io, out_dir, "generated_units.zig", gen.items);
+
+    // 4. Emit `<out_dir>/backends/<group>.tsv` for every group with `kernels/**` units.
+    try out_dir.createDirPath(io, "backends");
+    var backends_dir = try out_dir.openDir(io, "backends", .{});
+    defer backends_dir.close(io);
+
+    var g_idx: usize = 0;
+    while (g_idx < parsed.items.len) {
+        const grp = parsed.items[g_idx].group;
+        var end = g_idx;
+        while (end < parsed.items.len and std.mem.eql(u8, parsed.items[end].group, grp)) : (end += 1) {}
+        var btsv: std.ArrayListUnmanaged(u8) = .empty;
+        defer btsv.deinit(gpa);
+        try btsv.appendSlice(gpa, "# SPDX-License-Identifier: Apache-2.0\n");
+        try btsv.appendSlice(gpa, "# Generated by scripts/metal_flatten.zig from packages/groups/");
+        try btsv.appendSlice(gpa, grp);
+        try btsv.appendSlice(gpa, "/kernels/**/*.unit.\n");
+        var row_count: usize = 0;
+        for (parsed.items[g_idx..end]) |u| {
+            if (!std.mem.startsWith(u8, u.rel_path, "kernels/")) continue;
+            try btsv.appendSlice(gpa, u.rel_path);
+            try btsv.append(gpa, '\t');
+            try btsv.appendSlice(gpa, u.backends);
+            try btsv.append(gpa, '\t');
+            try btsv.appendSlice(gpa, u.modes.items[0]);
+            try btsv.append(gpa, '\n');
+            row_count += 1;
+        }
+        if (row_count > 0) {
+            const fname = try std.fmt.allocPrint(gpa, "{s}.tsv", .{grp});
+            defer gpa.free(fname);
+            try writeOut(io, backends_dir, fname, btsv.items);
+        }
+        g_idx = end;
+    }
+
+    // 5. Emit `<out_dir>/bf16-fptrunc-allowlist.tsv`.
+    var bf16_all: std.ArrayListUnmanaged(Bf16AllowRow) = .empty;
+    defer bf16_all.deinit(gpa);
+    try bf16_all.append(gpa, .{
+        .unit = "*_metal.metal",
+        .kernel = "qs_fus__*",
+        .category = "native_only",
+        .ref = "-",
+    });
+    try bf16_all.append(gpa, .{
+        .unit = "qs_mlx_*.metal",
+        .kernel = "*",
+        .category = "stock_converts",
+        .ref = "vv_Powerbfloat16",
+    });
+    for (parsed.items) |u| {
+        for (u.bf16_rows.items) |row| {
+            try bf16_all.append(gpa, row);
+        }
+    }
+    std.mem.sort(Bf16AllowRow, bf16_all.items, {}, bf16LessThan);
+    var allow: std.ArrayListUnmanaged(u8) = .empty;
+    defer allow.deinit(gpa);
+    try allow.appendSlice(gpa, "# SPDX-License-Identifier: Apache-2.0\n");
+    try allow.appendSlice(gpa, "# Generated by scripts/metal_flatten.zig from packages/groups/**/*.unit.\n");
+    try allow.appendSlice(gpa, "unit\tkernel\tcategory\tref\n");
+    for (bf16_all.items, 0..) |row, ri| {
+        if (ri > 0 and std.mem.eql(u8, bf16_all.items[ri - 1].unit, row.unit) and std.mem.eql(u8, bf16_all.items[ri - 1].kernel, row.kernel)) {
+            std.debug.print("[metal-flatten] ERROR: duplicate bf16_allow row '{s}' '{s}'\n", .{ row.unit, row.kernel });
+            return error.ReportedFailure;
+        }
+        try allow.appendSlice(gpa, row.unit);
+        try allow.append(gpa, '\t');
+        try allow.appendSlice(gpa, row.kernel);
+        try allow.append(gpa, '\t');
+        try allow.appendSlice(gpa, row.category);
+        try allow.append(gpa, '\t');
+        try allow.appendSlice(gpa, row.ref);
+        try allow.append(gpa, '\n');
+    }
+    try writeOut(io, out_dir, "bf16-fptrunc-allowlist.tsv", allow.items);
+
+    // 6. Write Make depfile listing every file read.
     var depfile: std.ArrayListUnmanaged(u8) = .empty;
     defer depfile.deinit(gpa);
-    try depfile.appendSlice(gpa, "root.zig:");
+    try depfile.appendSlice(gpa, "generated_units.zig:");
     for (deps.items) |d| try appendDepPath(gpa, &depfile, d);
     try depfile.append(gpa, '\n');
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = depfile.items });

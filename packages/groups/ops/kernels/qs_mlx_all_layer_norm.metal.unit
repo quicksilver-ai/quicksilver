@@ -1,0 +1,5 @@
+id = kg_ops_mlx_all_layer_norm
+backends = metal
+modes = mlx_stock
+metal_std = metal3_2
+source = flatten

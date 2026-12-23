@@ -23,7 +23,7 @@
 //!         stream. Only explicit out-of-scope MLX-parity, Qwen4 fusion, attention-softmax `exp2`,
 //!         and `qs_kernel.h` wrapper definitions are allowlisted with exact call counts.
 //!         (`packages/mlx_stock_metal/jit/utils_preamble.metal` is pinned verbatim by SHA-256
-//!         in `packages/mlx_stock_metal/MANIFEST.sha256` and verified by `scripts/check-mlx-stock-metal.py`.)
+//!         by per-file `*.sha256` sidecars under `packages/mlx_stock_metal/` and verified by `scripts/check-mlx-stock-metal.py`.)
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -164,6 +164,7 @@ pub const AllowlistConfig = struct {
     generated_local_headers: []const GeneratedLocalHeader = &GENERATED_LOCAL_HEADERS,
     hw_trig_allowlist: []const HwTrigAllowlistEntry = &HW_TRIG_ALLOWLIST,
     import_map: ?*const pkg_deps.ImportMap = null,
+    backends_dir_fd: ?fsopen.Fd = null,
     check_stale: bool = true,
     quiet: bool = false,
 };
@@ -2079,8 +2080,35 @@ pub fn checkTree(
                 } else |_| {}
             }
 
-            // ── R2: parse backends.tsv if present and compare against standalone_rels ──
-            const btsv_opt: ?[]u8 = fsopen.readAlloc(a, gdir.fd, "backends.tsv", .{
+            // ── R2: parse generated backends/<group>.tsv (or synthetic backends.tsv in unit tests) ──
+            if (allowlist.backends_dir_fd != null) {
+                if (fsopen.readAlloc(a, gdir.fd, "backends.tsv", .{
+                    .source = .project,
+                    .max_bytes = 1024,
+                })) |stale_b| {
+                    a.free(stale_b);
+                    logFail(
+                        q,
+                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: checked-in backends.tsv is forbidden; use per-unit *.unit sidecars (#1424)\n",
+                        .{ent.name},
+                    );
+                    recordErr(&first_err, error.ExtraBackendsTsvRow);
+                } else |err| switch (err) {
+                    error.NotFound => {},
+                    else => return err,
+                }
+            }
+            const btsv_opt: ?[]u8 = if (allowlist.backends_dir_fd) |bdfd| blk_b: {
+                const tsv_name = try std.fmt.allocPrint(a, "{s}.tsv", .{ent.name});
+                defer a.free(tsv_name);
+                break :blk_b fsopen.readAlloc(a, bdfd, tsv_name, .{
+                    .source = .project,
+                    .max_bytes = 1024 * 1024,
+                }) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+            } else fsopen.readAlloc(a, gdir.fd, "backends.tsv", .{
                 .source = .project,
                 .max_bytes = 1024 * 1024,
             }) catch |err| switch (err) {
@@ -2635,6 +2663,7 @@ pub fn main(init: std.process.Init) !void {
     var repo_path: ?[]const u8 = null;
     var repo_abs_path: ?[]const u8 = null;
     var gen_dev_path: ?[]const u8 = null;
+    var backends_dir_path: ?[]const u8 = null;
     var imports_path: ?[]const u8 = null;
     var zig_exe_path: ?[]const u8 = null;
     var zig_cache_path: ?[]const u8 = null;
@@ -2653,6 +2682,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--gen-dev")) {
             if (i + 1 >= args.len) usage();
             gen_dev_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--backends-dir")) {
+            if (i + 1 >= args.len) usage();
+            backends_dir_path = args[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, args[i], "--imports")) {
             if (i + 1 >= args.len) usage();
@@ -2699,6 +2732,11 @@ pub fn main(init: std.process.Init) !void {
     defer repo_dir.close();
     var gen_dir = try fsopen.openDir(a, fsopen.CWD, gpath, .{ .source = .project, .max_bytes = 0 });
     defer gen_dir.close();
+    var backends_dir_opt: ?fsopen.Dir = if (backends_dir_path) |bpath|
+        try fsopen.openDir(a, fsopen.CWD, bpath, .{ .source = .project, .max_bytes = 0 })
+    else
+        null;
+    defer if (backends_dir_opt) |*bd| bd.close();
 
     const mu_specs = try buildRuntimeMetalUnitSpecs(a);
     defer {
@@ -2722,6 +2760,7 @@ pub fn main(init: std.process.Init) !void {
 
     const allow_cfg: AllowlistConfig = .{
         .import_map = if (import_map_opt) |*im| im else null,
+        .backends_dir_fd = if (backends_dir_opt) |bd| bd.fd else null,
     };
 
     checkTree(a, repo_dir.fd, gen_dir.fd, groups.items, mu_specs, &TRACKED_EXCEPTIONS, allow_cfg) catch |err| {
@@ -3721,4 +3760,34 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cap_three),
         );
     }
+}
+
+test "kernel-groups-check (#1424): generated backends_dir passes and checked-in backends.tsv fails closed" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try seedValidFixtureTree(a, tmp.dir.handle);
+
+    // Move checked-in llm/backends.tsv into a separate generated backends dir.
+    const llm_tsv = try fsopen.readAlloc(a, tmp.dir.handle, "repo/packages/groups/llm/backends.tsv", .{
+        .source = .project,
+        .max_bytes = 65536,
+    });
+    defer a.free(llm_tsv);
+    try writeTmpFile(a, tmp.dir.handle, "gen_backends/llm.tsv", llm_tsv);
+    try tmp.dir.deleteFile(std.testing.io, "repo/packages/groups/llm/backends.tsv");
+
+    var bd = try fsopen.openDir(a, tmp.dir.handle, "gen_backends", .{ .source = .project, .max_bytes = 0 });
+    defer bd.close();
+
+    var cfg = FIXTURE_ALLOWLIST;
+    cfg.backends_dir_fd = bd.fd;
+    try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cfg);
+
+    // Re-introducing a checked-in backends.tsv must fail closed when backends_dir_fd is active.
+    try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/backends.tsv", llm_tsv);
+    try std.testing.expectError(
+        error.ExtraBackendsTsvRow,
+        runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cfg),
+    );
 }

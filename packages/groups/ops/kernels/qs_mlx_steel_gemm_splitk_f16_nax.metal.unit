@@ -1,0 +1,5 @@
+id = kg_ops_steel_gemm_splitk_f16_nax
+backends = metal
+modes = mlx_safe
+metal_std = metal4_0
+source = flatten
