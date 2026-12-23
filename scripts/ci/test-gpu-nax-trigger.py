@@ -138,6 +138,20 @@ class GpuNaxTriggerTests(unittest.TestCase):
         self.assertEqual(data["state"], "pending")
         self.assertEqual(data["description"], "queued for the NAX GPU lane")
 
+    def test_push_to_batch_branch_queues_batch_context(self) -> None:
+        res = self._run(
+            "--event", "push",
+            "--sha", SHA,
+            "--ref", "refs/heads/ci-batch/20261223T063000Z-1234",
+            "--repo", REPO,
+            "--paths-file", str(PATHS_FILE),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["context"], "quicksilver/gpu-nax-batch")
+        self.assertEqual(data["state"], "pending")
+        self.assertEqual(data["description"], "queued for the NAX GPU lane")
+
     def test_workflow_dispatch_valid_and_invalid_sha(self) -> None:
         res_ok = self._run(
             "--event", "workflow_dispatch",

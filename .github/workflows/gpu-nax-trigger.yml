@@ -5,7 +5,7 @@ name: GPU NAX Trigger (Lane B)
     types: [opened, synchronize, reopened]
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, 'ci-batch/**']
   workflow_dispatch:
     inputs:
       sha:
@@ -13,13 +13,14 @@ name: GPU NAX Trigger (Lane B)
         required: true
         type: string
       context:
-        description: Status context (quicksilver/gpu-nax or quicksilver/gpu-nax-main)
+        description: Status context (quicksilver/gpu-nax, quicksilver/gpu-nax-main, or quicksilver/gpu-nax-batch)
         required: false
         default: quicksilver/gpu-nax
         type: choice
         options:
           - quicksilver/gpu-nax
           - quicksilver/gpu-nax-main
+          - quicksilver/gpu-nax-batch
 
 permissions:
   contents: read
@@ -96,6 +97,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_SHA: ${{ github.sha }}
+          PUSH_REF: ${{ github.ref }}
           INPUT_SHA: ${{ inputs.sha }}
           INPUT_CONTEXT: ${{ inputs.context }}
           TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -125,6 +127,7 @@ jobs:
               python3 -I scripts/ci/gpu-nax-trigger.py \
                 --event push \
                 --sha "$PUSH_SHA" \
+                --ref "$PUSH_REF" \
                 --repo "$REPO" \
                 --paths-file scripts/ci/gpu-nax-paths.txt \
                 --target-url "$TARGET_URL" \

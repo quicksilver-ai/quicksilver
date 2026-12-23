@@ -21,7 +21,9 @@ import urllib.request
 
 CONTEXT_PR = "quicksilver/gpu-nax"
 CONTEXT_MAIN = "quicksilver/gpu-nax-main"
-VALID_CONTEXTS = (CONTEXT_PR, CONTEXT_MAIN)
+CONTEXT_BATCH = "quicksilver/gpu-nax-batch"
+VALID_CONTEXTS = (CONTEXT_PR, CONTEXT_MAIN, CONTEXT_BATCH)
+BATCH_REF_PREFIX = "refs/heads/ci-batch/"
 
 DESC_QUEUED = "queued for the NAX GPU lane"
 DESC_SKIPPED = "skipped: no GPU-relevant paths"
@@ -30,6 +32,7 @@ DESC_FORK = "gpu-nax: fork PRs are not run on the box"
 ALWAYS_QUEUE_PATHS = frozenset(
     {
         ".github/workflows/gpu-nax-trigger.yml",
+        "scripts/ci/ci-path-router.py",
         "scripts/ci/gpu-nax-paths.txt",
         "scripts/ci/gpu-nax-trigger.py",
         "scripts/ci/test-gpu-nax-trigger.py",
@@ -123,6 +126,7 @@ def decide_status(
     changed_files: list[str],
     exclude_patterns: list[str],
     context_override: str | None = None,
+    ref: str = "",
 ) -> tuple[str, str, str, list[str]]:
     if not SHA40_RE.match(sha):
         raise ValueError(f"invalid 40-char commit SHA: {sha!r}")
@@ -130,7 +134,8 @@ def decide_status(
         raise ValueError(f"invalid repository name: {repo!r}")
 
     if event == "push":
-        return CONTEXT_MAIN, "pending", DESC_QUEUED, []
+        ctx = CONTEXT_BATCH if ref.startswith(BATCH_REF_PREFIX) else CONTEXT_MAIN
+        return ctx, "pending", DESC_QUEUED, []
 
     if event == "workflow_dispatch":
         ctx = context_override or CONTEXT_PR
@@ -214,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-sha", default="", help="PR base commit SHA for --git-diff")
     parser.add_argument("--paths-file", required=True, type=pathlib.Path, help="Path to gpu-nax-paths.txt")
     parser.add_argument("--context", default="", help="Context override for workflow_dispatch")
+    parser.add_argument("--ref", default="", help="Git ref for push events (e.g. refs/heads/ci-batch/...)")
     parser.add_argument("--git-diff", action="store_true", help="Read changed files from git diff base...sha")
     parser.add_argument("--changed-files-stdin", action="store_true", help="Read changed files from stdin")
     parser.add_argument("--post", action="store_true", help="POST status to GitHub API using GITHUB_TOKEN")
@@ -243,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
             changed_files=changed,
             exclude_patterns=exclude_patterns,
             context_override=args.context or None,
+            ref=args.ref,
         )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"gpu-nax-trigger: {exc}\n")
