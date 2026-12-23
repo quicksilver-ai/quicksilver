@@ -202,7 +202,7 @@ fn kernelNames(comptime op: UnaryOp, comptime dt: ext.DType) []const [:0]const u
 }
 
 fn contractFor(comptime op: UnaryOp, comptime dt: ext.DType) op_contract.OpContract(Arg, Route, Dims, Dims) {
-    const arg: op_contract.ArgSpec(Arg, Route) = .{
+    const arg: op_contract.ArgContract(Route) = .{
         .role = .buffer_ro,
         .required = true,
         .rank = op_contract.Rank.any,
@@ -226,6 +226,7 @@ pub fn encodeUnary(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: e
         inline else => |op| switch (plan.dt) {
             inline else => |dt| {
                 if (comptime !op.supports(dt)) return ext.Error.InvalidDType;
+                @setEvalBranchQuota(100_000);
                 const contract = comptime contractFor(op, dt);
                 const facts: op_contract.Facts(Arg) = .init(.{ .in = in.facts(), .out = out.facts() });
                 const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });

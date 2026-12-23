@@ -62,8 +62,8 @@ kernels/qs_mlx_steel_gemm_gather_nax.metal	metal	mlx_stock
 kernels/qs_mlx_steel_gemm_masked.metal	metal	mlx_stock
 kernels/qs_mlx_steel_gemm_segmented.metal	metal	mlx_stock
 kernels/qs_mlx_steel_gemm_segmented_nax.metal	metal	mlx_stock
+kernels/qs_mlx_sort.metal	metal	mlx_stock
 kernels/qs_mlx_ternary.metal	metal	mlx_stock
-kernels/qs_mlx_all_arg_reduce.metal	metal	mlx_stock
 kernels/qs_mlx_all_binary.metal	metal	mlx_stock
 kernels/qs_mlx_all_dot.metal	metal	mlx_stock
 kernels/qs_mlx_all_fp_quantized.metal	metal	mlx_stock
@@ -89,3 +89,11 @@ kernels/qs_mlx_steel_attn_f16.metal	metal	mlx_safe
 kernels/qs_mlx_steel_attn_f32.metal	metal	mlx_safe
 kernels/qs_mlx_steel_attn_nax_f16.metal	metal	mlx_safe
 kernels/qs_mlx_steel_attn_nax_f32.metal	metal	mlx_safe
+kernels/qs_mlx_indexing_gather_front.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_gather_axis.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_gather.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_axis_none.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_axis_sum.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_none.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_reduce.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_masked_scatter.metal	metal	mlx_stock

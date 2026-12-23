@@ -10,7 +10,7 @@
 //!    - `collapse_contiguous_dims` (`mlx/backend/common/utils.cpp:20-82`, shared via `stock_binary`)
 //!    - `planCopy` (`mlx/backend/metal/copy.cpp:36-109`)
 //!    - `get_block_dims_common` (`mlx/backend/common/utils.cpp:126-153`, shared via `stock_binary`)
-//! 2. Kernel-mapping & encoding helpers (`mapStockCopyUnit`, `encodeCopyInplace`,
+//! 2. Kernel-mapping & encoding helpers (`encodeCopyInplace`,
 //!    `encodeFillScalar`) compiling/dispatching in `.mlx_stock` (`-fno-fast-math`) with `&.none`.
 
 const std = @import("std");
@@ -32,7 +32,6 @@ pub const CopyPlan = struct {
     in_dt: ext.DType,
     out_dt: ext.DType,
     ctype: CopyType,
-    unit: metal_units.UnitId,
     large: bool,
     dynamic: bool,
     wpt: u32,
@@ -45,19 +44,6 @@ pub const CopyPlan = struct {
         return self.fn_buf[0..self.fn_len :0];
     }
 };
-
-/// Maps `(in_dt, out_dt)` to the vendored Stock MLX 0.33.0 copy Metal unit.
-pub fn mapStockCopyUnit(in_dt: ext.DType, out_dt: ext.DType) metal_units.UnitId {
-    if (in_dt == out_dt) return .kg_elem_mlx_copy_same;
-    return switch (out_dt) {
-        .bfloat16 => .kg_elem_mlx_copy_cast_to_bf16,
-        .float16, .float32 => .kg_elem_mlx_copy_cast_to_float,
-        .bool_, .uint8, .int8 => .kg_elem_mlx_copy_cast_to_i8,
-        .uint16, .int16 => .kg_elem_mlx_copy_cast_to_i16,
-        .uint32, .int32 => .kg_elem_mlx_copy_cast_to_i32,
-        .uint64, .int64 => .kg_elem_mlx_copy_cast_to_i64,
-    };
-}
 
 /// Stock MLX v0.33.0 `get_work_per_thread(dtype, size)` (`mlx/backend/metal/utils.h:102-109`).
 pub fn get_work_per_thread(out_dt: ext.DType, size: u64) u32 {
@@ -87,7 +73,6 @@ pub fn planCopy(
         .in_dt = in_dt,
         .out_dt = out_dt,
         .ctype = ctype,
-        .unit = mapStockCopyUnit(in_dt, out_dt),
         .large = false,
         .dynamic = dynamic,
         .wpt = 1,
@@ -360,7 +345,7 @@ fn dispatchCopyAuthorized(
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(plan.unit).source,
+        metal_units.get(.kg_ops_mlx_copy).source,
         plan.fnNameZ(),
         .mlx_stock,
         &.none,
