@@ -3063,6 +3063,38 @@ static void f_sdpa_prefill_masked(const row *r) {
     release(q); release(k); release(v); release(mask);
     if(use_sinks) release(sinks);
 }
+// Unfused BF16 edge rows (#1420): SQ=12, D=256 (routes .unfused on all hosts);
+// param 0 = row 0 all-false bool mask; param 1 = row 0 all -inf bfloat16 mask.
+static void f_sdpa_unfused_edge(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2, sq=12, sk=d[2];
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    int mdims[4]={d[0],hq,sq,sk};
+    size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+    mlx_array mask=none;
+    if(r->param==0) {
+        bool *mdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            mdata[i]=(s_q!=0) && (s_k <= sk - sq + s_q);
+        }
+        mask=mlx_array_new_data(mdata,mdims,4,MLX_BOOL);
+        free(mdata);
+    } else {
+        uint16_t *mdata=malloc(mn*2);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            float mv=(s_q==0 || s_k > sk - sq + s_q) ? -INFINITY : (0.5f*signed_value(i,r->seeds[3]));
+            mdata[i]=bf16_bits(mv);
+        }
+        mask=mlx_array_new_data(mdata,mdims,4,MLX_BFLOAT16);
+        free(mdata);
+    }
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,"array",mask,none,false));
+    release(q); release(k); release(v); release(mask);
+}
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {

@@ -1776,10 +1776,12 @@ fn expectSdpaOwnerMatchesMlx(
     const route0: qs.ops.SdpaMlxBf16Route = switch (k0) {
         .unfused, .blocked_d512 => unreachable,
         .split_nax => .metal_split_nax,
+        .split_steel => .metal_split_steel,
         .two_pass => .metal_two_pass,
         .vector => .metal_vector,
         .full_nax => .metal_full_nax,
         .full_nax_stock => .metal_full_nax_stock,
+        .full_steel => .metal_full_steel,
         .generic => .metal_generic,
     };
     const q = try case.input("q", .bfloat16, &.{ B, HQ, SQ, D }, .{ .layout = LS.fromContract(C, .q, route0) });
@@ -1796,10 +1798,12 @@ fn expectSdpaOwnerMatchesMlx(
         const route: qs.ops.SdpaMlxBf16Route = switch (kernel) {
             .unfused, .blocked_d512 => unreachable,
             .split_nax => .metal_split_nax,
+            .split_steel => .metal_split_steel,
             .two_pass => .metal_two_pass,
             .vector => .metal_vector,
             .full_nax => .metal_full_nax,
             .full_nax_stock => .metal_full_nax_stock,
+            .full_steel => .metal_full_steel,
             .generic => .metal_generic,
         };
         var scratch: [3]?qs.Tensor = .{ null, null, null };
@@ -1855,23 +1859,22 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX rout
         try case.finish();
     }
 
-    // 3. SQ 5..8 with SK >= 128: split NAX on Apple10; unfused on non-NAX (refused by ops.sdpaMlxBf16).
-    if (ctx.dev.info.supportsNax()) {
+    // 3. SQ 5..8 with SK >= 128: split NAX on Apple10; split steel on non-NAX.
+    {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0003 });
         defer case.deinit();
         const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 6, .SK = 256 });
-        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 256, &both, .split_nax);
+        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .split_nax else .split_steel;
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 256, &both, want_tag);
         try case.finish();
-    } else {
-        try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, 3, 16, 2, 6, 256, 256, true, false, false));
     }
 
-    // 4. Full NAX on Apple10 / generic on non-NAX (SQ=12, SK=64, D=128).
+    // 4. Full NAX on Apple10 / full steel on non-NAX (SQ=12, SK=64, D=128).
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0006 });
         defer case.deinit();
         const d = try case.dims(.{ .B = 2, .HQ = 16, .HKV = 4, .SQ = 12, .SK = 64 });
-        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax_stock else .generic;
+        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax_stock else .full_steel;
         try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 128, &both, want_tag);
         try case.finish();
     }
@@ -1885,12 +1888,12 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX rout
         try case.finish();
     }
 
-    // 6. Stock NAX on Apple10 / generic on non-NAX (D=96), and generic on every GPU (D=80).
+    // 6. Stock NAX on Apple10 / full steel on non-NAX (D=96), and full steel on every GPU (D=80).
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0008 });
         defer case.deinit();
         const d = try case.dims(.{ .B = 2, .HQ = 8, .HKV = 4, .SQ = 12, .SK = 64 });
-        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax_stock else .generic;
+        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax_stock else .full_steel;
         try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 96, &both, want_tag);
         try case.finish();
     }
@@ -1898,25 +1901,25 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX rout
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_000B });
         defer case.deinit();
         const d = try case.dims(.{ .B = 2, .HQ = 8, .HKV = 4, .SQ = 12, .SK = 64 });
-        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 80, &both, .generic);
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 80, &both, .full_steel);
         try case.finish();
     }
 
-    // 7. Forced non-NAX DeviceInfo on NAX hardware (#1302):
-    //    - SQ=6, SK=256, D=256 (GQA 8) routes to .unfused (and ops.sdpaMlxBf16 refuses .unfused);
-    //    - SQ=12, SK=64, D=128 routes to .generic and matches CPU reference.
+    // 7. Forced non-NAX DeviceInfo on NAX hardware (#1302/#1260):
+    //    - SQ=6, SK=64, D=256 (GQA 8) routes to .unfused (and ops.sdpaMlxBf16 refuses .unfused);
+    //    - SQ=12, SK=64, D=128 routes to .full_steel and matches CPU reference.
     {
         var non_nax_dev = ctx.dev;
         non_nax_dev.info.matrix_accel = .apple_simdgroup;
         try std.testing.expect(!non_nax_dev.info.supportsNax());
 
-        const k_unfused = qs.ops.sdpaMlxBf16Kernel(non_nax_dev.info, 3, 16, 2, 6, 256, 256, true, false, false).?;
+        const k_unfused = qs.ops.sdpaMlxBf16Kernel(non_nax_dev.info, 3, 16, 2, 6, 64, 256, true, false, false).?;
         try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).unfused, std.meta.activeTag(k_unfused));
 
         {
             var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0009 });
             defer case.deinit();
-            const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 6, .SK = 256 });
+            const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 6, .SK = 64 });
             const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, 256 }, .{ .layout = .packed_no_contract });
             const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, 256 }, .{ .layout = .packed_no_contract });
             const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, 256 }, .{ .layout = .packed_no_contract });
@@ -1945,14 +1948,14 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX rout
             const sq: u32 = @intCast(d.SQ);
             const sk: u32 = @intCast(d.SK);
             const kernel = qs.ops.sdpaMlxBf16Kernel(non_nax_dev.info, b, hq, hkv, sq, sk, 128, true, false, false).?;
-            try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).generic, std.meta.activeTag(kernel));
+            try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).full_steel, std.meta.activeTag(kernel));
 
             const LS = test_operands.LayoutSpec;
             const C = qs.ops.sdpa_mlx_bf16_contract;
-            const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, 128 }, .{ .layout = LS.fromContract(C, .q, .metal_generic) });
-            const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, 128 }, .{ .layout = LS.fromContract(C, .k, .metal_generic) });
-            const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, 128 }, .{ .layout = LS.fromContract(C, .v, .metal_generic) });
-            const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, 128 }, .{ .layout = LS.fromContract(C, .out, .metal_generic) });
+            const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, 128 }, .{ .layout = LS.fromContract(C, .q, .metal_full_steel) });
+            const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, 128 }, .{ .layout = LS.fromContract(C, .k, .metal_full_steel) });
+            const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, 128 }, .{ .layout = LS.fromContract(C, .v, .metal_full_steel) });
+            const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, 128 }, .{ .layout = LS.fromContract(C, .out, .metal_full_steel) });
             const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
             {
                 var cb = try ctx.beginCommandBuffer(true);
@@ -2464,10 +2467,11 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
         try checkRefusal(&cap, m.mlx_fast_scaled_dot_product_attention(&r, q4, k4, v4, 0.044, "bogus", none, none, false, s), "mask_mode");
         cap.reset();
         try checkRefusal(&cap, m.mlx_fast_scaled_dot_product_attention(&r, q4, k4, v4, 0.044, "causal", m_bool, none, false, s), "mask_arr");
-        cap.reset();
-        try checkRefusal(&cap, m.mlx_fast_scaled_dot_product_attention_window(&r, q4, k4, v4, 0.044, 64, "causal", none, none, false, s), "head dim > 256");
-        cap.reset();
-        try checkRefusal(&cap, m.mlx_fast_scaled_dot_product_attention(&r, q4, k4, v4, 0.044, "causal", none, sinks, false, s), "head dim > 256");
+        // #1420: D=512 with window_size or sinks now runs through the unfused fallback.
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&r, q4, k4, v4, 0.044, 64, "causal", none, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&r, q4, k4, v4, 0.044, "causal", none, sinks, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r));
         try case.finish();
     }
 
@@ -2765,7 +2769,7 @@ test "gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0"
     const want_sha = "b69066c948f64f387722d6c34a278f9e01f1202659af793124d0581d3357f74d";
     const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(d))));
 
-    // Case 1: causal -> steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbfloat16.
+    // Case 1: causal -> steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbfloat16.
     {
         var res = m.mlx_array_new();
         defer _ = m.mlx_array_free(res);
@@ -2778,7 +2782,7 @@ test "gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0"
         try std.testing.expectEqualStrings(want_sha, &hex);
     }
 
-    // Case 2: causal bool mask -> steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbool.
+    // Case 2: causal bool mask -> steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_.
     {
         const mn: usize = @as(usize, sq) * sk;
         const md = try alloc.alloc(u8, mn);
@@ -3132,6 +3136,296 @@ test "gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.
             const st_hex = std.fmt.bytesToHex(st_dig, .lower);
             try std.testing.expectEqualStrings(want_st, &st_hex);
         }
+        try case.finish();
+    }
+}
+
+test "gpu: #1260 non-NAX bf16 full_steel (all head dims + bool/bf16 masks) and split_steel" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    const LS = test_operands.LayoutSpec;
+    const C = qs.ops.sdpa_mlx_bf16_contract;
+
+    // 1. All 8 full_steel bfloat16 tile configs (D=64,72,80,96,128,192,256 bk=16, 256 bk=32):
+    //    unmasked causal matches f64 reference, and equivalent bool/bf16 masks match causal 0-ULP bit-for-bit.
+    const full_cases = [_]struct { d: u32, bk: u32, hq: u32, hkv: u32, sq: u32, sk: u32, ultra: bool }{
+        .{ .d = 64, .bk = 32, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = false },
+        .{ .d = 72, .bk = 32, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = false },
+        .{ .d = 80, .bk = 32, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = false },
+        .{ .d = 96, .bk = 32, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = false },
+        .{ .d = 128, .bk = 16, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = false },
+        .{ .d = 192, .bk = 16, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = false },
+        .{ .d = 256, .bk = 16, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = false },
+        .{ .d = 256, .bk = 32, .hq = 4, .hkv = 2, .sq = 35, .sk = 67, .ultra = true },
+    };
+    for (full_cases, 0..) |tc, ci| {
+        var dev = ctx.dev;
+        dev.info.matrix_accel = .apple_simdgroup;
+        dev.info.name_buf = @splat(0);
+        const dev_name: []const u8 = if (tc.ultra) "Apple M3 Ultra" else "Apple M3 Max";
+        @memcpy(dev.info.name_buf[0..dev_name.len], dev_name);
+        dev.info.name_len = dev_name.len;
+        dev.info.arch_name_buf = @splat(0);
+        const arch_name: []const u8 = if (tc.ultra) "applegpu_g15d" else "applegpu_g15s";
+        @memcpy(dev.info.arch_name_buf[0..arch_name.len], arch_name);
+        dev.info.arch_name_len = arch_name.len;
+        dev.info.observation.setArchName(arch_name);
+
+        const force_fused = (tc.d == 192 or tc.d == 256);
+        const kern = qs.ops.sdpaMlxBf16Kernel(dev.info, 1, tc.hq, tc.hkv, tc.sq, tc.sk, tc.d, true, false, force_fused).?;
+        try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).full_steel, std.meta.activeTag(kern));
+        try std.testing.expectEqual(tc.bk, kern.full_steel.bk);
+
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1260_0001 + @as(u64, ci) });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+
+        const q_n: usize = @as(usize, tc.hq) * tc.sq * tc.d;
+        const k_n: usize = @as(usize, tc.hkv) * tc.sk * tc.d;
+        const q_h = try alloc.alloc(u16, q_n);
+        defer alloc.free(q_h);
+        const k_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(k_h);
+        const v_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(v_h);
+        for (0..k_n) |i| {
+            k_h[i] = sdpa1358Bf16Bits(sdpa1358SignedVal(i, 11));
+            v_h[i] = sdpa1358Bf16Bits(sdpa1358SignedVal(i, 31));
+        }
+        for (0..q_n) |i| q_h[i] = sdpa1358Bf16Bits(sdpa1358SignedVal(i, 19));
+
+        const q = try case.input("q", .bfloat16, &.{ 1, @intCast(tc.hq), @intCast(tc.sq), @intCast(tc.d) }, .{
+            .layout = LS.fromContract(C, .q, .metal_full_steel),
+            .set = .{ .literal_u16 = q_h },
+        });
+        const k = try case.input("k", .bfloat16, &.{ 1, @intCast(tc.hkv), @intCast(tc.sk), @intCast(tc.d) }, .{
+            .layout = LS.fromContract(C, .k, .metal_full_steel),
+            .set = .{ .literal_u16 = k_h },
+        });
+        const v = try case.input("v", .bfloat16, &.{ 1, @intCast(tc.hkv), @intCast(tc.sk), @intCast(tc.d) }, .{
+            .layout = LS.fromContract(C, .v, .metal_full_steel),
+            .set = .{ .literal_u16 = v_h },
+        });
+        const out_causal = try case.output("out_causal", .bfloat16, &.{ 1, @intCast(tc.hq), @intCast(tc.sq), @intCast(tc.d) }, .{
+            .layout = LS.fromContract(C, .out, .metal_full_steel),
+        });
+        const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(tc.d))));
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.mlx_abi.sdpaMlxBf16(dev, &ctx.pipelines, &enc, kern, q.tensor, k.tensor, v.tensor, .{ null, null, null }, out_causal.tensor, scale, true, qs.mlx.abi_order);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const ref = try computeSdpaRefBf16(alloc, q_h, k_h, v_h, 1, tc.hq, tc.hkv, tc.sq, tc.sk, tc.d, scale, true, tc.sk - tc.sq, true);
+        defer ref.deinit(alloc);
+        try out_causal.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+
+        const off: u32 = tc.sk - tc.sq;
+        const mn: usize = @as(usize, tc.sq) * tc.sk;
+        const m_bool_h = try alloc.alloc(u8, mn);
+        defer alloc.free(m_bool_h);
+        const m_bf16_h = try alloc.alloc(u16, mn);
+        defer alloc.free(m_bf16_h);
+        for (0..tc.sq) |qi| {
+            for (0..tc.sk) |ki| {
+                const allow = ki <= off + qi;
+                m_bool_h[qi * tc.sk + ki] = if (allow) 1 else 0;
+                m_bf16_h[qi * tc.sk + ki] = if (allow) 0x0000 else 0xFF80;
+            }
+        }
+        const m_bool = try case.input("m_bool", .bool_, &.{ @intCast(tc.sq), @intCast(tc.sk) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = m_bool_h },
+        });
+        const m_bf16 = try case.input("m_bf16", .bfloat16, &.{ @intCast(tc.sq), @intCast(tc.sk) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = m_bf16_h },
+        });
+        const out_bool = try case.output("out_bool", .bfloat16, &.{ 1, @intCast(tc.hq), @intCast(tc.sq), @intCast(tc.d) }, .{
+            .layout = LS.fromContract(C, .out, .metal_full_steel),
+        });
+        const out_bf16 = try case.output("out_bf16", .bfloat16, &.{ 1, @intCast(tc.hq), @intCast(tc.sq), @intCast(tc.d) }, .{
+            .layout = LS.fromContract(C, .out, .metal_full_steel),
+        });
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.mlx_abi.sdpaMlxBf16Masked(dev, &ctx.pipelines, &enc, kern, q.tensor, k.tensor, v.tensor, .{ null, null, null }, out_bool.tensor, m_bool.tensor, .{ 0, 0, @intCast(tc.sk) }, scale, false, qs.mlx.abi_order);
+            try qs.ops.mlx_abi.sdpaMlxBf16Masked(dev, &ctx.pipelines, &enc, kern, q.tensor, k.tensor, v.tensor, .{ null, null, null }, out_bf16.tensor, m_bf16.tensor, .{ 0, 0, @intCast(tc.sk) }, scale, false, qs.mlx.abi_order);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const causal_bits = try out_causal.logical(u16);
+        try out_bool.expectEqual(u16, causal_bits);
+        try out_bf16.expectEqual(u16, causal_bits);
+        try case.finish();
+    }
+
+    // 2. Non-NAX split_steel (D=64, 128, 256 causal + non-causal, including pre-M3/gen-0 bq=48 wn=2).
+    const split_cases = [_]struct { d: u32, hq: u32, hkv: u32, sq: u32, sk: u32, causal: bool, dev_name: []const u8, arch_name: []const u8 }{
+        .{ .d = 64, .hq = 16, .hkv = 2, .sq = 6, .sk = 256, .causal = true, .dev_name = "Apple M3 Max", .arch_name = "applegpu_g15s" },
+        .{ .d = 128, .hq = 16, .hkv = 2, .sq = 6, .sk = 256, .causal = false, .dev_name = "Apple M3 Max", .arch_name = "applegpu_g15s" },
+        .{ .d = 256, .hq = 16, .hkv = 2, .sq = 6, .sk = 256, .causal = true, .dev_name = "Apple M3 Max", .arch_name = "applegpu_g15s" },
+        .{ .d = 256, .hq = 16, .hkv = 2, .sq = 6, .sk = 1024, .causal = true, .dev_name = "Apple M3 Max", .arch_name = "applegpu_g15s" },
+        .{ .d = 256, .hq = 8, .hkv = 2, .sq = 3, .sk = 8192, .causal = true, .dev_name = "Apple Paravirtual device", .arch_name = "" },
+    };
+    for (split_cases, 0..) |tc, ci| {
+        var dev = ctx.dev;
+        dev.info.matrix_accel = .apple_simdgroup;
+        dev.info.name_buf = @splat(0);
+        @memcpy(dev.info.name_buf[0..tc.dev_name.len], tc.dev_name);
+        dev.info.name_len = tc.dev_name.len;
+        dev.info.arch_name_buf = @splat(0);
+        if (tc.arch_name.len > 0) @memcpy(dev.info.arch_name_buf[0..tc.arch_name.len], tc.arch_name);
+        dev.info.arch_name_len = tc.arch_name.len;
+        dev.info.observation.setArchName(tc.arch_name);
+
+        const kern = qs.ops.sdpaMlxBf16Kernel(dev.info, 1, tc.hq, tc.hkv, tc.sq, tc.sk, tc.d, tc.causal, false, false).?;
+        try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).split_steel, std.meta.activeTag(kern));
+        if (tc.arch_name.len == 0) {
+            try std.testing.expectEqual(@as(u32, 48), kern.split_steel.bq);
+            try std.testing.expectEqual(@as(u32, 6), kern.split_steel.wm);
+            try std.testing.expectEqual(@as(u32, 2), kern.split_steel.wn);
+        }
+
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1260_1001 + @as(u64, ci) });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+
+        const q = try case.input("q", .bfloat16, &.{ 1, @intCast(tc.hq), @intCast(tc.sq), @intCast(tc.d) }, .{ .layout = LS.fromContract(C, .q, .metal_split_steel) });
+        const k = try case.input("k", .bfloat16, &.{ 1, @intCast(tc.hkv), @intCast(tc.sk), @intCast(tc.d) }, .{ .layout = LS.fromContract(C, .k, .metal_split_steel) });
+        const v = try case.input("v", .bfloat16, &.{ 1, @intCast(tc.hkv), @intCast(tc.sk), @intCast(tc.d) }, .{ .layout = LS.fromContract(C, .v, .metal_split_steel) });
+        const scr_specs = (try qs.ops.sdpaMlxBf16Scratch(kern, 1, tc.hq, tc.sq, tc.d)).?;
+        const s0 = try case.scratch("s0", scr_specs[0].dtype, scr_specs[0].shape(), .{ .layout = .packed_no_contract });
+        const s1 = try case.scratch("s1", scr_specs[1].dtype, scr_specs[1].shape(), .{ .layout = .packed_no_contract });
+        const s2 = try case.scratch("s2", scr_specs[2].dtype, scr_specs[2].shape(), .{ .layout = .packed_no_contract });
+        const out = try case.output("out", .bfloat16, &.{ 1, @intCast(tc.hq), @intCast(tc.sq), @intCast(tc.d) }, .{ .layout = LS.fromContract(C, .out, .metal_split_steel) });
+        const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(tc.d))));
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.mlx_abi.sdpaMlxBf16(dev, &ctx.pipelines, &enc, kern, q.tensor, k.tensor, v.tensor, .{ s0.tensor, s1.tensor, s2.tensor }, out.tensor, scale, tc.causal, qs.mlx.abi_order);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const ref = try computeSdpaRefBf16(alloc, try q.logical(u16), try k.logical(u16), try v.logical(u16), 1, tc.hq, tc.hkv, tc.sq, tc.sk, tc.d, scale, tc.causal, if (tc.causal) tc.sk - tc.sq else 0, true);
+        defer ref.deinit(alloc);
+        try out.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+}
+
+test "gpu: #1420 bf16 sinks dtype promotion refusal and D=256 backing-rows NaN parity" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const alloc = std.testing.allocator;
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    // 1. Stock MLX fast.cpp:955-961: sinks dtype must promote to output type (bf16 rejects f32/f16, accepts bf16/i32/bool).
+    {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1420_0001 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+        const qd = [_]i32{ 1, 4, 2, 64 };
+        const kd = [_]i32{ 1, 2, 16, 64 };
+        const sd = [_]i32{4};
+        const qa = (try case.mlxInput("qa", .bfloat16, &qd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const ka = (try case.mlxInput("ka", .bfloat16, &kd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const va = (try case.mlxInput("va", .bfloat16, &kd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const sf32 = (try case.mlxInput("sf32", .float32, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const sf16 = (try case.mlxInput("sf16", .float16, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const sbf16 = (try case.mlxInput("sbf16", .bfloat16, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const si32 = (try case.mlxInput("si32", .int32, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        var r_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f32);
+        var r_f16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f16);
+        var r_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_bf16);
+        var r_i32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_i32);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&r_f32, qa, ka, va, 0.125, "causal", none, sf32, false, s) != 0);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&r_f16, qa, ka, va, 0.125, "causal", none, sf16, false, s) != 0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&r_bf16, qa, ka, va, 0.125, "causal", none, sbf16, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_bf16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&r_i32, qa, ka, va, 0.125, "causal", none, si32, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_i32));
+        try case.finish();
+    }
+
+    // 2. Stock MLX scaled_dot_product_attention.cpp:276-299: D=256 causal unmasked NAX widens kL
+    //    when K/V have backing rows (`align_K = true`), matching Stock MLX's exact NaN count
+    //    (131072) when V padding rows [520..544) hold NaN, while contiguous V[520] has 0 NaNs.
+    if (ctx.dev.info.supportsNax()) {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1420_0002 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+        const qd = [_]i32{ 1, 8, 512, 256 };
+        const kfull = [_]i32{ 1, 2, 544, 256 };
+        const q_n: usize = 8 * 512 * 256;
+        const k_n: usize = 2 * 544 * 256;
+        const q_h = try alloc.alloc(u16, q_n);
+        defer alloc.free(q_h);
+        const k_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(k_h);
+        const v_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(v_h);
+        @memset(q_h, sdpa1358Bf16Bits(0.1));
+        @memset(k_h, sdpa1358Bf16Bits(0.1));
+        for (0..k_n) |i| {
+            const t = (i / 256) % 544;
+            v_h[i] = if (t >= 520) 0x7fc0 else sdpa1358Bf16Bits(0.25);
+        }
+        const qa = (try case.mlxInput("qa", .bfloat16, &qd, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = q_h } })).mlx_arr.?;
+        const kf = (try case.mlxInput("kf", .bfloat16, &kfull, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = k_h } })).mlx_arr.?;
+        const vf = (try case.mlxInput("vf", .bfloat16, &kfull, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_h } })).mlx_arr.?;
+        const st = [_]c_int{ 0, 0, 0, 0 };
+        const sp = [_]c_int{ 1, 2, 520, 256 };
+        const sr = [_]c_int{ 1, 1, 1, 1 };
+        var ks = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ks);
+        var vs = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&ks, kf, &st, 4, &sp, 4, &sr, 4, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&vs, vf, &st, 4, &sp, 4, &sr, 4, s));
+
+        var y_sliced = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_sliced);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&y_sliced, qa, ks, vs, 0.0625, "causal", none, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_sliced));
+        const p_sliced = m.mlx_array_data_bfloat16(y_sliced).?[0..q_n];
+        var nans_sliced: usize = 0;
+        for (p_sliced) |bits| {
+            if ((bits & 0x7fff) > 0x7f80) nans_sliced += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 131072), nans_sliced);
+
+        // Control: tightly contiguous K/V (no backing rows) has 0 NaNs.
+        var kc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(kc);
+        var vc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&kc, ks, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&vc, vs, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(kc));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(vc));
+        var y_tight = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_tight);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&y_tight, qa, kc, vc, 0.0625, "causal", none, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_tight));
+        const p_tight = m.mlx_array_data_bfloat16(y_tight).?[0..q_n];
+        var nans_tight: usize = 0;
+        for (p_tight) |bits| {
+            if ((bits & 0x7fff) > 0x7f80) nans_tight += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), nans_tight);
         try case.finish();
     }
 }
