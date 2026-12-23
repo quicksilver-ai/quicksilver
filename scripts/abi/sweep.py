@@ -164,6 +164,8 @@ def run(args):
             except Exception as e:  # a refused call is a result too
                 out.write(f"{line}\terror\t{' '.join(str(e).split())[:200]}\n")
             count += 1
+        # Written only when every case ran; cmp refuses a file without it.
+        out.write(f"#end\t{count}\t{args.only}\n")
     print(f"mlx {mx.__version__}: {count} cases")
 
 
@@ -190,9 +192,14 @@ def compare(stock, ours):
 def cmp(args):
     def read(path):
         with open(path) as f:
-            return [line.rstrip("\n").split("\t") for line in f]
+            rows = [line.rstrip("\n").split("\t") for line in f]
+        if not rows or rows[-1][0] != "#end" or int(rows[-1][1]) != len(rows) - 1:
+            raise SystemExit(f"{path}: the run did not finish")
+        return rows[:-1], rows[-1][2]
 
-    stock, ours = read(args.stock), read(args.ours)
+    (stock, stock_only), (ours, ours_only) = read(args.stock), read(args.ours)
+    if stock_only != ours_only:
+        raise SystemExit(f"the runs used different --only filters: {stock_only!r} and {ours_only!r}")
     wrong, pairs = compare(stock, ours)
     refused = [sum(r[1] == "error" for r in rows) for rows in (stock, ours)]
     print(f"{len(stock)} cases, {len(wrong)} with other bits; refused by stock {refused[0]}, by ours {refused[1]}")
@@ -200,11 +207,20 @@ def cmp(args):
         print(f"  {case}\n    stock: {a}\n    ours:  {b}")
     if len(wrong) > args.limit:
         print(f"  ... {len(wrong) - args.limit} more")
+    both_refused = [(a[0], a[2], b[2]) for a, b in zip(stock, ours) if a[1] == b[1] == "error"]
+    print(f"not compared, refused by both: {len(both_refused)}")
+    for case, a, b in both_refused[: args.limit]:
+        print(f"  {case}\n    stock: {a}\n    ours:  {b}")
+    unnamed = [r[0] for pair in zip(stock, ours) for r in pair if r[1] != "error" and (not r[2] or "?" in r[2])]
+    unnamed = list(dict.fromkeys(unnamed))
+    print(f"kernel names missing: {len(unnamed)}")
+    for case in unnamed[: args.limit]:
+        print(f"  {case}")
     print("kernels, stock -> ours (cases, with other bits)")
     for (a, b), (n, bad) in sorted(pairs.items(), key=lambda x: (-x[1][1], -x[1][0])):
         if a != b:
             print(f"  {n:5} {bad:5}  {a}  ->  {b}")
-    return 1 if wrong or not stock else 0
+    return 1 if wrong or both_refused or unnamed or not stock else 0
 
 
 def main():

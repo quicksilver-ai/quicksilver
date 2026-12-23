@@ -13,11 +13,12 @@ spec.loader.exec_module(sweep)
 
 
 class Sweep(unittest.TestCase):
-    def cmp(self, stock, ours):
+    def cmp(self, stock, ours, ends=None):
         with tempfile.TemporaryDirectory() as d:
             paths = [Path(d, "stock"), Path(d, "ours")]
-            for path, rows in zip(paths, (stock, ours)):
-                path.write_text("".join("\t".join(r) + "\n" for r in rows))
+            ends = ends or [["#end", str(len(rows)), ""] for rows in (stock, ours)]
+            for path, rows, end in zip(paths, (stock, ours), ends):
+                path.write_text("".join("\t".join(r) + "\n" for r in [*rows, end] if r))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = sweep.cmp(SimpleNamespace(stock=paths[0], ours=paths[1], limit=1))
@@ -48,6 +49,30 @@ class Sweep(unittest.TestCase):
         code, out = self.cmp([["a", "x", "k1"]], [["a", "error", "no"]])
         self.assertEqual(code, 1)
         self.assertIn("refused by stock 0, by ours 1", out)
+
+    def test_a_call_that_both_refuse_is_not_compared(self):
+        code, out = self.cmp([["a", "error", "no"], ["b", "x", "k"]], [["a", "error", "other"], ["b", "x", "k"]])
+        self.assertEqual(code, 1)
+        self.assertIn("not compared, refused by both: 1", out)
+        self.assertIn("a\n    stock: no\n    ours:  other", out)
+
+    def test_a_run_that_stopped_early_is_not_a_pass(self):
+        rows = [["a", "x", "k"]]
+        for end in ([], ["#end", "2", ""]):
+            with self.assertRaisesRegex(SystemExit, "did not finish"):
+                self.cmp(rows, rows, [end, end])
+        with self.assertRaisesRegex(SystemExit, "--only"):
+            self.cmp(rows, rows, [["#end", "1", "a"], ["#end", "1", ""]])
+
+    def test_a_call_without_kernel_names_is_not_a_pass(self):
+        for names in (("", ""), ("?", "?"), ("k ?", "k ?"), ("k", "")):
+            code, out = self.cmp(*[[["a", "x", n]] for n in names])
+            self.assertEqual(code, 1, names)
+            self.assertIn("kernel names missing: 1", out)
+
+    def test_names_that_differ_only_by_input_size_are_one_pair(self):
+        out = self.cmp([["a", "x", "k_K8"], ["b", "y", "k_K16"]], [["a", "x", "q"], ["b", "y", "q"]])[1]
+        self.assertIn("2     0  k_K#  ->  q", out)
 
     def test_nothing_or_other_cases_is_not_a_pass(self):
         self.assertEqual(self.cmp([], [])[0], 1)
