@@ -32,15 +32,38 @@ pub const stock_route = @import("stock_route.zig");
 pub const stock_matmul_ext = @import("stock_matmul_ext.zig");
 pub const random_ext = @import("random_ext.zig");
 pub const ops_compositions = @import("ops_compositions.zig");
+pub const linalg = @import("linalg.zig");
 pub const stock_binary = @import("stock_binary.zig");
 
-// Forwarded #1369 exports (implementations in `random_ext.zig` and `ops_compositions.zig`).
+// Forwarded #1369 exports (implementations in `random_ext.zig`, `ops_compositions.zig`, `linalg.zig`).
 pub fn mlx_random_bernoulli(res: *mlx_array, p: mlx_array, shape: ?[*]const c_int, shape_num: usize, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_bernoulli(res, p, shape, shape_num, key, s); }
 pub fn mlx_random_gumbel(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_gumbel(res, shape, shape_num, dtype, key, s); }
 pub fn mlx_random_laplace(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, loc: f32, scale: f32, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_laplace(res, shape, shape_num, dtype, loc, scale, key, s); }
+pub fn mlx_random_multivariate_normal(res: *mlx_array, mean: mlx_array, cov: mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_multivariate_normal(res, mean, cov, shape, shape_num, dtype, key, s); }
 pub fn mlx_random_permutation(res: *mlx_array, x: mlx_array, axis: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_permutation(res, x, axis, key, s); }
 pub fn mlx_random_permutation_arange(res: *mlx_array, x: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_permutation_arange(res, x, key, s); }
 pub fn mlx_random_truncated_normal(res: *mlx_array, lower: mlx_array, upper: mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_truncated_normal(res, lower, upper, shape, shape_num, dtype, key, s); }
+pub fn mlx_linalg_cholesky(res: *mlx_array, a: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_cholesky(res, a, upper, s); }
+pub fn mlx_linalg_cholesky_inv(res: *mlx_array, a: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_cholesky_inv(res, a, upper, s); }
+pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_cross(res, a, b, axis, s); }
+pub fn mlx_linalg_det(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_det(res, a, s); }
+pub fn mlx_linalg_eig(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_eig(res_0, res_1, a, s); }
+pub fn mlx_linalg_eigh(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, UPLO: ?[*:0]const u8, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_eigh(res_0, res_1, a, UPLO, s); }
+pub fn mlx_linalg_eigvals(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_eigvals(res, a, s); }
+pub fn mlx_linalg_eigvalsh(res: *mlx_array, a: mlx_array, UPLO: ?[*:0]const u8, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_eigvalsh(res, a, UPLO, s); }
+pub fn mlx_linalg_inv(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_inv(res, a, s); }
+pub fn mlx_linalg_lu(res: *mlx_vector_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_lu(res, a, s); }
+pub fn mlx_linalg_lu_factor(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_lu_factor(res_0, res_1, a, s); }
+pub fn mlx_linalg_norm(res: *mlx_array, a: mlx_array, ord: f64, axis: ?[*]const c_int, axis_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_norm(res, a, ord, axis, axis_num, keepdims, s); }
+pub fn mlx_linalg_norm_l2(res: *mlx_array, a: mlx_array, axis: ?[*]const c_int, axis_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_norm_l2(res, a, axis, axis_num, keepdims, s); }
+pub fn mlx_linalg_norm_matrix(res: *mlx_array, a: mlx_array, ord: ?[*:0]const u8, axis: ?[*]const c_int, axis_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_norm_matrix(res, a, ord, axis, axis_num, keepdims, s); }
+pub fn mlx_linalg_pinv(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_pinv(res, a, s); }
+pub fn mlx_linalg_qr(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_qr(res_0, res_1, a, s); }
+pub fn mlx_linalg_slogdet(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_slogdet(res_0, res_1, a, s); }
+pub fn mlx_linalg_solve(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_solve(res, a, b, s); }
+pub fn mlx_linalg_solve_triangular(res: *mlx_array, a: mlx_array, b: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_solve_triangular(res, a, b, upper, s); }
+pub fn mlx_linalg_svd(res: *mlx_vector_array, a: mlx_array, compute_uv: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_svd(res, a, compute_uv, s); }
+pub fn mlx_linalg_tri_inv(res: *mlx_array, a: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int { return linalg.mlx_linalg_tri_inv(res, a, upper, s); }
 pub fn mlx_allclose(res: *mlx_array, a: mlx_array, b: mlx_array, rtol: f64, atol: f64, equal_nan: bool, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_allclose(res, a, b, rtol, atol, equal_nan, s); }
 pub fn mlx_bartlett(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_bartlett(res, M, s); }
 pub fn mlx_blackman(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_blackman(res, M, s); }
@@ -3438,7 +3461,11 @@ pub const ArrayBox = struct {
                 std.debug.assert(self.storage == .host_buf or self.storage == .view_of);
             },
             .complex64 => {
-                std.debug.assert(self.storage == .empty);
+                if (self.storage != .empty) {
+                    std.debug.assert(self._tensor_raw.dtype == .uint64);
+                    std.debug.assert(self.mat_state.load(.acquire) == 0);
+                    std.debug.assert(self.storage == .host_buf or self.storage == .view_of);
+                }
             },
             else => unreachable,
         }
@@ -4357,8 +4384,56 @@ fn materializeQuantSlot(group: *LazyQuantGroup, slot: u8) ext.Error!*ArrayBox {
     }
 }
 
-inline fn isCpuStream(s: mlx_stream) bool {
+pub inline fn isCpuStream(s: mlx_stream) bool {
     return s.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_stream_token));
+}
+
+fn allocHostComplex64BoxWithLayout(layout: TensorLayout) ext.Error!*LogicalBox {
+    const box = try allocHostF64BoxWithLayout(layout);
+    box.raw().logical_dtype = .complex64;
+    box.raw().assertDTypeInvariant();
+    return box;
+}
+
+fn allocHostComplex64Box(dims: []const i32) ext.Error!*LogicalBox {
+    const tmp = try ext.Tensor.initContiguous(null, 0, null, dims, .uint64);
+    return allocHostComplex64BoxWithLayout(.{
+        .ndim = tmp.ndim,
+        .shape = tmp.shape,
+        .strides = tmp.strides,
+        .data_size = tmp.elemCount(),
+        .flags = LayoutFlags.forContiguous(dims),
+    });
+}
+
+/// Host helper for CPU linalg outputs returning `complex64` (including col-major last-2-dims eigenvectors).
+pub fn makeHostComplex64Array(dims: []const i32, swap_last_two_strides: bool, raw_bytes: ?[*]const u8) ext.Error!mlx_array {
+    const tmp = try ext.Tensor.initContiguous(null, 0, null, dims, .uint64);
+    var layout = TensorLayout{
+        .ndim = tmp.ndim,
+        .shape = tmp.shape,
+        .strides = tmp.strides,
+        .data_size = tmp.elemCount(),
+        .flags = LayoutFlags.forContiguous(dims),
+    };
+    if (swap_last_two_strides and dims.len >= 2) {
+        std.mem.swap(i64, &layout.strides[dims.len - 1], &layout.strides[dims.len - 2]);
+        if (layout.data_size > 1) {
+            layout.flags.row_contiguous = false;
+            layout.flags.col_contiguous = (dims.len == 2);
+        }
+    }
+    const box = try allocHostComplex64BoxWithLayout(layout);
+    const nb = box.meta().nbytes();
+    if (nb > 0) {
+        const dst = box.hostPtrAfterEnsure().?[0..nb];
+        if (raw_bytes) |src| {
+            @memcpy(dst, src[0..nb]);
+        } else {
+            @memset(dst, 0);
+        }
+    }
+    return arrFromLogical(box);
 }
 
 fn allocHostF64BoxWithLayout(layout: TensorLayout) ext.Error!*LogicalBox {
@@ -4460,6 +4535,26 @@ fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64) void {
         .bfloat16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], ext.types.f32ToBf16(@floatCast(v)), .little),
         .float32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @bitCast(@as(f32, @floatCast(v))), .little),
     }
+}
+
+fn copyHostComplex64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
+    const out = try allocHostComplex64Box(src.meta().shapeSlice());
+    errdefer out.release();
+    const total = src.meta().elemCount();
+    if (total == 0) return out;
+    const src_u64: [*]const u64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
+    const dst_u64: [*]u64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+    if (src.meta().flags.row_contiguous) {
+        @memcpy(dst_u64[0..total], src_u64[0..total]);
+        return out;
+    }
+    const shp = src.meta().shapeSlice();
+    const str = src.meta().stridesSlice();
+    for (0..total) |i| {
+        const off: usize = @intCast(stridedElemOffset(shp, str, i));
+        dst_u64[i] = src_u64[off];
+    }
+    return out;
 }
 
 fn copyHostF64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
@@ -6937,6 +7032,15 @@ pub fn mlx_array_new_data(
             }
             return arrFromLogical(box);
         }
+        if (dtype == .complex64) {
+            const box = allocHostComplex64Box(dims[0..nd]) catch return .{ .ctx = null };
+            const nb = box.meta().nbytes();
+            if (nb > 0) {
+                const src_p: [*]const u8 = @ptrCast(data.?);
+                @memcpy(box.hostPtrAfterEnsure().?[0..nb], src_p[0..nb]);
+            }
+            return arrFromLogical(box);
+        }
         const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
         box.* = .{
             ._tensor_raw = .{
@@ -8933,6 +9037,7 @@ fn ensureContiguousBox(src: *ArrayBox) ext.Error!*ArrayBox {
 
 fn copyLogicalContiguous(src: *LogicalBox) ext.Error!*LogicalBox {
     if (src.meta().dtype == .float64) return copyHostF64Contiguous(src);
+    if (src.meta().dtype == .complex64) return copyHostComplex64Contiguous(src);
     const dev = src.asDevice("copy") orelse return ext.Error.InvalidDType;
     return (try copyBoxContiguous(dev)).toLogical();
 }
@@ -9689,7 +9794,7 @@ fn boxBufferBytes(box: *const LogicalBox) usize {
 pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_contiguous", a) orelse return -1;
     if (src.isEmpty()) return -1;
-    if (src.meta().dtype == .complex64) return failErr("[contiguous] complex64 is not supported");
+    if (src.meta().dtype == .complex64 and !isCpuStream(s)) return failErr("[contiguous] complex64 is not supported on the GPU");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[contiguous] float64 is not supported on the GPU");
     const extra_bytes: usize = 16384;
     const in_buf_len = boxBufferBytes(src);
