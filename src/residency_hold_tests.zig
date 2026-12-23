@@ -6068,12 +6068,57 @@ test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph surviv
         qs.mlx.shutdown();
         th.join();
         // Either Thread B observed `shutting_down` inside `open_cv` (UnsupportedOperation) or
-        // raced `acquireOrInit` after teardown. Under no circumstance may it deadlock.
+        // raced `acquireOrInit` after teardown (which legitimately re-initializes the global
+        // runtime on Metal hosts). Tear down any recreated global runtime before Part 3.
         if (w.err_got) |e| {
             try std.testing.expect(e == Error.UnsupportedOperation or e == Error.BackendUnavailable or e == Error.NoMetalDevice);
         }
         ds.deinit();
+        qs.mlx.shutdown();
         try std.testing.expect(qs.mlx.currentSession() == null);
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+    }
+
+    // 2b. Deterministic losing-order regression: main completes shutdown() before Thread B
+    //     calls NativeDirectSession.begin(), so on Metal hosts Thread B lazily creates a fresh
+    //     global runtime via acquireOrInit(). Post-join shutdown() must leave g_rt_owner.rt == null
+    //     so Part 3's installGlobalHeadlessRuntimeForTest never hits the non-null assert.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+
+        const LosingWaiter = struct {
+            ready: std.atomic.Value(bool) = .init(false),
+            go: std.atomic.Value(bool) = .init(false),
+            err_got: ?Error = null,
+            fn run(self: *@This()) void {
+                self.ready.store(true, .release);
+                while (!self.go.load(.acquire)) std.Thread.yield() catch {};
+                var ds2 = qs.mlx.NativeDirectSession.init();
+                defer ds2.deinit();
+                ds2.begin(null) catch |e| {
+                    self.err_got = e;
+                    return;
+                };
+                _ = ds2.commitAsync() catch {};
+            }
+        };
+        var lw: LosingWaiter = .{};
+        var th = try std.Thread.spawn(.{}, LosingWaiter.run, .{&lw});
+        while (!lw.ready.load(.acquire)) std.Thread.yield() catch {};
+
+        qs.mlx.shutdown();
+        lw.go.store(true, .release);
+        th.join();
+        if (lw.err_got) |e| {
+            try std.testing.expect(e == Error.BackendUnavailable or e == Error.NoMetalDevice);
+        }
+        ds.deinit();
+        qs.mlx.shutdown();
+        try std.testing.expect(qs.mlx.currentSession() == null);
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
     }
 
     // 3. T3: NativeGraph open capture across shutdown -> finalizeCapture pops tls_session,
