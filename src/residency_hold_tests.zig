@@ -6880,3 +6880,182 @@ test "residency #1317 D7: waitForEpoch on saved runtime-1 tokens returns at once
     try runBounded500ms(Op.waitOne, .{ep_arr});
     try runBounded500ms(Op.waitOne, .{ep_ds});
 }
+
+fn runTimedCond500ms(comptime func: anytype, args: anytype) !void {
+    const State = struct {
+        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+        cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+        done: bool = false,
+        ok: bool = false,
+        args: @TypeOf(args),
+        fn entry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const res = @call(.auto, func, self.args);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.ok = res;
+            self.done = true;
+            _ = std.c.pthread_cond_signal(&self.cv);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return null;
+        }
+    };
+    var st: State = .{ .args = args };
+    var th: std.c.pthread_t = undefined;
+    if (pthread_create(&th, null, State.entry, &st) != 0) return error.OutOfMemory;
+
+    var deadline: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &deadline) != 0) return error.TestUnexpectedResult;
+    deadline.nsec += 500 * 1_000_000;
+    if (deadline.nsec >= 1_000_000_000) {
+        deadline.sec += 1;
+        deadline.nsec -= 1_000_000_000;
+    }
+
+    _ = std.c.pthread_mutex_lock(&st.mu);
+    while (!st.done) {
+        const rc = std.c.pthread_cond_timedwait(&st.cv, &st.mu, &deadline);
+        if (rc == .TIMEDOUT) break;
+    }
+    const finished = st.done;
+    const ok = st.ok;
+    _ = std.c.pthread_mutex_unlock(&st.mu);
+
+    if (!finished) {
+        qs.mlx.shutdown();
+        _ = pthread_join(th, null);
+        return error.TestTimedOut;
+    }
+    _ = pthread_join(th, null);
+    if (!ok) return error.TestUnexpectedResult;
+}
+
+test "runtime lifetime #777: NativeGraph.bindDynamic fails closed after shutdown and runtime swap (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const Op = struct {
+        fn run() bool {
+            const sa = qs.mlx.slice_a_test;
+            const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+            const shape = [_]c_int{4};
+
+            // (a) Open capture across shutdown() -> bindDynamic fails closed with UnsupportedOperation.
+            {
+                _ = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+                const tmpl = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+                if (tmpl.ctx == null) return false;
+                defer _ = qs.mlx.mlx_array_free(tmpl);
+
+                var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+                defer ng.deinit();
+                ng.beginCapture(64 * 1024, 16 * 1024) catch return false;
+
+                qs.mlx.shutdown();
+
+                const r = ng.bindDynamic(tmpl);
+                if (r) |proxy| {
+                    _ = qs.mlx.mlx_array_free(proxy);
+                    return false;
+                } else |err| {
+                    if (err != Error.UnsupportedOperation) return false;
+                }
+                if (ng.in_count != 0) return false;
+                ng.abortCapture();
+                if (qs.mlx.currentSession() != null) return false;
+            }
+
+            // (b) Open capture across shutdown() + new Runtime install (initBackend swap) ->
+            //     bindDynamic fails closed on rt_id mismatch with UnsupportedOperation.
+            {
+                const rt1 = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+                const rt1_id = rt1.ctx.id;
+
+                var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+                defer ng.deinit();
+                ng.beginCapture(64 * 1024, 16 * 1024) catch return false;
+
+                qs.mlx.shutdown();
+                const rt2 = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+                if (rt2.ctx.id == rt1_id) return false;
+
+                var a2 = rt2.ctx.createArena(4096) catch return false;
+                defer a2.deinit();
+                const t2 = a2.allocTensor(&.{4}, .float32) catch return false;
+                const tmpl2 = qs.mlx.wrapBorrowedTensor(t2) catch return false;
+                defer _ = qs.mlx.mlx_array_free(tmpl2);
+
+                const r = ng.bindDynamic(tmpl2);
+                if (r) |proxy| {
+                    _ = qs.mlx.mlx_array_free(proxy);
+                    return false;
+                } else |err| {
+                    if (err != Error.UnsupportedOperation) return false;
+                }
+                if (ng.in_count != 0) return false;
+                ng.abortCapture();
+                if (qs.mlx.currentSession() != null) return false;
+                qs.mlx.shutdown();
+            }
+            return true;
+        }
+    };
+    try runTimedCond500ms(Op.run, .{});
+}
+
+test "runtime lifetime #777: RuntimeOwner.shutdown from managed_payload dtor returns cleanly without Debug assert (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const Op = struct {
+        fn run() bool {
+            const sa = qs.mlx.slice_a_test;
+            _ = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+
+            // (a) managed_payload dtor invokes qs.mlx.shutdown() inside invokeManagedDtor (tls_no_runtime_block > 0):
+            //     must return cleanly with zero Debug assert and zero deadlock, leaving Runtime alive for outer teardown.
+            var backing: [16]f32 = @splat(2.0);
+            const DtorState = struct {
+                called: std.atomic.Value(u32) = .init(0),
+                fn runDtor(raw: ?*anyopaque) callconv(.c) void {
+                    const st: *@This() = @ptrCast(@alignCast(raw.?));
+                    qs.mlx.shutdown();
+                    _ = qs.mlx.mlx_clear_cache();
+                    _ = st.called.fetchAdd(1, .acq_rel);
+                }
+            };
+            var ds: DtorState = .{};
+            const shape = [_]c_int{16};
+            const arr = qs.mlx.qsArrayFromHostMmap(&backing, &shape, 1, .float32, @ptrCast(&ds), DtorState.runDtor);
+            if (arr.ctx == null) return false;
+
+            _ = qs.mlx.mlx_array_free(arr);
+            if (ds.called.load(.acquire) != 1) return false;
+            // Re-entrant shutdown from dtor was a clean no-op, so Runtime is still live until outer shutdown.
+            if (qs.mlx.acquireRuntimeLeaseNoWaitForTest()) |l| {
+                l.release();
+            } else return false;
+
+            // (b) Same-thread qs.mlx.shutdown() while holding an active RuntimeLease (tls_rt_lease_depth > 0):
+            //     must also return cleanly without Debug assert or deadlock.
+            {
+                const lease = qs.mlx.acquireRuntimeLeaseNoWaitForTest() orelse return false;
+                defer lease.release();
+                qs.mlx.shutdown();
+            }
+            // Still live until outer shutdown outside any lease/no-block section.
+            if (qs.mlx.acquireRuntimeLeaseNoWaitForTest()) |l| {
+                l.release();
+            } else return false;
+
+            qs.mlx.shutdown();
+            return qs.mlx.acquireRuntimeLeaseNoWaitForTest() == null;
+        }
+    };
+    try runTimedCond500ms(Op.run, .{});
+}

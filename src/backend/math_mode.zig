@@ -414,6 +414,16 @@ pub inline fn resolveMode(
     };
 }
 
+/// Single-owner resolver for units that compile in their declared `primary` mode under
+/// `MathCaller.native` (both `.fast_lossless` and `.mlx`, `#520` D5 / MM-2b) and in
+/// `.mlx_stock` under `MathCaller.mlx_abi` (`#562` D1 / `#919`).
+pub inline fn resolvePrimaryMode(
+    caller: MathCaller,
+    primary: MathMode,
+) MathMode {
+    return resolveMode(caller, .fast_lossless, primary, primary);
+}
+
 /// Single-owner order-to-mode resolver for sites whose `.fast_lossless` native mode follows
 /// `fromOrder(.fast_lossless)` while `.mlx` native mode uses an explicit per-unit mode
 /// (e.g. `metal_units.primaryMode(...)`). Under `MathCaller.mlx_abi`, always `.mlx_stock` (`#520` MM-2a).
@@ -616,6 +626,8 @@ test "math_mode T1: fromOrder, resolveMode, groupMathMode, and pipelineMathMode"
     try std.testing.expectEqual(MathMode.mlx_stock, resolveFromOrder(.mlx_abi, .fast_lossless));
     try std.testing.expectEqual(MathMode.mlx_stock, resolveFromOrder(.mlx_abi, .mlx));
     for ([_]MathMode{ .precise, .mlx_safe }) |mlx_m| {
+        try std.testing.expectEqual(mlx_m, resolvePrimaryMode(.native, mlx_m));
+        try std.testing.expectEqual(MathMode.mlx_stock, resolvePrimaryMode(.mlx_abi, mlx_m));
         try std.testing.expectEqual(fromOrder(.fast_lossless), resolveOrderMode(.native, .fast_lossless, mlx_m));
         try std.testing.expectEqual(mlx_m, resolveOrderMode(.native, .mlx, mlx_m));
         try std.testing.expectEqual(MathMode.mlx_stock, resolveOrderMode(.mlx_abi, .fast_lossless, mlx_m));
