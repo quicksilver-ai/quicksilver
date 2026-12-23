@@ -67,7 +67,6 @@ entrypoints:
 
 scripts:
   backends: zig build backends -Doptimize=ReleaseFast
-  build: zig build lib -Doptimize=ReleaseFast
   gpu-test: zig build gpu-test
   qpk: zig build qpk -Doptimize=ReleaseFast
   qquant: zig build qquant -Doptimize=ReleaseFast

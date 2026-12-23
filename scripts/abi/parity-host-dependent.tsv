@@ -17,5 +17,6 @@ gpu_test	gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first:
 gpu_test	gpu_tests.matmul.test.gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP	M5	#667
 gpu_test	gpu_tests.owners.test.gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast	M5	#922
 gpu_test	gpu_tests.sdpa.test.gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact vs Stock MLX 0.33.0	M5	#1358
+gpu_test	gpu_tests.sdpa.test.gpu: #1345 gpt-oss 20B D=64 64x8 prefill sinks/window + L1 masked NAX SDPA bit-exact vs Stock MLX 0.33.0	M5	#1345
 gpu_test	gpu_tests.sdpa.test.gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0	M5	#1395
 gpu_test	gpu_tests.sdpa.test.gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.33.0	M5	#1369

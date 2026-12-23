@@ -15,6 +15,15 @@ const stock_binary = @import("stock_binary.zig");
 pub const UnaryOp = enum {
     Abs, ArcCos, ArcCosh, ArcSin, ArcSinh, ArcTan, ArcTanh, BitwiseInvert, Ceil, Cos, Cosh, Erf, ErfInv, Exp, Expm1,
     Floor, Log, Log10, Log1p, Log2, LogicalNot, Negative, Round, Rsqrt, Sigmoid, Sign, Sin, Sinh, Sqrt, Square, Tan, Tanh,
+    // Chains of `mlx_compile` fused into one kernel (`qs_mlx_compiled_act.metal`, #1351), run by the same rules.
+    FusedSilu, FusedGelu, FusedGeluApprox, FusedGeluApproxPlain, FusedGeluFastApprox,
+
+    pub fn isFusedCompiled(op: UnaryOp) bool {
+        return switch (op) {
+            .FusedSilu, .FusedGelu, .FusedGeluApprox, .FusedGeluApproxPlain, .FusedGeluFastApprox => true,
+            else => false,
+        };
+    }
 
     /// The dtypes stock instantiates (`mlx/backend/metal/kernels/unary.metal:49-109`).
     pub fn supports(op: UnaryOp, dt: ext.DType) bool {
@@ -240,9 +249,9 @@ fn dispatch(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: ext.Tens
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(.kg_ops_mlx_all_unary).source,
+        metal_units.get(if (plan.op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_unary).source,
         plan.fnNameZ(),
-        .mlx_stock,
+        if (plan.op.isFusedCompiled()) .mlx_safe else .mlx_stock,
         &.none,
     );
     try enc.bindPipeline(ticket, pso);
