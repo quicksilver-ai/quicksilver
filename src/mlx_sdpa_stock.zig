@@ -220,7 +220,11 @@ pub fn planStockSdpaF16F32(
                 .dsplit = dsplit,
             } };
         },
-        .full_steel, .full_nax_pad96 => blk_fs: {
+        .full_nax_pad96 => blk_pad96: {
+            ops.recordSdpaStockUnavailable(.full_nax_pad96);
+            break :blk_pad96 .unfused;
+        },
+        .full_steel => blk_fs: {
             const bk: u32 = if (shape.D == 256 and shape.dtype != .float32 and arch_size == 'd')
                 32
             else if (shape.D < 128)

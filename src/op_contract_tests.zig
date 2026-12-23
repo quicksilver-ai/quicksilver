@@ -3513,30 +3513,7 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
             try expectDispatchedInRoute(@TypeOf(qs.ops.rope_dynamic_contract), &qs.ops.rope_dynamic_contract, rc.r, CountingMock.dispatchedPipelines());
         }
 
-        // reduceAxis: all 8 routes
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .sum, .mlx);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_small_bf16, CountingMock.dispatchedPipelines());
-
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 32, 5 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 5 }, .bfloat16), 1, .sum, .mlx);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_col_bf16, CountingMock.dispatchedPipelines());
-
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 65 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .mean, .mlx);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_bf16, CountingMock.dispatchedPipelines());
-
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 13, 5 }, .float32), makeBufTensor(0x20000, 0, &.{ 2, 5 }, .float32), 1, .sum, .mlx);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_small_f32, CountingMock.dispatchedPipelines());
-
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 32, 5 }, .float32), makeBufTensor(0x20000, 0, &.{ 2, 5 }, .float32), 1, .mean, .mlx);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_col_f32, CountingMock.dispatchedPipelines());
-
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 65 }, .float32), makeBufTensor(0x20000, 0, &.{2}, .float32), 1, .mean, .mlx);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
+        // reduceAxis: native routes (.small, .tree; mlx_* reductions run stock_reduce)
         CountingMock.resetCounts();
         try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .max, .fast_lossless);
         try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .small, CountingMock.dispatchedPipelines());
@@ -3607,8 +3584,6 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
     {
         const p = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 1, .inner = 5, .all_reduce = false }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.identity_r1, p.kind);
-        try std.testing.expectEqual(qs.ops.ReduceAxisRoute.mlx_small_bf16, p.route(true));
-        try std.testing.expectEqual(qs.ops.ReduceAxisRoute.mlx_small_f32, p.route(false));
     }
 
     // Column reductions (inner > 1): col_small (R < 32), col_looped (32 <= R <= 256 or large out),
@@ -3734,12 +3709,6 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 32), a5000.tg_x);
         try std.testing.expectEqual(@as(u32, 32), a5000.tg2);
         try std.testing.expectEqual(@as(u32, 128), a5000.scratchElems(a5000_dims));
-        const p2_5000 = a5000.pass2Params(5000, .mean);
-        try std.testing.expectEqual(@as(u32, 7), p2_5000.plan_kind);
-        try std.testing.expectEqual(@as(u32, 128), p2_5000.reduce_len);
-        try std.testing.expectEqual(@as(u32, 5000), p2_5000.chunk_len);
-        try std.testing.expectEqual(@as(u32, 1), p2_5000.blocks);
-        try std.testing.expectEqual(@as(u32, 0), p2_5000.extra);
 
         const a_big_dims: qs.ops.ReduceAxisDims = .{ .outer = 1, .reduce_len = 16_777_217, .inner = 1, .all_reduce = true };
         const a_big_f32 = qs.ops.stockMlxReducePlan(a_big_dims, 4);
@@ -3748,12 +3717,9 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg_x);
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg2);
         try std.testing.expectEqual(@as(u32, 4096), a_big_f32.scratchElems(a_big_dims));
-        const p2_big = a_big_f32.pass2Params(16_777_217, .sum);
-        try std.testing.expectEqual(@as(u32, 4096), p2_big.reduce_len);
-        try std.testing.expectEqual(@as(u32, 16_777_217), p2_big.chunk_len);
     }
 
-    // Contract + multi-TG 2-pass dispatch checks for all_2pass, col_2pass, bool all/any, and argmax.
+    // Contract + multi-TG 2-pass dispatch checks for argmax (mlx_* reductions use verbatim stock_reduce).
     {
         const vt = CountingMock.makeVTable(.metal);
         const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
@@ -3764,60 +3730,6 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         defer cb.release();
         var enc = try cb.beginCompute();
         defer enc.end();
-
-        const src_5000 = makeBufTensor(0x10000, 0, &.{5000}, .float32);
-        const dst_1 = makeBufTensor(0x20000, 0, &.{1}, .float32);
-        const sc_ok = makeBufTensor(0x30000, 0, &.{128}, .float32);
-        const sc_short = makeBufTensor(0x30000, 0, &.{127}, .float32);
-        const sc_bad_dt = makeBufTensor(0x30000, 0, &.{128}, .bfloat16);
-        const sc_alias = makeBufTensor(0x20000, 0, &.{128}, .float32);
-
-        try std.testing.expectEqual(@as(u32, 128), try qs.ops.reduceAxisScratchElems(dev, src_5000, dst_1, 0, .sum, .mlx));
-        try std.testing.expectEqual(@as(u32, 0), try qs.ops.reduceAxisScratchElems(dev, makeBufTensor(0x10000, 0, &.{4096}, .float32), dst_1, 0, .sum, .mlx));
-        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, makeBufTensor(0x10000, 0, &.{16_777_217}, .float32), dst_1, 0, .sum, .mlx));
-
-        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, src_5000, dst_1, 0, .sum, .mlx));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_short, .mlx));
-        try std.testing.expectError(Error.InvalidDType, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_bad_dt, .mlx));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_alias, .mlx));
-
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .mean, sc_ok, .mlx);
-        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
-
-        // col_2pass BN=32 multi-TG scratch contract + 2-pass dispatch.
-        const col_src = makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .float32);
-        const col_dst = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .float32);
-        const col_sc_ok = makeBufTensor(0x30000, 0, &.{4096}, .float32);
-        const col_sc_short = makeBufTensor(0x30000, 0, &.{4095}, .float32);
-        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, col_src, col_dst, 1, .sum, .mlx));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, col_src, col_dst, 1, .sum, .mlx));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, col_src, col_dst, 1, .sum, col_sc_short, .mlx));
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, col_src, col_dst, 1, .mean, col_sc_ok, .mlx);
-        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_col_f32, CountingMock.dispatchedPipelines());
-
-        // bool all/any routes under stockMlxReducePlan (all_2pass, col_2pass, col_looped).
-        const b_src = makeBufTensor(0x10000, 0, &.{5000}, .bool_);
-        const b_dst = makeBufTensor(0x20000, 0, &.{1}, .bool_);
-        const b_sc = makeBufTensor(0x30000, 0, &.{128}, .bool_);
-        try std.testing.expectEqual(@as(u32, 128), try qs.ops.reduceAxisScratchElems(dev, b_src, b_dst, 0, .all, .mlx));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, b_src, b_dst, 0, .all, .mlx));
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, b_src, b_dst, 0, .any, b_sc, .mlx);
-        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .bool_row, CountingMock.dispatchedPipelines());
-
-        const bc_src = makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .bool_);
-        const bc_dst = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .bool_);
-        const bc_sc = makeBufTensor(0x30000, 0, &.{4096}, .bool_);
-        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, bc_src, bc_dst, 1, .all, .mlx));
-        CountingMock.resetCounts();
-        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, bc_src, bc_dst, 1, .all, bc_sc, .mlx);
-        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .bool_col, CountingMock.dispatchedPipelines());
 
         // argmaxAxis / argminAxis: single-pass strided Stock MLX arg_reduce.metal across all 12 dtypes (zero scratch).
         const am_big = makeBufTensor(0x10000, 0, &.{ 1, 248320 }, .bfloat16);
@@ -3841,15 +3753,6 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqualStrings("argmin_float16", CountingMock.dispatchedPipelines()[0]);
         // Alias refusal still enforced
         try std.testing.expectError(Error.InvalidShape, qs.ops.argmaxAxis(dev, &cache, &enc, makeBufTensor(0x20000, 0, &.{ 2, 5 }, .float32), makeBufTensor(0x20000, 0, &.{2}, .uint32), 1));
-
-        // reduceRowLooped3d: [33, 7, 300] f32 and [8, 16, 128] bf16 ({0, 2} non-contiguous row sum).
-        const nr_f32 = makeBufTensor(0x10000, 0, &.{ 33, 7, 300 }, .float32);
-        const nr_f32_dst = makeBufTensor(0x20000, 0, &.{7}, .float32);
-        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceRowLooped3d(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 8, 16, 64 }, .float32), makeBufTensor(0x20000, 0, &.{16}, .float32)));
-        CountingMock.resetCounts();
-        try qs.ops.reduceRowLooped3d(dev, &cache, &enc, nr_f32, nr_f32_dst);
-        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
-        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_row_looped_3d_contract), &qs.ops.reduce_row_looped_3d_contract, .f32, CountingMock.dispatchedPipelines());
     }
 
     // logsumexpLastDim contract + block (<= 4096) vs looped (> 4096) dispatch check across f32/bf16/f16.
@@ -3934,17 +3837,11 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
             try qs.ops.rmsNorm(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16), makeBufTensor(0x40000, 0, &.{8192}, .bfloat16), makeBufTensor(0x80000, 0, &.{ 2, 8192 }, .bfloat16), 1e-5, .mlx);
             try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
 
-            // 5. Reduction plans (all_2pass, row_chunk, argmax 1-pass) clamp cleanly to 512;
-            //    fixed BM=32xBN=32 col_2pass and fixed-BN=32 SDPA fail closed with ThreadgroupSizeExceeded.
+            // 5. Argmax 1-pass / 2-pass clamp cleanly to 512; fixed-BN=32 SDPA fails closed with ThreadgroupSizeExceeded.
             {
-                try qs.ops.reduceAxis(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .float32), makeBufTensor(0x20000, 0, &.{2}, .float32), 1, .sum, .mlx);
-                try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
                 const p512_big = qs.ops.stockMlxReducePlanWithLimit(.{ .outer = 1, .reduce_len = 32_000_000, .inner = 1, .all_reduce = true }, 4, 512);
                 try std.testing.expectEqual(@as(u32, 512), p512_big.tg_x);
                 try std.testing.expectEqual(@as(u32, 512), p512_big.tg2);
-                const p512_p2 = p512_big.pass2Params(32_000_000, .sum);
-                try std.testing.expectEqual(@as(u32, 2), p512_p2.blocks);
-                try std.testing.expectEqual(@as(u32, 0), p512_p2.extra);
                 try qs.ops.argmaxAxis(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .uint32), 1);
                 try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
                 try qs.ops.argmaxAxis(
@@ -3956,17 +3853,6 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
                     1,
                 );
                 try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
-                try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.reduceAxisWithScratch(
-                    dev,
-                    &cache_512,
-                    &enc,
-                    makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .float32),
-                    makeBufTensor(0x20000, 0, &.{ 2, 64 }, .float32),
-                    1,
-                    .sum,
-                    makeBufTensor(0x30000, 0, &.{4096}, .float32),
-                    .mlx,
-                ));
 
                 const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
                 const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
@@ -4218,6 +4104,34 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try std.testing.expectError(Error.UnsupportedDType, qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .full_nax_stock, q, k, v, no_scratch, o, m_f32, .{ 0, 0, 64 }, 0.0625, false, .mlx));
     try std.testing.expectError(Error.UnsupportedOperation, qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, m_bool, .{ 0, 0, 64 }, 0.0625, false, .mlx));
     try std.testing.expectError(Error.UnsupportedOperation, qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .vector, q, k, v, no_scratch, o, m_bool, .{ 0, 0, 64 }, 0.0625, false, .mlx));
+
+    // Stock NAX D=512 (#1395): dispatches steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_mask{bfloat16,bool},
+    // refuses .blocked_d512 with UnsupportedOperation, and refuses D=512 on D<=256 routes with InvalidShape.
+    const q512 = makeBufTensor(0x10000, 0, &.{ 1, 32, 64, 512 }, .bfloat16);
+    const k512 = makeBufTensor(0x20000, 0, &.{ 1, 4, 64, 512 }, .bfloat16);
+    const v512 = makeBufTensor(0x30000, 0, &.{ 1, 4, 64, 512 }, .bfloat16);
+    const o512 = makeBufTensor(0x40000, 0, &.{ 1, 32, 64, 512 }, .bfloat16);
+    const m512_bool = makeBufTensor(0x50000, 0, &.{ 1, 1, 64, 64 }, .bool_);
+    const m512_bf16 = makeBufTensor(0x60000, 0, &.{ 1, 1, 64, 64 }, .bfloat16);
+    try std.testing.expect(!qs.mlx_nax_sdpa.supportsFullNax(512));
+    try std.testing.expect(qs.mlx_nax_sdpa.supportsFullNaxMlx(512));
+    CountingMock.resetCounts();
+    try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax_stock, q512, k512, v512, no_scratch, o512, 0.044194174, true, .mlx);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbfloat16", CountingMock.last_bound_name);
+    try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.sdpa_mlx_bf16_contract.kernels.get(.metal_full_nax_stock));
+    CountingMock.resetCounts();
+    try qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .full_nax_stock, q512, k512, v512, no_scratch, o512, m512_bool, .{ 0, 0, 64 }, 0.044194174, false, .mlx);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbool", CountingMock.last_bound_name);
+    CountingMock.resetCounts();
+    try qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .full_nax_stock, q512, k512, v512, no_scratch, o512, m512_bf16, .{ 0, 0, 64 }, 0.044194174, false, .mlx);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbfloat16", CountingMock.last_bound_name);
+    try std.testing.expectError(Error.UnsupportedOperation, qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .blocked_d512, q512, k512, v512, no_scratch, o512, 0.044194174, true, .mlx));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q512, k512, v512, no_scratch, o512, 0.044194174, true, .mlx));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .vector, q512, k512, v512, no_scratch, o512, 0.044194174, true, .mlx));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .generic, q512, k512, v512, no_scratch, o512, 0.044194174, true, .mlx));
 }
 
 test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, use_fallback, and unavailable kernel mapping" {
@@ -4403,12 +4317,69 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), map_non_nax_steel.unavailable.fallback);
     try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_steel));
 
-    // NAX D=512 SQ=1024 SK=1024 B=1 HQ=32 HKV=4: MLX chooses .full_nax -> .unavailable(.full_nax, .generic), counted.
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 32, 4, 1024, 1024, 512, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .blocked_d512), qs.ops.sdpaMlxBf16Kernel(m3_max, 1, 8, 2, 2048, 2048, 512, true, false, false));
+    // NAX D=512 SQ=1024 SK=1024 B=1 HQ=32 HKV=4: MLX chooses .full_nax -> now .available(.full_nax_stock) on #1395.
     const map_d512_nax = qs.ops.sdpaMlxBf16Map(m5_max, 1, 32, 4, 1024, 1024, 512, true, false, false).?;
-    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_d512_nax));
-    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_d512_nax.unavailable.mlx_choice);
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), map_d512_nax.unavailable.fallback);
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_d512_nax));
+    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax_stock, map_d512_nax.available);
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_nax));
+    // Non-NAX D=512 causal SQ=2048 SK=2048: MLX chooses .full_blocked_d512 -> now .available(.blocked_d512) on #1395.
+    const map_d512_blocked = qs.ops.sdpaMlxBf16Map(m3_max, 1, 8, 2, 2048, 2048, 512, true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_d512_blocked));
+    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.blocked_d512, map_d512_blocked.available);
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_blocked_d512));
+    // D=512 decode with GQA=8 (SK=1024): MLX chooses .vector/.vector_2pass -> .unavailable(..., .unfused) so D>256 never enters D<=256 vector kernels.
+    const map_d512_vec = qs.ops.sdpaMlxBf16Map(m5_max, 1, 16, 2, 1, 1024, 512, false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_d512_vec));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_d512_vec.unavailable.fallback);
+
+    // Single dtype-aware map (`sdpaMlxMap`) counts unavailable f16/f32 choices too (#1395):
+    // - NAX f16 D=512 causal (1x32x1024x512): MLX chooses .full_nax -> .unavailable(.full_nax, .unfused), counted.
+    // - NAX f16/f32 D=512 decode (1x16x1x512, SK=1024): MLX chooses .vector_2pass -> .unavailable(.vector_2pass, .unfused), counted.
+    // - Non-NAX f16 D=512 causal (1x8x2048x512): MLX chooses .full_blocked_d512 -> .available(.blocked_d512), uncounted.
+    qs.ops.resetSdpaStockUnavailableCounts();
+    const map_f16_nax512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 32, 4, 1024, 1024, 512, 512, .float16), true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f16_nax512));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_f16_nax512.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_f16_nax512.unavailable.fallback);
     try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax));
+
+    const map_f16_vec512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 16, 2, 1, 1024, 512, 512, .float16), false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f16_vec512));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, map_f16_vec512.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_f16_vec512.unavailable.fallback);
+    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
+
+    const map_f32_vec512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 16, 2, 1, 1024, 512, 512, .float32), false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f32_vec512));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, map_f32_vec512.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(u64, 2), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
+
+    const map_f16_blk512 = qs.ops.sdpaMlxMap(m3_max, mk(1, 8, 2, 2048, 2048, 512, 512, .float16), true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_f16_blk512));
+    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.blocked_d512, map_f16_blk512.available);
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_blocked_d512));
+
+    // Direct `steel_matmul` caller (`allow_m1 = true`) accepts M=1 trailing blocked_d512 tiles,
+    // while default `routeMatmul` (`allow_m1 = false`) keeps refusing M <= 1 (#1395).
+    const m1_call: qs.mlx.stock_route.MatmulCall = .{
+        .dtype = .bfloat16,
+        .m = 1,
+        .n = 1025,
+        .k = 512,
+        .ldb = 512,
+        .batch_size_out = 2,
+        .batch_ndim = 1,
+        .transpose_a = false,
+        .transpose_b = true,
+        .supports_nax = false,
+        .arch_size = 's',
+    };
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx.stock_route.MatmulRoute).invalid, std.meta.activeTag(qs.mlx.stock_route.routeMatmul(m1_call)));
+    var m1_direct = m1_call;
+    m1_direct.allow_m1 = true;
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx.stock_route.MatmulRoute).fused, std.meta.activeTag(qs.mlx.stock_route.routeMatmul(m1_direct)));
 }
 
 test "op_contract mlx_sdpa_stock (#1345 PR 2): f16/f32 vector, 2pass, split (NAX+Steel), full (NAX+Steel) dispatch and contracts" {

@@ -123,6 +123,9 @@ pub const UnitId = enum {
     kg_ops_steel_attn_f32,
     kg_ops_steel_attn_nax_f16,
     kg_ops_steel_attn_nax_f32,
+    kg_elem_mlx_reduce_sum_prod,
+    kg_elem_mlx_reduce_minmax,
+    kg_elem_mlx_reduce_bool,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -808,6 +811,27 @@ pub const static_units = [_]Unit{
         .source = kg_ops_steel_msl.qs_mlx_steel_attn_nax_f32,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_elem_mlx_reduce_sum_prod,
+        .name = "qs_mlx_reduce_sum_prod.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_reduce_sum_prod,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_reduce_minmax,
+        .name = "qs_mlx_reduce_minmax.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_reduce_minmax,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_reduce_bool,
+        .name = "qs_mlx_reduce_bool.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_reduce_bool,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
     },
 };
 

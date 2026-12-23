@@ -230,11 +230,6 @@ pub fn stockSdpa2PassBlocks(
     }
 }
 
-/// Non-windowed convenience wrapper over `stockSdpa2PassBlocks`.
-pub fn mlxSdpa2PassBlocks(info: device.DeviceInfo, gqa_factor: u32, sq: u32, sk: u32) u32 {
-    return stockSdpa2PassBlocks(stockArchChar(info), gqa_factor, sq, sk, -1, false);
-}
-
 /// Returns true for head dimensions implemented by the exact MLX NAX split kernels.
 pub fn supportsSplitNax(D: u32) bool {
     return D == 64 or D == 128 or D == 256;
@@ -246,9 +241,9 @@ pub fn supportsFullNax(D: u32) bool {
 }
 
 /// Returns true for head dimensions implemented by the Stock MLX 0.33.0 BF16 NAX full kernels
-/// (`64, 96, 128, 256`, matching `scaled_dot_product_attention.cpp`). Scoped to the `mlx_*` owner.
+/// (`64, 96, 128, 256, 512`, matching `scaled_dot_product_attention.cpp`). Scoped to the `mlx_*` owner.
 pub fn supportsFullNaxMlx(D: u32) bool {
-    return D == 64 or D == 96 or D == 128 or D == 256;
+    return D == 64 or D == 96 or D == 128 or D == 256 or D == 512;
 }
 
 /// Exact match to Stock MLX `scaled_dot_product_attention.cpp:38-65` (`use_split` + `use_nax_split`)
@@ -496,6 +491,8 @@ const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]c
         "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
         "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
         "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
+        "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbool",
+        "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbfloat16",
     },
 });
 
@@ -552,6 +549,11 @@ fn stockFullSdpaNaxKernelName(D: u32, mask_dt: types.DType) Error![:0]const u8 {
             .bfloat16 => "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
             else => Error.UnsupportedDType,
         },
+        512 => switch (mask_dt) {
+            .bool_ => "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbool",
+            .bfloat16 => "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbfloat16",
+            else => Error.UnsupportedDType,
+        },
         else => Error.UnsupportedOperation,
     };
 }
@@ -574,7 +576,7 @@ fn fullSdpaMlxNaxStockImpl(
     caller: MathCaller,
 ) Error!void {
     if (is_causal and mask_opt != null) return Error.InvalidShape;
-    const bq: u32 = 64;
+    const bq: u32 = if (dims.D == 512) 32 else 64;
     const bk: u32 = 32;
     const nq: u32 = ceilDiv(dims.SQ, bq);
     const nk: u32 = ceilDiv(dims.SK, bk);
@@ -609,8 +611,8 @@ fn fullSdpaMlxNaxStockImpl(
 
     const mask_dt: types.DType = if (mask_opt) |m| m.dtype else .bfloat16;
     const fn_name_z = try stockFullSdpaNaxKernelName(dims.D, mask_dt);
-    const wm: u32 = 4;
-    const wn: u32 = if (dims.D == 256) 2 else 1;
+    const wm: u32 = if (dims.D == 512) 2 else 4;
+    const wn: u32 = if (dims.D == 512) 4 else if (dims.D == 256) 2 else 1;
 
     var fc: device.FnConstants = .none;
     try fc.putBool(200, ql_rem == 0);

@@ -1,6 +1,7 @@
 package:
   name: mlx-stock-metal
   version: 0.1.0
+  publish: false
   kind: library
   license: Apache-2.0 AND MIT
   language: zig

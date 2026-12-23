@@ -488,6 +488,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/elem/kernels/qs_mlx_binary_float.metal",
         "packages/groups/elem/kernels/qs_mlx_binary_int.metal",
         "packages/groups/elem/kernels/qs_mlx_binary_cmp.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_sum_prod.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_minmax.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_bool.metal",
     }) |wrapper| {
         flatten_elem_mlx.addFileArg(b.path(wrapper));
     }
@@ -514,7 +517,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
     });
-
     const math_mode_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/backend/math_mode.zig"),
         .target = opts.target,

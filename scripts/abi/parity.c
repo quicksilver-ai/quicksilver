@@ -2532,6 +2532,22 @@ static void sdpa_gqa8_mode(const row *r,const char *mask,mlx_array mask_arr,bool
     release(q); release(k); release(v);
 }
 static void f_sdpa_gqa8_causal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,false,false); }
+static void f_sdpa_gqa4_causal(const row *r) {
+    const int *d=r->dims;
+    mlx_array k=signed_in(r,0),v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],4*d[1],r->param,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,r->param>1?"causal":"",none,none,false));
+    release(q); release(k); release(v);
+}
+static void f_sdpa_gqa1_causal(const row *r) {
+    const int *d=r->dims;
+    mlx_array k=signed_in(r,0),v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],d[1],r->param,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,r->param>1?"causal":"",none,none,false));
+    release(q); release(k); release(v);
+}
 static void f_sdpa_gqa8_nocausal(const row *r) { sdpa_gqa8_mode(r,"",none,false,false); }
 static void f_sdpa_gqa8_masked(const row *r) {
     const int *d=r->dims;
@@ -3337,6 +3353,75 @@ static void f_mxfp8_gather_qmm_sorted(const row *r) {
     } else {
         mlx_array idx=mlx_array_new_data(ids,&B,1,MLX_UINT32);
         RUN(mlx_gather_qmm(&y,x,pw,sw,none,none,idx,true,mxfp_group(0),mxfp_bits(0),"mxfp8",none,sorted,s));
+        release(idx);
+    }
+    free(ids);
+    release(x); release(pw); release(sw);
+}
+// Sorted, unsorted, and 5-D 1-row bf16 MXFP4 gather_qmm cases (gpt-oss 20B & route boundaries):
+// shape = (B,1,K) or 5-D (1,1,{1,4},1,K) for x; seeds = (w_seed, x_seed).
+static void f_mxfp4_gather_qmm_sorted(const row *r) {
+    static const int canary_counts[8]={70,0,5,33,64,17,140,11};
+    static const int bm64_counts[8]={0,1,129,0,64,15,290,61};
+    static const int ak_counts[8]={0,1,12,0,15,1,7,4};
+    static const int below_counts[16]={0,1,7,0,5,1,0,8,4,0,6,1,9,0,3,3};
+    note_input(r,r->dt);
+    int K=r->dims[r->rank-1];
+    int E=8, N=128, B=r->dims[0];
+    bool sorted=true, bcast_i32=false, idx_5d=false;
+    int idx_ndim=1;
+    int idx_dims[3]={B,1,1};
+    int idx_len=B;
+    if(r->param==11 || r->param==12) {
+        idx_5d=true; sorted=false; E=32; N=256;
+        idx_ndim=3; idx_dims[0]=1; idx_dims[1]=1; idx_dims[2]=4; idx_len=4;
+    }
+    uint32_t *ids=malloc((size_t)idx_len*sizeof(uint32_t));
+    int pos=0;
+    switch(r->param) {
+        case 0: E=8; N=128;  for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 1: E=8; N=96;   for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 2: E=8; N=80;   for(int e=0;e<8;e++) for(int i=0;i<ak_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 3: E=8; N=512;  for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 4: E=8; N=2880; for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 5:
+            E=32; N=512;
+            for(int e=0;e<32;e++) {
+                int cnt=(e%4==0)?0:((e%4==1)?1:((e%4==2)?9:22)); // 8*(0+1+9+22)=256
+                for(int i=0;i<cnt;i++) ids[pos++]=(uint32_t)e;
+            }
+            break;
+        case 6: E=16; N=128; for(int e=0;e<16;e++) for(int i=0;i<below_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 7: E=2; N=128;  for(int i=0;i<B;i++) ids[pos++]=(uint32_t)(i>=3?1:0); break;
+        case 8: E=8; N=128;  sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*5+3)%E); break;
+        case 9: E=8; N=128;  sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*3+1)%E); break;
+        case 10: E=8; N=68;  sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*3+1)%E); break;
+        case 11: ids[0]=27; ids[1]=3; ids[2]=19; ids[3]=0; pos=4; break;
+        case 12: ids[0]=31; ids[1]=0; ids[2]=14; ids[3]=7; pos=4; break;
+        case 13: E=16; N=128; sorted=false; bcast_i32=true; pos=idx_len; break;
+        default: fprintf(stderr,"bad mxfp4_gather_qmm_sorted param %d\n",r->param); exit(3);
+    }
+    if(pos!=idx_len) { fprintf(stderr,"mxfp4_gather_qmm_sorted count mismatch %d != %d\n",pos,idx_len); exit(3); }
+    (void)idx_5d;
+    mlx_array x=make_bf16_multiscale(r->dims,r->rank,r->seeds[1]);
+    mlx_array w=make_bf16_multiscale((int[]){E,N,K},3,r->seeds[0]);
+    mlx_vector_array parts=mlx_vector_array_new();
+    OK(mlx_quantize(&parts,w,mxfp_group(1),mxfp_bits(1),"mxfp4",none,s));
+    mlx_array pw=mlx_array_new(), sw=mlx_array_new();
+    OK(mlx_vector_array_get(&pw,parts,0));
+    OK(mlx_vector_array_get(&sw,parts,1));
+    OK(mlx_vector_array_free(parts));
+    release(w);
+    if(bcast_i32) {
+        static const int32_t lhs_i32[4]={3,0,2,1};
+        static const int32_t rhs_i32[8]={15,3,0,15,7,14,4,1};
+        mlx_array lhs=mlx_array_new_data(lhs_i32,(int[]){4,1},2,MLX_INT32);
+        mlx_array rhs=mlx_array_new_data(rhs_i32,(int[]){4,2},2,MLX_INT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,none,lhs,rhs,true,mxfp_group(1),mxfp_bits(1),"mxfp4",none,false,s));
+        release(lhs); release(rhs);
+    } else {
+        mlx_array idx=mlx_array_new_data(ids,idx_dims,idx_ndim,MLX_UINT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,none,none,idx,true,mxfp_group(1),mxfp_bits(1),"mxfp4",none,sorted,s));
         release(idx);
     }
     free(ids);
@@ -4846,6 +4931,129 @@ static void f_all_any_empty(const row *r) {
     else if(r->param==1) RUN(mlx_any_axis(&y,x,1,true,s));
     else if(r->param==2) RUN(mlx_all(&y,x,false,s));
     else RUN(mlx_any(&y,x,false,s));
+    release(x);
+}
+static mlx_array make_prod_in(const row *r) {
+    note_input(r,r->dt);
+    size_t n=1;
+    for(int i=0;i<r->rank;i++) n*=(size_t)r->dims[i];
+    unsigned char *data=malloc(n*8+8);
+    uint64_t st=(uint64_t)r->seeds[0]*0x9e3779b97f4a7c15ULL+1ULL;
+    for(size_t i=0;i<n;i++){
+        st^=st>>12; st^=st<<25; st^=st>>27;
+        uint64_t v=st*0x2545F4914F6CDD1DULL;
+        int sgn=(v&1)?-1:1;
+        // Keep floats near +-1 so long reductions (up to 5000 elements) stay finite and sensitive to every lane.
+        float fv=(float)sgn*(1.0f+((float)((int)((v>>8)&31)-15))*0.0005f);
+        switch(r->dt){
+            case MLX_BOOL: ((bool*)data)[i]=((v>>4)&7)!=0; break;
+            case MLX_INT8: ((int8_t*)data)[i]=(int8_t)(sgn*(1+(int)((v>>4)&1))); break;
+            case MLX_UINT8: ((uint8_t*)data)[i]=(uint8_t)(1+((v>>4)&1)); break;
+            case MLX_INT16: ((int16_t*)data)[i]=(int16_t)(sgn*(1+(int)((v>>4)&3))); break;
+            case MLX_UINT16: ((uint16_t*)data)[i]=(uint16_t)(1+((v>>4)&3)); break;
+            case MLX_INT32: ((int32_t*)data)[i]=(int32_t)(sgn*(1+(int)((v>>4)&3))); break;
+            case MLX_UINT32: ((uint32_t*)data)[i]=(uint32_t)(1+((v>>4)&3)); break;
+            case MLX_INT64: ((int64_t*)data)[i]=(int64_t)(sgn*(1+(int)((v>>4)&3))); break;
+            case MLX_UINT64: ((uint64_t*)data)[i]=(uint64_t)(1+((v>>4)&3)); break;
+            case MLX_FLOAT32: ((float*)data)[i]=fv; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)fv; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(fv); break;
+            default: exit(3);
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+    free(data);
+    return a;
+}
+static void f_prod_all(const row *r) {
+    mlx_array x=make_prod_in(r);
+    RUN(mlx_prod(&y,x,r->param!=0,s));
+    release(x);
+}
+static const struct { int axis; bool keep; } prod_axis_cases[]={
+    {0,false},{1,false},{1,true},{-1,false}};
+static void f_prod_axis(const row *r) {
+    mlx_array x=make_prod_in(r);
+    RUN(mlx_prod_axis(&y,x,prod_axis_cases[r->param].axis,prod_axis_cases[r->param].keep,s));
+    release(x);
+}
+static void f_prod_axes(const row *r) {
+    mlx_array x=make_prod_in(r);
+    RUN(mlx_prod_axes(&y,x,sum_cases[r->param].axes,sum_cases[r->param].n,sum_cases[r->param].keep,s));
+    release(x);
+}
+static void f_prod_empty(const row *r) {
+    mlx_dtype dt=(mlx_dtype)r->param;
+    uint64_t z=0;
+    mlx_array x=mlx_array_new_data(&z,(int[]){2,0,3},3,dt);
+    RUN(mlx_prod_axis(&y,x,1,false,s));
+    release(x);
+}
+static void f_prod_special(const row *r) {
+    static const float vals[16]={
+        -0.0f, 0.0f, -1.5f, 1.5f,
+        NAN, 1.0f, -INFINITY, 2.0f,
+        -INFINITY, INFINITY, -0.0f, 1.0f,
+        2.0f, -2.0f, 0.5f, -0.5f,
+    };
+    note_input(r,r->dt);
+    unsigned char data[16*4];
+    for(int i=0;i<16;i++){
+        float v=vals[i];
+        switch(r->dt){
+            case MLX_FLOAT32: ((float*)data)[i]=v; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(v); break;
+            default: exit(3);
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,(int[]){4,4},2,r->dt);
+    if(r->param==0) RUN(mlx_prod_axis(&y,x,1,false,s));
+    else RUN(mlx_prod(&y,x,false,s));
+    release(x);
+}
+// Exercises every Stock MLX reduction plan/strategy including transposed & strided views:
+// 0: row_simple (sum axis=1, rows>=32, row_size>64)
+// 1: row_looped (sum axis=1, rows<32, row_size>64)
+// 2: col_longcolumn (sum axis=1, inner<32, R>=1024)
+// 3: col_2pass (sum axis=1, inner>=32, R>256)
+// 4: col_looped (sum axis=1, 32<=R<=256)
+// 5: GeneralContiguousReduce (transpose 3D [2,0,1] then sum axis=1 -> stride 1 in non-contig view)
+// 6: GeneralStridedReduce (transpose 3D [1,0,2] then sum axis=0 -> strided view with contig tail)
+// 7: GeneralReduce (transpose 2D [1,0] + slice stride 2, then sum axis=0 -> contiguous copy + reduce)
+// 8: row_simple max
+// 9: col_2pass min
+// 10: row_looped non-row sum axes={0,2}
+// 11: col_looped non-col sum axes={0,1} on 4D [3,4,5,7]
+static void f_stock_red(const row *r) {
+    mlx_array x=make_reduce_in(r);
+    if(r->param==0||r->param==1||r->param==2||r->param==3||r->param==4){
+        RUN(mlx_sum_axis(&y,x,1,false,s));
+    }else if(r->param==5){
+        mlx_array t=mlx_array_new();
+        OK(mlx_transpose_axes(&t,x,(int[]){0,2,1},3,s));
+        RUN(mlx_sum_axis(&y,t,1,false,s));
+        release(t);
+    }else if(r->param==6){
+        mlx_array t=mlx_array_new();
+        OK(mlx_transpose_axes(&t,x,(int[]){1,0,2},3,s));
+        RUN(mlx_sum_axis(&y,t,0,false,s));
+        release(t);
+    }else if(r->param==7){
+        mlx_array t=mlx_array_new(), sl=mlx_array_new();
+        OK(mlx_transpose_axes(&t,x,(int[]){1,0},2,s));
+        OK(mlx_slice(&sl,t,(int[]){0,0},2,(int[]){r->dims[1],r->dims[0]},2,(int[]){2,2},2,s));
+        RUN(mlx_sum_axis(&y,sl,0,false,s));
+        release(sl); release(t);
+    }else if(r->param==8){
+        RUN(mlx_max_axis(&y,x,1,false,s));
+    }else if(r->param==9){
+        RUN(mlx_min_axis(&y,x,1,false,s));
+    }else if(r->param==10){
+        RUN(mlx_sum_axes(&y,x,(int[]){0,2},2,false,s));
+    }else{
+        RUN(mlx_sum_axes(&y,x,(int[]){0,1},2,false,s));
+    }
     release(x);
 }
 static void f_reduce_new_refusals(const row *r) {
