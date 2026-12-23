@@ -121,6 +121,7 @@ pub const UnitId = enum {
     kg_ops_sdpa_vector_f32,
     kg_ops_steel_attn_f16,
     kg_ops_steel_attn_f32,
+    kg_ops_steel_attn_bf16,
     kg_ops_steel_attn_nax_f16,
     kg_ops_steel_attn_nax_f32,
 };
@@ -792,6 +793,13 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_steel_attn_f32,
         .name = "qs_mlx_steel_attn_f32.metal",
         .source = kg_ops_steel_msl.qs_mlx_steel_attn_f32,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_attn_bf16,
+        .name = "qs_mlx_steel_attn_bf16.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_attn_bf16,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
     },

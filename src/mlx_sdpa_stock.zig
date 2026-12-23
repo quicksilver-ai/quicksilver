@@ -40,6 +40,94 @@ const ceilDiv = types.ceilDiv;
 // Layer 2 Mapping: ops.StockSdpaChoice -> Float16/Float32 Launch Parameters
 // ══════════════════════════════════════════════════════════════════════════════
 
+pub const SplitSteelParams = struct {
+    blocks: u32,
+    split_blocks: u32,
+    row_groups: u32,
+    bq: u32,
+    bk: u32,
+    wm: u32,
+    wn: u32,
+};
+
+pub const FullSteelParams = struct {
+    bq: u32,
+    bk: u32,
+    wm: u32,
+    wn: u32,
+};
+
+pub fn supportsSteelHeadDim(D: u32) bool {
+    return switch (D) {
+        64, 72, 80, 96, 128, 192, 256 => true,
+        else => false,
+    };
+}
+
+/// Single owner of non-NAX Stock MLX 0.33.0 `attention` (`full_steel`) tile parameters.
+pub fn planFullSteel(info: device.DeviceInfo, dt: types.DType, D: u32) ?FullSteelParams {
+    if (!supportsSteelHeadDim(D)) return null;
+    const arch_size = mlx_nax_sdpa.stockArchChar(info);
+    const bk: u32 = if (D == 256 and dt != .float32 and arch_size == 'd')
+        32
+    else if (D < 128)
+        32
+    else
+        16;
+    return .{
+        .bq = 32,
+        .bk = bk,
+        .wm = 4,
+        .wn = if (D == 256) 2 else 1,
+    };
+}
+
+/// Single owner of non-NAX Stock MLX 0.33.0 `attention_split` (`split_steel`) tile/block parameters.
+pub fn planSplitSteel(info: device.DeviceInfo, shape: ops.StockSdpaShape) ?SplitSteelParams {
+    if (!supportsSteelHeadDim(shape.D)) return null;
+    if (shape.B == 0 or shape.H == 0 or shape.kvH == 0 or shape.qL == 0 or shape.kL == 0 or (shape.H % shape.kvH) != 0) {
+        return null;
+    }
+    const gqa: u32 = shape.H / shape.kvH;
+    const arch_gen = info.gpuArchGen();
+    const arch_size = mlx_nax_sdpa.stockArchChar(info);
+    var bq: u32 = 32;
+    var bk: u32 = 32;
+    var wm: u32 = 4;
+    var wn: u32 = if (shape.D >= 128) 2 else 1;
+    var target_tgs: u32 = 160;
+    if (shape.D == 256) {
+        const before_m3 = arch_gen != 0 and arch_gen < 15;
+        const ultra = arch_size == 'd';
+        if (shape.dtype == .float32) {
+            bk = 16;
+        } else if (@as(u64, gqa) * @as(u64, shape.qL) <= 48 and shape.kL >= 8192) {
+            bq = 48;
+            wm = 6;
+            wn = if (before_m3 and shape.dtype == .bfloat16) 2 else 1;
+            target_tgs = if (before_m3 and ultra) 320 else 160;
+        } else if (shape.kL >= 1024 and !(before_m3 and ultra)) {
+            bk = 16;
+        }
+    }
+    if (arch_size == 'g' or arch_size == 'p') target_tgs /= 2;
+    const row_groups: u32 = ceilDiv(gqa * shape.qL, bq);
+    const nk: u32 = ceilDiv(shape.kL, bk);
+    const current_tgs: u32 = @max(@as(u32, 1), shape.B * shape.kvH * row_groups);
+    const blocks0: u32 = @max(@as(u32, 1), target_tgs / current_tgs);
+    const split_blocks: u32 = ceilDiv(nk, blocks0);
+    const blocks: u32 = ceilDiv(nk, split_blocks);
+    return .{
+        .blocks = blocks,
+        .split_blocks = split_blocks,
+        .row_groups = row_groups,
+        .bq = bq,
+        .bk = bk,
+        .wm = wm,
+        .wn = wn,
+    };
+}
+
 pub const StockSdpaF16F32Plan = union(enum) {
     refuse_force_fused,
     unfused,
@@ -50,15 +138,7 @@ pub const StockSdpaF16F32Plan = union(enum) {
         bk: u32,
         wn: u32,
     },
-    split_steel: struct {
-        blocks: u32,
-        split_blocks: u32,
-        row_groups: u32,
-        bq: u32,
-        bk: u32,
-        wm: u32,
-        wn: u32,
-    },
+    split_steel: SplitSteelParams,
     vector_1pass: struct {
         csl: bool,
         fallback_2pass_blocks: u32,
@@ -75,12 +155,7 @@ pub const StockSdpaF16F32Plan = union(enum) {
         wn: u32,
         dsplit: bool,
     },
-    full_steel: struct {
-        bq: u32,
-        bk: u32,
-        wm: u32,
-        wn: u32,
-    },
+    full_steel: FullSteelParams,
 };
 
 /// Maps the single-owner Layer-1 `ops.stockSdpaChoice` (`#1374`) to concrete `float16`/`float32`
@@ -126,7 +201,6 @@ pub fn planStockSdpaF16F32(
     );
 
     const gqa: u32 = shape.H / shape.kvH;
-    const arch_gen = info.gpuArchGen();
     const arch_size = mlx_nax_sdpa.stockArchChar(info);
 
     return switch (choice) {
@@ -151,43 +225,7 @@ pub fn planStockSdpaF16F32(
                 .wn = wn,
             } };
         },
-        .split_metal => blk_sm: {
-            var bq: u32 = 32;
-            var bk: u32 = 32;
-            var wm: u32 = 4;
-            var wn: u32 = if (shape.D >= 128) 2 else 1;
-            var target_tgs: u32 = 160;
-            if (shape.D == 256) {
-                const before_m3 = arch_gen != 0 and arch_gen < 15;
-                const ultra = arch_size == 'd';
-                if (shape.dtype == .float32) {
-                    bk = 16;
-                } else if (@as(u64, gqa) * @as(u64, shape.qL) <= 48 and shape.kL >= 8192) {
-                    bq = 48;
-                    wm = 6;
-                    wn = if (before_m3 and shape.dtype == .bfloat16) 2 else 1;
-                    target_tgs = if (before_m3 and ultra) 320 else 160;
-                } else if (shape.kL >= 1024 and !(before_m3 and ultra)) {
-                    bk = 16;
-                }
-            }
-            if (arch_size == 'g' or arch_size == 'p') target_tgs /= 2;
-            const row_groups: u32 = ceilDiv(gqa * shape.qL, bq);
-            const nk: u32 = ceilDiv(shape.kL, bk);
-            const current_tgs: u32 = @max(@as(u32, 1), shape.B * shape.kvH * row_groups);
-            const blocks0: u32 = @max(@as(u32, 1), target_tgs / current_tgs);
-            const split_blocks: u32 = ceilDiv(nk, blocks0);
-            const blocks: u32 = ceilDiv(nk, split_blocks);
-            break :blk_sm .{ .split_steel = .{
-                .blocks = blocks,
-                .split_blocks = split_blocks,
-                .row_groups = row_groups,
-                .bq = bq,
-                .bk = bk,
-                .wm = wm,
-                .wn = wn,
-            } };
-        },
+        .split_metal => if (planSplitSteel(info, shape)) |sp| .{ .split_steel = sp } else .unfused,
         .vector_2pass => blk_v2: {
             const csl = is_causal and shape.qL > 1;
             const blocks = mlx_nax_sdpa.stockSdpa2PassBlocks(mlx_nax_sdpa.stockArchChar(info), gqa, shape.qL, shape.kL, window_size, is_causal);
@@ -220,20 +258,7 @@ pub fn planStockSdpaF16F32(
                 .dsplit = dsplit,
             } };
         },
-        .full_steel, .full_nax_pad96 => blk_fs: {
-            const bk: u32 = if (shape.D == 256 and shape.dtype != .float32 and arch_size == 'd')
-                32
-            else if (shape.D < 128)
-                32
-            else
-                16;
-            break :blk_fs .{ .full_steel = .{
-                .bq = 32,
-                .bk = bk,
-                .wm = 4,
-                .wn = if (shape.D == 256) 2 else 1,
-            } };
-        },
+        .full_steel, .full_nax_pad96 => if (planFullSteel(info, shape.dtype, shape.D)) |fs| .{ .full_steel = fs } else .unfused,
     };
 }
 
@@ -310,9 +335,12 @@ pub const VectorMaskStrides = struct {
 
 const F16_F32_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .float16, .float32 });
 const MASK_F16_F32_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bool_, .float16, .float32 });
+const ALL_FLOAT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .float16, .bfloat16, .float32 });
+const MASK_ALL_FLOAT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bool_, .float16, .bfloat16, .float32 });
 
 fn vectorUnitId(dt: types.DType) Error!metal_units.UnitId {
     return switch (dt) {
+        .bfloat16 => .kg_ops_sdpa_vector_bf16,
         .float16 => .kg_ops_sdpa_vector_f16,
         .float32 => .kg_ops_sdpa_vector_f32,
         else => Error.UnsupportedDType,
@@ -321,6 +349,7 @@ fn vectorUnitId(dt: types.DType) Error!metal_units.UnitId {
 
 fn steelUnitId(dt: types.DType, is_nax: bool) Error!metal_units.UnitId {
     return switch (dt) {
+        .bfloat16 => if (is_nax) Error.UnsupportedOperation else .kg_ops_steel_attn_bf16,
         .float16 => if (is_nax) .kg_ops_steel_attn_nax_f16 else .kg_ops_steel_attn_f16,
         .float32 => if (is_nax) .kg_ops_steel_attn_nax_f32 else .kg_ops_steel_attn_f32,
         else => Error.UnsupportedDType,
@@ -445,6 +474,16 @@ fn vector2Pass2Name(dt: types.DType, D: u32) Error![:0]const u8 {
 
 fn splitReduceName(dt: types.DType, D: u32) Error![:0]const u8 {
     return switch (dt) {
+        .bfloat16 => switch (D) {
+            64 => "sdpa_split_reduce_bfloat16_t_64",
+            72 => "sdpa_split_reduce_bfloat16_t_72",
+            80 => "sdpa_split_reduce_bfloat16_t_80",
+            96 => "sdpa_split_reduce_bfloat16_t_96",
+            128 => "sdpa_split_reduce_bfloat16_t_128",
+            192 => "sdpa_split_reduce_bfloat16_t_192",
+            256 => "sdpa_split_reduce_bfloat16_t_256",
+            else => Error.UnsupportedOperation,
+        },
         .float16 => switch (D) {
             64 => "sdpa_split_reduce_float16_t_64",
             72 => "sdpa_split_reduce_float16_t_72",
@@ -493,6 +532,23 @@ fn splitNaxName(dt: types.DType, D: u32) Error![:0]const u8 {
 
 fn splitSteelName(dt: types.DType, bq: u32, bk: u32, D: u32, wm: u32, wn: u32) Error![:0]const u8 {
     return switch (dt) {
+        .bfloat16 => switch (D) {
+            64 => "steel_attention_split_bfloat16_bq32_bk32_bd64_wm4_wn1",
+            72 => "steel_attention_split_bfloat16_bq32_bk32_bd72_wm4_wn1",
+            80 => "steel_attention_split_bfloat16_bq32_bk32_bd80_wm4_wn1",
+            96 => "steel_attention_split_bfloat16_bq32_bk32_bd96_wm4_wn1",
+            128 => "steel_attention_split_bfloat16_bq32_bk32_bd128_wm4_wn2",
+            192 => "steel_attention_split_bfloat16_bq32_bk32_bd192_wm4_wn2",
+            256 => if (bq == 48 and wm == 6 and wn == 2)
+                "steel_attention_split_bfloat16_bq48_bk32_bd256_wm6_wn2"
+            else if (bq == 48 and wm == 6 and wn == 1)
+                "steel_attention_split_bfloat16_bq48_bk32_bd256_wm6_wn1"
+            else if (bk == 32)
+                "steel_attention_split_bfloat16_bq32_bk32_bd256_wm4_wn2"
+            else
+                "steel_attention_split_bfloat16_bq32_bk16_bd256_wm4_wn2",
+            else => Error.UnsupportedOperation,
+        },
         .float16 => switch (D) {
             64 => "steel_attention_split_float16_bq32_bk32_bd64_wm4_wn1",
             72 => "steel_attention_split_float16_bq32_bk32_bd72_wm4_wn1",
@@ -544,6 +600,19 @@ fn fullNaxName(dt: types.DType, D: u32, bool_mask: bool) Error![:0]const u8 {
 
 fn fullSteelName(dt: types.DType, bk: u32, D: u32, bool_mask: bool) Error![:0]const u8 {
     return switch (dt) {
+        .bfloat16 => switch (D) {
+            64 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
+            72 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd72_bv72_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd72_bv72_wm4_wn1_maskbfloat16",
+            80 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd80_bv80_wm4_wn1_maskbfloat16",
+            96 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
+            128 => if (bool_mask) "steel_attention_bfloat16_bq32_bk16_bd128_bv128_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk16_bd128_bv128_wm4_wn1_maskbfloat16",
+            192 => if (bool_mask) "steel_attention_bfloat16_bq32_bk16_bd192_bv192_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk16_bd192_bv192_wm4_wn1_maskbfloat16",
+            256 => if (bk == 32)
+                (if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd256_bv256_wm4_wn2_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd256_bv256_wm4_wn2_maskbfloat16")
+            else
+                (if (bool_mask) "steel_attention_bfloat16_bq32_bk16_bd256_bv256_wm4_wn2_maskbool_" else "steel_attention_bfloat16_bq32_bk16_bd256_bv256_wm4_wn2_maskbfloat16"),
+            else => Error.UnsupportedOperation,
+        },
         .float16 => switch (D) {
             64 => if (bool_mask) "steel_attention_float16_bq32_bk32_bd64_bv64_wm4_wn1_maskbool_" else "steel_attention_float16_bq32_bk32_bd64_bv64_wm4_wn1_maskfloat16",
             72 => if (bool_mask) "steel_attention_float16_bq32_bk32_bd72_bv72_wm4_wn1_maskbool_" else "steel_attention_float16_bq32_bk32_bd72_bv72_wm4_wn1_maskfloat16",
@@ -768,7 +837,51 @@ fn splitDims(
     };
 }
 
-const SPLIT_REDUCE_KERNELS = [_][:0]const u8{
+pub const BF16_SPLIT_REDUCE_KERNELS = [_][:0]const u8{
+    "sdpa_split_reduce_bfloat16_t_64",
+    "sdpa_split_reduce_bfloat16_t_72",
+    "sdpa_split_reduce_bfloat16_t_80",
+    "sdpa_split_reduce_bfloat16_t_96",
+    "sdpa_split_reduce_bfloat16_t_128",
+    "sdpa_split_reduce_bfloat16_t_192",
+    "sdpa_split_reduce_bfloat16_t_256",
+};
+
+pub const BF16_SPLIT_STEEL_KERNELS = [_][:0]const u8{
+    "steel_attention_split_bfloat16_bq32_bk32_bd64_wm4_wn1",
+    "steel_attention_split_bfloat16_bq32_bk32_bd72_wm4_wn1",
+    "steel_attention_split_bfloat16_bq32_bk32_bd80_wm4_wn1",
+    "steel_attention_split_bfloat16_bq32_bk32_bd96_wm4_wn1",
+    "steel_attention_split_bfloat16_bq32_bk32_bd128_wm4_wn2",
+    "steel_attention_split_bfloat16_bq32_bk32_bd192_wm4_wn2",
+    "steel_attention_split_bfloat16_bq32_bk16_bd256_wm4_wn2",
+    "steel_attention_split_bfloat16_bq32_bk32_bd256_wm4_wn2",
+    "steel_attention_split_bfloat16_bq48_bk32_bd256_wm6_wn1",
+    "steel_attention_split_bfloat16_bq48_bk32_bd256_wm6_wn2",
+};
+
+pub const BF16_SPLIT_STEEL_ALL_KERNELS = BF16_SPLIT_STEEL_KERNELS ++ BF16_SPLIT_REDUCE_KERNELS;
+
+pub const BF16_FULL_STEEL_KERNELS = [_][:0]const u8{
+    "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk32_bd72_bv72_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk32_bd72_bv72_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk32_bd80_bv80_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk16_bd128_bv128_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk16_bd128_bv128_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk16_bd192_bv192_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk16_bd192_bv192_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk16_bd256_bv256_wm4_wn2_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk16_bd256_bv256_wm4_wn2_maskbool_",
+    "steel_attention_bfloat16_bq32_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk32_bd256_bv256_wm4_wn2_maskbool_",
+};
+
+const SPLIT_REDUCE_KERNELS = BF16_SPLIT_REDUCE_KERNELS ++ [_][:0]const u8{
     "sdpa_split_reduce_float16_t_64",
     "sdpa_split_reduce_float16_t_72",
     "sdpa_split_reduce_float16_t_80",
@@ -792,13 +905,13 @@ pub const sdpa_stock_split_contract: op_contract.OpContract(
     op_contract.SdpaDims,
 ) = .{
     .args = .init(.{
-        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
         .partials = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .sums = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .maxs = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal_nax = &(.{
@@ -813,7 +926,7 @@ pub const sdpa_stock_split_contract: op_contract.OpContract(
             "steel_attention_split_float32_bk32_bd192_wn1",
             "steel_attention_split_float32_bk32_bd256_wn2",
         } ++ SPLIT_REDUCE_KERNELS),
-        .metal_steel = &(.{
+        .metal_steel = &(BF16_SPLIT_STEEL_KERNELS ++ .{
             "steel_attention_split_float16_bq32_bk32_bd64_wm4_wn1",
             "steel_attention_split_float16_bq32_bk32_bd72_wm4_wn1",
             "steel_attention_split_float16_bq32_bk32_bd80_wm4_wn1",
@@ -869,12 +982,12 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
     op_contract.SdpaDims,
 ) = .{
     .args = .init(.{
-        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .mask = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = MASK_F16_F32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .at_least, .in_place_with = null },
-        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .mask = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = MASK_ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .at_least, .in_place_with = null },
+        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal_nax = &.{
@@ -895,7 +1008,7 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_dsplit_float32_bq64_bk32_bd256_bv256_wm4_wn2_maskfloat32",
             "steel_attention_dsplit_float32_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
         },
-        .metal_steel = &.{
+        .metal_steel = &(BF16_FULL_STEEL_KERNELS ++ .{
             "steel_attention_float16_bq32_bk32_bd64_bv64_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq32_bk32_bd64_bv64_wm4_wn1_maskbool_",
             "steel_attention_float16_bq32_bk32_bd72_bv72_wm4_wn1_maskfloat16",
@@ -926,7 +1039,7 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float32_bq32_bk16_bd192_bv192_wm4_wn1_maskbool_",
             "steel_attention_float32_bq32_bk16_bd256_bv256_wm4_wn2_maskfloat32",
             "steel_attention_float32_bq32_bk16_bd256_bv256_wm4_wn2_maskbool_",
-        },
+        }),
     }),
     .dims = fullDims,
 };

@@ -72,4 +72,19 @@ instantiate_kernel(
     128,
     128,
     16,
-    2) // clang-format on
+    2)
+
+#define instantiate_sdpa_split_reduce_bf16(D)                       \
+  instantiate_kernel(                                               \
+      "sdpa_split_reduce_bfloat16_t_" #D,                           \
+      sdpa_split_reduce,                                            \
+      bfloat16_t,                                                   \
+      D)
+
+instantiate_sdpa_split_reduce_bf16(64)
+instantiate_sdpa_split_reduce_bf16(72)
+instantiate_sdpa_split_reduce_bf16(80)
+instantiate_sdpa_split_reduce_bf16(96)
+instantiate_sdpa_split_reduce_bf16(128)
+instantiate_sdpa_split_reduce_bf16(192)
+instantiate_sdpa_split_reduce_bf16(256) // clang-format on

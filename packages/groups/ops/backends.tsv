@@ -26,6 +26,7 @@ kernels/qs_mlx_dot.metal	metal	mlx_safe
 kernels/qs_mlx_rope.metal	metal	mlx_safe
 kernels/qs_mlx_sdpa_vector_bf16.metal	metal	mlx_safe
 kernels/qs_mlx_steel_attention_nax_bf16.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_bf16.metal	metal	mlx_safe
 kernels/qs_mlx_dequantize.metal	metal	mlx_safe
 kernels/qs_mlx_fp_dequantize.metal	metal	mlx_safe
 kernels/qs_mlx_arg_reduce.metal	metal	mlx_safe
