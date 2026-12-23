@@ -2,7 +2,6 @@
 //! entrypoint resolution, shorthand spec parser, and deterministic YAML serializer.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
@@ -315,19 +314,28 @@ pub fn isSafeGitUrl(u: []const u8) bool {
         std.mem.startsWith(u8, u, "git@");
 }
 
-/// Returns the dynamic library suffix for `os_name` (via `backend_catalog.dynamicLibSuffixForOsName`)
-/// or the host OS (`builtin.target.dynamicLibSuffix()`) when `os_name` is `null` (#787).
-pub fn dynamicLibSuffixForOs(os_name: ?[]const u8) []const u8 {
-    if (os_name) |os| {
-        if (backend_catalog.dynamicLibSuffixForOsName(os)) |ext| return ext;
-    }
-    return builtin.target.dynamicLibSuffix();
+pub const SharedLibFormat = backend_catalog.SharedLibFormat;
+pub const SharedLibTarget = backend_catalog.SharedLibTarget;
+pub const sharedLibTargetForOs = backend_catalog.sharedLibTargetForOs;
+pub const LIB_EXT_PLACEHOLDER = backend_catalog.LIB_EXT_PLACEHOLDER;
+
+/// Returns the dynamic library suffix for required target `os_name` via the single owner
+/// `backend_catalog.sharedLibTargetForOs` (#787, #1315). Never falls back to the host OS;
+/// empty or unknown OS names fail closed with `error.UnsupportedTargetOs`.
+pub fn dynamicLibSuffixForOs(os_name: []const u8) error{UnsupportedTargetOs}![]const u8 {
+    const info = backend_catalog.sharedLibTargetForOs(os_name) orelse return error.UnsupportedTargetOs;
+    return info.suffix;
 }
 
-/// Expands the single `{ext}` host-suffix placeholder (`backend_catalog.LIB_EXT_PLACEHOLDER`)
-/// in an entrypoint `library:` path using `dynamicLibSuffixForOs(os_name)` (#787).
-pub fn resolveLibraryPathAlloc(a: Allocator, raw: []const u8, os_name: ?[]const u8) Allocator.Error![]u8 {
-    return std.mem.replaceOwned(u8, a, raw, backend_catalog.LIB_EXT_PLACEHOLDER, dynamicLibSuffixForOs(os_name));
+/// Expands the single `{ext}` suffix placeholder (`backend_catalog.LIB_EXT_PLACEHOLDER`)
+/// in an entrypoint `library:` path using required target `os_name` (#787, #1315).
+pub fn resolveLibraryPathAlloc(
+    a: Allocator,
+    raw: []const u8,
+    os_name: []const u8,
+) (Allocator.Error || error{UnsupportedTargetOs})![]u8 {
+    const suffix = try dynamicLibSuffixForOs(os_name);
+    return std.mem.replaceOwned(u8, a, raw, backend_catalog.LIB_EXT_PLACEHOLDER, suffix);
 }
 
 // ── Per-Endpoint Module Entrypoints ──────────────────────────────────────────
@@ -361,8 +369,12 @@ pub const EntrypointSpec = struct {
         };
     }
 
-    /// Clones the entrypoint and expands `{ext}` in `library` for `os_name` (or host OS when `null`).
-    pub fn cloneResolved(self: *const EntrypointSpec, a: Allocator, os_name: ?[]const u8) !EntrypointSpec {
+    /// Clones the entrypoint and expands `{ext}` in `library` for required target `os_name`.
+    pub fn cloneResolved(
+        self: *const EntrypointSpec,
+        a: Allocator,
+        os_name: []const u8,
+    ) (Allocator.Error || error{UnsupportedTargetOs})!EntrypointSpec {
         const lib_d = try resolveLibraryPathAlloc(a, self.library, os_name);
         errdefer a.free(lib_d);
         const sym_d = if (self.symbol) |s| try a.dupe(u8, s) else null;

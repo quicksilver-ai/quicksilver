@@ -18,8 +18,8 @@
 //!   outside anchored store dirs. During post-build install scanning (`fetcher.scanPackage`), at
 //!   most the single declared entrypoint shared library produced by an approved build (for any
 //!   package kind: `backend`, `kernel`, `model`, `lib`) is exempted from `unexpected-native-binary`,
-//!   and only after verifying it exists as a regular file whose header is a genuine shared library
-//!   (`MH_DYLIB` on macOS, non-PIE `ET_DYN` without `PT_INTERP` on Linux). Pre-build downloaded
+//!   and only after verifying it exists as a regular file whose header identifies a shared library
+//!   for the install target OS (`MH_DYLIB` on macOS, `ET_DYN` with no `PT_INTERP` on Linux). Pre-build downloaded
 //!   sources, `--no-build` installs, symlinks (`symlink-detected`), non-shared-library binaries
 //!   (executables, `ar` archives, WebAssembly), missing declared outputs, and any additional native
 //!   binary produced by the build's process group (which `tools.zig` tears down before `admitTree`
@@ -34,7 +34,6 @@
 //!   `DYLD_INSERT_LIBRARIES`, and unsafe subprocess/build execution.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
@@ -383,20 +382,10 @@ const ELF_ET_DYN: u16 = 3;
 const ELF_PT_INTERP: u32 = 3;
 const ELF_MAX_PHNUM: u16 = 128;
 
-pub const SharedLibFormat = enum {
-    macho,
-    elf,
-};
+pub const SharedLibFormat = manifest.SharedLibFormat;
 
-/// Returns the expected shared-library binary format for the host OS, or `null` if unsupported.
-pub fn hostSharedLibFormat() ?SharedLibFormat {
-    return switch (builtin.os.tag) {
-        .macos => .macho,
-        .linux => .elf,
-        else => null,
-    };
-}
-
+/// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
+/// This is a file-kind check (magic + `filetype` only, not full structural Mach-O validation).
 fn isThinMachoDylib(hdr: []const u8) bool {
     if (hdr.len < 16) return false;
     const magic_be = std.mem.readInt(u32, hdr[0..4], .big);
@@ -414,6 +403,9 @@ const ElfPhdrInfo = struct {
     phnum: u16,
 };
 
+/// Validates ELF32/ELF64 `e_type == ET_DYN` with in-bounds program headers and no `PT_INTERP`.
+/// File-kind check only (not full ELF structural validation): `e_phnum == 0` passes because it
+/// has no `PT_INTERP` segment.
 fn parseElfSharedHeader(hdr: []const u8, file_size: u64) ?ElfPhdrInfo {
     if (hdr.len < 52) return null;
     if (!(hdr[0] == 0x7f and hdr[1] == 'E' and hdr[2] == 'L' and hdr[3] == 'F')) return null;
@@ -1764,4 +1756,19 @@ test "quickpack.scanner (#1315): isValidSharedLibraryBytes enforces MH_DYLIB and
         defer mapped.close();
         try std.testing.expectEqual(c.ok, isValidSharedLibraryBytes(mapped.data, c.fmt));
     }
+
+    const mac_t = manifest.sharedLibTargetForOs("macos").?;
+    try std.testing.expectEqualStrings(".dylib", mac_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, .macho), mac_t.format);
+    const darwin_t = manifest.sharedLibTargetForOs("darwin").?;
+    try std.testing.expectEqualStrings(".dylib", darwin_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, .macho), darwin_t.format);
+    const lin_t = manifest.sharedLibTargetForOs("linux").?;
+    try std.testing.expectEqualStrings(".so", lin_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, .elf), lin_t.format);
+    const win_t = manifest.sharedLibTargetForOs("windows").?;
+    try std.testing.expectEqualStrings(".dll", win_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, null), win_t.format);
+    try std.testing.expectEqual(@as(?manifest.SharedLibTarget, null), manifest.sharedLibTargetForOs(""));
+    try std.testing.expectEqual(@as(?manifest.SharedLibTarget, null), manifest.sharedLibTargetForOs("unknown"));
 }

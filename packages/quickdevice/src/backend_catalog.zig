@@ -25,13 +25,39 @@ pub const PLUGIN_INIT_SYMBOL: [:0]const u8 = "qs_backend_plugin_init_v3";
 /// (`.dylib`, `.so`, `.dll`) matching `std.Target.dynamicLibSuffix` (#787).
 pub const LIB_EXT_PLACEHOLDER: []const u8 = "{ext}";
 
+/// Expected binary format for a target OS's shared library, paired with its filename suffix
+/// in `SharedLibTarget` so suffix and format always come from the same target OS (#1315).
+pub const SharedLibFormat = enum {
+    macho,
+    elf,
+};
+
+/// Single-owner shared-library naming and binary format for a concrete target OS.
+pub const SharedLibTarget = struct {
+    suffix: []const u8,
+    format: ?SharedLibFormat,
+};
+
+/// Single owner mapping a concrete target OS name (`"macos"`, `"darwin"`, `"linux"`, `"windows"`)
+/// to both its dynamic library suffix and expected shared-library binary format (#787, #1315).
+/// Never falls back to the host OS: empty or unknown OS names return `null`.
+pub fn sharedLibTargetForOs(os_name: []const u8) ?SharedLibTarget {
+    if (eqlIgnoreCase(os_name, "macos") or eqlIgnoreCase(os_name, "darwin")) {
+        return .{ .suffix = ".dylib", .format = .macho };
+    }
+    if (eqlIgnoreCase(os_name, "linux")) {
+        return .{ .suffix = ".so", .format = .elf };
+    }
+    if (eqlIgnoreCase(os_name, "windows")) {
+        return .{ .suffix = ".dll", .format = null };
+    }
+    return null;
+}
+
 /// Maps a canonical target OS name (`"macos"`, `"darwin"`, `"linux"`, `"windows"`) to its
 /// dynamic library suffix, matching `std.Target.dynamicLibSuffix` (#787).
 pub fn dynamicLibSuffixForOsName(os_name: []const u8) ?[]const u8 {
-    if (eqlIgnoreCase(os_name, "macos") or eqlIgnoreCase(os_name, "darwin")) return ".dylib";
-    if (eqlIgnoreCase(os_name, "windows")) return ".dll";
-    if (eqlIgnoreCase(os_name, "linux")) return ".so";
-    return null;
+    return if (sharedLibTargetForOs(os_name)) |t| t.suffix else null;
 }
 
 /// Canonical `(os, arch)` platform pair supported by a backend (fallback floor when
