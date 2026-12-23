@@ -209,6 +209,8 @@ pub const static_units = [_]Unit{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
         .source = kg_nax.NAX_OPS_MSL,
+        // Site 2 (`ops.naxOpBundle`) moved to `.mlx_safe` (#520 MM-2b); `.fast` retained for
+        // Site 6 (`mlx_nax_qmm.naxOpsBundle`, pending M5 Ultra confirmation on `q4_g64_mlx_qmv_nax` M=16 +2.57%).
         .modes = &.{ .mlx_safe, .fast, .mlx_stock },
         .metal_std = .metal4_0,
     },
@@ -216,13 +218,14 @@ pub const static_units = [_]Unit{
         .id = .qs_mlx_nax_qmm,
         .name = "qs_mlx_nax_qmm.metal",
         .source = kg_nax.QMM_MSL,
-        .modes = &.{ .precise, .fast, .mlx_stock },
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_sdpa,
         .name = "qs_mlx_nax_sdpa.metal",
         .source = kg_nax.SDPA_MSL,
+        // Site 7 (#520 D5 exception): D=256 full NAX loses +5.0%..+6.7% in `.mlx_safe` and +3.0%..+5.6% in `.precise`.
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
     },
@@ -230,34 +233,35 @@ pub const static_units = [_]Unit{
         .id = .qs_mlx_nax_gemm_thin,
         .name = "qs_mlx_nax_gemm_thin.metal",
         .source = kg_nax.GEMM_THIN_MSL,
-        .modes = &.{ .precise, .fast, .mlx_stock },
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_gemm_splitk,
         .name = "qs_mlx_nax_gemm_splitk.metal",
         .source = nax_gemm_splitk_all_msl,
-        .modes = &.{ .precise, .fast, .mlx_stock },
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_gemm_fused,
         .name = "qs_mlx_nax_gemm_fused.metal",
         .source = nax_gemm_fused_all_msl,
-        .modes = &.{ .precise, .fast, .mlx_stock },
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_splitk_accum,
         .name = "qs_mlx_nax_splitk_accum.metal",
         .source = nax_splitk_accum_msl,
-        .modes = &.{ .precise, .fast, .mlx_stock },
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
     },
     .{
         .id = .qs_mxfp,
         .name = "qs_mxfp.metal",
         .source = kg_nax.MXFP_MSL,
+        // Site 3: `.fast` retained pending M5 Ultra confirmation on `mxfp8_qmv_m1` (+6.67% on M5 Max).
         .modes = &.{ .mlx_safe, .fast, .mlx_stock },
         .metal_std = .metal4_0,
     },
@@ -328,7 +332,7 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_matmul,
         .name = "qs_ops_matmul.qk.hpp",
         .source = kg_ops.MATMUL_MSL,
-        .modes = &.{ .precise, .fast, .mlx_stock },
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
     },
     .{

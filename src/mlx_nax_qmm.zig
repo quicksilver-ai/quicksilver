@@ -9,8 +9,8 @@
 //!   - `qmv_wide_vec`: vectorized `uint32_t` / `uint16_t` + `uint4` exact MLX `affine_qmv_wide`
 //!   - `qmv_fast`: exact MLX `affine_qmv_fast` for `Q2-G64 M=1`
 //!
-//! Pipeline math mode is owned by `math_mode.resolveFromOrder` (`SOURCE`) and
-//! `math_mode.resolveOrderMode` (`NAX_OPS_SOURCE`).
+//! Pipeline math mode is owned by `math_mode.resolvePrimaryMode` (`SOURCE` -> `.precise`,
+//! `#520` MM-2b) and `math_mode.resolveOrderMode` (`NAX_OPS_SOURCE`, pending M5 Ultra check).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -502,11 +502,15 @@ pub fn scratchBytesNeeded(
     );
 }
 
+/// Site 5 (#520 MM-2b): compiles `qs_mlx_nax_qmm` in its declared `primaryMode` (`.precise`,
+/// M5 Max ABBA: `q4_m1_fast` 1.006x, `q4_m512_nax` 1.013x, 0 diffs) for native callers and
+/// `.mlx_stock` for `mlx_abi`.
 pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    _ = order;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = types.resolveFromOrder(caller, order),
+        .math_mode = types.resolvePrimaryMode(caller, metal_units.primaryMode(.qs_mlx_nax_qmm)),
     };
 }
 
@@ -524,6 +528,9 @@ pub fn getPsoWithCallerForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:
     return getPso(dev, cache, fn_name_z, order, caller);
 }
 
+/// Site 6 (#520 MM-2b): native `fast_lossless` stays `.fast` pending M5 Ultra confirmation
+/// (M5 Max ABBA on `q4_g64_mlx_qmv_nax`: M=8 `23.3us -> 23.3us` 0.999x, M=16 `23.4us -> 24.0us`
+/// +2.57% in `.mlx_safe`, +5.57% in `.precise`). `mlx_abi` compiles `.mlx_stock`.
 pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
     return .{
         .fn_name_z = fn_name_z,

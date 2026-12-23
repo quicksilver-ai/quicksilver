@@ -160,6 +160,9 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
     return if (a == 0) 0 else (a - 1) / b + 1;
 }
 
+/// Site 3 (#520 MM-2b): native `fast_lossless` stays `.fast` pending M5 Ultra confirmation
+/// (M5 Max ABBA: `mxfp8_qmv_m1` `10.9us -> 11.6us` +6.67% in `.mlx_safe` / +10.35% in `.precise`;
+/// `mxfp8_qmm_m32` 0.999x; `mxfp8_qmm_m512` 1.016x). `mlx_abi` compiles `.mlx_stock`.
 pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
     return .{
         .fn_name_z = fn_name_z,

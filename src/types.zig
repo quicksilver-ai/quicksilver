@@ -64,6 +64,7 @@ pub const MathMode = math_mode.MathMode;
 pub const MathOrder = math_mode.MathOrder;
 pub const MathCaller = math_mode.MathCaller;
 pub const resolveMode = math_mode.resolveMode;
+pub const resolvePrimaryMode = math_mode.resolvePrimaryMode;
 pub const resolveOrderMode = math_mode.resolveOrderMode;
 pub const resolveFromOrder = math_mode.resolveFromOrder;
 
