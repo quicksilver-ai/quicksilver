@@ -3,6 +3,7 @@
 # Wheel SHA-256: a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7
 # License: MIT (Copyright Apple Inc.); see NOTICE.
 ec70ca7b8330eaf43786cdbeba2b816440611341c2ea48cfdef55ae8e4d358b1  jit/utils_preamble.metal
+4c35ea2798a2335502865247aee878149fc9ada0d7e84c05d771baef0c7fcc60  mlx/backend/metal/kernels/atomic.h
 abd87446a310b77ac530ef52a324feae5cb285d03ec9613e3a88ebb71410fdcb  mlx/backend/metal/kernels/bf16.h
 1f374f8380f756eb89acf6a847741cb8fecbe642945e159fb6208d804cc06496  mlx/backend/metal/kernels/bf16_math.h
 06031fa9f78e4abe5031924d403e5281d3c02c26e7e893e35a833e588acf1938  mlx/backend/metal/kernels/complex.h
@@ -16,6 +17,13 @@ a5ad17270da72cbac75c643bd828f4a013551b95bdf3919d4fe5d57bfb0ae696  mlx/backend/me
 e32f5d65842b61600b6b775f158739ecf2f19f28d85cab361a32325b218ac4bb  mlx/backend/metal/kernels/quantized.h
 280ef92b248de11c1ede3db82f8efbf7d7fc83ac1e37ba68ecbecc22c30a4bb3  mlx/backend/metal/kernels/quantized_nax.h
 a12841b57d505f6cca81631901b845dbf76bc90dfc099e7f40c763b2cc838c51  mlx/backend/metal/kernels/quantized_utils.h
+2b4ca93fd1f43ee91129440359b18c0fa49bc70098bd4ca3033c6550b2c07d94  mlx/backend/metal/kernels/reduce.h
+2cb64d9796e9eac8bced8f35337de9c7fea4db3840a3e398eca21e7fbdd9758c  mlx/backend/metal/kernels/reduce_utils.h
+78d06730fc9564a73944e7f1fe3897d25c8789b28a939bf418e1968db311da41  mlx/backend/metal/kernels/reduction/ops.h
+44ea27207c4d976524960ae615de4889c8e5998bf5e88b88850398cc293b1abb  mlx/backend/metal/kernels/reduction/reduce_all.h
+47d47a9a8b52e3dfd15b195f40cdb3623583e00f5ac11378cdc0a7fe49fe17cf  mlx/backend/metal/kernels/reduction/reduce_col.h
+2efff9a359069d38767eb764c9e15129e6ac07e4271f4cac0b190628824b8a4a  mlx/backend/metal/kernels/reduction/reduce_init.h
+8045c77cb0dde4f97a77ddcdcfad825ccf855928d31369a1dc1832629a63da50  mlx/backend/metal/kernels/reduction/reduce_row.h
 b03cea6a7d5cfe814e6838d8536e2aacdcafd2744cb408e954fda336ce21759a  mlx/backend/metal/kernels/steel/defines.h
 c84af31e2c57154f2a8a24fa7f9fe2449765cce9a66f3f035846ed3c03b6a8b0  mlx/backend/metal/kernels/steel/gemm/gemm.h
 8f8d11f3c29e30dbfcaa6799963edd5fb71b81f912c4f3494e294d3002e3d337  mlx/backend/metal/kernels/steel/gemm/gemm_nax.h

@@ -132,9 +132,6 @@ mlx_pad_symmetric	pad
 mlx_partition	partition
 mlx_partition_axis	partition
 mlx_positive	positive
-mlx_prod	prod
-mlx_prod_axes	prod
-mlx_prod_axis	prod
 mlx_radians	radians
 mlx_random_bernoulli	random::bernoulli
 mlx_random_gumbel	random::gumbel
