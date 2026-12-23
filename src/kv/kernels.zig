@@ -812,6 +812,33 @@ pub fn dispatchPagedGqaAttention(
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
+const kv_kernel_ids: []const u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var ids: []const u64 = &.{};
+    for (.{
+        kv_cow_copy_contract.kernels,
+        paged_append_contract.kernels,
+        rope_paged_kv_contract.kernels,
+        paged_gqa_attn_contract.kernels,
+    }) |route_table| {
+        for (std.enums.values(MetalOnlyRoute)) |route| {
+            ids = ids ++ op_contract.comptimeKernelIds(route_table.get(route));
+        }
+    }
+    break :blk ids;
+};
+
+/// Returns `true` when `kernel_id` matches any ledger-governed KV kernel owned by this module.
+/// Derived once at comptime from the four `op_contract` kernel tables above (zero runtime hashing
+/// and zero duplicated kernel names).
+pub fn isKvKernelId(kernel_id: u64) bool {
+    if (kernel_id == 0) return false;
+    inline for (kv_kernel_ids) |id| {
+        if (kernel_id == id) return true;
+    }
+    return false;
+}
+
 /// Test-only GPU verification of the Metal kernel defensive bounds guards inside `src/kv/kernels.zig`:
 /// 1. `qs_llm_rope_paged_kv_bf16` skips negative and out-of-range `slot_mapping` entries (0-ULP exact).
 /// 2. `qs_llm_paged_kv_append_bf16` skips negative and out-of-range `slot_mapping` entries (0-ULP exact).

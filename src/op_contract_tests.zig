@@ -1578,6 +1578,136 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
     try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 }
 
+test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV graphs with zero dispatches" {
+    CountingMock.resetAll();
+    const BatchSpy = struct {
+        var calls: usize = 0;
+        fn replayBatch(
+            _: *anyopaque,
+            _: [*]const hal.ReplayCmd,
+            _: u32,
+            _: [*]const hal.ReplayBind,
+            _: u32,
+            _: ?[*]const u8,
+            _: usize,
+            _: ?[*]const hal.ReplayPatchTensor,
+            _: u32,
+            _: u8,
+        ) Error!void {
+            calls += 1;
+        }
+    };
+    BatchSpy.calls = 0;
+
+    var vt = CountingMock.makeVTable(.metal);
+    vt.encReplayBatch = BatchSpy.replayBatch;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    const pso_normal = try dev.compileKernel(.msl, "", "replay_k0", .precise);
+    const kv_names = [_][:0]const u8{
+        "qs_llm_kv_cow_copy_bf16",
+        "qs_llm_paged_kv_append_bf16",
+        "qs_llm_rope_paged_kv_bf16",
+        "qs_llm_paged_gqa_attn_bf16",
+    };
+
+    const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    for (kv_names) |kv_name| {
+        const pso_kv = try dev.compileKernel(.msl, "", kv_name, .precise);
+
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+
+        // Non-KV dispatch first, followed by a KV dispatch: refusal MUST happen before any dispatch.
+        var c0 = graph.beginCmd();
+        try c0.bindTensor(0, t0);
+        try c0.finish(pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expect(!graph.isKvGraph());
+
+        var c1 = graph.beginCmd();
+        try c1.bindTensor(0, t0);
+        try c1.finish(pso_kv, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expect(graph.isKvGraph());
+
+        // 1. Unbaked replay + all barrier modes refused with zero dispatches.
+        CountingMock.resetCounts();
+        BatchSpy.calls = 0;
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &.{}));
+        for ([_]qs.ReplayGraph.BarrierMode{ .scheduled, .none, .every_cmd }) |mode| {
+            try std.testing.expectError(Error.UnsupportedOperation, graph.replayWithMode(&enc, &.{}, mode));
+        }
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+
+        // 2. Baked fast path MUST also refuse with zero encReplayBatch calls.
+        try graph.bakeReplayBatch();
+        try std.testing.expect(graph.baked_valid);
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &.{}));
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replayWithMode(&enc, &.{}, .none));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+
+        // 3. Nested replay into a recorder-only encoder MUST refuse without appending commands.
+        var outer = qs.ReplayGraph.init(std.testing.allocator);
+        defer outer.deinit();
+        var rec_enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try rec_enc.attachRecorder(&outer);
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&rec_enc, &.{}));
+        try std.testing.expectEqual(@as(usize, 0), outer.cmdCount());
+
+        // 4. Direct cmds.append bypassing CmdBuilder.finish (has_kv_ops == false) is still caught.
+        var manual = qs.ReplayGraph.init(std.testing.allocator);
+        defer manual.deinit();
+        try manual.cmds.append(std.testing.allocator, .{
+            .pso = pso_kv,
+            .binding_start = 0,
+            .binding_count = 0,
+            .barrier_before = false,
+            .use_threadgroups = true,
+            .grid = .{ 1, 1, 1 },
+            .tg = .{ 32, 1, 1 },
+        });
+        try std.testing.expect(manual.isKvGraph());
+        try std.testing.expectError(Error.UnsupportedOperation, manual.replay(&enc, &.{}));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // 5. Recorded via Encoder.attachRecorder: isKvGraph() is set and replay is refused with 0 dispatches.
+        var recorded = qs.ReplayGraph.init(std.testing.allocator);
+        defer recorded.deinit();
+        var cap_enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try cap_enc.attachRecorder(&recorded);
+        const rtick = op_contract.mintReplayTicket();
+        try cap_enc.bindPipeline(rtick, pso_kv);
+        try cap_enc.setTensorReadOnly(t0, 0);
+        try cap_enc.launchThreadgroups(rtick, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try std.testing.expect(recorded.isKvGraph());
+        CountingMock.resetCounts();
+        BatchSpy.calls = 0;
+        try std.testing.expectError(Error.UnsupportedOperation, recorded.replay(&enc, &.{}));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+
+        // 6. clear() resets KV status so subsequent non-KV graphs replay normally.
+        graph.clear();
+        try std.testing.expect(!graph.isKvGraph());
+        var c2 = graph.beginCmd();
+        try c2.bindTensor(0, t0);
+        try c2.finish(pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expect(!graph.isKvGraph());
+        CountingMock.resetCounts();
+        try graph.replay(&enc, &.{});
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+}
+
 test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and refuses unlisted pipelines with zero dispatches" {
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);

@@ -13,6 +13,7 @@ const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const custom_kernel = @import("custom_kernel.zig");
 const arena_mod = @import("arena.zig");
+const kv_kernels = @import("kv/kernels.zig");
 const Error = types.Error;
 const Pipeline = device.Pipeline;
 const Tensor = types.Tensor;
@@ -455,6 +456,16 @@ pub const ReplayGraph = struct {
         return self.cmds.items.len;
     }
 
+    /// Returns `true` when this graph contains any ledger-governed KV kernel dispatch
+    /// (`src/kv/kernels.zig`). KV graphs are refused by `ReplayGraph.replay` and `replayWithMode`
+    /// so callers cannot replay stale KV tables without a fresh ledger lease (`#225` Lane B).
+    pub fn isKvGraph(self: *const ReplayGraph) bool {
+        for (self.cmds.items) |cmd| {
+            if (kv_kernels.isKvKernelId(cmd.pso.kernel_id)) return true;
+        }
+        return false;
+    }
+
     pub const CmdBuilder = struct {
         graph: *ReplayGraph,
         binding_start: u32,
@@ -729,12 +740,15 @@ pub const ReplayGraph = struct {
     }
 
     /// Replay every recorded dispatch onto `enc` using the requested barrier emission policy.
+    /// Refuses KV graphs (`Error.UnsupportedOperation`, zero dispatches) because KV dispatches
+    /// must bind a fresh ledger lease rather than replaying stale page tables (`#225` Lane B).
     pub fn replayWithMode(
         self: *const ReplayGraph,
         enc: *Encoder,
         patch_tensors: []const Tensor,
         barrier_mode: BarrierMode,
     ) Error!void {
+        if (self.isKvGraph()) return Error.UnsupportedOperation;
         try enc.checkLive();
         try self.checkLive(patch_tensors, barrier_mode, enc.vt.kind);
         if (enc.raw != null) {

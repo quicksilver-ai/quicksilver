@@ -449,6 +449,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_thin_f16_nax.metal",
         "packages/groups/ops/kernels/qs_mlx_gemv_f16.metal",
         "packages/groups/ops/kernels/qs_mlx_dot.metal",
+        "packages/groups/ops/kernels/qs_mlx_rope.metal",
     }) |wrapper| {
         flatten_ops_steel.addFileArg(b.path(wrapper));
     }
