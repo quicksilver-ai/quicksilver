@@ -1568,7 +1568,7 @@ static void f_sdpa_gqa(const row *r) {
     mlx_array q=make_with(r->dt,(int[]){d[0],gqa*d[1],sq,d[3]},4,r->seeds[1],signed_value);
     float scale=(float)(1.0/sqrt((double)d[3]));
     const char *mask=causal ? "causal" : "";
-    RUN(sdpa_call(q,k,v,scale,mask,none,false));
+    RUN(sdpa_call(q,k,v,scale,mask,none,none,false));
     release(q); release(k); release(v);
 }
 // Masked/sinks vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
