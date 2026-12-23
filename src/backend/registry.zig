@@ -1773,7 +1773,8 @@ fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
 }
 
 fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
-    const suffix = builtin.target.dynamicLibSuffix();
+    const lib_target = hal.catalog.sharedLibTargetForOs(hal.catalog.osNameFromTag(builtin.os.tag)) orelse return 0;
+    const suffix = lib_target.suffix;
     const allocator = std.heap.c_allocator;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (dir_path.len >= path_buf.len) return 0;
