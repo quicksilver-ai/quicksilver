@@ -11,7 +11,6 @@
 //! `page_size == capacity`) through the exact same `KvPool` and `Step` encode path.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const quickcache = @import("quickcache");
 const kg_llm = @import("quickgroup_llm");
 const qs = @import("../root.zig");
@@ -92,11 +91,6 @@ pub const KvPool = struct {
     k_layers: []Buffer,
     v_layers: []Buffer,
     closed: bool = false,
-
-    /// Test-only red-mutant switch: skips GPU CoW copy dispatch in `encodeCowCopies`.
-    test_skip_cow_for_mutant: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
-    /// Test-only red-mutant switch: corrupts the first uploaded contiguous-mode slot mapping by +1.
-    test_corrupt_contiguous_slot_for_mutant: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     /// Total K+V device bytes per physical page across all layers (helper for `LedgerConfig.bytes_per_page`).
     pub fn bytesPerPage(cfg: KvPoolConfig, page_size: u32) Error!u64 {
@@ -294,6 +288,7 @@ pub const KvPool = struct {
         ctx: *qs.Context,
         view: quickcache.LeaseView,
     ) Error!LeaseGpuTables {
+        _ = self;
         const batch_u32 = std.math.cast(u32, view.entries.len) orelse return Error.InvalidShape;
         const slot_len_u32 = std.math.cast(u32, view.slot_mapping.len) orelse return Error.InvalidShape;
 
@@ -312,17 +307,7 @@ pub const KvPool = struct {
             try bt_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.block_tables));
         }
         if (view.slot_mapping.len > 0) {
-            if (comptime builtin.is_test) {
-                if (self.test_corrupt_contiguous_slot_for_mutant and self.isContiguousMode()) {
-                    const first_corrupt = [_]i32{view.slot_mapping[0] +% 1};
-                    try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
-                    try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(&first_corrupt));
-                } else {
-                    try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
-                }
-            } else {
-                try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
-            }
+            try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
         }
         if (view.seq_lens.len > 0) {
             try sl_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.seq_lens));
@@ -353,9 +338,6 @@ pub const KvPool = struct {
         view: quickcache.LeaseView,
     ) Error!void {
         if (view.cow_copies.len == 0) return;
-        if (comptime builtin.is_test) {
-            if (self.test_skip_cow_for_mutant) return;
-        }
         const ps = self.pageSize();
         for (view.cow_copies) |cow| {
             if (cow.copy_tokens == 0) continue;

@@ -39,6 +39,9 @@ const CountingMock = struct {
     const MAX_SLOTS = 16;
     var bound_bufs: [MAX_SLOTS]?*anyopaque = @splat(null);
     var bound_buf_offsets: [MAX_SLOTS]usize = @splat(0);
+    var next_buf_addr: usize = 0x3000_0000;
+    var pending_cb_fn: ?hal.CmdCompletedFn = null;
+    var pending_cb_ctx: ?*anyopaque = null;
 
     fn resetAll() void {
         compile_calls = 0;
@@ -54,6 +57,9 @@ const CountingMock = struct {
         dispatched_count = 0;
         bound_bufs = @splat(null);
         bound_buf_offsets = @splat(0);
+        next_buf_addr = 0x3000_0000;
+        pending_cb_fn = null;
+        pending_cb_ctx = null;
     }
 
     fn resetCounts() void {
@@ -86,7 +92,9 @@ const CountingMock = struct {
     }
     fn streamRelease(_: *anyopaque) void {}
     fn bufferAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
-        return .{ .raw = @ptrFromInt(0x3000), .host_ptr = null, .len = len, .domain = domain };
+        const addr = next_buf_addr;
+        next_buf_addr += std.mem.alignForward(usize, @max(len, 4096), 4096);
+        return .{ .raw = @ptrFromInt(addr), .host_ptr = null, .len = len, .domain = domain };
     }
     fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
         return @ptrFromInt(0x3100);
@@ -914,69 +922,154 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[1]);
     }
 
-    // 2. ropePagedKvAppend
+    // 2. KvPool + Step pagedAppend, ropePagedAppend, and pagedAttention contracts
     {
-        const cfg: qs.ext.llm.RopeConfig = .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8 };
-        const qkv = makeBufTensor(0x10000, 0, &.{ 2, 32 }, .bfloat16);
-        const qnw = makeBufTensor(0x11000, 0, &.{8}, .bfloat16);
-        const knw = makeBufTensor(0x12000, 0, &.{8}, .bfloat16);
-        const pos = makeBufTensor(0x13000, 0, &.{2}, .int32);
-        const slots = makeBufTensor(0x14000, 0, &.{2}, .int32);
-        const q_out = makeBufTensor(0x15000, 0, &.{ 2, 2, 8 }, .bfloat16);
-        const kc = makeBufTensor(0x16000, 0, &.{ 4, 1, 8 }, .bfloat16);
-        const vc = makeBufTensor(0x17000, 0, &.{ 4, 1, 8 }, .bfloat16);
+        const alloc = std.testing.allocator;
+        var prof: qs.quickdevice.DeviceProfile = .{};
+        defer prof.deinit(alloc);
+        try prof.setField(alloc, .os, .macos, .host);
+        try prof.setField(alloc, .unified_memory, true, .host);
+        try prof.setField(alloc, .page_size, 16384, .host);
+        try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(alloc, .total_memory_bytes, 64 * 1024 * 1024, .host);
+        const kv_facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(kv_facts);
 
-        // Fails on main: strided positions/norm weights, non-finite config, and k_cache==v_cache overlap were not checked.
+        var kv_vt = CountingMock.makeVTable(.metal);
+        kv_vt.cmdAddCompletedHandler = struct {
+            fn f(_: *anyopaque, cb_fn: hal.CmdCompletedFn, cb_ctx: ?*anyopaque) Error!void {
+                CountingMock.pending_cb_fn = cb_fn;
+                CountingMock.pending_cb_ctx = cb_ctx;
+            }
+        }.f;
+        kv_vt.cmdCommitAsync = struct {
+            fn f(_: *anyopaque) Error!void {
+                if (CountingMock.pending_cb_fn) |cb_fn| {
+                    const cb_ctx = CountingMock.pending_cb_ctx;
+                    CountingMock.pending_cb_fn = null;
+                    cb_fn(cb_ctx, 0);
+                }
+            }
+        }.f;
+
+        var kv_ctx = try qs.Context.initForTest(alloc, &kv_vt, kv_facts);
+        defer kv_ctx.deinit();
+        var kv_arena = try kv_ctx.createArena(65536);
+        defer kv_arena.deinit();
+
+        var ledger = try qs.kv.Ledger.init(alloc, .{
+            .max_slots = 4,
+            .num_pages = 4,
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
+            .enforce_owner_thread = true,
+        });
+        defer ledger.deinit();
+        var pool = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+            .num_layers = 1,
+            .num_kv_heads = 1,
+            .head_dim = 8,
+        });
+        defer pool.deinit();
+        const seq = try pool.open();
+
+        var qkv_buf = try kv_ctx.allocBuffer(2 * 32 * 2);
+        defer qkv_buf.deinit();
+        var qnw_buf = try kv_ctx.allocBuffer(8 * 2);
+        defer qnw_buf.deinit();
+        var knw_buf = try kv_ctx.allocBuffer(8 * 2);
+        defer knw_buf.deinit();
+        var pos_buf = try kv_ctx.allocBuffer(2 * 4);
+        defer pos_buf.deinit();
+        var k_in_buf = try kv_ctx.allocBuffer(2 * 1 * 8 * 2);
+        defer k_in_buf.deinit();
+        var v_in_buf = try kv_ctx.allocBuffer(2 * 1 * 8 * 2);
+        defer v_in_buf.deinit();
+        var q_attn_buf = try kv_ctx.allocBuffer(1 * 2 * 2 * 8 * 2);
+        defer q_attn_buf.deinit();
+
+        const qkv = try qkv_buf.asTensor(&.{ 2, 32 }, .bfloat16);
+        const qnw = try qnw_buf.asTensor(&.{8}, .bfloat16);
+        const knw = try knw_buf.asTensor(&.{8}, .bfloat16);
+        const pos = try pos_buf.asTensor(&.{2}, .int32);
         const pos_strided = makeStridedTensor(0x13000, 0, &.{2}, &.{2}, .int32);
         const qnw_strided = makeStridedTensor(0x11000, 0, &.{8}, &.{2}, .bfloat16);
+        const k_in = try k_in_buf.asTensor(&.{ 2, 1, 8 }, .bfloat16);
+        const v_in = try v_in_buf.asTensor(&.{ 2, 1, 8 }, .bfloat16);
+        const v_strided = makeStridedTensor(0x15000, 0, &.{ 2, 1, 8 }, &.{ 16, 16, 2 }, .bfloat16);
+        const q_attn = try q_attn_buf.asTensor(&.{ 1, 2, 2, 8 }, .bfloat16);
+        const rcfg: qs.kv.RopeAppendConfig = .{ .hq = 2, .rope_dims = 8 };
+        const acfg: qs.kv.PagedAttentionConfig = .{ .scale = 0.25 };
+        const toks2 = [_]i32{ 1, 2 };
+
+        // Contract refusals on Step.ropePagedAppend (non-finite config, strided inputs, bad dtype, overflow hq).
+        const rope_bad_cases = [_]struct {
+            pos_t: Tensor,
+            qnw_t: ?Tensor,
+            knw_t: ?Tensor,
+            cfg: qs.kv.RopeAppendConfig,
+            want: Error,
+        }{
+            .{ .pos_t = pos_strided, .qnw_t = qnw, .knw_t = knw, .cfg = rcfg, .want = Error.InvalidShape },
+            .{ .pos_t = pos, .qnw_t = qnw_strided, .knw_t = knw, .cfg = rcfg, .want = Error.InvalidShape },
+            .{ .pos_t = pos, .qnw_t = qnw, .knw_t = knw, .cfg = .{ .hq = 2, .rope_dims = 8, .rope_theta = std.math.nan(f64) }, .want = Error.InvalidShape },
+            .{ .pos_t = pos, .qnw_t = qnw, .knw_t = knw, .cfg = .{ .hq = 2, .rope_dims = 8, .rope_theta = std.math.inf(f64) }, .want = Error.InvalidShape },
+            .{ .pos_t = pos, .qnw_t = qnw, .knw_t = knw, .cfg = .{ .hq = 2, .rope_dims = 8, .pos_scale = std.math.nan(f32) }, .want = Error.InvalidShape },
+            .{ .pos_t = pos, .qnw_t = qnw, .knw_t = knw, .cfg = .{ .hq = 2, .rope_dims = 8, .eps = std.math.inf(f32) }, .want = Error.InvalidShape },
+            .{ .pos_t = pos, .qnw_t = qnw, .knw_t = knw, .cfg = .{ .hq = std.math.maxInt(u32), .rope_dims = 8 }, .want = Error.InvalidShape },
+            .{ .pos_t = makeBufTensor(0x13000, 0, &.{2}, .float32), .qnw_t = null, .knw_t = null, .cfg = rcfg, .want = Error.InvalidDType },
+        };
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos_strided, slots, q_out, kc, vc, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw_strided, knw, pos, slots, q_out, kc, vc, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, kc, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.nan(f64) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.inf(f64) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .pos_scale = std.math.nan(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .eps = std.math.inf(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = std.math.maxInt(u32), .hkv = 1, .head_dim = 8, .rope_dims = 8 }));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, null, null, makeBufTensor(0x13000, 0, &.{2}, .float32), slots, q_out, kc, vc, cfg));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePagedKvAppendForTest(cuda_dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg));
+        for (rope_bad_cases) |bc| {
+            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            defer st.deinit();
+            const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
+            try std.testing.expectError(bc.want, st.ropePagedAppend(lease, 0, qkv, bc.qnw_t, bc.knw_t, bc.pos_t, bc.cfg));
+            try st.finish();
+        }
+        // Contract refusals on Step.pagedAppend (strided v, dtype mismatch, shape mismatch).
+        {
+            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            defer st.deinit();
+            const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
+            try std.testing.expectError(Error.InvalidShape, st.pagedAppend(lease, 0, k_in, v_strided));
+            try st.finish();
+        }
+        // Contract refusals on Step.pagedAttention (non-finite scale/softcap, negative softcap).
+        for ([_]qs.kv.PagedAttentionConfig{
+            .{ .scale = std.math.nan(f32) },
+            .{ .scale = 0.25, .softcap = std.math.inf(f32) },
+            .{ .scale = 0.25, .softcap = -1.0 },
+        }) |bad_acfg| {
+            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            defer st.deinit();
+            const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
+            try std.testing.expectError(Error.InvalidShape, st.pagedAttention(lease, 0, q_attn, bad_acfg));
+            try st.finish();
+        }
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
+        // Valid dispatches through KvPool + Step emit exact single-owner kernels.
         CountingMock.resetCounts();
-        try qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg);
-        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        {
+            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            defer st.deinit();
+            const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
+            _ = try st.ropePagedAppend(lease, 0, qkv, qnw, knw, pos, rcfg);
+            try st.pagedAppend(lease, 0, k_in, v_in);
+            _ = try st.pagedAttention(lease, 0, q_attn, acfg);
+            try st.submit();
+            _ = try st.wait();
+        }
+        try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
-    }
+        try std.testing.expectEqualStrings("qs_llm_paged_kv_append_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[2]);
 
-    // 3. pagedGqaAttention
-    {
-        const cfg: qs.ext.llm.PagedAttnConfig = .{ .page_size = 4, .scale = 0.25 };
-        const q = makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
-        const kc = makeBufTensor(0x21000, 0, &.{ 2, 4, 1, 8 }, .bfloat16);
-        const vc = makeBufTensor(0x22000, 0, &.{ 2, 4, 1, 8 }, .bfloat16);
-        const bt = makeBufTensor(0x23000, 0, &.{ 1, 2 }, .int32);
-        const sl = makeBufTensor(0x24000, 0, &.{1}, .int32);
-        const out = makeBufTensor(0x25000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
-
-        // Fails on main: out == q overlap, strided block_tables/seq_lens, non-finite config, and >maxInt(i32) page_size.
-        const bt_strided = makeStridedTensor(0x23000, 0, &.{ 1, 2 }, &.{ 4, 2 }, .int32);
-        const sl_strided = makeStridedTensor(0x24000, 0, &.{2}, &.{2}, .int32);
-        CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, q, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt_strided, sl, out, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl_strided, out, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = std.math.maxInt(u32), .scale = 0.25 }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = std.math.nan(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = std.math.inf(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = -1.0 }));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, makeBufTensor(0x24000, 0, &.{1}, .float32), out, cfg));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.pagedGqaAttentionForTest(cuda_dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg));
-        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-
-        CountingMock.resetCounts();
-        try qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg);
-        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[0]);
+        _ = try pool.end(seq, 0, null);
+        try pool.close();
+        try ledger.close();
     }
 
     // 4. moeRouteTopK
