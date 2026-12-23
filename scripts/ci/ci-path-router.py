@@ -41,6 +41,7 @@ BATCH_BRANCH_PREFIX = "ci-batch/"
 BATCH_NAX_CONTEXT = "quicksilver/gpu-nax-batch"
 BATCH_REQUIRED_JOBS = ("build-and-test-macos", "fsopen Linux tests")
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
+GENERIC_DOC_BASENAMES = frozenset({"README.md", "SKILL.md", "NOTICE"})
 SMOKE_GPU_FILTER = "gpu_tests.device_nax.test."
 MAX_EXPLICIT_PARITY_ROWS = 200
 
@@ -405,7 +406,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/attn/kernels/shared/attn_merge.qk.hpp": ("sdpa",),
     "packages/groups/attn/kernels/shared/attn_score_hooks.h": ("sdpa",),
     "packages/groups/attn/kernels/shared/attn_tiles.h": ("sdpa",),
-    "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal": ("sdpa",),
     "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp": ("sdpa",),
     "packages/groups/elem/kernels/qs_elem_nn_sdpa.qk.hpp": ("sdpa", "norm", "llm_conv"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/sdpa_vector.h": ("sdpa",),
@@ -414,26 +414,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/params.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/transforms.h": ("sdpa",),
     # Matmul / GEMM / GEMV / dot
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm.metal": ("matmul",),
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm_fused.metal": ("matmul",),
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm_splitk.metal": ("matmul",),
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm_thin.metal": ("matmul",),
-    "packages/groups/nax/kernels/qs_mlx_nax_splitk_accum.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_dot.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_gemv_bf16.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_gemv_f16.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_gemv_f32.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_bf16.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_bf16_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_f16.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_f16_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_f32.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_f32_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_splitk_bf16_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_splitk_f16_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_splitk_f32_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_thin_bf16_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_thin_f16_nax.metal": ("matmul",),
     "packages/groups/ops/kernels/qs_ops_matmul.qk.hpp": ("matmul",),
     "packages/groups/ops/kernels/qs_ops_matmul_mlx.qk.hpp": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/dot.h": ("matmul",),
@@ -451,25 +431,8 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/params.h": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/transforms.h": ("matmul",),
     # Quant / QMM / QMV / Gather-QMM / MXFP
-    "packages/groups/gather/kernels/qs_mlx_fp_gather.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_fp_gather_nax.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_gather_offsets.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_gather.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_gather_nax.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmm.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f16.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f16_nax.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f32.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f32_nax.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmm_nax.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmv_bf16.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmv_f16.metal": ("quant",),
-    "packages/groups/gather/kernels/qs_mlx_quantized_qmv_f32.metal": ("quant",),
-    "packages/groups/nax/kernels/qs_mlx_nax_qmm.metal": ("quant",),
     "packages/groups/nax/kernels/qs_mxfp.metal": ("quant",),
     "packages/groups/nax/kernels/qs_nax_ops.metal": ("matmul", "quant", "sdpa", "norm"),
-    "packages/groups/ops/kernels/qs_mlx_dequantize.metal": ("quant",),
-    "packages/groups/ops/kernels/qs_mlx_fp_dequantize.metal": ("quant",),
     "packages/groups/formats/kernels/qs_formats_decode.qk.hpp": ("quant",),
     "packages/groups/formats/kernels/qs_formats_quant.qk.hpp": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp4.h": ("quant",),
@@ -480,9 +443,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_nax.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_utils.h": ("quant",),
     # Norm / Softmax
-    "packages/groups/ops/kernels/qs_mlx_layer_norm.metal": ("norm",),
-    "packages/groups/ops/kernels/qs_mlx_rms_norm.metal": ("norm",),
-    "packages/groups/ops/kernels/qs_mlx_softmax.metal": ("norm",),
     "packages/groups/ops/kernels/qs_ops_norm_reduce.qk.hpp": ("norm", "reduce"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/layer_norm.metal": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rms_norm.metal": ("norm",),
@@ -490,7 +450,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.metal": ("norm",),
     # Reduce / ArgReduce
     "packages/groups/elem/kernels/qs_elem_reduce_tile.qk.hpp": ("reduce", "norm"),
-    "packages/groups/ops/kernels/qs_mlx_arg_reduce.metal": ("reduce",),
     "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp": ("reduce", "llm_conv"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/arg_reduce.metal": ("reduce",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/atomic.h": ("reduce",),
@@ -502,7 +461,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/reduction/reduce_init.h": ("reduce",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/reduction/reduce_row.h": ("reduce",),
     # RoPE
-    "packages/groups/ops/kernels/qs_mlx_rope.metal": ("rope",),
     "packages/groups/common/include/qs_rope_math.h": ("rope",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rope.metal": ("rope",),
     # Unary / Binary
@@ -523,6 +481,54 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/llm/kernels/qs_llm_core.qk.hpp": ("llm_conv",),
     "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp": ("llm_conv", "elem_unary_binary"),
 }
+
+# Family-prefix rules for generated/stock-ported `qs_mlx_*.metal` wrappers (#1369/#1427).
+# Any kernel file not matching KERNEL_PATH_EXACT, KERNEL_PATH_GLOBS, or FUSION_KERNEL_GLOBS fails closed to `full`.
+KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # Attention / SDPA
+    ("packages/groups/nax/kernels/qs_mlx_nax_sdpa*.metal", ("sdpa",)),
+    ("packages/groups/ops/kernels/qs_mlx_sdpa*.metal", ("sdpa",)),
+    ("packages/groups/ops/kernels/qs_mlx_steel_attention*.metal", ("sdpa",)),
+    # Matmul / GEMM / GEMV / dot
+    ("packages/groups/nax/kernels/qs_mlx_nax_gemm*.metal", ("matmul",)),
+    ("packages/groups/nax/kernels/qs_mlx_nax_splitk*.metal", ("matmul",)),
+    ("packages/groups/ops/kernels/qs_mlx_dot*.metal", ("matmul",)),
+    ("packages/groups/ops/kernels/qs_mlx_gemv*.metal", ("matmul",)),
+    ("packages/groups/ops/kernels/qs_mlx_steel_gemm*.metal", ("matmul",)),
+    # Quant / QMM / QMV / Gather-QMM / MXFP
+    ("packages/groups/gather/kernels/qs_mlx_fp_gather*.metal", ("quant",)),
+    ("packages/groups/gather/kernels/qs_mlx_gather_offsets*.metal", ("quant",)),
+    ("packages/groups/gather/kernels/qs_mlx_quantized_*.metal", ("quant",)),
+    ("packages/groups/nax/kernels/qs_mlx_nax_qmm*.metal", ("quant",)),
+    ("packages/groups/ops/kernels/qs_mlx_dequantize*.metal", ("quant",)),
+    ("packages/groups/ops/kernels/qs_mlx_fp_dequantize*.metal", ("quant",)),
+    ("packages/groups/ops/kernels/qs_mlx_quantize*.metal", ("quant",)),
+    # Norm / Softmax
+    ("packages/groups/ops/kernels/qs_mlx_layer_norm*.metal", ("norm",)),
+    ("packages/groups/ops/kernels/qs_mlx_rms_norm*.metal", ("norm",)),
+    ("packages/groups/ops/kernels/qs_mlx_softmax*.metal", ("norm",)),
+    # Reduce / ArgReduce
+    ("packages/groups/elem/kernels/qs_mlx_reduce_*.metal", ("reduce",)),
+    ("packages/groups/ops/kernels/qs_mlx_reduce_*.metal", ("reduce",)),
+    ("packages/groups/ops/kernels/qs_mlx_arg_reduce*.metal", ("reduce",)),
+    # RoPE
+    ("packages/groups/ops/kernels/qs_mlx_rope*.metal", ("rope",)),
+    # Unary / Binary / Compiled elementwise
+    ("packages/groups/elem/kernels/qs_erfinv.h", ("elem_unary_binary",)),
+    ("packages/groups/elem/kernels/qs_mlx_binary_*.metal", ("elem_unary_binary",)),
+    ("packages/groups/elem/kernels/qs_mlx_unary*.metal", ("elem_unary_binary",)),
+    ("packages/groups/elem/kernels/qs_mlx_compiled*.metal", ("elem_unary_binary", "fusion")),
+    ("packages/groups/ops/kernels/qs_mlx_binary_*.metal", ("elem_unary_binary",)),
+    ("packages/groups/ops/kernels/qs_mlx_unary*.metal", ("elem_unary_binary",)),
+    # Movement / Indexing / Sort / Scan / Random / Conv
+    ("packages/groups/ops/kernels/qs_mlx_copy*.metal", ("movement",)),
+    ("packages/groups/ops/kernels/qs_mlx_indexing*.metal", ("movement",)),
+    ("packages/groups/ops/kernels/qs_mlx_arange*.metal", ("movement",)),
+    ("packages/groups/ops/kernels/qs_mlx_random*.metal", ("index_sort_scan_rand",)),
+    ("packages/groups/ops/kernels/qs_mlx_scan*.metal", ("index_sort_scan_rand",)),
+    ("packages/groups/ops/kernels/qs_mlx_sort*.metal", ("index_sort_scan_rand",)),
+    ("packages/groups/ops/kernels/qs_mlx_conv*.metal", ("llm_conv",)),
+)
 
 # Fusion / NAX-composable kernel globs (explicitly mapped to `fusion` family).
 FUSION_KERNEL_GLOBS: tuple[str, ...] = (
@@ -733,7 +739,9 @@ def is_candidate_doc(rel_path: str) -> bool:
 
 def needles_for_path(rel_path: str) -> list[str]:
     p = pathlib.PurePosixPath(rel_path)
-    out = [rel_path, p.name]
+    out = [rel_path]
+    if p.name not in GENERIC_DOC_BASENAMES:
+        out.append(p.name)
     parts = p.parts
     if len(parts) >= 3 and parts[0] == "docs":
         for i in range(2, len(parts)):
@@ -745,7 +753,14 @@ def is_referenced_in_tree(repo: pathlib.Path, tree: str, needles: list[str], exc
     cmd = ["git", "-C", str(repo), "grep", "-l", "-F"]
     for n in needles:
         cmd.extend(["-e", n])
-    cmd.extend([tree, "--", ".", ":(exclude,glob)*.md", ":(exclude,glob)docs/**/*.md"])
+    cmd.extend([
+        tree,
+        "--",
+        ".",
+        ":(exclude,glob)*.md",
+        ":(exclude,glob)**/*.md",
+        ":(exclude,glob)docs/**",
+    ])
     for ex in sorted(exclude):
         cmd.append(f":(exclude,literal){ex}")
     proc = subprocess.run(cmd, capture_output=True, check=False)
@@ -1412,14 +1427,20 @@ def _plan_pr_scopes(
     def full(why: str) -> tuple[str, list[str], list[str], str, list[str], str]:
         return ("full", [], [], "full", [], why)
 
+    def _match_kernel_glob(path: str) -> tuple[str, ...] | None:
+        for pat, fams in KERNEL_PATH_GLOBS:
+            if match_any_glob(path, (pat,)):
+                return fams
+        return None
+
     for p in files:
-        if p in KERNEL_PATH_EXACT:
-            fams = KERNEL_PATH_EXACT[p]
+        k_fams = KERNEL_PATH_EXACT.get(p) or _match_kernel_glob(p)
+        if k_fams is not None:
             # Fail-closed invariant (#1427): a changed kernel without any mapped parity row runs full.
-            fam_exps = {e for f in fams for e in FAMILIES[f]["exports"]}
+            fam_exps = {e for f in k_fams for e in FAMILIES[f]["exports"]}
             if all_table_exports and not (fam_exps & all_table_exports):
                 return full(f"changed kernel has no mapped parity rows: {p}")
-            families.update(fams)
+            families.update(k_fams)
             has_mapped_kernel = True
             m_grp = re.match(r"^packages/groups/([^/]+)/", p)
             if m_grp:
@@ -1662,6 +1683,161 @@ def verify_green_batch_for_tree(
     )
 
 
+# ---- Linux subsystem job scoping on `pull_request` (#1427 follow-up). ----
+# On `push` (including `ci-batch/**` and `main`) or any unrecognized path, ALL 4 Linux subsystem jobs run (fail-closed).
+LINUX_CORE_ALL_GLOBS: tuple[str, ...] = (
+    ".github/**",
+    "build.zig",
+    "build.zig.zon",
+    "quickpack.yaml",
+    "scripts/ci/**",
+    "scripts/check-*.py",
+    "scripts/check-*.sh",
+    "scripts/test-check-*.py",
+    "scripts/gate-runners.tsv",
+)
+
+LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
+    "docs/**",
+    "*.md",
+    "**/*.md",
+    "bindings/**",
+    "packages/groups/*/kernels/**",
+    "packages/groups/*/root.zig",
+    "packages/groups/*/msl.zig",
+    "packages/groups/*/NOTICE",
+    "packages/groups/*/src/**",
+    "packages/groups/*/test/**",
+    "packages/groups/qwen4/reference/**",
+    "packages/groups/fusion_gen_main.zig",
+    "packages/mlx_stock_metal/**",
+    "packages/backends/quickcuda/**",
+    "packages/backends/quickrdna4/**",
+    "packages/backends/quickhip/**",
+    "src/ops.zig",
+    "src/mlx_nax_*.zig",
+    "src/mlx_sdpa_*.zig",
+    "src/mlx_mxfp.zig",
+    "src/quant_admit_rows.zig",
+    "src/rms_reference.zig",
+    "src/llm.zig",
+    "src/llm_*.zig",
+    "src/weights.zig",
+    "src/metal_units.zig",
+    "src/gpu_tests/**",
+    "src/mlx_compat/stock_*.zig",
+    "src/mlx_compat/host_f64_ops.*",
+    "src/mlx_compat/array_format.zig",
+    "src/mlx_compat/exports.zig",
+    "scripts/abi/parity*",
+    "scripts/abi/values.h",
+    "scripts/abi/callscan.py",
+    "scripts/abi/opdiff.py",
+    "scripts/abi/sweep.py",
+    "scripts/abi/check-model.py",
+    "scripts/abi/test-*.py",
+    "scripts/bf16-fptrunc-allowlist.tsv",
+)
+
+LINUX_TSAN_GLOBS: tuple[str, ...] = (
+    "include/**",
+    "src/backend/**",
+    "src/c/**",
+    "src/mlx_compat/**",
+    "src/buffer*.zig",
+    "src/encoder*.zig",
+    "src/registry*.zig",
+    "src/residency*.zig",
+    "src/hold*.zig",
+    "src/slice_a*.zig",
+    "src/device*.zig",
+    "src/custom_kernel*.zig",
+    "src/memory*.zig",
+    "src/root.zig",
+    "src/types.zig",
+    "src/tests.zig",
+    "src/*_test*.zig",
+    "packages/quickserve/**",
+    "packages/quickengine/**",
+    "packages/quicktok/**",
+    "packages/quickbatch/**",
+    "packages/quickdraft/**",
+    "packages/quickstream/**",
+    "packages/quickquant/**",
+    "packages/quickkv/**",
+    "packages/quickformats/**",
+)
+
+LINUX_QPK_GLOBS: tuple[str, ...] = (
+    "packages/quickpack/**",
+    "packages/quickdevice/**",
+    "packages/qsyaml/**",
+    "packages/qsenv/**",
+    "adapters/**",
+    "scripts/*qpk*",
+    "scripts/install-qpk.sh",
+    "scripts/test-adapters.sh",
+    "scripts/test-package-qpk.sh",
+    "scripts/test-qsrv-*",
+)
+
+LINUX_FSOPEN_GLOBS: tuple[str, ...] = (
+    "packages/fsopen/**",
+    "packages/quickdevice/**",
+    "src/registry*.zig",
+    "src/backend/**",
+    "scripts/ci/run-test",
+)
+
+LINUX_MG1_GLOBS: tuple[str, ...] = (
+    "src/zigcheck/**",
+    "scripts/test-mg1-*",
+    "scripts/check-package-graph*",
+    "packages/groups/*/backends.tsv",
+    "**/quickpack.yaml",
+    "**/.paths",
+)
+
+
+def _plan_linux_jobs(files: list[str]) -> tuple[bool, bool, bool, bool, str]:
+    """Return (run_quickpack, run_fsopen, run_tsan, run_mg1, reason) for a non-docs PR. Fail-closed on unknown paths."""
+    if not files:
+        return True, True, True, True, "empty diff -> all Linux jobs"
+    qpk = False
+    fsopen = False
+    tsan = False
+    mg1 = False
+    for p in files:
+        if match_any_glob(p, LINUX_CORE_ALL_GLOBS):
+            return True, True, True, True, f"core/CI path ({p}) -> all Linux jobs"
+        matched = False
+        if p.endswith(".sh"):
+            fsopen = True
+            matched = True
+        if match_any_glob(p, LINUX_MG1_GLOBS):
+            mg1 = True
+            if p.endswith(("quickpack.yaml", ".paths")):
+                qpk = True
+            matched = True
+        if match_any_glob(p, LINUX_FSOPEN_GLOBS):
+            fsopen = True
+            if p.startswith("packages/fsopen/"):
+                qpk = True
+            matched = True
+        if match_any_glob(p, LINUX_QPK_GLOBS):
+            qpk = True
+            matched = True
+        if match_any_glob(p, LINUX_GPU_OP_ONLY_GLOBS):
+            matched = True
+        elif match_any_glob(p, LINUX_TSAN_GLOBS):
+            tsan = True
+            matched = True
+        if not matched:
+            return True, True, True, True, f"unknown path ({p}) -> all Linux jobs (fail-closed)"
+    active = [name for name, on in (("quickpack", qpk), ("fsopen", fsopen), ("tsan", tsan), ("mg1", mg1)) if on]
+    return qpk, fsopen, tsan, mg1, f"linux PR jobs: {','.join(active) if active else 'static-only'}"
+
+
 def decide(
     repo: pathlib.Path,
     event: str,
@@ -1674,6 +1850,8 @@ def decide(
     batch_reason: str = "",
 ) -> dict[str, object]:
     batch_ok = bool(event == "push" and batch_tree_verified)
+    run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = False
+    linux_reason = ""
     if event != "pull_request":
         if batch_ok:
             docs_only = False
@@ -1682,11 +1860,14 @@ def decide(
             parity_scope, parity_exports, parity_rows = "full", [], []
             gpu_test_scope, gpu_test_filters = "full", []
             scope_reason = "skipped redundant main build (identical tree already verified green on ci-batch)"
+            linux_reason = "skipped redundant main Linux jobs (batch-tree-verified)"
         else:
             docs_only, run_builds, reason = False, True, f"event={event} always runs all builds"
             parity_scope, parity_exports, parity_rows = "full", [], []
             gpu_test_scope, gpu_test_filters = "full", []
             scope_reason = f"event={event} always runs full parity and GPU tests"
+            run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = True
+            linux_reason = f"event={event} runs all Linux jobs"
     else:
         files = [_norm(p) for p in changed_files if p.strip()]
         if not files:
@@ -1694,6 +1875,8 @@ def decide(
             parity_scope, parity_exports, parity_rows = "full", [], []
             gpu_test_scope, gpu_test_filters = "full", []
             scope_reason = "empty diff (fail-closed: full)"
+            run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = True
+            linux_reason = "empty diff -> all Linux jobs"
         elif all(is_candidate_doc(p) for p in files):
             needles = list(dict.fromkeys(n for p in files for n in needles_for_path(p)))
             exclude = set(files)
@@ -1702,16 +1885,20 @@ def decide(
                 parity_scope, parity_exports, parity_rows, gpu_test_scope, gpu_test_filters, scope_reason = _plan_pr_scopes(
                     repo, files, base_sha, head_sha
                 )
+                run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = True
+                linux_reason = "referenced doc -> all Linux jobs"
             else:
                 docs_only, run_builds, reason = True, False, f"docs-only ({len(files)} unreferenced doc/image file(s))"
                 parity_scope, parity_exports, parity_rows = "scoped", [], []
                 gpu_test_scope, gpu_test_filters = "scoped", [SMOKE_GPU_FILTER]
                 scope_reason = "docs-only (builds skipped)"
+                linux_reason = "docs-only (Linux builds skipped)"
         else:
             docs_only, run_builds, reason = False, True, "non-doc path changed -> run all builds"
             parity_scope, parity_exports, parity_rows, gpu_test_scope, gpu_test_filters, scope_reason = _plan_pr_scopes(
                 repo, files, base_sha, head_sha
             )
+            run_linux_qpk, run_linux_fsopen, run_linux_tsan, run_linux_mg1, linux_reason = _plan_linux_jobs(files)
 
     outputs = {
         "docs_only": "true" if docs_only else "false",
@@ -1722,19 +1909,28 @@ def decide(
         "parity_rows": ",".join(parity_rows),
         "gpu_test_scope": gpu_test_scope,
         "gpu_test_filters": ",".join(gpu_test_filters),
+        "run_linux_quickpack": "true" if run_linux_qpk else "false",
+        "run_linux_fsopen": "true" if run_linux_fsopen else "false",
+        "run_linux_tsan": "true" if run_linux_tsan else "false",
+        "run_linux_mg1": "true" if run_linux_mg1 else "false",
     }
     return {
         "event": event,
         "docs_only": docs_only,
         "run_builds": run_builds,
         "batch_tree_verified": batch_ok,
-        "reason": reason,
         "parity_scope": parity_scope,
         "parity_exports": parity_exports,
         "parity_rows": parity_rows,
         "gpu_test_scope": gpu_test_scope,
         "gpu_test_filters": gpu_test_filters,
+        "run_linux_quickpack": run_linux_qpk,
+        "run_linux_fsopen": run_linux_fsopen,
+        "run_linux_tsan": run_linux_tsan,
+        "run_linux_mg1": run_linux_mg1,
+        "reason": reason,
         "scope_reason": scope_reason,
+        "linux_reason": linux_reason,
         "outputs": outputs,
     }
 

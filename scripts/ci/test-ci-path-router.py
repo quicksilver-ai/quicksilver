@@ -239,7 +239,11 @@ class CiPathRouterTests(unittest.TestCase):
                     rf"(?m)^\s+{re.escape(env_var)}:\s*\$\{{\{{\s*needs\.{re.escape(part_job)}\.result\s*\}}\}}\s*$",
                     f"{job_id} env missing {env_var}: ${{{{ needs.{part_job}.result }}}}",
                 )
-                self.assertIn(f'"{part_job}:${{{env_var}}}"', script, f"{job_id} loop missing {part_job}:${{{env_var}}}")
+                self.assertRegex(
+                    script,
+                    rf'"{re.escape(part_job)}:(?:\$\{{[A-Z0-9_]+\}}:)?\$\{{{re.escape(env_var)}\}}"',
+                    f"{job_id} loop missing {part_job}:...:${{{env_var}}}",
+                )
             return script
 
         macos_script = assert_aggregator_wiring(
@@ -397,20 +401,29 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
             "BATCH_TREE_VERIFIED": "false",
+            "RUN_LINUX_QPK": "true",
+            "RUN_LINUX_FSOPEN": "true",
+            "RUN_LINUX_TSAN": "true",
             "RES_STATIC": "success",
             "RES_TSAN": "success",
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
             "RES_QPK_PROJECTS": "success",
         }
-        docs_lin = {
+        scoped_lin = {
             **base_lin,
-            "RUN_BUILDS": "false",
-            "RES_STATIC": "skipped",
+            "RUN_LINUX_QPK": "false",
+            "RUN_LINUX_FSOPEN": "false",
+            "RUN_LINUX_TSAN": "false",
             "RES_TSAN": "skipped",
             "RES_FSOPEN": "skipped",
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
+        }
+        docs_lin = {
+            **scoped_lin,
+            "RUN_BUILDS": "false",
+            "RES_STATIC": "skipped",
         }
         push_batch_verified_lin = {
             **docs_lin,
@@ -418,8 +431,14 @@ class CiPathRouterTests(unittest.TestCase):
             "BATCH_TREE_VERIFIED": "true",
         }
         self.assertEqual(run_agg(linux_script, base_lin), 0)
+        self.assertEqual(run_agg(linux_script, scoped_lin), 0)
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
         self.assertEqual(run_agg(linux_script, push_batch_verified_lin), 0)
+        # Non-PR events with run_builds=true must fail closed if any RUN_LINUX_* flag is false.
+        self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "push"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "merge_group"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_LINUX_QPK": ""}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "RES_QPK": "failure"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "EVENT_NAME": "merge_group"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
@@ -866,6 +885,99 @@ class CiPathRouterTests(unittest.TestCase):
                     plan = json.loads(res.stdout)
                     self.assertEqual(plan["parity_scope"], "full", plan)
                     self.assertEqual(plan["gpu_test_scope"], "full", plan)
+
+    def test_18_docs_only_excludes_markdown_and_svg_refs(self) -> None:
+        # #1440 regression: editing top-level docs/*.md linked only from other *.md / docs/*.svg
+        # MUST be docs_only=true; genuinely code/workflow-checked docs MUST stay run_builds=true.
+        docs_pr = [
+            "docs/" "ARCHI" "TECTURE.md",
+            "docs/" "KERNEL-" "GROUPS.md",
+            "docs/" "METAL-" "DESIGN.md",
+            "docs/" "METAL-" "EPIC.md",
+            "docs/" "QUICKPACK-" "DESIGN.md",
+            "docs/" "sp" "ecs/" "kv-" "ownership.md",
+        ]
+        plan = self._decide(docs_pr)
+        self.assertTrue(plan["docs_only"], plan)
+        self.assertFalse(plan["run_builds"], plan)
+        for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
+            self.assertEqual(plan["outputs"][k], "false", plan)
+
+        for checked_doc in ("docs/" "ENVIRON" "MENT.md", "docs/" "YAML-" "SUBSET.md", "docs/" "QUICKPACK-" "SUPPORT.md"):
+            with self.subTest(checked_doc=checked_doc):
+                p = self._decide([checked_doc])
+                self.assertFalse(p["docs_only"], p)
+                self.assertTrue(p["run_builds"], p)
+
+    def test_19_linux_job_scoping_and_kernel_globs(self) -> None:
+        # 1-file kernel PR: scoped parity + skips heavy non-relevant Linux subsystem jobs.
+        p_kern = self._decide(["packages/groups/elem/kernels/qs_mlx_compiled_extra.metal"])
+        self.assertEqual(p_kern["parity_scope"], "scoped", p_kern)
+        self.assertIn("mlx_compile", p_kern["parity_exports"], p_kern)
+        self.assertFalse(p_kern["run_linux_quickpack"], p_kern)
+        self.assertFalse(p_kern["run_linux_fsopen"], p_kern)
+        self.assertFalse(p_kern["run_linux_tsan"], p_kern)
+        self.assertFalse(p_kern["run_linux_mg1"], p_kern)
+
+        # Stock-ported qs_mlx_* glob routing (#1369) vs unknown kernel fail-closed.
+        p_sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_sdpa_d512_bf16.metal"])
+        self.assertEqual(p_sdpa["parity_scope"], "scoped", p_sdpa)
+        self.assertIn("mlx_fast_scaled_dot_product_attention", p_sdpa["parity_exports"], p_sdpa)
+        p_unk_k = self._decide(["packages/groups/ops/kernels/qs_mystery_unmapped.metal"])
+        self.assertEqual(p_unk_k["parity_scope"], "full", p_unk_k)
+
+        # Runtime/residency PR -> runs tsan-linux, skips quickpack/fsopen/mg1.
+        p_rt = self._decide(["src/residency_hold_tests.zig", "src/mlx_compat/mlx.zig"])
+        self.assertTrue(p_rt["run_linux_tsan"], p_rt)
+        self.assertFalse(p_rt["run_linux_quickpack"], p_rt)
+        self.assertFalse(p_rt["run_linux_fsopen"], p_rt)
+        self.assertFalse(p_rt["run_linux_mg1"], p_rt)
+
+        # Quickpack PR -> runs quickpack, skips tsan/fsopen/mg1.
+        p_qpk = self._decide(["packages/quickpack/src/main.zig"])
+        self.assertTrue(p_qpk["run_linux_quickpack"], p_qpk)
+        self.assertFalse(p_qpk["run_linux_tsan"], p_qpk)
+        self.assertFalse(p_qpk["run_linux_fsopen"], p_qpk)
+        self.assertFalse(p_qpk["run_linux_mg1"], p_qpk)
+
+        # Core/build/unknown path or push event -> fail-closed: all 4 Linux jobs run.
+        for files, ev in (
+            (["build.zig"], "pull_request"),
+            (["unclassified/path.txt"], "pull_request"),
+            (["packages/groups/ops/kernels/qs_mlx_sdpa_d512_bf16.metal"], "push"),
+        ):
+            with self.subTest(files=files, ev=ev):
+                p = self._decide(files, event=ev)
+                for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
+                    self.assertTrue(p[k], p)
+
+    def test_20_all_workflow_zig_downloads_are_cached(self) -> None:
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        uncached: list[str] = []
+        for wf in sorted(wf_dir.glob("*.yml")):
+            lines = wf.read_text(encoding="utf-8").splitlines()
+            cur_job = None
+            has_zig_fetch = False
+            has_zig_cache = False
+
+            def check_job() -> None:
+                if cur_job and has_zig_fetch and not has_zig_cache:
+                    uncached.append(f"{wf.name}:{cur_job}")
+
+            for ln in lines:
+                m = re.match(r"^  ([a-zA-Z0-9_-]+):\s*$", ln)
+                if m and m.group(1) not in ("push", "pull_request", "workflow_dispatch", "merge_group", "schedule"):
+                    check_job()
+                    cur_job = m.group(1)
+                    has_zig_fetch = False
+                    has_zig_cache = False
+                if cur_job:
+                    if re.search(r'fetch-pinned\.sh"?\s+zig\b', ln):
+                        has_zig_fetch = True
+                    if "zig_cache_dir" in ln:
+                        has_zig_cache = True
+            check_job()
+        self.assertEqual(uncached, [], f"Workflow jobs downloading Zig without actions/cache: {uncached}")
 
 
 if __name__ == "__main__":
