@@ -1773,14 +1773,9 @@ fn expectDecodeOwnerMatchesMlx(ctx: *qs.Context, s: qs.mlx.mlx_stream, case: *te
             scratch[i] = op.tensor;
         }
     }
-    const q_dims = [_]c_int{ B, HQ, SQ, 256 };
-    const kv_dims = [_]c_int{ B, HKV, SK, 256 };
-    const qa = m.mlx_array_new_data((try q.logical(u16)).ptr, &q_dims, 4, .bfloat16);
-    defer _ = m.mlx_array_free(qa);
-    const ka = m.mlx_array_new_data((try k.logical(u16)).ptr, &kv_dims, 4, .bfloat16);
-    defer _ = m.mlx_array_free(ka);
-    const va = m.mlx_array_new_data((try v.logical(u16)).ptr, &kv_dims, 4, .bfloat16);
-    defer _ = m.mlx_array_free(va);
+    const qa = (try case.mlxInput("qa", .bfloat16, &.{ B, HQ, SQ, 256 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try q.logical(u16) } })).mlx_arr.?;
+    const ka = (try case.mlxInput("ka", .bfloat16, &.{ B, HKV, SK, 256 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try k.logical(u16) } })).mlx_arr.?;
+    const va = (try case.mlxInput("va", .bfloat16, &.{ B, HKV, SK, 256 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try v.logical(u16) } })).mlx_arr.?;
     const scale: f32 = 1.0 / 16.0;
 
     for ([_]bool{ false, true }, [_][]const u8{ "out", "out_causal" }) |causal, name| {

@@ -561,35 +561,42 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
 
         // Exhaustive 256-code OCP FP8 E5M2 parity including +-inf, NaNs, subnormals, and +-0 (scale = 1.0).
         {
-            var b_raw = try ctx.allocBuffer(256);
-            defer b_raw.deinit();
-            var b_sc = try ctx.allocBuffer(4);
-            defer b_sc.deinit();
-            var b_out = try ctx.allocBuffer(256 * 2);
-            defer b_out.deinit();
+            var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x0564_0256 });
+            defer case.deinit();
+            _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-            const raw_h = b_raw.sliceAs(u8, 256).?;
-            for (0..256) |i| raw_h[i] = @intCast(i);
-            b_sc.sliceAs(f32, 1).?[0] = 1.0;
+            var raw_vals: [256]u8 = undefined;
+            var want_vals: [256]u16 = undefined;
+            for (0..256) |i| {
+                raw_vals[i] = @intCast(i);
+                want_vals[i] = qs.f32ToBf16(qf.codecs.float_fp8.decodeFp8E5M2(@intCast(i)));
+            }
+            const sc_vals = [_]f32{1.0};
+            const raw_op = try case.input("raw_256", .uint8, &.{256}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = &raw_vals },
+            });
+            const sc_op = try case.input("sc_256", .float32, &.{1}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = &sc_vals },
+            });
+            const out_op = try case.output("out_256", .bfloat16, &.{256}, .{ .layout = .packed_no_contract });
 
             const p: kg_fmt.Fp8E5M2DecodeParams = .{ .num_elems = 256, .group_size = 256 };
             const geo = kg_fmt.launchGeometryFp8E5M2(256);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBufferHeld(b_raw.raw, b_raw.ownerHold().?, 0, 0);
-            try enc.setBufferHeld(b_sc.raw, b_sc.ownerHold().?, 0, 1);
-            try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
+            try enc.setBufferHeld(raw_op.gpu_buf.?.raw, raw_op.gpu_buf.?.ownerHold().?, raw_op.layout.byte_offset, 0);
+            try enc.setBufferHeld(sc_op.gpu_buf.?.raw, sc_op.gpu_buf.?.ownerHold().?, sc_op.layout.byte_offset, 1);
+            try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 2);
             try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
             try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
-            const out_h = b_out.sliceAs(u16, 256).?;
-            for (0..256) |i| {
-                const fv = qf.codecs.float_fp8.decodeFp8E5M2(@intCast(i));
-                try std.testing.expectEqual(qs.f32ToBf16(fv), out_h[i]);
-            }
+            try out_op.expectEqual(u16, &want_vals);
+            try case.finish();
         }
     }
 
@@ -915,8 +922,7 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
     // 1. `qs_fusion_pf_gemm_moe_group_u32` (C=1, 33, 512; K=8; E=256; bit-exact weights + M-tile lists)
     {
         const special_w = [_]f32{ neg_zero, pos_zero, pos_sub, neg_sub, qnan_a, neg_inf, pos_inf, 0.375 };
-        var prng = std.Random.DefaultPrng.init(0x5153_4750_554d_4f45);
-        const rng = prng.random();
+        var rng = test_operands.Rng.init(0x5153_4750_554d_4f45);
 
         for ([_]struct { c: u32, k: u32, e: u32 }{
             .{ .c = 1, .k = 1, .e = 1 },
@@ -932,7 +938,7 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             for (0..tc.c) |tok| {
                 var picked: [8]u32 = undefined;
                 for (0..tc.k) |ki| {
-                    var cand: u32 = @intCast((tok * 13 + ki * 7 + rng.intRangeLessThan(usize, 0, tc.e)) % tc.e);
+                    var cand: u32 = @intCast((tok * 13 + ki * 7 + @as(usize, @intCast(rng.nextU64() % tc.e))) % tc.e);
                     while (true) {
                         var dup = false;
                         for (0..ki) |pj| {
@@ -1171,8 +1177,7 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
 
         // Large case: B=2, n_chunks=1940, H=32 with dense specials mix.
         const specials = [_]f32{ qnan_a, qnan_b, snan, neg_inf, -50.0, neg_sub, neg_zero, pos_zero, pos_sub, 1.5, 1.5, pos_inf };
-        var prng = std.Random.DefaultPrng.init(0x5153_4750_5554_4f50);
-        const rng = prng.random();
+        var rng = test_operands.Rng.init(0x5153_4750_5554_4f50);
         const pv_big = try allocator.alloc(f32, 2 * 1940);
         defer allocator.free(pv_big);
         const pi_big = try allocator.alloc(u32, 2 * 1940);
@@ -1182,7 +1187,7 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
         const ref_hr_big = try allocator.alloc(u32, 2 * 32);
         defer allocator.free(ref_hr_big);
         for (0..2 * 1940) |i| {
-            pv_big[i] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
+            pv_big[i] = specials[@intCast(rng.nextU64() % specials.len)];
             pi_big[i] = @intCast(i * 3 + 7);
         }
         try ref.headPickTopH(pv_big, pi_big, ref_hc_big, ref_hr_big, 2, 1940, 32);
@@ -1401,8 +1406,7 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
         qnan_a,   qnan_b,   snan,    neg_inf, -1000.0, -1.25,  neg_sub,
         neg_zero, pos_zero, pos_sub, 1.25,    1.25,    1000.0, pos_inf,
     };
-    var prng = std.Random.DefaultPrng.init(0x5153_4750_5541_5247);
-    const rng = prng.random();
+    var rng = test_operands.Rng.init(0x5153_4750_5541_5247);
 
     for (sizes) |n| {
         const b: u32 = 3;
@@ -1420,14 +1424,14 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
             for (0..n) |ni| {
                 const idx = bi * @as(usize, n) + ni;
                 if (bi == 0) {
-                    pv[idx] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
-                    pi[idx] = if (ni % 17 == 0) 0xffff_ffff else rng.intRangeLessThan(u32, 0, 16);
+                    pv[idx] = specials[@intCast(rng.nextU64() % specials.len)];
+                    pi[idx] = if (ni % 17 == 0) 0xffff_ffff else @intCast(rng.nextU64() % 16);
                 } else if (bi == 1) {
                     pv[idx] = if (ni % 2 == 0) qnan_a else qnan_b;
-                    pi[idx] = rng.int(u32);
+                    pi[idx] = @truncate(rng.nextU64());
                 } else {
                     pv[idx] = if (ni % 2 == 0) neg_zero else pos_zero;
-                    pi[idx] = rng.intRangeLessThan(u32, 0, 32);
+                    pi[idx] = @intCast(rng.nextU64() % 32);
                 }
             }
             for (0..n) |ni| {
@@ -2082,10 +2086,10 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         .math_mode = .mlx_safe,
     });
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, aot_src.ptr, aot_src.len, m32_lv, @intFromEnum(qs.MathMode.mlx_safe),
+        ctx.dev.raw, aot_src.ptr, aot_src.len, m32_lv, @backingInt(qs.MathMode.mlx_safe),
     }));
     try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, jit_src.ptr, jit_src.len, ctx.dev.info.api_version, @intFromEnum(qs.MathMode.mlx_safe),
+        ctx.dev.raw, jit_src.ptr, jit_src.len, ctx.dev.info.api_version, @backingInt(qs.MathMode.mlx_safe),
     }));
 
     var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x5d9a_5204 });
@@ -2136,10 +2140,10 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         .math_mode = .fast,
     });
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, layout_aot_src.ptr, layout_aot_src.len, m32_lv, @intFromEnum(qs.MathMode.precise),
+        ctx.dev.raw, layout_aot_src.ptr, layout_aot_src.len, m32_lv, @backingInt(qs.MathMode.precise),
     }));
     try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, layout_jit_src.ptr, layout_jit_src.len, ctx.dev.info.api_version, @intFromEnum(qs.MathMode.precise),
+        ctx.dev.raw, layout_jit_src.ptr, layout_jit_src.len, ctx.dev.info.api_version, @backingInt(qs.MathMode.precise),
     }));
 
     const sig_inputs = [_]f32{ -14.0, -13.72, -10.5, -1.25, 0.0, 1.25, 10.5, 14.0 };
