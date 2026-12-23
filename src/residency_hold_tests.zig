@@ -7641,3 +7641,37 @@ test "runtime lifetime #777: RuntimeOwner.shutdown from managed_payload dtor ret
     };
     try runTimedCond(Op.run, .{});
 }
+
+test "#962: NativeGraph.beginCapture releases both arenas on attachRecorder error and CaptureState OOM" {
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+
+    // 1. Failing attachRecorder (non-null raw encoder) must release BOTH const_arena and cap_arena.
+    {
+        var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            qs.mlx.slice_a_test.beginCaptureWithRawEncoderForTest(&ng, 64 * 1024, 16 * 1024, @ptrFromInt(0x1)),
+        );
+        try std.testing.expectEqual(rel_before + 2, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+
+    // 2. OOM allocating CaptureState must release BOTH const_arena and cap_arena with zero leak.
+    {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var ng = qs.mlx.NativeGraph.init(fa.allocator());
+        defer ng.deinit();
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        try std.testing.expectError(Error.OutOfMemory, ng.beginCapture(64 * 1024, 16 * 1024));
+        try std.testing.expectEqual(rel_before + 2, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+}

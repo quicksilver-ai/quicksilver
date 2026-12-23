@@ -23,6 +23,28 @@ fn expectResidencyContains(dev_raw: *anyopaque, queue_raw: *anyopaque, buf_raw: 
     }
 }
 
+fn verifyWarmedClasses(pool: *qs.SlabPool, classes: []const usize) !void {
+    var held: [16]qs.PooledBuf = undefined;
+    std.debug.assert(classes.len <= held.len);
+    var held_n: usize = 0;
+    defer {
+        for (held[0..held_n]) |pb| pool.release(pb);
+    }
+
+    for (classes, 0..) |sz, i| {
+        const pb = if ((i & 1) == 0) try pool.acquire(sz) else try pool.acquireForGpu(sz);
+        held[held_n] = pb;
+        held_n += 1;
+        try std.testing.expect(pb.from_pool);
+        try std.testing.expectEqual(sz, pb.capacity);
+        if (pb.buf.ptr) |p| {
+            // Pages were pre-faulted and zero-initialized on unified memory.
+            try std.testing.expectEqual(@as(u8, 0), p[0]);
+            try std.testing.expectEqual(@as(u8, 0), p[pb.buf.len - 1]);
+        }
+    }
+}
+
 test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -49,26 +71,34 @@ test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_
         2 * 1024 * 1024,
         4 * 1024 * 1024,
     };
-    var held: [warmed_classes.len]qs.PooledBuf = undefined;
-    var held_n: usize = 0;
-    errdefer {
-        for (held[0..held_n]) |pb| pool.release(pb);
-    }
+    try verifyWarmedClasses(&pool, &warmed_classes);
+    try std.testing.expectEqual(warmed, pool.pooledBytes());
 
-    for (warmed_classes, 0..) |sz, i| {
-        const pb = if ((i & 1) == 0) try pool.acquire(sz) else try pool.acquireForGpu(sz);
-        try std.testing.expect(pb.from_pool);
-        try std.testing.expectEqual(sz, pb.capacity);
-        if (pb.buf.ptr) |p| {
-            // Pages were pre-faulted and zero-initialized on unified memory.
-            try std.testing.expectEqual(@as(u8, 0), p[0]);
-            try std.testing.expectEqual(@as(u8, 0), p[pb.buf.len - 1]);
-        }
-        held[held_n] = pb;
-        held_n += 1;
-    }
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+}
 
-    for (held[0..held_n]) |pb| pool.release(pb);
+test "gpu: #962 SlabPool warmBufferPool helper releases acquired buffer on assertion error" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    defer pool.deinit();
+
+    const budget: usize = 16 * 1024 * 1024;
+    const warmed = pool.warmBufferPool(budget);
+    try std.testing.expectEqual(warmed, pool.pooledBytes());
+
+    // Dirty one 64 KiB warmed buffer so `verifyWarmedClasses` fails its zero-page assertion
+    // on the second iteration (after already holding the 128 KiB buffer).
+    const poisoned = try pool.acquire(64 * 1024);
+    try std.testing.expect(poisoned.from_pool);
+    poisoned.buf.ptr.?[0] = 0xAA;
+    pool.release(poisoned);
+    try std.testing.expectEqual(warmed, pool.pooledBytes());
+
+    const failing_classes = [_]usize{ 128 * 1024, 64 * 1024 };
+    try std.testing.expectError(error.TestExpectedEqual, verifyWarmedClasses(&pool, &failing_classes));
+    // Both the already-held 128 KiB buffer AND the in-flight 64 KiB buffer must be released back.
     try std.testing.expectEqual(warmed, pool.pooledBytes());
 
     pool.clearCache();
