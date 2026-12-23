@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 landed list and Lane C against f721f4ed on 2026-12-22.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 landed list and Lane C against f721f4ed on 2026-12-22, and the `B10` and `B11` rows against 74cfb143.  
 Implementation root: `packages/quickcache/src/ledger.zig` (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
@@ -123,7 +123,7 @@ A row marked Planned depends on a lane that has not landed ([section 5](#5-integ
 | `B03` | Donation / radix insert uses ledger committed `len` and full-page tokens only. |
 | `B07` | `end(h, 0, null)` transitions live sequence to `ending` and pages to `draining` until pins reach 0. |
 | `B10` | One shared `*Ledger` across `KvPool`, `Scheduler`, and `SlotPool`. Landed for `Scheduler`/`SlotPool` (`#409` step 3); `KvPool` part planned for Lane A. |
-| `B11` | Radix entries hold ledger `radix_refs`; `Scheduler` eviction releases via `releaseRadixPage` (`#409` step 3). C-ABI `qb_radix_trim` page-ID removal planned for Lane C. |
+| `B11` | Ledger page records count radix holders in `radix_refs`; radix entries hold page IDs. `RadixPrefixCache` makes no ledger calls: `Scheduler` retains pages through `retainCommittedPages` and releases them on eviction through `releaseRadixPage` (`#409` step 3). C-ABI `qb_radix_trim` page-ID removal planned for Lane C. |
 | `D01` | `Step.cmd` private; `DoubleBufferedScheduler` takes `*Step` and completes via `step.wait`. Planned for Lane A. |
 | `D02` | Bind-ordered `len` advance; writing lease failure transitions sequence to `.failed` so later leases add nothing. |
 | `T01` | Owner-thread check on ledger mutations; worker-inbox `trim`; lock-free `statsAtomic()`. |
