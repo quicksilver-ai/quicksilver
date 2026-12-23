@@ -13815,6 +13815,19 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
         try std.testing.expect(pf_ax.use_out_source);
         try std.testing.expect(pf_ax.do_axpby);
 
+        // Fused alpha=0, beta=1 -> Stock matmul.cpp:249/423 sets use_out_source=false, do_axpby=false.
+        var c_a0b1 = base;
+        c_a0b1.alpha = 0.0;
+        c_a0b1.beta = 1.0;
+        const pf_a0b1 = sr.routeMatmulF32(c_a0b1).fused_nax;
+        try std.testing.expect(!pf_a0b1.use_out_source);
+        try std.testing.expect(!pf_a0b1.do_axpby);
+        var c_a0b1_nn = c_a0b1;
+        c_a0b1_nn.supports_nax = false;
+        const pf_a0b1_nn = sr.routeMatmulF32(c_a0b1_nn).fused;
+        try std.testing.expect(!pf_a0b1_nn.use_out_source);
+        try std.testing.expect(!pf_a0b1_nn.do_axpby);
+
         // Split-K alpha=1, beta=1 -> do_axpby=true; alpha=1, beta=0 -> do_axpby=false.
         var c_sk = base;
         c_sk.k = 512;
