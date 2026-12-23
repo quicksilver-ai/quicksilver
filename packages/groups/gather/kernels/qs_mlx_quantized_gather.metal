@@ -23,13 +23,34 @@
 #define qs_s3_gather(type, group_size, bits) \
   instantiate_grouped_qmm(affine_gather_qmm_rhs, type, group_size, bits, 1)
 
+#define instantiate_gather_qmv(name, type, group_size, bits) \
+  instantiate_kernel( \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0", \
+      name,       \
+      type,       \
+      group_size, \
+      bits,       \
+      false)
+
+// gather_qmv / gather_qmv_fast (Metal 3.2, both NAX and non-NAX; quantized.cpp:1977-2046)
+// for every group size and bit width quantAdmit accepts.
+#define qs_s3_gather_qmv(type, group_size, bits) \
+  instantiate_gather_qmv(affine_gather_qmv_fast, type, group_size, bits) \
+  instantiate_gather_qmv(affine_gather_qmv, type, group_size, bits)
+
 #define qs_s3_gather_bits(type, group_size) \
   qs_s3_gather(type, group_size, 2)         \
   qs_s3_gather(type, group_size, 3)         \
   qs_s3_gather(type, group_size, 4)         \
   qs_s3_gather(type, group_size, 5)         \
   qs_s3_gather(type, group_size, 6)         \
-  qs_s3_gather(type, group_size, 8)
+  qs_s3_gather(type, group_size, 8)         \
+  qs_s3_gather_qmv(type, group_size, 2)     \
+  qs_s3_gather_qmv(type, group_size, 3)     \
+  qs_s3_gather_qmv(type, group_size, 4)     \
+  qs_s3_gather_qmv(type, group_size, 5)     \
+  qs_s3_gather_qmv(type, group_size, 6)     \
+  qs_s3_gather_qmv(type, group_size, 8)
 
 #define qs_s3_gather_groups(type) \
   qs_s3_gather_bits(type, 32)     \

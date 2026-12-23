@@ -15389,6 +15389,33 @@ fn gatherBroadcastIndices(lhs: ?*ArrayBox, rhs: ?*ArrayBox, a_batch: []const i32
     };
 }
 
+/// Normalizes a gather index array (`.uint32` or `.int32` from `gatherBroadcastIndices`) to
+/// `.uint32` for stock `affine_gather_qmv{,_fast}`. Already-`uint32` arrays take a zero-copy
+/// retain; signed `.int32` arrays match stock identically for all valid `>= 0` indices while
+/// wrapping negative indices once by `dim` (preserving `mlx_compat.zig`'s safe negative-index
+/// contract instead of unsigned wraparound).
+fn normalizeGatherIndexU32(box: *ArrayBox, dim: i32, s: mlx_stream) ext.Error!*ArrayBox {
+    if (box.meta().dtype == .uint32) {
+        box.retain();
+        return box;
+    }
+    const zero = mlx_array_new_int(0);
+    defer _ = mlx_array_free(zero);
+    const dim_arr = mlx_array_new_int(dim);
+    defer _ = mlx_array_free(dim_arr);
+    var is_neg = mlx_array_new();
+    defer _ = mlx_array_free(is_neg);
+    if (mlx_less(&is_neg, arrFromBox(box), zero, s) != 0) return ext.Error.InvalidShape;
+    var shifted = mlx_array_new();
+    defer _ = mlx_array_free(shifted);
+    if (mlx_add(&shifted, arrFromBox(box), dim_arr, s) != 0) return ext.Error.InvalidShape;
+    var wrapped = mlx_array_new();
+    defer _ = mlx_array_free(wrapped);
+    if (mlx_where(&wrapped, is_neg, shifted, arrFromBox(box), s) != 0) return ext.Error.InvalidShape;
+    const wb_idx = deviceBoxFromArr("gather_qmm", wrapped) orelse return ext.Error.InvalidShape;
+    return castBox(wb_idx, .uint32);
+}
+
 /// Output dims of a gather matmul with one row per batch entry: gi.shape + [1, N].
 fn gatherOutDims(gi: GatherIndices, n_dim: i32) ?[ext.types.MAX_DIMS]i32 {
     if (gi.ndim + 2 > ext.types.MAX_DIMS) return null;
@@ -15569,11 +15596,12 @@ pub fn mlx_gather_qmm(
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
 
-    // Route-class slice 3 (#579): single route owner selects stock MLX 0.33.0's grouped
-    // `affine_gather_qmm_rhs_nax` (NAX) or `affine_gather_qmm_rhs` (non-NAX) for sorted bf16
-    // affine gather_qmm when stock's condition holds. Like stock MLX, `sorted_indices=true`
-    // trusts the flag (`gather_mm_offsets` binary-searches `rhs_indices`), so unsorted, negative,
-    // or out-of-range indices follow stock behavior rather than the legacy wrap/clamp fallback.
+    // Route-class (#579): single route owner selects stock MLX 0.33.0's grouped
+    // `affine_gather_qmm_rhs_nax` (NAX) / `affine_gather_qmm_rhs` (non-NAX) when stock's
+    // sorted condition holds, or `affine_gather_qmv{,_fast}` (Metal 3.2, both NAX and non-NAX)
+    // for all other transposed bf16 affine M==1 gather_qmm calls. Like stock MLX,
+    // `sorted_indices=true` on `.rhs` trusts the flag (`gather_mm_offsets` binary-searches
+    // `rhs_indices`), so unsorted, negative, or out-of-range indices follow stock behavior.
     if (gi.count > 0 and qd.n_len > 0) blk_route: {
         const b_i32 = std.math.cast(i32, gi.count) orelse break :blk_route;
         const fdt = stock_route.FloatDType.fromDType(qd.out_dtype) orelse break :blk_route;
@@ -15679,6 +15707,68 @@ pub fn mlx_gather_qmm(
                     outs[0].release();
                     defer outs[1].release();
                     assignRetained(res, outs[1]);
+                    return 0;
+                },
+                .qmv => |plan| {
+                    const lhs_u32 = normalizeGatherIndexU32(gi.lhs, qd.x_rows_dim, s) catch return -1;
+                    defer lhs_u32.release();
+                    const rhs_u32 = normalizeGatherIndexU32(gi.rhs, qd.e_dim, s) catch return -1;
+                    defer rhs_u32.release();
+
+                    const m_dim = xb.meta().shape[xb.meta().ndim - 2];
+                    const RunnerQmv = struct {
+                        fn run(
+                            ctx: *root.Context,
+                            enc: *ext.Encoder,
+                            outs: []const *ArrayBox,
+                            pl: stock_route.GatherQmvPlan,
+                            xt: ext.Tensor,
+                            wt_: ext.Tensor,
+                            st: ext.Tensor,
+                            bt: ext.Tensor,
+                            lt: ext.Tensor,
+                            rt_idx: ext.Tensor,
+                            xr: i32,
+                            m_d: i32,
+                            b_d: i32,
+                            e_d: i32,
+                            n_d: i32,
+                            k_d: i32,
+                        ) ext.Error!void {
+                            try stock_route.encodeGatherQmv(
+                                ctx,
+                                enc,
+                                pl,
+                                xt,
+                                wt_,
+                                st,
+                                bt,
+                                lt,
+                                rt_idx,
+                                outs[0].outputTensor(),
+                                xr,
+                                m_d,
+                                b_d,
+                                e_d,
+                                n_d,
+                                k_d,
+                            );
+                        }
+                    };
+                    const x_t = xb.gpuTensor() catch return -1;
+                    const w_t = wb.gpuTensor() catch return -1;
+                    const s_t = sb.gpuTensor() catch return -1;
+                    const b_t = bb.gpuTensor() catch return -1;
+                    const l_t = lhs_u32.gpuTensor() catch return -1;
+                    const r_t = rhs_u32.gpuTensor() catch return -1;
+                    const out_qmv = encodeOpAlloc1(
+                        &.{ xb, wb, sb, bb, lhs_u32, rhs_u32 },
+                        .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype },
+                        RunnerQmv.run,
+                        .{ plan, x_t, w_t, s_t, b_t, l_t, r_t, qd.x_rows_dim, m_dim, b_i32, qd.e_dim, qd.n_dim, qd.k_dim },
+                    ) catch return -1;
+                    defer out_qmv.release();
+                    assignRetained(res, out_qmv);
                     return 0;
                 },
                 .legacy_fallback => {},

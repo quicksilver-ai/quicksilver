@@ -12995,43 +12995,101 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         try std.testing.expect(sr.routeGatherQmm(bad_gs) == .legacy_fallback);
     }
 
-    // Route condition boundaries (every guard must return .legacy_fallback when violated).
+    // Route condition boundaries: unsorted, lhs_indices, B < 16, or B/E < 4 take stock gather_qmv
+    // (Metal 3.2, identical on NAX and non-NAX); M != 1, non-transposed, non-bf16 stay on legacy_fallback.
     {
         var uns = base;
         uns.sorted_indices = false;
-        try std.testing.expect(sr.routeGatherQmm(uns) == .legacy_fallback);
+        try std.testing.expect(sr.routeGatherQmm(uns) == .qmv);
 
         // ops.cpp:5963: lhs_indices present disables right_sorted even when sorted_indices=true.
         var with_lhs = base;
         with_lhs.has_lhs_indices = true;
-        try std.testing.expect(sr.routeGatherQmm(with_lhs) == .legacy_fallback);
+        try std.testing.expect(sr.routeGatherQmm(with_lhs) == .qmv);
 
-        // B < 16
+        // B < 16 -> gather_qmv; B == 16 with B/E >= 4 -> gather_qmm_rhs.
         var b15 = base;
         b15.e = 2;
         b15.b = 15;
-        try std.testing.expect(sr.routeGatherQmm(b15) == .legacy_fallback);
+        try std.testing.expect(sr.routeGatherQmm(b15) == .qmv);
         var b16 = base;
         b16.e = 4;
         b16.b = 16;
         try std.testing.expect(sr.routeGatherQmm(b16) == .rhs);
 
-        // B/E < 4 (e.g., small sorted batch on 256 experts: B=64, E=256 -> B/E = 0 < 4)
+        // B/E < 4 (e.g., single-token decode or small sorted batch: B=64, E=256 -> B/E = 0 < 4) -> gather_qmv.
         var small_batch = base;
         small_batch.e = 256;
         small_batch.b = 64;
-        try std.testing.expect(sr.routeGatherQmm(small_batch) == .legacy_fallback);
+        small_batch.k = 2048;
+        small_batch.n = 1024;
+        const pq_fast = sr.routeGatherQmm(small_batch).qmv;
+        try std.testing.expect(pq_fast.fast);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized, pq_fast.unit);
+        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pq_fast.math_mode);
+        try std.testing.expectEqual([3]u32{ 1, 128, 64 }, pq_fast.grid);
+        try std.testing.expectEqual([3]u32{ 32, 2, 1 }, pq_fast.group_dims);
+        try std.testing.expectEqualStrings("affine_gather_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0", pq_fast.kernel_name.slice());
 
         var be3 = base;
         be3.e = 16;
         be3.b = 63; // 63 / 16 = 3 < 4
-        try std.testing.expect(sr.routeGatherQmm(be3) == .legacy_fallback);
+        try std.testing.expect(sr.routeGatherQmm(be3) == .qmv);
         var be4 = base;
         be4.e = 16;
         be4.b = 64; // 64 / 16 = 4 >= 4
         try std.testing.expect(sr.routeGatherQmm(be4) == .rhs);
 
-        // M > 1, non-transposed, non-bf16 stay on legacy_fallback in slice 3.
+        // gather_qmv fast vs slow selection: N % 8 == 0 && K % qmvFastKAlignment(bits) == 0.
+        // K=256 is aligned for b6/b8 (256) and unaligned for b2/b3/b4/b5 (512).
+        for ([_]struct { bits: i32, gs: i32, n: i32, k: i32, fast: bool, name: []const u8 }{
+            .{ .bits = 2, .gs = 64, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0" },
+            .{ .bits = 2, .gs = 64, .n = 128, .k = 256, .fast = false, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_2_hgs_0" },
+            .{ .bits = 3, .gs = 64, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_3_hgs_0" },
+            .{ .bits = 4, .gs = 64, .n = 68, .k = 512, .fast = false, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_4_hgs_0" },
+            .{ .bits = 4, .gs = 64, .n = 64, .k = 256, .fast = false, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_4_hgs_0" },
+            .{ .bits = 5, .gs = 64, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_5_hgs_0" },
+            .{ .bits = 6, .gs = 64, .n = 128, .k = 256, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_6_hgs_0" },
+            .{ .bits = 8, .gs = 64, .n = 128, .k = 256, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0" },
+            .{ .bits = 4, .gs = 32, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_32_b_4_hgs_0" },
+            .{ .bits = 4, .gs = 128, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_128_b_4_hgs_0" },
+        }) |tc| {
+            for ([_]bool{ true, false }) |nax| {
+                var c = base;
+                c.supports_nax = nax;
+                c.sorted_indices = false;
+                c.b = 8;
+                c.e = 16;
+                c.bits = tc.bits;
+                c.group_size = tc.gs;
+                c.n = tc.n;
+                c.k = tc.k;
+                const p = sr.routeGatherQmm(c).qmv;
+                try std.testing.expectEqual(tc.fast, p.fast);
+                try std.testing.expectEqualStrings(tc.name, p.kernel_name.slice());
+                try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std);
+            }
+        }
+
+        // Every non-NAX gather_qmm route (both .rhs and .qmv) must live in a Metal 3.2 unit.
+        for ([_]bool{ true, false }) |sorted| for ([_]i32{ 8, 64, 340 }) |b| for ([_]i32{ 2, 3, 4, 5, 6, 8 }) |bits| for ([_]i32{ 32, 64, 128 }) |gs| {
+            var c = base;
+            c.supports_nax = false;
+            c.sorted_indices = sorted;
+            c.b = b;
+            c.bits = bits;
+            c.group_size = gs;
+            switch (sr.routeGatherQmm(c)) {
+                .rhs => |p| {
+                    try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std);
+                    try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.offsets_unit).metal_std);
+                },
+                .qmv => |p| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std),
+                .legacy_fallback => return error.UnexpectedFallback,
+            }
+        };
+
+        // M > 1, non-transposed, non-bf16 stay on legacy_fallback.
         var m2 = base;
         m2.m = 2;
         try std.testing.expect(sr.routeGatherQmm(m2) == .legacy_fallback);

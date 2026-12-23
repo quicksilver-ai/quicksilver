@@ -1609,6 +1609,57 @@ static void f_gather_qmm_sorted(const row *r) {
     RUN(mlx_gather_qmm(&y,x,pw,sw,bw,none,idx,true,ogs,obits,"affine",none,sorted,s));
     release(x); release(idx); release(pw); release(sw); release(bw);
 }
+// Unsorted / B/E < 4 / single-token MoE decode bf16 affine gather_qmv cases (#579):
+// shape = Bx1xK (x), seeds = (w_seed, x_seed), param selects the exact (E, N, gs, bits, sorted, lhs_bcast) case.
+static void f_gather_qmv(const row *r) {
+    note_input(r,r->dt);
+    int B=r->dims[0], K=r->dims[2];
+    int E=16, N=128, gs=64, bits=4;
+    bool sorted=false, direct_pack=false, bcast_i32=false;
+    switch(r->param) {
+        case 0:  E=64; N=1024; gs=64;  bits=4; break; // single-token decode gate/up (fast)
+        case 1:  E=64; N=2048; gs=64;  bits=4; break; // single-token decode down (fast)
+        case 2:  E=64; N=1024; gs=64;  bits=4; sorted=true; break; // sorted B<16 & B/E<4 (fast)
+        case 3:  E=16; N=68;   gs=64;  bits=4; break; // N%8 != 0 -> affine_gather_qmv (slow)
+        case 4:  E=16; N=64;   gs=64;  bits=4; break; // K=256 % 512 != 0 -> affine_gather_qmv (slow)
+        case 5:  E=16; N=128;  gs=64;  bits=2; direct_pack=true; break; // b2 fast (k_align=512)
+        case 6:  E=16; N=128;  gs=64;  bits=3; break; // b3 fast (k_align=512)
+        case 7:  E=16; N=128;  gs=64;  bits=5; break; // b5 fast (k_align=512)
+        case 8:  E=16; N=128;  gs=64;  bits=6; break; // b6 fast (K=256, k_align=256)
+        case 9:  E=16; N=128;  gs=64;  bits=8; break; // b8 fast (K=256, k_align=256)
+        case 10: E=16; N=128;  gs=32;  bits=4; break; // gs=32 fast
+        case 11: E=16; N=128;  gs=128; bits=4; break; // gs=128 fast
+        case 12: E=16; N=128;  gs=64;  bits=4; bcast_i32=true; break; // explicit lhs [4,1] + rhs [4,2] int32 indices
+        default: fprintf(stderr,"bad gather_qmv param %d\n",r->param); exit(3);
+    }
+    mlx_array x=make_bf16_hashed_shape(r->dims,r->rank,r->seeds[1]);
+    mlx_array pw,sw,bw;
+    mlx_optional_int ogs={gs,true};
+    mlx_optional_int obits={bits,true};
+    if(direct_pack) {
+        make_packed_affine(E,N,K,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    } else {
+        mlx_array w=make_bf16_hashed_shape((int[]){E,N,K},3,r->seeds[0]);
+        quantize_w(w,ogs,obits,&pw,&sw,&bw);
+    }
+    if(bcast_i32) {
+        static const int32_t lhs_i32[4]={3,0,2,1};
+        static const int32_t rhs_i32[8]={15,3,0,15,7,14,4,1};
+        mlx_array lhs=mlx_array_new_data(lhs_i32,(int[]){4,1},2,MLX_INT32);
+        mlx_array rhs=mlx_array_new_data(rhs_i32,(int[]){4,2},2,MLX_INT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,bw,lhs,rhs,true,ogs,obits,"affine",none,false,s));
+        release(lhs); release(rhs);
+    } else {
+        uint32_t *ids=malloc((size_t)B*sizeof(uint32_t));
+        for(int i=0;i<B;i++) ids[i]=(uint32_t)((i*7+3)%E);
+        if(sorted) qsort(ids,(size_t)B,sizeof(uint32_t),ascending);
+        mlx_array idx=mlx_array_new_data(ids,&B,1,MLX_UINT32);
+        free(ids);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,bw,none,idx,true,ogs,obits,"affine",none,sorted,s));
+        release(idx);
+    }
+    release(x); release(pw); release(sw); release(bw);
+}
 // bf16 affine quantized_matmul: dims = M,K; param = N*1000 + group size; seeds = w,x.
 // skip = elements of x's buffer before its first one, so x is a contiguous view at a byte offset.
 static void qmm_bf16_form(const row *r,int bits,int skip) {
