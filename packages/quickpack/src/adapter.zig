@@ -11,7 +11,6 @@
 //!           `Makefile`, HF `config.json` + weights/tokenizer, or `.raw_asset` fallback)
 
 const std = @import("std");
-const builtin = @import("builtin");
 const devmatch = @import("quickdevice").devmatch;
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
@@ -954,10 +953,6 @@ fn toSnakeLibNameAlloc(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
     return out;
 }
 
-fn defaultSharedLibExt() []const u8 {
-    return builtin.target.dynamicLibSuffix();
-}
-
 // ── Adapted Package Output & 3-Tier Synthesis ────────────────────────────────
 
 pub const AdaptedPackage = struct {
@@ -1039,7 +1034,7 @@ pub fn detectAndSynthesize(
         break :blk_b if (manifest.isSafeName(b)) b else "external_pkg";
     };
 
-    const lib_ext = defaultSharedLibExt();
+    const lib_ext = manifest.LIB_EXT_PLACEHOLDER;
 
     if (acceptsMarker(overlay_opt, .cargo) and
         try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "Cargo.toml"))

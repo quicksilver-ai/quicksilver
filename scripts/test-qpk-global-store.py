@@ -90,6 +90,20 @@ def make_env(qpk_home: Path) -> dict[str, str]:
     return env
 
 
+SHLIB_EXT = ".dylib" if sys.platform == "darwin" else ".so"
+SHLIB_BYTES = (
+    b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00"
+    if sys.platform == "darwin"
+    else (b"\x7fELF\x02\x01" + b"\x00" * 10 + b"\x03" + b"\x00" * 47)
+)
+
+
+def emit_shlib_cmd(rel_stem: str) -> str:
+    # Double-escaped for YAML double-quoted `build: "..."` strings so sh receives `\ooo`.
+    octal = "".join(f"\\\\{b:03o}" for b in SHLIB_BYTES)
+    return f"printf '{octal}' > {rel_stem}{SHLIB_EXT}"
+
+
 def make_buildable_pkg(pkg_dir: Path, counter_file: Path, tag: str = "v1") -> None:
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "LICENSE").write_text(MIT_LICENSE)
@@ -101,8 +115,8 @@ def make_buildable_pkg(pkg_dir: Path, counter_file: Path, tag: str = "v1") -> No
         f"  license: MIT\n"
         f"entrypoints:\n"
         f"  default:\n"
-        f"    library: out/artifact.txt\n"
-        f"    build: \"mkdir -p out && echo built-{tag}-$(date +%s%N) > out/artifact.txt && echo x >> {counter_file}\"\n"
+        f"    library: out/libdemo{{ext}}\n"
+        f"    build: \"mkdir -p out && {emit_shlib_cmd('out/libdemo')} && echo built-{tag}-$(date +%s%N) > out/artifact.txt && echo x >> {counter_file}\"\n"
     )
 
 
@@ -243,6 +257,7 @@ def main() -> int:
             "else:\n"
             "    pathlib.Path('out').mkdir(parents=True, exist_ok=True)\n"
             "    pathlib.Path('out/ok.txt').write_text('ok\\n')\n"
+            f"    pathlib.Path('out/liblate{SHLIB_EXT}').write_bytes({SHLIB_BYTES!r})\n"
             "    fd = os.open('out/late_drop.txt', os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)\n"
             "    if fd != 3:\n"
             "        os.dup2(fd, 3)\n"
@@ -268,7 +283,7 @@ def main() -> int:
             "  license: MIT\n"
             "entrypoints:\n"
             "  default:\n"
-            "    library: out/ok.txt\n"
+            "    library: out/liblate{ext}\n"
             f"    build: \"'{sys.executable}' '{late_spawner}' '{late_marker}'\"\n"
         )
         proj_late = root / "proj-late"
@@ -718,7 +733,7 @@ def main() -> int:
             f"  demobuild:\n"
             f"    source: path\n"
             f"    path: {pkg_dir}\n"
-            f"    build: \"mkdir -p out && cp src.txt out/artifact.txt && echo k1 > out/tag.txt\"\n"
+            f"    build: \"mkdir -p out && {emit_shlib_cmd('out/libdemo')} && cp src.txt out/artifact.txt && echo k1 > out/tag.txt\"\n"
         )
         proj_k2 = root / "proj-k2"
         proj_k2.mkdir()
@@ -731,7 +746,7 @@ def main() -> int:
             f"  demobuild:\n"
             f"    source: path\n"
             f"    path: {pkg_dir}\n"
-            f"    build: \"mkdir -p out && cp src.txt out/artifact.txt && echo k2 > out/tag.txt\"\n"
+            f"    build: \"mkdir -p out && {emit_shlib_cmd('out/libdemo')} && cp src.txt out/artifact.txt && echo k2 > out/tag.txt\"\n"
         )
         run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_k1, env_k)
         run_qpk(qpk, ["approve", "demobuild", "--endpoint", "cpu"], proj_k1, env_k)
@@ -760,6 +775,64 @@ def main() -> int:
         assert r_bad_key.returncode != 0, f"expected StoreCorrupted on moved built/<key> entry:\n{out_bad_key}"
         assert "marker key mismatch" in out_bad_key or "corrupted" in out_bad_key.lower(), out_bad_key
         print("PASS 15: moved store/built/<key> entry refused with StoreCorrupted (marker key mismatch)")
+
+        # ── 16. Built shared-library verifier (#1315) still holds on a store/built hit ──
+        # Build `demobuild` cleanly into a fresh store (`proj_shlib_a`), then replace
+        # `store/built/<key>/tree/out/libdemo{ext}` with plain text AND update `marker`'s
+        # `tree_sha256` to match (simulating a digest-consistent store entry produced without
+        # shared-library validation). Installing `proj_shlib_b` takes the `store/built` hit
+        # (build counter stays 1!) and MUST fail closed in `verifyBuiltSharedLibrary`.
+        home_sh = root / "home-shlib-hit"
+        env_sh = make_env(home_sh)
+        sh_counter = root / "shlib-hit-counter.txt"
+        sh_pkg = root / "pkg-shlib-hit"
+        make_buildable_pkg(sh_pkg, sh_counter, tag="shlib")
+        proj_sh_a = root / "proj-shlib-a"
+        write_project_manifest(proj_sh_a, "shlib-a", sh_pkg)
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_sh_a, env_sh)
+        run_qpk(qpk, ["approve", "demobuild", "--endpoint", "cpu"], proj_sh_a, env_sh)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_sh_a, env_sh)
+        assert count_lines(sh_counter) == 1
+
+        m_sh_k = re.search(r'build_key:\s*"?([0-9a-f]{64})"?', (proj_sh_a / ".quickpack/.qpk-receipt").read_text())
+        assert m_sh_k
+        sh_entry = home_sh / "store" / "built" / m_sh_k.group(1)
+        sh_tree = sh_entry / "tree"
+        make_writable_tree(sh_entry)
+        (sh_tree / "out" / f"libdemo{SHLIB_EXT}").write_text("not-a-valid-shlib\n")
+        # Recompute canonical sha256-tree-v2 (with owner-write restored) and update marker.
+        sh_entries = []
+        for dp, dns, fns in os.walk(sh_tree):
+            dns.sort()
+            fns.sort()
+            for d in dns:
+                p = os.path.join(dp, d)
+                sh_entries.append((os.path.relpath(p, sh_tree).replace(os.sep, "/"), "D", (os.lstat(p).st_mode | 0o200) & 0o7757, p))
+            for f in fns:
+                p = os.path.join(dp, f)
+                sh_entries.append((os.path.relpath(p, sh_tree).replace(os.sep, "/"), "F", (os.lstat(p).st_mode | 0o200) & 0o7757, p))
+        sh_entries.sort(key=lambda e: e[0])
+        sh_h = hashlib.sha256()
+        for rel, kind, mode, p in sh_entries:
+            if kind == "F":
+                fh = hashlib.sha256(open(p, "rb").read()).hexdigest()
+                sh_h.update(f"F\0{rel}\0{mode:o}\0{fh}\n".encode())
+            else:
+                sh_h.update(f"D\0{rel}\0{mode:o}\n".encode())
+        new_tree_hex = sh_h.hexdigest()
+        marker_p = sh_entry / "marker"
+        marker_txt = re.sub(r"tree_sha256=[0-9a-f]{64}", f"tree_sha256={new_tree_hex}", marker_p.read_text())
+        marker_p.write_text(marker_txt)
+
+        proj_sh_b = root / "proj-shlib-b"
+        write_project_manifest(proj_sh_b, "shlib-b", sh_pkg)
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_sh_b, env_sh)
+        r_sh_hit = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_sh_b, env_sh, check=False)
+        out_sh_hit = r_sh_hit.stdout + r_sh_hit.stderr
+        assert r_sh_hit.returncode != 0, f"expected built-library verifier refusal on store/built hit:\n{out_sh_hit}"
+        assert count_lines(sh_counter) == 1, f"expected store/built hit without re-running build (counter={count_lines(sh_counter)})"
+        assert "not a valid" in out_sh_hit.lower() or "shared library" in out_sh_hit.lower(), out_sh_hit
+        print("PASS 16: #1315 built shared-library verifier holds on store/built hit")
 
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 checks passed")
     return 0
