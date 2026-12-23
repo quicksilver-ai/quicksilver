@@ -560,6 +560,14 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     _ = flatten_elem_stock.addDepFileOutputArg("quickgroup_elem_stock.d");
     for ([_][]const u8{
         "packages/groups/elem/kernels/qs_mlx_unary.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_same.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_bf16.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_float.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i8.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i16.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i32.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i64.metal",
+        "packages/groups/elem/kernels/qs_mlx_sort.metal",
     }) |wrapper| {
         flatten_elem_stock.addFileArg(b.path(wrapper));
     }
