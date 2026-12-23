@@ -15460,13 +15460,17 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
         }.make;
         const dts1 = [_]qs.DType{dt};
 
-        // Single-op chains (relu, softplus) must NOT fuse (stock compile.cpp skips single primitives).
+        // relu, softplus (RHS const only; swapped const-on-LHS must not fuse), relu2, relu6, hard_tanh
         {
             const n_relu = [_]cf.TapeNode{.{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) }};
-            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu, 0, &dts1));
+            try std.testing.expectEqual(cf.ChainKind.relu, (cf.matchChain(&n_relu, 0, &dts1) orelse return error.ExpectedMatch).kind);
+            const n_relu_swap = [_]cf.TapeNode{.{ .op = .maximum, .dtype = dt, .lhs = sc(dt, 0.0), .rhs = .{ .input = 0 } }};
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu_swap, 0, &dts1));
 
             const n_sp = [_]cf.TapeNode{.{ .op = .logaddexp, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) }};
-            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_sp, 0, &dts1));
+            try std.testing.expectEqual(cf.ChainKind.softplus, (cf.matchChain(&n_sp, 0, &dts1) orelse return error.ExpectedMatch).kind);
+            const n_sp_swap = [_]cf.TapeNode{.{ .op = .logaddexp, .dtype = dt, .lhs = sc(dt, 0.0), .rhs = .{ .input = 0 } }};
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_sp_swap, 0, &dts1));
 
             const n_relu2 = [_]cf.TapeNode{
                 .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },

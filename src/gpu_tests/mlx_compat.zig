@@ -7240,26 +7240,97 @@ test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and
                 try Fns.expectExactBytes(r0, g0, s);
             }
 
-            // (c) single-op f32 softplus does not fuse and matches eager bit-for-bit
+            // (c) f32 softplus fuses on ndim >= 1 (Broadcast(0) + LogAddExp, matching stock
+            //     mx.compile .mlx_safe) and stays unfused on 0-D scalar (no Broadcast, exact eager bits);
+            //     relu fuses maximum(x, 0) on ndim >= 1 (preserving -0.0 -> +0.0 and NaN) and stays unfused on 0-D scalar.
             {
+                const ReluRhs = struct {
+                    fn run(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+                        const c0: *const m.mlx_array = @ptrCast(@alignCast(payload.?));
+                        const st = m.mlx_default_gpu_stream_new();
+                        var x = m.mlx_array_new();
+                        var o = m.mlx_array_new();
+                        defer _ = m.mlx_array_free(x);
+                        defer _ = m.mlx_array_free(o);
+                        if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+                        if (m.mlx_maximum(&o, x, c0.*, st) != 0) return -1;
+                        if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+                        out.* = m.mlx_vector_array_new_value(o);
+                        return 0;
+                    }
+                };
                 const f32_c0 = (try case.mlxScalar("f32_c0", .float32, .{ .literal_f32 = &.{0.0} })).mlx_arr.?;
                 const f32_x = (try case.mlxInput("f32_sp_x", .float32, &.{4096}, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const f32_sc = (try case.mlxScalar("f32_sp_sc", .float32, .{ .literal_f32 = &.{-10.65} })).mlx_arr.?;
                 const eager = m.mlx_closure_new_func_payload(ReviewFns.singleSoftplus, @constCast(&f32_c0), null);
                 defer _ = m.mlx_closure_free(eager);
                 var comp: m.mlx_closure = .{ .ctx = null };
                 try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
                 defer _ = m.mlx_closure_free(comp);
+
+                // ndim >= 1 fuses softplus
+                const st0 = cf.statsSnapshot();
                 const ref_v = try Fns.applyVec(eager, &.{f32_x});
                 defer _ = m.mlx_vector_array_free(ref_v);
                 const got_v = try Fns.applyVec(comp, &.{f32_x});
                 defer _ = m.mlx_vector_array_free(got_v);
+                const st1 = cf.statsSnapshot();
+                try std.testing.expectEqual(st0.fused_by_kind[@backingInt(cf.ChainKind.softplus)] + 1, st1.fused_by_kind[@backingInt(cf.ChainKind.softplus)]);
                 var r0 = m.mlx_array_new();
                 var g0 = m.mlx_array_new();
                 defer _ = m.mlx_array_free(r0);
                 defer _ = m.mlx_array_free(g0);
                 try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r0, ref_v, 0));
                 try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g0, got_v, 0));
-                try Fns.expectExactBytes(r0, g0, s);
+                try Fns.expectFastFpCloseF32(r0, g0, s);
+
+                // ndim == 0 does NOT fuse softplus and matches eager bit-for-bit
+                const st2 = cf.statsSnapshot();
+                const ref_sc = try Fns.applyVec(eager, &.{f32_sc});
+                defer _ = m.mlx_vector_array_free(ref_sc);
+                const got_sc = try Fns.applyVec(comp, &.{f32_sc});
+                defer _ = m.mlx_vector_array_free(got_sc);
+                const st3 = cf.statsSnapshot();
+                try std.testing.expectEqual(st2.fused_by_kind[@backingInt(cf.ChainKind.softplus)], st3.fused_by_kind[@backingInt(cf.ChainKind.softplus)]);
+                var r_sc = m.mlx_array_new();
+                var g_sc = m.mlx_array_new();
+                defer _ = m.mlx_array_free(r_sc);
+                defer _ = m.mlx_array_free(g_sc);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r_sc, ref_sc, 0));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g_sc, got_sc, 0));
+                try Fns.expectExactBytes(r_sc, g_sc, s);
+
+                // relu(x) = maximum(x, 0): fuses on ndim >= 1, stays unfused on ndim == 0, preserves -0.0 and NaN
+                const bf_edge_vals = [_]u16{ 0x8000, 0x0000, 0x7FC0, 0x3F80 };
+                const bf_edge = (try case.mlxInput("bf_relu_edge", .bfloat16, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &bf_edge_vals } })).mlx_arr.?;
+                const bf_sc_lit = [_]u16{0x8000};
+                const bf_sc = (try case.mlxScalar("bf_relu_sc", .bfloat16, .{ .literal_u16 = &bf_sc_lit })).mlx_arr.?;
+                const eager_r = m.mlx_closure_new_func_payload(ReluRhs.run, @constCast(&bf_c0), null);
+                defer _ = m.mlx_closure_free(eager_r);
+                var comp_r: m.mlx_closure = .{ .ctx = null };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp_r, eager_r, true));
+                defer _ = m.mlx_closure_free(comp_r);
+
+                const sr0 = cf.statsSnapshot();
+                const rr_v = try Fns.applyVec(eager_r, &.{bf_edge});
+                defer _ = m.mlx_vector_array_free(rr_v);
+                const gr_v = try Fns.applyVec(comp_r, &.{bf_edge});
+                defer _ = m.mlx_vector_array_free(gr_v);
+                const sr1 = cf.statsSnapshot();
+                try std.testing.expectEqual(sr0.fused_by_kind[@backingInt(cf.ChainKind.relu)] + 1, sr1.fused_by_kind[@backingInt(cf.ChainKind.relu)]);
+                var rr0 = m.mlx_array_new();
+                var gr0 = m.mlx_array_new();
+                defer _ = m.mlx_array_free(rr0);
+                defer _ = m.mlx_array_free(gr0);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&rr0, rr_v, 0));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&gr0, gr_v, 0));
+                try Fns.expectExactBytes(rr0, gr0, s);
+
+                const sr2 = cf.statsSnapshot();
+                const gr_sc = try Fns.applyVec(comp_r, &.{bf_sc});
+                defer _ = m.mlx_vector_array_free(gr_sc);
+                const sr3 = cf.statsSnapshot();
+                try std.testing.expectEqual(sr2.fused_by_kind[@backingInt(cf.ChainKind.relu)], sr3.fused_by_kind[@backingInt(cf.ChainKind.relu)]);
             }
 
             // (d) cached fused gdn_g_beta falls back cleanly on transposed `a` of same shape,

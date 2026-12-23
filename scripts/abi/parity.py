@@ -227,7 +227,7 @@ FORMS = {
     'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
     'compile_gelu': (1, ANY, None), 'compile_gelu_approx': (1, ANY, None), 'compile_gelu_fast': (1, ANY, None),
     'compile_geglu': (2, ANY, None),
-    'compile_relu2': (1, ANY, None), 'compile_relu6': (1, ANY, None),
+    'compile_relu': (1, (1, 1), None), 'compile_relu2': (1, ANY, None), 'compile_relu6': (1, ANY, None),
     'compile_log_sigmoid': (1, ANY, None), 'compile_softsign': (1, ANY, None),
     'compile_mish': (1, ANY, None), 'compile_hardswish': (1, ANY, None),
     'compile_hard_tanh': (1, ANY, None), 'compile_celu1': (1, ANY, None), 'compile_swiglu_f32': (2, ANY, None),

@@ -8355,8 +8355,12 @@ fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.Match
         .gelu_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx", "FusedGeluApprox", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu_approx_plain => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx_plain", "FusedGeluApproxPlain", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu_fast_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_fast_approx", "FusedGeluFastApprox", .float_only, &out_arr, arrFromBox(in0), true),
+        // Stock MLX fuses `maximum(x, 0)` and `logaddexp(x, 0)` only when scalar `0` requires a
+        // `Broadcast` primitive (`x.ndim >= 1`); 0-D scalars have no broadcast and stay unfused.
+        .relu => if (in0.meta().ndim == 0) return ext.Error.InvalidShape else runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu", "FusedRelu", .float_only, &out_arr, arrFromBox(in0), true),
         .relu2 => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu2", "FusedRelu2", .float_only, &out_arr, arrFromBox(in0), true),
         .relu6 => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu6", "FusedRelu6", .float_only, &out_arr, arrFromBox(in0), true),
+        .softplus => if (in0.meta().ndim == 0) return ext.Error.InvalidShape else runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_softplus", "FusedSoftplus", .float_only, &out_arr, arrFromBox(in0), true),
         .log_sigmoid => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_log_sigmoid", "FusedLogSigmoid", .float_only, &out_arr, arrFromBox(in0), true),
         .softsign => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_softsign", "FusedSoftsign", .float_only, &out_arr, arrFromBox(in0), true),
         .mish => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_mish", "FusedMish", .float_only, &out_arr, arrFromBox(in0), true),

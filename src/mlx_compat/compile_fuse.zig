@@ -75,8 +75,10 @@ pub const ChainKind = enum(u8) {
     geglu_exact,
     geglu_fast,
     // Extra 1-input activations & Qwen4 hc_act (qs_mlx_compiled_extra.metal)
+    relu,
     relu2,
     relu6,
+    softplus,
     log_sigmoid,
     softsign,
     mish,
@@ -103,8 +105,10 @@ pub const ChainKind = enum(u8) {
             .gelu_approx => "FusedGeluApprox",
             .gelu_approx_plain => "FusedGeluApproxPlain",
             .gelu_fast_approx => "FusedGeluFastApprox",
+            .relu => "FusedRelu",
             .relu2 => "FusedRelu2",
             .relu6 => "FusedRelu6",
+            .softplus => "FusedSoftplus",
             .log_sigmoid => "FusedLogSigmoid",
             .softsign => "FusedSoftsign",
             .mish => "FusedMish",
@@ -493,10 +497,10 @@ fn matchGeluFastApprox(nodes: []const TapeNode, idx: u16, dt: ext.DType) ?Operan
     return null;
 }
 
-/// Match `nn.softplus(x) = logaddexp(x, 0)` (commutative).
+/// Match `nn.softplus(x) = logaddexp(x, 0)` (const strictly on RHS).
 fn matchSoftplus(nodes: []const TapeNode, idx: u16, dt: ext.DType) ?Operand {
     if (idx >= nodes.len) return null;
-    return matchCommutativeConst(nodes[idx], .logaddexp, dt, 0.0);
+    return matchRhsConst(nodes[idx], .logaddexp, dt, 0.0);
 }
 
 /// Match `nn.relu(x) = maximum(x, 0)` (const strictly on RHS to preserve signed-zero semantics).
@@ -886,6 +890,16 @@ pub fn matchChain(
     if (matchClamp(nodes, root_idx, dt, -1.0, 1.0)) |op| {
         if (inputIdWithDType(op, ext_input_dtypes, dt)) |in0| {
             return .{ .kind = .hard_tanh, .dtype = dt, .in0 = in0 };
+        }
+    }
+    if (matchRelu(nodes, root_idx, dt)) |op| {
+        if (inputIdWithDType(op, ext_input_dtypes, dt)) |in0| {
+            return .{ .kind = .relu, .dtype = dt, .in0 = in0 };
+        }
+    }
+    if (matchSoftplus(nodes, root_idx, dt)) |op| {
+        if (inputIdWithDType(op, ext_input_dtypes, dt)) |in0| {
+            return .{ .kind = .softplus, .dtype = dt, .in0 = in0 };
         }
     }
     if (matchGdnG(nodes, root_idx, ext_input_dtypes)) |gm| {

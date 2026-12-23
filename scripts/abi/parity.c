@@ -5803,6 +5803,12 @@ CLOSURE(geglu_closure)
     YIELD(o);
 CLOSURE_END
 // Additional mlx.nn compiled activations (#1351 PR 2).
+CLOSURE(relu_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    OP(o,mlx_maximum,x,zero);
+    YIELD(o);
+CLOSURE_END
 CLOSURE(relu2_closure)
     ARG(x,0);
     PY_SCALAR(zero,x,0.0f);
@@ -5936,6 +5942,7 @@ static void f_compile_gelu_fast(const row *r) { run_compiled(r,gelu_fast_closure
 static void f_compile_geglu(const row *r) {
     run_compiled(r,geglu_closure,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
 }
+static void f_compile_relu(const row *r) { run_compiled(r,relu_closure,true,(mlx_array[]){in_special(r,0)},1,0); }
 static void f_compile_relu2(const row *r) { run_compiled(r,relu2_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
 static void f_compile_relu6(const row *r) { run_compiled(r,relu6_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
 static void f_compile_log_sigmoid(const row *r) { run_compiled(r,log_sigmoid_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
