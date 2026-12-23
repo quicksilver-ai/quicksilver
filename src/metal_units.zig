@@ -18,6 +18,7 @@ const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 const kg_gather_msl = @import("quickgroup_gather_msl");
 const kg_ops_steel_msl = @import("quickgroup_ops_steel_msl");
+const kg_elem_mlx_msl = @import("quickgroup_elem_mlx_msl");
 
 /// Single-owner math-mode and Metal-std definitions re-exported from `src/backend/math_mode.zig`.
 pub const MetalStd = math_mode.MetalStd;
@@ -87,6 +88,9 @@ pub const UnitId = enum {
     kg_ops_steel_gemm_f32,
     kg_ops_steel_gemm_f32_nax,
     kg_ops_steel_gemm_splitk_f32_nax,
+    kg_elem_mlx_binary_float,
+    kg_elem_mlx_binary_int,
+    kg_elem_mlx_binary_cmp,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -534,6 +538,27 @@ pub const static_units = [_]Unit{
         .source = kg_ops_steel_msl.qs_mlx_steel_gemm_splitk_f32_nax,
         .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_elem_mlx_binary_float,
+        .name = "qs_mlx_binary_float.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_binary_float,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_binary_int,
+        .name = "qs_mlx_binary_int.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_binary_int,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_binary_cmp,
+        .name = "qs_mlx_binary_cmp.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_binary_cmp,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
     },
 };
 

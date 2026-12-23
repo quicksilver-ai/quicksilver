@@ -13700,6 +13700,90 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
     }
 }
 
+test "stock_binary (#1362): routing contract matches Stock MLX v0.33.0" {
+    const sb = qs.mlx.stock_binary;
+
+    // 1. get_binary_op_type branches (mlx/backend/common/binary.h:19-35)
+    const s = sb.ArrayLayout{ .data_size = 1, .contiguous = true, .row_contiguous = true, .col_contiguous = true };
+    const rc = sb.ArrayLayout{ .data_size = 1024, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+    const cc = sb.ArrayLayout{ .data_size = 1024, .contiguous = true, .row_contiguous = false, .col_contiguous = true };
+    const nc = sb.ArrayLayout{ .data_size = 1024, .contiguous = false, .row_contiguous = false, .col_contiguous = false };
+    try std.testing.expectEqual(sb.BinaryOpType.ScalarScalar, sb.get_binary_op_type(s, s));
+    try std.testing.expectEqual(sb.BinaryOpType.ScalarVector, sb.get_binary_op_type(s, rc));
+    try std.testing.expectEqual(sb.BinaryOpType.ScalarVector, sb.get_binary_op_type(s, cc));
+    try std.testing.expectEqual(sb.BinaryOpType.VectorScalar, sb.get_binary_op_type(rc, s));
+    try std.testing.expectEqual(sb.BinaryOpType.VectorScalar, sb.get_binary_op_type(cc, s));
+    try std.testing.expectEqual(sb.BinaryOpType.VectorVector, sb.get_binary_op_type(rc, rc));
+    try std.testing.expectEqual(sb.BinaryOpType.VectorVector, sb.get_binary_op_type(cc, cc));
+    try std.testing.expectEqual(sb.BinaryOpType.General, sb.get_binary_op_type(rc, cc));
+    try std.testing.expectEqual(sb.BinaryOpType.General, sb.get_binary_op_type(nc, rc));
+
+    // 2. get_work_per_thread threshold 1 << 16 (mlx/backend/metal/utils.h:106-109)
+    try std.testing.expectEqual(@as(u32, 1), sb.get_work_per_thread(.bfloat16, 2560));
+    try std.testing.expectEqual(@as(u32, 1), sb.get_work_per_thread(.bfloat16, 65535));
+    try std.testing.expectEqual(@as(u32, 4), sb.get_work_per_thread(.bfloat16, 65536));
+    try std.testing.expectEqual(@as(u32, 4), sb.get_work_per_thread(.float16, 65536));
+    try std.testing.expectEqual(@as(u32, 2), sb.get_work_per_thread(.float32, 65536));
+    try std.testing.expectEqual(@as(u32, 1), sb.get_work_per_thread(.int64, 65536));
+    try std.testing.expectEqual(@as(u32, 1), sb.get_work_per_thread(.uint64, 65536));
+    try std.testing.expectEqual(@as(u32, 8), sb.get_work_per_thread(.bool_, 65536));
+
+    // 3. get_block_dims_common (mlx/backend/common/utils.cpp:126-153)
+    try std.testing.expectEqual([3]u32{ 32, 32, 1 }, sb.get_block_dims_common(4095, 8192, 1, 10));
+    try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, sb.get_block_dims_common(4096, 1, 1, 10));
+    try std.testing.expectEqual([3]u32{ 16, 8, 8 }, sb.get_block_dims_common(16, 16, 16, 10));
+
+    // 4. planBinary exact Stock kernel names across all dispatch classes
+    const p_ss = sb.planBinary(.add, .bfloat16, 0, &.{}, &.{}, &.{}, 1).?;
+    try std.testing.expectEqualStrings("ss_Addbfloat16", p_ss.fnNameZ());
+
+    const p_vs = sb.planBinary(.add, .bfloat16, 1, &.{2560}, &.{1}, &.{0}, 2560).?;
+    try std.testing.expectEqualStrings("vs_Addbfloat16", p_vs.fnNameZ());
+
+    const p_vsn = sb.planBinary(.multiply, .bfloat16, 1, &.{131072}, &.{1}, &.{0}, 131072).?;
+    try std.testing.expectEqualStrings("vsn_Multiplybfloat16", p_vsn.fnNameZ());
+
+    const p_sv = sb.planBinary(.add, .bfloat16, 1, &.{2560}, &.{0}, &.{1}, 2560).?;
+    try std.testing.expectEqualStrings("sv_Addbfloat16", p_sv.fnNameZ());
+
+    const p_svn = sb.planBinary(.add, .bfloat16, 1, &.{131072}, &.{0}, &.{1}, 131072).?;
+    try std.testing.expectEqualStrings("svn_Addbfloat16", p_svn.fnNameZ());
+
+    const p_vv = sb.planBinary(.power, .bfloat16, 1, &.{10240}, &.{1}, &.{1}, 10240).?;
+    try std.testing.expectEqualStrings("vv_Powerbfloat16", p_vv.fnNameZ());
+
+    const p_vvn = sb.planBinary(.add, .bfloat16, 2, &.{ 8192, 4096 }, &.{ 4096, 1 }, &.{ 4096, 1 }, 8192 * 4096).?;
+    try std.testing.expectEqualStrings("vvn_Addbfloat16", p_vvn.fnNameZ());
+
+    // Odd-width 2D broadcast: [8192, 4095] + [1, 4095] -> g2_Addbfloat16
+    const p_g2 = sb.planBinary(.add, .bfloat16, 2, &.{ 8192, 4095 }, &.{ 4095, 1 }, &.{ 0, 1 }, 8192 * 4095).?;
+    try std.testing.expectEqualStrings("g2_Addbfloat16", p_g2.fnNameZ());
+    try std.testing.expectEqual(@as(usize, 2), p_g2.collapsed.ndim);
+
+    // 1D strided -> g1_Addbfloat16
+    const p_g1 = sb.planBinary(.add, .bfloat16, 1, &.{16}, &.{2}, &.{1}, 16).?;
+    try std.testing.expectEqualStrings("g1_Addbfloat16", p_g1.fnNameZ());
+
+    // 3D non-collapsible broadcast -> g3_Multiplyfloat16
+    const p_g3 = sb.planBinary(.multiply, .float16, 3, &.{ 2, 3, 4 }, &.{ 12, 0, 1 }, &.{ 0, 4, 1 }, 24).?;
+    try std.testing.expectEqualStrings("g3_Multiplyfloat16", p_g3.fnNameZ());
+
+    // 4D non-collapsible broadcast -> gn2_Addfloat32
+    const p_gn2 = sb.planBinary(.add, .float32, 4, &.{ 2, 3, 4, 5 }, &.{ 60, 0, 5, 1 }, &.{ 0, 20, 5, 0 }, 120).?;
+    try std.testing.expectEqualStrings("gn2_Addfloat32", p_gn2.fnNameZ());
+    try std.testing.expectEqual(@as(usize, 4), p_gn2.collapsed.ndim);
+
+    // int64 >= 65536 stays vv_ (wpt == 1, no vvn_ instantiation)
+    const p_i64 = sb.planBinary(.add, .int64, 1, &.{100000}, &.{1}, &.{1}, 100000).?;
+    try std.testing.expectEqualStrings("vv_Addint64", p_i64.fnNameZ());
+
+    // Stage 2 rejects unvendored op/dtype cleanly
+    try std.testing.expect(sb.mapStockBinaryUnit(.logaddexp, .int32) == null);
+    try std.testing.expect(sb.mapStockBinaryUnit(.left_shift, .bfloat16) == null);
+    try std.testing.expect(sb.mapStockBinaryUnit(.nan_equal, .int32) == null);
+    try std.testing.expect(sb.mapStockBinaryUnit(.logical_and, .int32) == null);
+}
+
 test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");

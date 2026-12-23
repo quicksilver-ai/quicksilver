@@ -29,6 +29,7 @@ pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
 pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
+pub const stock_binary = @import("stock_binary.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -8615,16 +8616,6 @@ const QsUnaryParams = extern struct {
     strides: [8]i64 = @splat(0),
 };
 
-const QsBinaryParams = extern struct {
-    total: u32,
-    ndim: u32,
-    op: u32,
-    is_contig: u32,
-    shape: [8]i32 = @splat(0),
-    a_strides: [8]i64 = @splat(0),
-    b_strides: [8]i64 = @splat(0),
-};
-
 const QsWhereParams = extern struct {
     total: u32,
     ndim: u32,
@@ -8718,18 +8709,6 @@ const QsTileVec16Params = extern struct {
     out_shape: [8]i32 = @splat(0),
     in_shape: [8]i32 = @splat(0),
     in_strides_v4: [8]i64 = @splat(0),
-};
-
-const QsBinBf16BcastV8Params = extern struct {
-    cols_v8: u32,
-    outer_rows: u32,
-    outer_ndim: u32,
-    op: u32,
-    a_stride_last: u32,
-    b_stride_last: u32,
-    shape: [8]i32 = @splat(0),
-    a_strides: [8]i64 = @splat(0),
-    b_strides: [8]i64 = @splat(0),
 };
 
 const QsReduceParams = extern struct {
@@ -11774,125 +11753,22 @@ fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: m
         return 0;
     }
 
-    // Fast path for contiguous BF16 add/mul via qs_ops.metal
-    if (bc.is_contig and dt == .bfloat16 and (op == 0 or op == 2)) {
-        const RunnerFast = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, is_add: bool) ext.Error!void {
-                return ext.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, enc, at, bt, outs[0].outputTensor(), if (is_add) .add else .mul);
-            }
-        };
-        const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, RunnerFast.run, .{ (ab.gpuTensor() catch |e| return failErr(@errorName(e))), (bb.gpuTensor() catch |e| return failErr(@errorName(e))), op == 0 }) catch return -1;
-        assignResult(res, out);
-        return 0;
-    }
-
-    // Fast 128-bit coalesced (8 bfloat16/thread) broadcast/contiguous BF16 binary path (0-ULP bit-exact).
-    if (dt == .bfloat16 and bc.ndim >= 1) blk_bv8: {
-        const last = bc.ndim - 1;
-        const cols_i = bc.shape[last];
-        if (cols_i < 8 or (cols_i & 7) != 0) break :blk_bv8;
-        const a_sl = bc.a_strides[last];
-        const b_sl = bc.b_strides[last];
-        if ((a_sl != 0 and a_sl != 1) or (b_sl != 0 and b_sl != 1)) break :blk_bv8;
-        const ab_t = ab.gpuTensor() catch return -1;
-        const bb_t = bb.gpuTensor() catch return -1;
-        if (a_sl == 1) {
-            if ((ab_t.byteOffset() & 7) != 0) break :blk_bv8;
-            for (0..last) |d| {
-                if (@rem(bc.a_strides[d], 4) != 0) break :blk_bv8;
-            }
-        }
-        if (b_sl == 1) {
-            if ((bb_t.byteOffset() & 7) != 0) break :blk_bv8;
-            for (0..last) |d| {
-                if (@rem(bc.b_strides[d], 4) != 0) break :blk_bv8;
-            }
-        }
-        const cols_v8: u32 = @intCast(@divExact(cols_i, 8));
-        const outer_rows: u32 = total / @as(u32, @intCast(cols_i));
-        if (outer_rows == 0) break :blk_bv8;
-        var o_shape: [8]i32 = @splat(1);
-        var o_ast: [8]i64 = @splat(0);
-        var o_bst: [8]i64 = @splat(0);
-        for (0..last) |d| {
-            o_shape[d] = bc.shape[d];
-            o_ast[d] = bc.a_strides[d];
-            o_bst[d] = bc.b_strides[d];
-        }
-        const v8p: QsBinBf16BcastV8Params = .{
-            .cols_v8 = cols_v8,
-            .outer_rows = outer_rows,
-            .outer_ndim = @intCast(last),
-            .op = op,
-            .a_stride_last = if (a_sl == 1) 1 else 0,
-            .b_stride_last = if (b_sl == 1) 1 else 0,
-            .shape = o_shape,
-            .a_strides = o_ast,
-            .b_strides = o_bst,
-        };
-        const RunnerV8 = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, p: QsBinBf16BcastV8Params) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_bin_bf16_bcast_v8");
-                const tg_x: u32 = @min(p.cols_v8, 256);
-                const tg_y: u32 = @min(p.outer_rows, @max(@as(u32, 1), 256 / tg_x));
-                enc.setPipeline(pso);
-                try enc.setTensorReadOnly(at, 0);
-                try enc.setTensorReadOnly(bt, 1);
-                try enc.setTensor(outs[0].outputTensor(), 2);
-                try enc.setValue(QsBinBf16BcastV8Params, &p, 3);
-                try enc.dispatchThreads(.{ p.cols_v8, p.outer_rows, 1 }, .{ tg_x, tg_y, 1 });
-            }
-        };
-        const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, RunnerV8.run, .{ (ab.gpuTensor() catch |e| return failErr(@errorName(e))), (bb.gpuTensor() catch |e| return failErr(@errorName(e))), v8p }) catch return -1;
-        assignResult(res, out);
-        return 0;
-    }
-
-    const fn_name: [:0]const u8 = switch (dt) {
-        .bfloat16 => "qs_bin_bf16",
-        .float32 => "qs_bin_f32",
-        .float16 => "qs_bin_f16",
-        .bool_ => "qs_bin_bool",
-        .uint8 => "qs_bin_u8",
-        .int8 => "qs_bin_i8",
-        .uint16 => "qs_bin_u16",
-        .int16 => "qs_bin_i16",
-        .int32 => "qs_bin_i32",
-        .uint32 => "qs_bin_u32",
-        .int64 => "qs_bin_i64",
-        .uint64 => "qs_bin_u64",
-    };
-    var shp = bc.shape;
-    var ast = bc.a_strides;
-    var bst = bc.b_strides;
-    var nd: u32 = @intCast(bc.ndim);
-    if (nd == 0) {
-        nd = 1;
-        shp[0] = 1;
-        ast[0] = 0;
-        bst[0] = 0;
-    }
-    const params: QsBinaryParams = .{
-        .total = total,
-        .ndim = nd,
-        .op = op,
-        .is_contig = if (bc.is_contig) 1 else 0,
-        .shape = shp,
-        .a_strides = ast,
-        .b_strides = bst,
-    };
+    const bin_op = stock_binary.BinaryOp.fromBinaryCode(op) orelse return -1;
+    const plan = stock_binary.planBinary(
+        bin_op,
+        dt,
+        bc.ndim,
+        bc.shape[0..bc.ndim],
+        bc.a_strides[0..bc.ndim],
+        bc.b_strides[0..bc.ndim],
+        total,
+    ) orelse return -1;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, p: QsBinaryParams, nm: [:0]const u8) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(at, 0);
-            try enc.setTensorReadOnly(bt, 1);
-            try enc.setTensor(outs[0].outputTensor(), 2);
-            try enc.setValue(QsBinaryParams, &p, 3);
-            try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
+            return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
         }
     };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), params, fn_name }) catch return -1;
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
     assignResult(res, out);
     return 0;
 }
@@ -12222,48 +12098,22 @@ fn runCompareOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: 
         return 0;
     }
 
-    const fn_name: [:0]const u8 = switch (dt) {
-        .bfloat16 => "qs_cmp_bf16",
-        .float32 => "qs_cmp_f32",
-        .float16 => "qs_cmp_f16",
-        .int32 => "qs_cmp_i32",
-        .uint32 => "qs_cmp_u32",
-        .int64 => "qs_cmp_i64",
-        .uint64 => "qs_cmp_u64",
-        .uint8, .bool_ => "qs_cmp_u8",
-        else => return -1,
-    };
-    var shp = bc.shape;
-    var ast = bc.a_strides;
-    var bst = bc.b_strides;
-    var nd: u32 = @intCast(bc.ndim);
-    if (nd == 0) {
-        nd = 1;
-        shp[0] = 1;
-        ast[0] = 0;
-        bst[0] = 0;
-    }
-    const params: QsBinaryParams = .{
-        .total = total,
-        .ndim = nd,
-        .op = op,
-        .is_contig = if (bc.is_contig) 1 else 0,
-        .shape = shp,
-        .a_strides = ast,
-        .b_strides = bst,
-    };
+    const cmp_op = stock_binary.BinaryOp.fromCompareCode(op, dt) orelse return -1;
+    const plan = stock_binary.planBinary(
+        cmp_op,
+        dt,
+        bc.ndim,
+        bc.shape[0..bc.ndim],
+        bc.a_strides[0..bc.ndim],
+        bc.b_strides[0..bc.ndim],
+        total,
+    ) orelse return -1;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, p: QsBinaryParams, nm: [:0]const u8) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(at, 0);
-            try enc.setTensorReadOnly(bt, 1);
-            try enc.setTensor(outs[0].outputTensor(), 2);
-            try enc.setValue(QsBinaryParams, &p, 3);
-            try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
+            return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
         }
     };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_ }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), params, fn_name }) catch return -1;
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_ }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
     assignResult(res, out);
     return 0;
 }
@@ -12307,37 +12157,22 @@ fn runLogicalOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
         assignResult(res, out_empty);
         return 0;
     }
-    var shp = bc.shape;
-    var ast = bc.a_strides;
-    var bst = bc.b_strides;
-    var nd: u32 = @intCast(bc.ndim);
-    if (nd == 0) {
-        nd = 1;
-        shp[0] = 1;
-        ast[0] = 0;
-        bst[0] = 0;
-    }
-    const params: QsBinaryParams = .{
-        .total = total,
-        .ndim = nd,
-        .op = op,
-        .is_contig = if (bc.is_contig) 1 else 0,
-        .shape = shp,
-        .a_strides = ast,
-        .b_strides = bst,
-    };
+    const log_op = stock_binary.BinaryOp.fromLogicalCode(op) orelse return -1;
+    const plan = stock_binary.planBinary(
+        log_op,
+        .bool_,
+        bc.ndim,
+        bc.shape[0..bc.ndim],
+        bc.a_strides[0..bc.ndim],
+        bc.b_strides[0..bc.ndim],
+        total,
+    ) orelse return -1;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, p: QsBinaryParams) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_logical_bool");
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(at, 0);
-            try enc.setTensorReadOnly(bt, 1);
-            try enc.setTensor(outs[0].outputTensor(), 2);
-            try enc.setValue(QsBinaryParams, &p, 3);
-            try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
+            return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
         }
     };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_ }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), params }) catch return -1;
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = .bool_ }, Runner.run, .{ (ab.gpuTensor() catch return -1), (bb.gpuTensor() catch return -1), plan }) catch return -1;
     assignResult(res, out);
     return 0;
 }

@@ -1218,6 +1218,101 @@ static void f_reduce_mlx_bf16(const row *r) {
     else RUN(mlx_sum_axis(&y,x,axis,false,s));
     release(x);
 }
+static void f_stock_binary_1362(const row *r) {
+    int p=r->param;
+    note_input(r,r->dt);
+    if(p==0||p==1||p==2||p==3||p==4||p==5){
+        mlx_array x=in(r,0), sc=make(r->dt,(int[]){1},1,r->seeds[1]);
+        mlx_array sc0=mlx_array_new();
+        OK(mlx_reshape(&sc0,sc,(int[]){},0,s));
+        release(sc);
+        if(p==0||p==4) RUN(mlx_add(&y,sc0,x,s));
+        else if(p==1) RUN(mlx_add(&y,x,sc0,s));
+        else if(p==2||p==5) RUN(mlx_multiply(&y,x,sc0,s));
+        else {
+            mlx_array p3=mlx_array_new_float(3.0f), p3c=mlx_array_new();
+            OK(mlx_astype(&p3c,p3,r->dt,s));
+            RUN(mlx_power(&y,x,p3c,s));
+            release(p3c); release(p3);
+        }
+        release(sc0); release(x);
+    } else if(p==6){
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==7||p==8){
+        int n1=r->dims[0]+1;
+        mlx_array a_raw=make(r->dt,&n1,1,r->seeds[0]), a=mlx_array_new();
+        OK(mlx_slice(&a,a_raw,(int[]){1},1,(int[]){n1},1,(int[]){1},1,s));
+        release(a_raw);
+        if(p==7){
+            mlx_array one=mlx_array_new_float(1.0f), onec=mlx_array_new();
+            OK(mlx_astype(&onec,one,r->dt,s));
+            RUN(mlx_add(&y,onec,a,s));
+            release(onec); release(one);
+        } else {
+            mlx_array b_raw=make(r->dt,&n1,1,r->seeds[1]), b=mlx_array_new();
+            OK(mlx_slice(&b,b_raw,(int[]){1},1,(int[]){n1},1,(int[]){1},1,s));
+            release(b_raw);
+            RUN(mlx_add(&y,a,b,s));
+            release(b);
+        }
+        release(a);
+    } else if(p==9){
+        int n2=r->dims[0]*2;
+        mlx_array a_raw=make(r->dt,&n2,1,r->seeds[0]), b_raw=make(r->dt,&n2,1,r->seeds[1]);
+        mlx_array a=mlx_array_new(), b=mlx_array_new();
+        OK(mlx_slice(&a,a_raw,(int[]){0},1,(int[]){n2},1,(int[]){2},1,s));
+        OK(mlx_slice(&b,b_raw,(int[]){0},1,(int[]){n2},1,(int[]){2},1,s));
+        release(a_raw); release(b_raw);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==10){
+        mlx_array a=in(r,0);
+        int bdims[2]={1,r->dims[1]};
+        mlx_array b=make(r->dt,bdims,2,r->seeds[1]);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==11){
+        int tdims[2]={r->dims[1],r->dims[0]};
+        mlx_array a_raw=make(r->dt,tdims,2,r->seeds[0]), b_raw=make(r->dt,tdims,2,r->seeds[1]);
+        mlx_array a=mlx_array_new(), b=mlx_array_new();
+        OK(mlx_transpose_axes(&a,a_raw,(int[]){1,0},2,s));
+        OK(mlx_transpose_axes(&b,b_raw,(int[]){1,0},2,s));
+        release(a_raw); release(b_raw);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==12){
+        mlx_array a=in(r,0);
+        int bdims[3]={r->dims[0],1,r->dims[2]};
+        mlx_array b=make(r->dt,bdims,3,r->seeds[1]);
+        RUN(mlx_multiply(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==13||p==15){
+        int adims[4]={r->dims[0],1,r->dims[2],r->dims[3]};
+        int bdims[4]={1,r->dims[1],r->dims[2],1};
+        mlx_array a=make(r->dt,adims,4,r->seeds[0]), b=make(r->dt,bdims,4,r->seeds[1]);
+        if(p==13) RUN(mlx_add(&y,a,b,s));
+        else RUN(mlx_equal(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==14){
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_greater(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==16){
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_logical_and(&y,a,b,s));
+        release(b); release(a);
+    } else {
+        mlx_array a1=make(r->dt,(int[]){1},1,r->seeds[0]), b1=make(r->dt,(int[]){1},1,r->seeds[1]);
+        mlx_array a=mlx_array_new(), b=mlx_array_new();
+        OK(mlx_reshape(&a,a1,(int[]){},0,s));
+        OK(mlx_reshape(&b,b1,(int[]){},0,s));
+        release(a1); release(b1);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    }
+}
 X_FORM(f_softmax_last,mlx_softmax_axis(&y,x,-1,true,s))
 // +100.0-shifted logits spanning non-integer negative deltas; chunk 1 (k>=4096) shifts up by +1.5
 // so looped softmax exercises online max rescaling, fast::exp vs precise::exp, and bf16 reciprocal multiply.

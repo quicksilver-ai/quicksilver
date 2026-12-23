@@ -7,3 +7,6 @@ kernels/qs_elem_movement.qk.hpp	metal	mlx_safe
 kernels/qs_elem_reduce_tile.qk.hpp	metal	precise
 kernels/qs_elem_index_sort_quant.qk.hpp	metal	mlx_safe
 kernels/qs_elem_nn_sdpa.qk.hpp	metal	mlx_safe
+kernels/qs_mlx_binary_float.metal	metal	mlx_safe
+kernels/qs_mlx_binary_int.metal	metal	mlx_safe
+kernels/qs_mlx_binary_cmp.metal	metal	mlx_safe
