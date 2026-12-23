@@ -3133,6 +3133,75 @@ static void f_mxfp8_gather_qmm_sorted(const row *r) {
     free(ids);
     release(x); release(pw); release(sw);
 }
+// Sorted, unsorted, and 5-D 1-row bf16 MXFP4 gather_qmm cases (gpt-oss 20B & route boundaries):
+// shape = (B,1,K) or 5-D (1,1,{1,4},1,K) for x; seeds = (w_seed, x_seed).
+static void f_mxfp4_gather_qmm_sorted(const row *r) {
+    static const int canary_counts[8]={70,0,5,33,64,17,140,11};
+    static const int bm64_counts[8]={0,1,129,0,64,15,290,61};
+    static const int ak_counts[8]={0,1,12,0,15,1,7,4};
+    static const int below_counts[16]={0,1,7,0,5,1,0,8,4,0,6,1,9,0,3,3};
+    note_input(r,r->dt);
+    int K=r->dims[r->rank-1];
+    int E=8, N=128, B=r->dims[0];
+    bool sorted=true, bcast_i32=false, idx_5d=false;
+    int idx_ndim=1;
+    int idx_dims[3]={B,1,1};
+    int idx_len=B;
+    if(r->param==11 || r->param==12) {
+        idx_5d=true; sorted=false; E=32; N=256;
+        idx_ndim=3; idx_dims[0]=1; idx_dims[1]=1; idx_dims[2]=4; idx_len=4;
+    }
+    uint32_t *ids=malloc((size_t)idx_len*sizeof(uint32_t));
+    int pos=0;
+    switch(r->param) {
+        case 0: E=8; N=128;  for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 1: E=8; N=96;   for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 2: E=8; N=80;   for(int e=0;e<8;e++) for(int i=0;i<ak_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 3: E=8; N=512;  for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 4: E=8; N=2880; for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 5:
+            E=32; N=512;
+            for(int e=0;e<32;e++) {
+                int cnt=(e%4==0)?0:((e%4==1)?1:((e%4==2)?9:22)); // 8*(0+1+9+22)=256
+                for(int i=0;i<cnt;i++) ids[pos++]=(uint32_t)e;
+            }
+            break;
+        case 6: E=16; N=128; for(int e=0;e<16;e++) for(int i=0;i<below_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 7: E=2; N=128;  for(int i=0;i<B;i++) ids[pos++]=(uint32_t)(i>=3?1:0); break;
+        case 8: E=8; N=128;  sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*5+3)%E); break;
+        case 9: E=8; N=128;  sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*3+1)%E); break;
+        case 10: E=8; N=68;  sorted=false; for(int i=0;i<B;i++) ids[pos++]=(uint32_t)((i*3+1)%E); break;
+        case 11: ids[0]=27; ids[1]=3; ids[2]=19; ids[3]=0; pos=4; break;
+        case 12: ids[0]=31; ids[1]=0; ids[2]=14; ids[3]=7; pos=4; break;
+        case 13: E=16; N=128; sorted=false; bcast_i32=true; pos=idx_len; break;
+        default: fprintf(stderr,"bad mxfp4_gather_qmm_sorted param %d\n",r->param); exit(3);
+    }
+    if(pos!=idx_len) { fprintf(stderr,"mxfp4_gather_qmm_sorted count mismatch %d != %d\n",pos,idx_len); exit(3); }
+    (void)idx_5d;
+    mlx_array x=make_bf16_multiscale(r->dims,r->rank,r->seeds[1]);
+    mlx_array w=make_bf16_multiscale((int[]){E,N,K},3,r->seeds[0]);
+    mlx_vector_array parts=mlx_vector_array_new();
+    OK(mlx_quantize(&parts,w,mxfp_group(1),mxfp_bits(1),"mxfp4",none,s));
+    mlx_array pw=mlx_array_new(), sw=mlx_array_new();
+    OK(mlx_vector_array_get(&pw,parts,0));
+    OK(mlx_vector_array_get(&sw,parts,1));
+    OK(mlx_vector_array_free(parts));
+    release(w);
+    if(bcast_i32) {
+        static const int32_t lhs_i32[4]={3,0,2,1};
+        static const int32_t rhs_i32[8]={15,3,0,15,7,14,4,1};
+        mlx_array lhs=mlx_array_new_data(lhs_i32,(int[]){4,1},2,MLX_INT32);
+        mlx_array rhs=mlx_array_new_data(rhs_i32,(int[]){4,2},2,MLX_INT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,none,lhs,rhs,true,mxfp_group(1),mxfp_bits(1),"mxfp4",none,false,s));
+        release(lhs); release(rhs);
+    } else {
+        mlx_array idx=mlx_array_new_data(ids,idx_dims,idx_ndim,MLX_UINT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,none,none,idx,true,mxfp_group(1),mxfp_bits(1),"mxfp4",none,sorted,s));
+        release(idx);
+    }
+    free(ids);
+    release(x); release(pw); release(sw);
+}
 static void ignore_error(const char *msg,void *data) { (void)msg; (void)data; }
 typedef struct { int calls; char last[256]; } err_capture;
 static void noop_dtor(void *data) { (void)data; }
