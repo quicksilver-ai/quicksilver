@@ -919,12 +919,18 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertFalse(p_kern["run_linux_tsan"], p_kern)
         self.assertFalse(p_kern["run_linux_mg1"], p_kern)
 
-        # Stock-ported qs_mlx_* glob routing (#1369) vs unknown kernel fail-closed.
+        # Stock-ported qs_mlx_* glob routing vs unmapped/future kernel fail-closed.
         p_sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_sdpa_d512_bf16.metal"])
         self.assertEqual(p_sdpa["parity_scope"], "scoped", p_sdpa)
         self.assertIn("mlx_fast_scaled_dot_product_attention", p_sdpa["parity_exports"], p_sdpa)
-        p_unk_k = self._decide(["packages/groups/ops/kernels/qs_mystery_unmapped.metal"])
-        self.assertEqual(p_unk_k["parity_scope"], "full", p_unk_k)
+        for unmapped_k in (
+            "packages/groups/ops/kernels/qs_mystery_unmapped.metal",
+            "packages/groups/ops/kernels/qs_mlx_copy.metal",
+            "packages/groups/ops/kernels/qs_mlx_random.metal",
+        ):
+            with self.subTest(unmapped_k=unmapped_k):
+                p_unk_k = self._decide([unmapped_k])
+                self.assertEqual(p_unk_k["parity_scope"], "full", p_unk_k)
 
         # Runtime/residency PR -> runs tsan-linux, skips quickpack/fsopen/mg1.
         p_rt = self._decide(["src/residency_hold_tests.zig", "src/mlx_compat/mlx.zig"])
@@ -933,7 +939,19 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertFalse(p_rt["run_linux_fsopen"], p_rt)
         self.assertFalse(p_rt["run_linux_mg1"], p_rt)
 
-        # Quickpack PR -> runs quickpack, skips tsan/fsopen/mg1.
+        # Packages linked into tsan-linux binaries (qsrv / core / registry / quickserve / quicktok) MUST run tsan-linux.
+        for tsan_pkg in (
+            "packages/quickdevice/src/cabi_error.zig",
+            "packages/fsopen/src/fsopen.zig",
+            "packages/qsyaml/src/qsyaml.zig",
+            "packages/qsenv/src/qsenv.zig",
+            "packages/quickpack/src/lookup.zig",
+        ):
+            with self.subTest(tsan_pkg=tsan_pkg):
+                p_tp = self._decide([tsan_pkg])
+                self.assertTrue(p_tp["run_linux_tsan"], p_tp)
+
+        # Quickpack CLI PR (non-lookup) -> runs quickpack, skips tsan/fsopen/mg1.
         p_qpk = self._decide(["packages/quickpack/src/main.zig"])
         self.assertTrue(p_qpk["run_linux_quickpack"], p_qpk)
         self.assertFalse(p_qpk["run_linux_tsan"], p_qpk)
@@ -951,14 +969,17 @@ class CiPathRouterTests(unittest.TestCase):
                 for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
                     self.assertTrue(p[k], p)
 
-    def test_20_all_workflow_zig_downloads_are_cached(self) -> None:
+    def test_20_all_workflow_zig_downloads_are_cached_and_bounded(self) -> None:
         wf_dir = REPO_ROOT / ".github" / "workflows"
         uncached: list[str] = []
+        unbounded: list[str] = []
         for wf in sorted(wf_dir.glob("*.yml")):
             lines = wf.read_text(encoding="utf-8").splitlines()
             cur_job = None
             has_zig_fetch = False
             has_zig_cache = False
+            cur_step_name = ""
+            cur_step_timeout_10 = False
 
             def check_job() -> None:
                 if cur_job and has_zig_fetch and not has_zig_cache:
@@ -971,13 +992,24 @@ class CiPathRouterTests(unittest.TestCase):
                     cur_job = m.group(1)
                     has_zig_fetch = False
                     has_zig_cache = False
+                    cur_step_name = ""
+                    cur_step_timeout_10 = False
                 if cur_job:
+                    ms = re.match(r"^\s+- name:\s*(.+)$", ln)
+                    if ms:
+                        cur_step_name = ms.group(1).strip()
+                        cur_step_timeout_10 = False
+                    if re.match(r"^\s+timeout-minutes:\s*10\s*$", ln):
+                        cur_step_timeout_10 = True
                     if re.search(r'fetch-pinned\.sh"?\s+zig\b', ln):
                         has_zig_fetch = True
+                        if not cur_step_timeout_10:
+                            unbounded.append(f"{wf.name}:{cur_job}:{cur_step_name}")
                     if "zig_cache_dir" in ln:
                         has_zig_cache = True
             check_job()
         self.assertEqual(uncached, [], f"Workflow jobs downloading Zig without actions/cache: {uncached}")
+        self.assertEqual(unbounded, [], f"Zig install steps missing timeout-minutes: 10: {unbounded}")
 
 
 if __name__ == "__main__":

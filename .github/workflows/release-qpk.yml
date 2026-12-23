@@ -70,6 +70,7 @@ jobs:
           path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
           key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
       - name: Verify native host and pinned Zig 0.17.1 distribution
+        timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
         run: |

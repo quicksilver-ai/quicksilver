@@ -53,6 +53,7 @@ jobs:
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
