@@ -1675,7 +1675,6 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
             .grid = .{ 1, 1, 1 },
             .tg = .{ 32, 1, 1 },
         });
-        try std.testing.expect(!manual.has_kv_ops);
         try std.testing.expect(manual.isKvGraph());
         try std.testing.expectError(Error.UnsupportedOperation, manual.replay(&enc, &.{}));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);

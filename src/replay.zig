@@ -341,10 +341,6 @@ pub const ReplayGraph = struct {
     baked_binds: std.ArrayListUnmanaged(hal.ReplayBind) = .empty,
     baked_vt: ?*const hal.VTable = null,
     baked_valid: bool = false,
-    /// Set when any ledger-governed KV kernel (`src/kv/kernels.zig`) is recorded into this graph.
-    /// KV graphs cannot be replayed directly through `ReplayGraph.replay` / `replayWithMode`
-    /// without binding a fresh KV lease (`#225` Lane B).
-    has_kv_ops: bool = false,
     /// Single-owner alias contract recorded by `scheduleConcurrentGraph*` so `checkLive` /
     /// `replayWithMode` fails closed if live `patch_tensors` (including post-schedule direct or
     /// pooled output slots) introduce unmodeled handle/host-range aliasing or Metal dual-handle
@@ -386,7 +382,6 @@ pub const ReplayGraph = struct {
         self.baked_binds.clearRetainingCapacity();
         self.baked_vt = null;
         self.baked_valid = false;
-        self.has_kv_ops = false;
         self.sched_alias_active = false;
         self.sched_any_patch_written = false;
         self.sched_any_ext_written = false;
@@ -450,7 +445,7 @@ pub const ReplayGraph = struct {
                 .bytes_pool_off = b.bytes_pool_off,
                 .patch_id = b.patch_id,
                 .slot = b.slot,
-                .kind = @backingInt(b.kind),
+                .kind = @intFromEnum(b.kind),
             });
         }
         self.baked_vt = vt;
@@ -465,7 +460,6 @@ pub const ReplayGraph = struct {
     /// (`src/kv/kernels.zig`). KV graphs are refused by `ReplayGraph.replay` and `replayWithMode`
     /// so callers cannot replay stale KV tables without a fresh ledger lease (`#225` Lane B).
     pub fn isKvGraph(self: *const ReplayGraph) bool {
-        if (self.has_kv_ops) return true;
         for (self.cmds.items) |cmd| {
             if (kv_kernels.isKvKernelId(cmd.pso.kernel_id)) return true;
         }
@@ -542,9 +536,6 @@ pub const ReplayGraph = struct {
             use_threadgroups: bool,
             barrier_before: bool,
         ) Error!void {
-            if (kv_kernels.isKvKernelId(pso.kernel_id)) {
-                self.graph.has_kv_ops = true;
-            }
             self.graph.cmds.append(self.graph.allocator, .{
                 .pso = pso,
                 .binding_start = self.binding_start,
