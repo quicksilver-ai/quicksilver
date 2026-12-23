@@ -74,6 +74,18 @@ class Sweep(unittest.TestCase):
         out = self.cmp([["a", "x", "k_K8"], ["b", "y", "k_K16"]], [["a", "x", "q"], ["b", "y", "q"]])[1]
         self.assertIn("2     0  k_K#  ->  q", out)
 
+    def test_stocks_option_suffix_is_not_another_kernel(self):
+        same = [
+            ("gemv_wide_float32_nv2_kl32_nc0_axpby0", "gemv_wide_float32_nv2_kl32"),
+            ("gemm_thin_ks4_00011 cast", "gemm_thin_ks4 cast"),
+            ("gemm_wn4_has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_n_align_K_t", "gemm_wn4"),
+        ]
+        for a, b in same:
+            self.assertEqual(sweep.without_options(a, b), b)
+        for a, b in (("gemm_wn4_extra", "gemm_wn4"), ("gemm_wn42", "gemm_wn4"), ("gemm_nc0 cast", "gemm")):
+            self.assertEqual(sweep.without_options(a, b), a)
+        self.assertNotIn("->  gemm\n", self.cmp([["a", "x", "gemm_nc0"]], [["a", "x", "gemm"]])[1])
+
     def test_nothing_or_other_cases_is_not_a_pass(self):
         self.assertEqual(self.cmp([], [])[0], 1)
         with self.assertRaises(SystemExit):

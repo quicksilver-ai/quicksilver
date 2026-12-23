@@ -21,3 +21,17 @@ can still be slow: look for general kernels and casts on our side. `--only "sdpa
 
 **What it does not show:** speed, operations that are not in `cases()`, and what a model really calls. Many cases are corner
 cases that no known model uses.
+
+## callscan.py: which calls of a real program does Quicksilver refuse?
+
+A program stops at its first refused call. `callscan.py` lists them all. It records every distinct mlx call (function, types, ranks) while the program runs on stock MLX, and replays them on both builds with made-up arrays.
+
+```sh
+mkdir hook && cp scripts/abi/callscan.py hook/sitecustomize.py
+PYTHONPATH=hook:<stock mlx> CALLSCAN_OUT=/tmp/rec python3 program.py
+PYTHONPATH=<stock mlx> python3 scripts/abi/callscan.py replay /tmp/rec.* > stock.jsonl
+PYTHONPATH=<our mlx>   python3 scripts/abi/callscan.py replay /tmp/rec.* > ours.jsonl
+python3 scripts/abi/callscan.py cmp stock.jsonl ours.jsonl
+```
+
+It compares no results. Calls that differ only in size count as one, except the last axis of `mx.fast` calls. Compiled functions and custom kernels are not replayed. If one call needs two missing functions, only the first shows.

@@ -13819,53 +13819,23 @@ pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: boo
 pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, _: mlx_stream) callconv(.c) c_int {
     const src_raw = deviceBoxFromArr("argmax_axis", a) orelse return -1;
     if (src_raw.storage == .empty) return -1;
-    const src_c = ensureContiguousBox(src_raw) catch return -1;
-    defer src_c.release();
-    const nd: usize = src_c.meta().ndim;
+    if (src_raw.meta().elemCount() == 0) {
+        return failErr("[argmax] Cannot argmax reduce zero size array.");
+    }
+    const nd: usize = src_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return -1;
-    const oai = computeOuterAxisInner(src_c.meta().shapeSlice(), ax);
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    const out_nd = reduceOutputShape(src_c.meta().shapeSlice(), ax, keepdims, &out_dims);
-
-    const work_dt: ext.DType = switch (src_c.meta().dtype) {
-        .bfloat16 => .bfloat16,
-        .float32 => .float32,
-        .int32 => .int32,
-        else => .float32,
-    };
-    const src = castBox(src_c, work_dt) catch return -1;
-    defer src.release();
-
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
-        const out_empty = allocOutputBox(out_dims[0..out_nd], .uint32) catch return -1;
-        assignResult(res, out_empty);
-        return 0;
-    }
+    const out_nd = reduceOutputShape(src_raw.meta().shapeSlice(), ax, keepdims, &out_dims);
     const out_spec: OutputSpec = .{ .dims = out_dims[0..out_nd], .dt = .uint32 };
-    const src_meta_t = ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), src.meta().dtype) catch return -1;
-    const scratch_elems = blk_sc_n: {
-        const ac = activeContext() catch return -1;
-        defer ac.release();
-        break :blk_sc_n ext.ops.argmaxAxisScratchElems(ac.ctx.dev, src_meta_t, ax) catch 0;
-    };
+
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize) ext.Error!void {
-            const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
-            const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
-            return ext.ops.mlx_abi.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, enc, st, ot, ax_u, sc);
+            return ext.ops.mlx_abi.argmaxAxis(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor(), ax_u);
         }
     };
-    const st = src.gpuTensor() catch return -1;
-    const out: *ArrayBox = if (scratch_elems > 0) blk_sc: {
-        const s_dims = [_]i32{@intCast(scratch_elems)};
-        const outs = encodeOpAllocN(2, &.{src}, .{
-            .{ .dims = &s_dims, .dt = .uint32 },
-            out_spec,
-        }, Runner.run, .{ st, ax }) catch return -1;
-        outs[0].release();
-        break :blk_sc outs[1];
-    } else encodeOpAlloc1(&.{src}, out_spec, Runner.run, .{ st, ax }) catch return -1;
+    const st = src_raw.gpuTensor() catch return -1;
+    const out = encodeOpAlloc1(&.{src_raw}, out_spec, Runner.run, .{ st, ax }) catch return -1;
     assignResult(res, out);
     return 0;
 }
@@ -15129,28 +15099,50 @@ const QuantKernel = struct {
         return encodeOpAllocN(3, &.{wb}, specs, Runner.run, .{ try wb.gpuTensor(), quantParams(qd), fn_name });
     }
 
+    fn stockAffineDequantName(dt: ext.DType, gs: u32, bits: u32, buf: *[64]u8) ext.Error![:0]const u8 {
+        const t_str: []const u8 = switch (dt) {
+            .float32 => "float",
+            .float16 => "half",
+            .bfloat16 => "bfloat16_t",
+            else => return ext.Error.InvalidDType,
+        };
+        const printed = std.fmt.bufPrint(buf[0 .. buf.len - 1], "affine_dequantize_{s}_gs_{d}_b_{d}_hgs_0", .{ t_str, gs, bits }) catch return ext.Error.InvalidShape;
+        buf[printed.len] = 0;
+        return buf[0..printed.len :0];
+    }
+
     fn dequantize(qd: QuantDims, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
         if (qd.w_rows == 0) return allocOutputBox(spec.dims, spec.dt);
         _ = quant_dequantized_rows.fetchAdd(qd.w_rows, .monotonic);
-        const fn_name: [:0]const u8 = switch (spec.dt) {
-            .bfloat16 => "qs_dequantize_affine_bf16",
-            .float16 => "qs_dequantize_affine_f16",
-            .float32 => "qs_dequantize_affine_f32",
-            else => return ext.Error.InvalidDType,
-        };
+        var name_buf: [64]u8 = undefined;
+        const fn_name = try stockAffineDequantName(spec.dt, qd.group_size, qd.bits, &name_buf);
+        const pack_factor: u64 = if (qd.bits == 3 or qd.bits == 5) 8 else if (qd.bits == 6) 4 else 8 / qd.bits;
+        const p = quantParams(qd);
+        const nthreads: u64 = (@as(u64, p.rows) * @as(u64, p.K)) / pack_factor;
+        const gx: u32 = @intCast(@as(u64, p.K) / pack_factor);
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8) ext.Error!void {
+                const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                    .fn_name_z = nm,
+                    .msl_source = root.metal_units.get(.kg_ops_dequantize_mlx).source,
+                    .math_mode = .mlx_stock,
+                });
                 enc.setPipeline(pso);
                 try enc.setTensorReadOnly(qt, 0);
                 try enc.setTensorReadOnly(st, 1);
                 try enc.setTensorReadOnly(bt, 2);
                 try enc.setTensor(outs[0].outputTensor(), 3);
-                try enc.setValue(QsQuantParams, &p, 4);
-                try enc.dispatchThreads(.{ p.K, p.rows, 1 }, .{ @min(p.K, 256), 1, 1 });
+                if (nt_total <= std.math.maxInt(u32)) {
+                    const nt: u32 = @intCast(nt_total);
+                    const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), nt);
+                    try enc.dispatchThreads(.{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+                } else {
+                    const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), gx_2d);
+                    try enc.dispatchThreads(.{ gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
+                }
             }
         };
-        return encodeOpAlloc1(&.{ wb, sb, bb }, spec, Runner.run, .{ try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), quantParams(qd), fn_name });
+        return encodeOpAlloc1(&.{ wb, sb, bb }, spec, Runner.run, .{ try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), p.rows, nthreads, gx, fn_name });
     }
 
     /// bf16 gather_qmm: row m of out is x[gi.lhs[m]] times w[gi.rhs[m]]^T.

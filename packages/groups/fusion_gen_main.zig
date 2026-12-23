@@ -1153,7 +1153,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
-    try std.testing.expectEqual(@as(usize, 17), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
     try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
@@ -1171,7 +1171,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
-    try std.testing.expectEqual(@as(usize, 38), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
     try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
