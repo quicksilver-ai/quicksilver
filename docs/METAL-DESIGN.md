@@ -1,6 +1,6 @@
 # Quicksilver Metal execution design
 
-**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21.
+**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. We checked the Inference state section, the replay batch conditions and the KLD gloss against aab72e36 on 2026-12-22.
 
 This proposal refines the [decode flow](DESIGN.md#4-decode-flow) of the first design (commit 2bf2b0f2) for Apple Silicon. It would keep direct Zig encoding, the existing replay path and the existing MLX boundary. It would put lifetime and validation decisions in one submission layer, shared by eager execution and replay. No submission layer exists today. Each section below states the proposal and then names the nearest code that exists today.
 
@@ -57,9 +57,10 @@ For ordering, the submission layer would run concurrent waves only after it prov
 
 **Code today:** callers capture once per `(B, Q, seq_bucket)`: the batch size, the tokens per request and a sequence-length bucket (header of [replay.zig](../src/replay.zig)). `ReplayGraph` has no key, schema or generation field. `bakeReplayBatch` builds a baked table. `replayWithMode` uses that table in one backend call (`VTable.encReplayBatch`) when these conditions hold:
 
-- the table is valid and was baked for the same backend vtable;
-- the encoder is live and not recording;
-- every patch tensor has a buffer, and the patch count is within the fast-path limit.
+- the table is valid, matches the current commands and bindings, and was baked for the same backend vtable;
+- the encoder is live, not recording, and its backend fills the `encReplayBatch` slot;
+- every patch tensor has a buffer, and the patch count is within the fast-path limit;
+- the build does not verify read-only inputs (`-Dverify-readonly-inputs`).
 
 Otherwise `replayWithMode` encodes each command in a loop. For each command, that loop checks the pipeline vtable before it binds the pipeline. It checks the patch ID, the slot bounds and the inline byte length as it binds each argument. `replay` uses `BarrierMode.scheduled` by default, and `BarrierMode.every_cmd` is the conservative mode for unmodeled aliasing. `scheduleConcurrentGraph` builds the waves, and `compactGraphArena` compacts the scratch arena.
 
@@ -85,7 +86,7 @@ The proposal would add these checks:
 
 - Compare eager, captured and concurrent results with fixed inputs, and require bitwise repeatability within a fixed configuration.
 - Check the designated exact operations against MLX in `mlx` order.
-- Before `fast_lossless` is qualified for parity claims, publish per-operation tolerances and model-level limits for logits, KLD and greedy agreement. No such table exists today.
+- Before `fast_lossless` is qualified for parity claims, publish per-operation tolerances and model-level limits for logits, KLD (Kullback-Leibler divergence) and greedy agreement. No such table exists today.
 - Exercise delayed completion, slot wraparound, held exports, unload, allocation failure, changed aliases, stale generations and cancellation at every state transition.
 
 Performance evidence follows the one reporting list in [the Metal epic](METAL-EPIC.md#evidence-for-every-performance-decision).
