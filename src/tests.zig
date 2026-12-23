@@ -9361,8 +9361,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
     try qs.ops.mlx_abi.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
     // Site 2: ops.getGroupOpsLayoutPso
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, active_order);
-    try qs.ops.mlx_abi.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, qs.mlx.abi_order);
+    try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
+    try qs.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
     // Site 3: ops.getGroupOpsNormReducePso
     try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, active_order);
     try qs.ops.mlx_abi.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, qs.mlx.abi_order);
@@ -14061,6 +14061,40 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
                 else => return error.UnexpectedRoute,
             }
         }
+    }
+}
+
+test "mlx: #1380 computeUnaryV2Grid exact N=1 coverage and refusal" {
+    // N=1 (int64/uint64): unary_v2 does no bounds check, so gx * gy must equal total exactly
+    // (or return null if unfactorizable into u32 x u32).
+    {
+        // total = 65537 * 32769 = 2,147,581,953 (> 2^31 - 1, not a multiple of 65536).
+        const shape = [_]i32{ 65537, 32769 };
+        const strides = [_]i64{ 32769, 1 };
+        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
+        try std.testing.expectEqual(@as(u64, 65537) * 32769, @as(u64, g[0]) * @as(u64, g[1]));
+    }
+    {
+        // total = 65536 * 65537 = 4,295,032,832 (> u32::MAX): factors into (65537, 65536).
+        const shape = [_]i32{ 65536, 65537 };
+        const strides = [_]i64{ 65537, 1 };
+        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
+        try std.testing.expectEqual(@as(u32, 65537), g[0]);
+        try std.testing.expectEqual(@as(u32, 65536), g[1]);
+    }
+    {
+        // Unfactorizable into (u32, u32) -> must refuse cleanly with null.
+        const shape = [_]i32{ std.math.maxInt(i32), std.math.maxInt(i32), 3 };
+        const strides = [_]i64{ 3 * @as(i64, std.math.maxInt(i32)), 3, 1 };
+        try std.testing.expectEqual(@as(?[2]u32, null), qs.mlx.computeUnaryV2Grid(&shape, &strides, 1));
+    }
+    {
+        // N=4 with non-divisible dims (65537 x 65537): unary_v2 bounds-checks N > 1, so grid covers >= total.
+        const shape = [_]i32{ 65537, 65537 };
+        const strides = [_]i64{ 65537, 1 };
+        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 4) orelse return error.ExpectedGrid;
+        const total: u64 = @as(u64, 65537) * 65537;
+        try std.testing.expect(@as(u64, g[0]) * @as(u64, g[1]) * 4 >= total);
     }
 }
 

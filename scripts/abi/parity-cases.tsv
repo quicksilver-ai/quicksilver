@@ -627,6 +627,12 @@ unary.strided3d.exp.float16	mlx_transpose_axes+mlx_exp	unary_strided_3d	1	float1
 unary.strided1d.tanh.bfloat16	mlx_slice+mlx_tanh	unary_strided_1d	2	bfloat16	65	17
 unary.strided2d.log1p.bfloat16	mlx_transpose+mlx_log1p	unary_strided_2d	3	bfloat16	17x19	19
 unary.strided3d.sigmoid.float32	mlx_transpose_axes+mlx_sigmoid	unary_strided_3d	0	float32	3x5x7	23
+unary.strided4d.sigmoid.float16	mlx_transpose_axes+mlx_sigmoid	unary_strided_4d	0	float16	2x3x5x7	29
+unary.all16.round1.bfloat16	mlx_round	round_all16	1	bfloat16	65536	-
+unary.all16.roundm1.bfloat16	mlx_round	round_all16	2	bfloat16	65536	-
+unary.floor.int32	mlx_floor	unary	-	int32	2x17	23
+unary.ceil.int32	mlx_ceil	unary	-	int32	2x17	23
+unary.round0.int32	mlx_round	round_decimals	0	int32	2x17	23
 zeros_like.float32	mlx_zeros_like	zeros_like	-	float32	2x17	23
 zeros_like.bfloat16	mlx_zeros_like	zeros_like	-	bfloat16	2x17	23
 zeros_like.int32	mlx_zeros_like	zeros_like	-	int32	2x17	23

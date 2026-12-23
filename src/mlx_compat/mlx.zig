@@ -11725,6 +11725,81 @@ fn stockUnaryKernelName(comptime stock_op: []const u8, comptime domain: StockUna
     };
 }
 
+/// Mirrors Stock MLX 0.33.0 `get_2d_grid_dims_common(shape, strides, divisor)` for `unary_v2`.
+/// When `work_per_thread == 1` (`int64`/`uint64`), `unary_v2` performs no bounds check, so this
+/// either factors `shape` into an exact `(gx, gy)` with `gx * gy == total` or returns `null`
+/// (refusing to launch out-of-bounds threads). When `work_per_thread > 1`, `unary_v2` guards
+/// `offset + N > size`, so non-divisible shapes may round `gx` up safely within `u32` bounds.
+pub fn computeUnaryV2Grid(shape: []const i32, strides: []const i64, work_per_thread: u64) ?[2]u32 {
+    if (work_per_thread == 0 or shape.len != strides.len or shape.len > ext.types.MAX_DIMS) return null;
+    var divided: [ext.types.MAX_DIMS]u64 = undefined;
+    var rem_div: u64 = work_per_thread;
+    var total: u64 = 1;
+    for (shape, strides, 0..) |dim_i, st, i| {
+        if (dim_i <= 0) return null;
+        const dim: u64 = @intCast(dim_i);
+        divided[i] = dim;
+        if (st == 0) continue;
+        total = std.math.mul(u64, total, dim) catch return null;
+        const g = std.math.gcd(dim, rem_div);
+        divided[i] = @divExact(dim, g);
+        rem_div = @divExact(rem_div, g);
+    }
+    if (rem_div == 1) {
+        var gx: u64 = 1;
+        var gy: u64 = 1;
+        for (divided[0..shape.len], strides) |dim, st| {
+            if (st == 0) continue;
+            const prod_x = std.math.mul(u64, gx, dim) catch null;
+            if (prod_x != null and prod_x.? <= std.math.maxInt(u32)) {
+                gx = prod_x.?;
+            } else {
+                gy = std.math.mul(u64, gy, dim) catch return null;
+            }
+        }
+        if (gx > std.math.maxInt(u32) or gy > std.math.maxInt(u32)) return null;
+        if (gy > gx) std.mem.swap(u64, &gx, &gy);
+        const cov = std.math.mul(u64, gx * gy, work_per_thread) catch return null;
+        if (cov != total) return null;
+        return .{ @intCast(gx), @intCast(gy) };
+    }
+    // `work_per_thread > 1` (since `rem_div == 1` whenever `work_per_thread == 1`).
+    var gx: u64 = 1;
+    var gy: u64 = 1;
+    var div_left: u64 = work_per_thread;
+    for (shape, strides) |dim_i, st| {
+        if (st == 0) continue;
+        const dim: u64 = @intCast(dim_i);
+        if (div_left % dim == 0) {
+            div_left /= dim;
+            continue;
+        }
+        const prod_x = std.math.mul(u64, gx, dim) catch null;
+        if (prod_x != null and prod_x.? <= std.math.maxInt(u32)) {
+            gx = prod_x.?;
+        } else {
+            gy = std.math.mul(u64, gy, dim) catch return null;
+        }
+        if (div_left > 1) {
+            if (gx % div_left == 0) {
+                gx /= div_left;
+                div_left = 1;
+            } else if (gy % div_left == 0) {
+                gy /= div_left;
+                div_left = 1;
+            }
+        }
+    }
+    if (div_left > 1) {
+        gx = (gx + div_left - 1) / div_left;
+    }
+    if (gx == 0 or gy == 0 or gx > std.math.maxInt(u32) or gy > std.math.maxInt(u32)) return null;
+    if (gy > gx) std.mem.swap(u64, &gx, &gy);
+    const cov_elems = std.math.mul(u64, gx * gy, work_per_thread) catch return null;
+    if (cov_elems < total or cov_elems > @as(u64, @intCast(std.math.maxInt(i64)))) return null;
+    return .{ @intCast(gx), @intCast(gy) };
+}
+
 fn needsLargeIndex(m: TensorMeta) bool {
     if (m.elemCount() > std.math.maxInt(i32)) return true;
     var max_off: i128 = 0;
@@ -11788,9 +11863,9 @@ fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, co
         }
         const fn_name = stockUnaryKernelName(stock_op, domain, "v2", target_dt) orelse return -1;
         const size_i64: i64 = @intCast(total_u64);
-        const total_threads: u64 = (total_u64 + n_per_thread - 1) / n_per_thread;
-        const gx: u32 = 65536;
-        const gy: u32 = std.math.cast(u32, (total_threads + gx - 1) / gx) orelse return -1;
+        const v2_grid = computeUnaryV2Grid(ab.meta().shapeSlice(), ab.meta().stridesSlice(), n_per_thread) orelse return -1;
+        const gx: u32 = v2_grid[0];
+        const gy: u32 = v2_grid[1];
         const RunnerV2 = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, sz: i64, grid_x: u32, grid_y: u32, nm: [:0]const u8) ext.Error!void {
                 const pso = try ctx.pipelines.getOrCompileStaticFc(
@@ -11805,7 +11880,9 @@ fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, co
                 try enc.setTensorReadOnly(st, 0);
                 try enc.setTensor(outs[0].outputTensor(), 1);
                 try enc.setValue(i64, &sz, 2);
-                try enc.dispatchThreads(.{ grid_x, grid_y, 1 }, .{ 256, 1, 1 });
+                const tg_x: u32 = @min(grid_x, 256);
+                const tg_y: u32 = @min(grid_y, @max(1, 256 / tg_x));
+                try enc.dispatchThreads(.{ grid_x, grid_y, 1 }, .{ tg_x, tg_y, 1 });
             }
         };
         const out = encodeOpAlloc1(
@@ -11840,10 +11917,11 @@ fn runStockUnary(comptime op_name: []const u8, comptime stock_op: []const u8, co
     const nd_u: usize = @intCast(nd);
     const gx: u32 = @intCast(in_shape[nd_u - 1]);
     const gy: u32 = @intCast(in_shape[nd_u - 2]);
-    var gz: u32 = 1;
+    var gz_u64: u64 = 1;
     for (0..(nd_u - 2)) |d| {
-        gz *= @intCast(in_shape[d]);
+        gz_u64 = std.math.mul(u64, gz_u64, @intCast(in_shape[d])) catch return -1;
     }
+    const gz: u32 = std.math.cast(u32, gz_u64) orelse return -1;
     const RunnerG = struct {
         fn run(
             ctx: *root.Context,
@@ -11948,8 +12026,18 @@ pub fn mlx_square(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_i
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, mlx_default_gpu_stream_new());
     return runStockUnary("square", "Square", .float_and_int, res, a, false);
 }
-pub fn mlx_floor(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("floor", "Floor", .float_only, res, a, true); }
-pub fn mlx_ceil(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("ceil", "Ceil", .float_only, res, a, true); }
+pub fn mlx_floor(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = deviceBoxFromArr("floor", a) orelse return -1;
+    if (ab.storage == .empty) return -1;
+    if (!isFloatDType(ab.meta().dtype)) return mlx_copy(res, a, s);
+    return runStockUnary("floor", "Floor", .float_only, res, a, true);
+}
+pub fn mlx_ceil(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = deviceBoxFromArr("ceil", a) orelse return -1;
+    if (ab.storage == .empty) return -1;
+    if (!isFloatDType(ab.meta().dtype)) return mlx_copy(res, a, s);
+    return runStockUnary("ceil", "Ceil", .float_only, res, a, true);
+}
 pub fn mlx_log2(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("log2", "Log2", .float_only, res, a, true); }
 pub fn mlx_erf(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("erf", "Erf", .float_only, res, a, true); }
 pub fn mlx_expm1(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("expm1", "Expm1", .float_only, res, a, true); }
@@ -11990,11 +12078,12 @@ pub fn mlx_stop_gradient(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(
 }
 
 pub fn mlx_round(res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) callconv(.c) c_int {
-    if (decimals == 0) {
-        return runStockUnary("round", "Round", .float_only, res, a, true);
-    }
     const ab_raw = deviceBoxFromArr("round", a) orelse return -1;
     if (ab_raw.storage == .empty) return -1;
+    if (decimals == 0) {
+        if (!isFloatDType(ab_raw.meta().dtype)) return mlx_copy(res, a, s);
+        return runStockUnary("round", "Round", .float_only, res, a, true);
+    }
     // Stock MLX 0.33.0 `mlx/ops.cpp:3729-3735`:
     //   auto dtype = at_least_float(a.dtype());
     //   float scale = std::pow(10, decimals);

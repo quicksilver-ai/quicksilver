@@ -9698,16 +9698,6 @@ pub const mlx_abi = struct {
     ) Error!void {
         return castWithCaller(dev, cache, enc, src, dst, .mlx_abi);
     }
-    pub fn sigmoid(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        src: Tensor,
-        dst: Tensor,
-        order: MathOrder,
-    ) Error!void {
-        return sigmoidWithCaller(dev, cache, enc, src, dst, order, .mlx_abi);
-    }
     pub fn copyStrided(
         dev: Device,
         cache: *PipelineCache,

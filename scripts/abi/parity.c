@@ -507,6 +507,11 @@ static void f_round_all16(const row *r) {
     RUN(mlx_round(&y,x,decs[r->param],s));
     release(x);
 }
+static void f_round_decimals(const row *r) {
+    mlx_array x=in(r,0);
+    RUN(mlx_round(&y,x,r->param,s));
+    release(x);
+}
 static void run_strided_unary_op(const row *r,mlx_array v) {
     switch(r->param){
         case 0: RUN(mlx_sigmoid(&y,v,s)); break;
@@ -539,6 +544,15 @@ static void f_unary_strided_3d(const row *r) {
     mlx_array base=make_with(r->dt,r->dims,3,r->seeds[0],signed_value);
     mlx_array v=mlx_array_new();
     OK(mlx_transpose_axes(&v,base,(int[]){2,0,1},3,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
+static void f_unary_strided_4d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,4,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_transpose_axes(&v,base,(int[]){2,0,3,1},4,s));
     release(base);
     run_strided_unary_op(r,v);
     release(v);
