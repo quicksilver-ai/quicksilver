@@ -4512,6 +4512,11 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
     return cache.getOrCompileBundle(dev, try elemBundle(fn_name_z, abi_order, abi_caller));
 }
 
+pub fn getElemPsoForTest(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getElemPsoForTest is test-only");
+    return getElemPso(dev, cache, fn_name_z);
+}
+
 // ── Device, DeviceInfo, Stream, Memory & Cache API ───────────────────────────
 
 pub fn mlx_metal_is_available(res: *bool) callconv(.c) c_int {

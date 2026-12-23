@@ -9125,7 +9125,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             name: []const u8,
             mode: qs.MathMode,
         };
-        var entries: [32]Entry = undefined;
+        var entries: [64]Entry = undefined;
         var count: usize = 0;
         var next_buf_id: usize = 0x1000;
 
@@ -9265,14 +9265,36 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     defer ctx.pipelines.deinit();
     defer ctx.wraps.deinit();
 
-    var arena = try ctx.createArena(1024 * 1024);
+    var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
     const x = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
     const w = try arena.allocTensor(&.{64}, .bfloat16);
     const y = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const y_f32 = try arena.allocTensor(&.{ 4, 64 }, .float32);
+    const vec_a = try arena.allocTensor(&.{64}, .bfloat16);
+    const vec_b = try arena.allocTensor(&.{64}, .bfloat16);
+    const dot_out = try arena.allocTensor(&.{1}, .bfloat16);
+    const mm_a = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const mm_b = try arena.allocTensor(&.{ 8, 64 }, .bfloat16);
+    const mm_c = try arena.allocTensor(&.{ 4, 8 }, .bfloat16);
+    const q_dec = try arena.allocTensor(&.{ 1, 4, 1, 64 }, .bfloat16);
+    const k_dec = try arena.allocTensor(&.{ 1, 4, 4, 64 }, .bfloat16);
+    const v_dec = try arena.allocTensor(&.{ 1, 4, 4, 64 }, .bfloat16);
+    const o_dec = try arena.allocTensor(&.{ 1, 4, 1, 64 }, .bfloat16);
+    const q_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const k_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const v_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const o_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const mxfp_q = try arena.allocTensor(&.{ 4, 64 }, .uint8);
+    const mxfp_s = try arena.allocTensor(&.{ 4, 2 }, .uint8);
 
-    // 1. Activate process-wide `MathOrder.mlx`: native `qs.ops` must keep exact `main` modes
-    //    (.mlx_safe / .precise), NEVER switching to `.mlx_stock`.
+    var nax_dev = ctx.dev;
+    nax_dev.info.matrix_accel = .apple_nax;
+
+    // 1. Activate process-wide `MathOrder.mlx`: native `qs.ops` and `mlx_*` helper calls must
+    //    keep exact `main` modes (.mlx_safe / .precise), NEVER switching to `.mlx_stock`.
+    //    Meanwhile, every one of the 14 `mlx_abi` / `getElemPso` binding sites must compile
+    //    `.mlx_stock` through its real getter -> `kernelCompile`.
     qs.setMathOrder(.mlx);
     defer qs.setMathOrder(null);
     const active_order = try qs.defaultOrder();
@@ -9281,33 +9303,89 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     var cmd = try ctx.beginCommandBuffer(false);
     defer cmd.release();
     var enc = try cmd.beginCompute();
-    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, active_order);
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, active_order);
-    _ = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", active_order);
-    _ = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", active_order);
 
-    // 2. Under the same active `.mlx` order AND under `.fast_lossless`, `ops.mlx_abi` compiles `.mlx_stock`.
-    try qs.ops.mlx_abi.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, qs.mlx.abi_order);
+    // Site 1: ops.getGroupOpsCopyPso
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
+    try qs.ops.mlx_abi.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
+    // Site 2: ops.getGroupOpsLayoutPso
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, active_order);
     try qs.ops.mlx_abi.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, qs.mlx.abi_order);
+    // Site 3: ops.getGroupOpsNormReducePso
+    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, active_order);
+    try qs.ops.mlx_abi.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, qs.mlx.abi_order);
+    // Site 4: ops.getGroupOpsMatmulMlxPso
+    try qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
+    try qs.ops.mlx_abi.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
+    // Site 5: ops.getGroupOpsMatmulFastPso (native .fast_lossless, native .mlx, mlx_abi)
+    _ = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", .fast_lossless);
+    _ = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", active_order);
+    try qs.ops.mlx_abi.matmul(ctx.dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, true, .fast_lossless);
+    // Site 6: ops.getGroupOpsSdpaPso
+    try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, active_order);
+    try qs.ops.mlx_abi.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, qs.mlx.abi_order);
+    // Site 7: ops.getNaxOpPso
+    _ = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", .fast_lossless);
+    _ = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", active_order);
+    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", qs.mlx.abi_order);
+    // Site 8: mlx_mxfp.getPso
+    try qs.mlx_mxfp.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, .fast_lossless);
+    try qs.mlx_mxfp.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, active_order);
+    try qs.mlx_mxfp.mlx_abi.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, qs.mlx.abi_order);
+    // Site 9: mlx_nax_gemm.getPsoFrom
+    _ = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
+    _ = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
+    try qs.mlx_nax_gemm.mlx_abi.bf16GemmMlxNax(nax_dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, null, true, qs.mlx.abi_order);
+    // Site 10: mlx_nax_qmm.getPso
+    _ = try qs.mlx_nax_qmm.getPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", .fast_lossless);
+    _ = try qs.mlx_nax_qmm.getPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", active_order);
+    _ = try qs.mlx_nax_qmm.getPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", qs.mlx.abi_order, .mlx_abi);
+    // Site 11: mlx_nax_qmm.getNaxOpsPso
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", active_order);
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
+    // Site 12: mlx_nax_sdpa.getPso
+    _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
+    _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", active_order);
+    try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax(nax_dev, &ctx.pipelines, &enc, q_pre, k_pre, v_pre, o_pre, 0.125, false, qs.mlx.abi_order);
+    // Sites 13 & 14: mlx.getElemPso (both .mlx_safe and .precise unit classes), also checked under .fast_lossless
     qs.setMathOrder(.fast_lossless);
-    const fast_order = try qs.defaultOrder();
-    try std.testing.expectEqual(qs.MathOrder.fast_lossless, fast_order);
-    _ = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", fast_order);
-    try qs.ops.mlx_abi.copyStrided(ctx.dev, &ctx.pipelines, &enc, x, y);
+    try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_unary_bf16");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u8");
     enc.end();
 
-    try std.testing.expectEqual(@as(usize, 8), Rec.count);
-    // Native under .mlx: exact `main` modes (.mlx_safe / .precise).
-    try std.testing.expectEqual(qs.MathMode.mlx_safe, Rec.entries[0].mode); // rmsNorm -> kg_ops_norm_reduce
-    try std.testing.expectEqual(qs.MathMode.precise, Rec.entries[1].mode); // sigmoid -> kg_ops_layout
-    try std.testing.expectEqual(qs.MathMode.precise, Rec.entries[2].mode); // matmulFast -> kg_ops_matmul
-    try std.testing.expectEqual(qs.MathMode.mlx_safe, Rec.entries[3].mode); // naxOp -> qs_nax_ops
-    // mlx_abi: always .mlx_stock regardless of process order.
-    try std.testing.expectEqual(qs.MathMode.mlx_stock, Rec.entries[4].mode); // mlx_abi.rmsNorm
-    try std.testing.expectEqual(qs.MathMode.mlx_stock, Rec.entries[5].mode); // mlx_abi.sigmoid
-    // Native under .fast_lossless: .fast; mlx_abi under .fast_lossless: still .mlx_stock.
-    try std.testing.expectEqual(qs.MathMode.fast, Rec.entries[6].mode); // matmulFast (.fast_lossless)
-    try std.testing.expectEqual(qs.MathMode.mlx_stock, Rec.entries[7].mode); // mlx_abi.copyStrided
+    const expected_modes = [_]qs.MathMode{
+        // Site 1: copy (native, mlx_abi)
+        .precise,   .mlx_stock,
+        // Site 2: layout (native .mlx, mlx_abi)
+        .precise,   .mlx_stock,
+        // Site 3: norm_reduce (native .mlx, mlx_abi)
+        .mlx_safe,  .mlx_stock,
+        // Site 4: matmul_mlx (native, mlx_abi)
+        .mlx_safe,  .mlx_stock,
+        // Site 5: matmul_fast (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Site 6: sdpa (native .mlx, mlx_abi)
+        .mlx_safe,  .mlx_stock,
+        // Site 7: nax_ops (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .mlx_safe,  .mlx_stock,
+        // Site 8: mlx_mxfp (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .mlx_safe,  .mlx_stock,
+        // Site 9: mlx_nax_gemm (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Site 10: mlx_nax_qmm.getPso (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Site 11: mlx_nax_qmm.getNaxOpsPso (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .mlx_safe,  .mlx_stock,
+        // Site 12: mlx_nax_sdpa (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Sites 13 & 14: mlx.getElemPso (mlx_safe unit, precise unit) under process .fast_lossless
+        .mlx_stock, .mlx_stock,
+    };
+    try std.testing.expectEqual(expected_modes.len, Rec.count);
+    for (expected_modes, 0..) |want, i| {
+        try std.testing.expectEqual(want, Rec.entries[i].mode);
+    }
 }
 
 test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor, and shouldFlush" {

@@ -8997,4 +8997,8 @@ pub const mlx_abi = struct {
     ) Error!void {
         return sliceUpdateInplaceWithCaller(dev, cache, enc, dst, update, starts, .mlx_abi);
     }
+    pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
+        if (comptime !@import("builtin").is_test) @compileError("getNaxOpPsoForTest is test-only");
+        return getNaxOpPso(dev, cache, fn_name_z, order, .mlx_abi);
+    }
 };

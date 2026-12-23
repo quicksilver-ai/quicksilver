@@ -505,6 +505,11 @@ pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8
     return getPso(dev, cache, fn_name_z, order, .native);
 }
 
+pub fn getPsoWithCallerForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getPsoWithCallerForTest is test-only");
+    return getPso(dev, cache, fn_name_z, order, caller);
+}
+
 pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
     return .{
         .fn_name_z = fn_name_z,
@@ -520,6 +525,11 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, ord
 pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getNaxOpsPsoForTest is test-only");
     return getNaxOpsPso(dev, cache, fn_name_z, order, .native);
+}
+
+pub fn getNaxOpsPsoWithCallerForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getNaxOpsPsoWithCallerForTest is test-only");
+    return getNaxOpsPso(dev, cache, fn_name_z, order, caller);
 }
 
 pub const Q4_QMV_QUAD_KERNELS = [_][:0]const u8{
