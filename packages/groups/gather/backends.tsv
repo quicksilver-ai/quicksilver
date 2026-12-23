@@ -6,6 +6,7 @@ kernels/qs_mlx_gather_offsets.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_gather.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_gather_nax.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_qmm.metal	metal	mlx_safe
+kernels/qs_mlx_quantized_qmv_bf16.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_qmm_nax.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_qmm_f32.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_qmv_f32.metal	metal	mlx_safe

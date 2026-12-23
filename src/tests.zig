@@ -13114,15 +13114,12 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
     };
     try std.testing.expectEqual(.metal3_2, qs.metal_units.get(sr.SPLITK_ACCUM_UNIT).metal_std);
 
-    // Every other route of dispatch_qmm_t stays on the existing path.
-    var calls: [6]sr.QmmCall = @splat(base);
+    // Invalid/unsupported calls still decline cleanly; valid bf16 calls across all group sizes,
+    // bit widths, and transpose modes now route through stock_route.zig.
+    var calls: [3]sr.QmmCall = @splat(base);
     calls[0].m = 0;
-    calls[1].bits = 3; // 3-bit stays on legacy until next commit
-    calls[2].group_size = 32;
-    calls[3].transpose = false;
-    calls[4].m = 1; // b8 qmv_quad (stays legacy until next commit)
-    calls[4].k = 128;
-    calls[5].bits = 6; // 6-bit matrices
+    calls[1].group_size = 16;
+    calls[2].bits = 7;
     for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
 }
 
@@ -13183,7 +13180,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         try std.testing.expectEqual(c.choice, sr.chooseQmm(call));
         const p = sr.routeQmm(call).stock;
         try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p.unit);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmv_bf16, p.unit);
         try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
         try std.testing.expectEqual(@as(u32, 1), p.split_k);
         try std.testing.expect(!p.takes_m);
@@ -13248,11 +13245,33 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         try std.testing.expect(ch_int == .qmm_int_nax);
         try std.testing.expect(sr.mapQmmChoice(c_int8, ch_int) == .legacy_fallback);
 
-        // Other group sizes (gs=32, gs=128) for bf16 b4 stay on legacy_fallback until next commit.
-        var c_gs32 = base;
-        c_gs32.group_size = 32;
-        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_fast = .{ .partial_rows = false } }, sr.chooseQmm(c_gs32));
-        try std.testing.expect(sr.routeQmm(c_gs32) == .legacy_fallback);
+        // All group sizes (32, 64, 128), bit widths (2, 3, 4, 5, 6, 8), and non-transposed
+        // routes now map to .stock for bf16 (symmetric with f16 and f32).
+        for ([_]u32{ 32, 64, 128 }) |gs| for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+            var c_t = base;
+            c_t.group_size = gs;
+            c_t.bits = bits;
+            const pt = sr.routeQmm(c_t).stock;
+            try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmv_bf16, pt.unit);
+
+            var c_n = base;
+            c_n.group_size = gs;
+            c_n.bits = bits;
+            c_n.transpose = false;
+            c_n.m = 8;
+            c_n.n = 128;
+            c_n.k = 128;
+            try std.testing.expectEqual(sr.MlxQmmChoice.qmm_n_nax, sr.chooseQmm(c_n));
+            try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm_nax, sr.routeQmm(c_n).stock.unit);
+
+            // Non-transposed qvm_splitk uses external mlx_sum_axis(axis=0) for bf16.
+            c_n.m = 2;
+            c_n.k = 1024;
+            const p_qvm = sr.routeQmm(c_n).stock;
+            try std.testing.expectEqual(@as(u32, 8), p_qvm.split_k);
+            try std.testing.expect(p_qvm.usesExternalQvmSplitKReduce());
+            try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p_qvm.unit);
+        };
     }
 
     // 3. DeviceInfo.gpuCoreCount mirrors SKU fallback without depending on mlx_nax_qmm.

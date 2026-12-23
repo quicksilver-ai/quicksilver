@@ -14718,7 +14718,7 @@ pub fn mlx_quantized_matmul(
         }
     }
     const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return -1;
-    if (qd.out_dtype == .float32 or qd.out_dtype == .float16) {
+    if (qd.out_dtype == .float32 or qd.out_dtype == .float16 or qd.out_dtype == .bfloat16) {
         const dt = qd.out_dtype;
         const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
         defer xb.release();
@@ -14729,7 +14729,12 @@ pub fn mlx_quantized_matmul(
         if (qd.x_rows == 0 or out_last == 0) {
             var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
             for (0..xb.meta().ndim) |i| sh[i] = @intCast(out_dims[i]);
-            return mlx_zeros(res, &sh, xb.meta().ndim, if (dt == .float32) .float32 else .float16, s);
+            return mlx_zeros(res, &sh, xb.meta().ndim, switch (dt) {
+                .float32 => .float32,
+                .float16 => .float16,
+                .bfloat16 => .bfloat16,
+                else => unreachable,
+            }, s);
         }
         const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch return -1;
         defer wb.release();
