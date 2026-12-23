@@ -200,12 +200,26 @@ pub const Step = struct {
     kv_lease: ?StepKvLease = null,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
+        return beginWithWait(ctx, scratch, null, 0);
+    }
+
+    /// Begin a step that waits on `wait_ev` at `wait_val` on the GPU timeline before its compute
+    /// pass (e.g. `DoubleBufferedScheduler` round overlap when `ticket.wait_value > 0`).
+    pub fn beginWithWait(
+        ctx: *qs.Context,
+        scratch: *qs.Arena,
+        wait_ev: ?qs.Event,
+        wait_val: u64,
+    ) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
         if (scratch.ownerHold()) |h| {
             if (h.openCount() > 0) return error.Busy;
         }
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
+        if (wait_ev) |ev| {
+            if (wait_val > 0) try cmd.waitSharedEvent(ev, wait_val);
+        }
         return .{
             .ctx = ctx,
             .scratch = scratch,
@@ -257,9 +271,13 @@ pub const Step = struct {
 
         const p1 = blk: {
             const token = try pool.ledger.bind(self.ctx.queueId(), items, opts);
-            errdefer pool.ledger.complete(token, .cancelled) catch {};
+            errdefer pool.ledger.complete(token, .cancelled) catch |err| {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("llm.Step.bindKv: Phase 1 KV lease cancel rollback failed ({s})", .{@errorName(err)});
+                }
+            };
             const lv = pool.ledger.leaseView(token.id).?;
-            var tables = try pool.prepareLeaseTables(self.ctx, lv);
+            var tables = try kv.pool.KvPool.prepareLeaseTables(self.ctx, lv);
             errdefer tables.deinit();
             break :blk .{ .token = token, .view = lv, .tables = tables };
         };
@@ -344,6 +362,57 @@ pub const Step = struct {
         try self.flushPending();
         self.enc.end();
         try self.cmd.commitAsync();
+    }
+
+    /// True if this step's underlying command buffer currently holds `h` (used by
+    /// `DoubleBufferedScheduler` K20 cross-slot arena guard without exposing `Step.cmd`).
+    pub fn hasHold(self: *const Step, h: *qs.Hold) bool {
+        return self.cmd.hasHold(h);
+    }
+
+    /// Pre-check owner-thread affinity for any bound KV lease before `DoubleBufferedScheduler`
+    /// pops an in-flight slot to wait on it.
+    pub fn checkWaitOwner(self: *const Step) Error!void {
+        if (self.kv_lease) |kl| {
+            kl.ledger.checkOwnerThread() catch return error.Busy;
+        }
+    }
+
+    /// Submit this step for `DoubleBufferedScheduler`, optionally signaling `signal_ev` at
+    /// `signal_val`, and transfer ownership into the returned `Step` (`#225` D01).
+    /// Leaves `self` in an empty moved-from state so caller `defer step.deinit()` is a no-op;
+    /// clears `mark = null` on the returned in-flight `Step` because `DoubleBufferedScheduler`
+    /// owns its ping-pong arena's reset cadence on the next `beginRound()`.
+    pub fn submitAndTakeForScheduler(self: *Step, signal_ev: ?qs.Event, signal_val: u64) Error!Step {
+        if (self.cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
+        try self.flushPending();
+        self.enc.end();
+        if (signal_ev) |ev| {
+            self.cmd.signalSharedEvent(ev, signal_val) catch |e| {
+                self.abortRecording();
+                return e;
+            };
+        }
+        self.cmd.commitAsync() catch |e| {
+            self.abortRecording();
+            return e;
+        };
+        const moved: Step = .{
+            .ctx = self.ctx,
+            .scratch = self.scratch,
+            .mark = null,
+            .cmd = self.cmd.take(),
+            .enc = self.enc,
+            .order = self.order,
+            .fusion_enabled = self.fusion_enabled,
+            .pending = .none,
+            .stats = self.stats,
+            .kv_lease = self.kv_lease,
+        };
+        self.mark = null;
+        self.pending = .none;
+        self.kv_lease = null;
+        return moved;
     }
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {

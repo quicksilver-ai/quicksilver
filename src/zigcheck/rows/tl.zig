@@ -140,6 +140,13 @@ pub const rows = [_]Row{
                 .remover = "none: test-only fake engine helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "hashTreeFdMode" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns per-file SHA-256 worker threads via std.Thread.spawn inside single tree-hash owner (not a child process)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "LoopbackHttp.start" },
                 .name = "spawn",
                 .count = 1,

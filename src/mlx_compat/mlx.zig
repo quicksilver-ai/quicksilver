@@ -15127,7 +15127,7 @@ fn f32MatmulMN(
         ) ext.Error!void {
             const partials_opt: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
             const out_t = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
-            return stock_route.encodeMatmulF32(ctx, enc, rt_plan, at, bt, partials_opt, out_t, ea);
+            return stock_route.encodeMatmulF32(ctx, enc, rt_plan, at, bt, null, partials_opt, out_t, ea);
         }
     };
 
@@ -15149,13 +15149,323 @@ fn f32MatmulMN(
     }
 }
 
+/// f32 `alpha * (a @ b) + beta * c` through stock MLX 0.33.0's AddMM routes (`matmul.cpp:1772-1940`):
+/// 1) `gemv_wide_float32` (`!transpose_a && transpose_b`, `M in 2..=12`, `N > 1`, `arch_gen >= 15`)
+/// 2) `gemv_float32` / `gemv_t_float32` (`min(M, N) == 1`)
+/// 3) `steel_gemm_fused{,_nax}` / `steel_gemm_splitk{,_nax}` + `axbpy` (`M > 1, N > 1`, NAX + non-NAX).
+fn f32AddMM(
+    a: *ArrayBox,
+    b: *ArrayBox,
+    c: *ArrayBox,
+    spec: OutputSpec,
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    a_sb_in: i64,
+    b_sb_in: i64,
+    c_sb_in: i64,
+    ldc_in: i64,
+    fdc_in: i64,
+    c_batch_collapsed: bool,
+    alpha: f32,
+    beta: f32,
+) ext.Error!?*ArrayBox {
+    if (M == 0 or N == 0 or K == 0 or batch == 0) return null;
+    const dev_caps = blk_dev: {
+        const ac = try activeContext();
+        defer ac.release();
+        const dev = ac.ctx.dev;
+        if (dev.vt.kind != .metal) return null;
+        break :blk_dev .{
+            .supports_nax = dev.info.supportsNax(),
+            .arch_gen = root.capability.archGen(dev.info.observation),
+            .arch_size = root.capability.archSuffix(dev.info.observation),
+        };
+    };
+
+    // Stock `check_transpose` (`matmul.cpp:27-43`) for a (`is_vec = M == 1`) and b (`is_vec = N == 1`).
+    var a_t = try a.gpuTensor();
+    const a_stx = a_t.strides[a_t.ndim - 2];
+    const a_sty = a_t.strides[a_t.ndim - 1];
+    const a_is_vec = (M == 1);
+    var a_needs_copy = false;
+    var transpose_a = false;
+    var lda_i64: i64 = 0;
+    var a_sb = a_sb_in;
+    if (a_sty == 1 and a_stx >= 0 and (!a_is_vec or a_stx == @as(i64, K))) {
+        transpose_a = false;
+        lda_i64 = a_stx;
+    } else if (a_stx == 1 and a_sty >= 0 and (!a_is_vec or a_sty == @as(i64, M))) {
+        transpose_a = true;
+        lda_i64 = a_sty;
+    } else {
+        a_needs_copy = true;
+        transpose_a = false;
+        lda_i64 = @intCast(K);
+        if (a_sb != 0) a_sb = @as(i64, M) * @as(i64, K);
+    }
+
+    var b_t = try b.gpuTensor();
+    const b_stx = b_t.strides[b_t.ndim - 2];
+    const b_sty = b_t.strides[b_t.ndim - 1];
+    const b_is_vec = (N == 1);
+    var b_needs_copy = false;
+    var transpose_b = false;
+    var ldb_i64: i64 = 0;
+    var b_sb = b_sb_in;
+    if (b_sty == 1 and b_stx >= 0 and (!b_is_vec or b_stx == @as(i64, N))) {
+        transpose_b = false;
+        ldb_i64 = b_stx;
+    } else if (b_stx == 1 and b_sty >= 0 and (!b_is_vec or b_sty == @as(i64, K))) {
+        transpose_b = true;
+        ldb_i64 = b_sty;
+    } else {
+        b_needs_copy = true;
+        transpose_b = false;
+        ldb_i64 = @intCast(N);
+        if (b_sb != 0) b_sb = @as(i64, K) * @as(i64, N);
+    }
+
+    const lda = std.math.cast(i32, lda_i64) orelse return null;
+    const ldb = std.math.cast(i32, ldb_i64) orelse return null;
+    const ldc = std.math.cast(i32, ldc_in) orelse return null;
+    const fdc = std.math.cast(i32, fdc_in) orelse return null;
+
+    // Stock `AddMM::eval_gpu` (`matmul.cpp:1840-1850`): collapse batch into M when `a` is contiguous
+    // across batch, `b` is shared (`B_batch_stride == 0`), and `c` batch stride matches `M * ldc`.
+    var eff_m: i64 = @intCast(M);
+    var eff_batch: u32 = batch;
+    var eff_a_sb: i64 = a_sb;
+    var eff_b_sb: i64 = b_sb;
+    var eff_c_sb: i64 = c_sb_in;
+    if (c_batch_collapsed and eff_batch > 1 and !transpose_a and lda_i64 == @as(i64, K) and
+        eff_a_sb == @as(i64, M) * @as(i64, K) and
+        eff_c_sb == @as(i64, M) * ldc_in and
+        eff_b_sb == 0)
+    {
+        eff_m = @as(i64, M) * @as(i64, eff_batch);
+        eff_batch = 1;
+        eff_a_sb = 0;
+        eff_b_sb = 0;
+        eff_c_sb = 0;
+    }
+
+    const m_u: u32 = std.math.cast(u32, eff_m) orelse return null;
+    const m_i32 = std.math.cast(i32, eff_m) orelse return null;
+    const n_i32 = std.math.cast(i32, N) orelse return null;
+    const k_i32 = std.math.cast(i32, K) orelse return null;
+    const b_i32 = std.math.cast(i32, eff_batch) orelse return null;
+
+    var a_copy: ?*ArrayBox = null;
+    defer if (a_copy) |ac| ac.release();
+    const a_use = if (a_needs_copy) blk: {
+        const a_c = try ensureContiguousBox(a);
+        a_copy = a_c;
+        a_t = try a_c.gpuTensor();
+        break :blk a_c;
+    } else a;
+
+    var b_copy: ?*ArrayBox = null;
+    defer if (b_copy) |bc| bc.release();
+    const b_use = if (b_needs_copy) blk: {
+        const b_c = try ensureContiguousBox(b);
+        b_copy = b_c;
+        b_t = try b_c.gpuTensor();
+        break :blk b_c;
+    } else b;
+
+    const c_t = try c.gpuTensor();
+    const bias_args: stock_route.AddMMBiasArgs = .{
+        .ldc = ldc,
+        .fdc = fdc,
+        .c_batch_stride = eff_c_sb,
+        .alpha = alpha,
+        .beta = beta,
+    };
+
+    // Route 1: gemv_wide (`matmul.cpp:1857-1879`)
+    if (!transpose_a and transpose_b) {
+        if (stock_route.routeGemvWideF32(.{
+            .m = m_u,
+            .n = N,
+            .k = K,
+            .batch = eff_batch,
+            .mat_ld = @intCast(ldb),
+            .vec_ld = @intCast(lda),
+            .mat_offset = b_t.byteOffset(),
+            .vec_offset = a_t.byteOffset(),
+            .mat_batch_stride = eff_b_sb,
+            .vec_batch_stride = eff_a_sb,
+            .arch_gen = dev_caps.arch_gen,
+            .has_c = true,
+        })) |wide_plan| {
+            const RunnerWide = struct {
+                fn run(
+                    ctx: *root.Context,
+                    enc: *ext.Encoder,
+                    outs: []const *ArrayBox,
+                    pl: stock_route.GemvWideF32Plan,
+                    mt: ext.Tensor,
+                    vt: ext.Tensor,
+                    ct: ext.Tensor,
+                    ea: stock_route.GemvWideF32EncodeArgs,
+                ) ext.Error!void {
+                    return stock_route.encodeGemvWideF32(ctx, enc, pl, mt, vt, ct, outs[0].outputTensor(), ea);
+                }
+            };
+            return try encodeOpAlloc1(&.{ b_use, a_use, c }, spec, RunnerWide.run, .{
+                wide_plan,
+                b_t,
+                a_t,
+                c_t,
+                stock_route.GemvWideF32EncodeArgs{
+                    .batch = eff_batch,
+                    .m = m_i32,
+                    .n = n_i32,
+                    .k = k_i32,
+                    .mat_ld = ldb,
+                    .vec_ld = lda,
+                    .mat_batch_stride = eff_b_sb,
+                    .vec_batch_stride = eff_a_sb,
+                    .bias = bias_args,
+                },
+            });
+        }
+    }
+
+    // Route 2: gemv_axbpy (`matmul.cpp:1882-1905`)
+    if (m_u == 1 or N == 1) {
+        const gplan = stock_route.routeGemvF32(.{
+            .m = m_u,
+            .n = N,
+            .k = K,
+            .batch = eff_batch,
+            .transpose_a = transpose_a,
+            .transpose_b = transpose_b,
+            .has_c = true,
+            .alpha = alpha,
+            .beta = beta,
+        }) orelse return null;
+        const mat_box = if (gplan.is_b_matrix) b_use else a_use;
+        const vec_box = if (gplan.is_b_matrix) a_use else b_use;
+        const mat_t = if (gplan.is_b_matrix) b_t else a_t;
+        const vec_t = if (gplan.is_b_matrix) a_t else b_t;
+        const mat_ld = if (gplan.is_b_matrix) ldb else lda;
+        const mat_sb = if (gplan.is_b_matrix) eff_b_sb else eff_a_sb;
+        const vec_sb = if (gplan.is_b_matrix) eff_a_sb else eff_b_sb;
+        const bias_stride: i32 = if (gplan.is_b_matrix) fdc else ldc;
+        const RunnerGemv = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                outs: []const *ArrayBox,
+                pl: stock_route.GemvF32Plan,
+                mt: ext.Tensor,
+                vt: ext.Tensor,
+                ct: ext.Tensor,
+                ea: stock_route.GemvF32EncodeArgs,
+            ) ext.Error!void {
+                return stock_route.encodeGemvF32(ctx, enc, pl, mt, vt, ct, outs[0].outputTensor(), ea);
+            }
+        };
+        return try encodeOpAlloc1(&.{ mat_box, vec_box, c }, spec, RunnerGemv.run, .{
+            gplan,
+            mat_t,
+            vec_t,
+            c_t,
+            stock_route.GemvF32EncodeArgs{
+                .batch = eff_batch,
+                .in_vec_len = k_i32,
+                .out_vec_len = @intCast(gplan.out_vec_len),
+                .mat_ld = mat_ld,
+                .mat_batch_stride = mat_sb,
+                .vec_batch_stride = vec_sb,
+                .bias_batch_stride = eff_c_sb,
+                .bias_stride = bias_stride,
+                .alpha = alpha,
+                .beta = beta,
+            },
+        });
+    }
+
+    // Route 3: steel_matmul_axpby (`matmul.cpp:1910`)
+    const route = stock_route.routeMatmulF32(.{
+        .m = m_i32,
+        .n = n_i32,
+        .k = k_i32,
+        .batch_size_out = b_i32,
+        .batch_ndim = 1,
+        .transpose_a = transpose_a,
+        .transpose_b = transpose_b,
+        .supports_nax = dev_caps.supports_nax,
+        .arch_size = dev_caps.arch_size,
+        .enable_tf32 = true,
+        .has_c = true,
+        .alpha = alpha,
+        .beta = beta,
+    });
+    if (route == .legacy_fallback) return null;
+
+    const enc_args: stock_route.MatmulF32EncodeArgs = .{
+        .batch = eff_batch,
+        .m = m_i32,
+        .n = n_i32,
+        .k = k_i32,
+        .lda = lda,
+        .ldb = ldb,
+        .a_batch_stride = eff_a_sb,
+        .b_batch_stride = eff_b_sb,
+        .transpose_a = transpose_a,
+        .transpose_b = transpose_b,
+        .bias = bias_args,
+    };
+    const RunnerSteel = struct {
+        fn run(
+            ctx: *root.Context,
+            enc: *ext.Encoder,
+            outs: []const *ArrayBox,
+            rt_plan: stock_route.MatmulF32Route,
+            at: ext.Tensor,
+            bt: ext.Tensor,
+            ct: ext.Tensor,
+            ea: stock_route.MatmulF32EncodeArgs,
+        ) ext.Error!void {
+            const partials_opt: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            const out_t = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
+            return stock_route.encodeMatmulF32(ctx, enc, rt_plan, at, bt, ct, partials_opt, out_t, ea);
+        }
+    };
+    switch (route) {
+        .splitk, .splitk_nax => |plan| {
+            const s_len = plan.scratchElems() orelse return null;
+            const s_dims = [_]i32{s_len};
+            const outs = try encodeOpAllocN(2, &.{ a_use, b_use, c }, .{
+                .{ .dims = &s_dims, .dt = .float32 },
+                spec,
+            }, RunnerSteel.run, .{ route, a_t, b_t, c_t, enc_args });
+            outs[0].release();
+            return outs[1];
+        },
+        .fused, .fused_nax => {
+            return try encodeOpAlloc1(&.{ a_use, b_use, c }, spec, RunnerSteel.run, .{ route, a_t, b_t, c_t, enc_args });
+        },
+        .legacy_fallback => return null,
+    }
+}
+
 fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
     const ab_raw = deviceBoxFromArr("runMatmulImpl", a) orelse return -1;
     const bb_raw = deviceBoxFromArr("runMatmulImpl", b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
     if (ab_raw.meta().ndim < 2 or bb_raw.meta().ndim < 2) return -1;
 
-    const dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
+    var dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
+    if (c_opt) |ca| {
+        if (deviceBoxFromArr("runMatmulImpl", ca)) |cb_r| {
+            if (cb_r.storage != .empty) dt = dtype_rules.promote(dt, cb_r.meta().dtype);
+        }
+    }
     const ab = castBox(ab_raw, dt) catch return -1;
     defer ab.release();
     const bb = castBox(bb_raw, dt) catch return -1;
@@ -15168,6 +15478,34 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     const bK: u32 = @intCast(bb.meta().shape[b_nd - 2]);
     const N: u32 = @intCast(bb.meta().shape[b_nd - 1]);
     if (K != bK) return -1;
+
+    // Stock `ops.cpp:6211`: when `a.ndim > 2`, `b.ndim == 2`, and `c.ndim <= 1`, reshape `a` to
+    // `(-1, K)` (view when strides merge, copy otherwise) before AddMM, then restore output shape.
+    if (c_opt) |ca| {
+        if (a_nd > 2 and b_nd == 2) {
+            if (deviceBoxFromArr("runMatmulImpl", ca)) |cb_r| {
+                if (cb_r.storage != .empty and cb_r.meta().ndim <= 1) {
+                    var orig_out: [ext.types.MAX_DIMS]c_int = @splat(0);
+                    var flat_m: i64 = 1;
+                    for (0..a_nd - 1) |i| {
+                        orig_out[i] = @intCast(ab.meta().shape[i]);
+                        flat_m *= ab.meta().shape[i];
+                    }
+                    orig_out[a_nd - 1] = @intCast(N);
+                    const flat_m_i32 = std.math.cast(c_int, flat_m) orelse return -1;
+                    const flat_shape = [2]c_int{ flat_m_i32, @intCast(K) };
+                    const gpu_s = mlx_default_gpu_stream_new();
+                    var a_2d = mlx_array_new();
+                    defer _ = mlx_array_free(a_2d);
+                    if (mlx_reshape(&a_2d, arrFromBox(ab), &flat_shape, 2, gpu_s) != 0) return -1;
+                    var out_2d = mlx_array_new();
+                    defer _ = mlx_array_free(out_2d);
+                    if (runMatmulImpl(&out_2d, a_2d, arrFromBox(bb), ca, alpha, beta) != 0) return -1;
+                    return mlx_reshape(res, out_2d, &orig_out, a_nd, gpu_s);
+                }
+            }
+        }
+    }
 
     // Fast path: 2D or unit-batch weight `b` (e.g. [K, N], [1, K, N], or zero-copy transposed view of [..., N, K]) -> NAX!
     var b_unit_batch = true;
@@ -15321,17 +15659,34 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     // General batched/strided matmul (`[B..., M, K] @ [B..., K, N]`)
     const a_batch_nd: usize = a_nd - 2;
     const b_batch_nd: usize = b_nd - 2;
+    var c_batch_nd: usize = 0;
+    var cb_meta_opt: ?*const ArrayBox = null;
+    if (c_opt) |ca| {
+        if (deviceBoxFromArr("runMatmulImpl", ca)) |cb_r| {
+            if (cb_r.storage != .empty) {
+                cb_meta_opt = cb_r;
+                if (cb_r.meta().ndim > 2) c_batch_nd = cb_r.meta().ndim - 2;
+            }
+        }
+    }
     const out_batch_nd: usize = @max(a_batch_nd, b_batch_nd);
     const out_nd: usize = out_batch_nd + 2;
     if (out_nd > ext.types.MAX_DIMS) return -1;
+    // Stock `ops.cpp:6273`: `c` must broadcast to `(a @ b)` output shape; never grow output batch dims.
+    if (c_batch_nd > out_batch_nd) return failErr("[addmm] input c must broadcast to the output shape");
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var batch: u32 = 1;
     for (0..out_batch_nd) |i| {
         const da: i32 = if (i + a_batch_nd >= out_batch_nd) ab.meta().shape[i + a_batch_nd - out_batch_nd] else 1;
         const db: i32 = if (i + b_batch_nd >= out_batch_nd) bb.meta().shape[i + b_batch_nd - out_batch_nd] else 1;
-        if (da != db and da != 1 and db != 1) return -1;
-        out_dims[i] = @max(da, db);
+        const dmax: i32 = @max(da, db);
+        if ((da != dmax and da != 1) or (db != dmax and db != 1)) return -1;
+        if (cb_meta_opt) |cb_r| {
+            const dc: i32 = if (i + c_batch_nd >= out_batch_nd) cb_r.meta().shape[i + c_batch_nd - out_batch_nd] else 1;
+            if (dc != dmax and dc != 1) return failErr("[addmm] input c must broadcast to the output shape");
+        }
+        out_dims[i] = dmax;
         batch *= @intCast(out_dims[i]);
     }
     out_dims[out_batch_nd] = @intCast(M);
@@ -15452,6 +15807,10 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
 
     var c_box: ?*ArrayBox = null;
     defer if (c_box) |cb| cb.release();
+    var c_sb: i64 = 0;
+    var c_ldc: i64 = @intCast(N);
+    var c_fdc: i64 = 1;
+    var c_batch_collapsed: bool = false;
     if (c_opt) |ca| {
         const cb_raw = deviceBoxFromArr("runMatmulImpl", ca) orelse return -1;
         if (cb_raw.storage != .empty) {
@@ -15462,7 +15821,71 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
             var c_bc = mlx_array_new();
             defer _ = mlx_array_free(c_bc);
             if (mlx_broadcast_to(&c_bc, arrFromBox(c_cast), &c_sh, out_nd, mlx_default_gpu_stream_new()) != 0) return -1;
-            c_box = ensureContiguousBox(deviceBoxFromArr("runMatmulImpl", c_bc).?) catch return -1;
+            const c_bc_box = deviceBoxFromArr("runMatmulImpl", c_bc).?;
+            if (dt == .float32) {
+                if (K == 0) {
+                    const c_contig = ensureContiguousBox(c_bc_box) catch return -1;
+                    if (beta == 1.0) {
+                        assignResult(res, c_contig);
+                        return 0;
+                    }
+                    defer c_contig.release();
+                    const b_arr = mlx_array_new_float(beta);
+                    defer _ = mlx_array_free(b_arr);
+                    return mlx_multiply(res, arrFromBox(c_contig), b_arr, mlx_default_gpu_stream_new());
+                }
+                // Keep zero-copy broadcast strides when batch dims collapse to a single non-negative stride.
+                var can_zero_copy = true;
+                var cur_c_sb: i64 = 0;
+                if (out_batch_nd == 1) {
+                    cur_c_sb = c_bc_box.meta().strides[0];
+                } else if (out_batch_nd > 1) {
+                    var has_cs = false;
+                    var exp_cs: i64 = 0;
+                    var b_idx: usize = out_batch_nd;
+                    while (b_idx > 0) {
+                        b_idx -= 1;
+                        const od: i64 = out_dims[b_idx];
+                        if (od <= 1) continue;
+                        const cs = c_bc_box.meta().strides[b_idx];
+                        if (!has_cs) {
+                            cur_c_sb = cs;
+                            exp_cs = cs * od;
+                            has_cs = true;
+                        } else if (cs != exp_cs) {
+                            can_zero_copy = false;
+                            break;
+                        } else {
+                            exp_cs *= od;
+                        }
+                    }
+                }
+                const ldc_v = c_bc_box.meta().strides[out_nd - 2];
+                const fdc_v = c_bc_box.meta().strides[out_nd - 1];
+                if (can_zero_copy and cur_c_sb >= 0 and ldc_v >= 0 and fdc_v >= 0 and (N != 1 or ldc_v == fdc_v or M == 1)) {
+                    c_bc_box.retain();
+                    c_box = c_bc_box;
+                    c_sb = cur_c_sb;
+                    c_ldc = ldc_v;
+                    c_fdc = fdc_v;
+                    c_batch_collapsed = true;
+                } else {
+                    c_box = ensureContiguousBox(c_bc_box) catch return -1;
+                    c_sb = if (out_batch_nd > 0) @as(i64, @intCast(M)) * @as(i64, @intCast(N)) else 0;
+                    c_ldc = @intCast(N);
+                    c_fdc = 1;
+                    c_batch_collapsed = false;
+                }
+            } else {
+                c_box = ensureContiguousBox(c_bc_box) catch return -1;
+            }
+        }
+    }
+
+    if (dt == .float32 and c_box != null) {
+        if (f32AddMM(a_work, b_work, c_box.?, gen_out_spec, batch, M, N, K, a_sb, b_sb, c_sb, c_ldc, c_fdc, c_batch_collapsed, alpha, beta) catch return -1) |out| {
+            assignResult(res, out);
+            return 0;
         }
     }
 
