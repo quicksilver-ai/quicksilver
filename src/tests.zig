@@ -14594,10 +14594,20 @@ test "stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/conti
     try std.testing.expectEqual(@as(u32, 2), p6144.merge_iters);
     try std.testing.expect(!p6144.finalMultiBlockIsBuf1());
 
-    // 4. Non-contiguous single-block routes to nc{arg}_block_sort_* (e.g. 3D middle axis or transposed).
+    // 4. Non-contiguous single-block routes to nc{arg}_block_sort_* (e.g. 3D middle axis or non-contiguous).
     const p_nc = try ss.planSort(.float16, &.{ 2, 32, 3 }, &.{ 96, 3, 1 }, &.{ 96, 3, 1 }, true, 1, true);
     try std.testing.expect(!p_nc.contiguous);
     try std.testing.expectEqualStrings("ncarg_block_sort_float16_uint32_bn32_tn4", p_nc.fnNameZ());
+
+    // 5. Column-contiguous and dense reversed inputs (`flags.contiguous == true`, `row_contiguous == false`)
+    //    must take the contiguous `c{arg}_block_sort_*` path (`sort.cpp:58`).
+    const p_col = try ss.planSort(.bfloat16, &.{ 4, 33 }, &.{ 1, 4 }, &.{ 33, 1 }, true, 1, true);
+    try std.testing.expect(p_col.contiguous);
+    try std.testing.expectEqualStrings("carg_block_sort_bfloat16_uint32_bn32_tn4", p_col.fnNameZ());
+
+    const p_rev = try ss.planSort(.float16, &.{ 3, 65 }, &.{ 65, -1 }, &.{ 65, 1 }, true, 1, false);
+    try std.testing.expect(p_rev.contiguous);
+    try std.testing.expectEqualStrings("c_block_sort_float16_float16_bn32_tn4", p_rev.fnNameZ());
 }
 
 test "stock_copy.planCopy and mapStockCopyUnit match Stock MLX 0.33.0 copy.cpp routing (#1369)" {

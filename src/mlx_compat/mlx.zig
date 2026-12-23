@@ -14285,7 +14285,7 @@ fn runStockSortAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int,
         src.meta().shapeSlice(),
         src.meta().strides[0..nd],
         out_meta_tmp.strides[0..nd],
-        src.meta().isRowContiguous(),
+        src.meta().flags.contiguous,
         ax,
         argsort,
     ) catch return -1;
