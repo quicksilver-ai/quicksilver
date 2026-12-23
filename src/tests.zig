@@ -9343,6 +9343,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     const o_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
     const mxfp_q = try arena.allocTensor(&.{ 4, 64 }, .uint8);
     const mxfp_s = try arena.allocTensor(&.{ 4, 2 }, .uint8);
+    const mxfp_y = try arena.allocTensor(&.{ 4, 4 }, .bfloat16);
 
     var nax_dev = ctx.dev;
     nax_dev.info.matrix_accel = .apple_nax;
@@ -9388,9 +9389,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try std.testing.expectEqual(p_nax_fast.raw, p_nax_mlx.raw);
     _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", qs.mlx.abi_order);
     // Site 8 (MM-2b Site 3): mlx_mxfp.getPso (stays .fast/.mlx_safe pending M5 Ultra check)
-    try qs.mlx_mxfp.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, .fast_lossless);
-    try qs.mlx_mxfp.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, active_order);
-    try qs.mlx_mxfp.mlx_abi.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, qs.mlx.abi_order);
+    try qs.mlx_mxfp.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, .fast_lossless);
+    try qs.mlx_mxfp.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, active_order);
+    try qs.mlx_mxfp.mlx_abi.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, qs.mlx.abi_order);
     // Site 9 (MM-2b Site 4): mlx_nax_gemm.getPsoFrom (both native orders share .precise; mlx_abi -> .mlx_stock)
     const p_gemm_fast = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
     const p_gemm_mlx = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
@@ -14594,6 +14595,51 @@ test "chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs
         try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockLayerNorm(.float32, 0, 1024));
         try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.chooseStockLayerNorm(.int32, 64, 1024));
     }
+}
+
+test "stock_quantize (#1369): stockQuantizeDims and stockFpQuantKernelName match Stock MLX 0.33.0" {
+    // get_quantize_kernel_dims (quantized.cpp:203-233, dequantize=false):
+    // per_thread = max(group_size / 32, 1), nthreads = (rows * K) / per_thread, use_2d = nthreads > UINT_MAX.
+    const d16 = qs.mlx_mxfp.stockQuantizeDims(32, 64, 16);
+    try std.testing.expectEqual(@as(u32, 1), d16.per_thread);
+    try std.testing.expectEqual(@as(u64, 2048), d16.nthreads);
+    try std.testing.expect(!d16.use_2d);
+    try std.testing.expectEqual(@as(u32, 64), d16.gx_2d);
+
+    const d32 = qs.mlx_mxfp.stockQuantizeDims(8, 512, 32);
+    try std.testing.expectEqual(@as(u32, 1), d32.per_thread);
+    try std.testing.expectEqual(@as(u64, 4096), d32.nthreads);
+    try std.testing.expect(!d32.use_2d);
+
+    const d64 = qs.mlx_mxfp.stockQuantizeDims(8, 512, 64);
+    try std.testing.expectEqual(@as(u32, 2), d64.per_thread);
+    try std.testing.expectEqual(@as(u64, 2048), d64.nthreads);
+    try std.testing.expectEqual(@as(u32, 256), d64.gx_2d);
+
+    const d128 = qs.mlx_mxfp.stockQuantizeDims(8, 512, 128);
+    try std.testing.expectEqual(@as(u32, 4), d128.per_thread);
+    try std.testing.expectEqual(@as(u64, 1024), d128.nthreads);
+    try std.testing.expectEqual(@as(u32, 128), d128.gx_2d);
+
+    // 2D grid boundary when nthreads > maxInt(u32):
+    const d_2d = qs.mlx_mxfp.stockQuantizeDims(1_048_577, 4096, 32);
+    try std.testing.expect(d_2d.use_2d);
+    try std.testing.expectEqual(@as(u32, 4096), d_2d.gx_2d);
+
+    // All 12 stock FP quantize kernel names + invalid dtype refusal:
+    try std.testing.expectEqualStrings("mxfp8_quantize_float_gs_32_b_8_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .float32, false));
+    try std.testing.expectEqualStrings("mxfp8_quantize_half_gs_32_b_8_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .float16, false));
+    try std.testing.expectEqualStrings("mxfp8_quantize_bfloat16_t_gs_32_b_8_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .bfloat16, false));
+    try std.testing.expectEqualStrings("mxfp4_quantize_float_gs_32_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .float32, false));
+    try std.testing.expectEqualStrings("mxfp4_quantize_half_gs_32_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .float16, false));
+    try std.testing.expectEqualStrings("mxfp4_quantize_bfloat16_t_gs_32_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .bfloat16, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_float_gs_16_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float32, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_half_gs_16_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float16, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .bfloat16, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_float_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float32, true));
+    try std.testing.expectEqualStrings("nvfp4_quantize_half_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float16, true));
+    try std.testing.expectEqualStrings("nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .bfloat16, true));
+    try std.testing.expectError(qs.Error.InvalidDType, qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .int32, false));
 }
 
 test {

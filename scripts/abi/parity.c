@@ -4858,8 +4858,18 @@ static void f_stock_red(const row *r) {
         RUN(mlx_min_axis(&y,x,1,false,s));
     }else if(r->param==10){
         RUN(mlx_sum_axes(&y,x,(int[]){0,2},2,false,s));
-    }else{
+    }else if(r->param==11){
         RUN(mlx_sum_axes(&y,x,(int[]){0,1},2,false,s));
+    }else if(r->param==12||r->param==13){
+        bool mixed[12]={false,true,true,false,true,false,false,false,true,true,false,true};
+        mlx_array b=mlx_array_new_data(mixed,(int[]){3,4},2,MLX_BOOL);
+        if(r->param==12) RUN(mlx_min_axis(&y,b,1,false,s));
+        else RUN(mlx_max_axis(&y,b,1,false,s));
+        release(b);
+    }else{
+        mlx_array h=make_hashed(r);
+        RUN(mlx_sum_axis(&y,h,1,false,s));
+        release(h);
     }
     release(x);
 }
