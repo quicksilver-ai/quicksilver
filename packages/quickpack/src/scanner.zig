@@ -19,7 +19,8 @@
 //!   most the single declared entrypoint shared library produced by an approved build (for any
 //!   package kind: `backend`, `kernel`, `model`, `lib`) is exempted from `unexpected-native-binary`;
 //!   pre-build downloaded sources, `--no-build` installs, symlinks (`symlink-detected`), and any
-//!   additional native binary produced by the same build remain strictly blocked.
+//!   additional native binary produced by the build's process group (which `tools.zig` tears down
+//!   before `admitTree` and scanning) remain strictly blocked.
 //! - Package mode (`ScanMode.package`) skips nothing. Project mode (`ScanMode.project`) skips only
 //!   real root `.git` storage (`objects`, `logs`, `refs` under a `manifest.isGitMetadataSegment` dir)
 //!   while text-scanning every hook and config (`hooks/*`, `config`, `config.worktree`,

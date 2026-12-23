@@ -43,10 +43,9 @@ quickdevice init                           # Probe this machine -> ~/.quickdevic
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
 qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc
-qpk install                                # Stage all inputs; builds stay denied
-qpk approve quickmetal --endpoint metal
-qpk approve turbonax --endpoint metal
-qpk install --allow-builds
+qpk install                                # Prompts once per version on a TTY, saves a user-global permit, and runs builds (--no-build skips)
+# In headless CI (non-TTY), pre-approve each package first:
+# qpk approve quickmetal --endpoint metal && qpk approve turbonax --endpoint metal && qpk install --allow-builds
 qpk run info
 qsrv recipe show                           # Show the serving recipe selected for this host (e.g. metal/apple10)
 ```

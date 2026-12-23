@@ -108,6 +108,10 @@ pub const PurposeSpec = struct {
     /// When true, normal non-zero exits (and for `.runner_script`, signals) return `RunResult`
     /// with `.status` instead of printing a generic error banner and returning `Error.Exited`.
     return_nonzero_status: bool = false,
+    /// When true, spawn the child as leader of its own process group (`pgid = 0`) and kill
+    /// the whole process group after the child exits so background grandchildren in the
+    /// group cannot outlive the command and write into the staged tree during or after scan.
+    isolate_process_group: bool = false,
     stdout_mode: StdoutMode = .discard,
     deadline_ms: ?u64 = null,
 };
@@ -213,6 +217,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .env_policy = .build,
         .uses_hf_secret = false,
         .inherit_stdio = true,
+        .isolate_process_group = true,
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
@@ -785,6 +790,19 @@ fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: 
     stderr_tail.printTail();
 }
 
+fn killProcessGroupAndDrain(pgid: std.posix.pid_t) void {
+    // Kill every surviving descendant in the child's process group and poll briefly
+    // until ESRCH so no background child in the build's process group can write to
+    // the staged directory while `admitTree` / `scanPackage` / tree-hash run.
+    var attempt: usize = 0;
+    while (attempt < 50) : (attempt += 1) {
+        const rc = std.posix.system.kill(-pgid, .KILL);
+        if (std.posix.errno(rc) == .SRCH) return;
+        const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&req, null);
+    }
+}
+
 fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
     if (child.stdin) |f| {
         f.close(io);
@@ -884,6 +902,7 @@ fn spawnAndRun(
     inherit_stdio: bool,
     return_nonzero_status: bool,
     allow_signal_status: bool,
+    isolate_process_group: bool,
     stdout_mode: StdoutMode,
     max_entries: usize,
     deadline_ms: ?u64,
@@ -894,7 +913,7 @@ fn spawnAndRun(
         .inherit => .inherit,
         .path => |p| .{ .path = p },
     };
-    const own_pgid = deadline_ms != null;
+    const own_pgid = isolate_process_group or deadline_ms != null;
 
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -909,7 +928,11 @@ fn spawnAndRun(
         error.OutOfMemory => return Error.OutOfMemory,
         else => return Error.IoFailed,
     };
+    const child_pgid = child.id;
     defer killHardAndReap(&child, io, own_pgid);
+    defer if (isolate_process_group) {
+        if (child_pgid) |pgid| killProcessGroupAndDrain(pgid);
+    };
 
     if (child.stdin) |f| setNonBlocking(f.handle);
     if (child.stdout) |f| setNonBlocking(f.handle);
@@ -1410,6 +1433,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         spec.inherit_stdio,
         spec.return_nonzero_status,
         purpose == .runner_script,
+        spec.isolate_process_group,
         effective_stdout_mode,
         effective_max_entries,
         deadline_ms,
@@ -1445,6 +1469,7 @@ test "error-path: spawnAndRun" {
             false,
             true,
             false,
+            false,
             .{ .bytes = 1024 },
             0,
             10_000,
@@ -1469,6 +1494,7 @@ test "error-path: spawnAndRun" {
                 false,
                 false,
                 true,
+                false,
                 false,
                 .{ .bytes = 1024 },
                 0,

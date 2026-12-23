@@ -969,7 +969,8 @@ pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: 
 // At most the single declared entrypoint shared library produced by an approved build
 // (any package kind) is exempted from `unexpected-native-binary`. Pre-build scans,
 // `--no-build` installs, symlinks (`symlink-detected`), and any second native binary
-// from the same build still use the strict policy.
+// produced by the build's process group (killed by `tools.zig` before `admitTree` and
+// post-build scanning) still use the strict policy.
 fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
