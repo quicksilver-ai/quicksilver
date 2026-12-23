@@ -1628,13 +1628,13 @@ qmm_f16.qmv_nax_m7_b5_g64	mlx_quantized_matmul	qmm_f16_t	10240645	float16	7x1024
 qmm_f16.qmv_nax_m10_b6_g128	mlx_quantized_matmul	qmm_f16_t	20481286	float16	10x1024	45,46
 qmm_f16.qmv_nax_m12_b8_g64	mlx_quantized_matmul	qmm_f16_t	10240648	float16	12x2048	47,48
 qmm_f16.qmv_b2_no_nax_m6	mlx_quantized_matmul	qmm_f16_t	10240642	float16	6x1024	49,50
-qmm_f16.qmv_offset_decline_m6	mlx_quantized_matmul	qmm_f16_t_offset	10240644	float16	6x1024	51,52
+qmm_f16.qmv_offset_decline_m6	mlx_slice+mlx_reshape+mlx_quantized_matmul	qmm_f16_t_offset	10240644	float16	6x1024	51,52
 qmm_f16.mid_rows_splitk_nax_b4_g64	mlx_quantized_matmul	qmm_f16_t	10240644	float16	20x1024	53,54
 qmm_f16.qmm_t_nax_staged_splitk_b8_g128	mlx_quantized_matmul	qmm_f16_t	2561288	float16	40x1024	55,56
-qmm_f16.qmm_t_nax_splitk_off_b4_g64	mlx_quantized_matmul	qmm_f16_t_offset	2560644	float16	40x1024	57,58
+qmm_f16.qmm_t_nax_splitk_off_b4_g64	mlx_slice+mlx_reshape+mlx_quantized_matmul	qmm_f16_t_offset	2560644	float16	40x1024	57,58
 qmm_f16.qmm_t_nax_staged_nosplit_b4_g64	mlx_quantized_matmul	qmm_f16_t	1280644	float16	40x64	59,60
-qmm_f16.qmm_t_nax_tgp_off_bm32_b8_g64	mlx_quantized_matmul	qmm_f16_t_offset	21120648	float16	28x64	61,62
-qmm_f16.qmm_t_nax_tgp_off_bm64_b4_g64	mlx_quantized_matmul	qmm_f16_t_offset	1280644	float16	40x64	63,64
+qmm_f16.qmm_t_nax_tgp_off_bm32_b8_g64	mlx_slice+mlx_reshape+mlx_quantized_matmul	qmm_f16_t_offset	21120648	float16	28x64	61,62
+qmm_f16.qmm_t_nax_tgp_off_bm64_b4_g64	mlx_slice+mlx_reshape+mlx_quantized_matmul	qmm_f16_t_offset	1280644	float16	40x64	63,64
 qmm_f16.qmm_t_nax_unaligned_n_bm64_b3_g64	mlx_quantized_matmul	qmm_f16_t	960643	float16	40x64	65,66
 qmm_f16.qmm_t_splitk_unaligned_n_b6_g64	mlx_quantized_matmul	qmm_f16_t	900646	float16	40x512	67,68
 qmm_f16.qmm_t_plain_k32_b5_g32	mlx_quantized_matmul	qmm_f16_t	700325	float16	40x32	69,70
