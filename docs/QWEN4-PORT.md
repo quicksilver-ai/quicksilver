@@ -1,6 +1,6 @@
 # Qwen4 port to Quicksilver Metal
 
-**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the term definitions and the GDN and QSA links against 740b80d5). "We" is the Quicksilver maintainers. We checked the TurboNAX and DFlash2 links against c0412d31 on 2026-12-22. We checked the `AlignedWeightArena` limits and its discrete GPU path against 84df38f4 on 2026-12-22. We checked the Summary's array wording and NativeGraph link against b272be84 on 2026-12-22. We checked the plugin code that this page names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). That check covers the native-mode summary, the weight-copy condition and the `QWEN4_ZERO_MLX` alias.
+**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the term definitions and the GDN and QSA links against 740b80d5). "We" is the Quicksilver maintainers. We checked the TurboNAX and DFlash2 links against c0412d31 on 2026-12-22. We checked the `AlignedWeightArena` limits and its discrete GPU path against 84df38f4 on 2026-12-22. We checked the Summary's array wording and NativeGraph link against b272be84 on 2026-12-22. We checked the plugin code that this page names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). That check covers the native-mode summary, the weight-copy condition and the `QWEN4_ZERO_MLX` alias. We checked the math order sentence of the native arm against f721f4ed on 2026-12-22.
 
 ## Summary
 

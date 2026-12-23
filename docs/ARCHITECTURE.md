@@ -191,7 +191,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 Every op takes the order as a parameter (`order: MathOrder`); no op reads a process setting.
 
-- The `mlx_*` ABI always passes `.mlx` (`abi_order` in `src/mlx_compat/mlx.zig`). It calls the `mlx_abi` entry points, which pass `MathCaller.mlx_abi` and so compile in `mlx_stock`. Row MO-3 below lists the modules that have them. So it gives stock MLX 0.33.0's bits whatever the process default is (#562, #919).
+- The `mlx_*` ABI always passes `.mlx` (`abi_order` in `src/mlx_compat/mlx.zig`). It calls the `mlx_abi` entry points, which pass `MathCaller.mlx_abi` and so compile in `mlx_stock`. Row MO-3 in `src/zigcheck/rows/mo.zig` lists the modules that have them. So it gives stock MLX 0.33.0's bits whatever the process default is (#562, #919).
 - The native API has a process default: `fast_lossless` unless `QUICKSILVER_MATH_ORDER=mlx` is set ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it. `llm.Step` reads the default once in `Step.begin` and passes it to every op of the step.
 - `zigcheck` rows MO-1 and MO-2 hold this: only the owners read the default, and `mlx.zig` cannot name `fast_lossless` or the `fast` compile mode. Row MO-3 (`src/zigcheck/rows/mo.zig`) requires `mlx.zig` to call the `mlx_abi` entry point when one exists.
 
