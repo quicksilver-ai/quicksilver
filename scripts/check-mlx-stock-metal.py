@@ -9,7 +9,7 @@ Fails closed on:
   - any single edited byte in any manifest-listed file,
   - any unlisted file anywhere under packages/mlx_stock_metal/ (outside the
     fixed top-level package metadata files: MANIFEST.sha256, NOTICE, root.zig,
-    quickpack.yaml),
+    quickpack.yaml, quickpack.lock, adapters/mlx.yaml),
   - any missing required row (`jit/utils_preamble.metal`) or duplicate/malformed manifest row.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_PKG_DIR = REPO_ROOT / "packages" / "mlx_stock_metal"
-PACKAGE_META_FILES = frozenset({"MANIFEST.sha256", "NOTICE", "root.zig", "quickpack.yaml"})
+PACKAGE_META_FILES = frozenset({"MANIFEST.sha256", "NOTICE", "root.zig", "quickpack.yaml", "quickpack.lock", "adapters/mlx.yaml"})
 REQUIRED_ENTRIES = ("jit/utils_preamble.metal",)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 

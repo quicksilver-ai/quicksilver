@@ -47,6 +47,13 @@ mlx_flatten	view	f64_stream
 mlx_unflatten	view	f64_stream
 mlx_transpose	view	f64_stream
 mlx_transpose_axes	view	f64_stream
+mlx_matrix_transpose	view	f64_stream
+mlx_atleast_1d	view	f64_stream
+mlx_atleast_2d	view	f64_stream
+mlx_atleast_3d	view	f64_stream
+mlx_flip	view	f64_stream
+mlx_flip_axis	view	f64_stream
+mlx_flip_axes	view	f64_stream
 mlx_swapaxes	view	f64_stream
 mlx_moveaxis	view	f64_stream
 mlx_expand_dims	view	f64_stream
