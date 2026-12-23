@@ -10,3 +10,4 @@ kernels/qs_elem_nn_sdpa.qk.hpp	metal	mlx_safe
 kernels/qs_mlx_binary_float.metal	metal	mlx_safe
 kernels/qs_mlx_binary_int.metal	metal	mlx_safe
 kernels/qs_mlx_binary_cmp.metal	metal	mlx_safe
+kernels/qs_mlx_unary.metal	metal	mlx_safe

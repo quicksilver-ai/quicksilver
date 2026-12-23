@@ -8933,8 +8933,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_where_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_elem_rope_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_unary_bf16").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_conv1d_f32").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
 
@@ -8962,7 +8962,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_unary_bf16")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_isfinite_bf16")).math_mode,
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
@@ -9120,10 +9120,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "mlx.getElemPso (mlx_safe unit)",
         .bundles = .{
-            try qs.mlx.elemBundle("qs_unary_bf16", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_unary_bf16", .mlx, .native),
-            try qs.mlx.elemBundle("qs_unary_bf16", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_unary_bf16", .mlx, .mlx_abi),
+            try qs.mlx.elemBundle("qs_isfinite_bf16", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_isfinite_bf16", .mlx, .native),
+            try qs.mlx.elemBundle("qs_isfinite_bf16", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_isfinite_bf16", .mlx, .mlx_abi),
         },
         .native_fast = .mlx_safe,
         .native_mlx = .mlx_safe,
@@ -9361,8 +9361,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
     try qs.ops.mlx_abi.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
     // Site 2: ops.getGroupOpsLayoutPso
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, active_order);
-    try qs.ops.mlx_abi.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, qs.mlx.abi_order);
+    try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
+    try qs.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
     // Site 3: ops.getGroupOpsNormReducePso
     try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, active_order);
     try qs.ops.mlx_abi.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, qs.mlx.abi_order);
@@ -9413,7 +9413,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     // Sites 13 & 14: mlx.getElemPso (both .mlx_safe and .precise unit classes), also checked under .fast_lossless
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_unary_bf16");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_isfinite_bf16");
     _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u8");
     enc.end();
 
@@ -12794,24 +12794,24 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
     }
 }
 
-test "stock_route.routeMatmulF32 matches stock MLX 0.33.0 NAX and non-NAX rules (#579)" {
+test "stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)" {
     const sr = qs.mlx.stock_route;
 
     // Boundaries that must fall back (M<=1, N<=1, K<=0, batch<=0).
-    try std.testing.expect(sr.routeMatmulF32(.{
-        .m = 1, .n = 64, .k = 128, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
-    }) == .legacy_fallback);
-    try std.testing.expect(sr.routeMatmulF32(.{
-        .m = 64, .n = 1, .k = 128, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = false, .arch_size = 'g',
-    }) == .legacy_fallback);
-    try std.testing.expect(sr.routeMatmulF32(.{
-        .m = 64, .n = 64, .k = 0, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
-    }) == .legacy_fallback);
+    try std.testing.expect(sr.routeMatmul(.{
+        .dtype = .float32, .ldb = 0, .m = 1, .n = 64, .k = 128, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
+    }) == .invalid);
+    try std.testing.expect(sr.routeMatmul(.{
+        .dtype = .float32, .ldb = 0, .m = 64, .n = 1, .k = 128, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = false, .arch_size = 'g',
+    }) == .invalid);
+    try std.testing.expect(sr.routeMatmul(.{
+        .dtype = .float32, .ldb = 0, .m = 64, .n = 64, .k = 0, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
+    }) == .invalid);
 
     // NAX fused across device classes ('s', 'd', 'g') + large-K bk=64 on 's'.
     {
-        const ps = sr.routeMatmulF32(.{
-            .m = 128, .n = 128, .k = 256, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
+        const ps = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 128, .n = 128, .k = 256, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
         }).fused_nax;
         try std.testing.expectEqual(@as(i32, 64), ps.bm);
         try std.testing.expectEqual(@as(i32, 128), ps.bn);
@@ -12820,30 +12820,30 @@ test "stock_route.routeMatmulF32 matches stock MLX 0.33.0 NAX and non-NAX rules 
         try std.testing.expect(ps.align_m and ps.align_n and ps.align_k);
         try std.testing.expectEqualStrings("steel_gemm_fused_nax_nn_float32_float32_bm64_bn128_bk256_wm2_wn4", ps.kernel_name.slice());
 
-        const ps_k64 = sr.routeMatmulF32(.{
-            .m = 64, .n = 3072, .k = 8192, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = true, .arch_size = 's',
+        const ps_k64 = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 64, .n = 3072, .k = 8192, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = true, .arch_size = 's',
         }).fused_nax;
         try std.testing.expectEqual(@as(i32, 64), ps_k64.bk);
         try std.testing.expectEqualStrings("steel_gemm_fused_nax_nt_float32_float32_bm64_bn128_bk64_wm2_wn4", ps_k64.kernel_name.slice());
 
-        const pd_nm = sr.routeMatmulF32(.{
-            .m = 128, .n = 256, .k = 256, .batch_size_out = 1, .transpose_a = true, .transpose_b = false, .supports_nax = true, .arch_size = 'd',
+        const pd_nm = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 128, .n = 256, .k = 256, .batch_size_out = 1, .transpose_a = true, .transpose_b = false, .supports_nax = true, .arch_size = 'd',
         }).fused_nax;
         try std.testing.expectEqual(@as(i32, 128), pd_nm.bm);
         try std.testing.expectEqual(@as(i32, 64), pd_nm.bn);
         try std.testing.expectEqual(@as(i32, 2), pd_nm.swizzle_log);
         try std.testing.expectEqualStrings("steel_gemm_fused_nax_tn_float32_float32_bm128_bn64_bk512_wm4_wn2", pd_nm.kernel_name.slice());
 
-        const pd_mn = sr.routeMatmulF32(.{
-            .m = 256, .n = 128, .k = 256, .batch_size_out = 1, .transpose_a = true, .transpose_b = true, .supports_nax = true, .arch_size = 'd',
+        const pd_mn = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 256, .n = 128, .k = 256, .batch_size_out = 1, .transpose_a = true, .transpose_b = true, .supports_nax = true, .arch_size = 'd',
         }).fused_nax;
         try std.testing.expectEqual(@as(i32, 64), pd_mn.bm);
         try std.testing.expectEqual(@as(i32, 128), pd_mn.bn);
         try std.testing.expectEqual(@as(i32, 0), pd_mn.swizzle_log);
         try std.testing.expectEqualStrings("steel_gemm_fused_nax_tt_float32_float32_bm64_bn128_bk512_wm2_wn4", pd_mn.kernel_name.slice());
 
-        const pg = sr.routeMatmulF32(.{
-            .m = 256, .n = 256, .k = 256, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 'g',
+        const pg = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 256, .n = 256, .k = 256, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 'g',
         }).fused_nax;
         try std.testing.expectEqual(@as(i32, 128), pg.bm);
         try std.testing.expectEqual(@as(i32, 128), pg.bn);
@@ -12853,8 +12853,8 @@ test "stock_route.routeMatmulF32 matches stock MLX 0.33.0 NAX and non-NAX rules 
     // NAX split-K threshold (`K >= 3*max(M,N) || (max(M,N) <= 1024 && K > 2*max(M,N))`, batch==1).
     // Thin NAX is skipped for float32, so small N=32 with large K=520 takes splitk_nax.
     {
-        const sk = sr.routeMatmulF32(.{
-            .m = 20, .n = 24, .k = 520, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
+        const sk = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 24, .k = 520, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
         }).splitk_nax;
         try std.testing.expectEqual(@as(i32, 64), sk.bm);
         try std.testing.expectEqual(@as(i32, 64), sk.bn);
@@ -12863,15 +12863,15 @@ test "stock_route.routeMatmulF32 matches stock MLX 0.33.0 NAX and non-NAX rules 
         try std.testing.expectEqualStrings("steel_gemm_splitk_nax_nn_float32_float32_bm64_bn64_bk256_wm2_wn2", sk.kernel_name.slice());
 
         // Batched never takes split-K.
-        try std.testing.expect(sr.routeMatmulF32(.{
-            .m = 20, .n = 24, .k = 520, .batch_size_out = 3, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
+        try std.testing.expect(sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 24, .k = 520, .batch_size_out = 3, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's',
         }) == .fused_nax);
     }
 
     // Non-NAX (`supports_nax = false` or `enable_tf32 = false`): split-K and regular tiles.
     {
-        const sk_nn = sr.routeMatmulF32(.{
-            .m = 20, .n = 24, .k = 520, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = false, .arch_size = 'g',
+        const sk_nn = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 24, .k = 520, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = false, .arch_size = 'g',
         }).splitk;
         try std.testing.expectEqual(@as(i32, 16), sk_nn.bm);
         try std.testing.expectEqual(@as(i32, 16), sk_nn.bn);
@@ -12879,34 +12879,34 @@ test "stock_route.routeMatmulF32 matches stock MLX 0.33.0 NAX and non-NAX rules 
         try std.testing.expectEqualStrings("steel_gemm_splitk_nn_float32_float32_bm16_bn16_bk16_wm2_wn2_MN_naligned_K_naligned", sk_nn.kernel_name.slice());
 
         // `enable_tf32 = false` on a NAX device also takes the non-NAX path (`matmul.cpp:1004`).
-        try std.testing.expect(sr.routeMatmulF32(.{
-            .m = 20, .n = 24, .k = 520, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's', .enable_tf32 = false,
+        try std.testing.expect(sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 24, .k = 520, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = true, .arch_size = 's', .enable_tf32 = false,
         }) == .splitk);
 
         // Regular non-NAX tiles by device class: 'g' NT -> 64x32x32, 'd' small NT -> 32x64x16, 'd' small NN -> 64x32x32, 's' -> 64x64x16.
-        const g_nt = sr.routeMatmulF32(.{
-            .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 'g',
+        const g_nt = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 'g',
         }).fused;
         try std.testing.expectEqualStrings("steel_gemm_fused_nt_float32_float32_bm64_bn32_bk32_wm2_wn2", g_nt.kernel_name.slice());
 
-        const d_nt = sr.routeMatmulF32(.{
-            .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 'd',
+        const d_nt = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 'd',
         }).fused;
         try std.testing.expectEqualStrings("steel_gemm_fused_nt_float32_float32_bm32_bn64_bk16_wm1_wn2", d_nt.kernel_name.slice());
 
-        const d_nn = sr.routeMatmulF32(.{
-            .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = false, .arch_size = 'd',
+        const d_nn = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = false, .supports_nax = false, .arch_size = 'd',
         }).fused;
         try std.testing.expectEqualStrings("steel_gemm_fused_nn_float32_float32_bm64_bn32_bk32_wm2_wn2", d_nn.kernel_name.slice());
 
-        const s_nt = sr.routeMatmulF32(.{
-            .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 's',
+        const s_nt = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 20, .n = 72, .k = 96, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 's',
         }).fused;
         try std.testing.expectEqualStrings("steel_gemm_fused_nt_float32_float32_bm64_bn64_bk16_wm2_wn2", s_nt.kernel_name.slice());
 
         // Few-row override (`M <= 32 && B*K*N >= 1<<18`, `K < max(M, N)` so not split-K).
-        const few = sr.routeMatmulF32(.{
-            .m = 16, .n = 1024, .k = 256, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 'g',
+        const few = sr.routeMatmul(.{
+            .dtype = .float32, .ldb = 0, .m = 16, .n = 1024, .k = 256, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = 'g',
         }).fused;
         try std.testing.expectEqualStrings("steel_gemm_fused_nt_float32_float32_bm32_bn32_bk16_wm2_wn2", few.kernel_name.slice());
 
@@ -12915,16 +12915,16 @@ test "stock_route.routeMatmulF32 matches stock MLX 0.33.0 NAX and non-NAX rules 
             for ([_]i32{ 2, 16, 64, 256 }) |m_v| {
                 for ([_]i32{ 8, 64, 1024 }) |n_v| {
                     for ([_]i32{ 8, 256, 2048 }) |k_v| {
-                        switch (sr.routeMatmulF32(.{
-                            .m = m_v, .n = n_v, .k = k_v, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = arch,
+                        switch (sr.routeMatmul(.{
+                            .dtype = .float32, .ldb = 0, .m = m_v, .n = n_v, .k = k_v, .batch_size_out = 1, .transpose_a = false, .transpose_b = true, .supports_nax = false, .arch_size = arch,
                         })) {
                             .fused => |p| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std),
                             .splitk => |p| {
                                 try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std);
                                 try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
                             },
-                            .fused_nax, .splitk_nax => return error.UnexpectedNaxRoute,
-                            .legacy_fallback => {},
+                            .fused_nax, .thin_nax, .splitk_nax => return error.UnexpectedNaxRoute,
+                            .invalid => {},
                         }
                     }
                 }
@@ -13125,13 +13125,142 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
     // Every other route of dispatch_qmm_t stays on the existing path.
     var calls: [6]sr.QmmCall = @splat(base);
     calls[0].m = 0;
-    calls[1].bits = 4; // mlx_nax_qmm.zig owns b4 and b2 at group 64
+    calls[1].bits = 4; // many-row b4 matrices stay on legacy cascade until PR B
     calls[2].group_size = 32;
     calls[3].transpose = false;
     calls[4].m = 1; // qmv_quad (bf16 stays legacy_fallback)
     calls[4].k = 128;
     calls[5].bits = 6; // 6-bit matrices
     for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
+}
+
+test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX decision/mapping split" {
+    const sr = qs.mlx.stock_route;
+    const base: sr.QmmCall = .{
+        .mode = .affine,
+        .dtype = .bfloat16,
+        .bits = 4,
+        .group_size = 64,
+        .transpose = true,
+        .m = 1,
+        .n = 2048,
+        .k = 2048,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+
+    // 1. Single-row bf16 4-bit and 2-bit decode (gs=64): qmv_fast (pr=0, pr=1) and qmv (K % 512 != 0),
+    //    including unaligned w_offset (4B) and x_offset (2B), on both NAX and non-NAX GPUs.
+    for ([_]struct {
+        bits: u32,
+        n: u32,
+        k: u32,
+        x_off: usize = 0,
+        w_off: usize = 0,
+        supports_nax: bool = true,
+        arch_gen: u32 = 17,
+        arch_size: u8 = 's',
+        choice: sr.MlxQmmChoice,
+        name: []const u8,
+    }{
+        .{ .bits = 4, .n = 2048, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 10240, .k = 2560, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 1003, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 4, .n = 35, .k = 2048, .w_off = 4, .x_off = 2, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 4, .n = 2048, .k = 2112, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 1003, .k = 2112, .w_off = 4, .x_off = 2, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 2048, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 1003, .k = 2048, .w_off = 4, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 2, .n = 2048, .k = 2112, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 35, .k = 2112, .supports_nax = false, .arch_gen = 14, .arch_size = 'g', .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 2048, .k = 2048, .supports_nax = false, .arch_gen = 16, .arch_size = 'g', .w_off = 4, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+    }) |c| {
+        var call = base;
+        call.bits = c.bits;
+        call.n = c.n;
+        call.k = c.k;
+        call.x_offset = c.x_off;
+        call.w_offset = c.w_off;
+        call.supports_nax = c.supports_nax;
+        call.arch_gen = c.arch_gen;
+        call.arch_size = c.arch_size;
+        try std.testing.expectEqual(c.choice, sr.chooseQmm(call));
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p.unit);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(@as(u32, 1), p.split_k);
+        try std.testing.expect(!p.takes_m);
+        try std.testing.expect(!p.copy_x);
+        try std.testing.expectEqual([3]u32{ 1, (c.n + 7) / 8, 1 }, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 2, 1 }, p.group_dims);
+    }
+
+    // 2. Layer-1 / Layer-2 separation: chooseQmm returns MLX's exact choice even when PR A leaves
+    //    that choice uninstantiated for bf16 b4/b2; mapQmmChoice declines without altering the choice.
+    {
+        // K=64 and K=128 choose qmv_quad, declined for bf16 in PR A.
+        var c_quad = base;
+        c_quad.k = 128;
+        try std.testing.expectEqual(sr.MlxQmmChoice.qmv_quad, sr.chooseQmm(c_quad));
+        try std.testing.expect(sr.mapQmmChoice(c_quad, .qmv_quad) == .legacy_fallback);
+
+        // #1358 width 32 and width 96: use_qmm_nax_splitk refuses N % 64 != 0, so MLX picks non-NAX qmm_t_splitk.
+        var c_n32 = base;
+        c_n32.m = 2048;
+        c_n32.n = 32;
+        c_n32.k = 2560;
+        const ch32 = sr.chooseQmm(c_n32);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 8, .aligned_n = true } }, ch32);
+        try std.testing.expect(sr.mapQmmChoice(c_n32, ch32) == .legacy_fallback);
+
+        var c_n96 = base;
+        c_n96.m = 64;
+        c_n96.n = 96;
+        c_n96.k = 2048;
+        const ch96 = sr.chooseQmm(c_n96);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 32, .aligned_n = true } }, ch96);
+        try std.testing.expect(sr.mapQmmChoice(c_n96, ch96) == .legacy_fallback);
+
+        // Unaligned w_offset refuses qmv_nax (M=6, N=1024, K=2048) -> falls to qmv_wide on gen >= 15.
+        var c_mma = base;
+        c_mma.m = 6;
+        c_mma.n = 1024;
+        c_mma.k = 2048;
+        try std.testing.expectEqual(sr.MlxQmmChoice.qmv_nax, sr.chooseQmm(c_mma));
+        c_mma.w_offset = 4;
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_wide = .{ .vecs_per_tg = 6 } }, sr.chooseQmm(c_mma));
+        try std.testing.expect(sr.routeQmm(c_mma) == .legacy_fallback);
+
+        // Opt-in MLX_ENABLE_INT8_QMM: Layer 1 chooses qmm_int_nax, Layer 2 declines (not instantiated).
+        var c_int8 = base;
+        c_int8.m = 128;
+        c_int8.n = 2048;
+        c_int8.k = 2048;
+        c_int8.enable_int8_qmm = true;
+        const ch_int = sr.chooseQmm(c_int8);
+        try std.testing.expect(ch_int == .qmm_int_nax);
+        try std.testing.expect(sr.mapQmmChoice(c_int8, ch_int) == .legacy_fallback);
+
+        // Other group sizes (gs=32, gs=128) for bf16 b4 stay on legacy_fallback in PR A.
+        var c_gs32 = base;
+        c_gs32.group_size = 32;
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_fast = .{ .partial_rows = false } }, sr.chooseQmm(c_gs32));
+        try std.testing.expect(sr.routeQmm(c_gs32) == .legacy_fallback);
+    }
+
+    // 3. DeviceInfo.gpuCoreCount mirrors SKU fallback without depending on mlx_nax_qmm.
+    {
+        var info: qs.device.DeviceInfo = .{};
+        info.observation.setName("Apple M5 Ultra");
+        try std.testing.expectEqual(@as(u32, 80), info.gpuCoreCount());
+        info.gpu_core_count = 64;
+        try std.testing.expectEqual(@as(u32, 64), info.gpuCoreCount());
+    }
 }
 
 test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)" {
@@ -13706,6 +13835,81 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         c_f32.dtype = .float32;
         try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
     }
+
+    // MXFP8 (8-bit, group_size=32, bf16): NAX bm=32/64, non-NAX bm=16, qmv fast/slow, and fallbacks (#1337).
+    {
+        const mxfp_base: sr.GatherQmmCall = .{
+            .mode = .mxfp8,
+            .dtype = .bfloat16,
+            .bits = 8,
+            .group_size = 32,
+            .transpose = true,
+            .m = 1,
+            .b = 340,
+            .e = 8,
+            .n = 128,
+            .k = 256,
+            .sorted_indices = true,
+            .has_lhs_indices = false,
+            .has_rhs_indices = true,
+            .supports_nax = true,
+        };
+        const p32 = sr.routeGatherQmm(mxfp_base).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, p32.mode);
+        try std.testing.expect(p32.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized_nax, p32.unit);
+        try std.testing.expectEqual(.metal4_0, qs.metal_units.get(p32.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 32), p32.bm);
+        try std.testing.expect(p32.align_n);
+        try std.testing.expect(p32.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_32_bn_64", p32.kernel_name.slice());
+
+        var mxfp64 = mxfp_base;
+        mxfp64.b = 560;
+        mxfp64.n = 1024;
+        const p64 = sr.routeGatherQmm(mxfp64).rhs;
+        try std.testing.expectEqual(@as(i32, 64), p64.bm);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
+
+        var mxfp_nonax = mxfp_base;
+        mxfp_nonax.supports_nax = false;
+        mxfp_nonax.n = 80;
+        mxfp_nonax.k = 96;
+        const pn = sr.routeGatherQmm(mxfp_nonax).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pn.mode);
+        try std.testing.expect(!pn.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pn.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pn.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 16), pn.bm);
+        try std.testing.expectEqual(@as(i32, 32), pn.bn);
+        try std.testing.expectEqual(@as(i32, 32), pn.bk);
+        try std.testing.expect(!pn.align_n);
+        try std.testing.expect(pn.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_bfloat16_t_gs_32_b_8_hgs_0_t_1", pn.kernel_name.slice());
+
+        var mxfp_qmv_fast = mxfp_base;
+        mxfp_qmv_fast.sorted_indices = false;
+        const pqf = sr.routeGatherQmm(mxfp_qmv_fast).qmv;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pqf.mode);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pqf.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pqf.unit).metal_std);
+        try std.testing.expect(pqf.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_fast_bfloat16_t_gs_32_b_8_hgs_0", pqf.kernel_name.slice());
+
+        var mxfp_qmv_slow = mxfp_qmv_fast;
+        mxfp_qmv_slow.k = 128; // K % 256 != 0 -> slow gather_qmv
+        const pqs = sr.routeGatherQmm(mxfp_qmv_slow).qmv;
+        try std.testing.expect(!pqs.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_bfloat16_t_gs_32_b_8_hgs_0", pqs.kernel_name.slice());
+
+        var mxfp_bad_gs = mxfp_base;
+        mxfp_bad_gs.group_size = 64;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_gs) == .legacy_fallback);
+
+        var mxfp_bad_bits = mxfp_base;
+        mxfp_bad_bits.bits = 4;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_bits) == .legacy_fallback);
+    }
 }
 
 test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)" {
@@ -13713,21 +13917,21 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
 
     // 1. gemv_wide: omlx.smoke.linear_f32 shape (M=2, N=8, K=64) -> nv2_kl32 on gen>=15, null on gen<15.
     {
-        const base: sr.GemvWideF32Call = .{
+        const base: sr.GemvWideCall = .{
+            .dtype = .float32,
             .m = 2,
             .n = 8,
             .k = 64,
-            .batch = 1,
-            .mat_ld = 64,
-            .vec_ld = 64,
-            .mat_offset = 0,
-            .vec_offset = 0,
-            .mat_batch_stride = 0,
-            .vec_batch_stride = 0,
+            .batch = .one,
+            .batch_size = 1,
+            .ldb = 64,
+            .lda = 64,
+            .b_offset = 0,
+            .a_offset = 0,
             .arch_gen = 17,
             .has_c = true,
         };
-        const p = sr.routeGemvWideF32(base).?;
+        const p = sr.routeGemvWide(base).?;
         try std.testing.expectEqualStrings("gemv_wide_float32_nv2_kl32", p.kernel_name.slice());
         try std.testing.expect(p.do_axpby);
         try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
@@ -13741,53 +13945,64 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
         var c6 = base;
         c6.m = 6;
         c6.n = 70;
-        try std.testing.expectEqualStrings("gemv_wide_float32_nv3_kl16", sr.routeGemvWideF32(c6).?.kernel_name.slice());
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv3_kl16", sr.routeGemvWide(c6).?.kernel_name.slice());
         var c10 = base;
         c10.m = 10;
         c10.n = 80;
-        try std.testing.expectEqualStrings("gemv_wide_float32_nv4_kl16", sr.routeGemvWideF32(c10).?.kernel_name.slice());
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv4_kl16", sr.routeGemvWide(c10).?.kernel_name.slice());
 
         // Rejections: arch_gen < 15, M > 12, K % 4 != 0, offset % 16 != 0, ld % 4 != 0.
         var bad = base;
         bad.arch_gen = 14;
-        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        try std.testing.expect(sr.routeGemvWide(bad) == null);
         bad = base;
         bad.m = 13;
-        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        try std.testing.expect(sr.routeGemvWide(bad) == null);
         bad = base;
         bad.k = 66;
-        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        try std.testing.expect(sr.routeGemvWide(bad) == null);
         bad = base;
-        bad.vec_offset = 4;
-        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad.a_offset = 4;
+        try std.testing.expect(sr.routeGemvWide(bad) == null);
         bad = base;
-        bad.mat_ld = 66;
-        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad.ldb = 66;
+        try std.testing.expect(sr.routeGemvWide(bad) == null);
+
+        // The 16-bit types: 5 vectors a tile and 8-byte alignment instead of 4 and 16.
+        for ([_]sr.FloatDType{ .float16, .bfloat16 }, [_][]const u8{ "gemv_wide_float16_nv5_kl32", "gemv_wide_bfloat16_nv5_kl32" }) |dt, name| {
+            var h = base;
+            h.dtype = dt;
+            h.m = 5;
+            h.a_offset = 8;
+            try std.testing.expectEqualStrings(name, sr.routeGemvWide(h).?.kernel_name.slice());
+            h.m = 16;
+            try std.testing.expect(sr.routeGemvWide(h) == null);
+        }
     }
 
     // 2. gemv / gemv_t (`min(M, N) == 1`): both axpby=1 and axpby=0, M=1, N=1, M=N=1.
     {
         const cases = [_]struct {
-            call: sr.GemvF32Call,
+            call: sr.GemvCall,
             name: []const u8,
             is_b_mat: bool,
             tmat: bool,
         }{
-            .{ .call = .{ .m = 1, .n = 3, .k = 64, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm1_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
-            .{ .call = .{ .m = 1, .n = 32, .k = 64, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
-            .{ .call = .{ .m = 1, .n = 16, .k = 512, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
-            .{ .call = .{ .m = 1, .n = 32, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = false },
-            .{ .call = .{ .m = 1, .n = 4096, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm8_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
-            .{ .call = .{ .m = 1, .n = 3, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn1_nc0_axpby1", .is_b_mat = true, .tmat = true },
-            .{ .call = .{ .m = 1, .n = 64, .k = 256, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
-            .{ .call = .{ .m = 1, .n = 512, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_t_float32_bm1_bn4_sm8_sn4_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = true },
-            .{ .call = .{ .m = 1, .n = 2048, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn16_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
-            .{ .call = .{ .m = 32, .n = 1, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
-            .{ .call = .{ .m = 32, .n = 1, .k = 256, .batch = 1, .transpose_a = true, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = true },
-            .{ .call = .{ .m = 1, .n = 1, .k = 256, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm1_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 3, .k = 64, .batch_size = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm1_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 32, .k = 64, .batch_size = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 16, .k = 512, .batch_size = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 32, .k = 128, .batch_size = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 4096, .k = 128, .batch_size = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm8_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 3, .k = 128, .batch_size = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn1_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 64, .k = 256, .batch_size = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 512, .k = 128, .batch_size = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_t_float32_bm1_bn4_sm8_sn4_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 2048, .k = 128, .batch_size = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn16_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .dtype = .float32, .m = 32, .n = 1, .k = 128, .batch_size = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
+            .{ .call = .{ .dtype = .float32, .m = 32, .n = 1, .k = 256, .batch_size = 1, .transpose_a = true, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = true },
+            .{ .call = .{ .dtype = .float32, .m = 1, .n = 1, .k = 256, .batch_size = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm1_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
         };
         for (cases) |tc| {
-            const p = sr.routeGemvF32(tc.call).?;
+            const p = sr.routeGemv(tc.call).?;
             try std.testing.expectEqualStrings(tc.name, p.kernel_name.slice());
             try std.testing.expectEqual(tc.is_b_mat, p.is_b_matrix);
             try std.testing.expectEqual(tc.tmat, p.transpose_mat);
@@ -13797,7 +14012,9 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
 
     // 3. steel_gemm_fused{,_nax} & steel_gemm_splitk{,_nax} AddMM flags and Metal 3.2 non-NAX invariant.
     {
-        const base: sr.MatmulF32Call = .{
+        const base: sr.MatmulCall = .{
+            .dtype = .float32,
+            .ldb = 32,
             .m = 32,
             .n = 32,
             .k = 64,
@@ -13811,7 +14028,7 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
             .beta = 1.0,
         };
         // Fused alpha=1, beta=1 -> use_out_source=true, do_axpby=false.
-        const pf_eq = sr.routeMatmulF32(base).fused_nax;
+        const pf_eq = sr.routeMatmul(base).fused_nax;
         try std.testing.expect(pf_eq.use_out_source);
         try std.testing.expect(!pf_eq.do_axpby);
 
@@ -13819,7 +14036,7 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
         var c_ax = base;
         c_ax.alpha = 2.5;
         c_ax.beta = 0.5;
-        const pf_ax = sr.routeMatmulF32(c_ax).fused_nax;
+        const pf_ax = sr.routeMatmul(c_ax).fused_nax;
         try std.testing.expect(pf_ax.use_out_source);
         try std.testing.expect(pf_ax.do_axpby);
 
@@ -13827,28 +14044,28 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
         var c_a0b1 = base;
         c_a0b1.alpha = 0.0;
         c_a0b1.beta = 1.0;
-        const pf_a0b1 = sr.routeMatmulF32(c_a0b1).fused_nax;
+        const pf_a0b1 = sr.routeMatmul(c_a0b1).fused_nax;
         try std.testing.expect(!pf_a0b1.use_out_source);
         try std.testing.expect(!pf_a0b1.do_axpby);
         var c_a0b1_nn = c_a0b1;
         c_a0b1_nn.supports_nax = false;
-        const pf_a0b1_nn = sr.routeMatmulF32(c_a0b1_nn).fused;
+        const pf_a0b1_nn = sr.routeMatmul(c_a0b1_nn).fused;
         try std.testing.expect(!pf_a0b1_nn.use_out_source);
         try std.testing.expect(!pf_a0b1_nn.do_axpby);
 
         // Split-K alpha=1, beta=1 -> do_axpby=true; alpha=1, beta=0 -> do_axpby=false.
         var c_sk = base;
         c_sk.k = 512;
-        try std.testing.expect(sr.routeMatmulF32(c_sk).splitk_nax.do_axpby);
+        try std.testing.expect(sr.routeMatmul(c_sk).splitk_nax.do_axpby);
         c_sk.beta = 0.0;
-        try std.testing.expect(!sr.routeMatmulF32(c_sk).splitk_nax.do_axpby);
+        try std.testing.expect(!sr.routeMatmul(c_sk).splitk_nax.do_axpby);
 
         // Non-NAX invariant: both fused and splitk (including accum_unit) must be Metal 3.2.
         for ([_]i32{ 64, 512 }) |k_val| {
             var c_nn = base;
             c_nn.supports_nax = false;
             c_nn.k = k_val;
-            switch (sr.routeMatmulF32(c_nn)) {
+            switch (sr.routeMatmul(c_nn)) {
                 .fused => |p| try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std),
                 .splitk => |p| {
                     try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
@@ -13942,6 +14159,139 @@ test "stock_binary (#1362): routing contract matches Stock MLX v0.33.0" {
     try std.testing.expect(sb.mapStockBinaryUnit(.left_shift, .bfloat16) == null);
     try std.testing.expect(sb.mapStockBinaryUnit(.nan_equal, .int32) == null);
     try std.testing.expect(sb.mapStockBinaryUnit(.logical_and, .int32) == null);
+}
+
+test "mlx: #1380 computeUnaryV2Grid exact N=1 coverage and refusal" {
+    // N=1 (int64/uint64): unary_v2 does no bounds check, so gx * gy must equal total exactly
+    // (or return null if unfactorizable into u32 x u32).
+    {
+        // total = 65537 * 32769 = 2,147,581,953 (> 2^31 - 1, not a multiple of 65536).
+        const shape = [_]i32{ 65537, 32769 };
+        const strides = [_]i64{ 32769, 1 };
+        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
+        try std.testing.expectEqual(@as(u64, 65537) * 32769, @as(u64, g[0]) * @as(u64, g[1]));
+    }
+    {
+        // total = 65536 * 65537 = 4,295,032,832 (> u32::MAX): factors into (65537, 65536).
+        const shape = [_]i32{ 65536, 65537 };
+        const strides = [_]i64{ 65537, 1 };
+        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
+        try std.testing.expectEqual(@as(u32, 65537), g[0]);
+        try std.testing.expectEqual(@as(u32, 65536), g[1]);
+    }
+    {
+        // Unfactorizable into (u32, u32) -> must refuse cleanly with null.
+        const shape = [_]i32{ std.math.maxInt(i32), std.math.maxInt(i32), 3 };
+        const strides = [_]i64{ 3 * @as(i64, std.math.maxInt(i32)), 3, 1 };
+        try std.testing.expectEqual(@as(?[2]u32, null), qs.mlx.computeUnaryV2Grid(&shape, &strides, 1));
+    }
+    {
+        // N=4 with non-divisible dims (65537 x 65537): unary_v2 bounds-checks N > 1, so grid covers >= total.
+        const shape = [_]i32{ 65537, 65537 };
+        const strides = [_]i64{ 65537, 1 };
+        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 4) orelse return error.ExpectedGrid;
+        const total: u64 = @as(u64, 65537) * 65537;
+        try std.testing.expect(@as(u64, g[0]) * @as(u64, g[1]) * 4 >= total);
+    }
+}
+
+test "stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)" {
+    const sr = qs.mlx.stock_route;
+    const base: sr.MatmulCall = .{
+        .dtype = .bfloat16,
+        .m = 73,
+        .n = 33,
+        .k = 275,
+        .ldb = 33,
+        .batch_size_out = 1,
+        .transpose_a = false,
+        .transpose_b = false,
+        .supports_nax = true,
+        .arch_size = 's',
+    };
+    // Few columns: the thin kernel, one simdgroup column below 2048 rows and two from there.
+    const thin = sr.routeMatmul(base).thin_nax;
+    try std.testing.expectEqualStrings("steel_gemm_thin_nax_nn_bfloat16_um2_un2_sm1_sn1_ks4", thin.kernel_name.slice());
+    try std.testing.expectEqual([3]u32{ 6, 1, 1 }, thin.grid);
+    try std.testing.expectEqual([3]u32{ 128, 1, 1 }, thin.group_dims);
+    try std.testing.expectEqual(@as(i32, 2), thin.k_iterations);
+    try std.testing.expectEqual(@as(usize, 5), thin.fnConstants().slice().len);
+    var c = base;
+    c.m = 2048;
+    try std.testing.expectEqualStrings("steel_gemm_thin_nax_nn_bfloat16_um2_un2_sm1_sn2_ks2", sr.routeMatmul(c).thin_nax.kernel_name.slice());
+    // Few rows count only when b is transposed; a transposed, a batch, or float32 never takes it.
+    c = base;
+    c.m = 40;
+    c.n = 300;
+    try std.testing.expect(sr.routeMatmul(c) == .fused_nax);
+    c.transpose_b = true;
+    try std.testing.expect(sr.routeMatmul(c) == .thin_nax);
+    c = base;
+    c.transpose_a = true;
+    try std.testing.expect(sr.routeMatmul(c) == .splitk_nax);
+    c = base;
+    c.batch_size_out = 2;
+    try std.testing.expect(sr.routeMatmul(c) == .fused_nax);
+    c = base;
+    c.ldb = std.math.maxInt(i32);
+    try std.testing.expect(sr.routeMatmul(c) == .splitk_nax);
+    // `enable_tf32` turns NAX off for float32 only.
+    c = base;
+    c.enable_tf32 = false;
+    try std.testing.expect(sr.routeMatmul(c) == .thin_nax);
+
+    // Tiles without NAX by device size: 16-bit types have their own rows in GEMM_TPARAM_MACRO.
+    const Tile = struct { arch: u8, tb: bool, m: i32, n: i32, k: i32, name: []const u8 };
+    for ([_]Tile{
+        .{ .arch = 'g', .tb = false, .m = 100, .n = 100, .k = 96, .name = "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm1_wn2" },
+        .{ .arch = 'g', .tb = true, .m = 100, .n = 100, .k = 96, .name = "steel_gemm_fused_nt_float16_float16_bm64_bn32_bk32_wm2_wn2" },
+        .{ .arch = 's', .tb = true, .m = 100, .n = 100, .k = 96, .name = "steel_gemm_fused_nt_float16_float16_bm64_bn64_bk16_wm2_wn2" },
+        .{ .arch = 'd', .tb = false, .m = 100, .n = 100, .k = 96, .name = "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm1_wn2" },
+        .{ .arch = 'd', .tb = true, .m = 100, .n = 100, .k = 96, .name = "steel_gemm_fused_nt_float16_float16_bm64_bn32_bk32_wm2_wn2" },
+        .{ .arch = 'd', .tb = true, .m = 2048, .n = 2048, .k = 96, .name = "steel_gemm_fused_nt_float16_float16_bm64_bn64_bk16_wm1_wn2" },
+        .{ .arch = 'd', .tb = true, .m = 2048, .n = 2048, .k = 8192, .name = "steel_gemm_fused_nt_float16_float16_bm64_bn32_bk32_wm2_wn2" },
+        .{ .arch = 'd', .tb = false, .m = 2048, .n = 2048, .k = 8192, .name = "steel_gemm_fused_nn_float16_float16_bm32_bn64_bk16_wm1_wn2" },
+    }) |tile| {
+        const p = sr.routeMatmul(.{
+            .dtype = .float16,
+            .m = tile.m,
+            .n = tile.n,
+            .k = tile.k,
+            .ldb = tile.n,
+            .batch_size_out = 1,
+            .transpose_a = false,
+            .transpose_b = tile.tb,
+            .supports_nax = false,
+            .arch_size = tile.arch,
+        }).fused;
+        try std.testing.expectEqualStrings(tile.name, p.kernel_name.slice());
+    }
+}
+
+test "stock_route.BatchDims.collapse merges the axes MLX's collapse_contiguous_dims merges (#1369)" {
+    const B = qs.mlx.stock_route.BatchDims;
+    const none = B.collapse(&.{}, &.{}, &.{}, null);
+    try std.testing.expectEqual(@as(u32, 1), none.ndim);
+    try std.testing.expectEqual(@as(?u32, 1), none.count());
+    // Contiguous in a and b: one axis with the inner strides.
+    const joined = B.collapse(&.{ 2, 3 }, &.{ 30, 10 }, &.{ 60, 20 }, null);
+    try std.testing.expectEqual(@as(u32, 1), joined.ndim);
+    try std.testing.expectEqual(@as(i32, 6), joined.shape[0]);
+    try std.testing.expectEqual(@as(i64, 10), joined.a[0]);
+    try std.testing.expectEqual(@as(i64, 20), joined.b[0]);
+    // The same axes with a c that is not: two axes.
+    const split = B.collapse(&.{ 2, 3 }, &.{ 30, 10 }, &.{ 60, 20 }, &.{ 0, 5 });
+    try std.testing.expectEqual(@as(u32, 2), split.ndim);
+    try std.testing.expectEqualSlices(i32, &.{ 2, 3 }, split.shape[0..2]);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 5 }, split.c[0..2]);
+    // Axes of size 1 drop out, at either end.
+    const units = B.collapse(&.{ 1, 4, 1 }, &.{ 7, 10, 10 }, &.{ 0, 0, 0 }, null);
+    try std.testing.expectEqual(@as(u32, 1), units.ndim);
+    try std.testing.expectEqual(@as(i32, 4), units.shape[0]);
+    try std.testing.expectEqual(@as(i64, 10), units.a[0]);
+    const all_ones = B.collapse(&.{ 1, 1 }, &.{ 7, 3 }, &.{ 2, 9 }, null);
+    try std.testing.expectEqual(@as(u32, 1), all_ones.ndim);
+    try std.testing.expectEqual(@as(i64, 0), all_ones.a[0]);
 }
 
 test {

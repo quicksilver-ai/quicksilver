@@ -3965,3 +3965,71 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree an
         try mlx_case.finish();
     }
 }
+
+test "gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.metal)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1356_F160 });
+    defer case.deinit();
+
+    const d_pre = try case.dims(.{ .B = 2, .H = 4, .S = 5, .D = 64 });
+    const x_op = try case.mlxInput("x_f16", .float16, &.{ d_pre.B, d_pre.H, d_pre.S, d_pre.D }, .{
+        .layout = .packed_no_contract,
+        .set = .seeded,
+    });
+    const d_dec = try case.dimsAllow(.{ .B = 2, .H = 4, .S = 1, .D = 64 }, .{ .one = &.{.S} });
+    const x1_op = try case.mlxInput("x1_f16", .float16, &.{ d_dec.B, d_dec.H, d_dec.S, d_dec.D }, .{
+        .layout = .packed_no_contract,
+        .set = .seeded,
+    });
+    const off_op = try case.mlxScalar("off_i32", .int32, .{ .literal_i32 = &.{13} });
+    var freqs_host: [32]f32 = undefined;
+    for (&freqs_host, 0..) |*f, i| f.* = @floatCast(std.math.pow(f64, 500000.0, @as(f64, @floatFromInt(2 * i)) / 64.0));
+    const freqs_op = try case.mlxInput("freqs_f32", .float32, &.{32}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &freqs_host },
+    });
+
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    const rope_base: m.mlx_optional_float = .{ .value = 500000.0, .has_value = true };
+    const no_base: m.mlx_optional_float = .{ .value = 0.0, .has_value = false };
+
+    // Each f16 RoPE call (prefill + single-token decode, base + freqs, static + dynamic offset)
+    // must emit strictly 1 GPU dispatch (0 qs_cast_any calls).
+    var sess = m.NativeDirectSession.init();
+    defer sess.deinit();
+    try sess.begin(null);
+
+    var y1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y1);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope(&y1, x_op.mlx_arr.?, 64, false, rope_base, 1.0, 13, empty, s));
+    try std.testing.expectEqual(@as(u32, 1), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y1));
+
+    var y2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope_dynamic(&y2, x_op.mlx_arr.?, 64, false, rope_base, 1.0, off_op.mlx_arr.?, empty, s));
+    try std.testing.expectEqual(@as(u32, 2), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y2));
+
+    var y3 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y3);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope(&y3, x1_op.mlx_arr.?, 64, false, no_base, 1.0, 13, freqs_op.mlx_arr.?, s));
+    try std.testing.expectEqual(@as(u32, 3), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y3));
+
+    var y4 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y4);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope_dynamic(&y4, x1_op.mlx_arr.?, 64, false, no_base, 1.0, off_op.mlx_arr.?, freqs_op.mlx_arr.?, s));
+    try std.testing.expectEqual(@as(u32, 4), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y4));
+
+    _ = try sess.commitAndWait();
+    try case.finish();
+}
