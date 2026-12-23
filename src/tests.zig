@@ -8887,7 +8887,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_sdpa).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .mlx_safe));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_merge).source, .mlx_safe));
 
     // Single-owner math_mode.MathMode is shared directly by metal_units and runtime (no bridge needed).
@@ -8962,21 +8962,22 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
-    // #520 MM-2b: Sites 1, 4, 5 dropped `.fast` AOT variants (compile primary `.precise` + `.mlx_stock` only).
+    // #520 MM-2b: Sites 1, 2, 4, 5, 6 dropped `.fast` AOT variants (compile primaryMode + `.mlx_stock` only).
     inline for (.{
         .kg_ops_matmul,
+        .qs_nax_ops,
         .qs_mlx_nax_qmm,
         .qs_mlx_nax_gemm_thin,
         .qs_mlx_nax_gemm_splitk,
         .qs_mlx_nax_gemm_fused,
         .qs_mlx_nax_splitk_accum,
     }) |uid| {
-        try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .precise));
+        try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, mu.primaryMode(uid)));
         try std.testing.expect(!mu.expectsPrecompiled(mu.get(uid).source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .mlx_stock));
     }
-    // Sites 3, 6, 7 retain `.fast` AOT variants pending M5 Ultra check (3, 6) / D5 exception (7).
-    inline for (.{ .qs_nax_ops, .qs_mxfp, .qs_mlx_nax_sdpa }) |uid| {
+    // Sites 3 (`qs_mxfp`) and 7 (`qs_mlx_nax_sdpa`) retain `.fast` AOT variants per #520 D5 exceptions.
+    inline for (.{ .qs_mxfp, .qs_mlx_nax_sdpa }) |uid| {
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .mlx_stock));
     }
@@ -9071,14 +9072,14 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         };
         n += 1;
     }
-    // MM-2b Sites 1, 2, 5 compile declared primaryMode under both native orders;
-    // Sites 3, 6, 7 stay `.fast` under native `.fast_lossless` (Sites 3 & 6 pending M5 Ultra check; Site 7 D5 exception).
+    // MM-2b Sites 1, 2, 5, 6 compile declared primaryMode under both native orders;
+    // Sites 3 (`qs_mxfp`) and 7 (`qs_mlx_nax_sdpa`) stay `.fast` under native `.fast_lossless` (#520 D5 exceptions).
     inline for (.{
         .{ "ops.getGroupOpsMatmulFastPso", qs.ops.groupOpsMatmulFastBundle, mu.primaryMode(.kg_ops_matmul), mu.primaryMode(.kg_ops_matmul) },
         .{ "ops.getNaxOpPso", qs.ops.naxOpBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_mxfp.getPso", qs.mlx_mxfp.bundle, T.MathMode.fast, mu.primaryMode(.qs_mxfp) },
         .{ "mlx_nax_qmm.getPso", qs.mlx_nax_qmm.bundle, mu.primaryMode(.qs_mlx_nax_qmm), mu.primaryMode(.qs_mlx_nax_qmm) },
-        .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, T.MathMode.fast, mu.primaryMode(.qs_nax_ops) },
+        .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_sdpa.getPso", qs.mlx_nax_sdpa.bundle, T.MathMode.fast, mu.primaryMode(.qs_mlx_nax_sdpa) },
     }) |s| {
         sites[n] = .{
@@ -9391,9 +9392,11 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try std.testing.expectEqual(qs.MathMode.precise, p_qmm_fast.math_mode);
     try std.testing.expectEqual(p_qmm_fast.raw, p_qmm_mlx.raw);
     _ = try qs.mlx_nax_qmm.getPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", qs.mlx.abi_order, .mlx_abi);
-    // Site 11 (MM-2b Site 6): mlx_nax_qmm.getNaxOpsPso (stays .fast/.mlx_safe pending M5 Ultra check)
-    _ = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
-    _ = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", active_order);
+    // Site 11 (MM-2b Site 6): mlx_nax_qmm.getNaxOpsPso (both native orders share .mlx_safe; mlx_abi -> .mlx_stock)
+    const p_qmm_ops_fast = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
+    const p_qmm_ops_mlx = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", active_order);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, p_qmm_ops_fast.math_mode);
+    try std.testing.expectEqual(p_qmm_ops_fast.raw, p_qmm_ops_mlx.raw);
     _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
     // Site 12 (MM-2b Site 7): mlx_nax_sdpa.getPso (stays .fast/.precise per D5 exception)
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
@@ -9427,8 +9430,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
         .precise,   .mlx_stock,
         // Site 10 (MM-2b Site 5): mlx_nax_qmm.getPso (native .precise shared across orders, mlx_abi)
         .precise,   .mlx_stock,
-        // Site 11 (MM-2b Site 6): mlx_nax_qmm.getNaxOpsPso (native .fast_lossless, native .mlx, mlx_abi)
-        .fast,      .mlx_safe,  .mlx_stock,
+        // Site 11 (MM-2b Site 6): mlx_nax_qmm.getNaxOpsPso (native .mlx_safe shared across orders, mlx_abi)
+        .mlx_safe,  .mlx_stock,
         // Site 12 (MM-2b Site 7): mlx_nax_sdpa (native .fast_lossless, native .mlx, mlx_abi)
         .fast,      .precise,   .mlx_stock,
         // Sites 13 & 14: mlx.getElemPso (mlx_safe unit, precise unit) under process .fast_lossless

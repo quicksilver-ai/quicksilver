@@ -209,9 +209,7 @@ pub const static_units = [_]Unit{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
         .source = kg_nax.NAX_OPS_MSL,
-        // Site 2 (`ops.naxOpBundle`) moved to `.mlx_safe` (#520 MM-2b); `.fast` retained for
-        // Site 6 (`mlx_nax_qmm.naxOpsBundle`, pending M5 Ultra confirmation on `q4_g64_mlx_qmv_nax` M=16 +2.57%).
-        .modes = &.{ .mlx_safe, .fast, .mlx_stock },
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal4_0,
     },
     .{
@@ -261,7 +259,8 @@ pub const static_units = [_]Unit{
         .id = .qs_mxfp,
         .name = "qs_mxfp.metal",
         .source = kg_nax.MXFP_MSL,
-        // Site 3: `.fast` retained pending M5 Ultra confirmation on `mxfp8_qmv_m1` (+6.67% on M5 Max).
+        // Site 3 (#520 D5 exception): M5 Ultra two-process ABBA shows `.mlx_safe` regresses
+        // `mxfp8_qmv_m8_4k` (+10.0%/+10.3%), `mxfp8_qmv_m1_4k` (+6.4%/+5.8%), `mxfp4_qmv_m1_4k` (+2.9%/+2.8%).
         .modes = &.{ .mlx_safe, .fast, .mlx_stock },
         .metal_std = .metal4_0,
     },

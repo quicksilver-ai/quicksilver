@@ -1874,16 +1874,15 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 @intFromEnum(qmm_expected),
             }));
 
-            // Site 6 (`mlx_nax_qmm.naxOpsBundle`) stays order-dependent pending M5 Ultra check.
-            const qmm_ops_expected = qs.math_mode.resolveOrderMode(.native, order, qs.metal_units.primaryMode(.qs_nax_ops));
+            // Site 6 (`mlx_nax_qmm.naxOpsBundle`) moved to `.mlx_safe` (#520 MM-2b, M5 Ultra confirmed).
             const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", order);
-            try std.testing.expectEqual(qmm_ops_expected, p_qmm_ops.math_mode);
+            try std.testing.expectEqual(ops_nax_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 m40_lv,
-                @intFromEnum(qmm_ops_expected),
+                @intFromEnum(ops_nax_expected),
             }));
 
             // Site 7 (`mlx_nax_sdpa`) stays order-dependent (#520 D5 exception).
