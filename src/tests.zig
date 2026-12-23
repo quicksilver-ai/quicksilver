@@ -15080,6 +15080,138 @@ test "stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis,
     try std.testing.expectEqual(@as(i64, 6), m2.src_batch_size);
 }
 
+test "stock_gated_delta & stock_sdpa_blocked (#1369): Stock MLX v0.33.0 decision and kernel-name contract" {
+    const gd = qs.mlx.stock_gated_delta;
+    const sb = qs.mlx.stock_sdpa_blocked;
+
+    // Supported shapes (gated_delta_update.cpp:54-61).
+    try std.testing.expect(gd.supported_gated_delta_shape(16, 128, 32, 128));
+    try std.testing.expect(gd.supported_gated_delta_shape(24, 128, 24, 128));
+    try std.testing.expect(gd.supported_gated_delta_shape(32, 128, 32, 128));
+    try std.testing.expect(gd.supported_gated_delta_shape(16, 128, 48, 128));
+    try std.testing.expect(gd.supported_gated_delta_shape(16, 128, 16, 128));
+    try std.testing.expect(gd.supported_gated_delta_shape(16, 128, 64, 128));
+    try std.testing.expect(!gd.supported_gated_delta_shape(1, 64, 1, 32));
+    try std.testing.expect(!gd.supported_gated_delta_shape(8, 128, 16, 128));
+    try std.testing.expect(!gd.supported_gated_delta_shape(16, 128, 32, 64));
+
+    // Unsupported shape -> fallback.
+    try std.testing.expect((try gd.planGatedDelta(.{
+        .dtype = .bfloat16,
+        .B = 1,
+        .T = 20,
+        .Hk = 2,
+        .Dk = 64,
+        .Hv = 4,
+        .Dv = 64,
+        .vectorized_g = false,
+        .has_mask = false,
+        .supports_nax = true,
+    })) == .fallback);
+
+    // NAX + T > 8 -> C=16 gated_delta_fused_nax with ckpt=16 and grid=(32, 8, B*Hv).
+    const p_nax = (try gd.planGatedDelta(.{
+        .dtype = .bfloat16,
+        .B = 2,
+        .T = 20,
+        .Hk = 16,
+        .Dk = 128,
+        .Hv = 32,
+        .Dv = 128,
+        .vectorized_g = false,
+        .has_mask = false,
+        .supports_nax = true,
+    })).kernel;
+    try std.testing.expectEqual(gd.GatedDeltaKind.nax_chunk, p_nax.kind);
+    try std.testing.expectEqualStrings("gated_delta_fused_nax_bfloat16_t_128_128_16_32_16_16", p_nax.fnNameZ());
+    try std.testing.expectEqual([3]u32{ 32, 8, 64 }, p_nax.grid);
+
+    // Non-NAX + T > 8 -> C=8 gated_delta_fused_chunk with grid=(32, 16, B*Hv).
+    const p_chunk = (try gd.planGatedDelta(.{
+        .dtype = .float16,
+        .B = 1,
+        .T = 9,
+        .Hk = 16,
+        .Dk = 128,
+        .Hv = 16,
+        .Dv = 128,
+        .vectorized_g = false,
+        .has_mask = false,
+        .supports_nax = false,
+    })).kernel;
+    try std.testing.expectEqual(gd.GatedDeltaKind.simd_chunk, p_chunk.kind);
+    try std.testing.expectEqualStrings("gated_delta_fused_chunk_float16_t_128_128_16_16_8", p_chunk.fnNameZ());
+    try std.testing.expectEqual([3]u32{ 32, 16, 16 }, p_chunk.grid);
+
+    // enable_tf32=false on float32 disables NAX -> C=8 (gated_delta_update.cpp:23).
+    const p_f32_notf32 = (try gd.planGatedDelta(.{
+        .dtype = .float32,
+        .B = 1,
+        .T = 20,
+        .Hk = 24,
+        .Dk = 128,
+        .Hv = 24,
+        .Dv = 128,
+        .vectorized_g = false,
+        .has_mask = false,
+        .supports_nax = true,
+        .enable_tf32 = false,
+    })).kernel;
+    try std.testing.expectEqual(gd.GatedDeltaKind.simd_chunk, p_f32_notf32.kind);
+    try std.testing.expectEqualStrings("gated_delta_fused_chunk_float_128_128_24_24_8", p_f32_notf32.fnNameZ());
+
+    // T <= 8, vectorized_g, or has_mask -> C=1 seq_gated_delta with ckpt=1 and grid=(32, 128, B*Hv).
+    const p_seq = (try gd.planGatedDelta(.{
+        .dtype = .bfloat16,
+        .B = 1,
+        .T = 8,
+        .Hk = 16,
+        .Dk = 128,
+        .Hv = 32,
+        .Dv = 128,
+        .vectorized_g = false,
+        .has_mask = false,
+        .supports_nax = true,
+    })).kernel;
+    try std.testing.expectEqual(gd.GatedDeltaKind.seq, p_seq.kind);
+    try std.testing.expectEqualStrings("seq_gated_delta_bfloat16_t_128_128_16_32_1", p_seq.fnNameZ());
+    try std.testing.expectEqual([3]u32{ 32, 128, 32 }, p_seq.grid);
+
+    const p_vecg = (try gd.planGatedDelta(.{
+        .dtype = .bfloat16,
+        .B = 1,
+        .T = 20,
+        .Hk = 16,
+        .Dk = 128,
+        .Hv = 32,
+        .Dv = 128,
+        .vectorized_g = true,
+        .has_mask = false,
+        .supports_nax = true,
+    })).kernel;
+    try std.testing.expectEqual(gd.GatedDeltaKind.seq, p_vecg.kind);
+
+    const p_mask = (try gd.planGatedDelta(.{
+        .dtype = .bfloat16,
+        .B = 1,
+        .T = 20,
+        .Hk = 16,
+        .Dk = 128,
+        .Hv = 32,
+        .Dv = 128,
+        .vectorized_g = false,
+        .has_mask = true,
+        .supports_nax = true,
+    })).kernel;
+    try std.testing.expectEqual(gd.GatedDeltaKind.seq, p_mask.kind);
+
+    // sdpa_blocked kernel names (`scaled_dot_product_attention.metal:10-25`).
+    try std.testing.expectEqualStrings("sdpa_blocked_scale_copy_bfloat16", sb.BlockedDType.bfloat16.scaleCopyKernelName());
+    try std.testing.expectEqualStrings("sdpa_blocked_scale_copy_float16", sb.BlockedDType.float16.scaleCopyKernelName());
+    try std.testing.expectEqualStrings("sdpa_blocked_causal_mask_bfloat16", sb.BlockedDType.bfloat16.causalMaskKernelName());
+    try std.testing.expectEqualStrings("sdpa_blocked_causal_mask_float16", sb.BlockedDType.float16.causalMaskKernelName());
+}
+
 test "stock_quantize (#1369): stockQuantizeDims and stockFpQuantKernelName match Stock MLX 0.33.0" {
     // get_quantize_kernel_dims (quantized.cpp:203-233, dequantize=false):
     // per_thread = max(group_size / 32, 1), nthreads = (rows * K) / per_thread, use_2d = nthreads > UINT_MAX.
