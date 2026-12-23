@@ -28,9 +28,10 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_ALLOWLIST = REPO_ROOT / "scripts" / "bf16-fptrunc-allowlist.tsv"
-EXPECTED_HEADER = "unit\tkernel\tcategory\tstock_ref"
-VALID_CATEGORIES = frozenset({"stock_converts", "native_only"})
-FPTRUNC_BF16_RE = re.compile(r"\bfptrunc\b[^\n]*\bbfloat\b")
+EXPECTED_HEADER = "unit\tkernel\tcategory\tref"
+VALID_CATEGORIES = frozenset({"stock_converts", "native_only", "to_be_replaced"})
+ISSUE_REF_RE = re.compile(r"^#[1-9][0-9]*$")
+FPTRUNC_BF16_RE = re.compile(r"(?:\bfptrunc\b[^\n]*\bbfloat\b|@air\.convert\.f\.bf16\.f\.f32\b)")
 MODE_NAMES = {0: "fast", 1: "precise", 2: "relaxed", 3: "mlx_safe", 4: "mlx_stock"}
 
 
@@ -120,13 +121,15 @@ def load_allowlist(path: pathlib.Path) -> list[dict[str, str]]:
         cols = line.split("\t")
         if len(cols) != 4 or not all(cols):
             sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: expected 4 non-empty tab columns: {line!r}")
-        unit, kernel, cat, stock_ref = cols
+        unit, kernel, cat, ref = cols
         if cat not in VALID_CATEGORIES:
             sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: invalid category {cat!r}")
-        if cat == "stock_converts" and stock_ref == "-":
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: stock_converts requires stock_ref")
-        if cat == "native_only" and stock_ref != "-":
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: native_only must use '-' for stock_ref")
+        if cat == "stock_converts" and (ref == "-" or ref.startswith("#")):
+            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: stock_converts requires stock kernel name in ref, got {ref!r}")
+        if cat == "native_only" and ref != "-":
+            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: native_only must use '-' for ref")
+        if cat == "to_be_replaced" and not ISSUE_REF_RE.match(ref):
+            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: to_be_replaced requires '#<issue>' in ref, got {ref!r}")
         key = (unit, kernel)
         if key in seen:
             sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: duplicate entry {key}")
@@ -134,7 +137,7 @@ def load_allowlist(path: pathlib.Path) -> list[dict[str, str]]:
             sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: unsorted entry {key} after {prev_key}")
         seen.add(key)
         prev_key = key
-        rows.append({"unit": unit, "kernel": kernel, "category": cat, "stock_ref": stock_ref})
+        rows.append({"unit": unit, "kernel": kernel, "category": cat, "ref": ref})
     # Forbid mixing a wildcard kernel row and an explicit kernel row for the same unit pattern.
     wildcard_units = {r["unit"] for r in rows if r["kernel"] == "*"}
     for r in rows:
@@ -194,7 +197,7 @@ def scan_metallibs(met_dir: pathlib.Path, air_opt: str) -> tuple[int, dict[tuple
 def verify_stock_refs(rows: list[dict[str, str]], stock_metallib: pathlib.Path, air_opt: str) -> list[str]:
     if not stock_metallib.is_file():
         return [f"stock metallib missing: {stock_metallib}"]
-    needed = sorted({r["stock_ref"] for r in rows if r["category"] == "stock_converts"})
+    needed = sorted({r["ref"] for r in rows if r["category"] == "stock_converts"})
     needed_set = set(needed)
     funcs = parse_mtlb_functions(stock_metallib.read_bytes())
     bc_by_name = {name: bc for name, bc in funcs if name in needed_set}
@@ -241,7 +244,7 @@ def check_all(
     if stock_metallib is not None:
         stock_errs = verify_stock_refs(rows, stock_metallib, air_opt)
         errors.extend(stock_errs)
-        stock_checked = len({r["stock_ref"] for r in rows if r["category"] == "stock_converts"})
+        stock_checked = len({r["ref"] for r in rows if r["category"] == "stock_converts"})
 
     if errors:
         for e in errors:
@@ -266,10 +269,17 @@ def run_selftest(allowlist_path: pathlib.Path) -> int:
     rows = load_allowlist(allowlist_path)
     assert FPTRUNC_BF16_RE.search("  %10 = fptrunc float %9 to bfloat")
     assert FPTRUNC_BF16_RE.search("  %10 = fptrunc <4 x float> %9 to <4 x bfloat>")
+    assert FPTRUNC_BF16_RE.search("  %10 = tail call bfloat @air.convert.f.bf16.f.f32(float %7)")
     assert not FPTRUNC_BF16_RE.search("  %10 = fpext bfloat %9 to float")
     assert not FPTRUNC_BF16_RE.search("  %10 = fptrunc float %9 to half")
     assert not FPTRUNC_BF16_RE.search("  %10 = tail call bfloat @air.convert.f.bf16.f.f16(half %7)")
-    print(f"[bf16-air] selftest PASS ({len(rows)} allowlist rows valid)")
+    assert ISSUE_REF_RE.match("#1362")
+    assert ISSUE_REF_RE.match("#1356")
+    assert not ISSUE_REF_RE.match("-")
+    assert not ISSUE_REF_RE.match("#0")
+    assert not ISSUE_REF_RE.match("1362")
+    tbr = sum(1 for r in rows if r["category"] == "to_be_replaced")
+    print(f"[bf16-air] selftest PASS ({len(rows)} allowlist rows valid, {tbr} to_be_replaced)")
     return 0
 
 

@@ -39,8 +39,8 @@ kernel void qs_elemwise_bf16(
     out[tid] = (p.op == 0u) ? (va + vb) : (va * vb);
 }
 
-// Native-only fused silu_mul (scalar fallback).
-kernel void qs_elemwise_silu_mul_bf16(
+// Native-only fused silu_mul (scalar fallback; matches main's fa * qs_ops_safe_sigmoid(fa)).
+kernel void qs_elemwise_gate_mul_bf16(
     const device bfloat16_t* a [[buffer(0)]],
     const device bfloat16_t* b [[buffer(1)]],
     device bfloat16_t* out     [[buffer(2)]],
@@ -48,7 +48,7 @@ kernel void qs_elemwise_silu_mul_bf16(
     uint tid                   [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
     const float fa = float(a[tid]);
-    const float s = (fa < -80.0f) ? 0.0f : qs_silu_f32(fa);
+    const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
     out[tid] = bfloat16_t(s * float(b[tid]));
 }
 
@@ -79,8 +79,8 @@ kernel void qs_elemwise_bf16_v8(
     }
 }
 
-// 128-bit coalesced (8 bfloat16/thread) native-only fused silu_mul.
-kernel void qs_elemwise_silu_mul_bf16_v8(
+// 128-bit coalesced (8 bfloat16/thread) native-only fused silu_mul (matches main's fa * qs_ops_safe_sigmoid(fa)).
+kernel void qs_elemwise_gate_mul_bf16_v8(
     const device bfloat16_t* a [[buffer(0)]],
     const device bfloat16_t* b [[buffer(1)]],
     device bfloat16_t* out     [[buffer(2)]],
@@ -97,10 +97,10 @@ kernel void qs_elemwise_silu_mul_bf16_v8(
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 4u; ++i) {
             const float fa0 = float(a0[i]);
-            const float s0 = (fa0 < -80.0f) ? 0.0f : qs_silu_f32(fa0);
+            const float s0 = (fa0 < -80.0f) ? 0.0f : (fa0 * qs_ops_safe_sigmoid(fa0));
             r0[i] = bfloat16_t(s0 * float(b0[i]));
             const float fa1 = float(a1[i]);
-            const float s1 = (fa1 < -80.0f) ? 0.0f : qs_silu_f32(fa1);
+            const float s1 = (fa1 < -80.0f) ? 0.0f : (fa1 * qs_ops_safe_sigmoid(fa1));
             r1[i] = bfloat16_t(s1 * float(b1[i]));
         }
         *(device vec<bfloat16_t, 4>*)(out + base) = r0;
@@ -108,7 +108,7 @@ kernel void qs_elemwise_silu_mul_bf16_v8(
     } else {
         for (uint idx = base; idx < p.count; ++idx) {
             const float fa = float(a[idx]);
-            const float s = (fa < -80.0f) ? 0.0f : qs_silu_f32(fa);
+            const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
             out[idx] = bfloat16_t(s * float(b[idx]));
         }
     }
@@ -124,8 +124,7 @@ kernel void qs_sigmoid_bf16(
     dst[tid] = bfloat16_t(qs_ops_safe_sigmoid(v));
 }
 
-// Exact MLX `Sigmoid<bfloat16_t>` matching Stock MLX 0.33.0 `v_Sigmoidbfloat16bfloat16` AIR
-// instruction-for-instruction (fptrunc only on fabs/exp; native bfloat fadd/fdiv/fsub/select).
+// Exact MLX `Sigmoid<bfloat16_t>` bit-for-bit across all 65,536 BF16 bit patterns (incl. NaN/Inf).
 kernel void qs_sigmoid_mlx_bf16(
     const device bfloat16_t* src [[buffer(0)]],
     device bfloat16_t* dst       [[buffer(1)]],
@@ -135,8 +134,9 @@ kernel void qs_sigmoid_mlx_bf16(
     const bfloat16_t x = src[tid];
     const bfloat16_t ax = bfloat16_t(metal::fabs(float(x)));
     const bfloat16_t ex = bfloat16_t(metal::precise::exp(float(ax)));
-    const bfloat16_t y = bfloat16_t(1.0f) / (bfloat16_t(1.0f) + ex);
-    dst[tid] = (x < bfloat16_t(0.0f)) ? y : (bfloat16_t(1.0f) - y);
+    const bfloat16_t den = bfloat16_t(1.0f + float(ex));
+    const bfloat16_t y = bfloat16_t(1.0f / float(den));
+    dst[tid] = (float(x) < 0.0f) ? y : bfloat16_t(1.0f - float(y));
 }
 
 kernel void qs_ops_sigmoid_f32(
@@ -210,8 +210,8 @@ kernel void qs_elemwise_bcast_bf16(
     else out[tid] = va / vb;
 }
 
-// Native-only broadcast fused silu_mul.
-kernel void qs_elemwise_bcast_silu_mul_bf16(
+// Native-only broadcast fused silu_mul (matches main's fa * qs_ops_safe_sigmoid(fa)).
+kernel void qs_elemwise_bcast_gate_mul_bf16(
     const device bfloat16_t* a       [[buffer(0)]],
     const device bfloat16_t* b       [[buffer(1)]],
     device bfloat16_t* out           [[buffer(2)]],
@@ -229,7 +229,7 @@ kernel void qs_elemwise_bcast_silu_mul_bf16(
         ob += int64_t(idx) * p.b_strides[d];
     }
     const float fa = float(a[oa]);
-    const float s = (fa < -80.0f) ? 0.0f : qs_silu_f32(fa);
+    const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
     out[tid] = bfloat16_t(s * float(b[ob]));
 }
 

@@ -3727,8 +3727,8 @@ pub const elemwise_bf16_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_v8 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_silu_mul_bf16_v8" },
-        .metal_scalar = &.{ "qs_elemwise_bf16", "qs_elemwise_silu_mul_bf16" },
+        .metal_v8 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_gate_mul_bf16_v8" },
+        .metal_scalar = &.{ "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16" },
     }),
     .dims = elemwiseBf16Dims,
 };
@@ -3941,8 +3941,8 @@ pub const elemwise_broadcast_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .fast_bf16 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_bf16", "qs_elemwise_silu_mul_bf16_v8", "qs_elemwise_silu_mul_bf16" },
-        .bcast_bf16 = &.{ "qs_elemwise_bcast_bf16", "qs_elemwise_bcast_silu_mul_bf16" },
+        .fast_bf16 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16_v8", "qs_elemwise_gate_mul_bf16" },
+        .bcast_bf16 = &.{ "qs_elemwise_bcast_bf16", "qs_elemwise_bcast_gate_mul_bf16" },
         .bcast_f32 = &.{"qs_elemwise_bcast_f32"},
     }),
     .dims = elemwiseBroadcastDims,

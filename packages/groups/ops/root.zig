@@ -49,15 +49,15 @@ pub const COPY_ENTRIES = [_][:0]const u8{
 
 pub const LAYOUT_ENTRIES = [_][:0]const u8{
     "qs_elemwise_bf16",
-    "qs_elemwise_silu_mul_bf16",
+    "qs_elemwise_gate_mul_bf16",
     "qs_elemwise_bf16_v8",
-    "qs_elemwise_silu_mul_bf16_v8",
+    "qs_elemwise_gate_mul_bf16_v8",
     "qs_sigmoid_bf16",
     "qs_sigmoid_mlx_bf16",
     "qs_ops_sigmoid_f32",
     "qs_sigmoid_mlx_f32",
     "qs_elemwise_bcast_bf16",
-    "qs_elemwise_bcast_silu_mul_bf16",
+    "qs_elemwise_bcast_gate_mul_bf16",
     "qs_elemwise_bcast_f32",
     "qs_slice_update_vec16",
     "qs_slice_update_u8",

@@ -3758,7 +3758,7 @@ test "gpu: #556 mlx_sin and mlx_cos accurate for large float and integer argumen
     try case.finish();
 }
 
-test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bcast, silu_mul) edge bits" {
+test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bcast, gate_mul) edge bits" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -3801,16 +3801,26 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
         }
     }
 
-    // 2. qs_elemwise_bf16 (n=13), qs_elemwise_bf16_v8 (n=16), qs_elemwise_silu_mul_bf16 (n=13),
-    //    qs_elemwise_silu_mul_bf16_v8 (n=16): exact native arithmetic on edge values + silu_mul parity.
-    inline for (.{ .{ 13, .metal_scalar }, .{ 16, .metal_v8 } }) |cfg| {
+    // 2. qs_elemwise_bf16 (n=7, routes to metal_scalar), qs_elemwise_bf16_v8 (n=13 tail + n=16),
+    //    qs_elemwise_gate_mul_bf16 (n=7), qs_elemwise_gate_mul_bf16_v8 (n=13 tail + n=16): exact
+    //    native arithmetic on edge values + bit-exact gate_mul vs main's qs_elemwise_bcast_f32 op 2.
+    inline for (.{ .{ 7, .metal_scalar }, .{ 13, .metal_v8 }, .{ 16, .metal_v8 } }) |cfg| {
         const n: usize = cfg[0];
         const route = cfg[1];
         var a_vals: [n]u16 = undefined;
         var b_vals: [n]u16 = undefined;
+        var a_f32: [n]f32 = undefined;
+        var b_f32: [n]f32 = undefined;
         for (0..n) |i| {
             a_vals[i] = edge16[i % edge16.len];
             b_vals[i] = edge16[(i + 5) % edge16.len];
+        }
+        // Include a negative value where main's fa*qs_ops_safe_sigmoid(fa) differs from qs_silu_f32.
+        a_vals[5] = 0xb301;
+        b_vals[5] = 0x3fc0;
+        for (0..n) |i| {
+            a_f32[i] = if ((a_vals[i] & 0x7f80) == 0) qs.bf16ToF32(a_vals[i] & 0x8000) else qs.bf16ToF32(a_vals[i]);
+            b_f32[i] = if ((b_vals[i] & 0x7f80) == 0) qs.bf16ToF32(b_vals[i] & 0x8000) else qs.bf16ToF32(b_vals[i]);
         }
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1328_0100 + n });
         defer case.deinit();
@@ -3823,6 +3833,14 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
             .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .b, route),
             .set = .{ .literal_u16 = &b_vals },
         });
+        const ta_f32 = try case.input("a_f32", .float32, &.{d.N}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .a, .bcast_f32),
+            .set = .{ .literal_f32 = &a_f32 },
+        });
+        const tb_f32 = try case.input("b_f32", .float32, &.{d.N}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .b, .bcast_f32),
+            .set = .{ .literal_f32 = &b_f32 },
+        });
         const out_add = try case.output("out_add", .bfloat16, &.{d.N}, .{
             .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .out, route),
         });
@@ -3832,26 +3850,28 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
         const out_silu = try case.output("out_silu", .bfloat16, &.{d.N}, .{
             .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .out, route),
         });
+        const out_silu_ref = try case.output("out_silu_ref", .float32, &.{d.N}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_f32),
+        });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, ta.tensor, tb.tensor, out_add.tensor, .add);
         try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, ta.tensor, tb.tensor, out_mul.tensor, .mul);
         try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, ta.tensor, tb.tensor, out_silu.tensor, .silu_mul);
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta_f32.tensor, tb_f32.tensor, out_silu_ref.tensor, .silu_mul);
         enc.end();
         _ = try cb.commitAndWait();
 
         const got_add = try out_add.logical(u16);
         const got_mul = try out_mul.logical(u16);
         const got_silu = try out_silu.logical(u16);
+        const ref_silu_f32 = try out_silu_ref.logical(f32);
         var want_add: [n]u16 = undefined;
         var want_mul: [n]u16 = undefined;
         var want_silu: [n]u16 = undefined;
         for (0..n) |i| {
-            const af_raw = qs.bf16ToF32(a_vals[i]);
-            const bf_raw = qs.bf16ToF32(b_vals[i]);
-            // GPU FTZ flushes bf16 subnormals to signed zero in native bfloat arithmetic.
-            const af: f32 = if ((a_vals[i] & 0x7f80) == 0) qs.bf16ToF32(a_vals[i] & 0x8000) else af_raw;
-            const bf: f32 = if ((b_vals[i] & 0x7f80) == 0) qs.bf16ToF32(b_vals[i] & 0x8000) else bf_raw;
+            const af = a_f32[i];
+            const bf = b_f32[i];
             const add_r = af + bf;
             if (std.math.isNan(add_r)) {
                 try std.testing.expect((got_add[i] & 0x7fff) > 0x7f80);
@@ -3868,24 +3888,32 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
                 const raw_bits = qs.f32ToBf16(mul_r);
                 want_mul[i] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
             }
-            if (!std.math.isNan(af) and !std.math.isNan(bf) and @abs(af) < 10.0 and @abs(bf) < 10.0) {
-                const silu_ref = (af / (1.0 + @exp(-af))) * bf;
-                try std.testing.expect(@abs(qs.bf16ToF32(got_silu[i]) - silu_ref) <= 0.05);
+            const rf = ref_silu_f32[i];
+            if (std.math.isNan(rf)) {
+                try std.testing.expect((got_silu[i] & 0x7fff) > 0x7f80);
+                want_silu[i] = got_silu[i];
+            } else {
+                const raw_bits = qs.f32ToBf16(rf);
+                want_silu[i] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
             }
-            want_silu[i] = got_silu[i];
         }
         try out_add.expectEqual(u16, &want_add);
         try out_mul.expectEqual(u16, &want_mul);
         try out_silu.expectEqual(u16, &want_silu);
+        try out_silu_ref.expectEqual(f32, ref_silu_f32);
         try case.finish();
     }
 
-    // 3. qs_elemwise_bcast_bf16 & qs_elemwise_bcast_silu_mul_bf16: [4, 16] with [4, 1] and [1, 16].
+    // 3. qs_elemwise_bcast_bf16 & qs_elemwise_bcast_gate_mul_bf16: [4, 16] with [4, 1] and [1, 16].
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1328_0200 });
         defer case.deinit();
         const d = try case.dimsAllow(.{ .R = @as(i32, 4), .C = @as(i32, 16), .U = @as(i32, 1) }, .{ .one = &.{.U} });
-        const a_vals = [_]u16{ 0x3f00, 0xbf00, 0x8000, 0x7fc5 }; // +0.5, -0.5, -0.0, payload NaN
+        const a_vals = [_]u16{ 0x3f00, 0xb301, 0x8000, 0x7fc5 }; // +0.5, -3.0035e-8, -0.0, payload NaN
+        var a_f32: [4]f32 = undefined;
+        var b_f32: [16]f32 = undefined;
+        for (0..4) |r| a_f32[r] = if ((a_vals[r] & 0x7f80) == 0) qs.bf16ToF32(a_vals[r] & 0x8000) else qs.bf16ToF32(a_vals[r]);
+        for (0..16) |c| b_f32[c] = if ((edge16[c] & 0x7f80) == 0) qs.bf16ToF32(edge16[c] & 0x8000) else qs.bf16ToF32(edge16[c]);
         const ta = try case.input("ba", .bfloat16, &.{ d.R, d.U }, .{
             .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .a, .bcast_bf16),
             .set = .{ .literal_u16 = &a_vals },
@@ -3894,34 +3922,53 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
             .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .b, .bcast_bf16),
             .set = .{ .literal_u16 = &edge16 },
         });
+        const ta_f32 = try case.input("ba_f32", .float32, &.{ d.R, d.U }, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .a, .bcast_f32),
+            .set = .{ .literal_f32 = &a_f32 },
+        });
+        const tb_f32 = try case.input("bb_f32", .float32, &.{ d.U, d.C }, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .b, .bcast_f32),
+            .set = .{ .literal_f32 = &b_f32 },
+        });
         const out_add = try case.output("b_add", .bfloat16, &.{ d.R, d.C }, .{
             .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_bf16),
         });
         const out_sub = try case.output("b_sub", .bfloat16, &.{ d.R, d.C }, .{
             .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_bf16),
         });
+        const out_div = try case.output("b_div", .bfloat16, &.{ d.R, d.C }, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_bf16),
+        });
         const out_silu = try case.output("b_silu", .bfloat16, &.{ d.R, d.C }, .{
             .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_bf16),
+        });
+        const out_silu_ref = try case.output("b_silu_ref", .float32, &.{ d.R, d.C }, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_f32),
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta.tensor, tb.tensor, out_add.tensor, .add);
         try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta.tensor, tb.tensor, out_sub.tensor, .sub);
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta.tensor, tb.tensor, out_div.tensor, .div);
         try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta.tensor, tb.tensor, out_silu.tensor, .silu_mul);
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta_f32.tensor, tb_f32.tensor, out_silu_ref.tensor, .silu_mul);
         enc.end();
         _ = try cb.commitAndWait();
 
         const got_add = try out_add.logical(u16);
         const got_sub = try out_sub.logical(u16);
+        const got_div = try out_div.logical(u16);
         const got_silu = try out_silu.logical(u16);
+        const ref_silu_f32 = try out_silu_ref.logical(f32);
         var want_add: [4 * 16]u16 = undefined;
         var want_sub: [4 * 16]u16 = undefined;
+        var want_div: [4 * 16]u16 = undefined;
         var want_silu: [4 * 16]u16 = undefined;
         for (0..4) |r| {
-            const af: f32 = if ((a_vals[r] & 0x7f80) == 0) qs.bf16ToF32(a_vals[r] & 0x8000) else qs.bf16ToF32(a_vals[r]);
+            const af = a_f32[r];
             for (0..16) |c| {
                 const idx = r * 16 + c;
-                const bf: f32 = if ((edge16[c] & 0x7f80) == 0) qs.bf16ToF32(edge16[c] & 0x8000) else qs.bf16ToF32(edge16[c]);
+                const bf = b_f32[c];
                 const add_r = af + bf;
                 if (std.math.isNan(add_r)) {
                     try std.testing.expect((got_add[idx] & 0x7fff) > 0x7f80);
@@ -3938,16 +3985,112 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
                     const raw_bits = qs.f32ToBf16(sub_r);
                     want_sub[idx] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
                 }
-                if (!std.math.isNan(af) and !std.math.isNan(bf) and @abs(af) < 10.0 and @abs(bf) < 10.0) {
-                    const silu_ref = (af / (1.0 + @exp(-af))) * bf;
-                    try std.testing.expect(@abs(qs.bf16ToF32(got_silu[idx]) - silu_ref) <= 0.05);
+                const div_r = af / bf;
+                if (std.math.isNan(div_r)) {
+                    try std.testing.expect((got_div[idx] & 0x7fff) > 0x7f80);
+                    want_div[idx] = got_div[idx];
+                } else {
+                    const raw_bits = qs.f32ToBf16(div_r);
+                    want_div[idx] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
                 }
-                want_silu[idx] = got_silu[idx];
+                const rf = ref_silu_f32[idx];
+                if (std.math.isNan(rf)) {
+                    try std.testing.expect((got_silu[idx] & 0x7fff) > 0x7f80);
+                    want_silu[idx] = got_silu[idx];
+                } else {
+                    const raw_bits = qs.f32ToBf16(rf);
+                    want_silu[idx] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                }
             }
         }
         try out_add.expectEqual(u16, &want_add);
         try out_sub.expectEqual(u16, &want_sub);
+        try out_div.expectEqual(u16, &want_div);
         try out_silu.expectEqual(u16, &want_silu);
+        try out_silu_ref.expectEqual(f32, ref_silu_f32);
+        try case.finish();
+    }
+
+    // 4. Exhaustive bit-exact gate_mul check across ALL 65,536 bf16 bit patterns of `a`
+    //    for both contiguous v8 (`qs_elemwise_gate_mul_bf16_v8`) and broadcast
+    //    (`qs_elemwise_bcast_gate_mul_bf16`), verifying bit-for-bit equality with `main`'s
+    //    `qs_elemwise_bcast_f32` op-2 math (which uses `fa * qs_ops_safe_sigmoid(fa)`).
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1328_0300 });
+        defer case.deinit();
+        const d = try case.dimsAllow(.{ .ALL = @as(i32, 65536), .U = @as(i32, 1) }, .{ .one = &.{.U} });
+        const all_a = try std.testing.allocator.alloc(u16, 65536);
+        defer std.testing.allocator.free(all_a);
+        const all_a_f32 = try std.testing.allocator.alloc(f32, 65536);
+        defer std.testing.allocator.free(all_a_f32);
+        const all_b = try std.testing.allocator.alloc(u16, 65536);
+        defer std.testing.allocator.free(all_b);
+        const b_val_u16: u16 = 0x3fc0; // +1.5
+        const b_val_f32: [1]f32 = .{1.5};
+        const b_one_u16: [1]u16 = .{b_val_u16};
+        for (0..65536) |idx| {
+            const bits: u16 = @intCast(idx);
+            all_a[idx] = bits;
+            all_a_f32[idx] = if ((bits & 0x7f80) == 0) qs.bf16ToF32(bits & 0x8000) else qs.bf16ToF32(bits);
+            all_b[idx] = b_val_u16;
+        }
+        const ta_bf = try case.input("all_a_bf", .bfloat16, &.{d.ALL}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .a, .bcast_bf16),
+            .set = .{ .literal_u16 = all_a },
+        });
+        const tb_bf_full = try case.input("all_b_bf", .bfloat16, &.{d.ALL}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .b, .metal_v8),
+            .set = .{ .literal_u16 = all_b },
+        });
+        const tb_bf_one = try case.input("one_b_bf", .bfloat16, &.{d.U}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .b, .bcast_bf16),
+            .set = .{ .literal_u16 = &b_one_u16 },
+        });
+        const ta_f32 = try case.input("all_a_f32", .float32, &.{d.ALL}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .a, .bcast_f32),
+            .set = .{ .literal_f32 = all_a_f32 },
+        });
+        const tb_f32 = try case.input("one_b_f32", .float32, &.{d.U}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .b, .bcast_f32),
+            .set = .{ .literal_f32 = &b_val_f32 },
+        });
+        const out_v8 = try case.output("out_v8", .bfloat16, &.{d.ALL}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .out, .metal_v8),
+        });
+        const out_bc = try case.output("out_bc", .bfloat16, &.{d.ALL}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_bf16),
+        });
+        const out_ref = try case.output("out_ref", .float32, &.{d.ALL}, .{
+            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .out, .bcast_f32),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, ta_bf.tensor, tb_bf_full.tensor, out_v8.tensor, .silu_mul);
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta_bf.tensor, tb_bf_one.tensor, out_bc.tensor, .silu_mul);
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, ta_f32.tensor, tb_f32.tensor, out_ref.tensor, .silu_mul);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_v8 = try out_v8.logical(u16);
+        const got_bc = try out_bc.logical(u16);
+        const ref_f32 = try out_ref.logical(f32);
+        const want = try std.testing.allocator.alloc(u16, 65536);
+        defer std.testing.allocator.free(want);
+        for (0..65536) |idx| {
+            const rf = ref_f32[idx];
+            if (std.math.isNan(rf)) {
+                try std.testing.expect((got_v8[idx] & 0x7fff) > 0x7f80);
+                try std.testing.expect((got_bc[idx] & 0x7fff) > 0x7f80);
+                want[idx] = got_v8[idx];
+            } else {
+                const raw = qs.f32ToBf16(rf);
+                want[idx] = if ((raw & 0x7f80) == 0) (raw & 0x8000) else raw;
+            }
+        }
+        try out_v8.expectEqual(u16, want);
+        try out_bc.expectEqual(u16, want);
+        try out_ref.expectEqual(f32, ref_f32);
         try case.finish();
     }
 }

@@ -1445,24 +1445,16 @@ struct QsMlxReduceParams {
 };
 
 inline bfloat16_t qs_mlx_reduce_add(bfloat16_t a, bfloat16_t b) {
-    return a + b;
+    return bfloat16_t(float(a) + float(b));
 }
 inline float qs_mlx_reduce_add(float a, float b) {
     return a + b;
 }
 inline bfloat16_t qs_mlx_reduce_mul(bfloat16_t a, bfloat16_t b) {
-    return a * b;
+    return bfloat16_t(float(a) * float(b));
 }
 inline float qs_mlx_reduce_mul(float a, float b) {
     return a * b;
-}
-template <typename T>
-inline T qs_mlx_reduce_inv(uint n) {
-    return T(1.0f / float(n));
-}
-template <>
-inline bfloat16_t qs_mlx_reduce_inv<bfloat16_t>(uint n) {
-    return as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(1.0f / float(n)));
 }
 // Exact match to Stock MLX `bf16_math.h` (`instantiate_metal_simd_reduction_funcs(bfloat16_t, bfloat16_t, float)`),
 // where `metal::simd_sum(bfloat16_t)` is defined as `static_cast<bfloat16_t>(__metal_simd_sum(static_cast<float>(data)))`.
@@ -1511,7 +1503,7 @@ inline void qs_reduce_mlx_small_impl(
         }
     }
     if (p.op == 1u) {
-        const T inv = qs_mlx_reduce_inv<T>(R);
+        const T inv = T(1.0f / float(R));
         acc = qs_mlx_reduce_mul(acc, inv);
     }
     dst[size_t(o) * size_t(p.inner) + size_t(i)] = acc;
@@ -1588,7 +1580,7 @@ inline void qs_reduce_mlx_col_impl(
             T tot = qs_mlx_reduce_simd_sum(acc);
             if (lane == 0u) {
                 if (p.op == 1u) {
-                    tot = qs_mlx_reduce_mul(tot, qs_mlx_reduce_inv<T>(R));
+                    tot = qs_mlx_reduce_mul(tot, T(1.0f / float(R)));
                 }
                 dst[size_t(o) * size_t(p.inner) + size_t(i)] = tot;
             }
@@ -1638,7 +1630,7 @@ inline void qs_reduce_mlx_col_impl(
             T tot = qs_mlx_reduce_simd_sum(tile[lane * 33u + sgi]);
             if (lane == 0u) {
                 if (p.op == 1u) {
-                    tot = qs_mlx_reduce_mul(tot, qs_mlx_reduce_inv<T>(p.chunk_len));
+                    tot = qs_mlx_reduce_mul(tot, T(1.0f / float(p.chunk_len)));
                 }
                 dst[size_t(o) * size_t(p.inner) + size_t(i_out)] = tot;
             }
@@ -1784,7 +1776,7 @@ inline void qs_reduce_mlx_row_impl(
 
     if (tid == 0u) {
         if (p.op == 1u) {
-            const T inv = qs_mlx_reduce_inv<T>(p.chunk_len);
+            const T inv = T(1.0f / float(p.chunk_len));
             total = qs_mlx_reduce_mul(total, inv);
         }
         dst[o] = total;
