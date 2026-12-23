@@ -791,11 +791,31 @@ fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: 
 }
 
 var g_active_pgid: std.atomic.Value(i32) = .init(0);
-var g_caught_signal: std.atomic.Value(u32) = .init(0);
+var g_caught_signal: std.atomic.Value(u8) = .init(0);
+
+fn caughtSignalCode(sig: std.posix.SIG) u8 {
+    return switch (sig) {
+        .INT => 1,
+        .TERM => 2,
+        .HUP => 3,
+        else => 0,
+    };
+}
+
+fn caughtSignalFromCode(code: u8) std.posix.SIG {
+    return switch (code) {
+        1 => .INT,
+        2 => .TERM,
+        3 => .HUP,
+        else => .TERM,
+    };
+}
 
 fn forwardChildSignalHandler(sig: std.posix.SIG) callconv(.c) void {
-    const sig_num: u32 = @intFromEnum(sig);
-    _ = g_caught_signal.cmpxchgStrong(0, sig_num, .release, .monotonic);
+    const code = caughtSignalCode(sig);
+    if (code != 0) {
+        _ = g_caught_signal.cmpxchgStrong(0, code, .release, .monotonic);
+    }
     const pgid = g_active_pgid.load(.acquire);
     if (pgid > 0) {
         _ = std.posix.system.kill(-@as(std.posix.pid_t, @intCast(pgid)), sig);
@@ -856,9 +876,9 @@ fn terminateChildGroupAndExit(
     child: *std.process.Child,
     io: std.Io,
     pgid: ?std.posix.pid_t,
-    sig_num: u32,
+    sig_code: u8,
 ) noreturn {
-    const sig: std.posix.SIG = @enumFromInt(sig_num);
+    const sig = caughtSignalFromCode(sig_code);
     if (pgid) |p| {
         // Forward the caught signal to the child's process group, wait briefly for a clean
         // exit, then force-kill and reap the leader and drain any surviving descendants.
@@ -872,10 +892,7 @@ fn terminateChildGroupAndExit(
                     child.id = null;
                 }
             }
-            if (child.id == null) {
-                const probe = std.posix.system.kill(-p, @enumFromInt(0));
-                if (std.posix.errno(probe) == .SRCH) break;
-            }
+            if (child.id == null) break;
             const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
             _ = std.c.nanosleep(&req, null);
         }
@@ -891,8 +908,8 @@ fn terminateChildGroupAndExit(
         .flags = 0,
     };
     std.posix.sigaction(sig, &dfl, null);
-    _ = std.posix.system.kill(std.c.getpid(), sig);
-    std.c._exit(@intCast(128 + sig_num));
+    _ = std.c.pthread_kill(std.c.pthread_self(), sig);
+    std.process.exit(@intCast(128 + @intFromEnum(sig)));
 }
 
 fn killProcessGroupAndDrain(pgid: std.posix.pid_t) void {
