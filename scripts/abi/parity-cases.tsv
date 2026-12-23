@@ -2407,6 +2407,7 @@ slice_update_op_special.max.f32	mlx_slice_update_max	slice_update_op_special	1	f
 slice_update_op_special.min.bf16	mlx_slice_update_min	slice_update_op_special	2	bfloat16	2x4	-
 slice_update_op_special.prod.f16	mlx_slice_update_prod	slice_update_op_special	3	float16	2x4	-
 slice_update_op_refusals.f32	mlx_set_error_handler+mlx_slice_update_add+mlx_slice_update_max+mlx_slice_update_min+mlx_slice_update_prod	slice_update_op_refusals	-	float32	6x8	11,17
+slice_update_refusals.f32	mlx_set_error_handler+mlx_slice_update	slice_update_refusals	-	float32	6x8	11,17
 var.all.bf16.n257_ddof1	mlx_var	var_all	1	bfloat16	1x257	11
 var.all.bf16.n257_ddofm1	mlx_var	var_all	3	bfloat16	1x257	13
 var_axis.bf16.n257_ddof1	mlx_var_axis	var_axis	1	bfloat16	2x257	17

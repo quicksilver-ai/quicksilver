@@ -105,6 +105,7 @@ FORMS = {
     'slice_update_op_special': (0, (2, 2), (0, 1, 2, 3)),
     'slice_update_op_nan_bits': (0, (2, 2), (0, 1, 2, 3)),
     'slice_update_op_refusals': (2, (2, 2), None),
+    'slice_update_refusals': (2, (2, 2), None),
     'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(17))), 'gather_refusals': (1, (3, 3), None),
     'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
     'unflatten': (1, (3, 3), tuple(range(7))), 'unflatten_refusals': (1, (3, 3), None),

@@ -9846,6 +9846,12 @@ pub fn mlx_slice_update(
         params.steps[d] = @intCast(step);
         params.total = std.math.mul(u32, params.total, len_u32) catch return -1;
     }
+    // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
+    // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
+    // including on empty slices (`params.total == 0`).
+    if (!broadcastsInto(upd, slice_dims[0..nd])) {
+        return failErr("[slice_update] cannot broadcast update into slice shape");
+    }
     if (params.total == 0) {
         const out_empty = copyBoxContiguous(src) catch return -1;
         assignResult(res, out_empty);
@@ -10182,6 +10188,10 @@ pub fn mlx_slice_update_inplace(
         params.out_strides[d] = dst_box.meta().strides[d];
         params.total = std.math.mul(u32, params.total, len_u32) catch return -1;
     }
+    // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
+    // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
+    // including on empty slices (`params.total == 0`) and donated `mlx_slice_update` paths.
+    if (!broadcastsInto(upd, slice_dims[0..nd])) return -1;
     if (params.total == 0) return 0;
 
     // Broadcast `upd` to `slice_dims`

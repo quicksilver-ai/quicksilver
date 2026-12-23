@@ -4895,6 +4895,32 @@ static void f_slice_update_op_refusals(const row *r) {
     emit_ints(r->id,refused,12);
     release(extra_dim); release(big); release(ok); release(out); release(src);
 }
+static void f_slice_update_refusals(const row *r) {
+    mlx_array src=in(r,0), out=mlx_array_new();
+    mlx_array big=make(r->dt,(int[]){4,4},2,r->seeds[1]);
+    mlx_array extra1=make(r->dt,(int[]){1,2,2},3,r->seeds[1]);
+    mlx_array extra5=make(r->dt,(int[]){5,2,2},3,r->seeds[1]);
+    mlx_array don1=in(r,0);
+    mlx_array don2=in(r,0);
+    mlx_array don3=in(r,0);
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[8];
+    // Non-donated: update with more dims than src (leading size-1 or >1 dim) must refuse (#1378):
+    refused[0]=mlx_slice_update(&out,src,extra1,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    refused[1]=mlx_slice_update(&out,src,extra5,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    // Empty slice (0,4) / (0,2): non-broadcastable or higher-rank update must still refuse:
+    refused[2]=mlx_slice_update(&out,src,big,(int[]){2,0},2,(int[]){2,4},2,(int[]){1,1},2,s)!=0;
+    refused[3]=mlx_slice_update(&out,src,extra1,(int[]){2,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    // Donated path (res == src): higher-rank and empty-slice non-broadcastable must refuse:
+    refused[4]=mlx_slice_update(&don1,don1,extra1,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    refused[5]=mlx_slice_update(&don2,don2,big,(int[]){2,0},2,(int[]){2,4},2,(int[]){1,1},2,s)!=0;
+    refused[6]=mlx_slice_update(&don3,don3,extra5,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    // Negative stride with higher-rank update into (2,2) slice:
+    refused[7]=mlx_slice_update(&out,src,extra1,(int[]){5,6},2,(int[]){1,2},2,(int[]){-2,-2},2,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,8);
+    release(don3); release(don2); release(don1); release(extra5); release(extra1); release(big); release(out); release(src);
+}
 
 static void f_device(const row *r) {
     mlx_device dev=mlx_device_new_type(MLX_GPU,0);
