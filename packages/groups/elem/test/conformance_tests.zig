@@ -104,7 +104,8 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
         }
     }
 
-    // 124 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal),
+    // 119 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal,
+    // qs_matmul_gen_{bf16,f32,f16} with #1369 and qs_elem_rope_{bf16,f32} with #1371),
     // plus 6 arange kernels for the integer dtypes stock MLX accepts, plus 5 binary kernels for
     // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
     // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
@@ -112,7 +113,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190).
-    try std.testing.expectEqual(@as(usize, 144), total_entries);
+    try std.testing.expectEqual(@as(usize, 139), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_rope_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_rope_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_unary_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_unary_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_unary_f32") == null);
@@ -121,5 +124,8 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_i32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
 }
