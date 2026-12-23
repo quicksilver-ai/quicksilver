@@ -1069,6 +1069,80 @@ static void f_order_cummax(const row *r) {
     RUN(mlx_cummax_axis(&y,x,1,rev,incl,s));
     release(x);
 }
+// #1328 bf16 edge inputs: +0, -0, +min_subnormal, -min_subnormal, +max_subnormal,
+// +0.5, -0.5, +1.5, -1.5, +100.0, -100.0, +inf, -inf, +qNaN, -qNaN, +payload qNaN (0x7fc5).
+static const uint16_t bf16_edge16[16]={
+    0x0000u,0x8000u,0x0001u,0x8001u,0x007fu,0x3f00u,0xbf00u,0x3fc0u,
+    0xbfc0u,0x42c8u,0xc2c8u,0x7f80u,0xff80u,0x7fc0u,0xffc0u,0x7fc5u};
+static float bf16_edge_f32(uint16_t bits) {
+    uint32_t u=(uint32_t)bits<<16;
+    float f;
+    memcpy(&f,&u,4);
+    return f;
+}
+static void f_bf16_edge_fill(const row *r) {
+    static const uint16_t vals[4]={0x3fc0u,0x8000u,0x0000u,0x7fc0u};
+    note_input(r,r->dt);
+    mlx_array v=mlx_array_new_float(bf16_edge_f32(vals[r->param]));
+    RUN(mlx_full(&y,r->dims,r->rank,v,r->dt,s));
+    release(v);
+}
+static void f_bf16_edge_cast_i32(const row *r) {
+    static const int32_t vals[20]={
+        0,-1,1,255,256,257,258,259,-257,-258,65535,65536,
+        16777215,16777216,2147483647,(-2147483647-1),1073741823,-1073741823,
+        1077936129,-1077936129};
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    int32_t *buf=malloc((size_t)n*sizeof(int32_t));
+    for(int i=0;i<n;i++) buf[i]=vals[i%20];
+    mlx_array x=mlx_array_new_data(buf,r->dims,1,MLX_INT32);
+    free(buf);
+    RUN(mlx_astype(&y,x,MLX_BFLOAT16,s));
+    release(x);
+}
+static void f_bf16_edge_binary(const row *r) {
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    uint16_t *ab=malloc((size_t)n*sizeof(uint16_t)),*bb=malloc((size_t)n*sizeof(uint16_t));
+    for(int i=0;i<n;i++){
+        if(n<16){ ab[i]=bf16_edge16[(i*3+1)%16]; bb[i]=bf16_edge16[(i*5+2)%16]; }
+        else { ab[i]=bf16_edge16[(i/16)%16]; bb[i]=bf16_edge16[i%16]; }
+    }
+    mlx_array a=mlx_array_new_data(ab,r->dims,1,MLX_BFLOAT16);
+    mlx_array b=mlx_array_new_data(bb,r->dims,1,MLX_BFLOAT16);
+    free(ab); free(bb);
+    if(r->param==0) RUN(mlx_add(&y,a,b,s));
+    else RUN(mlx_multiply(&y,a,b,s));
+    release(a); release(b);
+}
+static void f_bf16_edge_reduce(const row *r) {
+    note_input(r,r->dt);
+    size_t outer=(size_t)r->dims[0],R=(size_t)r->dims[1];
+    uint16_t *buf=malloc(outer*R*sizeof(uint16_t));
+    for(size_t o=0;o<outer;o++){
+        for(size_t k=0;k<R;k++){
+            size_t slot=o%8;
+            uint16_t v;
+            switch(slot){
+                case 0: v=bf16_edge16[(k%6)+5]; break; // ordinary finite (+0.5..-100)
+                case 1: v=(k&1)?0x0001u:0x007fu; break; // positive subnormals
+                case 2: v=(k&1)?0x8001u:0x0001u; break; // signed subnormals
+                case 3: v=0x8000u; break; // all -0.0
+                case 4: v=(k==R/2)?0x0000u:0x8000u; break; // -0.0 + +0.0
+                case 5: v=(k==R/3)?0x7fc5u:0x3fc0u; break; // +payload qNaN 0x7fc5
+                case 6: v=(k==R/2)?0xffc0u:0xbfc0u; break; // -qNaN 0xffc0
+                default: v=(k==0)?0xff80u:((k==R-1)?0x7f80u:bf16_edge16[(k%4)+5]); break; // +-inf + finite
+            }
+            buf[o*R+k]=v;
+        }
+    }
+    mlx_array x=mlx_array_new_data(buf,r->dims,2,MLX_BFLOAT16);
+    free(buf);
+    if(r->param==2) RUN(mlx_max_axis(&y,x,1,false,s));
+    else RUN(mlx_min_axis(&y,x,1,false,s));
+    release(x);
+}
 static mlx_array make_order_argmax_in(const row *r) {
     note_input(r,r->dt);
     int rows=r->dims[0],cols=r->dims[1];

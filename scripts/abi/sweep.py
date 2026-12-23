@@ -174,6 +174,17 @@ def shape_free(kernels):
     return re.sub(r"(_nc|_KSPLIT|_K|_M|_N)_?\d+", r"\1#", kernels)
 
 
+OPTIONS = re.compile(r"(_nc\d|_axpby\d|_(has_batch|use_out_source|do_axpby|align_[MNK])_[tn]|_[01]{5})+")
+
+
+def without_options(stock, ours):
+    """Stock's kernel names, less the option values that stock appends to some of them, where ours is the same kernel."""
+    a, b = stock.split(), ours.split()
+    if len(a) != len(b):
+        return stock
+    return " ".join(y if x.startswith(y) and OPTIONS.fullmatch(x[len(y) :]) else x for x, y in zip(a, b))
+
+
 def compare(stock, ours):
     """Both are lists of [case, output, kernels]. Returns (different cases, {(stock kernels, our kernels): [cases, different]})."""
     if [r[0] for r in stock] != [r[0] for r in ours]:
@@ -183,7 +194,7 @@ def compare(stock, ours):
         bad = a[1] != b[1]
         if bad:
             wrong.append((a[0], a[2], b[2]))
-        pair = pairs.setdefault((shape_free(a[2]), shape_free(b[2])), [0, 0])
+        pair = pairs.setdefault((shape_free(without_options(a[2], b[2])), shape_free(b[2])), [0, 0])
         pair[0] += 1
         pair[1] += bad
     return wrong, pairs
