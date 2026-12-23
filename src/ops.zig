@@ -466,6 +466,17 @@ pub fn supportsStockSdpaVectorBf16(D: u32) bool {
     return stockSdpaVector1PassNameBf16(D) != null;
 }
 
+/// Returns the 2-pass block count when a masked/sinks/windowed bf16 vector SDPA call should use
+/// Stock MLX's 2-pass vector kernels (`sdpa_vector_2pass_1` + `sdpa_vector_2pass_2`), or `null`
+/// for single-pass (`sdpa_vector`). Uses the same SKU thresholds and block counts as `sdpaMlxBf16Kernel`.
+pub fn sdpaVectorMasked2PassBlocks(info: device.DeviceInfo, HQ: u32, HKV: u32, SQ: u32, SK: u32) ?u32 {
+    if (HKV == 0 or (HQ % HKV) != 0) return null;
+    const gqa_factor: u32 = HQ / HKV;
+    if (SQ > 8 or @as(u64, gqa_factor) * @as(u64, SQ) > 32) return null;
+    if (!mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info, HQ, HKV, SK)) return null;
+    return mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa_factor, SQ, SK);
+}
+
 /// Site 2 (#520 MM-2b): compiles `qs_nax_ops` in its declared `primaryMode` (`.mlx_safe`,
 /// M5 Max ABBA: `ops_nax_bf16_m32_k8k` 0.996x) for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {

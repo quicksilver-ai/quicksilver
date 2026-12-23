@@ -16841,24 +16841,17 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             .m_sq = sm_sq,
             .m_sh = sm_sh,
         };
-        const gqa_factor: u32 = HQ / HKV;
-        const use_2pass = SQ <= 8 and
-            @as(u64, gqa_factor) * @as(u64, SQ) <= 32 and
-            root.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(ctx_sdpa.dev.info, HQ, HKV, SK);
-
-        const stock_out: *ArrayBox = if (use_2pass) blk_sm2p: {
-            const blocks = root.mlx_nax_sdpa.mlxSdpa2PassBlocks(ctx_sdpa.dev.info, gqa_factor, SQ, SK);
-            const pm_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks) };
-            const po_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks), @intCast(D) };
+        const stock_out: *ArrayBox = if (ext.ops.sdpaVectorMasked2PassBlocks(ctx_sdpa.dev.info, HQ, HKV, SQ, SK)) |blocks| blk_sm2p: {
+            const scr = (ext.ops.sdpaMlxBf16Scratch(.{ .two_pass = blocks }, B, HQ, SQ, D) catch return -1).?;
             const RunnerStockM2P = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, so: ?ext.Tensor, sc: f32, blks: u32, mpar: ext.ops.SdpaVectorMaskParams) ext.Error!void {
                     return ext.ops.mlx_abi.sdpaVectorMasked2PassBf16(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, mo, so, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, blks, mpar);
                 }
             };
             const outs = encodeOpAllocN(4, stock_ins[0..n_sins], .{
-                .{ .dims = &po_dims, .dt = .bfloat16 },
-                .{ .dims = &pm_dims, .dt = .float32 },
-                .{ .dims = &pm_dims, .dt = .float32 },
+                .{ .dims = scr[0].shape(), .dt = scr[0].dtype },
+                .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
+                .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
                 gen_sdpa_spec,
             }, RunnerStockM2P.run, .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), mt_opt, st_opt, scale, blocks, mp }) catch return -1;
             outs[0].release();
