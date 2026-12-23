@@ -310,6 +310,19 @@ pub fn clearRecoveredError() void {
     }
 }
 
+/// MLX's own error text: "[op] ..." from MLX, "expected a non-empty mlx_..." from mlx-c. Callers compare it,
+/// so it reaches the error handler as written.
+fn isMlxText(msg: []const u8) bool {
+    return std.mem.startsWith(u8, msg, "[") or std.mem.startsWith(u8, msg, "expected a non-empty mlx_");
+}
+
+/// True when this call already recorded MLX's text. As with a C++ throw, the first error is the one reported:
+/// no outer function replaces it or adds to it.
+fn frameHoldsMlxText() bool {
+    const f = tls_err_frame orelse return false;
+    return isMlxText(f.buf[0..f.len]);
+}
+
 fn writeFrameError(msg: []const u8, cause_err: ?anyerror) void {
     const f = tls_err_frame orelse return;
     const n = @min(msg.len, f.buf.len - 1);
@@ -376,7 +389,7 @@ fn finalizeErrFrame(op: []const u8, frame: *ErrFrame, fallback_if_empty: bool) v
     if (msg.len == 0) {
         if (!fallback_if_empty) return;
         msg = std.fmt.bufPrint(&fallback_buf, "{s}: failed", .{op}) catch op;
-    } else if (frame.prev == null and op.len > 0 and std.mem.indexOf(u8, msg, op) == null) {
+    } else if (frame.prev == null and op.len > 0 and !isMlxText(msg) and std.mem.indexOf(u8, msg, op) == null) {
         msg = std.fmt.bufPrint(&fallback_buf, "{s}: {s}", .{ op, msg }) catch msg;
     }
     if (frame.prev) |parent| {
@@ -456,6 +469,7 @@ fn appendArrSummary(buf: []u8, pos: *usize, arr: mlx_array) void {
 }
 
 pub fn failOp(op: []const u8, reason: []const u8, arrs: []const mlx_array) c_int {
+    if (frameHoldsMlxText()) return -1;
     var buf: [1024]u8 = undefined;
     var pos: usize = 0;
     appendErrStr(&buf, &pos, op);
@@ -473,6 +487,7 @@ pub fn failOp(op: []const u8, reason: []const u8, arrs: []const mlx_array) c_int
 }
 
 pub fn failOpErr(op: []const u8, err: anyerror, arrs: []const mlx_array) c_int {
+    if (frameHoldsMlxText()) return -1;
     var cause_buf: [1024]u8 = undefined;
     const cause = takeFrameCause(err, &cause_buf);
     if (cause.len > 0) {
@@ -502,6 +517,7 @@ fn failOpFmt(op: []const u8, arrs: []const mlx_array, comptime fmt: []const u8, 
 }
 
 pub fn failOpInner(op: []const u8, arrs: []const mlx_array) c_int {
+    if (frameHoldsMlxText()) return -1;
     var inner_buf: [1024]u8 = undefined;
     const inner = takeFrameCause(null, &inner_buf);
     if (inner.len > 0) {

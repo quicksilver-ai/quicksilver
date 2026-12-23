@@ -7659,3 +7659,48 @@ test "gpu: #1231 Row 1 & Row 2 refuse-then-recover across calls and within same 
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "invalid slice step") == null);
     try case.finish();
 }
+
+test "gpu: MLX's own error text reaches the handler as MLX writes it" {
+    const m = qs.mlx;
+    const Cap = struct {
+        calls: usize = 0,
+        buf: [1024]u8 = undefined,
+        len: usize = 0,
+        fn onErr(msg: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            const got = std.mem.span(msg.?);
+            self.len = @min(got.len, self.buf.len);
+            @memcpy(self.buf[0..self.len], got[0..self.len]);
+            self.calls += 1;
+        }
+        fn text(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    var cap: Cap = .{};
+    m.mlx_set_error_handler(&Cap.onErr, &cap, null);
+    defer {
+        m.mlx_set_error_handler(null, null, null);
+        var drain: [1024]u8 = undefined;
+        _ = m.takeError(&drain);
+    }
+
+    const s = m.gpuStream();
+    const a = m.mlx_array_new_data(&[_]f32{ 4, 1, 1, 5 }, &[_]c_int{ 2, 2 }, 2, .float32);
+    defer _ = m.mlx_array_free(a);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    const refused = " This op is not yet supported on the GPU. Explicitly pass a CPU stream to run it.";
+
+    // The text is recorded by a check, and the function then returns its own failure.
+    try std.testing.expect(m.mlx_linalg_cholesky(&out, a, false, s) != 0);
+    try std.testing.expectEqualStrings("[linalg::cholesky]" ++ refused, cap.text());
+    // The same through an inner function with another name.
+    try std.testing.expect(m.mlx_linalg_inv(&out, a, s) != 0);
+    try std.testing.expectEqualStrings("[linalg::inv]" ++ refused, cap.text());
+    // The nuclear norm fails inside the svd it calls.
+    try std.testing.expect(m.mlx_linalg_norm_matrix(&out, a, "nuc", &[_]c_int{ 0, 1 }, 2, false, s) != 0);
+    try std.testing.expect(std.mem.startsWith(u8, cap.text(), "[linalg::"));
+    try std.testing.expect(std.mem.endsWith(u8, cap.text(), refused));
+    try std.testing.expectEqual(@as(usize, 3), cap.calls);
+}
