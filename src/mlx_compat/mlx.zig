@@ -6554,10 +6554,20 @@ pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
         res.* = std.math.lossyCast(usize, prev_u64);
         const eff = std.math.lossyCast(usize, led.effectiveAllocLimitBytes());
         rt.memory_limit.store(eff, .release);
-        rt.pool.trimForMemoryLimit(eff);
+        if (limit == 0) {
+            // MLX v0.33.0 sets `gc_limit_ = 0` on `set_memory_limit(0)`: reclaim cached slabs
+            // aggressively without hard-failing subsequent allocations.
+            rt.pool.clearCache();
+        } else {
+            rt.pool.trimForMemoryLimit(eff);
+        }
     } else {
         res.* = rt.memory_limit.swap(limit, .acq_rel);
-        rt.pool.trimForMemoryLimit(limit);
+        if (limit == 0) {
+            rt.pool.clearCache();
+        } else {
+            rt.pool.trimForMemoryLimit(limit);
+        }
     }
     return 0;
 }

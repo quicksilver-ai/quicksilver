@@ -770,8 +770,6 @@ pub const WrapCache = struct {
             ent.hold.ctx.unref();
             std.heap.c_allocator.destroy(ent);
         }
-        ent.owned_lease = wrap_lease;
-        wrap_lease = .{};
 
         self.map.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
         if (n_enclosed == 0) {
@@ -780,6 +778,11 @@ pub const WrapCache = struct {
         if (n_enclosed > 0) {
             self.retired.ensureUnusedCapacity(self.allocator, n_enclosed) catch return Error.OutOfMemory;
         }
+
+        // Transfer lease ownership only past the final fallible host allocation so `errdefer
+        // wrap_lease.release()` always reclaims it on host-allocator failure.
+        ent.owned_lease = wrap_lease;
+        wrap_lease = .{};
 
         // Atomically retire strictly-enclosed sub-spans (never releasing them here; they stay alive
         // in `self.retired` until `invalidateRange` or `deinit`), then insert the enclosing span.

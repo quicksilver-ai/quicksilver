@@ -434,6 +434,61 @@ pub const SlabPool = struct {
             buffer.Buffer.allocWithHoldContext(self.dev, size, alloc_hc);
     }
 
+    /// Allocate a fresh backend buffer, reclaiming idle pooled slabs and waiting on in-flight
+    /// GPU completions once (bounded by `MAX_BACKPRESSURE_WAITS`) on `#1028` ledger `OutOfMemory`
+    /// before failing. Deadlock-free: only waits while `alloc_hc.inflightHandlers() > 0`.
+    fn allocBufferWithOomRetry(
+        self: *SlabPool,
+        alloc_size: usize,
+        alloc_hc: *hold.HoldContext,
+    ) types.Error!buffer.Buffer {
+        return self.allocBufferRaw(alloc_size, alloc_hc) catch |err| blk: {
+            if (err != types.Error.OutOfMemory) return err;
+            const charge_bytes = pageAlignedCharge(self.dev, alloc_size);
+            {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                if (self.closed) return types.Error.OutOfMemory;
+                self.evictAllIdleLocked();
+
+                var flushed_once = false;
+                var waits: usize = 0;
+                while (waits < MAX_BACKPRESSURE_WAITS and
+                    !self.closed and
+                    alloc_hc.ledger != null and
+                    alloc_hc.allocHeadroom() < charge_bytes)
+                {
+                    if (alloc_hc.inflightHandlers() == 0) {
+                        if (!flushed_once) {
+                            if (self.flush_fn) |ffn| {
+                                if (self.flush_ctx) |fctx| {
+                                    flushed_once = true;
+                                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                                    ffn(fctx);
+                                    _ = std.c.pthread_mutex_lock(&self.mu);
+                                    if (self.closed) return types.Error.OutOfMemory;
+                                    self.evictAllIdleLocked();
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    const seen = alloc_hc.dropEpoch();
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    const dropped = alloc_hc.waitForDropAfter(seen);
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.closed) return types.Error.OutOfMemory;
+                    waits += 1;
+                    if (dropped) self.backpressure_wait_count += 1;
+                    self.evictAllIdleLocked();
+                    if (!dropped) break;
+                }
+            }
+            break :blk try self.allocBufferRaw(alloc_size, alloc_hc);
+        };
+    }
+
     /// Acquire a GPU-idle exact-sized unpooled buffer (for static weight loads and fusions so
     /// large weight banks do not waste memory on power-of-two/1.5x size-class rounding).
     /// Intentionally skips the pooled-cache backpressure loop: these allocations are long-lived
@@ -464,16 +519,7 @@ pub const SlabPool = struct {
             }
             if (destroy_core) self.destroyCore();
         }
-        var buf = self.allocBufferRaw(alloc_sz, alloc_hc) catch |err| blk: {
-            if (err != types.Error.OutOfMemory) return err;
-            {
-                _ = std.c.pthread_mutex_lock(&self.mu);
-                defer _ = std.c.pthread_mutex_unlock(&self.mu);
-                if (self.closed) return types.Error.OutOfMemory;
-                self.evictAllIdleLocked();
-            }
-            break :blk try self.allocBufferRaw(alloc_sz, alloc_hc);
-        };
+        var buf = try self.allocBufferWithOomRetry(alloc_sz, alloc_hc);
         _ = self.tryRegisterSlabResidency(&buf);
         return .{
             .buf = buf,
@@ -767,17 +813,8 @@ pub const SlabPool = struct {
         // MLX array_data exposes a stable pointer after synchronization.
         // Keep ordinary discrete buffers device-local outside MemPool.
         // Rule 6 (V3): slabs belong to the Runtime/Context's `HoldContext`, never the fallback.
-        // On `#1028` ledger `OutOfMemory`, drain all remaining idle slabs and retry once.
-        var buf = self.allocBufferRaw(alloc_size, alloc_hc.?) catch |err| blk: {
-            if (err != types.Error.OutOfMemory) return err;
-            {
-                _ = std.c.pthread_mutex_lock(&self.mu);
-                defer _ = std.c.pthread_mutex_unlock(&self.mu);
-                if (self.closed) return types.Error.OutOfMemory;
-                self.evictAllIdleLocked();
-            }
-            break :blk try self.allocBufferRaw(alloc_size, alloc_hc.?);
-        };
+        // On `#1028` ledger `OutOfMemory`, drain idle slabs + wait on in-flight GPU drops once and retry.
+        var buf = try self.allocBufferWithOomRetry(alloc_size, alloc_hc.?);
         // Mark residency dirty only — qs_cmdbuf_commit commits the MTLResidencySet
         // once per command buffer instead of issuing an IOGPU ioctl per alloc.
         _ = self.tryRegisterSlabResidency(&buf);

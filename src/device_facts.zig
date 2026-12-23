@@ -182,7 +182,12 @@ pub const MemoryLedger = struct {
 
     inline fn effectiveAllocLimitLocked(self: *const MemoryLedger) u64 {
         var lim = self.alloc_ceiling;
-        if (self.configured_alloc_limit) |cl| lim = @min(lim, cl);
+        // Match MLX v0.33.0 `MetalAllocator::set_memory_limit(0)`: 0 triggers aggressive cache
+        // reclamation rather than hard-refusing every allocation, while remaining bounded by
+        // hardware `alloc_ceiling` and any `external_budget`.
+        if (self.configured_alloc_limit) |cl| {
+            if (cl > 0) lim = @min(lim, cl);
+        }
         if (self.external_budget) |eb| lim = @min(lim, eb);
         return lim;
     }

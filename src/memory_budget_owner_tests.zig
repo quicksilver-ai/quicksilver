@@ -1919,4 +1919,123 @@ test "#1028: Stock-compatible clamping in setAllocLimitReturningPrevious and set
     // Attempting to widen external budget above hardware alloc_ceiling (480 GiB) clamps to 480 GiB.
     try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setExternalBudget(600 * gib));
     try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setExternalBudget(0));
+
+    // 4. MLX v0.33.0 `set_memory_limit(0)` parity: stores 0 (next call returns 0), does NOT
+    //    hard-refuse allocations (stays bounded by min(alloc_ceiling, external_budget)).
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setAllocLimitReturningPrevious(0));
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.effectiveAllocLimitBytes());
+    var l0 = try f.ledger.lease(16384, .device);
+    l0.release();
+    try std.testing.expectEqual(@as(u64, 0), f.ledger.setAllocLimitReturningPrevious(64 * gib));
+    try std.testing.expectEqual(@as(u64, 64 * gib), f.ledger.effectiveAllocLimitBytes());
+}
+
+test "#1028 (review #1 & #3): WrapCache host-OOM leaks 0 lease bytes; small SlabPool miss waits for in-flight GPU drop" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+    const SLAB: usize = 64 * 1024;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferAlloc = WeightsCloseSpy.bufAlloc;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+
+    // Part A (review #1): Failing host allocator in WrapCache must release `wrap_lease` (0 leaked bytes).
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 16 * PG, null, 4 * PG);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 16 * PG },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+        const hc = try qs.HoldContext.createForQueue(queue.raw, WeightsCloseSpy.resAdd, WeightsCloseSpy.resRem, WeightsCloseSpy.resCommit, &facts.ledger);
+        defer hc.destroy();
+
+        var fail_alloc = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(fail_alloc.allocator(), &vt, hc);
+        defer wraps.deinit();
+
+        const host_page = try alloc.alignedAlloc(u8, .fromByteUnits(PG), PG);
+        defer alloc.free(host_page);
+        @memset(host_page, 0);
+
+        try std.testing.expectError(Error.OutOfMemory, wraps.wrapExternal(dev, host_page.ptr, PG));
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    }
+
+    // Part B (review #3): Small miss (< 16 MiB) near ceiling waits once for in-flight GPU completion
+    // that drops a dead buffer, then succeeds instead of returning spurious OutOfMemory.
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 16 * SLAB, null, 2 * SLAB);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 16 * SLAB },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+        const hc = try qs.HoldContext.createForQueue(queue.raw, WeightsCloseSpy.resAdd, WeightsCloseSpy.resRem, WeightsCloseSpy.resCommit, &facts.ledger);
+        defer hc.destroy();
+
+        var pool = try qs.SlabPool.initWithHoldContext(alloc, dev, queue, hc);
+        defer pool.deinit();
+
+        // Fill ceiling (2 * SLAB): s_live (1 * SLAB) stays checked out; s_dead (1 * SLAB) is held
+        // only by an in-flight GPU completion handler and returned to the pool.
+        const s_live = try pool.acquireForGpu(SLAB);
+        const s_dead = try pool.acquireForGpu(SLAB);
+        const dead_hold = s_dead.buf.ownerHold().?;
+        try std.testing.expect(hc.beginHandler() != null);
+        dead_hold.retain();
+        pool.release(s_dead);
+
+        // Background thread completes the in-flight CB, dropping dead_hold and calling endHandler().
+        const Completer = struct {
+            hc: *qs.HoldContext,
+            h: *qs.lifecycle.hold.Hold,
+            fn run(self: @This()) void {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 15 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+                self.h.release();
+                self.hc.endHandler();
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Completer.run, .{Completer{ .hc = hc, .h = dead_hold }});
+
+        // Request a small 1.5*SLAB miss (64 KiB < 96 KiB < 16 MiB): cannot reuse 64 KiB bucket,
+        // hits OutOfMemory on first try, waits for in-flight completion to drop s_dead, and succeeds!
+        // Wait: ceiling is 2*SLAB and s_live holds 1*SLAB, so requesting 1*SLAB via acquireExactIdle
+        // (small miss bypassing buckets) fits cleanly once s_dead drops!
+        const s_next = try pool.acquireExactIdle(SLAB);
+        th.join();
+
+        try std.testing.expectEqual(@as(usize, SLAB), s_next.capacity);
+        try std.testing.expect(pool.backpressureWaitCount() >= 1);
+        pool.release(s_next);
+        pool.release(s_live);
+        pool.clearCache();
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    }
 }
