@@ -55,8 +55,6 @@ fn countKernelDecls(src: []const u8) usize {
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "kernel void ") and !std.mem.startsWith(u8, line, "kernel void NAME(")) {
             count += 1;
-        } else if (std.mem.startsWith(u8, line, "QS_LN(")) {
-            count += 1;
         }
     }
     return count;
@@ -64,9 +62,7 @@ fn countKernelDecls(src: []const u8) usize {
 
 fn hasKernelDecl(src: []const u8, entry: []const u8, sig_buf: *[128]u8) !bool {
     const direct = try std.fmt.bufPrint(sig_buf, "kernel void {s}(", .{entry});
-    if (std.mem.indexOf(u8, src, direct) != null) return true;
-    const macro_inst = try std.fmt.bufPrint(sig_buf, "QS_LN({s},", .{entry});
-    return std.mem.indexOf(u8, src, macro_inst) != null;
+    return std.mem.indexOf(u8, src, direct) != null;
 }
 
 test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and dead-kernel absence" {
@@ -113,7 +109,16 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190).
-    try std.testing.expectEqual(@as(usize, 117), total_entries);
+    try std.testing.expectEqual(@as(usize, 108), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_ln_f16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_ln_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_argmax_axis_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_argmax_axis_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_argmax_axis_i32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_dequantize_affine_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_dequantize_affine_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_dequantize_affine_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_rope_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_rope_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_unary_f16") == null);
