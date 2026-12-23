@@ -4111,3 +4111,74 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
         try case.finish();
     }
 }
+
+test "gpu: #1445 cross-dtype mlx_full and mlx_pad convert scalars in Stock GPU copy kernel" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1445_0001 });
+    defer case.deinit();
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. Cross-dtype scalar plan selects Stock's GPU scalar copy kernel (`s_copyfloat32bfloat16`).
+    const plan_5 = try m.stock_copy.planCopy(.float32, .bfloat16, &.{5}, &.{}, &.{}, 1, 5, .Scalar, false);
+    try std.testing.expectEqualStrings("s_copyfloat32bfloat16", plan_5.fnNameZ());
+
+    // 2. float32 -> bfloat16 mlx_full (scalar 0-d, len=5, len=16) and mlx_pad constant mode must
+    //    produce the exact same bit pattern as GPU mlx_astype for qNaN, -0.0, +0.0, and 1.5.
+    const f32_bits = [_]u32{ 0x3fc0_0000, 0x8000_0000, 0x0000_0000, 0x7fc0_0000 };
+    for (f32_bits, 0..) |bits, idx| {
+        const fval: f32 = @bitCast(bits);
+        var val_name_buf: [24]u8 = undefined;
+        const val_name = std.fmt.bufPrint(&val_name_buf, "f32_edge_{d}", .{idx}) catch unreachable;
+        const val_arr = try mlxLiteral(&case, val_name, f32, .float32, &.{}, &.{fval}, .packed_no_contract);
+
+        var ref_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ref_bf16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ref_bf16, val_arr, .bfloat16, s));
+        const want = (try elemSlice2EvalAndRead(u16, ref_bf16, 1))[0];
+
+        // 0-d eager scalar fill
+        var out0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&out0, null, 0, val_arr, .bfloat16, s));
+        try std.testing.expectEqual(want, (try elemSlice2EvalAndRead(u16, out0, 1))[0]);
+
+        // 1-d lazy fills (len=5 and len=16, matching bf16_edge.fill.{scalar,vec8}.qnan)
+        // plus `mlx_copy` of an unmaterialized cross-dtype lazy fill (`copyBoxContiguous` fast path).
+        for ([_]c_int{ 5, 16 }) |n| {
+            const sh = [_]c_int{n};
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&out, &sh, 1, val_arr, .bfloat16, s));
+            var copied = m.mlx_array_new();
+            defer _ = m.mlx_array_free(copied);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&copied, out, s));
+            const cgot = try elemSlice2EvalAndRead(u16, copied, @intCast(n));
+            for (cgot) |v| try std.testing.expectEqual(want, v);
+            const got = try elemSlice2EvalAndRead(u16, out, @intCast(n));
+            for (got) |v| try std.testing.expectEqual(want, v);
+        }
+
+        // Constant-mode mlx_pad with cross-dtype float32 scalar into bfloat16 tensor
+        var base_name_buf: [24]u8 = undefined;
+        const base_name = std.fmt.bufPrint(&base_name_buf, "bf16_base_{d}", .{idx}) catch unreachable;
+        const base_in = [_]u16{ 0x3f80, 0x4000 };
+        const base_arr = try mlxLiteral(&case, base_name, u16, .bfloat16, &.{2}, &base_in, .packed_no_contract);
+        var padded = m.mlx_array_new();
+        defer _ = m.mlx_array_free(padded);
+        const axes = [_]c_int{0};
+        const lo = [_]c_int{1};
+        const hi = [_]c_int{2};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&padded, base_arr, &axes, 1, &lo, 1, &hi, 1, val_arr, "constant", s));
+        const pgot = try elemSlice2EvalAndRead(u16, padded, 5);
+        try std.testing.expectEqual(want, pgot[0]);
+        try std.testing.expectEqual(base_in[0], pgot[1]);
+        try std.testing.expectEqual(base_in[1], pgot[2]);
+        try std.testing.expectEqual(want, pgot[3]);
+        try std.testing.expectEqual(want, pgot[4]);
+    }
+    try case.finish();
+}

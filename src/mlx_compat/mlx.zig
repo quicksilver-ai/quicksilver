@@ -2858,7 +2858,7 @@ const LazyQuantGroup = struct {
 const LazyInitSpec = struct {
     in_progress: bool = false,
     op: union(enum) {
-        fill: struct { bits: u64 },
+        fill: struct { src_dt: ext.DType, bits: u64 },
         arange: struct { scalars: [2]u64 },
         uniform: struct { key: LazyKey, low: LazyUniformBound, high: LazyUniformBound },
         normal: struct {
@@ -3547,7 +3547,12 @@ pub const ArrayBox = struct {
 
     /// Returns the constant fill bit pattern if this box (or its root) is an unmaterialized
     /// `.lazy_init` `.fill` array, without forcing materialization.
-    fn lazyFillBits(self: *const ArrayBox) ?u64 {
+    const LazyFillScalar = struct {
+        src_dt: ext.DType,
+        bits: u64,
+    };
+
+    fn lazyFillScalar(self: *const ArrayBox) ?LazyFillScalar {
         if (self.mat_state.load(.acquire) == 0) return null;
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
@@ -3558,7 +3563,7 @@ pub const ArrayBox = struct {
         if (cur._tensor_raw.dtype != self._tensor_raw.dtype or cur.logical_dtype != self.logical_dtype) return null;
         return switch (cur.storage) {
             .lazy_init => |spec| switch (spec.op) {
-                .fill => |f| f.bits,
+                .fill => |f| .{ .src_dt = f.src_dt, .bits = f.bits },
                 else => null,
             },
             else => null,
@@ -4375,7 +4380,7 @@ fn makeLazyInitBox(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Er
 
 fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Error!*ArrayBox {
     return switch (spec.op) {
-        .fill => |f| allocFillBoxConstant(dims, dt, 0.0, f.bits),
+        .fill => |f| allocFillBoxScalar(dims, f.src_dt, dt, f.bits),
         .arange => |a| materializeArange(dims, dt, a.scalars),
         .uniform => |u| materializeRandomUniform(dims, dt, u.key, u.low, u.high),
         .normal => |n| materializeRandomNormal(dims, dt, n.key, n.loc, n.scale),
@@ -9638,8 +9643,8 @@ fn copyBoxContiguous(src: *ArrayBox) ext.Error!*ArrayBox {
     if (total == 0) return allocOutputBox(src.meta().shapeSlice(), src.meta().dtype);
     // Avoid materializing a lazy constant fill (`mx.zeros`/`mx.full`) just to copy it into a
     // second buffer (e.g. non-donated `mlx_slice_update` on a freshly allocated KV cache bank).
-    if (src.lazyFillBits()) |fill_bits| {
-        return allocFillBoxConstant(src.meta().shapeSlice(), src.meta().dtype, 0.0, fill_bits);
+    if (src.lazyFillScalar()) |fill| {
+        return allocFillBoxScalar(src.meta().shapeSlice(), fill.src_dt, src.meta().dtype, fill.bits);
     }
 
     const Runner = struct {
@@ -11762,28 +11767,36 @@ fn fillBitsFromF64(dt: ext.DType, val_f64: f64) u64 {
     };
 }
 
-fn makeLazyFillBox(dims: []const i32, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
+fn makeLazyFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     _ = std.math.cast(u32, tmp_t.elemCount()) orelse return ext.Error.InvalidShape;
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(spec);
-    spec.* = .{ .op = .{ .fill = .{ .bits = bits } } };
+    spec.* = .{ .op = .{ .fill = .{ .src_dt = src_dt, .bits = bits } } };
     return makeLazyInitBox(dims, dt, spec);
 }
 
-fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
+fn makeLazyFillBox(dims: []const i32, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
+    return makeLazyFillBoxScalar(dims, dt, dt, bits);
+}
+
+fn allocFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, src_bits: u64) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     const total = tmp_t.elemCount();
     if (total == 0) return allocOutputBox(dims, dt);
-    const bits: u64 = raw_bits_opt orelse fillBitsFromF64(dt, val_f64);
-    const plan = try stock_copy.planCopy(dt, dt, dims, &.{}, &.{}, 1, total, .Scalar, false);
+    const plan = try stock_copy.planCopy(src_dt, dt, dims, &.{}, &.{}, 1, total, .Scalar, false);
 
     const RunnerFill = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, b: u64, pl: stock_copy.CopyPlan) ext.Error!void {
             return stock_copy.encodeFillScalar(ctx, enc, b, outs[0].outputTensor(), &pl);
         }
     };
-    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt }, RunnerFill.run, .{ bits, plan });
+    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt }, RunnerFill.run, .{ src_bits, plan });
+}
+
+fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
+    const bits: u64 = raw_bits_opt orelse fillBitsFromF64(dt, val_f64);
+    return allocFillBoxScalar(dims, dt, dt, bits);
 }
 
 /// Allocate an uninitialized pooled array with zero GPU fill dispatch.
@@ -12670,11 +12683,16 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb.raw(), sess)) else false) and
         (vb.isLazy() or vb.hostPtrAfterEnsure() != null));
     if (can_cpu_scalar) {
-        const bits = readScalarBitsAsDType(vb, dt) catch return -1;
+        // Match Stock MLX (#1445): on GPU streams, convert non-f64 cross-dtype scalar fills inside
+        // Stock's GPU copy kernel (`s_copy`/`sn_copy`/`s2_copy`) instead of on the CPU so GPU-family
+        // conversion semantics (e.g. float32 NaN -> bfloat16) agree on every host Mac.
+        const use_gpu_cast = (!isCpuStream(s) and vb.meta().dtype != .float64);
+        const src_dt: ext.DType = if (use_gpu_cast) (toQsDType(vb.meta().dtype) catch return -1) else dt;
+        const bits = readScalarBitsAsDType(vb, src_dt) catch return -1;
         const out = (if (tls_session == null and shape_num > 0)
-            makeLazyFillBox(dims[0..shape_num], dt, bits)
+            makeLazyFillBoxScalar(dims[0..shape_num], src_dt, dt, bits)
         else
-            allocFillBoxConstant(dims[0..shape_num], dt, 0.0, bits)) catch return -1;
+            allocFillBoxScalar(dims[0..shape_num], src_dt, dt, bits)) catch return -1;
         assignResult(res, out);
         return 0;
     }
@@ -12784,7 +12802,7 @@ pub fn mlx_pad(
     high_pad_num: usize,
     pad_value: mlx_array,
     mode: ?[*:0]const u8,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     const src = deviceBoxFromArr("pad", a) orelse return -1;
     if (src.storage == .empty) return -1;
@@ -12813,11 +12831,14 @@ pub fn mlx_pad(
         }
     }
 
+    var pad_src_dt: ext.DType = src.meta().dtype;
     var pad_bits: u64 = 0;
     if (logicalBoxFromArr("mlx_pad_scalar", pad_value)) |pvb| {
         if (!pvb.isEmpty()) {
             if (pvb.meta().elemCount() == 1 and (pvb.isLazy() or pvb.hostPtrAfterEnsure() != null)) {
-                pad_bits = readScalarBitsAsDType(pvb, src.meta().dtype) catch return -1;
+                const use_gpu_cast = (mode_id == 0 and !isCpuStream(s) and pvb.meta().dtype != .float64);
+                pad_src_dt = if (use_gpu_cast) (toQsDType(pvb.meta().dtype) catch return -1) else src.meta().dtype;
+                pad_bits = readScalarBitsAsDType(pvb, pad_src_dt) catch return -1;
             } else {
                 const pvb_dev = pvb.asDevice("pad") orelse return -1;
                 const pv_cast = castBox(pvb_dev, src.meta().dtype) catch return -1;
@@ -12841,7 +12862,7 @@ pub fn mlx_pad(
     // Stock MLX pad_gpu (`slicing.cpp:19-40`): constant mode uses fill_gpu + copy_gpu_inplace(GeneralGeneral).
     if (mode_id == 0) {
         const dt = src.meta().dtype;
-        const fill_plan = stock_copy.planCopy(dt, dt, out_dims[0..nd], &.{}, &.{}, 1, total_u64, .Scalar, false) catch return -1;
+        const fill_plan = stock_copy.planCopy(pad_src_dt, dt, out_dims[0..nd], &.{}, &.{}, 1, total_u64, .Scalar, false) catch return -1;
         const src_elems = src.meta().elemCount();
         var low_off_elems: usize = 0;
         for (0..nd) |d| {

@@ -15,12 +15,14 @@ changes bytes.
   parity.py --check                          check the table and the test map in memory (no GPU)
   parity.py --print                          print the per-symbol test map TSV to stdout
 """
+import ctypes
 import hashlib
 import io
 import itertools
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -758,6 +760,47 @@ def run(binary, provider, env):
     return parse(provider, out, stderr)
 
 
+def host_hw_info():
+    """Return (cpu_brand, gpu_family, gpu_arch) for parity logs without hostnames."""
+    cpu_brand = platform.processor() or 'unknown'
+    gpu_family = 'unknown'
+    gpu_arch = 'unknown'
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
+            if out:
+                cpu_brand = out
+        except Exception:
+            pass
+        try:
+            objc = ctypes.cdll.LoadLibrary('/usr/lib/libobjc.A.dylib')
+            metal = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/Metal.framework/Metal')
+            metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+            objc.sel_registerName.argtypes = [ctypes.c_char_p]
+            objc.sel_registerName.restype = ctypes.c_void_p
+            msg_id = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+            msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+            msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(('objc_msgSend', objc))
+            dev = metal.MTLCreateSystemDefaultDevice()
+            if dev:
+                sel_utf8 = objc.sel_registerName(b'UTF8String')
+                sel_name = objc.sel_registerName(b'name')
+                sel_arch = objc.sel_registerName(b'architecture')
+                sel_supports = objc.sel_registerName(b'supportsFamily:')
+                arch_obj = msg_id(dev, sel_arch)
+                if arch_obj:
+                    raw_arch = msg_cstr(msg_id(arch_obj, sel_name), sel_utf8)
+                    if raw_arch:
+                        gpu_arch = raw_arch.decode('utf-8', errors='replace')
+                for n in range(12, 0, -1):
+                    if msg_bool(dev, sel_supports, 1000 + n):
+                        gpu_family = f'Apple{n}'
+                        break
+        except Exception:
+            pass
+    return cpu_brand, gpu_family, gpu_arch
+
+
 def first_diff(meta, ref, got):
     """The first differing element: its flat index and both bit patterns (little-endian bytes as
     one hex word), so a reader can decode the two values."""
@@ -850,6 +893,11 @@ def selftest():
         if message not in result or not message and result:
             sys.exit(f'selftest {name}: expected {message!r}, got {result!r}')
         print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
+
+    hw = host_hw_info()
+    if len(hw) != 3 or not all(isinstance(x, str) and x for x in hw):
+        sys.exit(f'selftest host_hw_info: invalid result {hw!r}')
+    print(f'selftest host_hw_info: pass ({hw[0]}, {hw[1]}, {hw[2]})')
 
     # Parser guards for load_host_dependent(): kind=gpu_test stays validated; kind=parity is refused.
     if not load_host_dependent():
@@ -1037,6 +1085,8 @@ if __name__ == '__main__':
         if not (stock/'oracle.txt').is_file():
             sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
         print((stock/'oracle.txt').read_text(), end='')
+        cpu_brand, gpu_family, gpu_arch = host_hw_info()
+        print(f'Host hardware: cpu={cpu_brand}, gpu_family={gpu_family}, gpu_arch={gpu_arch}')
         # The providers run with no tuning variables, so a local run tests what CI tests.
         tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
         print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
