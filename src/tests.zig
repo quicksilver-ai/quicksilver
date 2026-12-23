@@ -16287,3 +16287,29 @@ test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");
 }
+
+test "random keys: one sequence per thread, seeding one leaves the others alone" {
+    const RandomSequence = qs.mlx.RandomSequence;
+    const T = struct {
+        fn run(out: *[2][2]u32) void {
+            out[0] = RandomSequence.next(); // unseeded: time + count
+            RandomSequence.key = 7;
+            out[1] = RandomSequence.next();
+        }
+    };
+    const saved = RandomSequence.key;
+    defer RandomSequence.key = saved;
+    RandomSequence.key = 7;
+    const first = RandomSequence.next();
+    const expect_second = RandomSequence.next();
+    RandomSequence.key = 7;
+    _ = RandomSequence.next();
+    var a: [2][2]u32 = undefined;
+    var b: [2][2]u32 = undefined;
+    (try std.Thread.spawn(.{}, T.run, .{&a})).join();
+    (try std.Thread.spawn(.{}, T.run, .{&b})).join();
+    try std.testing.expect(!std.meta.eql(a[0], b[0]));
+    try std.testing.expectEqual(first, a[1]);
+    try std.testing.expectEqual(first, b[1]);
+    try std.testing.expectEqual(expect_second, RandomSequence.next());
+}

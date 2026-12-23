@@ -2619,7 +2619,29 @@ var g_cpu_device_token: u8 = 2;
 var g_default_dev_type: mlx_device_type = .gpu;
 var g_active_bytes: std.atomic.Value(usize) = .init(0);
 var g_peak_bytes: std.atomic.Value(usize) = .init(0);
-var g_rng_seed: std.atomic.Value(u64) = .init(0);
+/// MLX's `KeySequence::default_()` (mlx/random.cpp:16): one key sequence per thread. A thread that never calls
+/// `mlx_random_seed` starts at the process's first-use time in ms plus a per-thread count.
+pub const RandomSequence = struct {
+    pub threadlocal var key: ?u64 = null;
+    var time_seed: std.atomic.Value(u64) = .init(0);
+    var count: std.atomic.Value(u64) = .init(0);
+
+    fn defaultSeed() u64 {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.REALTIME, &ts);
+        const now = @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+        const base = time_seed.cmpxchgStrong(0, now, .monotonic, .monotonic) orelse now;
+        return base +% count.fetchAdd(1, .monotonic);
+    }
+
+    /// `KeySequence::next`: split the key, keep the first half, return the second.
+    pub fn next() [2]u32 {
+        const current = key orelse defaultSeed();
+        const keys = splitRandomKey(.{ @truncate(current >> 32), @truncate(current) });
+        key = (@as(u64, keys[0]) << 32) | keys[1];
+        return .{ keys[2], keys[3] };
+    }
+};
 var g_lazy_mat_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_lazy_mat_cond: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
 
@@ -20910,17 +20932,11 @@ fn captureRandomKey(key: mlx_array) ext.Error!LazyKey {
             return .{ .box = kb };
         }
     }
-    var current = g_rng_seed.load(.monotonic);
-    const words = while (true) {
-        const keys = splitRandomKey(.{ @truncate(current >> 32), @truncate(current) });
-        const next = (@as(u64, keys[0]) << 32) | keys[1];
-        current = g_rng_seed.cmpxchgWeak(current, next, .monotonic, .monotonic) orelse break [_]u32{ keys[2], keys[3] };
-    };
-    return .{ .words = words };
+    return .{ .words = RandomSequence.next() };
 }
 
 pub fn mlx_random_seed(seed: u64) callconv(.c) c_int {
-    g_rng_seed.store(seed, .monotonic);
+    RandomSequence.key = seed;
     return 0;
 }
 
