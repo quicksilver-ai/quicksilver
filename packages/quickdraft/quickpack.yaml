@@ -1,6 +1,7 @@
 package:
   name: quickdraft
   version: 0.2.0
+  publish: false
   kind: lib
   license: Apache-2.0
   header: include/quickdraft.h

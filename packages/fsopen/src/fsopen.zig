@@ -1051,7 +1051,9 @@ fn replaceInParent(
     leaf: []const u8,
     chunks: []const []const u8,
     existing_mode: ?u32,
+    renamed_out: ?*bool,
 ) Error!void {
+    if (renamed_out) |out| out.* = false;
     const leaf_z = try allocator.dupeSentinel(u8, leaf, 0);
     defer allocator.free(leaf_z);
     const leaf_prefix = tempLeafPrefix(leaf);
@@ -1125,6 +1127,7 @@ fn replaceInParent(
     const rrc = c_sys.renameat(parent_fd, tmp_name_z.ptr, parent_fd, leaf_z.ptr);
     if (rrc != 0) return mapErrno(std.posix.errno(rrc));
     renamed = true;
+    if (renamed_out) |out| out.* = true;
     _ = try syncFd(parent_fd);
 }
 
@@ -1142,7 +1145,22 @@ pub fn replaceFile(
     policy: Policy,
 ) Error!void {
     const chunks = [_][]const u8{bytes};
-    return replaceFileChunks(allocator, anchor_fd, path, &chunks, policy);
+    return replaceFileChunksTracked(allocator, anchor_fd, path, &chunks, policy, null);
+}
+
+/// Same as `replaceFile`, and sets `renamed_out.* = true` immediately after `renameat` commits
+/// the replacement and before the trailing parent-directory `syncFd` (#1402).
+pub fn replaceFileTracked(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    bytes: []const u8,
+    policy: Policy,
+    renamed_out: *bool,
+) Error!void {
+    renamed_out.* = false;
+    const chunks = [_][]const u8{bytes};
+    return replaceFileChunksTracked(allocator, anchor_fd, path, &chunks, policy, renamed_out);
 }
 
 /// Atomically writes or replaces a file from an ordered list of byte slices (avoiding large
@@ -1155,6 +1173,18 @@ pub fn replaceFileChunks(
     chunks: []const []const u8,
     policy: Policy,
 ) Error!void {
+    return replaceFileChunksTracked(allocator, anchor_fd, path, chunks, policy, null);
+}
+
+fn replaceFileChunksTracked(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    chunks: []const []const u8,
+    policy: Policy,
+    renamed_out: ?*bool,
+) Error!void {
+    if (renamed_out) |out| out.* = false;
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
     const follow = allowsFollowDirs(policy.source);
     if (!follow) {
@@ -1229,12 +1259,12 @@ pub fn replaceFileChunks(
                 Error.NotFound => {},
                 else => return err,
             }
-            return replaceInParent(allocator, tparent_fd, tparts.leaf, chunks, tmode);
+            return replaceInParent(allocator, tparent_fd, tparts.leaf, chunks, tmode, renamed_out);
         }
         if (st.kind != .file) return Error.NotRegular;
-        return replaceInParent(allocator, parent_fd, parts.leaf, chunks, st.mode);
+        return replaceInParent(allocator, parent_fd, parts.leaf, chunks, st.mode, renamed_out);
     } else |err| switch (err) {
-        Error.NotFound => return replaceInParent(allocator, parent_fd, parts.leaf, chunks, null),
+        Error.NotFound => return replaceInParent(allocator, parent_fd, parts.leaf, chunks, null, renamed_out),
         else => return err,
     }
 }

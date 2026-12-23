@@ -1003,6 +1003,25 @@ def t16_enospc_patch_edit_manifest(root):
     print("PASS t16-enospc-patch-edit-manifest", flush=True)
 
 
+def t17_patch_edit_post_rename_sync_preserves_overlay(root):
+    # #1402: if `qpk patch edit` fails AFTER `quickpack.yaml` was renamed (post-rename
+    # parent fsync failure), the newly created overlay file MUST NOT be deleted because
+    # `quickpack.yaml` on disk already points to it.
+    seed(root, "t17-patch-edit-post-rename")
+    overlay = Path("patches/fixture/data")
+    require(not overlay.exists(), "overlay should not exist before fresh patch edit")
+
+    run(("patch", "edit", "fixture", "data"), "fail:manifest-post-rename-sync")
+    require("patches/fixture/data" in manifest_file.read_text(),
+            "post-rename fault should occur after quickpack.yaml was renamed")
+    require(overlay.exists(),
+            "#1402: post-rename manifest sync failure deleted newly created patch file already referenced by quickpack.yaml")
+    # Because both quickpack.yaml and the overlay file are intact, a subsequent install succeeds.
+    run(("install", "--no-build", "fixture"))
+    run(("verify",))
+    print("PASS t17-patch-edit-post-rename-sync", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -1025,6 +1044,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t7_publication_class(root)
         t15_enospc_gc_and_clean(root)
         t16_enospc_patch_edit_manifest(root)
+        t17_patch_edit_post_rename_sync_preserves_overlay(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

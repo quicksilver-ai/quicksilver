@@ -1470,12 +1470,18 @@ pub const Generation = struct {
     /// Permitted only after a committed publish, or directly when no publish
     /// was attempted (`add --no-install`, `patch`, `remove` of an unlocked dep).
     pub fn writeManifest(self: *const Generation, bytes: []const u8) !void {
+        var renamed = false;
+        return self.writeManifestTracked(bytes, &renamed);
+    }
+
+    pub fn writeManifestTracked(self: *const Generation, bytes: []const u8, renamed_out: *bool) !void {
+        renamed_out.* = false;
         if (self.publish_state == .failed) return error.PublishNotCommitted;
         const mpath = self.cfg.manifest_target orelse return error.InvalidArgs;
-        try fsopen.replaceFile(self.allocator, self.cfg.anchor_fd, mpath, bytes, .{
+        try fsopen.replaceFileTracked(self.allocator, self.cfg.anchor_fd, mpath, bytes, .{
             .source = .project,
             .max_bytes = 4 * 1024 * 1024,
-        });
+        }, renamed_out);
     }
 
     /// Single owner of `<live_rel>/runtime` pin updates.
@@ -1715,5 +1721,56 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
             }
         }
     }.runAll, .{ io, root_dir.fd, hist_dir.fd, root });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Generation.writeManifestTracked" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root_rel);
+    var root_dir = try fsopen.openDir(gpa, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    const Helpers = struct {
+        fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+    };
+    const cfg: JournalConfig = .{
+        .anchor_fd = root_dir.fd,
+        .anchor_path = root_rel,
+        .live_rel = ".quickpack",
+        .history_rel = ".qpk-history",
+        .marker_name = ".marker",
+        .external_target = "quickpack.lock",
+        .manifest_target = "quickpack.yaml",
+        .verify_fn = Helpers.verify,
+    };
+
+    var gen = try Generation.open(gpa, io, cfg);
+    defer gen.deinit();
+
+    var renamed = false;
+    try gen.writeManifestTracked("package:\n  name: demo\n  version: 0.1.0\n", &renamed);
+    try std.testing.expect(renamed);
+
+    gen.publish_state = .failed;
+    try std.testing.expectError(
+        error.PublishNotCommitted,
+        gen.writeManifestTracked("package:\n  name: demo\n  version: 0.2.0\n", &renamed),
+    );
+    try std.testing.expect(!renamed);
+
+    const runs = try qsgate.run(struct {
+        fn runWrite(a: Allocator, io_h: std.Io, jcfg: JournalConfig) !void {
+            var g = try Generation.open(a, io_h, jcfg);
+            defer g.deinit();
+            var did_rename = false;
+            try g.writeManifestTracked("package:\n  name: demo\n  version: 0.3.0\n", &did_rename);
+        }
+    }.runWrite, .{ io, cfg });
     try std.testing.expect(runs >= 2);
 }

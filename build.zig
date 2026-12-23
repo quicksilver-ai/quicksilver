@@ -463,6 +463,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_rms_norm.metal",
         "packages/groups/ops/kernels/qs_mlx_layer_norm.metal",
         "packages/groups/ops/kernels/qs_mlx_softmax.metal",
+        "packages/groups/ops/kernels/qs_mlx_sdpa_vector_f16.metal",
+        "packages/groups/ops/kernels/qs_mlx_sdpa_vector_f32.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_f16.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_f32.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_nax_f16.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_nax_f32.metal",
+        "packages/groups/ops/kernels/qs_mlx_conv.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_conv.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_conv_general.metal",
     }) |wrapper| {
         flatten_ops_steel.addFileArg(b.path(wrapper));
     }
@@ -482,6 +491,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/elem/kernels/qs_mlx_binary_float.metal",
         "packages/groups/elem/kernels/qs_mlx_binary_int.metal",
         "packages/groups/elem/kernels/qs_mlx_binary_cmp.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_sum_prod.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_minmax.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_bool.metal",
     }) |wrapper| {
         flatten_elem_mlx.addFileArg(b.path(wrapper));
     }
@@ -508,7 +520,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
     });
-
     const math_mode_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/backend/math_mode.zig"),
         .target = opts.target,
