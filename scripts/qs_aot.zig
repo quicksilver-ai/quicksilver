@@ -2435,9 +2435,9 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
 test "qs_aot: stableUnitStem and stableLibFilename are index-independent and unique across all metal_units" {
     const allocator = std.testing.allocator;
 
-    const s_static = try stableUnitStem(allocator, .kg_ops_steel_attention_nax_bf16, "qs_mlx_steel_attention_nax_bf16.metal");
+    const s_static = try stableUnitStem(allocator, .kg_ops_mlx_steel_attention_nax, "qs_mlx_steel_attention_nax.metal");
     defer allocator.free(s_static);
-    try std.testing.expectEqualStrings("kg_ops_steel_attention_nax_bf16", s_static);
+    try std.testing.expectEqualStrings("kg_ops_mlx_steel_attention_nax", s_static);
 
     const s_dyn = try stableUnitStem(allocator, null, "fusion/foo.bar.metal");
     defer allocator.free(s_dyn);

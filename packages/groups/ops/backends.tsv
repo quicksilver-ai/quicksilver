@@ -24,8 +24,6 @@ kernels/qs_mlx_steel_gemm_thin_f16_nax.metal	metal	mlx_safe
 kernels/qs_mlx_gemv_f16.metal	metal	mlx_safe
 kernels/qs_mlx_dot.metal	metal	mlx_safe
 kernels/qs_mlx_rope.metal	metal	mlx_safe
-kernels/qs_mlx_sdpa_vector_bf16.metal	metal	mlx_safe
-kernels/qs_mlx_steel_attention_nax_bf16.metal	metal	mlx_safe
 kernels/qs_mlx_dequantize.metal	metal	mlx_safe
 kernels/qs_mlx_fp_dequantize.metal	metal	mlx_safe
 kernels/qs_mlx_quantize.metal	metal	mlx_safe
@@ -85,12 +83,6 @@ kernels/qs_mlx_all_steel_gemm_thin_nax.metal	metal	mlx_stock
 kernels/qs_mlx_all_unary.metal	metal	mlx_stock
 kernels/qs_mlx_all_fence.metal	metal	mlx_stock
 kernels/qs_mlx_hadamard.metal	metal	mlx_stock
-kernels/qs_mlx_sdpa_vector_f16.metal	metal	mlx_safe
-kernels/qs_mlx_sdpa_vector_f32.metal	metal	mlx_safe
-kernels/qs_mlx_steel_attn_f16.metal	metal	mlx_safe
-kernels/qs_mlx_steel_attn_f32.metal	metal	mlx_safe
-kernels/qs_mlx_steel_attn_nax_f16.metal	metal	mlx_safe
-kernels/qs_mlx_steel_attn_nax_f32.metal	metal	mlx_safe
 kernels/qs_mlx_indexing_gather_front.metal	metal	mlx_stock
 kernels/qs_mlx_indexing_gather_axis.metal	metal	mlx_stock
 kernels/qs_mlx_indexing_gather.metal	metal	mlx_stock

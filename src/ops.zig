@@ -10,6 +10,7 @@ const encoder = @import("encoder.zig");
 const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
 const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
 const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
+const mlx_sdpa_stock = @import("mlx_sdpa_stock.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
@@ -374,8 +375,8 @@ fn getStockSdpaVectorBf16Pso(
     caller: MathCaller,
     fc: *const device.FnConstants,
 ) Error!Pipeline {
-    const mm = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.kg_ops_sdpa_vector_bf16));
-    return cache.getOrCompileStaticFc(dev, .msl, metal_units.get(.kg_ops_sdpa_vector_bf16).source, fn_name_z, mm, fc);
+    const mm = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.kg_ops_mlx_scaled_dot_product_attention));
+    return cache.getOrCompileStaticFc(dev, .msl, metal_units.get(.kg_ops_mlx_scaled_dot_product_attention).source, fn_name_z, mm, fc);
 }
 
 const STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS = [_][:0]const u8{
@@ -6562,10 +6563,12 @@ pub const SdpaMlxBf16Kernel = union(enum) {
     unfused,
     blocked_d512,
     split_nax: mlx_nax_sdpa.SplitNaxBlocks,
+    split_steel: mlx_sdpa_stock.SplitSteelParams,
     two_pass: u32,
     vector,
     full_nax,
     full_nax_stock,
+    full_steel: mlx_sdpa_stock.FullSteelParams,
     generic,
 };
 
@@ -6973,33 +6976,45 @@ pub fn sdpaMlxMapWithOpts(
     else
         .unfused;
     const vec_extra_ok = if (has_extra) (supportsStockSdpaVectorBf16(D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
+    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256) .unfused else if (has_extra) null else .generic;
 
     return switch (choice) {
         .unfused => .{ .available = .unfused },
         .split_nax => if (mlx_nax_sdpa.supportsSplitNax(D))
             .{ .available = .{ .split_nax = mlx_nax_sdpa.splitNaxBlocksForInfo(info, B, HQ, HKV, SQ, SK) } }
         else
-            recordUnavailableSdpaChoice(.split_nax, split_fallback),
-        .split_metal => recordUnavailableSdpaChoice(.split_metal, split_fallback),
+            recordUnavailableSdpaChoice(.split_nax, if (D > 256) .unfused else split_fallback),
+        .split_metal => if (mlx_sdpa_stock.planSplitSteel(info, shape)) |sp|
+            .{ .available = .{ .split_steel = sp } }
+        else
+            recordUnavailableSdpaChoice(.split_metal, if (D > 256) .unfused else split_fallback),
         .vector_2pass => if (vec_extra_ok)
             .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) } }
         else
-            recordUnavailableSdpaChoice(.vector_2pass, if (has_extra) null else .unfused),
+            recordUnavailableSdpaChoice(.vector_2pass, if (D > 256) .unfused else if (has_extra) null else .unfused),
         .vector => if (vec_extra_ok)
             .{ .available = .vector }
         else
-            recordUnavailableSdpaChoice(.vector, if (has_extra) null else .unfused),
+            recordUnavailableSdpaChoice(.vector, if (D > 256) .unfused else if (has_extra) null else .unfused),
         .full_nax => blk_fn: {
             if (is_causal and !has_mask_arr and SQ > SK) {
-                break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_extra) null else .generic);
+                break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);
             }
             if (mlx_nax_sdpa.supportsFullNaxMlx(D)) {
                 break :blk_fn .{ .available = .full_nax_stock };
             }
-            break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_extra) null else .generic);
+            break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);
         },
-        .full_nax_pad96 => recordUnavailableSdpaChoice(.full_nax_pad96, if (has_extra) null else .generic),
-        .full_steel => recordUnavailableSdpaChoice(.full_steel, if (has_extra) null else .generic),
+        .full_nax_pad96 => recordUnavailableSdpaChoice(.full_nax_pad96, wide_fallback),
+        .full_steel => blk_fs: {
+            if (is_causal and !has_mask_arr and SQ > SK) {
+                break :blk_fs recordUnavailableSdpaChoice(.full_steel, wide_fallback);
+            }
+            if (mlx_sdpa_stock.planFullSteel(info, .bfloat16, D)) |cfg| {
+                break :blk_fs .{ .available = .{ .full_steel = cfg } };
+            }
+            break :blk_fs recordUnavailableSdpaChoice(.full_steel, wide_fallback);
+        },
         .full_blocked_d512 => .{ .available = .blocked_d512 },
     };
 }
@@ -7137,23 +7152,30 @@ pub fn sdpaMlxBf16Scratch(kernel: SdpaMlxBf16Kernel, B: u32, HQ: u32, SQ: u32, D
             const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ b, hq, sq, n, 0 }, .ndim = 4 };
             break :blk .{ .{ .dims = .{ b, hq, sq, n, d }, .ndim = 5 }, stats, stats };
         },
+        .split_steel => |sp| blk: {
+            const n = std.math.cast(i32, sp.blocks) orelse return Error.InvalidShape;
+            const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ b, hq, sq, n, 0 }, .ndim = 4 };
+            break :blk .{ .{ .dims = .{ b, hq, sq, n, d }, .ndim = 5 }, stats, stats };
+        },
         .two_pass => |blocks| blk: {
             const bh = std.math.mul(i32, b, hq) catch return Error.InvalidShape;
             const n = std.math.cast(i32, blocks) orelse return Error.InvalidShape;
             const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ bh, sq, n, 0, 0 }, .ndim = 3 };
             break :blk .{ .{ .dims = .{ bh, sq, n, d, 0 }, .ndim = 4, .dtype = .bfloat16 }, stats, stats };
         },
-        .vector, .full_nax, .full_nax_stock, .generic, .unfused, .blocked_d512 => null,
+        .vector, .full_nax, .full_nax_stock, .full_steel, .generic, .unfused, .blocked_d512 => null,
     };
 }
 
 pub const SdpaMlxBf16Route = enum(u8) {
     metal_split_nax = 0,
-    metal_two_pass = 1,
-    metal_vector = 2,
-    metal_full_nax = 3,
-    metal_full_nax_stock = 4,
-    metal_generic = 5,
+    metal_split_steel = 1,
+    metal_two_pass = 2,
+    metal_vector = 3,
+    metal_full_nax = 4,
+    metal_full_nax_stock = 5,
+    metal_full_steel = 6,
+    metal_generic = 7,
 };
 
 fn sdpaMlxBf16Route(dev: Device, kernel: SdpaMlxBf16Kernel) Error!SdpaMlxBf16Route {
@@ -7161,10 +7183,12 @@ fn sdpaMlxBf16Route(dev: Device, kernel: SdpaMlxBf16Kernel) Error!SdpaMlxBf16Rou
     return switch (kernel) {
         .unfused, .blocked_d512 => Error.UnsupportedOperation,
         .split_nax => .metal_split_nax,
+        .split_steel => .metal_split_steel,
         .two_pass => .metal_two_pass,
         .vector => .metal_vector,
         .full_nax => .metal_full_nax,
         .full_nax_stock => .metal_full_nax_stock,
+        .full_steel => .metal_full_steel,
         .generic => .metal_generic,
     };
 }
@@ -7204,10 +7228,12 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .dtype_as = null,
             .layout = .init(.{
                 .metal_split_nax = .inner_unit,
+                .metal_split_steel = .inner_unit,
                 .metal_two_pass = .row_contiguous,
                 .metal_vector = .row_contiguous,
                 .metal_full_nax = .inner_unit,
                 .metal_full_nax_stock = .inner_unit,
+                .metal_full_steel = .inner_unit,
                 .metal_generic = .row_contiguous,
             }),
             .extent = .exact,
@@ -7221,10 +7247,12 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .dtype_as = @intFromEnum(SdpaArg.q),
             .layout = .init(.{
                 .metal_split_nax = .inner_unit,
+                .metal_split_steel = .inner_unit,
                 .metal_two_pass = .inner_unit,
                 .metal_vector = .inner_unit,
                 .metal_full_nax = .inner_unit,
                 .metal_full_nax_stock = .inner_unit,
+                .metal_full_steel = .inner_unit,
                 .metal_generic = .inner_unit,
             }),
             .extent = .exact,
@@ -7238,10 +7266,12 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .dtype_as = @intFromEnum(SdpaArg.q),
             .layout = .init(.{
                 .metal_split_nax = .inner_unit,
+                .metal_split_steel = .inner_unit,
                 .metal_two_pass = .inner_unit,
                 .metal_vector = .inner_unit,
                 .metal_full_nax = .inner_unit,
                 .metal_full_nax_stock = .inner_unit,
+                .metal_full_steel = .inner_unit,
                 .metal_generic = .inner_unit,
             }),
             .extent = .exact,
@@ -7255,10 +7285,12 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .dtype_as = @intFromEnum(SdpaArg.q),
             .layout = .init(.{
                 .metal_split_nax = .inner_unit,
+                .metal_split_steel = .inner_unit,
                 .metal_two_pass = .row_contiguous,
                 .metal_vector = .row_contiguous,
                 .metal_full_nax = .inner_unit,
                 .metal_full_nax_stock = .inner_unit,
+                .metal_full_steel = .inner_unit,
                 .metal_generic = .row_contiguous,
             }),
             .extent = .exact,
@@ -7274,6 +7306,7 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             "qs_mlx_sdpa_split_reduce_bf16_d128",
             "qs_mlx_sdpa_split_reduce_bf16_d64",
         },
+        .metal_split_steel = &mlx_sdpa_stock.BF16_SPLIT_STEEL_ALL_KERNELS,
         .metal_two_pass = &(.{
             "qs_dense_sdpa_mlx_2pass_1_bf16",
             "qs_dense_sdpa_mlx_2pass_2_bf16",
@@ -7285,17 +7318,18 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             "qs_mlx_attn_nax_bf16_d64",
         },
         .metal_full_nax_stock = &.{
-            "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbool",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbool",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbool",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
-            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
-            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
-            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbool",
-            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
+            "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
+            "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
+            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_",
+            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbfloat16",
         },
+        .metal_full_steel = &mlx_sdpa_stock.BF16_FULL_STEEL_KERNELS,
         .metal_generic = &.{"qs_dense_sdpa_mlx_bf16"},
     }),
     .dims = sdpaMlxBf16Dims,
@@ -7319,7 +7353,7 @@ pub fn sdpaMlxBf16(
     is_causal: bool,
     order: MathOrder,
 ) Error!void {
-    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, null, scale, is_causal, -1, order, .native);
+    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, null, scale, is_causal, -1, 0, 0, order, .native);
 }
 
 pub fn sdpaMlxBf16Masked(
@@ -7338,7 +7372,7 @@ pub fn sdpaMlxBf16Masked(
     is_causal: bool,
     order: MathOrder,
 ) Error!void {
-    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, null, scale, is_causal, -1, order, .native);
+    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, null, scale, is_causal, -1, 0, 0, order, .native);
 }
 
 fn sdpaMlxBf16WithCaller(
@@ -7357,6 +7391,8 @@ fn sdpaMlxBf16WithCaller(
     scale: f32,
     is_causal: bool,
     window_size: i32,
+    k_avail_bytes: u64,
+    v_avail_bytes: u64,
     order: MathOrder,
     caller: MathCaller,
 ) Error!void {
@@ -7371,11 +7407,15 @@ fn sdpaMlxBf16WithCaller(
     const sd = val.dims.sdpa;
     if (val.route != .metal_full_nax_stock and sd.D > 256) return Error.InvalidShape;
     const causal_offset: u32 = if (is_causal and sd.SK >= sd.SQ) sd.SK - sd.SQ else 0;
-    if ((mask_opt != null or sinks_opt != null or window_size > 0) and val.route != .metal_full_nax_stock) {
+    if ((mask_opt != null or sinks_opt != null or window_size > 0) and val.route != .metal_full_nax_stock and val.route != .metal_full_steel) {
         return Error.UnsupportedOperation;
     }
     switch (val.route) {
         .metal_split_nax => try mlx_nax_sdpa.splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, order, caller),
+        .metal_split_steel => {
+            const sp = kernel.split_steel;
+            try mlx_sdpa_stock.dispatchSplit(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, false, sp.blocks, sp.split_blocks, sp.row_groups, sp.bq, sp.bk, sp.wm, sp.wn, caller);
+        },
         .metal_two_pass => try denseSdpaMlx2PassBf16WithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, causal_offset, kernel.two_pass, caller),
         .metal_vector, .metal_generic => try sdpaWithCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order, caller),
         .metal_full_nax => {
@@ -7387,10 +7427,14 @@ fn sdpaMlxBf16WithCaller(
         },
         .metal_full_nax_stock => {
             if (caller == .mlx_abi) {
-                try mlx_nax_sdpa.mlx_abi.fullSdpaMlxNaxStockWithOpts(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size);
+                try mlx_nax_sdpa.mlx_abi.fullSdpaMlxNaxStockWithOpts(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, k_avail_bytes, v_avail_bytes);
             } else {
-                try mlx_nax_sdpa.fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, .native);
+                try mlx_nax_sdpa.fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, k_avail_bytes, v_avail_bytes, .native);
             }
+        },
+        .metal_full_steel => {
+            const cfg = kernel.full_steel;
+            try mlx_sdpa_stock.dispatchFull(dev, cache, enc, q, k, v, mask_opt, mask_strides, sinks_opt, out, scale, is_causal, window_size, false, cfg.bq, cfg.bk, cfg.wm, cfg.wn, caller);
         },
     }
 }
@@ -10487,7 +10531,7 @@ pub const mlx_abi = struct {
         is_causal: bool,
         order: MathOrder,
     ) Error!void {
-        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, null, scale, is_causal, -1, order, .mlx_abi);
+        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, null, scale, is_causal, -1, 0, 0, order, .mlx_abi);
     }
     pub fn sdpaMlxBf16Masked(
         dev: Device,
@@ -10505,7 +10549,7 @@ pub const mlx_abi = struct {
         is_causal: bool,
         order: MathOrder,
     ) Error!void {
-        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, null, scale, is_causal, -1, order, .mlx_abi);
+        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, null, scale, is_causal, -1, 0, 0, order, .mlx_abi);
     }
     pub fn sdpaMlxBf16FullNaxStock(
         dev: Device,
@@ -10522,7 +10566,44 @@ pub const mlx_abi = struct {
         is_causal: bool,
         window_size: i32,
     ) Error!void {
-        return sdpaMlxBf16WithCaller(dev, cache, enc, .full_nax_stock, q, k, v, .{ null, null, null }, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, .mlx, .mlx_abi);
+        return sdpaMlxBf16WithCaller(dev, cache, enc, .full_nax_stock, q, k, v, .{ null, null, null }, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, 0, 0, .mlx, .mlx_abi);
+    }
+    pub fn sdpaMlxBf16FullNaxStockWithBacking(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        out: Tensor,
+        mask_opt: ?Tensor,
+        mask_strides: [3]i64,
+        sinks_opt: ?Tensor,
+        scale: f32,
+        is_causal: bool,
+        window_size: i32,
+        k_avail_bytes: u64,
+        v_avail_bytes: u64,
+    ) Error!void {
+        return sdpaMlxBf16WithCaller(dev, cache, enc, .full_nax_stock, q, k, v, .{ null, null, null }, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, k_avail_bytes, v_avail_bytes, .mlx, .mlx_abi);
+    }
+    pub fn sdpaMlxBf16FullSteel(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        cfg: mlx_sdpa_stock.FullSteelParams,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        out: Tensor,
+        mask_opt: ?Tensor,
+        mask_strides: [3]i64,
+        sinks_opt: ?Tensor,
+        scale: f32,
+        is_causal: bool,
+        window_size: i32,
+    ) Error!void {
+        return sdpaMlxBf16WithCaller(dev, cache, enc, .{ .full_steel = cfg }, q, k, v, .{ null, null, null }, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, 0, 0, .mlx, .mlx_abi);
     }
     pub fn sdpaVectorMaskedBf16(
         dev: Device,
