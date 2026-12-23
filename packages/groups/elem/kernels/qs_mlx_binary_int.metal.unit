@@ -1,0 +1,5 @@
+id = kg_elem_mlx_binary_int
+backends = metal
+modes = mlx_safe, mlx_stock
+metal_std = metal3_2
+source = flatten

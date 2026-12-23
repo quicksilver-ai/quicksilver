@@ -1,0 +1,6 @@
+id = kg_gather_fp_quantized
+backends = metal
+modes = mlx_safe
+metal_std = metal3_2
+source = flatten
+bf16_fptrunc = *	stock_converts	mxfp8_gather_qmm_rhs_bfloat16_t_gs_32_b_8_hgs_0_t_1

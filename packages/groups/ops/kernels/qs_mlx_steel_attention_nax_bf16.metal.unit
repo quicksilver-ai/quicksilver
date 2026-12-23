@@ -1,0 +1,6 @@
+id = kg_ops_steel_attention_nax_bf16
+backends = metal
+modes = mlx_safe, mlx_stock
+metal_std = metal4_0
+source = flatten
+bf16_fptrunc = *	stock_converts	sdpa_vector_bfloat16_t_128_128

@@ -1,0 +1,10 @@
+id = kg_ops_layout
+backends = metal
+modes = precise, mlx_stock
+metal_std = metal3_2
+source = kg_ops.LAYOUT_MSL
+bf16_fptrunc = qs_elemwise_bcast_gate_mul_bf16	native_only	-
+bf16_fptrunc = qs_elemwise_gate_mul_bf16	native_only	-
+bf16_fptrunc = qs_elemwise_gate_mul_bf16_v8	native_only	-
+bf16_fptrunc = qs_sigmoid_bf16	stock_converts	v_Sigmoidbfloat16bfloat16
+bf16_fptrunc = qs_sigmoid_mlx_bf16	to_be_replaced	#1356

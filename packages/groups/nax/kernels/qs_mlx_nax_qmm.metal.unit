@@ -1,0 +1,6 @@
+id = qs_mlx_nax_qmm
+backends = metal
+modes = precise, mlx_stock
+metal_std = metal4_0
+source = kg_nax.QMM_MSL
+bf16_fptrunc = *	stock_converts	affine_qmm_t_bfloat16_t_gs_32_b_1_hgs_0_alN_0_batch_0_bm_32_bn_32

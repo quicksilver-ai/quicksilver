@@ -1,0 +1,6 @@
+id = qs_nax_ops
+backends = metal
+modes = mlx_safe, mlx_stock
+metal_std = metal4_0
+source = kg_nax.NAX_OPS_MSL
+bf16_fptrunc = *	stock_converts	steel_gemm_fused_nax_nn_bfloat16_bfloat16_bm64_bn64_bk256_wm2_wn2

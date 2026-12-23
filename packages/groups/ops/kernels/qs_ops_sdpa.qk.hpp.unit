@@ -1,0 +1,6 @@
+id = kg_ops_sdpa
+backends = metal
+modes = mlx_safe, mlx_stock
+metal_std = metal3_2
+source = kg_ops.SDPA_MSL
+bf16_fptrunc = *	stock_converts	sdpa_vector_bfloat16_t_128_128

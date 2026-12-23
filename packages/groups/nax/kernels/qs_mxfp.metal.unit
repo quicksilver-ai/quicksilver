@@ -1,0 +1,6 @@
+id = qs_mxfp
+backends = metal
+modes = mlx_safe, fast, mlx_stock
+metal_std = metal4_0
+source = kg_nax.MXFP_MSL
+bf16_fptrunc = *	stock_converts	mxfp4_qmm_t_nax_bfloat16_t_gs_32_b_4_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2

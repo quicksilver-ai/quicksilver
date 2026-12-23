@@ -1,0 +1,6 @@
+id = kg_attn_qkv_packed_bf16
+backends = metal
+modes = mlx_safe
+metal_std = metal4_0
+source = kg_attn_msl.QKV_PACKED_UNIT_MSL
+bf16_fptrunc = *	native_only	-

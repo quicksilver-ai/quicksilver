@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verify packages/mlx_stock_metal/MANIFEST.sha256 byte-for-byte (#1060).
+"""Verify packages/mlx_stock_metal/ per-file `.sha256` sidecars byte-for-byte (#1060, #1424).
 
 Single owner for all vendored Stock MLX 0.33.0 Metal sources (the JIT utils()
 preamble and any subdirectory tree of Stock MLX Metal headers).
 
 Fails closed on:
-  - any single edited byte in any manifest-listed file,
+  - any checked-in `MANIFEST.sha256` (manifest is generated at build time, #1424),
+  - any single edited byte in any vendored file (SHA-256 mismatch vs `<file>.sha256`),
   - any unlisted file anywhere under packages/mlx_stock_metal/ (outside the
-    fixed top-level package metadata files: MANIFEST.sha256, NOTICE, root.zig,
-    quickpack.yaml),
-  - any missing required row (`jit/utils_preamble.metal`) or duplicate/malformed manifest row.
+    fixed top-level package metadata files: NOTICE, root.zig, quickpack.yaml,
+    and per-file `<file>.sha256` sidecars),
+  - any orphan `<file>.sha256` whose target file is missing on disk or malformed digest,
+  - any missing required entry (`jit/utils_preamble.metal`).
 """
 from __future__ import annotations
 
@@ -22,57 +24,53 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_PKG_DIR = REPO_ROOT / "packages" / "mlx_stock_metal"
-PACKAGE_META_FILES = frozenset({"MANIFEST.sha256", "NOTICE", "root.zig", "quickpack.yaml"})
+PACKAGE_META_FILES = frozenset({"NOTICE", "root.zig", "quickpack.yaml"})
 REQUIRED_ENTRIES = ("jit/utils_preamble.metal",)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def check_package(pkg_dir: pathlib.Path, required_entries: tuple[str, ...] = REQUIRED_ENTRIES) -> list[str]:
     errors: list[str] = []
-    manifest_path = pkg_dir / "MANIFEST.sha256"
-    if not manifest_path.is_file():
-        return [f"missing manifest: {manifest_path}"]
+    if (pkg_dir / "MANIFEST.sha256").exists():
+        errors.append("MANIFEST.sha256 must not be checked in (generated at build time from per-file .sha256 sidecars)")
 
     pinned: dict[str, str] = {}
-    for lineno, raw in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) != 2 or not HEX64_RE.match(parts[0]):
-            errors.append(f"MANIFEST.sha256:{lineno}: malformed row: {raw!r}")
-            continue
-        digest, rel = parts[0], parts[1]
-        if rel.startswith("/") or ".." in pathlib.PurePosixPath(rel).parts:
-            errors.append(f"MANIFEST.sha256:{lineno}: invalid relative path: {rel!r}")
-            continue
-        if rel in pinned:
-            errors.append(f"MANIFEST.sha256:{lineno}: duplicate entry: {rel}")
-            continue
-        pinned[rel] = digest
-
-    if not pinned:
-        errors.append("MANIFEST.sha256: manifest has no entries")
-
-    for req in required_entries:
-        if req not in pinned:
-            errors.append(f"MANIFEST.sha256: missing required entry {req!r}")
-
-    for rel, want_sha in sorted(pinned.items()):
-        fpath = pkg_dir / rel
-        if not fpath.is_file():
-            errors.append(f"MANIFEST.sha256: listed file missing on disk: {rel}")
-            continue
-        got_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
-        if got_sha != want_sha:
-            errors.append(f"MANIFEST.sha256: SHA-256 mismatch for {rel}: got {got_sha}, want {want_sha}")
+    vendored: set[str] = set()
 
     for p in sorted(pkg_dir.rglob("*")):
         if not p.is_file():
             continue
         rel = p.relative_to(pkg_dir).as_posix()
-        if rel in PACKAGE_META_FILES:
+        if rel in PACKAGE_META_FILES or rel == "MANIFEST.sha256":
             continue
+        if rel.endswith(".sha256"):
+            target_rel = rel[: -len(".sha256")]
+            raw = p.read_text(encoding="utf-8")
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            if len(lines) != 1 or not HEX64_RE.match(lines[0]):
+                errors.append(f"{rel}: malformed sha256 sidecar: {raw!r}")
+                continue
+            pinned[target_rel] = lines[0]
+        else:
+            vendored.add(rel)
+
+    if not pinned:
+        errors.append("no per-file .sha256 sidecars found")
+
+    for req in required_entries:
+        if req not in pinned:
+            errors.append(f"missing required entry {req!r} (expected {req}.sha256)")
+
+    for rel, want_sha in sorted(pinned.items()):
+        fpath = pkg_dir / rel
+        if not fpath.is_file():
+            errors.append(f"{rel}.sha256: listed file missing on disk: {rel}")
+            continue
+        got_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        if got_sha != want_sha:
+            errors.append(f"{rel}.sha256: SHA-256 mismatch for {rel}: got {got_sha}, want {want_sha}")
+
+    for rel in sorted(vendored):
         if rel not in pinned:
             errors.append(f"unlisted vendored file in {pkg_dir.name}: {rel}")
 
@@ -89,12 +87,8 @@ def main() -> int:
         for e in errs:
             print(f"check-mlx-stock-metal FAIL: {e}", file=sys.stderr)
         return 1
-    manifest_lines = [
-        ln.strip()
-        for ln in (args.pkg_dir / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
-    ]
-    print(f"check-mlx-stock-metal: OK ({len(manifest_lines)} manifest entries verified)")
+    count = sum(1 for p in args.pkg_dir.rglob("*.sha256") if p.is_file())
+    print(f"check-mlx-stock-metal: OK ({count} per-file .sha256 entries verified)")
     return 0
 
 

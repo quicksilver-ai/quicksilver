@@ -27,7 +27,8 @@ import subprocess
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_ALLOWLIST = REPO_ROOT / "scripts" / "bf16-fptrunc-allowlist.tsv"
+GROUPS_DIR = REPO_ROOT / "packages" / "groups"
+LEGACY_ALLOWLIST = REPO_ROOT / "scripts" / "bf16-fptrunc-allowlist.tsv"
 EXPECTED_HEADER = "unit\tkernel\tcategory\tref"
 VALID_CATEGORIES = frozenset({"stock_converts", "native_only", "to_be_replaced"})
 ISSUE_REF_RE = re.compile(r"^#[1-9][0-9]*$")
@@ -103,7 +104,74 @@ def disassemble_fptrunc_bf16(air_opt: str, bitcode: bytes) -> list[str]:
     return [line.strip() for line in ir.splitlines() if FPTRUNC_BF16_RE.search(line)]
 
 
-def load_allowlist(path: pathlib.Path) -> list[dict[str, str]]:
+def validate_rows(rows: list[dict[str, str]], source_label: str) -> list[dict[str, str]]:
+    seen: set[tuple[str, str]] = set()
+    prev_key: tuple[str, str] | None = None
+    for idx, r in enumerate(rows, start=1):
+        unit, kernel, cat, ref = r["unit"], r["kernel"], r["category"], r["ref"]
+        if cat not in VALID_CATEGORIES:
+            sys.exit(f"[bf16-air] ERROR: {source_label} row {idx}: invalid category {cat!r}")
+        if cat == "stock_converts" and (ref == "-" or ref.startswith("#")):
+            sys.exit(f"[bf16-air] ERROR: {source_label} row {idx}: stock_converts requires stock kernel name in ref, got {ref!r}")
+        if cat == "native_only" and ref != "-":
+            sys.exit(f"[bf16-air] ERROR: {source_label} row {idx}: native_only must use '-' for ref")
+        if cat == "to_be_replaced" and not ISSUE_REF_RE.match(ref):
+            sys.exit(f"[bf16-air] ERROR: {source_label} row {idx}: to_be_replaced requires '#<issue>' in ref, got {ref!r}")
+        key = (unit, kernel)
+        if key in seen:
+            sys.exit(f"[bf16-air] ERROR: {source_label} row {idx}: duplicate entry {key}")
+        if prev_key is not None and key < prev_key:
+            sys.exit(f"[bf16-air] ERROR: {source_label} row {idx}: unsorted entry {key} after {prev_key}")
+        seen.add(key)
+        prev_key = key
+    wildcard_units = {r["unit"] for r in rows if r["kernel"] == "*"}
+    for r in rows:
+        if r["kernel"] != "*" and r["unit"] in wildcard_units:
+            sys.exit(
+                f"[bf16-air] ERROR: {source_label}: unit {r['unit']!r} mixes '*' and explicit kernel {r['kernel']!r}"
+            )
+    return rows
+
+
+def load_allowlist_from_units(groups_dir: pathlib.Path) -> list[dict[str, str]]:
+    if LEGACY_ALLOWLIST.exists():
+        sys.exit(
+            f"[bf16-air] ERROR: {LEGACY_ALLOWLIST.name} must not be checked in "
+            "(generated at build time from per-unit .unit files, #1424)"
+        )
+    rows: list[dict[str, str]] = []
+    for upath in sorted(groups_dir.rglob("*.unit")):
+        if not upath.is_file():
+            continue
+        raw = upath.read_bytes()
+        if b"\r" in raw:
+            sys.exit(f"[bf16-air] ERROR: {upath}: must use LF line endings")
+        wildcard_unit: str | None = None
+        unit_rows: list[tuple[str, str, str]] = []
+        for lineno, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if "=" not in s:
+                sys.exit(f"[bf16-air] ERROR: {upath}:{lineno}: malformed line: {line!r}")
+            key, val = (p.strip() for p in s.split("=", 1))
+            if key == "wildcard_unit":
+                wildcard_unit = val
+            elif key == "bf16_fptrunc":
+                parts = val.split()
+                if len(parts) != 3:
+                    sys.exit(f"[bf16-air] ERROR: {upath}:{lineno}: bf16_fptrunc expects 3 columns: {val!r}")
+                unit_rows.append((parts[0], parts[1], parts[2]))
+        unit_name = wildcard_unit if wildcard_unit is not None else upath.name[: -len(".unit")]
+        for kernel, cat, ref in unit_rows:
+            rows.append({"unit": unit_name, "kernel": kernel, "category": cat, "ref": ref})
+    rows.sort(key=lambda r: (r["unit"], r["kernel"]))
+    return validate_rows(rows, f"{groups_dir}/**/*.unit")
+
+
+def load_allowlist(path: pathlib.Path | None) -> list[dict[str, str]]:
+    if path is None:
+        return load_allowlist_from_units(GROUPS_DIR)
     if path.is_symlink() or not path.is_file():
         sys.exit(f"[bf16-air] ERROR: allowlist must be a regular file (not symlink/missing): {path}")
     raw = path.read_bytes()
@@ -115,37 +183,13 @@ def load_allowlist(path: pathlib.Path) -> list[dict[str, str]]:
     if not data_lines or data_lines[0] != EXPECTED_HEADER:
         sys.exit(f"[bf16-air] ERROR: {path.name}: header must be {EXPECTED_HEADER!r}")
     rows: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    prev_key: tuple[str, str] | None = None
     for idx, line in enumerate(data_lines[1:], start=2):
         cols = line.split("\t")
         if len(cols) != 4 or not all(cols):
             sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: expected 4 non-empty tab columns: {line!r}")
         unit, kernel, cat, ref = cols
-        if cat not in VALID_CATEGORIES:
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: invalid category {cat!r}")
-        if cat == "stock_converts" and (ref == "-" or ref.startswith("#")):
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: stock_converts requires stock kernel name in ref, got {ref!r}")
-        if cat == "native_only" and ref != "-":
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: native_only must use '-' for ref")
-        if cat == "to_be_replaced" and not ISSUE_REF_RE.match(ref):
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: to_be_replaced requires '#<issue>' in ref, got {ref!r}")
-        key = (unit, kernel)
-        if key in seen:
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: duplicate entry {key}")
-        if prev_key is not None and key < prev_key:
-            sys.exit(f"[bf16-air] ERROR: {path.name} row {idx}: unsorted entry {key} after {prev_key}")
-        seen.add(key)
-        prev_key = key
         rows.append({"unit": unit, "kernel": kernel, "category": cat, "ref": ref})
-    # Forbid mixing a wildcard kernel row and an explicit kernel row for the same unit pattern.
-    wildcard_units = {r["unit"] for r in rows if r["kernel"] == "*"}
-    for r in rows:
-        if r["kernel"] != "*" and r["unit"] in wildcard_units:
-            sys.exit(
-                f"[bf16-air] ERROR: {path.name}: unit {r['unit']!r} mixes '*' and explicit kernel {r['kernel']!r}"
-            )
-    return rows
+    return validate_rows(rows, path.name)
 
 
 def match_row(rows: list[dict[str, str]], unit: str, kernel: str) -> int | None:
@@ -213,11 +257,15 @@ def verify_stock_refs(rows: list[dict[str, str]], stock_metallib: pathlib.Path, 
 
 
 def check_all(
-    allowlist_path: pathlib.Path,
+    allowlist_path: pathlib.Path | None,
     met_dir: pathlib.Path,
     air_opt: str,
     stock_metallib: pathlib.Path | None,
 ) -> int:
+    if allowlist_path is None:
+        gen_allow = met_dir / "bf16-fptrunc-allowlist.tsv"
+        if gen_allow.is_file():
+            allowlist_path = gen_allow
     rows = load_allowlist(allowlist_path)
     total_funcs, converting = scan_metallibs(met_dir, air_opt)
 
@@ -264,8 +312,8 @@ def check_all(
     return 0
 
 
-def run_selftest(allowlist_path: pathlib.Path) -> int:
-    # Static validation of checked-in allowlist + regex unit tests (runs on Linux or macOS).
+def run_selftest(allowlist_path: pathlib.Path | None) -> int:
+    # Static validation of per-unit allowlist rows + regex unit tests (runs on Linux or macOS).
     rows = load_allowlist(allowlist_path)
     assert FPTRUNC_BF16_RE.search("  %10 = fptrunc float %9 to bfloat")
     assert FPTRUNC_BF16_RE.search("  %10 = fptrunc <4 x float> %9 to <4 x bfloat>")
@@ -285,7 +333,7 @@ def run_selftest(allowlist_path: pathlib.Path) -> int:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--allowlist", type=pathlib.Path, default=DEFAULT_ALLOWLIST)
+    ap.add_argument("--allowlist", type=pathlib.Path, default=None)
     ap.add_argument("--metallibs-dir", type=pathlib.Path)
     ap.add_argument("--stock-metallib", type=pathlib.Path)
     ap.add_argument("--air-opt", type=str)

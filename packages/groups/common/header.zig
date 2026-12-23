@@ -5,6 +5,7 @@
 const std = @import("std");
 
 pub const backends_tsv = @import("backends_tsv.zig");
+pub const unit_file = @import("unit_file.zig");
 
 pub const QS_KERNEL_HEADER: []const u8 = @embedFile("include/qs_kernel.h");
 pub const QS_ROPE_MATH_HEADER: []const u8 = @embedFile("include/qs_rope_math.h");
@@ -172,4 +173,5 @@ pub fn assemblePortableUnits(
 
 test {
     _ = backends_tsv;
+    _ = unit_file;
 }

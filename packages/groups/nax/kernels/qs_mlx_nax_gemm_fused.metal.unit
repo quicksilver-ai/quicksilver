@@ -1,0 +1,6 @@
+id = qs_mlx_nax_gemm_fused
+backends = metal
+modes = precise, mlx_stock
+metal_std = metal4_0
+source = nax_gemm_fused_all_msl
+bf16_fptrunc = *	stock_converts	steel_gemm_fused_nax_nn_bfloat16_bfloat16_bm64_bn64_bk256_wm2_wn2

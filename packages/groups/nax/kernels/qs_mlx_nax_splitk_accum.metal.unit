@@ -1,0 +1,6 @@
+id = qs_mlx_nax_splitk_accum
+backends = metal
+modes = precise, mlx_stock
+metal_std = metal3_2
+source = nax_splitk_accum_msl
+bf16_fptrunc = *	stock_converts	steel_gemm_splitk_accum_bfloat16_float32

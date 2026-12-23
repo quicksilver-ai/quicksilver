@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Self-test for scripts/check-mlx-stock-metal.py and scripts/sync-mlx-stock-metal.py (#1060).
+"""Self-test for scripts/check-mlx-stock-metal.py and scripts/sync-mlx-stock-metal.py (#1060, #1424).
 
 Verifies:
   1. Live repo `packages/mlx_stock_metal/` passes cleanly.
   2. One edited byte in `jit/utils_preamble.metal` fails closed (SHA-256 mismatch).
   3. Unlisted files (`.metal` and non-Metal suffixes like `.inc`) fail closed.
-  4. Dropping a manifest row fails closed.
+  4. Dropping a `.sha256` sidecar fails closed.
   5. Multi-header subdirectory trees (`mlx/backend/metal/kernels/...`) pass when pinned
-     in `MANIFEST.sha256` and fail on any single edited byte.
-  6. Editing both `jit/utils_preamble.metal` and `MANIFEST.sha256` together is still
-     rejected by `sync-mlx-stock-metal.py --check-only` against the stock archive.
+     by `<file>.sha256` and fail on any single edited byte or missing file.
+  6. Editing both `jit/utils_preamble.metal` and `jit/utils_preamble.metal.sha256` together
+     is still rejected by `sync-mlx-stock-metal.py --check-only` against the stock archive.
+  7. `sync-mlx-stock-metal.py` write mode leaves all other `.sha256` sidecars untouched.
+  8. A checked-in `MANIFEST.sha256` fails closed.
 """
 from __future__ import annotations
 
@@ -81,32 +83,25 @@ def main() -> int:
             print(f"FAIL negative test 2b (unlisted .inc): expected unlisted error, got {e2b}", file=sys.stderr)
             return 1
 
-        # 4. Dropping the manifest row must fail.
+        # 4. Dropping the sidecar must fail.
         pkg3 = copy_pkg(base / "t3")
-        mpath = pkg3 / "MANIFEST.sha256"
-        kept = [ln for ln in mpath.read_text(encoding="utf-8").splitlines() if "utils_preamble.metal" not in ln]
-        mpath.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        (pkg3 / "jit" / "utils_preamble.metal.sha256").unlink()
         e3 = mod.check_package(pkg3)
         if not any("missing required entry" in e for e in e3):
-            print(f"FAIL negative test 3 (dropped row): expected missing required entry, got {e3}", file=sys.stderr)
+            print(f"FAIL negative test 3 (dropped sidecar): expected missing required entry, got {e3}", file=sys.stderr)
             return 1
 
         # 5. Multi-header subdirectory tree passes when pinned, fails on 1 edited byte or missing file.
         pkg4 = copy_pkg(base / "t4")
         h1 = pkg4 / "mlx" / "backend" / "metal" / "kernels" / "steel" / "synthetic_tree_a.h"
-        h2 = pkg4 / "mlx" / "backend" / "metal" / "kernels" / "synthetic_tree_b.h"
+        h2 = pkg4 / "mlx" / "backend" / "metal" / "kernels" / "steel" / "synthetic_tree_b.h"
         h1.parent.mkdir(parents=True, exist_ok=True)
         h1_bytes = b"// stock gemm header\n"
         h2_bytes = b"// stock defines header\n"
         h1.write_bytes(h1_bytes)
         h2.write_bytes(h2_bytes)
-        mp4 = pkg4 / "MANIFEST.sha256"
-        mp4.write_text(
-            mp4.read_text(encoding="utf-8")
-            + f"{hashlib.sha256(h1_bytes).hexdigest()}  mlx/backend/metal/kernels/steel/synthetic_tree_a.h\n"
-            + f"{hashlib.sha256(h2_bytes).hexdigest()}  mlx/backend/metal/kernels/synthetic_tree_b.h\n",
-            encoding="utf-8",
-        )
+        h1.with_name(h1.name + ".sha256").write_text(hashlib.sha256(h1_bytes).hexdigest() + "\n", encoding="utf-8")
+        h2.with_name(h2.name + ".sha256").write_text(hashlib.sha256(h2_bytes).hexdigest() + "\n", encoding="utf-8")
         e4 = mod.check_package(pkg4)
         if e4:
             print(f"FAIL test 4 (multi-header tree): expected pass, got {e4}", file=sys.stderr)
@@ -122,7 +117,7 @@ def main() -> int:
             print(f"FAIL test 4c (missing listed file): expected missing file error, got {e4c}", file=sys.stderr)
             return 1
 
-        # 6. Editing BOTH utils_preamble.metal and MANIFEST.sha256 passes manifest self-check
+        # 6. Editing BOTH utils_preamble.metal and its .sha256 sidecar passes self-check
         #    but MUST FAIL sync-mlx-stock-metal.py --check-only against the stock binary.
         pkg5 = copy_pkg(base / "t5")
         pre5 = pkg5 / "jit" / "utils_preamble.metal"
@@ -137,41 +132,43 @@ def main() -> int:
         tampered[-1] ^= 0x01
         pre5.write_bytes(bytes(tampered))
         new_sha = hashlib.sha256(bytes(tampered)).hexdigest()
-        mp5 = pkg5 / "MANIFEST.sha256"
-        mp5.write_text(
-            mp5.read_text(encoding="utf-8").replace(hashlib.sha256(orig_bytes).hexdigest(), new_sha),
-            encoding="utf-8",
-        )
+        (pkg5 / "jit" / "utils_preamble.metal.sha256").write_text(new_sha + "\n", encoding="utf-8")
         if mod.check_package(pkg5):
-            print("FAIL test 5b: expected manifest self-check to pass when file+manifest both edited", file=sys.stderr)
+            print("FAIL test 5b: expected self-check to pass when file+sidecar both edited", file=sys.stderr)
             return 1
         ok_tamper, msg_tamper = sync_mod.check_against_source(fake_lib, pkg5, REPO_ROOT / "scripts" / "ci" / "pins.tsv")
         if ok_tamper or "differs from" not in msg_tamper:
-            print(f"FAIL test 5c (file+manifest tamper vs stock): expected failure, got ok={ok_tamper} msg={msg_tamper}", file=sys.stderr)
+            print(f"FAIL test 5c (file+sidecar tamper vs stock): expected failure, got ok={ok_tamper} msg={msg_tamper}", file=sys.stderr)
             return 1
 
-        # 7. sync-mlx-stock-metal.py write mode must preserve all other header rows in MANIFEST.sha256.
+        # 7. sync-mlx-stock-metal.py write mode preserves all other sidecars.
         pkg6 = copy_pkg(base / "t6")
         extra_h = pkg6 / "mlx" / "backend" / "metal" / "kernels" / "extra_keep.h"
         extra_bytes = b"// keep me across sync\n"
         extra_h.write_bytes(extra_bytes)
-        extra_row = f"{hashlib.sha256(extra_bytes).hexdigest()}  mlx/backend/metal/kernels/extra_keep.h"
-        mp6 = pkg6 / "MANIFEST.sha256"
-        mp6.write_text(mp6.read_text(encoding="utf-8") + extra_row + "\n", encoding="utf-8")
+        extra_sha = extra_h.with_name(extra_h.name + ".sha256")
+        extra_sha.write_text(hashlib.sha256(extra_bytes).hexdigest() + "\n", encoding="utf-8")
         sync_mod.sync_preamble(fake_lib, pkg6, REPO_ROOT / "scripts" / "ci" / "pins.tsv")
-        after_lines = set(mp6.read_text(encoding="utf-8").splitlines())
-        if extra_row not in after_lines:
-            print("FAIL test 6a (sync write mode dropped extra header row)", file=sys.stderr)
+        if not extra_sha.is_file():
+            print("FAIL test 6a (sync write mode dropped extra sidecar)", file=sys.stderr)
             return 1
-        if not any("mlx/backend/metal/kernels/defines.h" in ln for ln in after_lines):
-            print("FAIL test 6b (sync write mode dropped existing header rows)", file=sys.stderr)
+        if not (pkg6 / "mlx" / "backend" / "metal" / "kernels" / "defines.h.sha256").is_file():
+            print("FAIL test 6b (sync write mode dropped existing sidecars)", file=sys.stderr)
             return 1
         e6 = mod.check_package(pkg6)
         if e6:
             print(f"FAIL test 6c (post-sync check_package): {e6}", file=sys.stderr)
             return 1
 
-    print("test-check-mlx-stock-metal: PASS (live repo + tree + sync write preservation + 7 negative tamper tests)")
+        # 8. Checked-in MANIFEST.sha256 must fail closed.
+        pkg7 = copy_pkg(base / "t7")
+        (pkg7 / "MANIFEST.sha256").write_text("# stale\n", encoding="utf-8")
+        e7 = mod.check_package(pkg7)
+        if not any("MANIFEST.sha256 must not be checked in" in e for e in e7):
+            print(f"FAIL test 7 (checked-in MANIFEST.sha256): expected rejection, got {e7}", file=sys.stderr)
+            return 1
+
+    print("test-check-mlx-stock-metal: PASS (live repo + tree + sync write preservation + 8 negative tamper tests)")
     return 0
 
 

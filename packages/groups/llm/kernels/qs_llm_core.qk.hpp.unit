@@ -1,0 +1,8 @@
+id = kg_llm_core
+backends = metal,cuda,hip,rdna4_hsa
+modes = precise
+metal_std = metal3_2
+source = kg_llm.CORE_MSL
+entries = &kg_llm.CORE_ENTRIES
+headers = kg_llm.CORE_HEADERS
+bf16_fptrunc = *	native_only	-

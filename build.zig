@@ -63,6 +63,9 @@ const CoreModulesOpts = struct {
     /// Reuse an already-built `precompiled_metallibs` module (e.g. for `core_plugin`) so
     /// `qs-aot` and metallib compilation are never duplicated across image instances.
     shared_precompiled: ?*std.Build.Module = null,
+    /// Reuse already-generated unit lists (`metal-flatten --generate-units`, #1424) across
+    /// `quicksilverModules` instances so discovery and flattening run once per build.
+    shared_gen_units_dir: ?std.Build.LazyPath = null,
     /// Generated `fusion_metal_units.zig` from `qs-fusion-gen --device-msl` (#851).
     /// `null` only for the bootstrap host `core_host` used to compile `qs-fusion-gen` itself.
     fusion_metal_units: ?std.Build.LazyPath = null,
@@ -110,11 +113,10 @@ const CoreModules = struct {
     quickgroup_ops: *std.Build.Module,
     quickgroup_nax: *std.Build.Module,
     mlx_stock_metal: *std.Build.Module,
-    quickgroup_gather_msl: *std.Build.Module,
-    quickgroup_ops_steel_msl: *std.Build.Module,
-    quickgroup_elem_mlx_msl: *std.Build.Module,
-    quickgroup_elem_stock_msl: *std.Build.Module,
-    metal_flatten: *std.Build.Module,
+    quickgroup_flattened_msl: *std.Build.Module,
+    metal_units_gen: *std.Build.Module,
+    gen_units_dir: std.Build.LazyPath,
+    metal_flatten: ?*std.Build.Module,
     math_mode: *std.Build.Module,
     metal_units: *std.Build.Module,
     metal_units_host: ?*std.Build.Module,
@@ -171,16 +173,14 @@ const CoreModules = struct {
             self.quickgroup_ops,
             self.quickgroup_nax,
             self.mlx_stock_metal,
-            self.quickgroup_gather_msl,
-            self.quickgroup_ops_steel_msl,
-            self.quickgroup_elem_mlx_msl,
-            self.quickgroup_elem_stock_msl,
-            self.metal_flatten,
+            self.quickgroup_flattened_msl,
+            self.metal_units_gen,
             self.math_mode,
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
         }) catch @panic("OOM");
+        if (self.metal_flatten) |mf| modules.append(allocator, mf) catch @panic("OOM");
         modules.appendSlice(allocator, self.qs_aot_modules) catch @panic("OOM");
         if (self.test_qs_metal_c) |m| modules.append(allocator, m) catch @panic("OOM");
         roots.append(allocator, self.root) catch @panic("OOM");
@@ -189,6 +189,35 @@ const CoreModules = struct {
         if (self.test_qs_metal_tc) |tc| tcs.append(allocator, tc) catch @panic("OOM");
     }
 };
+
+/// Discover all files under `rel_dir` whose filename ends with `suffix`, returned as sorted
+/// repo-relative POSIX paths (deterministic across filesystems, #1424).
+fn discoverFilesWithSuffix(b: *std.Build, rel_dir: []const u8, suffix: []const u8) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    const joined = b.root.join(b.allocator, rel_dir) catch @panic("OOM");
+    var dir = joined.root_dir.handle.openDir(b.graph.io, joined.sub_path, .{ .iterate = true }) catch |err| {
+        std.debug.panic("discoverFilesWithSuffix({s}): {s}", .{ rel_dir, @errorName(err) });
+    };
+    defer dir.close(b.graph.io);
+
+    var walker = dir.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    while (walker.next(b.graph.io) catch @panic("walk failed")) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.indexOf(u8, entry.path, ".zig-cache") != null or
+            std.mem.indexOf(u8, entry.path, "zig-out") != null or
+            std.mem.indexOf(u8, entry.path, ".git") != null) continue;
+        if (!std.mem.endsWith(u8, entry.basename, suffix)) continue;
+        const full = b.fmt("{s}/{s}", .{ rel_dir, entry.path });
+        list.append(b.allocator, full) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn lt(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.order(u8, a, c) == .lt;
+        }
+    }.lt);
+    return list.toOwnedSlice(b.allocator) catch @panic("OOM");
+}
 
 /// Single authoritative owner of the Quicksilver module graph.
 /// Every core target (R0, TSan, host fusion, negative compile checks) and every external
@@ -393,121 +422,74 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
 
-    // Build-time Metal include flattener for verbatim stock MLX 0.33.0 kernels (`packages/mlx_stock_metal/`).
-    const metal_flatten_mod = b.createModule(.{
-        .root_source_file = b.path("scripts/metal_flatten.zig"),
+    const kg_common_host_for_gen = b.dependency("quickgroup_common", .{
         .target = b.graph.host,
         .optimize = .ReleaseFast,
     });
-    const metal_flatten_exe = b.addExecutable(.{
-        .name = "metal-flatten",
-        .root_module = metal_flatten_mod,
+    const kg_common_hdr_host_for_gen = kg_common_host_for_gen.module("quickgroup_common_header");
+
+    // Build-time Metal include flattener + per-unit list generator (#1424).
+    var metal_flatten_mod_opt: ?*std.Build.Module = null;
+    const gen_units_dir: std.Build.LazyPath = opts.shared_gen_units_dir orelse blk: {
+        const mf_mod = b.createModule(.{
+            .root_source_file = b.path("scripts/metal_flatten.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_host_for_gen }},
+        });
+        metal_flatten_mod_opt = mf_mod;
+        const mf_exe = b.addExecutable(.{
+            .name = "metal-flatten",
+            .root_module = mf_mod,
+        });
+        const run_gen = b.addRunArtifact(mf_exe);
+        run_gen.setName("metal-flatten (--generate-units)");
+        run_gen.addArg("--generate-units");
+        run_gen.addDirectoryArg(b.path("packages/mlx_stock_metal"));
+        const out_dir = run_gen.addOutputDirectoryArg("generated_units");
+        _ = run_gen.addDepFileOutputArg("generated_units.d");
+
+        const unit_files = discoverFilesWithSuffix(b, "packages/groups", ".unit");
+        for (unit_files) |rel_unit| {
+            run_gen.addArg("--unit");
+            run_gen.addArg(rel_unit);
+            run_gen.addFileArg(b.path(rel_unit));
+            const kernel_rel = rel_unit[0 .. rel_unit.len - ".unit".len];
+            if (std.mem.endsWith(u8, kernel_rel, ".metal")) {
+                run_gen.addArg("--src");
+                run_gen.addArg(kernel_rel);
+                run_gen.addFileArg(b.path(kernel_rel));
+            }
+        }
+        const sha_files = discoverFilesWithSuffix(b, "packages/mlx_stock_metal", ".sha256");
+        const stock_prefix = "packages/mlx_stock_metal/";
+        for (sha_files) |rel_sha| {
+            const pkg_rel = rel_sha[stock_prefix.len..];
+            run_gen.addArg("--sha");
+            run_gen.addArg(pkg_rel);
+            run_gen.addFileArg(b.path(rel_sha));
+        }
+        break :blk out_dir;
+    };
+
+    const kg_flattened_msl_root = gen_units_dir.path(b, "flattened/root.zig");
+    const kg_flattened_msl_mod = b.createModule(.{
+        .root_source_file = kg_flattened_msl_root,
+        .target = opts.target,
+        .optimize = opts.optimize,
     });
-    const flatten_gather = b.addRunArtifact(metal_flatten_exe);
-    flatten_gather.setName("metal-flatten (quickgroup-gather)");
-    flatten_gather.addDirectoryArg(b.path("packages/mlx_stock_metal"));
-    const gather_out_dir = flatten_gather.addOutputDirectoryArg("quickgroup_gather");
-    _ = flatten_gather.addDepFileOutputArg("quickgroup_gather.d");
-    for ([_][]const u8{
-        "packages/groups/gather/kernels/qs_mlx_gather_offsets.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_gather.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_gather_nax.metal",
-        "packages/groups/gather/kernels/qs_mlx_fp_gather.metal",
-        "packages/groups/gather/kernels/qs_mlx_fp_gather_nax.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmm_nax.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmm.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmv_bf16.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f32.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmv_f32.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f32_nax.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f16.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmv_f16.metal",
-        "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f16_nax.metal",
-    }) |wrapper| {
-        flatten_gather.addFileArg(b.path(wrapper));
-    }
-    const kg_gather_msl_root = gather_out_dir.path(b, "root.zig");
-    const kg_gather_msl_mod = b.createModule(.{
-        .root_source_file = kg_gather_msl_root,
+    const metal_units_gen_lp = gen_units_dir.path(b, "metal_units_gen.zig");
+    const metal_units_gen_mod = b.createModule(.{
+        .root_source_file = metal_units_gen_lp,
         .target = opts.target,
         .optimize = opts.optimize,
     });
 
-    const flatten_ops_steel = b.addRunArtifact(metal_flatten_exe);
-    flatten_ops_steel.setName("metal-flatten (quickgroup-ops-steel)");
-    flatten_ops_steel.addDirectoryArg(b.path("packages/mlx_stock_metal"));
-    const ops_steel_out_dir = flatten_ops_steel.addOutputDirectoryArg("quickgroup_ops_steel");
-    _ = flatten_ops_steel.addDepFileOutputArg("quickgroup_ops_steel.d");
-    for ([_][]const u8{
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_f32.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_f32_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_splitk_f32_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_gemv_f32.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_bf16.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_bf16_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_splitk_bf16_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_thin_bf16_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_gemv_bf16.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_f16.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_f16_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_splitk_f16_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_gemm_thin_f16_nax.metal",
-        "packages/groups/ops/kernels/qs_mlx_gemv_f16.metal",
-        "packages/groups/ops/kernels/qs_mlx_dot.metal",
-        "packages/groups/ops/kernels/qs_mlx_rope.metal",
-        "packages/groups/ops/kernels/qs_mlx_sdpa_vector_bf16.metal",
-        "packages/groups/ops/kernels/qs_mlx_steel_attention_nax_bf16.metal",
-        "packages/groups/ops/kernels/qs_mlx_dequantize.metal",
-        "packages/groups/ops/kernels/qs_mlx_fp_dequantize.metal",
-        "packages/groups/ops/kernels/qs_mlx_arg_reduce.metal",
-        "packages/groups/ops/kernels/qs_mlx_rms_norm.metal",
-        "packages/groups/ops/kernels/qs_mlx_layer_norm.metal",
-        "packages/groups/ops/kernels/qs_mlx_softmax.metal",
-    }) |wrapper| {
-        flatten_ops_steel.addFileArg(b.path(wrapper));
-    }
-    const kg_ops_steel_msl_root = ops_steel_out_dir.path(b, "root.zig");
-    const kg_ops_steel_msl_mod = b.createModule(.{
-        .root_source_file = kg_ops_steel_msl_root,
-        .target = opts.target,
-        .optimize = opts.optimize,
-    });
-
-    const flatten_elem_mlx = b.addRunArtifact(metal_flatten_exe);
-    flatten_elem_mlx.setName("metal-flatten (quickgroup-elem-mlx)");
-    flatten_elem_mlx.addDirectoryArg(b.path("packages/mlx_stock_metal"));
-    const elem_mlx_out_dir = flatten_elem_mlx.addOutputDirectoryArg("quickgroup_elem_mlx");
-    _ = flatten_elem_mlx.addDepFileOutputArg("quickgroup_elem_mlx.d");
-    for ([_][]const u8{
-        "packages/groups/elem/kernels/qs_mlx_binary_float.metal",
-        "packages/groups/elem/kernels/qs_mlx_binary_int.metal",
-        "packages/groups/elem/kernels/qs_mlx_binary_cmp.metal",
-    }) |wrapper| {
-        flatten_elem_mlx.addFileArg(b.path(wrapper));
-    }
-    const kg_elem_mlx_msl_root = elem_mlx_out_dir.path(b, "root.zig");
-    const kg_elem_mlx_msl_mod = b.createModule(.{
-        .root_source_file = kg_elem_mlx_msl_root,
-        .target = opts.target,
-        .optimize = opts.optimize,
-    });
-
-    const flatten_elem_stock = b.addRunArtifact(metal_flatten_exe);
-    flatten_elem_stock.setName("metal-flatten (quickgroup-elem-stock)");
-    flatten_elem_stock.addDirectoryArg(b.path("packages/mlx_stock_metal"));
-    const elem_stock_out_dir = flatten_elem_stock.addOutputDirectoryArg("quickgroup_elem_stock");
-    _ = flatten_elem_stock.addDepFileOutputArg("quickgroup_elem_stock.d");
-    for ([_][]const u8{
-        "packages/groups/elem/kernels/qs_mlx_unary.metal",
-    }) |wrapper| {
-        flatten_elem_stock.addFileArg(b.path(wrapper));
-    }
-    const kg_elem_stock_msl_root = elem_stock_out_dir.path(b, "root.zig");
-    const kg_elem_stock_msl_mod = b.createModule(.{
-        .root_source_file = kg_elem_stock_msl_root,
-        .target = opts.target,
-        .optimize = opts.optimize,
-    });
+    kg_elem_mod.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/elem.tsv") });
+    kg_llm_mod.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/llm.tsv") });
+    kg_ops_mod.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/ops.tsv") });
+    kg_nax_mod.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/nax.tsv") });
+    kg_fusion_standalone_msl_mod.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/fusion.tsv") });
 
     const math_mode_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/backend/math_mode.zig"),
@@ -525,6 +507,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
         .imports = &.{
             .{ .name = "math_mode", .module = math_mode_mod },
+            .{ .name = "metal_units_gen", .module = metal_units_gen_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
@@ -534,10 +517,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_mod },
             .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_mod },
             .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_mod },
-            .{ .name = "quickgroup_gather_msl", .module = kg_gather_msl_mod },
-            .{ .name = "quickgroup_ops_steel_msl", .module = kg_ops_steel_msl_mod },
-            .{ .name = "quickgroup_elem_mlx_msl", .module = kg_elem_mlx_msl_mod },
-            .{ .name = "quickgroup_elem_stock_msl", .module = kg_elem_stock_msl_mod },
+            .{ .name = "quickgroup_flattened_msl", .module = kg_flattened_msl_mod },
         },
     };
     const metal_units_mod = if (opts.export_modules)
@@ -581,24 +561,28 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        kg_elem_host.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/elem.tsv") });
         const kg_llm_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/llm/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        kg_llm_host.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/llm.tsv") });
         const kg_ops_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/ops/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        kg_ops_host.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/ops.tsv") });
         const kg_nax_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/nax/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        kg_nax_host.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/nax.tsv") });
         const kg_attn_msl_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/attn/msl.zig"),
             .target = host,
@@ -616,23 +600,14 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
-        const kg_gather_msl_host = b.createModule(.{
-            .root_source_file = kg_gather_msl_root,
+        kg_fusion_standalone_msl_host.addAnonymousImport("backends.tsv", .{ .root_source_file = gen_units_dir.path(b, "backends/fusion.tsv") });
+        const kg_flattened_msl_host = b.createModule(.{
+            .root_source_file = kg_flattened_msl_root,
             .target = host,
             .optimize = .ReleaseFast,
         });
-        const kg_ops_steel_msl_host = b.createModule(.{
-            .root_source_file = kg_ops_steel_msl_root,
-            .target = host,
-            .optimize = .ReleaseFast,
-        });
-        const kg_elem_mlx_msl_host = b.createModule(.{
-            .root_source_file = kg_elem_mlx_msl_root,
-            .target = host,
-            .optimize = .ReleaseFast,
-        });
-        const kg_elem_stock_msl_host = b.createModule(.{
-            .root_source_file = kg_elem_stock_msl_root,
+        const metal_units_gen_host = b.createModule(.{
+            .root_source_file = metal_units_gen_lp,
             .target = host,
             .optimize = .ReleaseFast,
         });
@@ -647,6 +622,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
             .imports = &.{
                 .{ .name = "math_mode", .module = math_mode_host },
+                .{ .name = "metal_units_gen", .module = metal_units_gen_host },
                 .{ .name = "quickgroup_elem", .module = kg_elem_host },
                 .{ .name = "quickgroup_llm", .module = kg_llm_host },
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
@@ -656,10 +632,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_host },
                 .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_host },
                 .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_host },
-                .{ .name = "quickgroup_gather_msl", .module = kg_gather_msl_host },
-                .{ .name = "quickgroup_ops_steel_msl", .module = kg_ops_steel_msl_host },
-                .{ .name = "quickgroup_elem_mlx_msl", .module = kg_elem_mlx_msl_host },
-                .{ .name = "quickgroup_elem_stock_msl", .module = kg_elem_stock_msl_host },
+                .{ .name = "quickgroup_flattened_msl", .module = kg_flattened_msl_host },
             },
         });
         metal_units_host_opt = metal_units_host;
@@ -684,10 +657,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_attn_msl_host,
             kg_fusion_msl_host,
             kg_fusion_standalone_msl_host,
-            kg_gather_msl_host,
-            kg_ops_steel_msl_host,
-            kg_elem_mlx_msl_host,
-            kg_elem_stock_msl_host,
+            kg_flattened_msl_host,
+            metal_units_gen_host,
             math_mode_host,
             metal_units_host,
             aot_mod,
@@ -916,11 +887,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_ops = kg_ops_mod,
         .quickgroup_nax = kg_nax_mod,
         .mlx_stock_metal = mlx_stock_metal_mod,
-        .quickgroup_gather_msl = kg_gather_msl_mod,
-        .quickgroup_ops_steel_msl = kg_ops_steel_msl_mod,
-        .quickgroup_elem_mlx_msl = kg_elem_mlx_msl_mod,
-        .quickgroup_elem_stock_msl = kg_elem_stock_msl_mod,
-        .metal_flatten = metal_flatten_mod,
+        .quickgroup_flattened_msl = kg_flattened_msl_mod,
+        .metal_units_gen = metal_units_gen_mod,
+        .gen_units_dir = gen_units_dir,
+        .metal_flatten = metal_flatten_mod_opt,
         .math_mode = math_mode_mod,
         .metal_units = metal_units_mod,
         .metal_units_host = metal_units_host_opt,
@@ -1643,6 +1613,7 @@ pub fn build(b: *std.Build) void {
         .build_test_root = true,
         .build_qs_aot = true,
         .precompile = precompile_metal,
+        .shared_gen_units_dir = core_host.gen_units_dir,
         .fusion_metal_units = fusion_metal_units_lp,
         .verify_readonly_inputs = verify_readonly_inputs,
         .export_modules = true,
@@ -2120,6 +2091,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .test_probes = true,
         .precompile = false,
+        .shared_gen_units_dir = core_host.gen_units_dir,
         .fusion_metal_units = fusion_metal_units_lp,
         .verify_readonly_inputs = verify_readonly_inputs,
     });
@@ -3430,10 +3402,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
         },
     });
     const kg_elem_tests = addQsTest(b, "quickgroup-elem-test", kg_elem_test_mod, filters);
     const run_kg_elem = b.addRunArtifact(kg_elem_tests);
+    run_kg_elem.setCwd(b.path("."));
     const kg_elem_step = b.step("quickgroup-elem-test", "Run quickgroup-elem single-owner manifest and entry conformance tests");
     kg_elem_step.dependOn(&run_kg_elem.step);
     test_step.dependOn(kg_elem_step);
@@ -3480,6 +3454,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_mod },
         },
     });
+    kg_rdna_sampling_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = core.gen_units_dir.path(b, "backends/rdna_sampling.tsv"),
+    });
     const kg_rdna_sampling_tests = addQsTest(b, "quickgroup-rdna-sampling-test", kg_rdna_sampling_mod, filters);
     const run_kg_rdna_sampling = b.addRunArtifact(kg_rdna_sampling_tests);
     const kg_rdna_sampling_step = b.step("quickgroup-rdna-sampling-test", "Run quickgroup-rdna-sampling provenance, ABI, and CPU reference tests");
@@ -3495,6 +3472,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
         },
+    });
+    kg_rdna_attn_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = core.gen_units_dir.path(b, "backends/rdna_attn.tsv"),
     });
     const kg_rdna_attn_tests = addQsTest(b, "quickgroup-rdna-attn-test", kg_rdna_attn_mod, filters);
     const run_kg_rdna_attn = b.addRunArtifact(kg_rdna_attn_tests);
@@ -3588,6 +3568,12 @@ pub fn build(b: *std.Build) void {
             .install_subdir = "precompiled_metallibs",
         });
         precompile_metallibs_step.dependOn(&install_precompiled.step);
+        const install_bf16_allow = b.addInstallFileWithDir(
+            core.gen_units_dir.path(b, "bf16-fptrunc-allowlist.tsv"),
+            .prefix,
+            "precompiled_metallibs/bf16-fptrunc-allowlist.tsv",
+        );
+        precompile_metallibs_step.dependOn(&install_bf16_allow.step);
     }
 
     // Composable Apple Metal 4.0 NAX INT8 MatmulCore, MoE, GEMV, loaders, scale folds, and epilogues.
@@ -3670,7 +3656,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/groups/attn/quickpack.yaml"),
     });
     kg_attn_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = b.path("packages/groups/attn/backends.tsv"),
+        .root_source_file = core.gen_units_dir.path(b, "backends/attn.tsv"),
     });
     kg_attn_mod.addAnonymousImport("NOTICE", .{
         .root_source_file = b.path("packages/groups/attn/NOTICE"),
@@ -4611,6 +4597,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .precompile = false,
         .shared_precompiled = core.precompiled_metallibs,
+        .shared_gen_units_dir = core_host.gen_units_dir,
         .fusion_metal_units = fusion_metal_units_lp,
         .is_plugin = true,
         .verify_readonly_inputs = verify_readonly_inputs,

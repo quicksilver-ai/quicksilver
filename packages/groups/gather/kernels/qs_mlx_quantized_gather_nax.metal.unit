@@ -1,0 +1,6 @@
+id = kg_gather_quantized_nax
+backends = metal
+modes = mlx_safe
+metal_std = metal4_0
+source = flatten
+bf16_fptrunc = *	stock_converts	affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1

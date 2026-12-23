@@ -181,39 +181,52 @@ validate_backends_tsv_row() {
     return 0
 }
 
-# Single-owner per-group `.qk.hpp` backend & math-mode declarations (`packages/groups/<group>/backends.tsv`).
-# Fail closed: any `.qk.hpp` with no declaration compiles on ALL backends in `precise` mode.
+# Single-owner per-unit backend & math-mode declarations (`packages/groups/<group>/kernels/**/*.unit`, #1424).
+# Checked-in `backends.tsv` files are forbidden (generated at build time).
+while IFS= read -r stale_btsv; do
+    [ -n "$stale_btsv" ] || continue
+    echo "ERROR: checked-in backends.tsv is forbidden (use per-unit <kernel>.unit files): ${stale_btsv}" >&2
+    exit 1
+done < <(find "${ROOT_DIR}/packages/groups" -type f -name 'backends.tsv' | sort)
+
 DECL_QK_PATHS=()
 DECL_QK_BACKENDS=()
 DECL_QK_MATH_MODES=()
-while IFS= read -r btsv; do
-    [ -n "$btsv" ] || continue
-    bdir="$(dirname "$btsv")"
-    while IFS=$'\t' read -r rel_path backends math_mode extra; do
-        case "$rel_path" in
-            ""|\#*) continue ;;
+while IFS= read -r ufile; do
+    [ -n "$ufile" ] || continue
+    full_qk="${ufile%.unit}"
+    if [ ! -f "$full_qk" ]; then
+        echo "ERROR: ${ufile} declares missing kernel unit file: ${full_qk}" >&2
+        exit 1
+    fi
+    backends=""
+    modes=""
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line="${raw_line%%#*}"
+        line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [ -n "$line" ] || continue
+        case "$line" in
+            backends=*) backends="$(printf '%s' "${line#backends=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" ;;
+            "backends ="*) backends="$(printf '%s' "${line#backends =}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" ;;
+            modes=*) modes="$(printf '%s' "${line#modes=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" ;;
+            "modes ="*) modes="$(printf '%s' "${line#modes =}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" ;;
         esac
-        if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_mode:-}" "${extra:-}"; then
-            echo "ERROR: failed to parse ${btsv}" >&2
+    done < "$ufile"
+    math_mode="$(printf '%s' "$modes" | cut -d',' -f1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if ! validate_backends_tsv_row "$full_qk" "${backends:-}" "${math_mode:-}" ""; then
+        echo "ERROR: failed to parse ${ufile}" >&2
+        exit 1
+    fi
+    for prev in "${DECL_QK_PATHS[@]+"${DECL_QK_PATHS[@]}"}"; do
+        if [ "$prev" = "$full_qk" ]; then
+            echo "ERROR: duplicate declaration in ${ufile}: ${full_qk}" >&2
             exit 1
         fi
-        mm="$math_mode"
-        full_qk="${bdir}/${rel_path}"
-        if [ ! -f "$full_qk" ]; then
-            echo "ERROR: ${btsv} declares missing kernel unit file: ${full_qk}" >&2
-            exit 1
-        fi
-        for prev in "${DECL_QK_PATHS[@]+"${DECL_QK_PATHS[@]}"}"; do
-            if [ "$prev" = "$full_qk" ]; then
-                echo "ERROR: duplicate declaration in ${btsv}: ${full_qk}" >&2
-                exit 1
-            fi
-        done
-        DECL_QK_PATHS+=("$full_qk")
-        DECL_QK_BACKENDS+=("$backends")
-        DECL_QK_MATH_MODES+=("$mm")
-    done < "$btsv"
-done < <(find "${ROOT_DIR}/packages/groups" -type f -name 'backends.tsv' | sort)
+    done
+    DECL_QK_PATHS+=("$full_qk")
+    DECL_QK_BACKENDS+=("$backends")
+    DECL_QK_MATH_MODES+=("$math_mode")
+done < <(find "${ROOT_DIR}/packages/groups" -type f -path '*/kernels/*.unit' | sort)
 
 lookup_qk_backends() {
     local target="$1"

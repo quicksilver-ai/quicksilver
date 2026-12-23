@@ -1,0 +1,6 @@
+id = kg_ops_gemv_bf16
+backends = metal
+modes = mlx_safe
+metal_std = metal3_2
+source = flatten
+bf16_fptrunc = *	stock_converts	gemv_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4_nc0_axpby0

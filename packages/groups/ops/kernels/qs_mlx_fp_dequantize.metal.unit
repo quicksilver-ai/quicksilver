@@ -1,0 +1,6 @@
+id = kg_ops_fp_dequantize_mlx
+backends = metal
+modes = mlx_safe, mlx_stock
+metal_std = metal3_2
+source = flatten
+bf16_fptrunc = *	stock_converts	mxfp4_dequantize_bfloat16_t_gs_32_b_4_hgs_0

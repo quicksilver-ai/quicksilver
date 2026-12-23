@@ -1,0 +1,6 @@
+id = qs_mlx_nax_sdpa
+backends = metal
+modes = precise, fast, mlx_stock
+metal_std = metal4_0
+source = kg_nax.SDPA_MSL
+bf16_fptrunc = *	stock_converts	sdpa_vector_bfloat16_t_128_128

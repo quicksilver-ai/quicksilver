@@ -3,8 +3,8 @@
 """Extract Stock MLX metal::utils() verbatim from the pinned mlx-metal wheel or libmlx.dylib.
 
 Single owner for populating `packages/mlx_stock_metal/jit/utils_preamble.metal` and
-`packages/mlx_stock_metal/MANIFEST.sha256` from the pinned `mlx-metal` archive in
-`scripts/ci/pins.tsv` (no compiler or Xcode path filtering).
+`packages/mlx_stock_metal/jit/utils_preamble.metal.sha256` from the pinned `mlx-metal`
+archive in `scripts/ci/pins.tsv` (no compiler or Xcode path filtering).
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import zipfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG_DIR = REPO_ROOT / "packages" / "mlx_stock_metal"
 OUT_PREAMBLE = PKG_DIR / "jit" / "utils_preamble.metal"
-MANIFEST_PATH = PKG_DIR / "MANIFEST.sha256"
 PINS_TSV = REPO_ROOT / "scripts" / "ci" / "pins.tsv"
 UTILS_MARKER = b"// Auto generated source for mlx/backend/metal/kernels/utils.h"
 
@@ -74,7 +73,7 @@ def check_against_source(source: pathlib.Path, pkg_dir: pathlib.Path, pins_path:
     digest = hashlib.sha256(utils_bytes).hexdigest()
 
     out_preamble = pkg_dir / "jit" / "utils_preamble.metal"
-    manifest_path = pkg_dir / "MANIFEST.sha256"
+    sha_path = pkg_dir / "jit" / "utils_preamble.metal.sha256"
     committed = out_preamble.read_bytes()
     if committed != utils_bytes:
         return (
@@ -82,19 +81,11 @@ def check_against_source(source: pathlib.Path, pkg_dir: pathlib.Path, pins_path:
             f"FAIL: {out_preamble} differs from {source} "
             f"(committed={hashlib.sha256(committed).hexdigest()}, extracted={digest})",
         )
-    manifest_shas = {}
-    for raw in manifest_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) == 2:
-            manifest_shas[parts[1]] = parts[0]
-    if manifest_shas.get("jit/utils_preamble.metal") != digest:
+    recorded = sha_path.read_text(encoding="utf-8").strip() if sha_path.is_file() else None
+    if recorded != digest:
         return (
             False,
-            f"FAIL: {manifest_path} row for jit/utils_preamble.metal "
-            f"({manifest_shas.get('jit/utils_preamble.metal')}) != extracted {digest}",
+            f"FAIL: {sha_path} ({recorded}) != extracted {digest}",
         )
     return (
         True,
@@ -103,43 +94,16 @@ def check_against_source(source: pathlib.Path, pkg_dir: pathlib.Path, pins_path:
 
 
 def sync_preamble(source: pathlib.Path, pkg_dir: pathlib.Path, pins_path: pathlib.Path) -> tuple[int, str]:
-    wheel_url, wheel_sha = read_mlx_metal_pin(pins_path)
+    _, wheel_sha = read_mlx_metal_pin(pins_path)
     lib_bytes = load_libmlx_bytes(source, wheel_sha if source.suffix == ".whl" else None)
     utils_bytes = extract_utils_from_bytes(lib_bytes)
     digest = hashlib.sha256(utils_bytes).hexdigest()
 
     out_preamble = pkg_dir / "jit" / "utils_preamble.metal"
-    manifest_path = pkg_dir / "MANIFEST.sha256"
+    sha_path = pkg_dir / "jit" / "utils_preamble.metal.sha256"
     out_preamble.parent.mkdir(parents=True, exist_ok=True)
     out_preamble.write_bytes(utils_bytes)
-
-    preamble_rel = "jit/utils_preamble.metal"
-    preamble_row = f"{digest}  {preamble_rel}"
-    if manifest_path.is_file():
-        comments: list[str] = []
-        rows: dict[str, str] = {}
-        for raw in manifest_path.read_text(encoding="utf-8").splitlines():
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("#"):
-                comments.append(raw)
-                continue
-            parts = stripped.split()
-            if len(parts) == 2:
-                rows[parts[1]] = f"{parts[0]}  {parts[1]}"
-        rows[preamble_rel] = preamble_row
-        out_lines = comments + [rows[k] for k in sorted(rows)]
-        manifest_text = "\n".join(out_lines) + "\n"
-    else:
-        manifest_text = (
-            "# Stock MLX 0.33.0 Metal files extracted verbatim from the pinned mlx-metal wheel.\n"
-            f"# Wheel pin (scripts/ci/pins.tsv): {wheel_url}\n"
-            f"# Wheel SHA-256: {wheel_sha}\n"
-            "# License: MIT (Copyright Apple Inc.); see NOTICE.\n"
-            f"{preamble_row}\n"
-        )
-    manifest_path.write_text(manifest_text, encoding="utf-8")
+    sha_path.write_text(f"{digest}\n", encoding="utf-8")
     return len(utils_bytes), digest
 
 
@@ -156,7 +120,10 @@ def main() -> int:
         return 0 if ok else 1
 
     nbytes, digest = sync_preamble(args.source, args.pkg_dir, PINS_TSV)
-    print(f"Wrote {args.pkg_dir / 'jit' / 'utils_preamble.metal'} ({nbytes} bytes, sha256={digest}) and {args.pkg_dir / 'MANIFEST.sha256'}")
+    print(
+        f"Wrote {args.pkg_dir / 'jit' / 'utils_preamble.metal'} ({nbytes} bytes, sha256={digest}) "
+        f"and {args.pkg_dir / 'jit' / 'utils_preamble.metal.sha256'}"
+    )
     return 0
 
 

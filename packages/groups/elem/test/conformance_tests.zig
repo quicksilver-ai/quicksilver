@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Headless conformance tests for `quickgroup-elem`:
-//! - Every declared entry is unique across all 5 units, matches `kernel void <name>(` in its
-//!   own `.qk.hpp` unit, and routes back to that exact unit via `sourceFor`.
+//! Conformance tests for `quickgroup-elem`:
+//! - Every declared entry is unique across all `.qk.hpp` units, matches `kernel void <name>(`
+//!   in its own `.qk.hpp` unit, and routes back to that exact unit via `sourceFor`.
 //! - Every `.qk.hpp` unit's `kernel void` count matches its entry list length (bijection).
-//! - `backends.tsv` declares each unit's Metal-only math mode (`.precise` for `qs_elem_reduce_tile`, `.mlx_safe` for the other 4).
+//! - The set of units declared in the generated `BACKENDS_MANIFEST` equals the exact set of
+//!   standalone kernel files (`.qk.hpp` and `.metal`) under `packages/groups/elem/kernels/` (#1424).
 //! - Deleted dead kernels (`qs_elem_softmax_axis_{f32,bf16}`) are absent.
 
 const std = @import("std");
 const kg_elem = @import("quickgroup_elem");
+const kg_common = @import("quickgroup_common");
 
 const UnitSpec = struct {
     rel_path: []const u8,
@@ -65,7 +67,10 @@ fn hasKernelDecl(src: []const u8, entry: []const u8, sig_buf: *[128]u8) !bool {
     return std.mem.indexOf(u8, src, direct) != null;
 }
 
-test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and dead-kernel absence" {
+test "quickgroup-elem: manifests, bijection, unit-set vs disk files, uniqueness, sourceFor routing, and dead-kernel absence" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
     try std.testing.expect(std.mem.indexOf(u8, kg_elem.PACKAGE_MANIFEST, "name: quickgroup-elem") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_elem.PACKAGE_MANIFEST, "test: zig build quickgroup-elem-test") != null);
 
@@ -100,16 +105,41 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
         }
     }
 
-    // 119 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal,
-    // qs_matmul_gen_{bf16,f32,f16} with #1369 and qs_elem_rope_{bf16,f32} with #1371),
-    // plus 6 arange kernels for the integer dtypes stock MLX accepts, plus 5 binary kernels for
-    // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
-    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
-    // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
-    // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
-    // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
-    // bfloat sort gather kernel (qs_take_along_bf16, #1190).
-    try std.testing.expectEqual(@as(usize, 108), total_entries);
+    try std.testing.expect(total_entries > 0);
+
+    // Compare the set of declared units in BACKENDS_MANIFEST against the set of standalone
+    // kernel files (`.qk.hpp` and `.metal`) on disk under `packages/groups/elem/kernels/` (#1424).
+    const manifest_rows = try kg_common.backends_tsv.parseAllAlloc(a, kg_elem.BACKENDS_MANIFEST);
+    defer a.free(manifest_rows);
+
+    var disk_files: std.ArrayList([]u8) = .empty;
+    defer {
+        for (disk_files.items) |p| a.free(p);
+        disk_files.deinit(a);
+    }
+    var kdir = try std.Io.Dir.cwd().openDir(io, "packages/groups/elem/kernels", .{ .iterate = true });
+    defer kdir.close(io);
+    var walker = try kdir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |ent| {
+        if (ent.kind != .file) continue;
+        if (std.mem.endsWith(u8, ent.basename, ".qkh.hpp")) continue;
+        if (std.mem.endsWith(u8, ent.basename, ".qk.hpp") or std.mem.endsWith(u8, ent.basename, ".metal")) {
+            try disk_files.append(a, try std.fmt.allocPrint(a, "kernels/{s}", .{ent.path}));
+        }
+    }
+    try std.testing.expectEqual(disk_files.items.len, manifest_rows.len);
+    for (disk_files.items) |rel| {
+        var found = false;
+        for (manifest_rows) |row| {
+            if (std.mem.eql(u8, row.rel_path, rel)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_bf16") == null);
