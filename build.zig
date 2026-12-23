@@ -109,6 +109,7 @@ const CoreModules = struct {
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
     quickgroup_nax: *std.Build.Module,
+    mlx_stock_metal: *std.Build.Module,
     quickgroup_gather_msl: *std.Build.Module,
     metal_flatten: *std.Build.Module,
     math_mode: *std.Build.Module,
@@ -166,6 +167,7 @@ const CoreModules = struct {
             self.quickgroup_llm,
             self.quickgroup_ops,
             self.quickgroup_nax,
+            self.mlx_stock_metal,
             self.quickgroup_gather_msl,
             self.metal_flatten,
             self.math_mode,
@@ -347,6 +349,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(kg_nax_create);
 
+    const mlx_stock_metal_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("packages/mlx_stock_metal/root.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const mlx_stock_metal_mod = if (opts.export_modules)
+        b.addModule("mlx_stock_metal", mlx_stock_metal_create)
+    else
+        b.createModule(mlx_stock_metal_create);
+
     const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
         const stub_wf = b.addWriteFiles();
         break :blk stub_wf.add("fusion_metal_units_stub.zig",
@@ -394,6 +406,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/gather/kernels/qs_mlx_gather_offsets.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_gather.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_gather_nax.metal",
+        "packages/groups/gather/kernels/qs_mlx_quantized_qmm_nax.metal",
+        "packages/groups/gather/kernels/qs_mlx_quantized_qmm.metal",
     }) |wrapper| {
         flatten_gather.addFileArg(b.path(wrapper));
     }
@@ -665,6 +679,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+            .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
@@ -731,6 +746,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_llm", .module = kg_llm_mod },
                 .{ .name = "quickgroup_ops", .module = kg_ops_mod },
                 .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+                .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "metal_units", .module = metal_units_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
@@ -784,6 +800,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
         .quickgroup_nax = kg_nax_mod,
+        .mlx_stock_metal = mlx_stock_metal_mod,
         .quickgroup_gather_msl = kg_gather_msl_mod,
         .metal_flatten = metal_flatten_mod,
         .math_mode = math_mode_mod,

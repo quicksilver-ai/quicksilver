@@ -859,12 +859,13 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
     }
 
     // X14: 256-thread shared-memory tree Argmax verified bit-exact against CPU reference and production `qs.ext.llm.greedyArgmax`
-    // across ties, tail index, negative rows, leading-NaN row, mid-row NaN (col 137), and all-NaN row.
+    // across ties, tail index, negative rows, leading-NaN row, mid-row NaN (col 137), all-NaN row,
+    // and same-thread finite-before-NaN (col 137 finite max, col 393 = 137+256 NaN -> 393).
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_6E01 });
         defer case.deinit();
 
-        const d = try case.dims(.{ .rows = 7, .width = 2047 });
+        const d = try case.dims(.{ .rows = 8, .width = 2047 });
         const rows: usize = @intCast(d.rows);
         const width: usize = @intCast(d.width);
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -896,6 +897,9 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         // Row 6: mid-row NaN at col 137 (non-warp-0) with finite peak at col 500
         lg_host[6 * width + 137] = 0x7FC0;
         lg_host[6 * width + 500] = qs.f32ToBf16(7.0);
+        // Row 7: same thread (tid=137) visits finite max at col 137 before NaN at col 393 (137+256) -> 393
+        lg_host[7 * width + 137] = qs.f32ToBf16(10.0);
+        lg_host[7 * width + 393] = 0x7FC0;
 
         const logits_op = try case.input("logits", .bfloat16, &.{ d.rows, d.width }, .{
             .layout = .packed_no_contract,
@@ -924,14 +928,15 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         enc.end();
         _ = try cb.commitAndWait();
 
-        var want_ids: [7]i32 = undefined;
-        var want_vals: [7]f32 = undefined;
+        var want_ids: [8]i32 = undefined;
+        var want_vals: [8]f32 = undefined;
         for (0..rows) |r| {
             const ref = greedyArgmaxRowRef(lg_host[r * width ..][0..width]);
             want_ids[r] = ref.id;
             want_vals[r] = ref.val;
         }
         try std.testing.expectEqualSlices(i32, &.{ 37, 2046, 512, 0 }, want_ids[0..4]);
+        try std.testing.expectEqual(@as(i32, 393), want_ids[7]);
         try ids_op.expectEqual(i32, &want_ids);
         try ref_ids_op.expectEqual(i32, &want_ids);
         try ids_op.expectSameAs(i32, ref_ids_op);

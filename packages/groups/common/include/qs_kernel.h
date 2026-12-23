@@ -799,62 +799,47 @@ QS_FUNC QS_FORCEINLINE float qs_simd32_max_precise(float v) {
 }
 
 // Single-owner MLX 0.33.0 float ordering helpers (#922, #1190).
-// Bit-level NaN detection (`qs_isnan_f32_bits`) is safe under all math modes.
-// Under `QS_FAST_MATH` (`-fno-signed-zeros` / `-ffinite-math-only`), comparing on
-// ordered integer keys prevents fast-math from folding `(a >= b) ? a : b` into
-// hardware `fmax`/`fmin` or collapsing `-0.0` and `+0.0`.
+// Bit-level NaN detection (`qs_isnan_f32_bits`) and integer order-key comparison
+// (`qs_f32_bits_to_order_key`) keep semantics identical across `precise`, `mlx_safe`,
+// and `fast` and independent of hardware DAZ:
+//   - -0.0, +0.0, and all f32 subnormals (`(u & 0x7F800000u) == 0u`) collapse to `0x80000000u`.
+//   - Normal and infinite values preserve exact IEEE-754 ascending order.
 QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_bits_to_order_key(qs_u32 u) {
-    if ((u & 0x7FFFFFFFu) == 0u) return 0x80000000u;
+    if ((u & 0x7F800000u) == 0u) return 0x80000000u;
     return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
 }
 // Maximum matching MLX CumMax::combine(cur, prev) and Reduce Max::operator()(acc, val):
-// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0).
+// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0/subnormals).
 QS_FUNC QS_FORCEINLINE float qs_fmax_mlx_ge(float a, float b) {
     const qs_u32 ua = qs_f32_to_bits(a);
     const qs_u32 ub = qs_f32_to_bits(b);
     if (qs_isnan_f32_bits(ua) || qs_isnan_f32_bits(ub)) return qs_qnan_f32();
-#if defined(QS_FAST_MATH)
     return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) >= qs_f32_bits_to_order_key(ub)) ? ua : ub);
-#else
-    return (a >= b) ? a : b;
-#endif
 }
 // Minimum matching MLX CumMin::combine(cur, prev) and Reduce Min::operator()(acc, val):
-// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0).
+// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0/subnormals).
 QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_le(float a, float b) {
     const qs_u32 ua = qs_f32_to_bits(a);
     const qs_u32 ub = qs_f32_to_bits(b);
     if (qs_isnan_f32_bits(ua) || qs_isnan_f32_bits(ub)) return qs_qnan_f32();
-#if defined(QS_FAST_MATH)
     return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) <= qs_f32_bits_to_order_key(ub)) ? ua : ub);
-#else
-    return (a <= b) ? a : b;
-#endif
 }
 // Binary elementwise max/min matching MLX binary_ops.h Maximum(a, b) / Minimum(a, b) and clip:
 // preserves `a`'s NaN bits if `a` is NaN, else `b`'s NaN bits if `b` is NaN;
-// selects second arg `b` on == ties (including -0/+0).
+// selects second arg `b` on == ties (including -0/+0/subnormals).
 QS_FUNC QS_FORCEINLINE float qs_fmax_mlx_gt(float a, float b) {
     const qs_u32 ua = qs_f32_to_bits(a);
     const qs_u32 ub = qs_f32_to_bits(b);
     if (qs_isnan_f32_bits(ua)) return qs_bits_to_f32(ua);
     if (qs_isnan_f32_bits(ub)) return qs_bits_to_f32(ub);
-#if defined(QS_FAST_MATH)
     return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) > qs_f32_bits_to_order_key(ub)) ? ua : ub);
-#else
-    return (a > b) ? a : b;
-#endif
 }
 QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_lt(float a, float b) {
     const qs_u32 ua = qs_f32_to_bits(a);
     const qs_u32 ub = qs_f32_to_bits(b);
     if (qs_isnan_f32_bits(ua)) return qs_bits_to_f32(ua);
     if (qs_isnan_f32_bits(ub)) return qs_bits_to_f32(ub);
-#if defined(QS_FAST_MATH)
     return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) < qs_f32_bits_to_order_key(ub)) ? ua : ub);
-#else
-    return (a < b) ? a : b;
-#endif
 }
 // Native f16 bitwise max/min matching MLX binary_ops.h Maximum<half> / Minimum<half>:
 // preserves f16 NaN sign and payload without hardware half<->float canonicalization.
@@ -1147,9 +1132,10 @@ QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
 // Single-owner MLX 0.33.0 ArgMax comparator (#922 K05/K06, PD7, #1190):
 // Returns true iff `(cand_v, cand_i)` strictly beats `(best_v, best_i)`:
 //   1. Any NaN beats any non-NaN; between two NaNs, strictly lower index wins.
-//   2. Among non-NaNs, higher value wins; on == ties (incl. -0.0 == +0.0), lower index wins.
-// Bit-level NaN checks and fast-math integer order-key comparison keep semantics identical
-// across `precise`, `mlx_safe`, and `fast`.
+//   2. Among non-NaNs, higher order key wins (`-0.0`, `+0.0`, and f32 subnormals share
+//      key `0x80000000u`); on ties, strictly lower index wins.
+// Bit-level NaN checks and integer order-key comparison keep semantics identical across
+// `precise`, `mlx_safe`, and `fast` and independent of hardware DAZ.
 QS_FUNC QS_FORCEINLINE bool qs_argmax_better_mlx(
     float cand_v,
     qs_u32 cand_i,
@@ -1162,19 +1148,14 @@ QS_FUNC QS_FORCEINLINE bool qs_argmax_better_mlx(
     const bool best_nan = qs_isnan_f32_bits(ub);
     if (cand_nan) return !best_nan || (cand_i < best_i);
     if (best_nan) return false;
-#if defined(QS_FAST_MATH)
     const qs_u32 kc = qs_f32_bits_to_order_key(uc);
     const qs_u32 kb = qs_f32_bits_to_order_key(ub);
     return (kc > kb) || ((kc == kb) && (cand_i < best_i));
-#else
-    return (cand_v > best_v) || ((cand_v == best_v) && (cand_i < best_i));
-#endif
 }
 
 // Single-owner 256-thread shared-memory greedy argmax halving tree (lowest-index tie-breaking,
 // exact MLX NaN-first semantics). Shared by `qs_llm_greedy_argmax_{bf16,f32}`,
-// Shared by `qs_argmax_axis_{1p,p1,p2}_{f32,bf16}`, `qs_argmax_axis_{f32,bf16}`,
-// `qs_greedy_argmax_{bf16,f32}`, `qs_random_categorical`, and fusion `RowArgmaxMapCore`.
+// `qs_argmax_axis_{f32,bf16}`, `qs_random_categorical`, and fusion `RowArgmaxMapCore`.
 #define QS_GREEDY_ARGMAX_REDUCE_TG256(have_, best_v_, best_i_, tid_, tg_val_, tg_idx_) \
     do { \
         (tg_val_)[(tid_)] = (best_v_); \
@@ -1198,8 +1179,7 @@ QS_FUNC QS_FORCEINLINE bool qs_argmax_better_mlx(
     } while (0)
 
 // Single-owner IEEE-754 order-preserving f32 <-> u32 key bijection.
-// Shared by `pr2_sampling_cores.qkh.hpp` (SMP-05), fusion `RowBoundedTopKMapCore`,
-// and `qs_f32_sort_key_mlx` (`qs_elem_index_sort_quant.qk.hpp`).
+// Shared by `pr2_sampling_cores.qkh.hpp` (SMP-05) and fusion `RowBoundedTopKMapCore`.
 QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_ord(float x) {
     if (x == 0.0f) x = 0.0f;
     const qs_u32 u = qs_f32_to_bits(x);
@@ -1208,11 +1188,14 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_ord(float x) {
 
 // Single-owner MLX 0.33.0 float sort key (#922 K01-K03, #1190):
 //   - NaN -> 0xFFFFFFFFu (sorts last, stably by index).
-//   - -0.0, +0.0 (and DAZ-flushed f32/bf16 subnormals on Metal) -> 0x80000000u (stable by index).
+//   - -0.0, +0.0, and f32 subnormals -> 0x80000000u (bit-level rule via
+//     `qs_f32_bits_to_order_key`, identical across `precise`/`mlx_safe`/`fast`
+//     and independent of hardware DAZ).
 //   - All other values preserve IEEE-754 ascending order.
 QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_sort_key_mlx(float x) {
-    if (qs_isnan_f32(x)) return 0xFFFFFFFFu;
-    return qs_f32_to_ord(x);
+    const qs_u32 u = qs_f32_to_bits(x);
+    if (qs_isnan_f32_bits(u)) return 0xFFFFFFFFu;
+    return qs_f32_bits_to_order_key(u);
 }
 
 // Single-owner signed i32 -> order-preserving u32 key (#922 K04).

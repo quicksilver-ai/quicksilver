@@ -116,7 +116,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
         &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
     );
     defer gen.deinit(std.testing.allocator);
-    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+    const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
 
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
@@ -480,6 +480,8 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             ca: m.mlx_array,
             cb: m.mlx_array,
             cc: m.mlx_array,
+            fill_val: m.mlx_array,
+            pad_val: m.mlx_array,
             r_dim: i32,
             h_dim: i32,
             ur_dim: i32,
@@ -560,15 +562,11 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&concat3, c3_vec, 1, st));
 
             // 5. `mlx_full` and `mlx_pad` with host f32 scalar converted to bf16 on CPU inside session.
-            const fill_val = m.mlx_array_new_float(0.75);
-            defer _ = m.mlx_array_free(fill_val);
             const full_sh = [_]c_int{ @intCast(r_dim), @intCast(h_dim) };
             var filled = m.mlx_array_new();
             defer _ = m.mlx_array_free(filled);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&filled, &full_sh, 2, fill_val, .bfloat16, st));
 
-            const pad_val = m.mlx_array_new_float(-0.5);
-            defer _ = m.mlx_array_free(pad_val);
             const pad_axes = [_]c_int{1};
             const pad_lo = [_]c_int{@intCast(plo)};
             const pad_hi = [_]c_int{@intCast(phi)};
@@ -606,9 +604,11 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
         }
     };
 
-    const ref_serial = try Runner.run(std.testing.allocator, false, x_op.mlx_arr.?, y_op.mlx_arr.?, w_op.mlx_arr.?, upd1_op.mlx_arr.?, upd2_op.mlx_arr.?, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, d.R, d.H, d.U_r, d.U_c, row_a, row_b, col_a, col_b, @intCast(pad_lo_c), @intCast(pad_hi_c), cat2_elems, cat3_elems, s);
+    const fill_val_op = try case.mlxScalar("fill_val", .float32, .{ .literal_f32 = &.{0.75} });
+    const pad_val_op = try case.mlxScalar("pad_val", .float32, .{ .literal_f32 = &.{-0.5} });
+    const ref_serial = try Runner.run(std.testing.allocator, false, x_op.mlx_arr.?, y_op.mlx_arr.?, w_op.mlx_arr.?, upd1_op.mlx_arr.?, upd2_op.mlx_arr.?, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, fill_val_op.mlx_arr.?, pad_val_op.mlx_arr.?, d.R, d.H, d.U_r, d.U_c, row_a, row_b, col_a, col_b, @intCast(pad_lo_c), @intCast(pad_hi_c), cat2_elems, cat3_elems, s);
     defer ref_serial.deinit(std.testing.allocator);
-    const got_conc = try Runner.run(std.testing.allocator, true, x_op.mlx_arr.?, y_op.mlx_arr.?, w_op.mlx_arr.?, upd1_op.mlx_arr.?, upd2_op.mlx_arr.?, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, d.R, d.H, d.U_r, d.U_c, row_a, row_b, col_a, col_b, @intCast(pad_lo_c), @intCast(pad_hi_c), cat2_elems, cat3_elems, s);
+    const got_conc = try Runner.run(std.testing.allocator, true, x_op.mlx_arr.?, y_op.mlx_arr.?, w_op.mlx_arr.?, upd1_op.mlx_arr.?, upd2_op.mlx_arr.?, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, fill_val_op.mlx_arr.?, pad_val_op.mlx_arr.?, d.R, d.H, d.U_r, d.U_c, row_a, row_b, col_a, col_b, @intCast(pad_lo_c), @intCast(pad_hi_c), cat2_elems, cat3_elems, s);
     defer got_conc.deinit(std.testing.allocator);
 
     // Serial mode must emit zero concurrent-encoder barriers; concurrent mode must emit strictly
@@ -792,8 +792,7 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
         var y_out = m.mlx_array_new();
         defer _ = m.mlx_array_free(y_out);
 
-        const bias_scalar = m.mlx_array_new_float(0.25);
-        defer _ = m.mlx_array_free(bias_scalar);
+        const bias_scalar = (try case.mlxScalar("bias_scalar", .float32, .{ .literal_f32 = &.{0.25} })).mlx_arr.?;
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&bias, &sh, 2, bias_scalar, .bfloat16, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&nx, dyn_x, w_arr, 1e-6, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&scaled_s, dyn_s, ext_scale, s));
@@ -821,10 +820,8 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
     }
 
     // Reference PG=0 (serial NativeDirectSession) over the exact same 3 rounds.
-    const ref_scale = m.mlx_array_new_float(0.5);
-    defer _ = m.mlx_array_free(ref_scale);
-    const ref_bias_s = m.mlx_array_new_float(0.25);
-    defer _ = m.mlx_array_free(ref_bias_s);
+    const ref_scale = (try case.mlxScalar("ref_scale", .float32, .{ .literal_f32 = &.{0.5} })).mlx_arr.?;
+    const ref_bias_s = (try case.mlxScalar("ref_bias_s", .float32, .{ .literal_f32 = &.{0.25} })).mlx_arr.?;
 
     const xs = [_]m.mlx_array{ x1_arr, x2_arr, x3_arr };
     const ng_all = [_][2]m.mlx_array{ r1_outs, r2_outs, r3_outs };
@@ -879,21 +876,24 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
 test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (scheduled/none/every_cmd + inline_bytes + patch_offset)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1900_0001 });
+    defer case.deinit();
 
     // Two disjoint 128-element slices inside a single patch buffer to exercise non-zero patch_rel_offset.
     const n_elems: usize = 128;
     const slice_bytes: usize = n_elems * @sizeOf(u16);
-    const in_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
-    const ref_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
-    const baked_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
-    const mid_t = try arena.allocTensor(&.{ @intCast(n_elems) }, .bfloat16);
-
-    const in_u16: [*]u16 = @ptrCast(@alignCast(in_t.hostPtr().?));
+    var in_vals: [n_elems * 2]u16 = undefined;
     for (0..n_elems * 2) |i| {
-        in_u16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.125);
+        in_vals[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.125);
     }
+    const in_op = try case.input("in", .bfloat16, &.{@intCast(n_elems * 2)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &in_vals } });
+    const ref_op = try case.output("ref", .bfloat16, &.{@intCast(n_elems * 2)}, .{ .layout = .packed_no_contract });
+    const baked_op = try case.output("baked", .bfloat16, &.{@intCast(n_elems * 2)}, .{ .layout = .packed_no_contract });
+    const mid_op = try case.scratch("mid", .bfloat16, &.{@intCast(n_elems)}, .{ .layout = .packed_no_contract });
+    const in_t = in_op.tensor;
+    const ref_t = ref_op.tensor;
+    const baked_t = baked_op.tensor;
+    const mid_t = mid_op.tensor;
 
     const src =
         \\#include <metal_stdlib>
@@ -946,6 +946,9 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
+            if (in_t.owner) |own| try cb.addGraphHold(own);
+            if (mid_t.owner) |own| try cb.addGraphHold(own);
+            if (ref_t.owner) |own| try cb.addGraphHold(own);
             var enc = if (mode == .none) try cb.beginCompute() else try cb.beginComputeConcurrent();
             try graph.replayWithMode(&enc, &.{ in_t, ref_t }, mode);
             try std.testing.expectEqual(@as(u32, 2), enc.dispatch_count);
@@ -958,6 +961,9 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
+            if (in_t.owner) |own| try cb.addGraphHold(own);
+            if (mid_t.owner) |own| try cb.addGraphHold(own);
+            if (baked_t.owner) |own| try cb.addGraphHold(own);
             var enc = if (mode == .none) try cb.beginCompute() else try cb.beginComputeConcurrent();
             try graph.replayWithMode(&enc, &.{ in_t, baked_t }, mode);
             try std.testing.expectEqual(@as(u32, 2), enc.dispatch_count);
@@ -973,6 +979,19 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         try std.testing.expect(got_u16[n_elems] != 0x5A5A);
         try std.testing.expectEqualSlices(u16, ref_u16[n_elems .. n_elems * 2], got_u16[n_elems .. n_elems * 2]);
     }
+
+    var want_ref: [n_elems * 2]u16 = @splat(0xA5A5);
+    var want_baked: [n_elems * 2]u16 = @splat(0x5A5A);
+    for (0..n_elems) |i| {
+        const xv = qs.bf16ToF32(in_vals[n_elems + i]);
+        const mv = qs.bf16ToF32(qs.f32ToBf16(@mulAdd(f32, xv, p0.scale, p0.bias)));
+        const yv = qs.f32ToBf16(@mulAdd(f32, mv, p1.scale, p1.bias));
+        want_ref[n_elems + i] = yv;
+        want_baked[n_elems + i] = yv;
+    }
+    try ref_op.expectEqual(u16, &want_ref);
+    try baked_op.expectEqual(u16, &want_baked);
+    try case.finish();
 }
 
 test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves return typed errors" {
@@ -1371,11 +1390,12 @@ test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x0392_0002 });
+    defer case.deinit();
 
-    const a = m.mlx_array_new_float(1.0);
-    defer _ = m.mlx_array_free(a);
-    const b = m.mlx_array_new_float(1.0);
-    defer _ = m.mlx_array_free(b);
+    const a = (try case.mlxScalar("a", .float32, .{ .literal_f32 = &.{1.0} })).mlx_arr.?;
+    const b = (try case.mlxScalar("b", .float32, .{ .literal_f32 = &.{1.0} })).mlx_arr.?;
 
     var outer = m.NativeDirectSession.init();
     defer outer.deinit();
@@ -1394,17 +1414,19 @@ test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused
     var got: f32 = 0.0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got, out));
     try std.testing.expectEqual(@as(f32, 2.0), got);
+    try case.finish();
 }
 
 test "gpu: #392 slice A S07 aborted NativeDirectSession fails eval, data, item, waitForEpoch, and sync" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x0392_0007 });
+    defer case.deinit();
 
-    const a = m.mlx_array_new_float(3.0);
-    defer _ = m.mlx_array_free(a);
-    const b = m.mlx_array_new_float(4.0);
-    defer _ = m.mlx_array_free(b);
+    const a = (try case.mlxScalar("a", .float32, .{ .literal_f32 = &.{3.0} })).mlx_arr.?;
+    const b = (try case.mlxScalar("b", .float32, .{ .literal_f32 = &.{4.0} })).mlx_arr.?;
 
     var out = m.mlx_array_new();
     defer _ = m.mlx_array_free(out);
@@ -1440,17 +1462,19 @@ test "gpu: #392 slice A S07 aborted NativeDirectSession fails eval, data, item, 
     try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, m.waitForEpoch(aborted_ep));
     try std.testing.expect(m.mlx_array_eval(out) != 0);
     try std.testing.expect(m.mlx_array_data_float32(out) == null);
+    try case.finish();
 }
 
 test "gpu: #392 slice A S09 NativeGraph capture on top of NativeDirectSession refuses out-of-order commit" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x0392_0009 });
+    defer case.deinit();
 
-    const a = m.mlx_array_new_float(1.5);
-    defer _ = m.mlx_array_free(a);
-    const b = m.mlx_array_new_float(2.5);
-    defer _ = m.mlx_array_free(b);
+    const a = (try case.mlxScalar("a", .float32, .{ .literal_f32 = &.{1.5} })).mlx_arr.?;
+    const b = (try case.mlxScalar("b", .float32, .{ .literal_f32 = &.{2.5} })).mlx_arr.?;
 
     var ds = m.NativeDirectSession.init();
     defer ds.deinit();
@@ -1475,6 +1499,7 @@ test "gpu: #392 slice A S09 NativeGraph capture on top of NativeDirectSession re
     var got: f32 = 0.0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got, out));
     try std.testing.expectEqual(@as(f32, 4.0), got);
+    try case.finish();
 }
 
 test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler path" {
@@ -1917,7 +1942,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
         defer gen_bad.deinit(std.testing.allocator);
         try std.testing.expectError(
             qs.Error.PipelineCompileFailed,
-            ctx.pipelines.getOrCompile(ctx.dev, gen_bad.source, gen_bad.fn_name_z, .fast),
+            qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_bad, .fast),
         );
     }
     var plain_write_rw = plain_write_ro;
@@ -1926,7 +1951,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
     {
         var gen_ok = try qs.custom_kernel.generateSource(std.testing.allocator, plain_write_rw, &.{x_t}, &.{y_t}, &.{});
         defer gen_ok.deinit(std.testing.allocator);
-        const pso_ok = try ctx.pipelines.getOrCompile(ctx.dev, gen_ok.source, gen_ok.fn_name_z, .fast);
+        const pso_ok = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_ok, .fast);
         const ok_ws = pso_ok.written_slots orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), ok_ws);
         try std.testing.expectEqual(
@@ -2015,7 +2040,7 @@ test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
         };
         var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
         defer gen.deinit(std.testing.allocator);
-        const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+        const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
@@ -2037,7 +2062,7 @@ test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
         };
         var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
         defer gen.deinit(std.testing.allocator);
-        const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+        const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
@@ -2264,6 +2289,195 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
         enc.vt = saved_vt;
         enc.end();
     }
+}
+
+test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, atan2/fmod/sinh/rint, complex64_t, NSError text)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1060_0001 });
+    defer case.deinit();
+
+    // 1. bfloat precise::exp + down_silu + fast::exp (fails to compile on pre-#1060 qs_prelude.h).
+    {
+        const n: usize = 8;
+        const sh = [_]c_int{@intCast(n)};
+        const vals_f32 = [_]f32{ -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 4.0 };
+        var in_bf16: [n]u16 = undefined;
+        for (0..n) |i| {
+            const u: u32 = @bitCast(vals_f32[i]);
+            in_bf16[i] = @intCast((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+        }
+        const x_op = try case.mlxInput("src_exp", .bfloat16, &.{@intCast(n)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &in_bf16 },
+        });
+        const inputs = m.mlx_vector_array_new_value(x_op.mlx_arr.?);
+        defer _ = m.mlx_vector_array_free(inputs);
+
+        const in_names = [_][*:0]const u8{"src"};
+        const out_names = [_][*:0]const u8{ "out_silu", "out_fast" };
+        const ivs = m.mlx_vector_string_new_data(&in_names, in_names.len);
+        defer _ = m.mlx_vector_string_free(ivs);
+        const ovs = m.mlx_vector_string_new_data(&out_names, out_names.len);
+        defer _ = m.mlx_vector_string_free(ovs);
+
+        const k = m.mlx_fast_metal_kernel_new(
+            "qs_1060_bf16_exp",
+            ivs,
+            ovs,
+            \\uint i = thread_position_in_grid.x;
+            \\bfloat16_t v = src[i];
+            \\bfloat16_t pe = metal::precise::exp(-v);
+            \\auto pe_auto = metal::precise::exp(-v);
+            \\out_silu[i] = v / (bfloat16_t(1.0f) + pe);
+            \\out_fast[i] = (i == 3u) ? metal::fast::exp(v) : bfloat16_t(pe_auto);
+            ,
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .bfloat16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .bfloat16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n), 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(n), 1, 1));
+
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, gs));
+        var y_silu = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_silu);
+        var y_fast = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_fast);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_silu, outputs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_fast, outputs, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_silu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_fast));
+        const got_silu = m.mlx_array_data_bfloat16(y_silu).?;
+        const got_fast = m.mlx_array_data_bfloat16(y_fast).?;
+        // At x = 0.0 (idx 3): silu(0) == 0.0 (0x0000), exp(0) == 1.0 (0x3F80).
+        try std.testing.expectEqual(@as(u16, 0x0000), got_silu[3]);
+        try std.testing.expectEqual(@as(u16, 0x3F80), got_fast[3]);
+    }
+
+    // 2. bfloat atan2/fmod/sinh/rint (P07) + complex64_t body arithmetic (P16).
+    {
+        const sh = [_]c_int{4};
+        const a_bf = [_]u16{ 0x3F80, 0x4000, 0xBF80, 0x4040 }; // 1.0, 2.0, -1.0, 3.0
+        const x_op = try case.mlxInput("src_math", .bfloat16, &.{4}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &a_bf },
+        });
+        const inputs = m.mlx_vector_array_new_value(x_op.mlx_arr.?);
+        defer _ = m.mlx_vector_array_free(inputs);
+
+        const in_names = [_][*:0]const u8{"src"};
+        const out_names = [_][*:0]const u8{"dst"};
+        const ivs = m.mlx_vector_string_new_data(&in_names, 1);
+        defer _ = m.mlx_vector_string_free(ivs);
+        const ovs = m.mlx_vector_string_new_data(&out_names, 1);
+        defer _ = m.mlx_vector_string_free(ovs);
+
+        const k = m.mlx_fast_metal_kernel_new(
+            "qs_1060_bf16_math_complex",
+            ivs,
+            ovs,
+            \\uint i = thread_position_in_grid.x;
+            \\bfloat16_t v = src[i];
+            \\bfloat16_t m = metal::atan2(v, bfloat16_t(1.0f)) + metal::fmod(v, bfloat16_t(2.0f))
+            \\             + metal::sinh(v) + metal::rint(v);
+            \\complex64_t z = complex64_t(float(m), 1.0f) * complex64_t(1.0f, -1.0f);
+            \\dst[i] = bfloat16_t(z.real);
+            ,
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .bfloat16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 4, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4, 1, 1));
+
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, gs));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outputs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y));
+        const got = m.mlx_array_data_bfloat16(y).?;
+        // Ensure finite non-NaN output produced from complex64_t * complex64_t.
+        for (0..4) |i| try std.testing.expect((got[i] & 0x7FFF) < 0x7F80);
+    }
+
+    // 3. Compile failure propagates the Metal compiler NSError text into MLX's error handler (#1060).
+    {
+        const ErrCapture = struct {
+            buf: [512]u8 = @splat(0),
+            len: usize = 0,
+            calls: usize = 0,
+            fn onErr(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                const s_msg = std.mem.span(msg);
+                const take = @min(s_msg.len, self.buf.len);
+                @memcpy(self.buf[0..take], s_msg[0..take]);
+                self.len = take;
+                self.calls += 1;
+            }
+        };
+        var cap: ErrCapture = .{};
+        m.mlx_set_error_handler(ErrCapture.onErr, &cap, null);
+        defer m.mlx_set_error_handler(null, null, null);
+
+        const sh = [_]c_int{2};
+        const a_f32 = [_]f32{ 1.0, 2.0 };
+        const x_op = try case.mlxInput("src_err", .float32, &.{2}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &a_f32 },
+        });
+        const inputs = m.mlx_vector_array_new_value(x_op.mlx_arr.?);
+        defer _ = m.mlx_vector_array_free(inputs);
+
+        const in_names = [_][*:0]const u8{"src"};
+        const out_names = [_][*:0]const u8{"dst"};
+        const ivs = m.mlx_vector_string_new_data(&in_names, 1);
+        defer _ = m.mlx_vector_string_free(ivs);
+        const ovs = m.mlx_vector_string_new_data(&out_names, 1);
+        defer _ = m.mlx_vector_string_free(ovs);
+
+        const bad_k = m.mlx_fast_metal_kernel_new(
+            "qs_1060_bad_compile",
+            ivs,
+            ovs,
+            "uint i = thread_position_in_grid.x; dst[i] = definitely_undeclared_ident_1060(src[i]);",
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(bad_k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .float32));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 2, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 2, 1, 1));
+
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outputs, bad_k, inputs, cfg, gs));
+        try std.testing.expect(cap.calls >= 1);
+        const msg = cap.buf[0..cap.len];
+        try std.testing.expect(std.mem.indexOf(u8, msg, "PipelineCompileFailed:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "definitely_undeclared_ident_1060") != null);
+        // Clear latched error so subsequent tests start clean.
+        var drain: [512]u8 = undefined;
+        _ = m.takeError(&drain);
+    }
+    try case.finish();
 }
 
 test "gpu: #1244 a wait polls for its bound, then blocks" {

@@ -98,6 +98,20 @@ kernel void qs_take_along_u16(const device ushort* src [[buffer(0)]], const devi
     const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
+// Native bfloat gather for `mlx_sort_axis` / `mlx_topk_axis`: emits `select i1 ..., bfloat`
+// with zero fpext/fptrunc matching Stock MLX 0.33.0 `sort.h` `merge_step`, so every Metal GPU
+// (native BF16 or Paravirtual) applies the exact same bfloat select lowering to subnormals
+// and non-canonical NaNs as Stock MLX `sort`.
+kernel void qs_take_along_bf16(const device bfloat16_t* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device bfloat16_t* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
+    const uint total = p.outer * p.idx_axis * p.inner;
+    if (tid >= total) return;
+    const uint inn = tid % p.inner;
+    const uint rem = tid / p.inner;
+    const uint o = rem / p.idx_axis;
+    const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
+    const bfloat16_t v = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
+    out[tid] = (p.val_is_scalar == 0u) ? v : as_type<bfloat16_t>(ushort(0x7FC0u));
+}
 kernel void qs_take_along_u32(const device uint* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
     const uint total = p.outer * p.idx_axis * p.inner;
     if (tid >= total) return;
@@ -660,29 +674,40 @@ struct QsQuantParams {
     uint bits;
 };
 
-// Stock MLX affine_quantize (quantized.h): computes in f32, snaps 0.0f onto the integer grid,
-// anchors at the dominant outlier edge and rounds half away from zero. The caller casts scales and
-// biases to w's dtype afterwards, as stock stores them.
-kernel void qs_quantize_affine_f32(
-    const device float* w     [[buffer(0)]],
-    device uint* w_q          [[buffer(1)]],
-    device float* scales      [[buffer(2)]],
-    device float* biases      [[buffer(3)]],
-    constant QsQuantParams& p [[buffer(4)]],
-    uint2 gid                 [[thread_position_in_grid]]) {
+// Stock MLX affine_quantize (quantized.h): reads T (bfloat16 / float16 / float32) directly in
+// registers (no full-matrix f32 upcast, #1313), computes min/max/scale/bias/codes in f32,
+// snaps 0.0f onto the integer grid, anchors at the dominant outlier edge, rounds half away from
+// zero, stores scales/biases directly in T, and packs codes into coalesced u32 words (1 simdgroup
+// per group, up to 4 simdgroups per threadgroup).
+template <typename T>
+inline void qs_quantize_affine_impl(
+    const device T* w,
+    device uint* w_q,
+    device T* scales,
+    device T* biases,
+    constant QsQuantParams& p,
+    uint2 tgid,
+    uint sgi,
+    uint lane,
+    threadgroup uchar (&q_smem)[4][128]) {
     const uint ng = p.K / p.group_size;
-    const uint g = gid.x;
-    const uint r = gid.y;
+    const uint g = tgid.x * 4u + sgi;
+    const uint r = tgid.y;
     if (r >= p.rows || g >= ng) return;
 
     const size_t w_base = size_t(r) * size_t(p.K) + size_t(g) * size_t(p.group_size);
+    const uint vpr = p.group_size >> 5; // 1, 2, or 4 for group_size in {32, 64, 128}
+    float w_reg[4];
     float w_min = INFINITY;
     float w_max = -INFINITY;
-    for (uint i = 0u; i < p.group_size; ++i) {
-        const float v = w[w_base + i];
+    for (uint i = 0u; i < vpr; ++i) {
+        const float v = float(w[w_base + i * 32u + lane]);
+        w_reg[i] = v;
         w_min = metal::fmin(w_min, v);
         w_max = metal::fmax(w_max, v);
     }
+    w_min = simd_min(w_min);
+    w_max = simd_max(w_max);
 
     const float n_bins = float((1u << p.bits) - 1u);
     constexpr float eps = 1e-7f;
@@ -702,30 +727,82 @@ kernel void qs_quantize_affine_f32(
         bias = at_zero ? 0.0f : edge;
     }
 
-    const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
-    scales[sb_off] = scale;
-    biases[sb_off] = bias;
+    if (lane == 0u) {
+        const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
+        scales[sb_off] = T(scale);
+        biases[sb_off] = T(bias);
+    }
+
+    for (uint i = 0u; i < vpr; ++i) {
+        const uint q = uint(metal::clamp(metal::round((w_reg[i] - bias) / scale), 0.0f, n_bins));
+        q_smem[sgi][i * 32u + lane] = uchar(q);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     // Stock's layout: codes as one contiguous LSB-first bitstream along the row, read as
-    // little-endian u32 words. group_size * bits is a multiple of 32 for every admitted pair, so
-    // this group owns whole words and the thread writes them alone. A code that crosses a word
-    // boundary puts its low bits at the top of one word and its high bits at the bottom of the next.
+    // little-endian u32 words. For all admitted (group_size, bits) in {32,64,128} x {2,3,4,5,6,8},
+    // words_per_group = (group_size * bits) / 32 is in [2, 32], so each lane <= words_per_group
+    // packs and writes one whole u32 word coalesced.
     const uint words_per_row = (p.K * p.bits) >> 5;
     const uint words_per_group = (p.group_size * p.bits) >> 5;
-    device uint* q_out = w_q + size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
-    uint packed = 0u;
-    uint bit_off = 0u;
-    for (uint i = 0u; i < p.group_size; ++i) {
-        const float v = w[w_base + i];
-        const uint q = uint(metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins));
-        packed |= q << bit_off;
-        bit_off += p.bits;
-        if (bit_off >= 32u) {
-            *q_out++ = packed;
-            bit_off -= 32u;
-            packed = (bit_off == 0u) ? 0u : (q >> (p.bits - bit_off));
+    if (lane < words_per_group) {
+        const uint bit_start = lane * 32u;
+        const uint bit_end = bit_start + 32u;
+        uint elem = bit_start / p.bits;
+        uint bit_pos = elem * p.bits;
+        uint word = 0u;
+        while (bit_pos < bit_end) {
+            const uint qv = uint(q_smem[sgi][elem]);
+            if (bit_pos < bit_start) {
+                word |= qv >> (bit_start - bit_pos);
+            } else {
+                word |= qv << (bit_pos - bit_start);
+            }
+            elem += 1u;
+            bit_pos += p.bits;
         }
+        device uint* q_out = w_q + size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
+        q_out[lane] = word;
     }
+}
+
+kernel void qs_quantize_affine_f32(
+    const device float* w     [[buffer(0)]],
+    device uint* w_q          [[buffer(1)]],
+    device float* scales      [[buffer(2)]],
+    device float* biases      [[buffer(3)]],
+    constant QsQuantParams& p [[buffer(4)]],
+    uint2 tgid                [[threadgroup_position_in_grid]],
+    uint sgi                  [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]]) {
+    threadgroup uchar q_smem[4][128];
+    qs_quantize_affine_impl<float>(w, w_q, scales, biases, p, tgid, sgi, lane, q_smem);
+}
+
+kernel void qs_quantize_affine_bf16(
+    const device bfloat16_t* w [[buffer(0)]],
+    device uint* w_q           [[buffer(1)]],
+    device bfloat16_t* scales  [[buffer(2)]],
+    device bfloat16_t* biases  [[buffer(3)]],
+    constant QsQuantParams& p  [[buffer(4)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+    threadgroup uchar q_smem[4][128];
+    qs_quantize_affine_impl<bfloat16_t>(w, w_q, scales, biases, p, tgid, sgi, lane, q_smem);
+}
+
+kernel void qs_quantize_affine_f16(
+    const device half* w      [[buffer(0)]],
+    device uint* w_q          [[buffer(1)]],
+    device half* scales       [[buffer(2)]],
+    device half* biases       [[buffer(3)]],
+    constant QsQuantParams& p [[buffer(4)]],
+    uint2 tgid                [[threadgroup_position_in_grid]],
+    uint sgi                  [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]]) {
+    threadgroup uchar q_smem[4][128];
+    qs_quantize_affine_impl<half>(w, w_q, scales, biases, p, tgid, sgi, lane, q_smem);
 }
 
 // Code k of a row stored as MLX's contiguous LSB-first bitstream. Exact for bits in

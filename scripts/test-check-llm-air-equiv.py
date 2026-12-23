@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -167,6 +168,20 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def _active_mock_bin(self) -> Path | None:
         return None if _has_real_metal() else self.mock_bin
 
+    def _copy_shared_dump(self, name: str) -> tuple[Path, Path, dict]:
+        dst = self.tmp / name
+        shutil.copytree(self._shared_dump, dst)
+        manifest_path = dst / "manifest.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return dst, manifest_path, data
+
+    @staticmethod
+    def _find_unit(data: dict, unit_id: str) -> dict:
+        for u in data["units"]:
+            if isinstance(u, dict) and u.get("id") == unit_id:
+                return u
+        raise AssertionError(f"unit {unit_id!r} not found in shared dump")
+
     def test_default_core_invocation_succeeds_from_build_dump(self) -> None:
         res = _run_checker(
             [
@@ -208,7 +223,10 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         repo = self.tmp / "old-baseline-repo"
         repo.mkdir()
         (repo / "build.zig").write_text(
-            'const std = @import("std");\npub fn build(_: *std.Build) void {}\n',
+            'const std = @import("std");\n'
+            'pub fn build(b: *std.Build) void {\n'
+            '    _ = b.option(bool, "precompile-metal", "dummy");\n'
+            '}\n',
             encoding="utf-8",
         )
         subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
@@ -251,6 +269,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, f"expected old baseline refusal, stdout:\n{res.stdout}")
         self.assertNotIn("Traceback", res.stderr)
         self.assertIn(old_sha[:12], res.stderr)
+        self.assertIn("predates build step", res.stderr)
         self.assertIn("dump-metal-units", res.stderr)
         self.assertIn("first accepted commit", res.stderr)
         self.assertIn("no fallback", res.stderr)
@@ -327,6 +346,281 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertNotIn("Traceback", res.stderr)
         self.assertIn("unknown unit", res.stderr)
+
+    def test_failing_baseline_build_shows_zig_stderr_not_predates(self) -> None:
+        """#1319 item 1: baseline with dump-metal-units that fails to build prints zig stderr, not 'predates'."""
+        repo = self.tmp / "broken-baseline-repo"
+        repo.mkdir()
+        sentinel = "intentional-broken-dump-metal-units-sentinel"
+        (repo / "build.zig").write_text(
+            'const std = @import("std");\n'
+            "pub fn build(b: *std.Build) void {\n"
+            '    _ = b.option(bool, "precompile-metal", "dummy");\n'
+            f'    const run = b.addSystemCommand(&.{{ "sh", "-c", "echo {sentinel} >&2; exit 3" }});\n'
+            '    const step = b.step("dump-metal-units", "broken step");\n'
+            "    step.dependOn(&run.step);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test",
+                "commit",
+                "-qm",
+                "broken dump-metal-units baseline",
+            ],
+            check=True,
+        )
+        bad_sha = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+
+        res = _run_checker(
+            [
+                "--repo-root",
+                str(repo),
+                "--baseline-rev",
+                bad_sha,
+                "--candidate-dump",
+                str(self._shared_dump),
+                "--skip-negative",
+                "--kernels",
+                "core:qs_llm_greedy_argmax_bf16",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn(sentinel, res.stderr, f"expected zig stderr sentinel, got:\n{res.stderr}")
+        self.assertNotIn("predates", res.stderr.lower(), f"misclassified failing build as predates:\n{res.stderr}")
+
+    def test_kernels_flag_enforces_emitted_entries_parity_and_non_empty(self) -> None:
+        """#1319 item 2: --kernels still enforces non-empty equal emitted entry lists."""
+        # Case A: one sibling entry dropped while selected kernel remains present.
+        cand_drop, m_drop, data_drop = self._copy_shared_dump("cand-drop-sibling")
+        core_u = self._find_unit(data_drop, "kg_llm_core")
+        self.assertGreater(len(core_u["entries"]), 1)
+        core_u["entries"] = ["qs_llm_greedy_argmax_bf16"]
+        m_drop.write_text(json.dumps(data_drop), encoding="utf-8")
+
+        res = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_drop),
+                "--skip-negative",
+                "--kernels",
+                "core:qs_llm_greedy_argmax_bf16",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res.returncode, 0, f"expected dropped sibling entry to fail:\n{res.stdout}")
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn("emitted entry-point list mismatch", res.stdout)
+
+        # Case B: empty entries list.
+        cand_empty, m_empty, data_empty = self._copy_shared_dump("cand-empty-entries")
+        self._find_unit(data_empty, "kg_llm_core")["entries"] = []
+        m_empty.write_text(json.dumps(data_empty), encoding="utf-8")
+
+        res_empty = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_empty),
+                "--skip-negative",
+                "--kernels",
+                "core:qs_llm_greedy_argmax_bf16",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_empty.returncode, 0, f"expected empty entries to fail:\n{res_empty.stdout}")
+        self.assertNotIn("Traceback", res_empty.stderr)
+        self.assertIn("no declared entries", res_empty.stdout)
+
+        # Case C: missing entries key altogether.
+        cand_missing, m_missing, data_missing = self._copy_shared_dump("cand-missing-entries")
+        del self._find_unit(data_missing, "kg_llm_core")["entries"]
+        m_missing.write_text(json.dumps(data_missing), encoding="utf-8")
+
+        res_missing = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_missing),
+                "--skip-negative",
+                "--kernels",
+                "core:qs_llm_greedy_argmax_bf16",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_missing.returncode, 0, f"expected missing entries key to fail:\n{res_missing.stdout}")
+        self.assertNotIn("Traceback", res_missing.stderr)
+        self.assertIn("[FAIL]", res_missing.stderr)
+
+    def test_metal_std_override_still_enforces_emitted_std_flag(self) -> None:
+        """#1319 item 3: --metal-std both|metal3.2|metal4.0 still compares emitted std_flag."""
+        cand_std, m_std, data_std = self._copy_shared_dump("cand-std-drift")
+        core_u = self._find_unit(data_std, "kg_llm_core")
+        orig_std = core_u["std_flag"]
+        core_u["std_flag"] = "-std=metal4.0" if orig_std != "-std=metal4.0" else "-std=metal3.2"
+        m_std.write_text(json.dumps(data_std), encoding="utf-8")
+
+        for opt in ("both", "metal3.2", "metal4.0", "unit"):
+            with self.subTest(metal_std=opt):
+                res = _run_checker(
+                    [
+                        "--baseline-dump",
+                        str(self._shared_dump),
+                        "--candidate-dump",
+                        str(cand_std),
+                        "--skip-negative",
+                        "--metal-std",
+                        opt,
+                        "--kernels",
+                        "core:qs_llm_greedy_argmax_bf16",
+                    ],
+                    mock_bin=self.mock_bin,
+                )
+                self.assertNotEqual(res.returncode, 0, f"--metal-std {opt} let std_flag drift pass:\n{res.stdout}")
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertIn("emitted std_flag mismatch", res.stdout)
+
+    def test_malformed_unit_records_fail_cleanly_without_traceback(self) -> None:
+        """#1319 item 4: malformed unit records and empty units list report [FAIL] with no traceback."""
+        cases = [
+            ("missing_std_flag", lambda d: self._find_unit(d, "kg_llm_core").pop("std_flag")),
+            ("missing_source_file", lambda d: self._find_unit(d, "kg_llm_core").pop("source_file")),
+            ("missing_cli_flags", lambda d: self._find_unit(d, "kg_llm_core")["modes"][0].pop("cli_flags")),
+            ("non_dict_unit", lambda d: d["units"].insert(0, "not-an-object")),
+            ("empty_modes", lambda d: self._find_unit(d, "kg_llm_core").__setitem__("modes", [])),
+            ("empty_units", lambda d: d.__setitem__("units", [])),
+        ]
+        for case_name, mutate in cases:
+            with self.subTest(case=case_name):
+                cand_dir, m_path, data = self._copy_shared_dump(f"cand-malformed-{case_name}")
+                mutate(data)
+                m_path.write_text(json.dumps(data), encoding="utf-8")
+
+                # Keep negative fixtures enabled on empty_units to cover the StopIteration path.
+                extra = [] if case_name == "empty_units" else ["--skip-negative"]
+                res = _run_checker(
+                    [
+                        "--baseline-dump",
+                        str(self._shared_dump),
+                        "--candidate-dump",
+                        str(cand_dir),
+                        *extra,
+                        "--kernels",
+                        "core:qs_llm_greedy_argmax_bf16",
+                    ],
+                    mock_bin=self.mock_bin,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected {case_name} to fail")
+                self.assertNotIn("Traceback", res.stderr, f"{case_name} raised traceback:\n{res.stderr}")
+                self.assertIn("[FAIL]", res.stderr, f"{case_name} missing [FAIL]:\n{res.stderr}")
+
+    def test_source_sha256_mismatch_fails_closed(self) -> None:
+        """#1319 item 5: mismatched source_sha256 or tampered .metal file fails closed."""
+        # Case A: manifest source_sha256 disagrees with identical .metal bytes (would pass AIR on main).
+        cand_hash, m_hash, data_hash = self._copy_shared_dump("cand-sha-wrong")
+        core_u = self._find_unit(data_hash, "kg_llm_core")
+        core_u["source_sha256"] = "0" * 64 if core_u["source_sha256"] != "0" * 64 else "1" * 64
+        m_hash.write_text(json.dumps(data_hash), encoding="utf-8")
+
+        res_hash = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_hash),
+                "--skip-negative",
+                "--kernels",
+                "core:qs_llm_greedy_argmax_bf16",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_hash.returncode, 0, f"expected wrong source_sha256 to fail:\n{res_hash.stdout}")
+        self.assertNotIn("Traceback", res_hash.stderr)
+        self.assertIn("[FAIL]", res_hash.stderr)
+        self.assertIn("source_sha256", res_hash.stderr)
+
+        # Case B: .metal file tampered on disk without updating manifest source_sha256.
+        cand_dir, _m_path, data = self._copy_shared_dump("cand-sha-tamper")
+        core_u2 = self._find_unit(data, "kg_llm_core")
+        src_path = cand_dir / core_u2["source_file"]
+        src_path.write_text(src_path.read_text(encoding="utf-8") + "\n// tampered\n", encoding="utf-8")
+
+        res = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--skip-negative",
+                "--kernels",
+                "core:qs_llm_greedy_argmax_bf16",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn("[FAIL]", res.stderr)
+        self.assertIn("source_sha256", res.stderr)
+
+    def test_source_file_escape_refused(self) -> None:
+        """#1319 item 5: source_file paths escaping dump_dir (../, absolute, symlink) are refused."""
+        # Copy the real kg_llm_core source outside dump_dir so AIR compilation would pass if confinement were missing.
+        shared_manifest = json.loads((self._shared_dump / "manifest.json").read_text(encoding="utf-8"))
+        shared_core = self._find_unit(shared_manifest, "kg_llm_core")
+        outside = self.tmp / "outside.metal"
+        outside_bytes = (self._shared_dump / shared_core["source_file"]).read_bytes()
+        outside.write_bytes(outside_bytes)
+        outside_sha = hashlib.sha256(outside_bytes).hexdigest()
+
+        for kind in ("dotdot", "absolute", "symlink"):
+            with self.subTest(kind=kind):
+                cand_dir, m_path, data = self._copy_shared_dump(f"cand-escape-{kind}")
+                core_u = self._find_unit(data, "kg_llm_core")
+                if kind == "dotdot":
+                    core_u["source_file"] = "../outside.metal"
+                elif kind == "absolute":
+                    core_u["source_file"] = str(outside.resolve())
+                else:
+                    link_name = "escape_link.metal"
+                    os.symlink(outside, cand_dir / link_name)
+                    core_u["source_file"] = link_name
+                core_u["source_sha256"] = outside_sha
+                m_path.write_text(json.dumps(data), encoding="utf-8")
+
+                res = _run_checker(
+                    [
+                        "--baseline-dump",
+                        str(self._shared_dump),
+                        "--candidate-dump",
+                        str(cand_dir),
+                        "--skip-negative",
+                        "--kernels",
+                        "core:qs_llm_greedy_argmax_bf16",
+                    ],
+                    mock_bin=self.mock_bin,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected {kind} escape to fail:\n{res.stdout}")
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertIn("[FAIL]", res.stderr)
 
     def test_mutant_changed_header_reaches_air_comparison(self) -> None:
         """Mutating qs_rope_math.h flows through build dump into AIR comparison with zero script edits."""

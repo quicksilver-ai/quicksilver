@@ -240,32 +240,24 @@ fn isNanF32Bits(bits: u32) bool {
 
 fn fmaxMlxGeBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a >= b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) >= qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fminMlxLeBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a <= b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) <= qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fmaxMlxGtBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits)) return a_bits;
     if (isNanF32Bits(b_bits)) return b_bits;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a > b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) > qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fminMlxLtBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits)) return a_bits;
     if (isNanF32Bits(b_bits)) return b_bits;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a < b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) < qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax bit-exact across precise, mlx_safe, and fast" {
@@ -276,6 +268,10 @@ test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax
     const vals = [_]u32{
         0x0000_0000, // +0.0
         0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x007F_FFFF, // +max subnormal
+        0x807F_FFFF, // -max subnormal
         0x3F80_0000, // +1.0
         0xBF80_0000, // -1.0
         0x4020_0000, // +2.5
@@ -752,12 +748,15 @@ test "gpu: #1190 PR B / #922 K01-K06 owners.zig: qs_f32_sort_key_mlx and qs_argm
         want_sort_key[i] = qs.mlx.floatToSortKey(@bitCast(bits));
     }
 
-    // All (vals x vals) x 3 index relations (cand_i <, ==, > best_i).
-    // Skip subnormal-vs-zero pairs for argmax_better because Metal DAZ flushes subnormals in non-fast compare,
-    // while keeping +-0, normals, +-inf, and all NaN variants exhaustive.
+    // All (am_vals x am_vals) x 3 index relations (cand_i <, ==, > best_i), including
+    // all subnormal-vs-zero pairs so precise, mlx_safe, and fast obey one explicit bit-level rule.
     const am_vals = [_]u32{
         0x0000_0000, // +0.0
         0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x007F_FFFF, // +max subnormal
+        0x807F_FFFF, // -max subnormal
         0x0080_0000, // +min normal
         0x8080_0000, // -min normal
         0x3F80_0000, // +1.0

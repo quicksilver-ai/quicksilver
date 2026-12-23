@@ -35,6 +35,7 @@ scripts/ci/test-package-graph-trigger.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static
 scripts/ci/test-run-gpu-tests.py	ci:ci.yml:macos-gpu	always	ci	-
 scripts/ci/test-run-test.sh	ci:ci.yml:macos-gpu,ci:ci.yml:fsopen-core-linux	always	ci	-
 scripts/quicktok/test-local-template.py	manual	-	quicktok	Optional local chat-template harness requiring QUICKTOK_LOCAL_TEMPLATE
+scripts/sync-mlx-stock-metal.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/test-adapters.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-

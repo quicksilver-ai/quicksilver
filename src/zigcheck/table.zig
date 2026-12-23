@@ -40,9 +40,11 @@ pub const families = [_]Family{
     .{ .name = "qp_or", .mod = @import("rows/qp_or.zig") },
     .{ .name = "qpk", .mod = @import("rows/qpk.zig") },
     .{ .name = "rep", .mod = @import("rows/rep.zig") },
+    .{ .name = "rt", .mod = @import("rows/rt.zig") },
     .{ .name = "stdio", .mod = @import("rows/stdio.zig") },
     .{ .name = "tl", .mod = @import("rows/tl.zig") },
     .{ .name = "tns", .mod = @import("rows/tns.zig") },
+    .{ .name = "to", .mod = @import("rows/to.zig") },
     .{ .name = "tp", .mod = @import("rows/tp.zig") },
     .{ .name = "ver", .mod = @import("rows/ver.zig") },
 };
@@ -503,9 +505,11 @@ test {
     _ = @import("rows/qp_or.zig");
     _ = @import("rows/qpk.zig");
     _ = @import("rows/rep.zig");
+    _ = @import("rows/rt.zig");
     _ = @import("rows/stdio.zig");
     _ = @import("rows/tl.zig");
     _ = @import("rows/tns.zig");
+    _ = @import("rows/to.zig");
     _ = @import("rows/tp.zig");
     _ = @import("rows/ver.zig");
 }
