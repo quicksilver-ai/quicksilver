@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qc = @import("quickcache");
+const Handle = @import("qslifecycle").Handle;
 
 test "quickcache.restore_point: attention_only vs hybrid clamping and zero-handle skip" {
     const cps = [_]qc.RecurrentCheckpoint{
@@ -353,4 +354,273 @@ test "quickcache.ledger: out-of-order recordRecurrentCheckpoint maintains sorted
 
     _ = try ledger.end(s, 0, null);
     try ledger.close();
+}
+
+// ── 1. Radix Prefix Cache Tests ──────────────────────────────────────────────
+
+test "quickcache.radix_cache: compressed insert, mid-edge split, handle stability, and SSM checkpoints" {
+    var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
+    defer cache.deinit();
+
+    // Insert a 3-page compressed edge [1..12] -> pages [10, 11, 12] with SSM handle 0xA001.
+    const p1 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const ins1 = try cache.insertPrefixWithSsm(&p1, &.{ 10, 11, 12 }, 0xA001);
+    try std.testing.expect(ins1.leaf_node.isValid());
+    try std.testing.expectEqual(@as(u32, 3), ins1.inserted_pages);
+    try std.testing.expectEqual(@as(u32, 0), ins1.reused_pages);
+    try std.testing.expectEqual(@as(u64, 3072), ins1.inserted_bytes);
+    try std.testing.expectEqual(@as(usize, 1), cache.aliveNodeCount());
+
+    // Pin p1 BEFORE splitting to verify existing leaf handle & pin handle stay valid across mid-edge split.
+    const pin1 = try cache.pinChain(ins1.leaf_node);
+    try std.testing.expect(pin1.isValid());
+    try std.testing.expectEqual(@as(u64, 3072), cache.evictableBytes());
+    try std.testing.expectEqual(@as(u64, 0), cache.reclaimableBytes());
+    try std.testing.expectEqual(@as(u64, 3072), cache.pinnedBytes());
+
+    // Insert diverging p2 sharing page 0 [1,2,3,4], diverging at page 1 [90,91,92,93].
+    // Must split p1's compressed edge into prefix([1..4], page 10) -> suffix([5..12], pages [11, 12])
+    // AND inherit p1's pin_count onto the newly created prefix parent!
+    const p2 = [_]i32{ 1, 2, 3, 4, 90, 91, 92, 93 };
+    const ins2 = try cache.insertPrefixWithSsm(&p2, &.{ 999, 20 }, 0xB002);
+    try std.testing.expectEqual(@as(u32, 1), ins2.reused_pages);
+    try std.testing.expectEqual(@as(u32, 1), ins2.inserted_pages);
+    try std.testing.expectEqual(@as(usize, 3), cache.aliveNodeCount());
+    try std.testing.expectEqual(@as(usize, 4), cache.cachedPageCount());
+
+    // Only p2's new unpinned leaf (page 20, 1024 bytes) is reclaimable; p1's prefix+suffix remain pinned!
+    try std.testing.expectEqual(@as(u64, 4096), cache.evictableBytes());
+    try std.testing.expectEqual(@as(u64, 1024), cache.reclaimableBytes());
+    try std.testing.expectEqual(@as(u64, 3072), cache.pinnedBytes());
+
+    // Match p2: must reuse original page 10 (NOT 999) + page 20, and restore SSM 0xB002.
+    var matched: [4]u32 = undefined;
+    const m2 = cache.matchPrefix(&p2, &matched);
+    try std.testing.expectEqual(@as(u32, 2), m2.matched_pages);
+    try std.testing.expectEqual(@as(u32, 8), m2.matched_tokens);
+    try std.testing.expectEqual(@as(u8, 1), m2.exact_node_boundary);
+    try std.testing.expectEqual(@as(u64, 0xB002), m2.ssm_checkpoint_id);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20 }, matched[0..2]);
+
+    // Match p1: still returns [10, 11, 12] and SSM 0xA001.
+    const m1 = cache.matchPrefix(&p1, &matched);
+    try std.testing.expectEqual(@as(u32, 3), m1.matched_pages);
+    try std.testing.expectEqual(@as(u64, 0xA001), m1.ssm_checkpoint_id);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, matched[0..3]);
+
+    // Unpinning original `pin1` (still valid across split!) must unpin BOTH suffix AND split prefix!
+    try cache.unpinChain(pin1);
+    try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytes());
+    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(usize, 0), cache.activePinCount());
+}
+
+test "quickcache.radix_cache: mid-edge pinMatch splits so unmatched suffix stays reclaimable" {
+    var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 2048, 0, .attention_only);
+    defer cache.deinit();
+
+    // 3-page compressed edge [1..12] -> pages [1, 2, 3].
+    const long_seq = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    _ = try cache.insertPrefix(&long_seq, &.{ 1, 2, 3 });
+
+    // Query shares only first page [1,2,3,4], diverges on page 2.
+    const query = [_]i32{ 1, 2, 3, 4, 77, 78, 79, 80 };
+    var out_pages: [4]u32 = undefined;
+    const m = cache.matchPrefix(&query, &out_pages);
+    try std.testing.expectEqual(@as(u32, 1), m.matched_pages);
+    try std.testing.expectEqual(@as(u8, 0), m.exact_node_boundary);
+    try std.testing.expectEqual(@as(u32, 1), m.edge_matched_pages);
+    try std.testing.expectEqual(@as(u32, 1), out_pages[0]);
+
+    // Prompt-aware reclaimable bytes must withhold ONLY the 1 matched page (2048 B), leaving 4096 B!
+    try std.testing.expectEqual(@as(u64, 6144), cache.reclaimableBytes());
+    try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytesFor(&query));
+
+    // `pinMatch` splits the edge and pins ONLY page 1; pages 2 and 3 remain reclaimable!
+    const pin = try cache.pinMatch(m);
+    try std.testing.expect(pin.isValid());
+    try std.testing.expectEqual(@as(u64, 2048), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytes());
+
+    // Trim all reclaimable bytes: must evict pages 3 and 2 (tail-first) and keep pinned page 1.
+    var freed: [4]u32 = undefined;
+    const tr = cache.trimCollect(std.math.maxInt(u64), &freed);
+    try std.testing.expectEqual(@as(u64, 4096), tr.freed_bytes);
+    try std.testing.expectEqual(@as(u32, 2), tr.freed_pages);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, freed[0..2]);
+    try std.testing.expectEqual(@as(usize, 1), cache.cachedPageCount());
+    try std.testing.expectEqual(@as(u64, 0), cache.reclaimableBytes());
+
+    try cache.unpinChain(pin);
+    try std.testing.expectEqual(@as(u64, 2048), cache.trim(std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(usize, 0), cache.cachedPageCount());
+}
+
+test "quickcache.radix_cache: deterministic LRU order, partial leaf tail-trim, and reclaimableFor" {
+    var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0, .attention_only);
+    defer cache.deinit();
+
+    const a = [_]i32{ 1, 2, 3, 4, 5, 6 }; // 3 pages -> [10, 11, 12], older tick
+    const b = [_]i32{ 9, 10, 11, 12 }; // 2 pages -> [20, 21], newer tick
+    _ = try cache.insertPrefix(&a, &.{ 10, 11, 12 });
+    _ = try cache.insertPrefix(&b, &.{ 20, 21 });
+
+    // `reclaimableBytesFor(a)` must exclude all 3000 bytes of `a`, crediting only `b` (2000 bytes).
+    try std.testing.expectEqual(@as(u64, 5000), cache.evictableBytes());
+    try std.testing.expectEqual(@as(u64, 5000), cache.reclaimableBytes());
+    try std.testing.expectEqual(@as(u64, 2000), cache.reclaimableBytesFor(&a));
+    try std.testing.expectEqual(@as(u64, 3000), cache.reclaimableBytesFor(&b));
+
+    // Touch `a` so `b` becomes the LRU victim!
+    var tmp: [4]u32 = undefined;
+    _ = cache.matchPrefix(&a, &tmp);
+
+    // Partial trim of 1000 bytes must tail-shrink `b` (evicting page 21 only, keeping page 20).
+    var freed: [4]u32 = undefined;
+    const t1 = cache.trimCollect(1000, &freed);
+    try std.testing.expectEqual(@as(u64, 1000), t1.freed_bytes);
+    try std.testing.expectEqual(@as(u32, 1), t1.freed_pages);
+    try std.testing.expectEqual(@as(u32, 0), t1.evicted_nodes);
+    try std.testing.expectEqual(@as(u32, 21), freed[0]);
+    try std.testing.expectEqual(@as(usize, 4), cache.cachedPageCount());
+
+    // Prefix [9, 10] of `b` still hits page 20!
+    const mb = cache.matchPrefix(&b, &tmp);
+    try std.testing.expectEqual(@as(u32, 1), mb.matched_pages);
+    try std.testing.expectEqual(@as(u32, 20), tmp[0]);
+
+    // Now `b` was touched more recently than `a`, so next trim evicts `a` first (pages 12, 11, 10).
+    const t2 = cache.trimCollect(2500, &freed);
+    try std.testing.expectEqual(@as(u64, 3000), t2.freed_bytes);
+    try std.testing.expectEqual(@as(u32, 3), t2.freed_pages);
+    try std.testing.expectEqual(@as(u32, 1), t2.evicted_nodes);
+    try std.testing.expectEqualSlices(u32, &.{ 12, 11, 10 }, freed[0..3]);
+}
+
+test "quickcache.radix_cache (#389): stale evicted node handle cannot pin or corrupt reused live node" {
+    var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0, .attention_only);
+    defer cache.deinit();
+
+    const a = [_]i32{ 1, 2 };
+    const b = [_]i32{ 9, 10 };
+    const ins_a = try cache.insertPrefix(&a, &.{10});
+    var tmp: [2]u32 = undefined;
+    const match_a = cache.matchPrefix(&a, &tmp);
+
+    // Evict node A, freeing slot 0 in `SlotTable(Node)`.
+    try std.testing.expectEqual(@as(u64, 1000), cache.trim(1000));
+
+    // Insert node B, reusing table slot 0 at a bumped generation.
+    const ins_b = try cache.insertPrefix(&b, &.{20});
+    try std.testing.expectEqual(ins_a.leaf_node.slot, ins_b.leaf_node.slot);
+    try std.testing.expect(ins_a.leaf_node.generation != ins_b.leaf_node.generation);
+    try std.testing.expect(!Handle.eql(ins_a.leaf_node, ins_b.leaf_node));
+
+    // Pin live node B.
+    const pin_b = try cache.pinChain(ins_b.leaf_node);
+    try std.testing.expectEqual(@as(u64, 1000), cache.pinnedBytes());
+
+    // Stale handles from evicted node A and cross-domain handles (node -> unpinChain, pin -> pinChain)
+    // must all fail with `StaleHandle` without disturbing B.
+    try std.testing.expectError(error.StaleHandle, cache.pinChain(ins_a.leaf_node));
+    try std.testing.expectError(error.StaleHandle, cache.pinMatch(match_a));
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(ins_a.leaf_node));
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(ins_b.leaf_node));
+    try std.testing.expectError(error.StaleHandle, cache.pinChain(pin_b));
+    try std.testing.expectError(error.StaleHandle, cache.pinChain(Handle.invalid));
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(Handle.invalid));
+    try std.testing.expectEqual(@as(u64, 1000), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u32, 1), cache.nodePinCount(ins_b.leaf_node));
+
+    // Cleanly unpin B.
+    try cache.unpinChain(pin_b);
+    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
+}
+
+test "quickcache.radix_cache (#388): double unpinChain refuses stale pin handle and preserves sibling ancestor pin" {
+    var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0, .attention_only);
+    defer cache.deinit();
+
+    // Shared parent P=[1,2] (page 10) with two sibling leaves A=[3,4] (page 20) and B=[9,9] (page 30).
+    const sA = [_]i32{ 1, 2, 3, 4 };
+    const sB = [_]i32{ 1, 2, 9, 9 };
+    const insA = try cache.insertPrefix(&sA, &.{ 10, 20 });
+    const insB = try cache.insertPrefix(&sB, &.{ 10, 30 });
+
+    // Holder 1 pins and unpins A.
+    const pinA = try cache.pinChain(insA.leaf_node);
+    try cache.unpinChain(pinA);
+
+    // Holder 2 pins B (pins B + shared parent P -> 2000 pinned, 1000 reclaimable for A).
+    const pinB = try cache.pinChain(insB.leaf_node);
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
+
+    // Stale second unpin of A MUST fail with `StaleHandle` and MUST NOT touch shared parent P!
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(pinA));
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
+
+    // Trim must evict ONLY unpinned A (page 20), NEVER shared parent P (page 10) or B (page 30)!
+    var freed: [4]u32 = undefined;
+    const tr = cache.trimCollect(std.math.maxInt(u64), &freed);
+    try std.testing.expectEqual(@as(u32, 1), tr.freed_pages);
+    try std.testing.expectEqual(@as(u32, 20), freed[0]);
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+
+    // Two concurrent pin holders on the same leaf get distinct pin handles; unpinning one twice
+    // cannot release the other holder's pin.
+    const pinB2 = try cache.pinChain(insB.leaf_node);
+    try std.testing.expect(!Handle.eql(pinB, pinB2));
+    try std.testing.expectEqual(@as(u32, 2), cache.nodePinCount(insB.leaf_node));
+    try cache.unpinChain(pinB);
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(pinB));
+    try std.testing.expectEqual(@as(u32, 1), cache.nodePinCount(insB.leaf_node));
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+
+    try cache.unpinChain(pinB2);
+    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 2000), cache.reclaimableBytes());
+}
+
+
+test "quickcache (#1023): unrelated SSM entry in cache must never alter another prefix's restore position" {
+    const p12 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const unrelated = [_]i32{ 91, 92, 93, 94 };
+
+    // Attention-only cache: 12-token prefix restores 12 tokens BOTH alone AND next to an unrelated SSM=77 entry.
+    var cache_alone = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .attention_only);
+    defer cache_alone.deinit();
+    _ = try cache_alone.insertPrefix(&p12, &.{ 10, 11, 12 });
+    var out_a: [4]u32 = undefined;
+    const m_alone = cache_alone.matchPrefix(&p12, &out_a);
+
+    // Attention-only cache: attempting to insert an unrelated SSM=77 entry is refused with InvalidConfig,
+    // and the existing 12-token prefix still restores all 12 tokens unchanged.
+    var cache_with_ssm = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .attention_only);
+    defer cache_with_ssm.deinit();
+    _ = try cache_with_ssm.insertPrefix(&p12, &.{ 10, 11, 12 });
+    try std.testing.expectError(qc.radix_cache.Error.InvalidConfig, cache_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77));
+    var out_b: [4]u32 = undefined;
+    const m_with_ssm = cache_with_ssm.matchPrefix(&p12, &out_b);
+
+    try std.testing.expectEqual(@as(u32, 12), m_alone.matched_tokens);
+    try std.testing.expectEqual(m_alone.matched_tokens, m_with_ssm.matched_tokens);
+    try std.testing.expectEqual(m_alone.matched_pages, m_with_ssm.matched_pages);
+
+    // Hybrid cache: uncheckpointed 12-token prefix restores 0 tokens BOTH alone AND next to SSM=77.
+    var hyb_alone = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
+    defer hyb_alone.deinit();
+    _ = try hyb_alone.insertPrefix(&p12, &.{ 10, 11, 12 });
+    const mh_alone = hyb_alone.matchPrefix(&p12, &out_a);
+
+    var hyb_with_ssm = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
+    defer hyb_with_ssm.deinit();
+    _ = try hyb_with_ssm.insertPrefix(&p12, &.{ 10, 11, 12 });
+    _ = try hyb_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77);
+    const mh_with_ssm = hyb_with_ssm.matchPrefix(&p12, &out_b);
+
+    try std.testing.expectEqual(@as(u32, 0), mh_alone.matched_tokens);
+    try std.testing.expectEqual(mh_alone.matched_tokens, mh_with_ssm.matched_tokens);
 }
