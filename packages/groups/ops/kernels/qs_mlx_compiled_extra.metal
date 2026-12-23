@@ -187,11 +187,13 @@ template <typename T, typename T_alog>
   out_beta[idx] = Sigmoid()(b[idx]);
 }
 
-#define instantiate_extra_u1_type(opname, op, tname, type)                        \
-  instantiate_kernel("v_" #opname "_" #tname, unary_v, type, type, op)            \
-  instantiate_kernel("v2_" #opname "_" #tname, unary_v2, type, type, op)          \
-  instantiate_kernel("g_" #opname "_" #tname, unary_g, type, type, op, 1, int32_t) \
-  instantiate_kernel("gn_" #opname "_" #tname, unary_g, type, type, op, 1, int64_t)
+// Names and variants of MLX's unary.metal:8-21.
+#define instantiate_extra_u1_type(opname, op, tname, type)                                      \
+  instantiate_kernel("vn_" #opname #tname #tname, unary_v, type, type, op)                      \
+  instantiate_kernel("v_" #opname #tname #tname, unary_v, type, type, op, 1)                    \
+  instantiate_kernel("v2_" #opname #tname #tname, unary_v2, type, type, op)                     \
+  instantiate_kernel("gn1_" #opname #tname #tname, unary_g, type, type, op, 1, int)             \
+  instantiate_kernel("gn4large_" #opname #tname #tname, unary_g, type, type, op, 4)
 
 #define instantiate_extra_u1_float(opname, op)                   \
   instantiate_extra_u1_type(opname, op, bfloat16, bfloat16_t)    \
