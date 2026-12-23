@@ -2104,7 +2104,17 @@ test "gpu: #1345 vendored bf16 sdpa_vector (D=64,96,128,256; 1-pass, 2-pass, gqa
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_win));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mask));
         const n: usize = @intCast(b * hq * sq * d);
-        try std.testing.expectEqualSlices(u16, m.mlx_array_data_bfloat16(out_mask).?[0..n], m.mlx_array_data_bfloat16(out_win).?[0..n]);
+        const mask_bits = m.mlx_array_data_bfloat16(out_mask).?[0..n];
+        const win_bits = m.mlx_array_data_bfloat16(out_win).?[0..n];
+        // `sdpa_vector.h` advances `lo + simd_gid` when `has_window` is true, shifting which
+        // simdgroup accumulates each key index relative to `lo = 0` + explicit bool mask.
+        // That changes fp32 cross-simdgroup reduction order by at most 1 bf16 ULP.
+        for (mask_bits, win_bits) |mb, wb| {
+            const mf = qs.bf16ToF32(mb);
+            const wf = qs.bf16ToF32(wb);
+            const ulp_diff: u32 = if (mb >= wb) mb - wb else wb - mb;
+            try std.testing.expect(ulp_diff <= 1 or @abs(mf - wf) <= 1e-3);
+        }
         try case.finish();
     }
 }
