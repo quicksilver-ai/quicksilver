@@ -2507,3 +2507,9 @@ sdpa1345.sinks_unfused.sq6_gqa8.bf16.d128	mlx_fast_scaled_dot_product_attention	
 sdpa1345.sinks_unfused.sq6_gt_sk4.bf16.d128	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	20060	bfloat16	1x2x4x128	13,23,37,41
 sdpa1345.sinks_unfused.sq12_d256.bf16	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	20121	bfloat16	1x2x64x256	17,29,41,43
 sdpa1345.sinks_vec.sq2_gqa2.bf16.d128	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	20021	bfloat16	1x2x64x128	19,31,43,47
+sdpa1420.d384.sinks.bf16	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	20021	bfloat16	1x2x64x384	11,19,31,37
+sdpa1420.d384.window.bf16	mlx_fast_scaled_dot_product_attention	sdpa_window_vec	16	bfloat16	1x2x64x384	13,23,37
+sdpa1420.d512.sinks.bf16	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	20021	bfloat16	1x2x64x512	17,29,41,43
+sdpa1420.d512.window.bf16	mlx_fast_scaled_dot_product_attention	sdpa_window_vec	16	bfloat16	1x2x64x512	19,31,43
+sdpa1420.unfused.all_false_bool.bf16	mlx_fast_scaled_dot_product_attention	sdpa_unfused_edge	0	bfloat16	1x2x64x256	11,19,31,37
+sdpa1420.unfused.all_neginf_bf16.bf16	mlx_fast_scaled_dot_product_attention	sdpa_unfused_edge	1	bfloat16	1x2x64x256	13,23,37,41

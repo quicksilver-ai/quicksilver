@@ -2433,3 +2433,115 @@ test "gpu: #1345 gpt-oss 20B D=64 64x8 prefill sinks/window + L1 masked NAX SDPA
         try case.finish();
     }
 }
+
+test "gpu: #1420 bf16 sinks dtype promotion refusal and D=256 backing-rows NaN parity" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const alloc = std.testing.allocator;
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    // 1. Stock MLX fast.cpp:955-961: sinks dtype must promote to output type (bf16 rejects f32/f16, accepts bf16/i32/bool).
+    {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1420_0001 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+        const qd = [_]i32{ 1, 4, 2, 64 };
+        const kd = [_]i32{ 1, 2, 16, 64 };
+        const sd = [_]i32{4};
+        const qa = (try case.mlxInput("qa", .bfloat16, &qd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const ka = (try case.mlxInput("ka", .bfloat16, &kd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const va = (try case.mlxInput("va", .bfloat16, &kd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const sf32 = (try case.mlxInput("sf32", .float32, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const sf16 = (try case.mlxInput("sf16", .float16, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const sbf16 = (try case.mlxInput("sbf16", .bfloat16, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const si32 = (try case.mlxInput("si32", .int32, &sd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        var r_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f32);
+        var r_f16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f16);
+        var r_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_bf16);
+        var r_i32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_i32);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&r_f32, qa, ka, va, 0.125, "causal", none, sf32, false, s) != 0);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&r_f16, qa, ka, va, 0.125, "causal", none, sf16, false, s) != 0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&r_bf16, qa, ka, va, 0.125, "causal", none, sbf16, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_bf16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&r_i32, qa, ka, va, 0.125, "causal", none, si32, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_i32));
+        try case.finish();
+    }
+
+    // 2. Stock MLX scaled_dot_product_attention.cpp:276-299: D=256 causal unmasked NAX widens kL
+    //    when K/V have backing rows (`align_K = true`), matching Stock MLX's exact NaN count
+    //    (131072) when V padding rows [520..544) hold NaN, while contiguous V[520] has 0 NaNs.
+    if (ctx.dev.info.supportsNax()) {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1420_0002 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+        const qd = [_]i32{ 1, 8, 512, 256 };
+        const kfull = [_]i32{ 1, 2, 544, 256 };
+        const q_n: usize = 8 * 512 * 256;
+        const k_n: usize = 2 * 544 * 256;
+        const q_h = try alloc.alloc(u16, q_n);
+        defer alloc.free(q_h);
+        const k_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(k_h);
+        const v_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(v_h);
+        @memset(q_h, sdpa1358Bf16Bits(0.1));
+        @memset(k_h, sdpa1358Bf16Bits(0.1));
+        for (0..k_n) |i| {
+            const t = (i / 256) % 544;
+            v_h[i] = if (t >= 520) 0x7fc0 else sdpa1358Bf16Bits(0.25);
+        }
+        const qa = (try case.mlxInput("qa", .bfloat16, &qd, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = q_h } })).mlx_arr.?;
+        const kf = (try case.mlxInput("kf", .bfloat16, &kfull, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = k_h } })).mlx_arr.?;
+        const vf = (try case.mlxInput("vf", .bfloat16, &kfull, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_h } })).mlx_arr.?;
+        const st = [_]c_int{ 0, 0, 0, 0 };
+        const sp = [_]c_int{ 1, 2, 520, 256 };
+        const sr = [_]c_int{ 1, 1, 1, 1 };
+        var ks = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ks);
+        var vs = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&ks, kf, &st, 4, &sp, 4, &sr, 4, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&vs, vf, &st, 4, &sp, 4, &sr, 4, s));
+
+        var y_sliced = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_sliced);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&y_sliced, qa, ks, vs, 0.0625, "causal", none, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_sliced));
+        const p_sliced = m.mlx_array_data_bfloat16(y_sliced).?[0..q_n];
+        var nans_sliced: usize = 0;
+        for (p_sliced) |bits| {
+            if ((bits & 0x7fff) > 0x7f80) nans_sliced += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 131072), nans_sliced);
+
+        // Control: tightly contiguous K/V (no backing rows) has 0 NaNs.
+        var kc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(kc);
+        var vc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&kc, ks, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&vc, vs, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(kc));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(vc));
+        var y_tight = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_tight);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&y_tight, qa, kc, vc, 0.0625, "causal", none, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_tight));
+        const p_tight = m.mlx_array_data_bfloat16(y_tight).?[0..q_n];
+        var nans_tight: usize = 0;
+        for (p_tight) |bits| {
+            if ((bits & 0x7fff) > 0x7f80) nans_tight += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), nans_tight);
+        try case.finish();
+    }
+}

@@ -556,6 +556,40 @@ fn stockFullSdpaNaxKernelName(D: u32, mask_dt: types.DType) Error![:0]const u8 {
     };
 }
 
+/// 1:1 port of Stock MLX 0.33.0 `has_backing_rows` (`scaled_dot_product_attention.cpp:276-299`):
+/// checks whether a 4D `[B, HKV, SK, D]` K/V view has valid backing memory (`avail_bytes` from
+/// the view's start to the end of its root logical allocation) covering `padded_sk = ceil(SK/bk)*bk`
+/// sequence rows without crossing into the next head/batch or past the root allocation.
+pub fn tensorHasBackingRows(t: Tensor, avail_bytes: u64, padded_sk: u32) bool {
+    const elem_bytes: u64 = t.dtype.byteSize();
+    if (t.ndim != 4 or elem_bytes == 0 or t.strides[3] != 1 or avail_bytes == 0) return false;
+    if (t.strides[0] < 0 or t.strides[1] < 0 or t.strides[2] < 0) return false;
+    const b: u64 = std.math.cast(u64, t.shape[0]) orelse return false;
+    const hkv: u64 = std.math.cast(u64, t.shape[1]) orelse return false;
+    const sk: u64 = std.math.cast(u64, t.shape[2]) orelse return false;
+    const d: u64 = std.math.cast(u64, t.shape[3]) orelse return false;
+    if (b == 0 or hkv == 0 or sk == 0 or d == 0 or padded_sk < sk) return false;
+    const s0: u64 = @intCast(t.strides[0]);
+    const s1: u64 = @intCast(t.strides[1]);
+    const s2: u64 = @intCast(t.strides[2]);
+    if (s2 == 0) return false;
+    const pad_span = std.math.mul(u64, padded_sk, s2) catch return false;
+    if (s1 >= sk * s2) {
+        if (pad_span > s1) return false;
+    } else if (s2 >= hkv * s1) {
+        if (b > 1 and pad_span > s0) return false;
+    } else {
+        return false;
+    }
+    const max_elem: u64 =
+        (std.math.mul(u64, b - 1, s0) catch return false) +
+        (std.math.mul(u64, hkv - 1, s1) catch return false) +
+        (std.math.mul(u64, @as(u64, padded_sk) - 1, s2) catch return false) +
+        (d - 1);
+    const needed_bytes = std.math.mul(u64, max_elem + 1, elem_bytes) catch return false;
+    return needed_bytes <= avail_bytes;
+}
+
 fn fullSdpaMlxNaxStockImpl(
     dev: Device,
     cache: *PipelineCache,
@@ -572,6 +606,8 @@ fn fullSdpaMlxNaxStockImpl(
     scale: f32,
     is_causal: bool,
     window_size: i32,
+    k_avail_bytes: u64,
+    v_avail_bytes: u64,
     ql_off: i32,
     caller: MathCaller,
 ) Error!void {
@@ -590,6 +626,19 @@ fn fullSdpaMlxNaxStockImpl(
     const ql_rem: u32 = dims.SQ - nq_aligned * bq;
     const kl_rem: u32 = dims.SK - nk_aligned * bk;
 
+    // Stock MLX `scaled_dot_product_attention.cpp:276-299`: for causal unmasked split-d NAX
+    // calls (D == 256 or 512), widen kL to a multiple of bk (`align_K = true`) whenever K and V
+    // have backing rows past kL (e.g. a sliced chunked KV cache buffer).
+    const is_dsplit = (dims.D == 256 or dims.D == 512);
+    const padded_sk: u32 = std.math.mul(u32, nk, bk) catch return Error.InvalidShape;
+    const has_backing_rows = is_dsplit and is_causal and mask_opt == null and window_size <= 0 and
+        kl_rem != 0 and
+        tensorHasBackingRows(k, k_avail_bytes, padded_sk) and
+        tensorHasBackingRows(v, v_avail_bytes, padded_sk);
+    const eff_align_k = (kl_rem == 0) or has_backing_rows;
+    const eff_nk_aligned: u32 = if (has_backing_rows) nk else nk_aligned;
+    const eff_kl_rem: u32 = if (has_backing_rows) 0 else kl_rem;
+
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
 
@@ -604,9 +653,9 @@ fn fullSdpaMlxNaxStockImpl(
         .NQ = @intCast(nq),
         .NK = @intCast(nk),
         .NQ_aligned = @intCast(nq_aligned),
-        .NK_aligned = @intCast(nk_aligned),
+        .NK_aligned = @intCast(eff_nk_aligned),
         .qL_rem = @intCast(ql_rem),
-        .kL_rem = @intCast(kl_rem),
+        .kL_rem = @intCast(eff_kl_rem),
         .qL_off = if (is_causal or window_size > 0) ql_off else 0,
         .Q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
         .K_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
@@ -621,7 +670,7 @@ fn fullSdpaMlxNaxStockImpl(
 
     var fc: device.FnConstants = .none;
     try fc.putBool(200, ql_rem == 0);
-    try fc.putBool(201, kl_rem == 0);
+    try fc.putBool(201, eff_align_k);
     try fc.putBool(300, mask_opt != null);
     try fc.putBool(301, is_causal);
     try fc.putBool(302, sinks_opt != null);
@@ -691,6 +740,8 @@ pub fn fullSdpaMlxNaxStockWithOptsCaller(
     scale: f32,
     is_causal: bool,
     window_size: i32,
+    k_avail_bytes: u64,
+    v_avail_bytes: u64,
     caller: MathCaller,
 ) Error!void {
     if (mask_opt) |m| {
@@ -708,7 +759,7 @@ pub fn fullSdpaMlxNaxStockWithOptsCaller(
     if (!supportsFullNaxMlx(d.D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
     switch (val.route) {
-        .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, val.dims.ql_off, caller),
+        .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, k_avail_bytes, v_avail_bytes, val.dims.ql_off, caller),
     }
 }
 
@@ -726,7 +777,7 @@ pub fn fullSdpaMlxNaxStockCaller(
     is_causal: bool,
     caller: MathCaller,
 ) Error!void {
-    return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, null, scale, is_causal, -1, caller);
+    return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, null, scale, is_causal, -1, 0, 0, caller);
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -1146,10 +1197,10 @@ pub const mlx_abi = struct {
         return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, .mlx_abi);
     }
     pub fn fullSdpaMlxNaxStock(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, scale: f32, is_causal: bool) Error!void {
-        return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, null, scale, is_causal, -1, .mlx_abi);
+        return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, null, scale, is_causal, -1, 0, 0, .mlx_abi);
     }
-    pub fn fullSdpaMlxNaxStockWithOpts(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, sinks_opt: ?Tensor, scale: f32, is_causal: bool, window_size: i32) Error!void {
-        return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, .mlx_abi);
+    pub fn fullSdpaMlxNaxStockWithOpts(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, sinks_opt: ?Tensor, scale: f32, is_causal: bool, window_size: i32, k_avail_bytes: u64, v_avail_bytes: u64) Error!void {
+        return fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, k_avail_bytes, v_avail_bytes, .mlx_abi);
     }
     pub fn splitSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, partials: Tensor, sums: Tensor, maxs: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
         return splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, order, .mlx_abi);

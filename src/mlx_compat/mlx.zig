@@ -3604,6 +3604,28 @@ pub const ArrayBox = struct {
         self.mat_state.store(0, .release);
     }
 
+    /// Available logical bytes from this view's base to the end of its root allocation
+    /// (walks `.view_of` chains, matching Stock MLX's `array.data_size() * itemsize` minus offset).
+    fn backingAvailBytes(self: *const ArrayBox) u64 {
+        var cur: *const ArrayBox = self;
+        var rel_off: u64 = 0;
+        var depth: u32 = 0;
+        while (cur.storage == .view_of) : (depth += 1) {
+            if (depth >= 64) return 0;
+            rel_off = std.math.add(u64, rel_off, cur.storage.view_of.rel_byte_offset) catch return 0;
+            cur = cur.storage.view_of.parent;
+        }
+        const m = cur.meta();
+        const elem_bytes: u64 = m.dtype.byteSize();
+        var elems: u64 = 1;
+        for (0..m.ndim) |i| {
+            const dim = std.math.cast(u64, m.shape[i]) orelse return 0;
+            elems = std.math.mul(u64, elems, dim) catch return 0;
+        }
+        const root_bytes = std.math.mul(u64, elems, elem_bytes) catch return 0;
+        return if (root_bytes >= rel_off) root_bytes - rel_off else 0;
+    }
+
     inline fn gpuTensor(self: *ArrayBox) ext.Error!ext.Tensor {
         _ = try toQsDType(self.logical_dtype);
         try self.materializeIfLazy();
@@ -17294,7 +17316,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const D: u32 = @intCast(qb.meta().shape[3]);
     const HKV: u32 = @intCast(kb.meta().shape[1]);
     const SK: u32 = @intCast(kb.meta().shape[2]);
-    if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return -1;
+    if (D == 0 or HKV == 0 or (HQ % HKV) != 0) return -1;
 
     if (kb.meta().shape[0] != qb.meta().shape[0] or vb.meta().shape[0] != qb.meta().shape[0] or
         kb.meta().shape[1] != vb.meta().shape[1] or kb.meta().shape[2] != vb.meta().shape[2] or
@@ -17332,7 +17354,10 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const sb_raw = optionalDeviceBox("sdpa", sinks) catch return -1;
     const has_sinks = (sb_raw != null);
     if (sb_raw) |sb| {
-        // Stock MLX fast.cpp:959-964: sinks must be 1-D with exact size HQ (kernels index sinks[hq]).
+        // Stock MLX fast.cpp:955-964: sinks must be 1-D with exact size HQ and promote to output dtype.
+        if (dtype_rules.promote(sb.meta().dtype, work_dt) != work_dt) {
+            return failErr("[scaled_dot_product_attention] Type of sinks must promote to output type.");
+        }
         if (sb.meta().ndim != 1 or sb.meta().shape[0] != @as(i32, @intCast(HQ))) {
             return failErr("mlx_fast_sdpa: sinks must be 1-D with size HQ");
         }
@@ -17438,8 +17463,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 const st_opt: ?ext.Tensor = if (s_ready_opt) |sr| (sr.gpuTensor() catch return -1) else null;
 
                 const RunnerSdpaMlxFullNaxStock = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, ms: [3]i64, so: ?ext.Tensor, sc: f32, caus: bool, win: i32) ext.Error!void {
-                        return ext.ops.mlx_abi.sdpaMlxBf16FullNaxStock(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, outs[0].outputTensor(), mo, ms, so, sc, caus, win);
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, ms: [3]i64, so: ?ext.Tensor, sc: f32, caus: bool, win: i32, k_ab: u64, v_ab: u64) ext.Error!void {
+                        return ext.ops.mlx_abi.sdpaMlxBf16FullNaxStockWithBacking(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, outs[0].outputTensor(), mo, ms, so, sc, caus, win, k_ab, v_ab);
                     }
                 };
                 break :blk_nax_stock encodeOpAlloc1(nax_ins[0..n_ins], sdpa_spec, RunnerSdpaMlxFullNaxStock.run, .{
@@ -17452,6 +17477,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                     scale,
                     is_causal,
                     @as(i32, @intCast(window_size)),
+                    kb.backingAvailBytes(),
+                    vb.backingAvailBytes(),
                 }) catch return -1;
             } else if (has_extra and (kernel == .vector or kernel == .two_pass)) blk_vec_extra: {
                 // Match Stock MLX: materialize K/V to contiguous when B > 1 has a nonstandard batch stride.
@@ -17611,6 +17638,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         }
     }
 
+    // Legacy general Metal SDPA kernel supports D <= 256 only.
+    if (D > 256) return -1;
     const gen_sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
 
     // General masked / sinks / f32 SDPA path (e.g. DFlash2 tree mask!)

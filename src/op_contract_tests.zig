@@ -4468,12 +4468,32 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), map_non_nax_steel.unavailable.fallback);
     try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_steel));
 
-    // NAX D=512 SQ=1024 SK=1024 B=1 HQ=32 HKV=4: MLX chooses .full_nax -> .unavailable(.full_nax, .generic), counted.
+    // NAX D=512 SQ=1024 SK=1024 B=1 HQ=32 HKV=4: MLX chooses .full_nax -> .unavailable(.full_nax, .unfused), counted.
     const map_d512_nax = qs.ops.sdpaMlxBf16Map(m5_max, 1, 32, 4, 1024, 1024, 512, true, false, false).?;
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_d512_nax));
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_d512_nax.unavailable.mlx_choice);
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), map_d512_nax.unavailable.fallback);
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_d512_nax.unavailable.fallback);
     try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax));
+
+    // #1420: D=384 and D=512 with sinks or window route through single-owner stockSdpaChoice -> .unfused (never null/-1).
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 4, 2, 2, 64, 384, true, false, true, -1, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 4, 2, 2, 64, 384, true, false, false, 16, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 4, 2, 2, 64, 512, true, false, true, -1, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 4, 2, 2, 64, 512, true, false, false, 16, false));
+
+    // #1420: Stock MLX `has_backing_rows` check (`tensorHasBackingRows`).
+    {
+        const kv_sliced = makeStridedTensor(0x20000, 0, &.{ 1, 2, 520, 256 }, &.{ 2 * 544 * 256, 544 * 256, 256, 1 }, .bfloat16);
+        try std.testing.expect(qs.mlx_nax_sdpa.tensorHasBackingRows(kv_sliced, 2 * 544 * 256 * 2, 544));
+        // Insufficient underlying buffer fails closed.
+        try std.testing.expect(!qs.mlx_nax_sdpa.tensorHasBackingRows(kv_sliced, 2 * 520 * 256 * 2, 544));
+        // Tightly packed contiguous [1, 2, 520, 256] (head stride 520*256 < 544*256) returns false even with slack avail_bytes.
+        const kv_tight = makeBufTensor(0x20000, 0, &.{ 1, 2, 520, 256 }, .bfloat16);
+        try std.testing.expect(!qs.mlx_nax_sdpa.tensorHasBackingRows(kv_tight, 2 * 544 * 256 * 2, 544));
+        // Transposed [1, 544, 2, 256] sliced to [1, 2, 520, 256] has backing rows.
+        const kv_t = makeStridedTensor(0x20000, 0, &.{ 1, 2, 520, 256 }, &.{ 544 * 2 * 256, 256, 2 * 256, 1 }, .bfloat16);
+        try std.testing.expect(qs.mlx_nax_sdpa.tensorHasBackingRows(kv_t, 544 * 2 * 256 * 2, 544));
+    }
 }
 
 test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per architecture letter" {
