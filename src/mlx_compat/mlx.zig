@@ -5298,6 +5298,15 @@ pub const NativeGraph = struct {
         cap_arena_bytes: usize,
         const_arena_bytes: usize,
     ) ext.Error!void {
+        return self.beginCaptureWithInitialRawEncoder(cap_arena_bytes, const_arena_bytes, null);
+    }
+
+    fn beginCaptureWithInitialRawEncoder(
+        self: *NativeGraph,
+        cap_arena_bytes: usize,
+        const_arena_bytes: usize,
+        initial_raw: ?*anyopaque,
+    ) ext.Error!void {
         if (self.cap_state != null or self.finalized) return ext.Error.UnsupportedOperation;
         const lease = try RuntimeOwner.acquireOrInit();
         defer lease.release();
@@ -5320,14 +5329,18 @@ pub const NativeGraph = struct {
         var const_ar = try rt.ctx.createArena(const_arena_bytes);
         errdefer const_ar.deinit();
 
+        var cap_ar = try rt.ctx.createArena(cap_arena_bytes);
+        errdefer cap_ar.deinit();
+
+        var rec_enc: ext.Encoder = .{ .vt = rt.ctx.dev.vt, .raw = initial_raw };
+        try rec_enc.attachRecorder(&self.graph);
+
         const cs = self.allocator.create(CaptureState) catch return ext.Error.OutOfMemory;
-        errdefer self.allocator.destroy(cs);
         cs.* = .{
-            .cap_arena = try rt.ctx.createArena(cap_arena_bytes),
+            .cap_arena = cap_ar,
             .const_arena = const_ar,
-            .rec_enc = .{ .vt = rt.ctx.dev.vt, .raw = null },
+            .rec_enc = rec_enc,
         };
-        try cs.rec_enc.attachRecorder(&self.graph);
 
         _ = cs.const_arena.?.buf.wire();
 
@@ -21474,6 +21487,16 @@ pub const slice_a_test = struct {
     pub fn runtimePoolForTest(rt: *Runtime) *root.pool.SlabPool {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         return rt.pool;
+    }
+
+    pub fn beginCaptureWithRawEncoderForTest(
+        ng: *NativeGraph,
+        cap_arena_bytes: usize,
+        const_arena_bytes: usize,
+        initial_raw: ?*anyopaque,
+    ) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        return ng.beginCaptureWithInitialRawEncoder(cap_arena_bytes, const_arena_bytes, initial_raw);
     }
 
     /// Headless Rule-2 (V2) verification: invokes the real `wrapPooledBox` and binds
