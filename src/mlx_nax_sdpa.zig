@@ -230,11 +230,6 @@ pub fn stockSdpa2PassBlocks(
     }
 }
 
-/// Non-windowed convenience wrapper over `stockSdpa2PassBlocks`.
-pub fn mlxSdpa2PassBlocks(info: device.DeviceInfo, gqa_factor: u32, sq: u32, sk: u32) u32 {
-    return stockSdpa2PassBlocks(stockArchChar(info), gqa_factor, sq, sk, -1, false);
-}
-
 /// Returns true for head dimensions implemented by the exact MLX NAX split kernels.
 pub fn supportsSplitNax(D: u32) bool {
     return D == 64 or D == 128 or D == 256;

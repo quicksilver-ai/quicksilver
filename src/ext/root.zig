@@ -24,6 +24,7 @@ pub const custom_kernel = @import("../custom_kernel.zig");
 pub const ops = @import("../ops.zig");
 pub const mlx_nax_gemm = @import("../mlx_nax_gemm.zig");
 pub const mlx_nax_sdpa = @import("../mlx_nax_sdpa.zig");
+pub const mlx_sdpa_stock = @import("../mlx_sdpa_stock.zig");
 pub const replay = @import("../replay.zig");
 pub const weights = @import("../weights.zig");
 pub const SafetensorsFile = weights.SafetensorsFile;

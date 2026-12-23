@@ -1,6 +1,7 @@
 package:
   name: quickcuda
   version: 0.1.0
+  publish: false
   kind: backend
   license: Apache-2.0
   description: "NVIDIA CUDA Driver API / NVRTC / CUgraph GPU Backend Extension for Quicksilver"
