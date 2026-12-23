@@ -20,6 +20,7 @@ pub const KernelLanguage = hal.KernelLanguage;
 pub const KernelBundle = hal.KernelBundle;
 pub const DeviceInfo = hal.DeviceInfo;
 pub const FnConstants = hal.FnConstants;
+pub const PrecompiledEntry = hal.PrecompiledEntry;
 
 const EagerV2State = enum(u8) {
     unset = 0,
@@ -261,6 +262,35 @@ pub const Device = struct {
         math_mode: MathMode,
     ) Error!Pipeline {
         return self.compileKernel(.msl, source, fn_name_z, math_mode);
+    }
+
+    /// Register one precompiled shader library archive (`bytes`) with its `entries` manifest
+    /// into the process-wide precompiled registry. `bytes` MUST remain valid for the lifetime
+    /// of the process (e.g. static `@embedFile` storage). Every manifest entry resolves to the
+    /// same shared backend library handle per `(dev, bytes, len)`.
+    pub fn registerPrecompiledLibrary(
+        self: Device,
+        bytes: []const u8,
+        entries: []const PrecompiledEntry,
+    ) Error!void {
+        const reg = self.vt.kernelRegisterPrecompiled orelse return Error.UnsupportedOperation;
+        return reg(self.raw, bytes, entries);
+    }
+
+    /// Total number of runtime-compiled (JIT) shader libraries compiled by this backend process-wide.
+    pub fn runtimeCompileCount(self: Device) u64 {
+        const query = self.vt.kernelRuntimeCompileEntry orelse return 0;
+        var total: u64 = 0;
+        _ = query(self.raw, 0, &total, &.{});
+        return total;
+    }
+
+    /// Copy the kernel function name recorded for the `index`-th runtime-compiled (JIT) shader
+    /// into `out` and return the populated slice (empty if `index` is out of range or evicted).
+    pub fn runtimeCompileName(self: Device, index: u64, out: []u8) []const u8 {
+        const query = self.vt.kernelRuntimeCompileEntry orelse return "";
+        var total: u64 = 0;
+        return query(self.raw, index, &total, out);
     }
 };
 

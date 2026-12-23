@@ -726,6 +726,7 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
 
     try std.testing.expectEqual(@as(u32, 7), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
+    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendPrecompiledEntry)), @as(u32, @sizeOf(c_backend.QsBackendPrecompiledEntry)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendCompiledKernel)), @as(u32, @sizeOf(c_backend.QsBackendCompiledKernel)));
 }

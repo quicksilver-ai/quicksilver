@@ -112,6 +112,8 @@ pub const QsBackendFnConstant = extern struct {
     value: u32 = 0,
 };
 
+pub const QsBackendPrecompiledEntry = hal.PrecompiledEntry;
+
 pub const QsBackendTiming = extern struct {
     start_s: f64 = 0.0,
     end_s: f64 = 0.0,
@@ -147,6 +149,8 @@ pub const QsBackendVTable = extern struct {
 
     kernel_compile: ?*const fn (?*anyopaque, u8, ?[*]const u8, usize, ?[*:0]const u8, i32, ?*QsBackendCompiledKernel) callconv(.c) c_int,
     kernel_compile_fc: ?*const fn (?*anyopaque, u8, ?[*]const u8, usize, ?[*:0]const u8, i32, ?[*]const QsBackendFnConstant, u32, ?*QsBackendCompiledKernel) callconv(.c) c_int,
+    kernel_register_precompiled: ?*const fn (?*anyopaque, ?[*]const u8, usize, ?[*]const QsBackendPrecompiledEntry, usize) callconv(.c) c_int,
+    kernel_runtime_compile_entry: ?*const fn (?*anyopaque, u64, ?*u64, ?[*]u8, usize) callconv(.c) usize,
     kernel_release: ?*const fn (?*anyopaque) callconv(.c) void,
 
     event_create: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
@@ -203,6 +207,8 @@ pub const SlotShape = enum {
     copy_d2h,
     kernel_compile,
     kernel_compile_fc,
+    kernel_register_precompiled,
+    kernel_runtime_compile_entry,
     event_value,
     event_signal_cpu,
     cmd_begin,
@@ -249,6 +255,8 @@ pub const SLOT_MAP = [_]SlotMapping{
     .{ .hal_name = "copyD2H", .c_name = "copy_d2h", .shape = .copy_d2h },
     .{ .hal_name = "kernelCompile", .c_name = "kernel_compile", .shape = .kernel_compile },
     .{ .hal_name = "kernelCompileFc", .c_name = "kernel_compile_fc", .shape = .kernel_compile_fc },
+    .{ .hal_name = "kernelRegisterPrecompiled", .c_name = "kernel_register_precompiled", .shape = .kernel_register_precompiled },
+    .{ .hal_name = "kernelRuntimeCompileEntry", .c_name = "kernel_runtime_compile_entry", .shape = .kernel_runtime_compile_entry },
     .{ .hal_name = "kernelRelease", .c_name = "kernel_release", .shape = .void_1 },
     .{ .hal_name = "eventCreate", .c_name = "event_create", .shape = .create_handle, .fail_err = Error.SharedEventCreateFailed },
     .{ .hal_name = "eventRelease", .c_name = "event_release", .shape = .void_1 },
@@ -980,6 +988,29 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                 .written_slots = if (ck.has_written_slots != 0) ck.written_slots else null,
             };
         }
+        fn callKernelRegisterPrecompiled(dev: *anyopaque, bytes: []const u8, entries: []const hal.PrecompiledEntry) Error!void {
+            const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
+            const e_ptr: ?[*]const QsBackendPrecompiledEntry = if (entries.len == 0) null else entries.ptr;
+            if (f(dev, bytes.ptr, bytes.len, e_ptr, entries.len) != 0) return Error.PipelineCompileFailed;
+        }
+        fn callKernelRuntimeCompileEntry(dev: *anyopaque, index: u64, out_total: *u64, out_name: []u8) []const u8 {
+            const c = cvt() orelse {
+                out_total.* = 0;
+                return "";
+            };
+            const f = slotFn(c) orelse {
+                out_total.* = 0;
+                return "";
+            };
+            var total: u64 = 0;
+            const ptr: ?[*]u8 = if (out_name.len == 0) null else out_name.ptr;
+            const n = f(dev, index, &total, ptr, out_name.len);
+            out_total.* = total;
+            if (n == 0 or out_name.len == 0) return "";
+            const clamped = @min(n, out_name.len - 1);
+            return out_name[0..clamped];
+        }
         fn callEventValue(ev: *anyopaque) u64 {
             const c = cvt() orelse return 0;
             const f = slotFn(c) orelse return 0;
@@ -1090,6 +1121,8 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
         .kernel_compile_fc => S.callKernelCompileFc,
+        .kernel_register_precompiled => S.callKernelRegisterPrecompiled,
+        .kernel_runtime_compile_entry => S.callKernelRuntimeCompileEntry,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,
@@ -1312,6 +1345,35 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             };
             return 0;
         }
+        fn callKernelRegisterPrecompiled(d_opt: ?*anyopaque, bytes_opt: ?[*]const u8, len: usize, entries_opt: ?[*]const QsBackendPrecompiledEntry, n_entries: usize) callconv(.c) c_int {
+            const d = d_opt orelse return -1;
+            const bytes = if (len == 0) "" else (bytes_opt orelse return -1)[0..len];
+            const entries: []const hal.PrecompiledEntry = if (n_entries == 0)
+                &.{}
+            else
+                (entries_opt orelse return -1)[0..n_entries];
+            hal_fn(d, bytes, entries) catch return -1;
+            return 0;
+        }
+        fn callKernelRuntimeCompileEntry(d_opt: ?*anyopaque, index: u64, out_total_opt: ?*u64, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) usize {
+            const d = d_opt orelse {
+                if (out_total_opt) |ot| ot.* = 0;
+                return 0;
+            };
+            var total: u64 = 0;
+            const buf: []u8 = if (out_buf_opt) |b| b[0..cap] else &.{};
+            const name = hal_fn(d, index, &total, buf);
+            if (out_total_opt) |ot| ot.* = total;
+            if (out_buf_opt) |b| {
+                if (cap > 0) {
+                    const n = @min(name.len, cap - 1);
+                    if (n > 0 and name.ptr != b) @memcpy(b[0..n], name[0..n]);
+                    b[n] = 0;
+                    return n;
+                }
+            }
+            return name.len;
+        }
         fn callEventValue(e_opt: ?*anyopaque) callconv(.c) u64 {
             const e = e_opt orelse return 0;
             return hal_fn(e);
@@ -1435,6 +1497,8 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
         .kernel_compile_fc => S.callKernelCompileFc,
+        .kernel_register_precompiled => S.callKernelRegisterPrecompiled,
+        .kernel_runtime_compile_entry => S.callKernelRuntimeCompileEntry,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,

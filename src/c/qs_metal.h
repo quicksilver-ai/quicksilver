@@ -85,6 +85,7 @@ QS_HIDDEN int qs_library_register_precompiled(
     const void* metallib_bytes,
     size_t metallib_len);
 QS_HIDDEN int qs_library_precompiled_count(void);
+QS_HIDDEN int qs_library_precompiled_loaded_count(void);
 /* Read-only cache lookup used by precompile GPU tests and Release loud-miss telemetry (Slice 2). */
 QS_HIDDEN int qs_library_is_precompiled(
     void* dev,
@@ -95,6 +96,12 @@ QS_HIDDEN int qs_library_is_precompiled(
 QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver);
 QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void);
 QS_HIDDEN uint64_t qs_library_precompiled_miss_count(void);
+QS_HIDDEN uint64_t qs_library_runtime_compile_count(void);
+QS_HIDDEN size_t qs_library_runtime_compile_name(
+    uint64_t index,
+    uint64_t* out_total,
+    char* out_buf,
+    size_t out_cap);
 
 enum {
     QS_MTL_MATH_MODE_SAFE = 0,

@@ -89,6 +89,7 @@ pub const MemoryDomain = backend.MemoryDomain;
 pub const KernelLanguage = backend.KernelLanguage;
 pub const KernelBundle = backend.KernelBundle;
 pub const FnConstants = backend.FnConstants;
+pub const PrecompiledEntry = backend.PrecompiledEntry;
 
 pub const Error = types.Error;
 pub const DType = types.DType;

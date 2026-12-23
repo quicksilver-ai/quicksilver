@@ -2389,6 +2389,8 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
             .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,

@@ -3545,6 +3545,26 @@ pub const ArrayBox = struct {
         return self.materializeSlow();
     }
 
+    /// Returns the constant fill bit pattern if this box (or its root) is an unmaterialized
+    /// `.lazy_init` `.fill` array, without forcing materialization.
+    fn lazyFillBits(self: *const ArrayBox) ?u64 {
+        if (self.mat_state.load(.acquire) == 0) return null;
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        if (self.mat_state.load(.acquire) == 0) return null;
+        var cur = self;
+        while (cur.storage == .view_of) cur = cur.storage.view_of.parent;
+        // A dtype-changing `mlx_view` (narrow or widen) changes element bit layout.
+        if (cur._tensor_raw.dtype != self._tensor_raw.dtype or cur.logical_dtype != self.logical_dtype) return null;
+        return switch (cur.storage) {
+            .lazy_init => |spec| switch (spec.op) {
+                .fill => |f| f.bits,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
     fn materializeSlow(self: *ArrayBox) ext.Error!void {
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         var locked = true;
@@ -4555,6 +4575,22 @@ fn assignLogicalRetained(res: *mlx_array, out_box: *LogicalBox) void {
     out_box.retain();
     if (rawBoxFromArr(res.*)) |old| old.release();
     res.* = arrFromLogical(out_box);
+}
+
+/// The layout of an array whose `st` covers all of `dims` densely, in any axis order.
+fn denseLayout(dims: []const i32, st: []const i64) TensorLayout {
+    const cc = checkContiguityLayout(dims, st);
+    var l: TensorLayout = .{
+        .ndim = @intCast(dims.len),
+        .shape = @splat(0),
+        .strides = @splat(0),
+        .data_size = 1,
+        .flags = .{ .contiguous = true, .row_contiguous = cc.row_contiguous, .col_contiguous = cc.col_contiguous },
+    };
+    @memcpy(l.shape[0..dims.len], dims);
+    @memcpy(l.strides[0..st.len], st);
+    l.data_size = l.elemCount();
+    return l;
 }
 
 const OutputSpec = struct {
@@ -9578,6 +9614,11 @@ fn copyBoxContiguous(src: *ArrayBox) ext.Error!*ArrayBox {
     _ = toQsDType(src.logical_dtype) catch return ext.Error.InvalidDType;
     const total = src.meta().elemCount();
     if (total == 0) return allocOutputBox(src.meta().shapeSlice(), src.meta().dtype);
+    // Avoid materializing a lazy constant fill (`mx.zeros`/`mx.full`) just to copy it into a
+    // second buffer (e.g. non-donated `mlx_slice_update` on a freshly allocated KV cache bank).
+    if (src.lazyFillBits()) |fill_bits| {
+        return allocFillBoxConstant(src.meta().shapeSlice(), src.meta().dtype, 0.0, fill_bits);
+    }
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
@@ -19565,7 +19606,8 @@ pub fn testRunBlockedSdpaD512(
 fn runStockSdpaF16F32(
     res: *mlx_array,
     ctx_sdpa: *root.Context,
-    qb: *ArrayBox,
+    qb_cast: *ArrayBox,
+    qb_strided_ok: bool,
     kb: *ArrayBox,
     vb: *ArrayBox,
     work_dt: ext.DType,
@@ -19605,7 +19647,30 @@ fn runStockSdpaF16F32(
         true,
     );
 
-    const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
+    // Stock MLX `scaled_dot_product_attention.cpp:1913-1934,2031`: full & split Steel/NAX kernels
+    // accept inner-unit strided Q and write transposed O strides `{HQ*SQ*D, D, HQ*D, 1}` so
+    // `output.transpose(0, 2, 1, 3).reshape(B, L, -1)` is a zero-copy view.
+    const supports_strided_qo = switch (choice) {
+        .split_nax, .split_steel, .full_nax, .full_steel => true,
+        else => false,
+    };
+    const qb = if (supports_strided_qo and qb_strided_ok) blk_q: {
+        qb_cast.retain();
+        break :blk_q qb_cast;
+    } else (ensureContiguousBox(qb_cast) catch return failErr("mlx_fast_sdpa: failed to make queries contiguous"));
+    defer qb.release();
+
+    const o_transposed_strides = [4]i64{
+        @as(i64, HQ) * @as(i64, SQ) * @as(i64, D),
+        @as(i64, D),
+        @as(i64, HQ) * @as(i64, D),
+        1,
+    };
+    const sdpa_spec: OutputSpec = .{
+        .dims = qb.meta().shapeSlice(),
+        .dt = work_dt,
+        .layout = if (supports_strided_qo) denseLayout(qb.meta().shapeSlice(), &o_transposed_strides) else null,
+    };
 
     switch (choice) {
         .refuse_force_fused => {
@@ -20078,10 +20143,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         return 0;
     }
 
-    const qb_c = ensureContiguousBox(qb_raw) catch return failErr("mlx_fast_sdpa: failed to make queries contiguous");
-    defer qb_c.release();
-    const qb = castBox(qb_c, work_dt) catch return failErr("mlx_fast_sdpa: failed to cast queries");
-    defer qb.release();
+    const qb_cast = castBox(qb_raw, work_dt) catch return failErr("mlx_fast_sdpa: failed to cast queries");
+    defer qb_cast.release();
 
     const kb_cast = castBox(kb_raw, work_dt) catch return failErr("mlx_fast_sdpa: failed to cast keys");
     defer kb_cast.release();
@@ -20089,6 +20152,9 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     defer vb_cast.release();
     // Ensure last dim stride == 1 (and 4-element alignment when D == 256 for bfloat4 loads).
     const need_align4 = (work_dt == .bfloat16 and D == 256);
+    const qb_strided_ok = qb_cast.meta().strides[3] == 1 and
+        qb_cast.meta().strides[0] >= 0 and qb_cast.meta().strides[1] >= 0 and qb_cast.meta().strides[2] >= 0 and
+        (!need_align4 or ((qb_cast.meta().strides[0] | qb_cast.meta().strides[1] | qb_cast.meta().strides[2]) & 3) == 0);
     const kb_strided_ok = kb_cast.meta().strides[3] == 1 and
         kb_cast.meta().strides[0] >= 0 and kb_cast.meta().strides[1] >= 0 and kb_cast.meta().strides[2] >= 0 and
         (!need_align4 or ((kb_cast.meta().strides[0] | kb_cast.meta().strides[1] | kb_cast.meta().strides[2]) & 3) == 0);
@@ -20110,7 +20176,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     // zero f16->f32 cast detour; calls #1374's single Layer-1 decision owner (`ops.stockSdpaChoice`)
     // via `mlx_sdpa_stock.planStockSdpaF16F32` and dispatches vendored Metal kernels.
     if (work_dt == .float16 or work_dt == .float32) {
-        return runStockSdpaF16F32(res, ctx_sdpa, qb, kb, vb, work_dt, B, HQ, HKV, SQ, SK, D, scale, window_size, is_causal, mb_raw, sb_raw, force_fused);
+        return runStockSdpaF16F32(res, ctx_sdpa, qb_cast, qb_strided_ok, kb, vb, work_dt, B, HQ, HKV, SQ, SK, D, scale, window_size, is_causal, mb_raw, sb_raw, force_fused);
     }
 
     const causal_offset: u32 = if (is_causal and SK >= SQ) SK - SQ else 0;
@@ -20120,6 +20186,18 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     // unfused stays once in `runUnfusedSdpaMlx` and non-NAX blocked D=512 in `runBlockedSdpaD512Mlx`.
     if (work_dt == .bfloat16) {
         if (ext.ops.sdpaMlxBf16KernelWithOpts(ctx_sdpa.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused)) |kernel| {
+            // Stock MLX `scaled_dot_product_attention.cpp:1913-1934,2031`: full & split NAX kernels
+            // accept inner-unit strided Q and write transposed O strides `{HQ*SQ*D, D, HQ*D, 1}` so
+            // `output.transpose(0, 2, 1, 3).reshape(B, L, -1)` is a zero-copy view.
+            const supports_strided_qo = switch (kernel) {
+                .full_nax_stock, .full_nax, .split_nax => true,
+                else => false,
+            };
+            const qb = if (supports_strided_qo and qb_strided_ok) blk_q: {
+                qb_cast.retain();
+                break :blk_q qb_cast;
+            } else (ensureContiguousBox(qb_cast) catch return failErr("mlx_fast_sdpa: failed to make queries contiguous"));
+            defer qb.release();
             if (kernel == .unfused) {
                 return runUnfusedSdpaMlx(
                     res,
@@ -20136,7 +20214,17 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             if (kernel == .blocked_d512) {
                 return runBlockedSdpaD512Mlx(res, qb, kb, vb, scale);
             }
-            const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
+            const o_transposed_strides = [4]i64{
+                @as(i64, HQ) * @as(i64, SQ) * @as(i64, D),
+                @as(i64, D),
+                @as(i64, HQ) * @as(i64, D),
+                1,
+            };
+            const sdpa_spec: OutputSpec = .{
+                .dims = qb.meta().shapeSlice(),
+                .dt = work_dt,
+                .layout = if (supports_strided_qo) denseLayout(qb.meta().shapeSlice(), &o_transposed_strides) else null,
+            };
             const has_extra = has_mask_arr or has_sinks or window_size > 0;
             const out: *ArrayBox = if (kernel == .full_nax_stock) blk_nax_stock: {
                 var m_ready_opt: ?*ArrayBox = null;
@@ -20393,6 +20481,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         return failErr("mlx_fast_sdpa: head dim > 256 with window_size or sinks is not supported");
     }
 
+    const qb = ensureContiguousBox(qb_cast) catch return failErr("mlx_fast_sdpa: failed to make queries contiguous");
+    defer qb.release();
     const gen_sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
 
     // General masked / sinks / f32 SDPA path (e.g. DFlash2 tree mask!)
