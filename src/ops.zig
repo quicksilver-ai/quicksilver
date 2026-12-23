@@ -460,6 +460,10 @@ pub fn stockSdpaVectorShapeOk(HQ: u32, HKV: u32, SQ: u32, SK: u32) bool {
     return @as(u64, HQ / HKV) * @as(u64, SQ) <= 32;
 }
 
+pub fn supportsStockSdpaVectorBf16(D: u32) bool {
+    return stockSdpaVector1PassNameBf16(D) != null;
+}
+
 fn canUseStockSdpaVectorUnmasked(
     d: op_contract.SdpaDims,
     dims: SdpaValidatedDims,
@@ -6911,20 +6915,27 @@ pub fn resetSdpaStockUnavailableCounts() void {
     for (&g_sdpa_stock_unavailable_counts) |*c| c.store(0, .monotonic);
 }
 
-fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Kernel) SdpaMlxBf16MapResult {
+/// Records that Stock MLX chose `choice` on a path where that kernel is not yet available.
+pub fn recordSdpaStockUnavailable(choice: StockSdpaChoice) void {
     _ = g_sdpa_stock_unavailable_counts[@intFromEnum(choice)].fetchAdd(1, .monotonic);
+}
+
+fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Kernel) SdpaMlxBf16MapResult {
+    recordSdpaStockUnavailable(choice);
     return .{ .unavailable = .{ .mlx_choice = choice, .fallback = fallback } };
 }
 
 /// Single dtype-aware owner mapping Stock MLX v0.33.0's pure `StockSdpaChoice` to Quicksilver's
-/// currently available SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358, #1395).
+/// currently available SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358, #1395, #1345).
 /// Every unavailable Stock MLX choice across all dtypes (`bfloat16`, `float16`, `float32`) is
 /// recorded in `sdpaStockUnavailableCount`.
-pub fn sdpaMlxMap(
+pub fn sdpaMlxMapWithOpts(
     info: device.DeviceInfo,
     shape: StockSdpaShape,
     is_causal: bool,
     has_mask_arr: bool,
+    has_sinks: bool,
+    window_size: i32,
     force_fused: bool,
 ) ?SdpaMlxBf16MapResult {
     const B = shape.B;
@@ -6936,7 +6947,8 @@ pub fn sdpaMlxMap(
     if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or (HQ % HKV) != 0) return null;
 
     const has_mask = is_causal or has_mask_arr;
-    const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, false, -1, false, force_fused, false);
+    const has_extra = has_mask_arr or has_sinks or window_size > 0;
+    const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, has_sinks, window_size, false, force_fused, false);
     if (info.backend != .metal and choice != .unfused) return null;
 
     if (shape.dtype != .bfloat16) {
@@ -6952,14 +6964,15 @@ pub fn sdpaMlxMap(
 
     const gqa_factor: u32 = HQ / HKV;
     const devc = mlx_nax_sdpa.stockArchChar(info);
-    const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, -1, is_causal))
-        .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, -1, is_causal) }
+    const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, window_size, is_causal))
+        .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) }
     else
         .vector;
     const split_fallback: SdpaMlxBf16Kernel = if (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32)
         vector_fallback
     else
         .unfused;
+    const vec_extra_ok = if (has_extra) (supportsStockSdpaVectorBf16(D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
 
     return switch (choice) {
         .unfused => .{ .available = .unfused },
@@ -6968,27 +6981,38 @@ pub fn sdpaMlxMap(
         else
             recordUnavailableSdpaChoice(.split_nax, split_fallback),
         .split_metal => recordUnavailableSdpaChoice(.split_metal, split_fallback),
-        .vector_2pass => if (!has_mask_arr and D <= 256)
-            .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, -1, is_causal) } }
+        .vector_2pass => if (vec_extra_ok)
+            .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) } }
         else
-            recordUnavailableSdpaChoice(.vector_2pass, if (has_mask_arr) null else .unfused),
-        .vector => if (!has_mask_arr and D <= 256)
+            recordUnavailableSdpaChoice(.vector_2pass, if (has_extra) null else .unfused),
+        .vector => if (vec_extra_ok)
             .{ .available = .vector }
         else
-            recordUnavailableSdpaChoice(.vector, if (has_mask_arr) null else .unfused),
+            recordUnavailableSdpaChoice(.vector, if (has_extra) null else .unfused),
         .full_nax => blk_fn: {
             if (is_causal and !has_mask_arr and SQ > SK) {
-                break :blk_fn recordUnavailableSdpaChoice(.full_nax, .generic);
+                break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_extra) null else .generic);
             }
             if (mlx_nax_sdpa.supportsFullNaxMlx(D)) {
                 break :blk_fn .{ .available = .full_nax_stock };
             }
-            break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_mask_arr) null else .generic);
+            break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_extra) null else .generic);
         },
-        .full_nax_pad96 => recordUnavailableSdpaChoice(.full_nax_pad96, if (has_mask_arr) null else .generic),
-        .full_steel => recordUnavailableSdpaChoice(.full_steel, if (has_mask_arr) null else .generic),
+        .full_nax_pad96 => recordUnavailableSdpaChoice(.full_nax_pad96, if (has_extra) null else .generic),
+        .full_steel => recordUnavailableSdpaChoice(.full_steel, if (has_extra) null else .generic),
         .full_blocked_d512 => .{ .available = .blocked_d512 },
     };
+}
+
+/// Non-windowed, no-sinks convenience wrapper over `sdpaMlxMapWithOpts` (#1395).
+pub fn sdpaMlxMap(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    is_causal: bool,
+    has_mask_arr: bool,
+    force_fused: bool,
+) ?SdpaMlxBf16MapResult {
+    return sdpaMlxMapWithOpts(info, shape, is_causal, has_mask_arr, false, -1, force_fused);
 }
 
 /// Single dtype-aware SDPA kernel selector delegating to `sdpaMlxMap` (#1395).
@@ -7007,7 +7031,56 @@ pub fn sdpaMlxKernel(
 }
 
 /// Maps Stock MLX v0.33.0's pure decision (`stockSdpaChoice`) to Quicksilver's available
-/// BF16 SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358).
+/// BF16 SDPA kernels (including sinks and sliding window) without altering MLX's recorded choice.
+pub fn sdpaMlxBf16MapWithOpts(
+    info: device.DeviceInfo,
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    is_causal: bool,
+    has_mask_arr: bool,
+    has_sinks: bool,
+    window_size: i32,
+    force_fused: bool,
+) ?SdpaMlxBf16MapResult {
+    return sdpaMlxMapWithOpts(info, .{
+        .B = B,
+        .H = HQ,
+        .kvH = HKV,
+        .qL = SQ,
+        .kL = SK,
+        .D = D,
+        .V_D = D,
+        .dtype = .bfloat16,
+    }, is_causal, has_mask_arr, has_sinks, window_size, force_fused);
+}
+
+/// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (including sinks and sliding window).
+pub fn sdpaMlxBf16KernelWithOpts(
+    info: device.DeviceInfo,
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    is_causal: bool,
+    has_mask_arr: bool,
+    has_sinks: bool,
+    window_size: i32,
+    force_fused: bool,
+) ?SdpaMlxBf16Kernel {
+    const mapped = sdpaMlxBf16MapWithOpts(info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, has_sinks, window_size, force_fused) orelse return null;
+    return switch (mapped) {
+        .available => |k| k,
+        .unavailable => |u| u.fallback,
+    };
+}
+
+/// Maps Stock MLX v0.33.0's pure decision (`stockSdpaChoice`) for non-windowed, no-sinks BF16 SDPA.
 pub fn sdpaMlxBf16Map(
     info: device.DeviceInfo,
     B: u32,
@@ -7020,16 +7093,7 @@ pub fn sdpaMlxBf16Map(
     has_mask_arr: bool,
     force_fused: bool,
 ) ?SdpaMlxBf16MapResult {
-    return sdpaMlxMap(info, .{
-        .B = B,
-        .H = HQ,
-        .kvH = HKV,
-        .qL = SQ,
-        .kL = SK,
-        .D = D,
-        .V_D = D,
-        .dtype = .bfloat16,
-    }, is_causal, has_mask_arr, force_fused);
+    return sdpaMlxBf16MapWithOpts(info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, false, -1, force_fused);
 }
 
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (non-windowed, no sinks).
@@ -7046,11 +7110,7 @@ pub fn sdpaMlxBf16Kernel(
     has_mask_arr: bool,
     force_fused: bool,
 ) ?SdpaMlxBf16Kernel {
-    const mapped = sdpaMlxBf16Map(info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, force_fused) orelse return null;
-    return switch (mapped) {
-        .available => |k| k,
-        .unavailable => |u| u.fallback,
-    };
+    return sdpaMlxBf16KernelWithOpts(info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, false, -1, force_fused);
 }
 
 /// A scratch tensor `sdpaMlxBf16` needs, row-contiguous.
@@ -7143,11 +7203,11 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
             .layout = .init(.{
-                .metal_split_nax = .row_contiguous,
+                .metal_split_nax = .inner_unit,
                 .metal_two_pass = .row_contiguous,
                 .metal_vector = .row_contiguous,
-                .metal_full_nax = .row_contiguous,
-                .metal_full_nax_stock = .row_contiguous,
+                .metal_full_nax = .inner_unit,
+                .metal_full_nax_stock = .inner_unit,
                 .metal_generic = .row_contiguous,
             }),
             .extent = .exact,
@@ -7194,11 +7254,11 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = @intFromEnum(SdpaArg.q),
             .layout = .init(.{
-                .metal_split_nax = .row_contiguous,
+                .metal_split_nax = .inner_unit,
                 .metal_two_pass = .row_contiguous,
                 .metal_vector = .row_contiguous,
-                .metal_full_nax = .row_contiguous,
-                .metal_full_nax_stock = .row_contiguous,
+                .metal_full_nax = .inner_unit,
+                .metal_full_nax_stock = .inner_unit,
                 .metal_generic = .row_contiguous,
             }),
             .extent = .exact,
@@ -7259,7 +7319,7 @@ pub fn sdpaMlxBf16(
     is_causal: bool,
     order: MathOrder,
 ) Error!void {
-    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, scale, is_causal, order, .native);
+    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, null, scale, is_causal, -1, order, .native);
 }
 
 pub fn sdpaMlxBf16Masked(
@@ -7278,7 +7338,7 @@ pub fn sdpaMlxBf16Masked(
     is_causal: bool,
     order: MathOrder,
 ) Error!void {
-    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, scale, is_causal, order, .native);
+    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, null, scale, is_causal, -1, order, .native);
 }
 
 fn sdpaMlxBf16WithCaller(
@@ -7293,8 +7353,10 @@ fn sdpaMlxBf16WithCaller(
     out: Tensor,
     mask_opt: ?Tensor,
     mask_strides: [3]i64,
+    sinks_opt: ?Tensor,
     scale: f32,
     is_causal: bool,
+    window_size: i32,
     order: MathOrder,
     caller: MathCaller,
 ) Error!void {
@@ -7309,7 +7371,9 @@ fn sdpaMlxBf16WithCaller(
     const sd = val.dims.sdpa;
     if (val.route != .metal_full_nax_stock and sd.D > 256) return Error.InvalidShape;
     const causal_offset: u32 = if (is_causal and sd.SK >= sd.SQ) sd.SK - sd.SQ else 0;
-    if (mask_opt != null and val.route != .metal_full_nax_stock) return Error.UnsupportedOperation;
+    if ((mask_opt != null or sinks_opt != null or window_size > 0) and val.route != .metal_full_nax_stock) {
+        return Error.UnsupportedOperation;
+    }
     switch (val.route) {
         .metal_split_nax => try mlx_nax_sdpa.splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, order, caller),
         .metal_two_pass => try denseSdpaMlx2PassBf16WithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, causal_offset, kernel.two_pass, caller),
@@ -7323,12 +7387,482 @@ fn sdpaMlxBf16WithCaller(
         },
         .metal_full_nax_stock => {
             if (caller == .mlx_abi) {
-                try mlx_nax_sdpa.mlx_abi.fullSdpaMlxNaxStock(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, scale, is_causal);
+                try mlx_nax_sdpa.mlx_abi.fullSdpaMlxNaxStockWithOpts(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size);
             } else {
-                try mlx_nax_sdpa.fullSdpaMlxNaxStockCaller(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, scale, is_causal, .native);
+                try mlx_nax_sdpa.fullSdpaMlxNaxStockWithOptsCaller(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, .native);
             }
         },
     }
+}
+
+pub const SdpaVectorMaskParams = struct {
+    is_causal: bool = false,
+    window_size: i32 = -1,
+    m_sk: i32 = 0,
+    m_sq: i32 = 0,
+    m_sh: i32 = 0,
+};
+
+pub const SdpaVectorMaskedArg = enum(u8) {
+    q = 0,
+    k = 1,
+    v = 2,
+    mask = 3,
+    sinks = 4,
+    out = 5,
+};
+
+fn sdpaVectorMaskedDims(
+    facts: *const op_contract.Facts(SdpaVectorMaskedArg),
+    _: void,
+) op_contract.Error!op_contract.Need(SdpaVectorMaskedArg, SdpaValidatedDims) {
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    const dims = try sdpaCoreDims(qf, kf, vf, of);
+    if (!supportsStockSdpaVectorBf16(dims.sdpa.D)) return error.InvalidShape;
+    if (!stockSdpaVectorKvStridesOk(dims.sdpa, dims)) return error.InvalidShape;
+    const mask_elems: u64 = if (facts.get(.mask)) |mf| try op_contract.checkedElemCount(mf) else 0;
+    const sinks_elems: u64 = if (facts.get(.sinks)) |sf| blk: {
+        if (sf.ndim != 1 or sf.shape[0] != @as(i32, @intCast(dims.sdpa.HQ))) return error.InvalidShape;
+        break :blk dims.sdpa.HQ;
+    } else 0;
+    return .{
+        .dims = dims,
+        .elems = .init(.{
+            .q = dims.sdpa.q_elems,
+            .k = dims.sdpa.k_elems,
+            .v = dims.sdpa.k_elems,
+            .mask = mask_elems,
+            .sinks = sinks_elems,
+            .out = dims.sdpa.q_elems,
+        }),
+    };
+}
+
+pub const sdpa_vector_masked_bf16_contract: op_contract.OpContract(
+    SdpaVectorMaskedArg,
+    SdpaMetalOnlyRoute,
+    void,
+    SdpaValidatedDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaVectorMaskedArg.q),
+            .layout = .init(.{ .metal = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaVectorMaskedArg.q),
+            .layout = .init(.{ .metal = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .mask = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bool_, .bfloat16 }),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .sinks = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.exact(1),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaVectorMaskedArg.q),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS,
+    }),
+    .dims = sdpaVectorMaskedDims,
+};
+
+fn sdpaVectorMaskedBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    mask_opt: ?Tensor,
+    sinks_opt: ?Tensor,
+    out: Tensor,
+    scale: f32,
+    mp: SdpaVectorMaskParams,
+    caller: MathCaller,
+) Error!void {
+    const r = try sdpaMetalOnlyRoute(dev);
+    const facts: op_contract.Facts(SdpaVectorMaskedArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .mask = if (mask_opt) |m| m.facts() else null,
+        .sinks = if (sinks_opt) |sb| sb.facts() else null,
+        .out = out.facts(),
+    });
+    const val = try op_contract.validate(&sdpa_vector_masked_bf16_contract, r, &facts, {});
+    const d = val.dims.sdpa;
+    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
+
+    const has_mask = (mask_opt != null);
+    const bool_mask = if (mask_opt) |m| (m.dtype == .bool_) else false;
+    const float_mask = has_mask and !bool_mask;
+    const has_sinks = (sinks_opt != null);
+
+    var fc: device.FnConstants = .{};
+    fc.putBool(20, has_mask) catch unreachable;
+    fc.putBool(21, false) catch unreachable; // query_transposed
+    fc.putBool(22, mp.is_causal and d.SQ > 1) catch unreachable;
+    fc.putBool(23, bool_mask) catch unreachable;
+    fc.putBool(24, float_mask) catch unreachable;
+    fc.putBool(25, has_sinks) catch unreachable;
+    fc.putInt32(27, mp.window_size) catch unreachable;
+
+    const fn_name_z = stockSdpaVector1PassNameBf16(d.D).?;
+    const pso = try getStockSdpaVectorBf16Pso(dev, cache, fn_name_z, caller, &fc);
+    _ = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
+
+    const gqa_i32: i32 = @intCast(d.HQ / d.HKV);
+    const sk_i32: i32 = std.math.cast(i32, d.SK) orelse return Error.InvalidShape;
+    const hq_i32: i32 = std.math.cast(i32, d.HQ) orelse return Error.InvalidShape;
+    const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
+    const ticket = val.ticket();
+
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(out, 3);
+    try enc.setValue(i32, &gqa_i32, 4);
+    try enc.setValue(i32, &sk_i32, 5);
+    try enc.setValue(u64, &val.dims.k_sh, 6);
+    try enc.setValue(u64, &val.dims.k_ss, 7);
+    try enc.setValue(u64, &val.dims.v_sh, 8);
+    try enc.setValue(u64, &val.dims.v_ss, 9);
+    try enc.setValue(f32, &scale, 10);
+    if (mask_opt) |m| {
+        if (bool_mask) {
+            try enc.setTensorReadOnly(m, 11);
+        } else {
+            try enc.setTensorReadOnly(m, 12);
+        }
+        try enc.setValue(i32, &mp.m_sk, 13);
+        try enc.setValue(i32, &mp.m_sq, 14);
+        try enc.setValue(i32, &mp.m_sh, 15);
+    }
+    if (sinks_opt) |sb| {
+        try enc.setTensorReadOnly(sb, 16);
+        try enc.setValue(i32, &hq_i32, 17);
+    }
+    try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
+}
+
+pub const SdpaVectorMasked2PassArg = enum(u8) {
+    q = 0,
+    k = 1,
+    v = 2,
+    mask = 3,
+    sinks = 4,
+    partial_o = 5,
+    partial_m = 6,
+    partial_l = 7,
+    out = 8,
+};
+
+fn sdpaVectorMasked2PassDims(
+    facts: *const op_contract.Facts(SdpaVectorMasked2PassArg),
+    blocks: u32,
+) op_contract.Error!op_contract.Need(SdpaVectorMasked2PassArg, DenseSdpa2PassDims) {
+    if (blocks == 0 or (blocks % 32) != 0) return error.InvalidShape;
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    const base = try sdpaCoreDims(qf, kf, vf, of);
+    const d = base.sdpa;
+    if (!supportsStockSdpaVectorBf16(d.D)) return error.InvalidShape;
+    if (!stockSdpaVectorKvStridesOk(d, base)) return error.InvalidShape;
+
+    const gqa = d.HQ / d.HKV;
+    if (@as(u64, gqa) * @as(u64, d.SQ) > 32) return error.InvalidShape;
+
+    const b_hq = try op_contract.checkedMulU64(d.B, d.HQ);
+    const bh_sq = try op_contract.checkedMulU64(b_hq, d.SQ);
+    const ml_need = try op_contract.checkedMulU64(bh_sq, blocks);
+    const po_need = try op_contract.checkedMulU64(ml_need, d.D);
+    const mask_elems: u64 = if (facts.get(.mask)) |mf| try op_contract.checkedElemCount(mf) else 0;
+    const sinks_elems: u64 = if (facts.get(.sinks)) |sf| blk: {
+        if (sf.ndim != 1 or sf.shape[0] != @as(i32, @intCast(d.HQ))) return error.InvalidShape;
+        break :blk d.HQ;
+    } else 0;
+
+    return .{
+        .dims = .{
+            .base = base,
+            .blocks = blocks,
+            .tg_y = gqa,
+            .tg_z = d.SQ,
+            .grid_x = d.HKV,
+            .grid_y = d.B,
+        },
+        .elems = .init(.{
+            .q = d.q_elems,
+            .k = d.k_elems,
+            .v = d.k_elems,
+            .mask = mask_elems,
+            .sinks = sinks_elems,
+            .partial_o = po_need,
+            .partial_m = ml_need,
+            .partial_l = ml_need,
+            .out = d.q_elems,
+        }),
+    };
+}
+
+pub const sdpa_vector_masked_2pass_bf16_contract: op_contract.OpContract(
+    SdpaVectorMasked2PassArg,
+    SdpaMetalOnlyRoute,
+    u32,
+    DenseSdpa2PassDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaVectorMasked2PassArg.q),
+            .layout = .init(.{ .metal = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaVectorMasked2PassArg.q),
+            .layout = .init(.{ .metal = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .mask = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bool_, .bfloat16 }),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .sinks = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.exact(1),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .partial_o = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaVectorMasked2PassArg.q),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .partial_m = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .partial_l = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaVectorMasked2PassArg.q),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS,
+    }),
+    .dims = sdpaVectorMasked2PassDims,
+};
+
+fn sdpaVectorMasked2PassBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    mask_opt: ?Tensor,
+    sinks_opt: ?Tensor,
+    partial_o: Tensor,
+    partial_m: Tensor,
+    partial_l: Tensor,
+    out: Tensor,
+    scale: f32,
+    blocks: u32,
+    mp: SdpaVectorMaskParams,
+    caller: MathCaller,
+) Error!void {
+    const r = try sdpaMetalOnlyRoute(dev);
+    const facts: op_contract.Facts(SdpaVectorMasked2PassArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .mask = if (mask_opt) |m| m.facts() else null,
+        .sinks = if (sinks_opt) |sb| sb.facts() else null,
+        .partial_o = partial_o.facts(),
+        .partial_m = partial_m.facts(),
+        .partial_l = partial_l.facts(),
+        .out = out.facts(),
+    });
+    const val = try op_contract.validate(&sdpa_vector_masked_2pass_bf16_contract, r, &facts, blocks);
+    const d = val.dims.base.sdpa;
+    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
+
+    const has_mask = (mask_opt != null);
+    const bool_mask = if (mask_opt) |m| (m.dtype == .bool_) else false;
+    const float_mask = has_mask and !bool_mask;
+    const has_sinks = (sinks_opt != null);
+    const blocks_i32: i32 = std.math.cast(i32, blocks) orelse return Error.InvalidShape;
+    const sk_i32: i32 = std.math.cast(i32, d.SK) orelse return Error.InvalidShape;
+    const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
+    const gqa: u32 = d.HQ / d.HKV;
+
+    var fc: device.FnConstants = .{};
+    fc.putBool(20, has_mask) catch unreachable;
+    fc.putBool(21, false) catch unreachable;
+    fc.putBool(22, mp.is_causal and d.SQ > 1) catch unreachable;
+    fc.putBool(23, bool_mask) catch unreachable;
+    fc.putBool(24, float_mask) catch unreachable;
+    fc.putBool(25, has_sinks) catch unreachable;
+    fc.putInt32(26, blocks_i32) catch unreachable;
+    fc.putInt32(27, mp.window_size) catch unreachable;
+
+    const req_threads: u32 = 32 * gqa * d.SQ;
+    const p1_name = stockSdpaVector2Pass1NameBf16(d.D).?;
+    var pso1 = try getStockSdpaVectorBf16Pso(dev, cache, p1_name, caller, &fc);
+    if (d.D == 256 and req_threads > pso1.max_tg_threads) {
+        pso1 = try getStockSdpaVectorBf16Pso(dev, cache, "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1", caller, &fc);
+    }
+    if (req_threads > pso1.max_tg_threads) return Error.UnsupportedOperation;
+
+    const p2_name = stockSdpaVector2Pass2NameBf16(d.D).?;
+    const pso2 = try getStockSdpaVectorBf16Pso(dev, cache, p2_name, caller, &.none);
+    _ = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso1);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(partial_o, 3);
+    try enc.setTensor(partial_l, 4); // sums
+    try enc.setTensor(partial_m, 5); // maxs
+    try enc.setValue(i32, &sk_i32, 7);
+    try enc.setValue(u64, &val.dims.base.k_sh, 8);
+    try enc.setValue(u64, &val.dims.base.k_ss, 9);
+    try enc.setValue(u64, &val.dims.base.v_sh, 10);
+    try enc.setValue(u64, &val.dims.base.v_ss, 11);
+    try enc.setValue(f32, &scale, 12);
+    if (mask_opt) |m| {
+        if (bool_mask) {
+            try enc.setTensorReadOnly(m, 13);
+        } else {
+            try enc.setTensorReadOnly(m, 14);
+        }
+        try enc.setValue(i32, &mp.m_sk, 15);
+        try enc.setValue(i32, &mp.m_sq, 16);
+        try enc.setValue(i32, &mp.m_sh, 17);
+    }
+    if (sinks_opt) |sb| {
+        try enc.setTensorReadOnly(sb, 18);
+    }
+    try enc.launchThreadgroups(ticket, .{ d.HKV, d.B, blocks }, .{ 32, gqa, d.SQ });
+    if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+    try enc.bindPipeline(ticket, pso2);
+    try enc.setTensorReadOnly(partial_o, 0);
+    try enc.setTensorReadOnly(partial_l, 1); // sums
+    try enc.setTensorReadOnly(partial_m, 2); // maxs
+    try enc.setTensor(out, 3);
+    try enc.setValue(i32, &blocks_i32, 4);
+    try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
 }
 
 pub const RopeArg = enum(u8) {
@@ -8632,17 +9166,6 @@ pub fn logsumexpLastDim(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
-    return logsumexpLastDimWithCaller(dev, cache, enc, src, dst, .native);
-}
-
-fn logsumexpLastDimWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    src: Tensor,
-    dst: Tensor,
-    caller: MathCaller,
-) Error!void {
     const r = try logsumexpLastDimRoute(dev, src, dst);
     const facts: op_contract.Facts(LogsumexpLastDimArg) = .init(.{
         .src = src.facts(),
@@ -8659,7 +9182,7 @@ fn logsumexpLastDimWithCaller(
         .looped_bf16 => "qs_logsumexp_looped_bf16",
         .looped_f16 => "qs_logsumexp_looped_f16",
     };
-    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name, .native);
     var tg_x: u32 = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, LOGSUMEXP_LOOPED_LIMIT, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
     if (active_v.dims.axis_size > tg_x * 4) {
         const looped_route: LogsumexpLastDimRoute = switch (active_v.route) {
@@ -8675,7 +9198,7 @@ fn logsumexpLastDimWithCaller(
                 .looped_f16 => "qs_logsumexp_looped_f16",
                 else => unreachable,
             };
-            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn, caller);
+            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn, .native);
             tg_x = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, 0, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         }
     }
@@ -9924,16 +10447,6 @@ pub const mlx_abi = struct {
     ) Error!void {
         return matmulWithCaller(dev, cache, enc, a, b, out, transpose_b, order, .mlx_abi);
     }
-    pub fn concatAxis(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        inputs: []const Tensor,
-        out: Tensor,
-        axis: usize,
-    ) Error!void {
-        return concatAxisWithCaller(dev, cache, enc, inputs, out, axis, .mlx_abi);
-    }
     pub fn elemwiseBf16(
         dev: Device,
         cache: *PipelineCache,
@@ -9944,42 +10457,6 @@ pub const mlx_abi = struct {
         op: ElemwiseBf16Op,
     ) Error!void {
         return elemwiseBf16WithCaller(dev, cache, enc, a, b, out, op, .mlx_abi);
-    }
-    pub fn fillU32(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        out: Tensor,
-        value: u32,
-    ) Error!void {
-        return fillU32WithCaller(dev, cache, enc, out, value, .mlx_abi);
-    }
-    pub fn fillAny(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        out: Tensor,
-        value: f32,
-    ) Error!void {
-        return fillAnyWithCaller(dev, cache, enc, out, value, .mlx_abi);
-    }
-    pub fn cast(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        src: Tensor,
-        dst: Tensor,
-    ) Error!void {
-        return castWithCaller(dev, cache, enc, src, dst, .mlx_abi);
-    }
-    pub fn copyStrided(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        src: Tensor,
-        dst: Tensor,
-    ) Error!void {
-        return copyStridedWithCaller(dev, cache, enc, src, dst, .mlx_abi);
     }
     pub fn sdpa(
         dev: Device,
@@ -10010,7 +10487,7 @@ pub const mlx_abi = struct {
         is_causal: bool,
         order: MathOrder,
     ) Error!void {
-        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, scale, is_causal, order, .mlx_abi);
+        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, null, scale, is_causal, -1, order, .mlx_abi);
     }
     pub fn sdpaMlxBf16Masked(
         dev: Device,
@@ -10028,7 +10505,58 @@ pub const mlx_abi = struct {
         is_causal: bool,
         order: MathOrder,
     ) Error!void {
-        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, scale, is_causal, order, .mlx_abi);
+        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, null, scale, is_causal, -1, order, .mlx_abi);
+    }
+    pub fn sdpaMlxBf16FullNaxStock(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        out: Tensor,
+        mask_opt: ?Tensor,
+        mask_strides: [3]i64,
+        sinks_opt: ?Tensor,
+        scale: f32,
+        is_causal: bool,
+        window_size: i32,
+    ) Error!void {
+        return sdpaMlxBf16WithCaller(dev, cache, enc, .full_nax_stock, q, k, v, .{ null, null, null }, out, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, .mlx, .mlx_abi);
+    }
+    pub fn sdpaVectorMaskedBf16(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        mask_opt: ?Tensor,
+        sinks_opt: ?Tensor,
+        out: Tensor,
+        scale: f32,
+        mp: SdpaVectorMaskParams,
+    ) Error!void {
+        return sdpaVectorMaskedBf16WithCaller(dev, cache, enc, q, k, v, mask_opt, sinks_opt, out, scale, mp, .mlx_abi);
+    }
+    pub fn sdpaVectorMasked2PassBf16(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        mask_opt: ?Tensor,
+        sinks_opt: ?Tensor,
+        partial_o: Tensor,
+        partial_m: Tensor,
+        partial_l: Tensor,
+        out: Tensor,
+        scale: f32,
+        blocks: u32,
+        mp: SdpaVectorMaskParams,
+    ) Error!void {
+        return sdpaVectorMasked2PassBf16WithCaller(dev, cache, enc, q, k, v, mask_opt, sinks_opt, partial_o, partial_m, partial_l, out, scale, blocks, mp, .mlx_abi);
     }
     pub fn rope(
         dev: Device,
@@ -10059,15 +10587,6 @@ pub const mlx_abi = struct {
         order: MathOrder,
     ) Error!void {
         return ropeDynamicWithCaller(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, order, .mlx_abi);
-    }
-    pub fn logsumexpLastDim(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        src: Tensor,
-        dst: Tensor,
-    ) Error!void {
-        return logsumexpLastDimWithCaller(dev, cache, enc, src, dst, .mlx_abi);
     }
     pub fn argmaxAxisWithScratch(
         dev: Device,
@@ -10112,26 +10631,6 @@ pub const mlx_abi = struct {
         order: MathOrder,
     ) Error!void {
         return softmaxAxisPreciseWithCaller(dev, cache, enc, src, dst, axis, precise, order, .mlx_abi);
-    }
-    pub fn sliceUpdate(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        dst: Tensor,
-        update: Tensor,
-        starts: []const i32,
-    ) Error!void {
-        return sliceUpdateWithCaller(dev, cache, enc, dst, update, starts, .mlx_abi);
-    }
-    pub fn sliceUpdateInplace(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        dst: Tensor,
-        update: Tensor,
-        starts: []const i32,
-    ) Error!void {
-        return sliceUpdateInplaceWithCaller(dev, cache, enc, dst, update, starts, .mlx_abi);
     }
     pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
         if (comptime !@import("builtin").is_test) @compileError("getNaxOpPsoForTest is test-only");

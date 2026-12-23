@@ -279,6 +279,22 @@ pub const FnConstant = extern struct {
     value: u32,
 };
 
+/// One entry in an AOT precompiled library manifest mapping `(source_sha256, lang_ver, math_mode)`
+/// to a shared precompiled library archive (e.g. one `.metallib` per model/QPK package).
+pub const PrecompiledEntry = extern struct {
+    source_sha256: [32]u8,
+    lang_ver: u32,
+    math_mode: i32,
+
+    pub fn init(source_sha256: [32]u8, lang_ver: u32, mode: MathMode) PrecompiledEntry {
+        return .{
+            .source_sha256 = source_sha256,
+            .lang_ver = lang_ver,
+            .math_mode = @intFromEnum(mode),
+        };
+    }
+};
+
 /// Function-constant values for one pipeline, kept sorted by index with no duplicates, so equal
 /// sets have equal bytes. The empty set compiles exactly as `kernelCompile` does.
 pub const FnConstants = struct {
@@ -401,6 +417,8 @@ pub const VTable = struct {
     deviceInitDefault: *const fn (cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque,
     deviceRelease: *const fn (dev: *anyopaque) void,
     deviceArchName: ?*const fn (dev: *anyopaque, out: []u8) []const u8,
+    captureStart: ?*const fn (dev: *anyopaque, path: [:0]const u8) Error!void,
+    captureStop: ?*const fn (dev: *anyopaque) void,
     streamCreate: *const fn (dev: *anyopaque) Error!*anyopaque,
     streamRelease: *const fn (stream: *anyopaque) void,
 
@@ -434,6 +452,19 @@ pub const VTable = struct {
         math_mode: MathMode,
         fc: *const FnConstants,
     ) Error!CompiledKernel,
+    // Optional: register one precompiled library archive with its manifest (shared library handle).
+    kernelRegisterPrecompiled: ?*const fn (
+        dev: *anyopaque,
+        bytes: []const u8,
+        entries: []const PrecompiledEntry,
+    ) Error!void,
+    // Optional: query runtime-compiled (JIT) kernel count and the `index`-th kernel's function name.
+    kernelRuntimeCompileEntry: ?*const fn (
+        dev: *anyopaque,
+        index: u64,
+        out_total: *u64,
+        out_name: []u8,
+    ) []const u8,
     kernelRelease: *const fn (kernel: *anyopaque) void,
 
     // GPU Timeline Events (MTLSharedEvent / CUevent / hipEvent_t)
@@ -874,6 +905,8 @@ pub fn stubVTable(kind: BackendKind) VTable {
         },
         .deviceRelease = &Stub.deviceRelease,
         .deviceArchName = null,
+        .captureStart = null,
+        .captureStop = null,
         .streamCreate = &Stub.streamCreate,
         .streamRelease = &Stub.streamRelease,
         .residencyAdd = null,
@@ -887,6 +920,8 @@ pub fn stubVTable(kind: BackendKind) VTable {
         .copyD2H = &Stub.copyD2H,
         .kernelCompile = &Stub.kernelCompile,
         .kernelCompileFc = null,
+        .kernelRegisterPrecompiled = null,
+        .kernelRuntimeCompileEntry = null,
         .kernelRelease = &Stub.kernelRelease,
         .eventCreate = &Stub.eventCreate,
         .eventRelease = &Stub.eventRelease,

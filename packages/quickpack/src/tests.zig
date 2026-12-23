@@ -105,7 +105,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     const k = m.findDep("turbonax").?;
     try std.testing.expectEqual(manifest.DepKind.kernel, k.kind);
     try std.testing.expectEqual(manifest.SourceKind.github, k.source);
-    try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", k.build_cmd.?);
+    try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", k.build_cmd.?.legacyShell().?);
 
     const g = m.findDep("custom_git").?;
     try std.testing.expectEqual(manifest.SourceKind.git, g.source);
@@ -226,7 +226,7 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     defer loaded.deinit(alloc);
     try std.testing.expectEqualStrings("zig-out/lib/libsample_rdna4.so", loaded.library);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", loaded.symbol.?);
-    try std.testing.expectEqualStrings("zig build rdna4-target", loaded.build.?);
+    try std.testing.expectEqualStrings("zig build rdna4-target", loaded.build.?.legacyShell().?);
 
     // Parse consumer manifest with `dep.build_cmd` and `endpoint_overrides`.
     const consumer_yaml =
@@ -266,9 +266,9 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     // 4. Package `default.build` when `dep.build_cmd == null`
     var pkg_m = (try dep_manifest.loadDepManifestAt(alloc, std.testing.io, dep_dir)).?;
     defer pkg_m.deinit();
-    try std.testing.expectEqualStrings("zig build override-metal", fetcher.selectBuildCommand(dep, &pkg_m, "metal").?);
-    try std.testing.expectEqualStrings("zig build rdna4-target", fetcher.selectBuildCommand(dep, &pkg_m, "rdna4-gfx1201").?);
-    try std.testing.expectEqualStrings("zig build dep-fallback", fetcher.selectBuildCommand(dep, &pkg_m, "cpu").?);
+    try std.testing.expectEqualStrings("zig build override-metal", manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "metal", .target_os = "macos" }).?.shell);
+    try std.testing.expectEqualStrings("zig build rdna4-target", manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "rdna4-gfx1201", .target_os = "linux" }).?.shell);
+    try std.testing.expectEqualStrings("zig build dep-fallback", manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "cpu", .target_os = "linux" }).?.shell);
 
     var dep_no_build: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "sample_kernel"),
@@ -276,7 +276,7 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
         .source = .path,
     };
     defer dep_no_build.deinit(alloc);
-    try std.testing.expectEqualStrings("zig build default-target", fetcher.selectBuildCommand(&dep_no_build, &pkg_m, "cpu").?);
+    try std.testing.expectEqualStrings("zig build default-target", manifest.resolveBuildCommand(.{ .mode = .install, .dep = &dep_no_build, .pkg = &pkg_m, .endpoint = "cpu", .target_os = "linux" }).?.shell);
 }
 
 test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and YAML lockfile round-trip" {
@@ -308,7 +308,7 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_metal_def.repo.?);
     try std.testing.expectEqualStrings(manifest.defaultMetalBackendRev(), d_metal_def.rev.?);
     try std.testing.expect(d_metal_def.ref_from_default);
-    try std.testing.expect(std.mem.indexOf(u8, d_metal_def.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d_metal_def.build_cmd.?.legacyShell().?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
     const ep_metal = d_metal_def.resolveEntrypoint("metal").?;
     try std.testing.expectEqualStrings("zig-out/lib/libquickmetal{ext}", ep_metal.library);
     try std.testing.expectEqualStrings("qs_backend_plugin_init_v3", ep_metal.symbol.?);
@@ -371,7 +371,7 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     try std.testing.expectEqual(manifest.SourceKind.github, d_cuda.source);
     try std.testing.expectEqualStrings("quickcuda", d_cuda.name);
     try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_cuda.repo.?);
-    try std.testing.expectEqualStrings("zig build quickcuda -Doptimize=ReleaseFast", d_cuda.build_cmd.?);
+    try std.testing.expectEqualStrings("zig build quickcuda -Doptimize=ReleaseFast", d_cuda.build_cmd.?.legacyShell().?);
 
     for ([_][]const u8{ "backend:rdna4", "backend:hip@v1" }) |spec| {
         try std.testing.expectError(error.InvalidSpec, manifest.parseShorthandSpec(std.testing.allocator, spec, null, null));
@@ -1845,7 +1845,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     defer ep_rust.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libfast_tok.dylib", ep_rust.library);
     try std.testing.expectEqual(@as(?[]u8, null), ep_rust.symbol);
-    try std.testing.expectEqualStrings("cargo build --release", ep_rust.build.?);
+    try std.testing.expectEqualStrings("cargo build --release", ep_rust.build.?.legacyShell().?);
     var ep_rust_linux = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal", "linux", null)).?;
     defer ep_rust_linux.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libfast_tok.so", ep_rust_linux.library);
@@ -1861,7 +1861,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     const pkg_zig = &opened_pkg_zig.ok;
     var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal", "macos", null)).?;
     defer ep_zig.deinit(alloc);
-    try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?);
+    try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?.legacyShell().?);
 
     // HF model auto-detection (no build, no entrypoint).
     const le_hf = lf.sections.items[0].findEntry("hf_weights").?;
@@ -1970,7 +1970,7 @@ test "quickpack.adapter: Makefile auto-detects as make" {
     try std.testing.expectEqualStrings("make_tool", synth_m.name);
     try std.testing.expectEqualStrings("MIT", synth_m.license.?);
     const ep = synth_m.resolveEntrypoint("metal").?;
-    try std.testing.expectEqualStrings("make", ep.build.?);
+    try std.testing.expectEqualStrings("make", ep.build.?.legacyShell().?);
     try std.testing.expectEqual(@as(?[]u8, null), ep.symbol);
     try std.testing.expectEqualStrings("libmake_tool{ext}", ep.library);
     const resolved_mac = try manifest.resolveLibraryPathAlloc(alloc, ep.library, "macos");
@@ -8443,7 +8443,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_metal.dylib", loaded.library);
         try std.testing.expectEqualStrings(
             "zig build consumer-metal-fallback",
-            fetcher.selectBuildCommand(dep, &pkg_m, "metal").?,
+            manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "metal", .target_os = "macos" }).?.shell,
         );
     }
 
@@ -8464,7 +8464,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        try std.testing.expect(fetcher.selectBuildCommand(dep, &pkg_m, "metal") == null);
+        try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "metal", .target_os = "macos" }) == null);
     }
 
     // Case 3: consumer `default.build` + `dep.build_cmd` on `cpu` (no specific match).
@@ -8489,10 +8489,10 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu", "macos", null)).?;
         defer loaded.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_default.dylib", loaded.library);
-        try std.testing.expectEqualStrings("zig build consumer-default", loaded.build.?);
+        try std.testing.expectEqualStrings("zig build consumer-default", loaded.build.?.legacyShell().?);
         try std.testing.expectEqualStrings(
             "zig build consumer-default",
-            fetcher.selectBuildCommand(dep, &pkg_m, "cpu").?,
+            manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "cpu", .target_os = "macos" }).?.shell,
         );
     }
 
@@ -8513,7 +8513,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        try std.testing.expect(fetcher.selectBuildCommand(dep, &pkg_m, "cpu") == null);
+        try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "cpu", .target_os = "macos" }) == null);
     }
 }
 
@@ -10873,6 +10873,7 @@ test {
     _ = manifest;
     _ = fetcher;
     _ = @import("approval.zig");
+    _ = @import("runner.zig");
     _ = @import("tree_walk.zig");
     _ = @import("publish_gate.zig");
 }
@@ -13106,4 +13107,106 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
             .locked_source_sha256 = depa_prep[0..64].*,
         }),
     );
+}
+
+test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS maps, and qpk-build-v4 hashing" {
+    const a = std.testing.allocator;
+    const approval = @import("approval.zig");
+    const cli_args = @import("cli_args.zig");
+
+    // 1. Parse argv arrays + per-OS maps across entrypoints, dep.build, and scripts.build.
+    const yaml =
+        \\package:
+        \\  name: build-v1-demo
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libdemo{ext}
+        \\    build:
+        \\      macos: ["zig", "build", "-Dmetal"]
+        \\      default: ["zig", "build", "-Dgeneric"]
+        \\  default:
+        \\    library: zig-out/lib/libdemo{ext}
+        \\    build:
+        \\      linux: "make -j4 linux"
+        \\      macos: ["make", "macos"]
+        \\scripts:
+        \\  build:
+        \\    macos: ["echo", "script-mac"]
+        \\    linux: ["echo", "script-linux"]
+        \\  test: zig build test
+        \\
+    ;
+    var m = try manifest.Manifest.parseFromYaml(a, yaml);
+    defer m.deinit();
+
+    // Local precedence: entrypoints.<ep>.build beats entrypoints.default.build and scripts.build.
+    const mac_metal = manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &m, .endpoint = "metal", .target_os = "macos" }).?;
+    try std.testing.expect(mac_metal.eql(.{ .exec = &.{ "zig", "build", "-Dmetal" } }));
+    const lin_metal = manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &m, .endpoint = "metal", .target_os = "linux" }).?;
+    try std.testing.expect(lin_metal.eql(.{ .exec = &.{ "zig", "build", "-Dgeneric" } }));
+
+    // Fallback from non-matching endpoint to entrypoints.default.build.
+    const lin_cpu = manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &m, .endpoint = "cpu", .target_os = "linux" }).?;
+    try std.testing.expect(lin_cpu.eql(.{ .shell = "make -j4 linux" }));
+    const mac_cpu = manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &m, .endpoint = "cpu", .target_os = "macos" }).?;
+    try std.testing.expect(mac_cpu.eql(.{ .exec = &.{ "make", "macos" } }));
+
+    // Package without entrypoints: local falls back to scripts.build, then implicit build.zig;
+    // install NEVER executes scripts.build or implicit build.zig.
+    var script_only = try manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: scripts-only
+        \\scripts:
+        \\  build: ["zig", "build", "-Dlocal"]
+        \\
+    );
+    defer script_only.deinit();
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos" }).?.eql(.{ .exec = &.{ "zig", "build", "-Dlocal" } }));
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos", .has_build_zig = true }) == null);
+
+    var empty_m = try manifest.Manifest.initDefault(a, "bare-zig");
+    defer empty_m.deinit();
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &empty_m, .endpoint = "cpu", .target_os = "linux", .has_build_zig = true }).?.eql(.{ .exec = &.{ "zig", "build" } }));
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &empty_m, .endpoint = "cpu", .target_os = "linux", .has_build_zig = false }) == null);
+
+    // 2. Reject unknown OS keys, empty maps, empty argv lists, and empty argv strings.
+    for ([_][]const u8{
+        "package:\n  name: bad1\nscripts:\n  build: []\n",
+        "package:\n  name: bad2\nscripts:\n  build: [\"zig\", \"\"]\n",
+        "package:\n  name: bad3\nscripts:\n  build: {}\n",
+        "package:\n  name: bad4\nscripts:\n  build:\n    windows: [\"zig\", \"build\"]\n",
+    }) |bad_yaml| {
+        try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(a, bad_yaml));
+    }
+
+    // 3. YAML serialization round-trip preserves argv arrays and per-OS maps.
+    const ser = try m.serialize(a);
+    defer a.free(ser);
+    var rt = try manifest.Manifest.parseFromYaml(a, ser);
+    defer rt.deinit();
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &rt, .endpoint = "metal", .target_os = "macos" }).?.eql(.{ .exec = &.{ "zig", "build", "-Dmetal" } }));
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &rt, .endpoint = "cpu", .target_os = "linux" }).?.eql(.{ .shell = "make -j4 linux" }));
+
+    // 4. Domain-tagged qpk-build-v4 hashing: shell matches legacy digest; argv never collides with shell or differently-split argv.
+    const no_ov: ?*const adapter.AdapterOverlay = null;
+    const no_patches: []const manifest.LockedPatch = &.{};
+    const d_legacy = approval.digest("/usr/bin:/bin", "p", "a b", "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
+    const d_shell = approval.digestCommand("/usr/bin:/bin", "p", .{ .shell = "a b" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
+    const d_argv_1 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{"a b"} }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
+    const d_argv_2 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{ "a", "b" } }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
+    try std.testing.expectEqualSlices(u8, &d_legacy, &d_shell);
+    try std.testing.expect(!std.mem.eql(u8, &d_shell, &d_argv_1));
+    try std.testing.expect(!std.mem.eql(u8, &d_shell, &d_argv_2));
+    try std.testing.expect(!std.mem.eql(u8, &d_argv_1, &d_argv_2));
+
+    // 5. First-class `qpk build` CLI parsing.
+    const bspec = cli_args.lookupCommand("build").?;
+    try std.testing.expectEqual(cli_args.CommandId.build, bspec.id);
+    var parsed = try cli_args.parseDispatch(a, bspec, &.{ "--endpoint", "cpu", "--", "-Doptimize=ReleaseFast", "extra arg" }, null);
+    defer parsed.deinit(a);
+    try std.testing.expectEqualStrings("cpu", parsed.get("--endpoint").?);
+    try std.testing.expectEqual(@as(usize, 2), parsed.passthrough.items.len);
+    try std.testing.expectEqualStrings("-Doptimize=ReleaseFast", parsed.passthrough.items[0]);
+    try std.testing.expectEqualStrings("extra arg", parsed.passthrough.items[1]);
 }

@@ -54,6 +54,8 @@ const c_raw = struct {
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
     pub extern "c" fn qs_device_arch_name(dev: ?*anyopaque, out_buf: [*]u8, cap: usize) c_int;
+    pub extern "c" fn qs_metal_start_capture(dev: ?*anyopaque, path: ?[*:0]const u8) c_int;
+    pub extern "c" fn qs_metal_stop_capture(dev: ?*anyopaque) void;
 
     pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_queue_release(queue: ?*anyopaque) void;
@@ -77,6 +79,7 @@ const c_raw = struct {
         metallib_len: usize,
     ) c_int;
     pub extern "c" fn qs_library_precompiled_count() c_int;
+    pub extern "c" fn qs_library_precompiled_loaded_count() c_int;
     pub extern "c" fn qs_library_is_precompiled(
         dev: ?*anyopaque,
         source: [*]const u8,
@@ -87,6 +90,13 @@ const c_raw = struct {
     pub extern "c" fn qs_precompiled_lang_ver_matches(entry_lang_ver: u32, runtime_lang_ver: u32) c_int;
     pub extern "c" fn qs_library_record_precompiled_miss() u64;
     pub extern "c" fn qs_library_precompiled_miss_count() u64;
+    pub extern "c" fn qs_library_runtime_compile_count() u64;
+    pub extern "c" fn qs_library_runtime_compile_name(
+        index: u64,
+        out_total: ?*u64,
+        out_buf: ?[*]u8,
+        out_cap: usize,
+    ) usize;
 
     pub extern "c" fn qs_pipeline_compile(
         dev: ?*anyopaque,
@@ -370,6 +380,19 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
         return out[0..len];
     }
     return "";
+}
+
+fn captureStart(dev_raw: *anyopaque, path: [:0]const u8) Error!void {
+    if (comptime !is_macos) return Error.UnsupportedOperation;
+    if (C.call(.qs_metal_start_capture, .{ dev_raw, path.ptr }) != 0) {
+        return Error.CaptureStartFailed;
+    }
+}
+
+fn captureStop(dev_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        C.call(.qs_metal_stop_capture, .{dev_raw});
+    }
 }
 
 fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
@@ -781,6 +804,49 @@ fn kernelCompileFc(
     return compileWithConstants(dev, lang, source, fn_name_z, math_mode, fc);
 }
 
+fn kernelRegisterPrecompiled(
+    _: *anyopaque,
+    bytes: []const u8,
+    entries: []const hal.PrecompiledEntry,
+) Error!void {
+    if (comptime !is_macos) return Error.UnsupportedOperation;
+    if (bytes.len == 0) return Error.PipelineCompileFailed;
+    for (entries) |entry| {
+        if (entry.lang_ver == 0) return Error.PipelineCompileFailed;
+        if (MathMode.fromInt(entry.math_mode) == null) return Error.PipelineCompileFailed;
+    }
+    registerPrecompiledLibraries();
+    for (entries) |entry| {
+        const rc = C.call(.qs_library_register_precompiled, .{
+            &entry.source_sha256,
+            entry.lang_ver,
+            entry.math_mode,
+            bytes.ptr,
+            bytes.len,
+        });
+        if (rc != 0) return Error.PipelineCompileFailed;
+    }
+}
+
+fn kernelRuntimeCompileEntry(
+    _: *anyopaque,
+    index: u64,
+    out_total: *u64,
+    out_name: []u8,
+) []const u8 {
+    if (comptime !is_macos) {
+        out_total.* = 0;
+        return "";
+    }
+    var total: u64 = 0;
+    const ptr: ?[*]u8 = if (out_name.len == 0) null else out_name.ptr;
+    const n = C.call(.qs_library_runtime_compile_name, .{ index, &total, ptr, out_name.len });
+    out_total.* = total;
+    if (n == 0 or out_name.len == 0) return "";
+    const clamped = @min(n, out_name.len - 1);
+    return out_name[0..clamped];
+}
+
 fn kernelRelease(kernel: *anyopaque) void {
     C.call(.qs_pipeline_release, .{ kernel });
 }
@@ -1066,6 +1132,8 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .deviceInitDefault = deviceInitDefault,
     .deviceRelease = deviceRelease,
     .deviceArchName = deviceArchName,
+    .captureStart = captureStart,
+    .captureStop = captureStop,
     .streamCreate = streamCreate,
     .streamRelease = streamRelease,
     .residencyAdd = makeBufferResident,
@@ -1079,6 +1147,8 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .copyD2H = copyD2H,
     .kernelCompile = kernelCompile,
     .kernelCompileFc = kernelCompileFc,
+    .kernelRegisterPrecompiled = kernelRegisterPrecompiled,
+    .kernelRuntimeCompileEntry = kernelRuntimeCompileEntry,
     .kernelRelease = kernelRelease,
     .eventCreate = eventCreate,
     .eventRelease = eventRelease,
@@ -1173,6 +1243,8 @@ const stub_vtable: hal.VTable = .{
     .deviceInitDefault = stubDevice,
     .deviceRelease = stubRelease,
     .deviceArchName = null,
+    .captureStart = null,
+    .captureStop = null,
     .streamCreate = stubStream,
     .streamRelease = stubRelease,
     .residencyAdd = null,
@@ -1186,6 +1258,8 @@ const stub_vtable: hal.VTable = .{
     .copyD2H = stubCopyD2H,
     .kernelCompile = stubCompile,
     .kernelCompileFc = null,
+    .kernelRegisterPrecompiled = null,
+    .kernelRuntimeCompileEntry = null,
     .kernelRelease = stubRelease,
     .eventCreate = stubEvent,
     .eventRelease = stubRelease,

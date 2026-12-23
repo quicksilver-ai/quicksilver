@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 6`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 7`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 6u
+#define QS_BACKEND_ABI_VERSION 7u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -182,6 +182,14 @@ typedef struct QsBackendFnConstant {
     uint32_t value;
 } QsBackendFnConstant;
 
+// One entry in a precompiled library manifest mapping `(source_sha256, lang_ver, math_mode)`
+// to a shared precompiled library archive (e.g. one `.metallib`).
+typedef struct QsBackendPrecompiledEntry {
+    uint8_t source_sha256[32];
+    uint32_t lang_ver;
+    int32_t math_mode; // QsMathMode
+} QsBackendPrecompiledEntry;
+
 typedef struct QsBackendTiming {
     double start_s;
     double end_s;
@@ -251,6 +259,10 @@ typedef struct QsBackendVTable {
     void (*device_release)(void* dev);
     // Optional (mandatory for QS_BACKEND_METAL): writes NUL-terminated architecture name, returns length or <0.
     int (*device_arch_name)(void* dev, char* out_buf, size_t cap);
+    // Optional (mandatory for QS_BACKEND_METAL): start/stop a GPU capture on `dev`.
+    // Empty or NULL `path` captures without an output URL; returns 0 on success, non-zero on error.
+    int (*capture_start)(void* dev, const char* path);
+    void (*capture_stop)(void* dev);
     int (*stream_create)(void* dev, void** out_stream);
     void (*stream_release)(void* stream);
 
@@ -306,6 +318,26 @@ typedef struct QsBackendVTable {
         const QsBackendFnConstant* constants,
         uint32_t n_constants,
         QsBackendCompiledKernel* out_kernel);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): register one precompiled
+    // library archive (`bytes`, `len`) with its manifest (`entries`, `n_entries`) into the
+    // process-wide precompiled registry. `bytes` MUST remain valid for the lifetime of the
+    // process (e.g. static `@embedFile` storage). All manifest entries share a single backend
+    // library handle per `(dev, bytes, len)`.
+    int (*kernel_register_precompiled)(
+        void* dev,
+        const uint8_t* bytes,
+        size_t len,
+        const QsBackendPrecompiledEntry* entries,
+        size_t n_entries);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): inspect runtime-compiled
+    // (non-precompiled JIT) kernel count and entry name at `index`. Writes total count to
+    // `*out_total` and NUL-terminated function name into `out_buf[0..cap]`, returning name length.
+    size_t (*kernel_runtime_compile_entry)(
+        void* dev,
+        uint64_t index,
+        uint64_t* out_total,
+        char* out_buf,
+        size_t cap);
     void (*kernel_release)(void* kernel);
 
     // Events

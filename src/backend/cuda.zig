@@ -474,13 +474,13 @@ fn noop(_: H) void {}
 
 pub const vtable: hal.VTable = .{
     .kind=.cuda,
-    .deviceInitDefault=init,.deviceRelease=deviceRelease,.deviceArchName=null,
+    .deviceInitDefault=init,.deviceRelease=deviceRelease,.deviceArchName=null,.captureStart=null,.captureStop=null,
     .streamCreate=streamCreate,.streamRelease=streamRelease,
     .residencyAdd=null,.residencyRemove=null,.residencyCommit=null,
     .bufferAlloc=bufferAlloc,.bufferWrapHostNoCopy=unsupportedWrap,
     .bufferRetain=bufferRetain,.bufferRelease=bufferRelease,
     .copyH2D=copyH2D,.copyD2H=copyD2H,
-    .kernelCompile=compile,.kernelCompileFc=null,.kernelRelease=kernelRelease,
+    .kernelCompile=compile,.kernelCompileFc=null,.kernelRegisterPrecompiled=null,.kernelRuntimeCompileEntry=null,.kernelRelease=kernelRelease,
     .eventCreate=eventCreate,.eventRelease=eventRelease,.eventValue=eventValue,.eventSignalCpu=signalCpu,
     .cmdBegin=cmdBegin,.cmdWaitEvent=waitEvent,.cmdSignalEvent=signalEvent,.cmdBeginCompute=beginCompute,
     .cmdBeginComputeConcurrent=null,

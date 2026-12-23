@@ -2452,7 +2452,7 @@ test "gpu: op_contract stride-capable sliceUpdate and copyStrided accept strided
 
 // ============================================================================
 // #667 quickgroup-elem Slice 2 (#651): 18 previously untested movement kernels
-// (qs_where_{u8,u16,u64}, qs_arange_{bf16,f16,i32,u32}, qs_fill_{u8,u16},
+// (mlx_where {u8,u16,u64}, mlx_arange {bf16,f16,i32,u32}, qs_fill_{u8,u16},
 //  qs_pad_{u8,u64}, qs_elem_slice_update_{u8,u16,u32,u64},
 //  qs_dyn_slice_update_{u8,u16,u64})
 // ============================================================================
@@ -2495,7 +2495,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
     const cond_bc_arr = try mlxLiteral(&case, "cond_bc", bool, .bool_, &.{ 3, 1, 5 }, &cond_bc, .default_inner_unit);
     const cond_ct_arr = try mlxLiteral(&case, "cond_ct", bool, .bool_, &.{15}, &cond_ct, .packed_no_contract);
 
-    // 1. qs_where_u8
+    // 1. mlx_where u8
     {
         var a_bc: [4 * 5]u8 = undefined;
         var b_bc: [3 * 4]u8 = undefined;
@@ -2526,7 +2526,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
         for (0..15) |i| try std.testing.expectEqual(if (cond_ct[i]) a_ct[i] else b_ct[i], got_ct[i]);
     }
 
-    // 2. qs_where_u16
+    // 2. mlx_where u16
     {
         var a_bc: [4 * 5]u16 = undefined;
         var b_bc: [3 * 4]u16 = undefined;
@@ -2545,7 +2545,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
         };
     }
 
-    // 3. qs_where_u64 (distinct upper and lower 32-bit halves)
+    // 3. mlx_where u64 (distinct upper and lower 32-bit halves)
     {
         var a_bc: [4 * 5]u64 = undefined;
         var b_bc: [3 * 4]u64 = undefined;
@@ -2615,7 +2615,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_arange_bf16: non-bf16-exact start/step so RNE differs from truncation on 3/14
+    // 1. mlx_arange bf16: non-bf16-exact start/step so RNE differs from truncation on 3/14
     //    elements, with exact quotient 14.0 so mlx_array_size == n kills floor+1 count bugs.
     //    Stock steps by bf16(start + step) - bf16(start), not by bf16(step). The reference rounds
     //    once from f32; on these inputs that equals stock's in-dtype kernel, and the arange.p6/p7
@@ -2638,7 +2638,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         }
     }
 
-    // 2. qs_arange_f16: descending non-f16-exact step (10/13 differ from f16-via-bf16, 4/13 round up).
+    // 2. mlx_arange f16: descending non-f16-exact step (10/13 differ from f16-via-bf16, 4/13 round up).
     //    Stock steps by f16(start + step) - f16(start), not by f16(step). As in case 1, the
     //    reference rounds once from f32, which equals stock's kernel on these inputs.
     {
@@ -2659,7 +2659,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         }
     }
 
-    // 3. qs_arange_i32: negative start and descending negative step (kills abs(start_i) mutant).
+    // 3. mlx_arange i32: negative start and descending negative step (kills abs(start_i) mutant).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2672,7 +2672,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         }
     }
 
-    // 4. qs_arange_u32: > 2^31 start with non-unit step (kills float32-path precision loss and saturating signed cast).
+    // 4. mlx_arange u32: > 2^31 start with non-unit step (kills float32-path precision loss and saturating signed cast).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2963,7 +2963,7 @@ test "gpu: #667 qs_elem_tail arange (i8, i16, i64, u8, u16, u64) positive/negati
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_arange_i8 (positive + negative step)
+    // 1. mlx_arange i8 (positive + negative step)
     {
         var a = m.mlx_array_new();
         var b = m.mlx_array_new();
@@ -2976,35 +2976,35 @@ test "gpu: #667 qs_elem_tail arange (i8, i16, i64, u8, u16, u64) positive/negati
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&b, 10.0, -8.0, -5.0, .int8, s));
         try std.testing.expectEqualSlices(i8, &.{ 10, 5, 0, -5 }, try elemTailRead(i8, b, 4));
     }
-    // 2. qs_arange_i16
+    // 2. mlx_arange i16
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, -1000.0, 1500.0, 500.0, .int16, s));
         try std.testing.expectEqualSlices(i16, &.{ -1000, -500, 0, 500, 1000 }, try elemTailRead(i16, a, 5));
     }
-    // 3. qs_arange_i64
+    // 3. mlx_arange i64
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, -1_000_000.0, 1_500_000.0, 500_000.0, .int64, s));
         try std.testing.expectEqualSlices(i64, &.{ -1_000_000, -500_000, 0, 500_000, 1_000_000 }, try elemTailRead(i64, a, 5));
     }
-    // 4. qs_arange_u8
+    // 4. mlx_arange u8
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, 5.0, 200.0, 39.0, .uint8, s));
         try std.testing.expectEqualSlices(u8, &.{ 5, 44, 83, 122, 161 }, try elemTailRead(u8, a, 5));
     }
-    // 5. qs_arange_u16
+    // 5. mlx_arange u16
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, 1000.0, 41000.0, 10000.0, .uint16, s));
         try std.testing.expectEqualSlices(u16, &.{ 1000, 11000, 21000, 31000 }, try elemTailRead(u16, a, 4));
     }
-    // 6. qs_arange_u64
+    // 6. mlx_arange u64
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
@@ -3024,7 +3024,7 @@ test "gpu: #667 qs_elem_tail movement & tile (where_u32, pad_u32, tile_general_u
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_where_u32 (3-way broadcast [3,1,5] / [1,4,5] / [3,4,1] -> [3,4,5])
+    // 1. mlx_where u32 (3-way broadcast [3,1,5] / [1,4,5] / [3,4,1] -> [3,4,5])
     {
         var cond_h: [15]bool = undefined;
         for (&cond_h, 0..) |*v, i| v.* = ((i * 3 + 1) % 2) == 0;

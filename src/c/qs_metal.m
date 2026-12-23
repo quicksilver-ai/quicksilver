@@ -426,6 +426,43 @@ QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
     return (int)written;
 }
 
+// Mirrors `mlx::core::metal::start_capture` / `stop_capture` (mlx/backend/metal/metal.cpp:20-53).
+QS_HIDDEN int qs_metal_start_capture(void* dev, const char* path) {
+    if (dev == NULL) {
+        set_err("[metal::start_capture] Failed to start: null device");
+        return -1;
+    }
+    @autoreleasepool {
+        MTLCaptureDescriptor* descriptor = [[MTLCaptureDescriptor alloc] init];
+        descriptor.captureObject = (__bridge id<MTLDevice>)dev;
+        if (path != NULL && path[0] != '\0') {
+            NSString* ns_path = [NSString stringWithUTF8String:path];
+            if (ns_path == nil) {
+                set_err("[metal::start_capture] Failed to start: invalid UTF-8 path");
+                return -1;
+            }
+            descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
+            descriptor.outputURL = [NSURL fileURLWithPath:ns_path];
+        }
+        MTLCaptureManager* manager = [MTLCaptureManager sharedCaptureManager];
+        NSError* error = nil;
+        BOOL started = [manager startCaptureWithDescriptor:descriptor error:&error];
+        if (!started) {
+            set_err_ns("[metal::start_capture] Failed to start", error);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+QS_HIDDEN void qs_metal_stop_capture(void* dev) {
+    (void)dev;
+    @autoreleasepool {
+        MTLCaptureManager* manager = [MTLCaptureManager sharedCaptureManager];
+        [manager stopCapture];
+    }
+}
+
 // Single-owner residency-set wrapper (#392 R01, #481, #575).
 // The command queue owns one QsResidencyState (one mutex, one _Atomic dirty flag,
 // one timer). Command buffers hold NO `rs` reference: Zig's `CommandBuffer` enforces
@@ -994,10 +1031,121 @@ typedef struct QsLibCacheEntry {
     void* lib; // retained id<MTLLibrary>
 } QsLibCacheEntry;
 
+typedef struct QsPrecompiledDataEntry {
+    void* dev;
+    const void* bytes;
+    size_t len;
+    void* lib; // retained id<MTLLibrary> shared by every manifest entry backed by (bytes, len)
+} QsPrecompiledDataEntry;
+
 #define QS_LIB_CACHE_CAP 2048
+#define QS_PRECOMPILED_DATA_CAP 1024
 static pthread_mutex_t g_lib_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static QsLibCacheEntry g_lib_cache[QS_LIB_CACHE_CAP];
 static int g_lib_cache_count = 0;
+static QsPrecompiledDataEntry g_precompiled_data_cache[QS_PRECOMPILED_DATA_CAP];
+static int g_precompiled_data_count = 0;
+
+#define QS_RUNTIME_COMPILE_LOG_CAP 256
+#define QS_RUNTIME_COMPILE_NAME_MAX 128
+static pthread_mutex_t g_runtime_compile_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_runtime_compile_count = 0;
+static char g_runtime_compile_names[QS_RUNTIME_COMPILE_LOG_CAP][QS_RUNTIME_COMPILE_NAME_MAX];
+
+static void record_runtime_compile(const char* fn_name) {
+    pthread_mutex_lock(&g_runtime_compile_mu);
+    uint64_t idx = atomic_fetch_add_explicit(&g_runtime_compile_count, 1ULL, memory_order_relaxed);
+    char* slot = g_runtime_compile_names[idx % (uint64_t)QS_RUNTIME_COMPILE_LOG_CAP];
+    if (fn_name != NULL) {
+        size_t n = strnlen(fn_name, QS_RUNTIME_COMPILE_NAME_MAX - 1);
+        memcpy(slot, fn_name, n);
+        slot[n] = '\0';
+    } else {
+        slot[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_runtime_compile_mu);
+}
+
+QS_HIDDEN uint64_t qs_library_runtime_compile_count(void) {
+    return atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
+}
+
+QS_HIDDEN size_t qs_library_runtime_compile_name(
+    uint64_t index,
+    uint64_t* out_total,
+    char* out_buf,
+    size_t out_cap) {
+    pthread_mutex_lock(&g_runtime_compile_mu);
+    uint64_t total = atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
+    if (out_total != NULL) *out_total = total;
+    size_t written = 0;
+    if (out_buf != NULL && out_cap > 0) {
+        if (index < total && (total - index) <= (uint64_t)QS_RUNTIME_COMPILE_LOG_CAP) {
+            const char* src = g_runtime_compile_names[index % (uint64_t)QS_RUNTIME_COMPILE_LOG_CAP];
+            size_t n = strlen(src);
+            if (n > out_cap - 1) n = out_cap - 1;
+            memcpy(out_buf, src, n);
+            out_buf[n] = '\0';
+            written = n;
+        } else {
+            out_buf[0] = '\0';
+        }
+    }
+    pthread_mutex_unlock(&g_runtime_compile_mu);
+    return written;
+}
+
+QS_HIDDEN int qs_library_precompiled_loaded_count(void) {
+    pthread_mutex_lock(&g_lib_cache_mu);
+    int n = g_precompiled_data_count;
+    pthread_mutex_unlock(&g_lib_cache_mu);
+    return n;
+}
+
+static id<MTLLibrary> load_or_reuse_precompiled_library(
+    void* dev,
+    id<MTLDevice> d,
+    const void* pre_bytes,
+    size_t pre_len) {
+    pthread_mutex_lock(&g_lib_cache_mu);
+    for (int i = 0; i < g_precompiled_data_count; ++i) {
+        if (g_precompiled_data_cache[i].dev == dev &&
+            g_precompiled_data_cache[i].bytes == pre_bytes &&
+            g_precompiled_data_cache[i].len == pre_len) {
+            id<MTLLibrary> cached = (__bridge id<MTLLibrary>)g_precompiled_data_cache[i].lib;
+            pthread_mutex_unlock(&g_lib_cache_mu);
+            return cached;
+        }
+    }
+    pthread_mutex_unlock(&g_lib_cache_mu);
+
+    dispatch_data_t ddata = dispatch_data_create(
+        pre_bytes, pre_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (ddata == nil) return nil;
+    NSError* pre_err = nil;
+    id<MTLLibrary> loaded = [d newLibraryWithData:ddata error:&pre_err];
+    if (loaded == nil) return nil;
+
+    pthread_mutex_lock(&g_lib_cache_mu);
+    for (int i = 0; i < g_precompiled_data_count; ++i) {
+        if (g_precompiled_data_cache[i].dev == dev &&
+            g_precompiled_data_cache[i].bytes == pre_bytes &&
+            g_precompiled_data_cache[i].len == pre_len) {
+            id<MTLLibrary> existing = (__bridge id<MTLLibrary>)g_precompiled_data_cache[i].lib;
+            pthread_mutex_unlock(&g_lib_cache_mu);
+            return existing;
+        }
+    }
+    if (g_precompiled_data_count < QS_PRECOMPILED_DATA_CAP) {
+        QsPrecompiledDataEntry* e = &g_precompiled_data_cache[g_precompiled_data_count++];
+        e->dev = dev;
+        e->bytes = pre_bytes;
+        e->len = pre_len;
+        e->lib = (void*)CFBridgingRetain(loaded);
+    }
+    pthread_mutex_unlock(&g_lib_cache_mu);
+    return loaded;
+}
 
 static id<MTLLibrary> compile_library_from_source(
     id<MTLDevice> d,
@@ -1161,19 +1309,15 @@ QS_HIDDEN void* qs_pipeline_compile(
             }
             pthread_mutex_unlock(&g_precompiled_mu);
             if (pre_bytes != NULL && pre_len > 0) {
-                dispatch_data_t ddata = dispatch_data_create(
-                    pre_bytes, pre_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-                if (ddata != nil) {
-                    NSError* pre_err = nil;
-                    lib = [d newLibraryWithData:ddata error:&pre_err];
-                    if (lib != nil) {
-                        loaded_from_precompiled = 1;
-                    }
+                lib = load_or_reuse_precompiled_library(dev, d, pre_bytes, pre_len);
+                if (lib != nil) {
+                    loaded_from_precompiled = 1;
                 }
             }
 
             if (lib == nil) {
                 set_err(NULL);
+                record_runtime_compile(fn_name);
                 lib = compile_library_from_source(
                     d, lang_ver, mtl_math_mode, mtl_fp_functions, macro_mask, source, source_len, &err);
                 if (lib == nil) {

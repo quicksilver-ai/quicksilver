@@ -667,12 +667,38 @@ fn commandInvokesZigBuild(cmd: []const u8) bool {
     return false;
 }
 
+fn buildCommandInvokesZigBuild(cmd: manifest.BuildCommand) bool {
+    return switch (cmd) {
+        .shell => |s| commandInvokesZigBuild(s),
+        .exec => |args| blk: {
+            var prev_is_zig = false;
+            for (args) |tok| {
+                if (prev_is_zig and std.mem.eql(u8, tok, "build")) break :blk true;
+                prev_is_zig = std.mem.eql(u8, tok, "zig") or std.mem.endsWith(u8, tok, "/zig");
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn buildSpecInvokesZigBuild(spec: manifest.BuildSpec) bool {
+    return switch (spec) {
+        .direct => |c| buildCommandInvokesZigBuild(c),
+        .by_os => |map| (if (map.macos) |c| buildCommandInvokesZigBuild(c) else false) or
+            (if (map.linux) |c| buildCommandInvokesZigBuild(c) else false) or
+            (if (map.default) |c| buildCommandInvokesZigBuild(c) else false),
+    };
+}
+
 fn manifestInvokesZigBuild(m: *const manifest.Manifest) bool {
     var ep_it = m.entrypoints.iterator();
     while (ep_it.next()) |entry| {
-        if (entry.value_ptr.build) |cmd| {
-            if (commandInvokesZigBuild(cmd)) return true;
+        if (entry.value_ptr.build) |spec| {
+            if (buildSpecInvokesZigBuild(spec)) return true;
         }
+    }
+    if (m.build_script) |spec| {
+        if (buildSpecInvokesZigBuild(spec)) return true;
     }
     for (m.scripts.items) |script| {
         if (commandInvokesZigBuild(script.cmd)) return true;
