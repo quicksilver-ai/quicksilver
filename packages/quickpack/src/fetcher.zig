@@ -74,6 +74,7 @@ pub const FetchError = error{
     UnsupportedEndpoint,
     ArchiveTooLarge,
     StoreCorrupted,
+    StoreMiss,
     InvalidReceipt,
     IoFailed,
     OutOfMemory,
@@ -471,6 +472,9 @@ pub const InstallOptions = struct {
     /// Use the per-user read-only shared content-addressed store under `$QUICKPACK_HOME/store/` (#1272).
     /// CLI defaults to `true` (opt out via `--local`); direct unit tests default to `false`.
     use_shared_store: bool = false,
+    /// When true (`qpk install --offline`), materialize strictly from the per-user shared store
+    /// with zero network or source-tree fetches; any miss fails closed with `FetchError.StoreMiss`.
+    offline: bool = false,
     /// Force fresh build execution even when `store/built/<build_key>` already exists (`--rebuild`, #1272).
     rebuild: bool = false,
     /// Internal: active shared-store handle (opened once by `installTransactional`).
@@ -2752,22 +2756,29 @@ pub fn installDepWithOptions(
     defer if (url_dest_file) |df| allocator.free(df);
     var computed_pre_digest: ?[64]u8 = null;
 
-    // Pre-fetch shared-store source hit (#1272): for pinned remote dependencies with no
-    // local patches or explicit adapter overlay (where `locked_src == locked_prep`), reuse
-    // `store/src/<prepared_sha256>` directly via handle-based CoW clone without touching
-    // the network. Digests are always derived from the verified clone, never trusted from
-    // mismatched lock fields (prevents cross-project `store/built` poisoning).
+    // Pre-fetch shared-store source hit (#1272, #1398):
+    // - On normal installs: for pinned remote dependencies with no local patches or explicit
+    //   adapter overlay (`locked_src == locked_prep`), reuse `store/src/<prepared_sha256>`
+    //   directly via handle-based CoW clone without touching the network.
+    // - On `--offline` installs: `resolution.preflight` has already verified the lock section
+    //   fingerprint and all locked patch files, so `store/src/<prepared_sha256>` holds the
+    //   exact verified prepared tree for any source kind (including patched/adapted/path deps).
+    //   If absent from the shared store, fail closed immediately with `StoreMiss` (zero network).
     var cloned_from_src_store = false;
+    var cloned_prepared_tree = false;
     if (options.global_store) |gs| {
         if (options.locked_prepared_sha256) |locked_prep| {
             if (options.locked_source_sha256) |locked_src| {
-                if (std.mem.eql(u8, &locked_src, &locked_prep) and
-                    options.locked_adapter == null and
-                    dep.source != .path and
-                    !options.allow_update and
-                    dep.patches.items.len == 0 and
-                    dep.effectiveAdapter() == .none)
-                {
+                const eligible = if (options.offline)
+                    true
+                else
+                    (std.mem.eql(u8, &locked_src, &locked_prep) and
+                        options.locked_adapter == null and
+                        dep.source != .path and
+                        !options.allow_update and
+                        dep.patches.items.len == 0 and
+                        dep.effectiveAdapter() == .none);
+                if (eligible) {
                     try deleteRelTreeFsopen(allocator, install_rel);
                     var pdir_dst = store.Dir.openPath(allocator, parentDirOf(install_rel)) catch |err| return hashMapErr(err);
                     defer pdir_dst.close();
@@ -2787,10 +2798,11 @@ pub fn installDepWithOptions(
                                 return FetchError.StoreCorrupted;
                             }
                             cloned_from_src_store = true;
+                            cloned_prepared_tree = options.offline;
                             if (options.clone_mode_reported) |slot| {
                                 if (slot.* == null) slot.* = h.clone_mode;
                             }
-                            computed_pre_digest = cloned_digest;
+                            computed_pre_digest = if (options.offline) locked_src else cloned_digest;
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
                         },
@@ -2801,6 +2813,9 @@ pub fn installDepWithOptions(
                 }
             }
         }
+    }
+    if (!cloned_from_src_store and options.offline) {
+        return FetchError.StoreMiss;
     }
 
     if (!cloned_from_src_store) switch (dep.source) {
@@ -3070,21 +3085,42 @@ pub fn installDepWithOptions(
         applied_patches.deinit(allocator);
     }
     if (dep.patches.items.len > 0) {
-        for (dep.patches.items) |*pref| {
-            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name) catch |err| switch (err) {
-                patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
-                patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
-                patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
-                else => return FetchError.PatchFailed,
-            };
-            const p_path_dup = try allocator.dupe(u8, pref.path);
-            errdefer allocator.free(p_path_dup);
-            const p_sha_dup = try allocator.dupe(u8, &p_sha);
-            errdefer allocator.free(p_sha_dup);
-            try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
+        if (cloned_prepared_tree) {
+            // Patches are already applied in the verified `store/src/<prepared_sha256>` tree;
+            // re-hash local patch files to record exact `applied_patches` without re-applying.
+            for (dep.patches.items) |*pref| {
+                var psrc = patchsrc.read(allocator, fsopen.CWD, pref.path) catch |err| return switch (err) {
+                    patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
+                    patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
+                    else => FetchError.PatchFailed,
+                };
+                defer psrc.deinit(allocator);
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(psrc.bytes, &digest, .{});
+                const p_sha = std.fmt.bytesToHex(digest, .lower);
+                const p_path_dup = try allocator.dupe(u8, pref.path);
+                errdefer allocator.free(p_path_dup);
+                const p_sha_dup = try allocator.dupe(u8, &p_sha);
+                errdefer allocator.free(p_sha_dup);
+                try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
+            }
+        } else {
+            for (dep.patches.items) |*pref| {
+                const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name) catch |err| switch (err) {
+                    patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
+                    patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
+                    patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
+                    else => return FetchError.PatchFailed,
+                };
+                const p_path_dup = try allocator.dupe(u8, pref.path);
+                errdefer allocator.free(p_path_dup);
+                const p_sha_dup = try allocator.dupe(u8, &p_sha);
+                errdefer allocator.free(p_sha_dup);
+                try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
+            }
+            // Re-run paranoid scan on the patched dependency directory!
+            try runParanoidScan(allocator, install_rel, dep.name);
         }
-        // Re-run paranoid scan on the patched dependency directory!
-        try runParanoidScan(allocator, install_rel, dep.name);
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
@@ -3107,67 +3143,86 @@ pub fn installDepWithOptions(
             break :blk_rec &loaded_recipe_overlay.?;
         },
     };
-
-    var adapted = adapter.detectAndSynthesize(
-        allocator,
-        io,
-        install_rel,
-        dep.name,
-        dep.kind,
-        overlay_ptr,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return FetchError.OutOfMemory,
-        error.PathEscape => return FetchError.PathEscape,
-        else => return FetchError.InvalidAdapter,
-    };
-    defer adapted.deinit(allocator);
-
-    // If the overlay specifies a local ABI shim file, read it from the project dir through
-    // `patchsrc` (`.field`, no-follow at every segment), refuse git metadata segments,
-    // paranoid-scan, and write the opened bytes.
+    var adapted_opt: ?adapter.AdaptedPackage = null;
+    defer if (adapted_opt) |*ad| ad.deinit(allocator);
     var wrote_adapter_files = false;
-    if (adapted.shim) |shim_src| {
-        if (!manifest.isSafeRelPath(shim_src)) return FetchError.InvalidAdapter;
-        if (manifest.hasGitMetadataSegment(shim_src)) {
-            std.debug.print("qpk: refusing adapter shim '{s}' for '{s}': git metadata path is not allowed\n", .{ shim_src, dep.name });
-            return FetchError.GitMetadataPath;
-        }
-        var shim_res = patchsrc.readWithMax(allocator, fsopen.CWD, shim_src, 4 * 1024 * 1024) catch |err| return switch (err) {
-            patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
-            patchsrc.Error.NotFound, patchsrc.Error.InvalidPatchPath => FetchError.InvalidAdapter,
-            patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
-            else => FetchError.IoFailed,
-        };
-        defer shim_res.deinit(allocator);
-        try runParanoidScan(allocator, shim_src, dep.name);
-
-        const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
-        if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
-        const shim_dir = try std.fmt.allocPrint(allocator, "{s}/.quickpack-shim", .{install_rel});
-        defer allocator.free(shim_dir);
-        cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
-        var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
-        defer shim_dir_h.close();
-        fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
-        wrote_adapter_files = true;
-    }
-
     var resolved_adapter: ?[]u8 = null;
     errdefer if (resolved_adapter) |a_str| allocator.free(a_str);
-    if (adapted.kind != .native_quickpack) {
-        adapter.writeAdaptedManifest(allocator, io, install_rel, &adapted) catch return FetchError.IoFailed;
-        wrote_adapter_files = true;
-        resolved_adapter = try allocator.dupe(u8, adapted.kind.asString());
+
+    if (cloned_prepared_tree) {
+        if (options.locked_adapter) |la| {
+            resolved_adapter = try allocator.dupe(u8, la);
+        }
+    } else {
+        adapted_opt = adapter.detectAndSynthesize(
+            allocator,
+            io,
+            install_rel,
+            dep.name,
+            dep.kind,
+            overlay_ptr,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            error.PathEscape => return FetchError.PathEscape,
+            else => return FetchError.InvalidAdapter,
+        };
+        const adapted = &adapted_opt.?;
+
+        // If the overlay specifies a local ABI shim file, read it from the project dir through
+        // `patchsrc` (`.field`, no-follow at every segment), refuse git metadata segments,
+        // paranoid-scan, and write the opened bytes.
+        if (adapted.shim) |shim_src| {
+            if (!manifest.isSafeRelPath(shim_src)) return FetchError.InvalidAdapter;
+            if (manifest.hasGitMetadataSegment(shim_src)) {
+                std.debug.print("qpk: refusing adapter shim '{s}' for '{s}': git metadata path is not allowed\n", .{ shim_src, dep.name });
+                return FetchError.GitMetadataPath;
+            }
+            var shim_res = patchsrc.readWithMax(allocator, fsopen.CWD, shim_src, 4 * 1024 * 1024) catch |err| return switch (err) {
+                patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
+                patchsrc.Error.NotFound, patchsrc.Error.InvalidPatchPath => FetchError.InvalidAdapter,
+                patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
+                else => FetchError.IoFailed,
+            };
+            defer shim_res.deinit(allocator);
+            try runParanoidScan(allocator, shim_src, dep.name);
+
+            const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
+            if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
+            const shim_dir = try std.fmt.allocPrint(allocator, "{s}/.quickpack-shim", .{install_rel});
+            defer allocator.free(shim_dir);
+            cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
+            var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+            defer shim_dir_h.close();
+            fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+            wrote_adapter_files = true;
+        }
+
+        if (adapted.kind != .native_quickpack) {
+            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch return FetchError.IoFailed;
+            wrote_adapter_files = true;
+            resolved_adapter = try allocator.dupe(u8, adapted.kind.asString());
+        }
     }
 
     // Load effective package manifest (synthesized adapter manifest when adapted, else native `quickpack.yaml`).
-    var native_pkg_manifest: ?manifest.Manifest = if (adapted.manifest == null)
-        (dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch null)
-    else
-        null;
+    var native_pkg_manifest: ?manifest.Manifest = blk_pm: {
+        if (adapted_opt) |*ad| {
+            if (ad.manifest != null) break :blk_pm null;
+        }
+        if (cloned_prepared_tree) {
+            var pkg_d = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+            defer pkg_d.close();
+            break :blk_pm dep_manifest.effectiveManifest(allocator, io, &pkg_d, resolved_adapter) catch |err| return switch (err) {
+                error.OutOfMemory => FetchError.OutOfMemory,
+                error.PathEscape => FetchError.PathEscape,
+                else => FetchError.InvalidTransitiveManifest,
+            };
+        }
+        break :blk_pm dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch null;
+    };
     defer if (native_pkg_manifest) |*pm| pm.deinit();
-    const effective_pkg_manifest: ?*const manifest.Manifest = if (adapted.manifest) |*am|
-        am
+    const effective_pkg_manifest: ?*const manifest.Manifest = if (adapted_opt != null and adapted_opt.?.manifest != null)
+        &adapted_opt.?.manifest.?
     else if (native_pkg_manifest) |*nm|
         nm
     else
@@ -3204,7 +3259,12 @@ pub fn installDepWithOptions(
     }
 
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
-    const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
+    const prepared = if (cloned_prepared_tree)
+        options.locked_prepared_sha256.?
+    else if (wrote_adapter_files or applied_patches.items.len > 0)
+        try sha256Path(allocator, install_rel)
+    else
+        pre_digest;
 
     // Shared-store source publish/reuse (#1272): ensure `store/src/<prepared>` holds the
     // verified prepared tree. On hit for a non-built package, swap in a CoW clone from
@@ -3396,7 +3456,8 @@ pub fn installDepWithOptions(
                     );
                     return FetchError.SecurityScanFailed;
                 };
-                const has_explicit_entrypoint = isExplicitBuiltEntrypoint(sel.source, adapted.manifest != null, overlay_ptr);
+                const is_adapted_manifest = (adapted_opt != null and adapted_opt.?.manifest != null) or (cloned_prepared_tree and resolved_adapter != null);
+                const has_explicit_entrypoint = isExplicitBuiltEntrypoint(sel.source, is_adapted_manifest, overlay_ptr);
                 if (try verifyBuiltSharedLibrary(allocator, install_rel, sel.rel_path, dep.name, has_explicit_entrypoint, fmt)) {
                     built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, sel.rel_path });
                 }
@@ -4598,6 +4659,7 @@ const GraphResolver = struct {
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
                     .global_store = self.options.global_store,
+                    .offline = self.options.offline,
                     .clone_mode_reported = self.options.clone_mode_reported,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
@@ -4657,6 +4719,7 @@ const GraphResolver = struct {
                 .hf_revisions = self.hfRevisions(),
                 .rebuild = self.options.rebuild,
                 .global_store = self.options.global_store,
+                .offline = self.options.offline,
                 .stage_receipt = self.options.stage_receipt,
                 .clone_mode_reported = self.options.clone_mode_reported,
                 .rebuilt_refreshes = self.options.rebuilt_refreshes,

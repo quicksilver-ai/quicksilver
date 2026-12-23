@@ -7,6 +7,7 @@ const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
+const global_store = @import("global_store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const receipt_mod = @import("receipt.zig");
 const Allocator = std.mem.Allocator;
@@ -159,6 +160,7 @@ pub fn preflight(
     triple: manifest.TargetTriple,
     expected: [64]u8,
     offline: bool,
+    shared_store_opt: ?*const global_store.GlobalStore,
 ) !Replay {
     const a = lf.allocator;
     try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE);
@@ -225,10 +227,16 @@ pub fn preflight(
         }
         const st = st_opt orelse {
             if (offline) {
-                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
-                try reportSection(a, sec, e, m.name);
-                std.debug.print("\n", .{});
-                return error.StoreMiss;
+                const in_shared = if (shared_store_opt) |gs|
+                    try gs.hasValidSrc(expected_hex[0..64])
+                else
+                    false;
+                if (!in_shared) {
+                    std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
+                    try reportSection(a, sec, e, m.name);
+                    std.debug.print("\n", .{});
+                    return error.StoreMiss;
+                }
             }
             replay = .stage;
             continue;
@@ -239,10 +247,16 @@ pub fn preflight(
             .ok => |*d| d,
             .missing => {
                 if (offline) {
-                    std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
-                    try reportSection(a, sec, e, m.name);
-                    std.debug.print("\n", .{});
-                    return error.StoreMiss;
+                    const in_shared = if (shared_store_opt) |gs|
+                        try gs.hasValidSrc(expected_hex[0..64])
+                    else
+                        false;
+                    if (!in_shared) {
+                        std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
+                        try reportSection(a, sec, e, m.name);
+                        std.debug.print("\n", .{});
+                        return error.StoreMiss;
+                    }
                 }
                 replay = .stage;
                 continue;
@@ -269,6 +283,25 @@ pub fn preflight(
                 std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                 return error.IoFailed;
             },
+        }
+    }
+
+    // Offline cold materialization stages every entry in the section from the per-user
+    // shared store (`$QUICKPACK_HOME/store/src/`). Confirm every entry is available there
+    // before allowing `.stage` so partial `--local` remnants fail cleanly with `StoreMiss`.
+    if (offline and replay == .stage) {
+        for (sec.entries.items) |*e| {
+            const expected_hex = try manifest.validateLockedPin(e);
+            const in_shared = if (shared_store_opt) |gs|
+                try gs.hasValidSrc(expected_hex[0..64])
+            else
+                false;
+            if (!in_shared) {
+                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
+                try reportSection(a, sec, e, m.name);
+                std.debug.print("\n", .{});
+                return error.StoreMiss;
+            }
         }
     }
 

@@ -4354,7 +4354,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         const r24_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, r24_triple, sha64[0..64].*, false),
+            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, r24_triple, sha64[0..64].*, false, null),
         );
         // `fetcher.bindEdgeReplay` and `fetcher.installManifestDeps` refuse the bad locked entry
         // instead of falling back to `rev: main`.
@@ -8140,7 +8140,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
     const dummy_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.preflight(io, &lf, &dummy_sec, &m, dummy_triple, "0000000000000000000000000000000000000000000000000000000000000000".*, false),
+        resolution.preflight(io, &lf, &dummy_sec, &m, dummy_triple, "0000000000000000000000000000000000000000000000000000000000000000".*, false, null),
     );
 
     // Resolution (`qpk lock`) migrates v2 -> v4 and preserves the full-SHA hf pin.
