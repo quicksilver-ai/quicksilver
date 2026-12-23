@@ -620,14 +620,54 @@ smoke_ids = load_smoke(ids)
 load_host_dependent()
 
 
+def _extract_zig_fn_body(src, start):
+    """Extract the brace-balanced body of a Zig `pub fn` starting at `start` (skipping comments/strings)."""
+    i, n, depth, in_body = start, len(src), 0, False
+    while i < n:
+        c = src[i]
+        if c == '/' and i + 1 < n and src[i + 1] == '/':
+            nl = src.find('\n', i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if c == '\\' and i + 1 < n and src[i + 1] == '\\':
+            nl = src.find('\n', i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if c == '"' or c == "'":
+            q = c
+            i += 1
+            while i < n:
+                if src[i] == '\\':
+                    i += 2
+                    continue
+                if src[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == '{':
+            depth += 1
+            in_body = True
+        elif c == '}':
+            depth -= 1
+            if in_body and depth == 0:
+                return src[start:i + 1]
+        i += 1
+    return src[start:]
+
+
 def _mlx_zig_exported_bodies(mlx_zig_path=None):
     src = (Path(mlx_zig_path) if mlx_zig_path is not None else (root/'src/mlx_compat/mlx.zig')).read_text()
-    ms = list(re.finditer(r'pub fn (mlx_\w+)\(', src))
     bodies = {}
-    for i, m in enumerate(ms):
-        end = ms[i + 1].start() if i + 1 < len(ms) else len(src)
-        bodies[m.group(1)] = src[m.start():end]
+    for m in re.finditer(r'(?m)^pub fn (mlx_\w+)\(', src):
+        bodies[m.group(1)] = _extract_zig_fn_body(src, m.start())
     return bodies
+
+
+_F64_CREATOR_MARKERS = (
+    'allocHostF64Box(', 'allocHostF64BoxWithLayout(',
+    'mlx_array_new_double(', 'mlx_linspace_endpoint(',
+)
 
 
 _VIEW_MARKERS = (
@@ -703,6 +743,14 @@ def check_host_f64_ops(table_rows, tsv_path=None, mlx_zig_path=None, check_class
                         'mlx_array_strides', 'mlx_array_tostring', 'mlx_array_set_data', 'mlx_load'}
             or name.startswith('mlx_array_item_')
         }
+        required_creators = {
+            name for name in native
+            if any(k in bodies.get(name, '') for k in _F64_CREATOR_MARKERS)
+            or ('mlx_array_new_data(' in bodies.get(name, '') and '.float64' in bodies.get(name, ''))
+        }
+        missing_creators = sorted(required_creators - seen)
+        if missing_creators:
+            sys.exit(f'{tsv_path}: float64 creator ops missing from host_f64_ops.tsv: {missing_creators}')
         missing_class = sorted((required_views | required_meta_and_io) - seen)
         if missing_class:
             sys.exit(f'{tsv_path}: view/meta/io ops missing from host_f64_ops.tsv: {missing_class}')
@@ -1022,11 +1070,13 @@ def selftest():
         # Negative checks for host_f64_ops.tsv parity & class-completeness cross-checks.
         real_f64_tsv = (root/'src/mlx_compat/host_f64_ops.tsv').read_text()
         dropped_moveaxis = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_moveaxis\t')) + '\n'
+        dropped_zeros = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_zeros\t')) + '\n'
         for label, body, expect in [
             ('uncovered f64 op', real_f64_tsv + 'mlx_exp\tunary\tf64\n', 'missing from CPU f64 parity rows'),
             ('uncovered data reader', real_f64_tsv + 'mlx_array_data_uint16\tdata\tf64\n', 'missing from CPU f64 parity rows'),
             ('exported op using host gate', real_f64_tsv + 'mlx_exp\tunary\thost\n', 'cannot use parity_gate=host'),
             ('missing view op', dropped_moveaxis, 'view/meta/io ops missing from host_f64_ops.tsv'),
+            ('missing creator op', dropped_zeros, 'float64 creator ops missing from host_f64_ops.tsv'),
         ]:
             fp = td/(label.replace(' ', '_') + '.tsv')
             fp.write_bytes(body.encode())

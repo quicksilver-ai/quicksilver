@@ -29,11 +29,12 @@ pub const rows = [_]Row{
         },
     },
     .{
-        // ArrayBox raw-backing & handle boundary (#547): confine `_tensor_raw`, `viewBaseTensor`,
-        // and `rawBoxFromArr` strictly to their named box/lifecycle/container/test owner decls
-        // inside `src/mlx_compat/mlx.zig`. Every compute op must enter through `deviceBoxFromArr`
-        // (refusing non-device dtypes at entry) or `logicalBoxFromArr` (comptime-gated by
-        // `host_f64_ops.tsv`).
+        // ArrayBox raw-backing & handle boundary (#547, #1342): confine `_tensor_raw`, `viewBaseTensor`,
+        // `rawBoxFromArr`, and `LogicalBox.raw()`/`rawConst()` strictly to their named box/lifecycle/
+        // container/test owner decls inside `src/mlx_compat/mlx.zig` (with shrink-only allow entries for
+        // existing non-dtype-reading `.raw()`/`.rawConst()` sites). Every compute op must enter through
+        // `deviceBoxFromArr` (refusing non-device dtypes at entry) or `logicalBoxFromArr` (comptime-gated
+        // by `host_f64_ops.tsv`).
         .id = "MLX-BOX-1",
         .added_by = "host-float64-box-boundary-547",
         .scope = &.{ "src/", "packages/" },
@@ -81,7 +82,17 @@ pub const rows = [_]Row{
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "tinyConstSlotIdxForTest" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "validateCustomWriteInputsForTest" },
         },
-        .allow = &.{},
+        .allow = &.{
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_eval" }, .name = "raw", .count = 1, .reason = "materializeIfLazy on logical box without reading dtype", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_async_eval" }, .name = "raw", .count = 1, .reason = "materializeIfLazy on logical box without reading dtype", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_array_eval" }, .name = "raw", .count = 4, .reason = "materialize/write-epoch sync on logical box without reading dtype", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "_mlx_array_is_available" }, .name = "raw", .count = 1, .reason = "snapshotWriteEpochs on logical box without reading dtype", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "saveNpyImpl" }, .name = "raw", .count = 1, .reason = "outputTensor backing check on logical box", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "boxBufferBytes" }, .name = "rawConst", .count = 1, .reason = "rootBoxConst backing byte size without reading dtype", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_full" }, .name = "raw", .count = 1, .reason = "isDynamicInRecordOnlySession check on logical scalar box", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runStrideTwoTransposeConv" }, .name = "raw", .count = 1, .reason = "device-dtype weight view created from ArrayBox.toLogical", .remover = "#1342" },
+            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runConv3D" }, .name = "raw", .count = 1, .reason = "device-dtype output view created from ArrayBox.toLogical", .remover = "#1342" },
+        },
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
@@ -89,6 +100,10 @@ pub const rows = [_]Row{
                     .{ .exact = "_tensor_raw" },
                     .{ .exact = "viewBaseTensor" },
                     .{ .exact = "rawBoxFromArr" },
+                },
+                .method_calls = &.{
+                    "raw",
+                    "rawConst",
                 },
             },
         },
@@ -142,7 +157,7 @@ test "TNS-LOC-1 confines TensorLoc and tensor_loc to src/types.zig outside test 
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }
 
-test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, and rawBoxFromArr to owner decls" {
+test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, rawBoxFromArr, and raw()/rawConst() to owner decls" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -154,7 +169,10 @@ test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, and rawBoxFromArr to owner
     const a = std.testing.allocator;
     const row = findLiveRow("MLX-BOX-1") orelse return error.MissingMlxBox1Row;
     try std.testing.expect(!row.include_tests);
-    try std.testing.expectEqual(@as(usize, 0), row.allow.len);
+    for (row.allow) |al| {
+        const nm = al.name orelse return error.MissingAllowName;
+        try std.testing.expect(std.mem.eql(u8, nm, "raw") or std.mem.eql(u8, nm, "rawConst"));
+    }
     const single = [_]zc.Row{row};
 
     // Negative fixtures: non-owner compute ops inside mlx.zig and other files must be rejected.
@@ -162,7 +180,12 @@ test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, and rawBoxFromArr to owner
         .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = b._tensor_raw; }\n" },
         .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = b.viewBaseTensor(); }\n" },
         .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn mlx_bad(arr: anytype) void { _ = rawBoxFromArr(arr); }\n" },
+        .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = b.raw(); }\n" },
+        .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = b.rawConst(); }\n" },
+        .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = @field(b, \"raw\")(); }\n" },
+        .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = @field(b, \"rawConst\")(); }\n" },
         .{ .path = "src/replay.zig", .src = "pub fn bad(b: anytype) void { _ = b._tensor_raw; }\n" },
+        .{ .path = "src/replay.zig", .src = "pub fn bad(b: anytype) void { _ = b.raw(); }\n" },
     };
     for (reds) |c| {
         try expectCleanParse(a, c.src);
@@ -171,17 +194,26 @@ test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, and rawBoxFromArr to owner
         try std.testing.expect(hasFindingId(&rep, "MLX-BOX-1"));
     }
 
-    // Positive fixtures: named owner decls in mlx.zig and test blocks are allowed.
+    // Positive fixtures: named owner decls in mlx.zig, unrelated `.raw` field/local uses, and test blocks are allowed.
     const green_owner =
         \\pub const ArrayBox = struct {
         \\    _tensor_raw: u8 = 0,
         \\    fn viewBaseTensor(self: *const ArrayBox) u8 { return self._tensor_raw; }
         \\};
+        \\pub const LogicalBox = struct {
+        \\    inline fn raw(self: *LogicalBox) *LogicalBox { return self; }
+        \\    inline fn rawConst(self: *const LogicalBox) *const LogicalBox { return self; }
+        \\    fn use(self: *LogicalBox) *const LogicalBox { return self.raw().rawConst(); }
+        \\};
         \\fn rawBoxFromArr(x: anytype) @TypeOf(x) { return x; }
         \\fn deviceBoxFromArr(x: anytype) @TypeOf(x) { return rawBoxFromArr(x); }
+        \\pub fn mlx_ok_field(buf: anytype) @TypeOf(buf.raw) {
+        \\    const raw = buf.raw;
+        \\    return raw;
+        \\}
         \\
     ;
-    const green_test = "test \"ok\" { _ = rawBoxFromArr(0); }\n";
+    const green_test = "test \"ok\" { _ = rawBoxFromArr(0); _ = b.raw(); }\n";
     try expectCleanParse(a, green_owner);
     try expectCleanParse(a, green_test);
     var rep: zc.Report = .{};
