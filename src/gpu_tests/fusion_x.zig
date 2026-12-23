@@ -14,40 +14,10 @@ fn rneClampI8(x: f32) i8 {
 }
 
 fn greedyArgmaxRowRef(row: []const u16) struct { id: i32, val: f32 } {
-    var tg_val: [256]f32 = @splat(0.0);
-    var tg_idx: [256]u32 = @splat(0xffff_ffff);
-    for (0..256) |tid| {
-        var have = false;
-        var best_v: f32 = 0.0;
-        var best_i: u32 = 0;
-        var v: usize = tid;
-        while (v < row.len) : (v += 256) {
-            const fv = qs.bf16ToF32(row[v]);
-            if (!have or fv > best_v or (fv == best_v and @as(u32, @intCast(v)) < best_i)) {
-                have = true;
-                best_v = fv;
-                best_i = @intCast(v);
-            }
-        }
-        tg_val[tid] = best_v;
-        tg_idx[tid] = if (have) best_i else 0xffff_ffff;
-    }
-    var stride: usize = 128;
-    while (stride > 0) : (stride >>= 1) {
-        for (0..stride) |tid| {
-            const i_other = tg_idx[tid + stride];
-            if (i_other != 0xffff_ffff) {
-                const i_me = tg_idx[tid];
-                const v_other = tg_val[tid + stride];
-                const v_me = tg_val[tid];
-                if (i_me == 0xffff_ffff or v_other > v_me or (v_other == v_me and i_other < i_me)) {
-                    tg_val[tid] = v_other;
-                    tg_idx[tid] = i_other;
-                }
-            }
-        }
-    }
-    return .{ .id = @bitCast(tg_idx[0]), .val = tg_val[0] };
+    var ids: [1]i32 = undefined;
+    var vals: [1]f32 = undefined;
+    qs.llm_ref.greedyArgmax(u16, row, &ids, &vals, 1, row.len) catch unreachable;
+    return .{ .id = ids[0], .val = vals[0] };
 }
 
 test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, BoundsCheckedGatherScatter, and FMA GroupedCombine" {
@@ -889,12 +859,13 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
     }
 
     // X14: 256-thread shared-memory tree Argmax verified bit-exact against CPU reference and production `qs.ext.llm.greedyArgmax`
-    // across ties, tail index, negative rows, leading-NaN row, mid-row NaN (col 137), and all-NaN row.
+    // across ties, tail index, negative rows, leading-NaN row, mid-row NaN (col 137), all-NaN row,
+    // and same-thread finite-before-NaN (col 137 finite max, col 393 = 137+256 NaN -> 393).
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_6E01 });
         defer case.deinit();
 
-        const d = try case.dims(.{ .rows = 7, .width = 2047 });
+        const d = try case.dims(.{ .rows = 8, .width = 2047 });
         const rows: usize = @intCast(d.rows);
         const width: usize = @intCast(d.width);
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -926,6 +897,9 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         // Row 6: mid-row NaN at col 137 (non-warp-0) with finite peak at col 500
         lg_host[6 * width + 137] = 0x7FC0;
         lg_host[6 * width + 500] = qs.f32ToBf16(7.0);
+        // Row 7: same thread (tid=137) visits finite max at col 137 before NaN at col 393 (137+256) -> 393
+        lg_host[7 * width + 137] = qs.f32ToBf16(10.0);
+        lg_host[7 * width + 393] = 0x7FC0;
 
         const logits_op = try case.input("logits", .bfloat16, &.{ d.rows, d.width }, .{
             .layout = .packed_no_contract,
@@ -954,14 +928,15 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         enc.end();
         _ = try cb.commitAndWait();
 
-        var want_ids: [7]i32 = undefined;
-        var want_vals: [7]f32 = undefined;
+        var want_ids: [8]i32 = undefined;
+        var want_vals: [8]f32 = undefined;
         for (0..rows) |r| {
             const ref = greedyArgmaxRowRef(lg_host[r * width ..][0..width]);
             want_ids[r] = ref.id;
             want_vals[r] = ref.val;
         }
         try std.testing.expectEqualSlices(i32, &.{ 37, 2046, 512, 0 }, want_ids[0..4]);
+        try std.testing.expectEqual(@as(i32, 393), want_ids[7]);
         try ids_op.expectEqual(i32, &want_ids);
         try ref_ids_op.expectEqual(i32, &want_ids);
         try ids_op.expectSameAs(i32, ref_ids_op);

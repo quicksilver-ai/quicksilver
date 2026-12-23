@@ -162,7 +162,7 @@ pub var op_count: std.atomic.Value(u64) = .init(0);
 
 var g_err_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_err_latched: std.atomic.Value(bool) = .init(false);
-var g_err_buf: [512]u8 = @splat(0);
+var g_err_buf: [1024]u8 = @splat(0);
 var g_err_len: usize = 0;
 var g_err_handler: mlx_error_handler_func = null;
 var g_err_handler_data: ?*anyopaque = null;
@@ -171,7 +171,7 @@ var g_latch_fault_rem: u64 = 0;
 var g_latch_fault_fired: bool = false;
 
 fn recordError(msg: []const u8) void {
-    var cur_buf: [512]u8 = undefined;
+    var cur_buf: [1024]u8 = undefined;
     const cur_n = @min(msg.len, cur_buf.len - 1);
     @memcpy(cur_buf[0..cur_n], msg[0..cur_n]);
     cur_buf[cur_n] = 0;
@@ -187,6 +187,20 @@ fn recordError(msg: []const u8) void {
     if (g_err_handler) |h| {
         h(@ptrCast(&cur_buf), g_err_handler_data);
     }
+}
+
+fn recordZigErrorWithCause(e: anyerror, cause: []const u8) void {
+    if (cause.len > 0) {
+        var buf: [1024]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), cause }) catch @errorName(e);
+        recordError(msg);
+        return;
+    }
+    recordError(@errorName(e));
+}
+
+fn recordZigError(e: anyerror) void {
+    recordError(@errorName(e));
 }
 
 fn failErr(msg: []const u8) c_int {
@@ -235,7 +249,7 @@ pub fn takeError(buf: []u8) ?[]const u8 {
 
 pub fn dropLatchedErrorUnless(had_error: bool) void {
     if (!had_error and errorPending()) {
-        var tmp: [512]u8 = undefined;
+        var tmp: [1024]u8 = undefined;
         _ = takeError(&tmp);
     }
 }
@@ -703,6 +717,21 @@ pub fn setTestAfterFlushHookForTest(hook: ?TestAfterFlushHook) void {
 /// unlocks and before `signalEventCpuOwner` runs on a faulted epoch. Compiled only in tests.
 pub const TestAfterHandlerUnlockHook = *const fn () void;
 var g_test_after_handler_unlock_hook: ?TestAfterHandlerUnlockHook = null;
+var g_test_next_eager_wait_ev: if (builtin.is_test) ?ext.Event else void = if (builtin.is_test) null else {};
+var g_test_next_eager_wait_val: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+
+pub fn createSharedEventForTest() ext.Error!ext.Event {
+    if (comptime !builtin.is_test) @compileError("test-only hook");
+    const lease = try RuntimeOwner.acquireOrInit();
+    defer lease.release();
+    return lease.rt.ctx.dev.createSharedEvent();
+}
+
+pub fn armNextEagerWaitEventForTest(ev: ?ext.Event, value: u64) void {
+    if (comptime !builtin.is_test) @compileError("test-only hook");
+    g_test_next_eager_wait_ev = ev;
+    g_test_next_eager_wait_val = value;
+}
 
 pub fn setTestAfterHandlerUnlockHookForTest(hook: ?TestAfterHandlerUnlockHook) void {
     if (comptime !@import("builtin").is_test) @compileError("test-only hook");
@@ -745,7 +774,9 @@ const ActiveStream = struct {
     handled_slots: [INFLIGHT_RING_LEN]u64 = @splat(EPOCH_NONE),
     faulted_slots: [INFLIGHT_RING_LEN]u64 = @splat(EPOCH_NONE),
     handler_ctxs: [INFLIGHT_RING_LEN]HandlerCtx = @splat(.{}),
-    failed_epochs: std.ArrayListUnmanaged(u64) = .empty,
+    /// Sorted ascending list of epochs that completed with a GPU fault or commit/abort failure,
+    /// each paired with its own thread-captured Metal diagnostic (never shared across epochs).
+    failed_epochs: std.ArrayListUnmanaged(FailedEpoch) = .empty,
     failed_count: std.atomic.Value(usize) = .init(0),
 
     // Direct-session metadata owned by `ActiveStream` while `open == .external` (`.session`).
@@ -756,6 +787,29 @@ const ActiveStream = struct {
     /// Set by `RuntimeOwner` teardown before draining active `RuntimeLease` readers so any
     /// waiter blocked on `open_cv` wakes immediately and releases its `RuntimeLease` (`#777` D1).
     shutting_down: std.atomic.Value(bool) = .init(false),
+
+    const FailedEpoch = struct {
+        epoch: u64,
+        cause_len: u16 = 0,
+        cause: [768]u8 = undefined,
+
+        fn fromCause(ep: u64, cause: []const u8) FailedEpoch {
+            var out: FailedEpoch = .{ .epoch = ep };
+            out.setCause(cause);
+            return out;
+        }
+
+        fn setCause(self: *FailedEpoch, cause: []const u8) void {
+            if (cause.len == 0 or self.cause_len > 0) return;
+            const n = @min(cause.len, self.cause.len);
+            @memcpy(self.cause[0..n], cause[0..n]);
+            self.cause_len = @intCast(n);
+        }
+
+        fn slice(self: *const FailedEpoch) []const u8 {
+            return self.cause[0..self.cause_len];
+        }
+    };
 
     fn initInPlace(
         self: *ActiveStream,
@@ -978,25 +1032,30 @@ const ActiveStream = struct {
         const hctx: *HandlerCtx = @ptrCast(@alignCast(ctx_raw orelse return));
         const st = hctx.stream orelse return;
         const ep = hctx.epoch;
-        st.completeEpoch(ep, status == 0);
+        const cause: []const u8 = if (status != 0) st.queue.vt.lastError() else "";
+        st.completeEpochWithCause(ep, status == 0, cause);
     }
 
-    /// Insert `ep` into the sorted ascending `failed_epochs` list under `handler_mu`.
-    fn recordFailedEpochLocked(self: *ActiveStream, ep: u64) void {
+    /// Insert `ep` (and its per-epoch cause, if any) into the sorted ascending `failed_epochs`
+    /// list under `handler_mu`. Never attaches an earlier epoch's error to a different epoch.
+    fn recordFailedEpochLocked(self: *ActiveStream, ep: u64, cause: []const u8) void {
         if (ep == EPOCH_NONE) return;
         const items = self.failed_epochs.items;
         var lo: usize = 0;
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid] < ep) {
+            if (items[mid].epoch < ep) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        if (lo < items.len and items[lo] == ep) return;
-        self.failed_epochs.insert(std.heap.c_allocator, lo, ep) catch {
+        if (lo < items.len and items[lo].epoch == ep) {
+            items[lo].setCause(cause);
+            return;
+        }
+        self.failed_epochs.insert(std.heap.c_allocator, lo, FailedEpoch.fromCause(ep, cause)) catch {
             // Even on OOM, bump failed_count so readers never falsely report success.
             _ = self.failed_count.fetchAdd(1, .release);
             return;
@@ -1007,7 +1066,87 @@ const ActiveStream = struct {
     fn recordFailedEpoch(self: *ActiveStream, ep: u64) void {
         _ = std.c.pthread_mutex_lock(&self.handler_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
-        self.recordFailedEpochLocked(ep);
+        self.recordFailedEpochLocked(ep, "");
+    }
+
+    /// Attach a synchronous-wait cause to an epoch ONLY if the completion handler already recorded
+    /// `ep` as failed. Never inserts a new failed epoch: `completeEpoch` is the single owner of
+    /// Fact 2 (`isEpochFailed` / `isEpochSucceeded`).
+    fn attachFailedEpochCauseIfFailed(self: *ActiveStream, ep: u64, cause: []const u8) void {
+        if (ep == EPOCH_NONE or cause.len == 0 or self.failed_count.load(.acquire) == 0) return;
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        const items = self.failed_epochs.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].epoch < ep) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < items.len and items[lo].epoch == ep) {
+            items[lo].setCause(cause);
+        }
+    }
+
+    fn copyFailedEpochCause(self: *ActiveStream, ep: u64, out_buf: *[768]u8) []const u8 {
+        if (ep == EPOCH_NONE or self.failed_count.load(.acquire) == 0) return "";
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        const items = self.failed_epochs.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].epoch < ep) {
+                lo = mid + 1;
+            } else if (items[mid].epoch > ep) {
+                hi = mid;
+            } else {
+                const src = items[mid].slice();
+                @memcpy(out_buf[0..src.len], src);
+                return out_buf[0..src.len];
+            }
+        }
+        return "";
+    }
+
+    fn copyFirstFailedCauseInRange(self: *ActiveStream, lo_exclusive: u64, hi_inclusive: u64, out_buf: *[768]u8) []const u8 {
+        if (hi_inclusive <= lo_exclusive or self.failed_count.load(.acquire) == 0) return "";
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        const items = self.failed_epochs.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].epoch <= lo_exclusive) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < items.len and items[lo].epoch <= hi_inclusive) {
+            const src = items[lo].slice();
+            @memcpy(out_buf[0..src.len], src);
+            return out_buf[0..src.len];
+        }
+        return "";
+    }
+
+    fn recordFailedEpochError(self: *ActiveStream, ep: u64) void {
+        var cause_buf: [768]u8 = undefined;
+        const cause = self.copyFailedEpochCause(ep, &cause_buf);
+        recordZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
+    }
+
+    fn recordFailedRangeError(self: *ActiveStream, lo_exclusive: u64, hi_inclusive: u64) void {
+        var cause_buf: [768]u8 = undefined;
+        const cause = self.copyFirstFailedCauseInRange(lo_exclusive, hi_inclusive, &cause_buf);
+        recordZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
     }
 
     /// Lock-free fast path (D2): returns `false` without locking when `failed_count == 0`.
@@ -1025,9 +1164,9 @@ const ActiveStream = struct {
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid] < ep) {
+            if (items[mid].epoch < ep) {
                 lo = mid + 1;
-            } else if (items[mid] > ep) {
+            } else if (items[mid].epoch > ep) {
                 hi = mid;
             } else {
                 return true;
@@ -1049,13 +1188,13 @@ const ActiveStream = struct {
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid] <= lo_exclusive) {
+            if (items[mid].epoch <= lo_exclusive) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        return lo < items.len and items[lo] <= hi_inclusive;
+        return lo < items.len and items[lo].epoch <= hi_inclusive;
     }
 
     /// Records completion of epoch `ep` (`ok == true` for success, `false` for GPU fault/abort),
@@ -1063,6 +1202,10 @@ const ActiveStream = struct {
     /// epoch in that prefix strictly AFTER every earlier epoch is terminal/handled.
     /// Takes ONLY the leaf lock `handler_mu` (never `self.mu`).
     fn completeEpoch(self: *ActiveStream, ep: u64, ok: bool) void {
+        self.completeEpochWithCause(ep, ok, "");
+    }
+
+    fn completeEpochWithCause(self: *ActiveStream, ep: u64, ok: bool, cause: []const u8) void {
         var to_cpu_signal: u64 = EPOCH_NONE;
         {
             _ = std.c.pthread_mutex_lock(&self.handler_mu);
@@ -1073,7 +1216,7 @@ const ActiveStream = struct {
             const already_handled = (ep == EPOCH_NONE or ep <= cur_ht or self.handled_slots[slot_idx] == ep);
             if (!already_handled) {
                 if (!ok) {
-                    self.recordFailedEpochLocked(ep);
+                    self.recordFailedEpochLocked(ep, cause);
                     self.faulted_slots[slot_idx] = ep;
                 }
                 self.handled_slots[slot_idx] = ep;
@@ -1094,7 +1237,7 @@ const ActiveStream = struct {
                     self.handled_through.store(next_ht, .release);
                 }
             } else if (!ok and ep != EPOCH_NONE) {
-                self.recordFailedEpochLocked(ep);
+                self.recordFailedEpochLocked(ep, cause);
             }
             _ = std.c.pthread_cond_broadcast(&self.handler_cv);
         }
@@ -1191,6 +1334,12 @@ const ActiveStream = struct {
         errdefer cb.release();
         // An MLX operation's wait blocks at once, as stock MLX's does. Native sessions keep the bounded spin.
         cb.wait_spin_ns = 0;
+        if (comptime builtin.is_test) {
+            if (g_test_next_eager_wait_ev) |ev| {
+                g_test_next_eager_wait_ev = null;
+                try cb.waitSharedEvent(ev, g_test_next_eager_wait_val);
+            }
+        }
 
         const use_concurrent = true;
         const enc = try cb.beginComputeConcurrent();
@@ -1324,6 +1473,7 @@ const ActiveStream = struct {
             _ = self.makeCommittedEpochTerminalAndHandledLocked(cur_ep, false);
             self.prefill_early_kicked = false;
             if (self.isEpochFailed(cur_ep)) {
+                self.recordFailedEpochError(cur_ep);
                 self.clearOpenSlotLocked();
                 self.onExternalSessionReleased();
                 _ = std.c.pthread_cond_broadcast(&self.open_cv);
@@ -1602,7 +1752,7 @@ const ActiveStream = struct {
     /// Drains eager + inflight CBs to terminal + handled without swallowing wait failures.
     fn syncTerminalLocked(self: *ActiveStream) void {
         self.flushEagerLocked() catch |e| {
-            recordError(@errorName(e));
+            recordZigError(e);
         };
         self.prefill_early_kicked = false;
         self.drainAllInflightTerminalLocked();
@@ -1616,6 +1766,7 @@ const ActiveStream = struct {
         const target_ep = self.submitted_epoch.load(.acquire);
         self.synced_through = target_ep;
         if (self.hasFailedInRange(prev_synced, target_ep)) {
+            self.recordFailedRangeError(prev_synced, target_ep);
             return ext.Error.CommandBufferExecutionFailed;
         }
     }
@@ -1696,17 +1847,29 @@ const ActiveStream = struct {
                 var wait_cb = self.inflight[slot_idx].cb.?;
                 self.inflight[slot_idx] = .{};
                 const need_wait = !self.isEpochTerminal(ep) or (want_timing and ep == target_epoch);
+                var wait_cause_buf: [768]u8 = undefined;
+                var wait_cause_len: usize = 0;
                 if (need_wait) {
                     if (wait_cb.wait()) |t| {
                         if (want_timing and ep == target_epoch) timing = t;
                     } else |e| {
-                        recordError(@errorName(e));
+                        if (e == error.CommandBufferExecutionFailed) {
+                            const cause = self.queue.vt.lastError();
+                            const n = @min(cause.len, wait_cause_buf.len);
+                            @memcpy(wait_cause_buf[0..n], cause[0..n]);
+                            wait_cause_len = n;
+                        } else {
+                            recordZigError(e);
+                        }
                         // Installed handler records fault + CPU-signal; waitUntilHandled guarantees terminal.
                     }
                 } else {
                     wait_cb.release();
                 }
                 self.waitUntilHandled(ep);
+                if (wait_cause_len > 0) {
+                    self.attachFailedEpochCauseIfFailed(ep, wait_cause_buf[0..wait_cause_len]);
+                }
                 self.advanceCompletedEpoch(ep);
                 self.prefill_early_kicked = false;
             } else {
@@ -1748,7 +1911,7 @@ const ActiveStream = struct {
                     // Always flush any open eager CB before blocking so the GPU stays busy and
                     // `target_epoch` is committed if it belongs to this CB.
                     self.flushEagerLocked() catch |e| {
-                        recordError(@errorName(e));
+                        recordZigError(e);
                     };
                 },
                 .external => |e| {
@@ -1756,7 +1919,7 @@ const ActiveStream = struct {
                         if (e.thread == me) {
                             // Holder waiting on its own open external epoch: flush in session.
                             self.replaceExternalLocked(e.token, true) catch |err| {
-                                recordError(@errorName(err));
+                                recordZigError(err);
                             };
                             continue;
                         } else {
@@ -1786,7 +1949,7 @@ const ActiveStream = struct {
             timing = try self.waitForEpochTerminalLocked(target_epoch, true);
         }
         if (self.isEpochFailed(target_epoch)) {
-            recordError("CommandBufferExecutionFailed");
+            self.recordFailedEpochError(target_epoch);
             return ext.Error.CommandBufferExecutionFailed;
         }
         return timing;
@@ -3602,7 +3765,7 @@ fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
             // Custom caller-owned `ActiveSession`: wait via tensor owner hold; never touch `RuntimeOwner`.
             if (rb._tensor_raw.owner) |owner| {
                 owner.waitForReuse() catch |e| {
-                    recordError(@errorName(e));
+                    recordZigError(e);
                     return e;
                 };
             }
@@ -3613,7 +3776,7 @@ fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
         if (lease.rt.ctx.id != sess.owner_rt_id) return ext.Error.UnsupportedOperation;
         const wes = rb.snapshotWriteEpochs();
         lease.rt.waitForEpochs(wes) catch |e| {
-            recordError(@errorName(e));
+            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
             return e;
         };
         return;
@@ -3622,7 +3785,7 @@ fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
     if (RuntimeOwner.tryAcquireExisting()) |lease| {
         defer lease.release();
         lease.rt.waitForEpochs(wes) catch |e| {
-            recordError(@errorName(e));
+            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
             return e;
         };
     }
@@ -3648,7 +3811,7 @@ fn ensureHostWritableRaw(box: *ArrayBox) ext.Error!void {
             }
         }
         owner.waitForReuse() catch |e| {
-            recordError(@errorName(e));
+            recordZigError(e);
             return e;
         };
     }
@@ -6083,7 +6246,7 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
         for (vb.items.items) |a| {
             if (logicalBoxFromArr("mlx_eval", a)) |box| {
                 box.raw().materializeIfLazy() catch |e| {
-                    recordError(@errorName(e));
+                    recordZigError(e);
                     return -1;
                 };
             }
@@ -6093,7 +6256,7 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
     defer lease.release();
     const eps = vecWriteEpochs(vec) orelse return 0;
     lease.rt.waitForEpochs(eps) catch |e| {
-        recordError(@errorName(e));
+        if (e != error.CommandBufferExecutionFailed) recordZigError(e);
         return -1;
     };
     return 0;
@@ -6109,7 +6272,7 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
         for (vb.items.items) |a| {
             if (logicalBoxFromArr("mlx_async_eval", a)) |box| {
                 box.raw().materializeIfLazy() catch |e| {
-                    recordError(@errorName(e));
+                    recordZigError(e);
                     return -1;
                 };
             }
@@ -6119,7 +6282,7 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
     defer lease.release();
     const eps = vecWriteEpochs(vec) orelse return 0;
     lease.rt.flushEpochs(eps) catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     return 0;
@@ -6132,14 +6295,14 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     const box = logicalBoxFromArr("mlx_array_eval", arr) orelse return 0;
     if (box.isEmpty()) return 0;
     box.raw().materializeIfLazy() catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     if (tls_session) |sess| {
         if (sess.owner_rt_id == 0) {
             if (box.raw().rootBox().outputTensor().owner) |owner| {
                 owner.waitForReuse() catch |e| {
-                    recordError(@errorName(e));
+                    recordZigError(e);
                     return -1;
                 };
             }
@@ -6155,7 +6318,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
         }
         if (!any) return 0;
         lease.rt.waitForEpochs(wes) catch |e| {
-            recordError(@errorName(e));
+            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
             return -1;
         };
         return 0;
@@ -6170,7 +6333,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     if (!any) return 0;
     // Fact 2 ("E succeeded"): flush if needed, wait until handled, and refuse failed/aborted epochs (S07, D2).
     lease.rt.waitForEpochs(wes) catch |e| {
-        recordError(@errorName(e));
+        if (e != error.CommandBufferExecutionFailed) recordZigError(e);
         return -1;
     };
     return 0;
@@ -6183,7 +6346,7 @@ pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
     if (RuntimeOwner.tryAcquireExisting()) |lease| {
         defer lease.release();
         lease.rt.syncAllStreams() catch |e| {
-            recordError(@errorName(e));
+            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
             return -1;
         };
         lease.rt.streams[0].noteSynchronized();
@@ -6314,7 +6477,7 @@ pub fn qsWideReserve(min_bytes: usize, sizes: ?[*]const usize, n: usize) callcon
         return 0;
     }
     const lease = RuntimeOwner.acquireOrInit() catch |e| {
-        recordError(@errorName(e));
+        recordZigError(e);
         return -1;
     };
     defer lease.release();
@@ -13389,7 +13552,7 @@ pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream
     return mlx_take_axis(res, flat, indices, 0, s);
 }
 
-pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+fn takeAlongAxisImpl(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, bf16_sort_select: bool) c_int {
     const src_raw = deviceBoxFromArr("take_along_axis", a) orelse return -1;
     const idx_raw = deviceBoxFromArr("take_along_axis", indices) orelse return -1;
     if (src_raw.storage == .empty or idx_raw.storage == .empty) return -1;
@@ -13431,7 +13594,9 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
         .idx_is_u32 = if (idx_dt == .uint32) 1 else 0,
         .val_is_scalar = 0,
     };
-    const fn_name: [:0]const u8 = switch (src.meta().dtype.byteSize()) {
+    const fn_name: [:0]const u8 = if (bf16_sort_select and src.meta().dtype == .bfloat16)
+        "qs_take_along_bf16"
+    else switch (src.meta().dtype.byteSize()) {
         1 => "qs_take_along_u8",
         2 => "qs_take_along_u16",
         4 => "qs_take_along_u32",
@@ -13452,6 +13617,10 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     const out = encodeOpAlloc1(&.{ src, idx_c }, .{ .dims = idx_c.meta().shapeSlice(), .dt = src.meta().dtype }, Runner.run, .{ (src.gpuTensor() catch return -1), (idx_c.gpuTensor() catch return -1), params, total, fn_name }) catch return -1;
     assignResult(res, out);
     return 0;
+}
+
+pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+    return takeAlongAxisImpl(res, a, indices, axis, false);
 }
 
 /// One thread per index element; on a repeated index the last position along the axis wins (see the
@@ -13614,11 +13783,15 @@ fn nextPow2(n: u32) u32 {
     return p;
 }
 
-fn floatToSortKey(v: f32) u32 {
-    if (std.math.isNan(v)) return 0xFFFF_FFFF;
+/// Single-owner CPU twin for `qs_f32_sort_key_mlx` (#922 K01-K03, #1190):
+/// - Any NaN maps to `0xFFFF_FFFF` (sorts last, stably by index).
+/// - `-0.0`, `+0.0`, and all f32 subnormals map to `0x8000_0000` via
+///   `root.llm_ref.f32BitsToOrderKeyMlx` (stable by index, independent of host/GPU DAZ).
+/// - All other values preserve IEEE-754 ascending order.
+pub fn floatToSortKey(v: f32) u32 {
     const u: u32 = @bitCast(v);
-    const mask: u32 = if ((u & 0x8000_0000) != 0) 0xFFFF_FFFF else 0x8000_0000;
-    return u ^ mask;
+    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return 0xFFFF_FFFF;
+    return root.llm_ref.f32BitsToOrderKeyMlx(u);
 }
 
 fn loadSortKeyHost(p: [*]const u8, idx: usize, dt: ext.DType) u64 {
@@ -13836,7 +14009,7 @@ pub fn mlx_sort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) 
     var idx = mlx_array_new();
     defer _ = mlx_array_free(idx);
     if (mlx_argsort_axis(&idx, a, axis, s) != 0) return -1;
-    return mlx_take_along_axis(res, a, idx, axis, s);
+    return takeAlongAxisImpl(res, a, idx, axis, true);
 }
 
 pub fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {

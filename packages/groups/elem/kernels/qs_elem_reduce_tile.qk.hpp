@@ -232,31 +232,34 @@ kernel void qs_argmax_axis_f32(
 
     threadgroup float tg_val[256];
     threadgroup uint tg_idx[256];
+    const bool have = (tid < p.axis_len);
     float best_v = -INFINITY;
-    uint best_i = 0xFFFFFFFFu;
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        const float v = x[base + size_t(k) * stride];
-        if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && k < best_i)) {
-            best_v = v;
-            best_i = k;
+    uint best_i = tid;
+    if (have) {
+        best_v = x[base + size_t(tid) * stride];
+        qs_u32 max_mag = qs_f32_to_bits(best_v) & 0x7FFFFFFFu;
+        for (uint k = tid + 256u; k < p.axis_len; k += 256u) {
+            const float v = x[base + size_t(k) * stride];
+            const qs_u32 mag = qs_f32_to_bits(v) & 0x7FFFFFFFu;
+            if (mag > max_mag) max_mag = mag;
+            if (v > best_v) {
+                best_v = v;
+                best_i = k;
+            }
         }
-    }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = best_i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 128u; step > 0u; step >>= 1) {
-        if (tid < step) {
-            const float ov = tg_val[tid + step];
-            const uint oi = tg_idx[tid + step];
-            if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
-                    tg_val[tid] = ov;
-                    tg_idx[tid] = oi;
+        if (max_mag > 0x7F800000u) {
+            best_v = x[base + size_t(tid) * stride];
+            best_i = tid;
+            for (uint k = tid + 256u; k < p.axis_len; k += 256u) {
+                const float v = x[base + size_t(k) * stride];
+                if (qs_argmax_better_mlx(v, k, best_v, best_i)) {
+                    best_v = v;
+                    best_i = k;
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);
     if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
 }
 
@@ -275,31 +278,34 @@ kernel void qs_argmax_axis_bf16(
 
     threadgroup float tg_val[256];
     threadgroup uint tg_idx[256];
+    const bool have = (tid < p.axis_len);
     float best_v = -INFINITY;
-    uint best_i = 0xFFFFFFFFu;
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        const float v = float(x[base + size_t(k) * stride]);
-        if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && k < best_i)) {
-            best_v = v;
-            best_i = k;
+    uint best_i = tid;
+    if (have) {
+        best_v = float(x[base + size_t(tid) * stride]);
+        qs_u32 max_mag = qs_f32_to_bits(best_v) & 0x7FFFFFFFu;
+        for (uint k = tid + 256u; k < p.axis_len; k += 256u) {
+            const float v = float(x[base + size_t(k) * stride]);
+            const qs_u32 mag = qs_f32_to_bits(v) & 0x7FFFFFFFu;
+            if (mag > max_mag) max_mag = mag;
+            if (v > best_v) {
+                best_v = v;
+                best_i = k;
+            }
         }
-    }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = best_i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 128u; step > 0u; step >>= 1) {
-        if (tid < step) {
-            const float ov = tg_val[tid + step];
-            const uint oi = tg_idx[tid + step];
-            if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
-                    tg_val[tid] = ov;
-                    tg_idx[tid] = oi;
+        if (max_mag > 0x7F800000u) {
+            best_v = float(x[base + size_t(tid) * stride]);
+            best_i = tid;
+            for (uint k = tid + 256u; k < p.axis_len; k += 256u) {
+                const float v = float(x[base + size_t(k) * stride]);
+                if (qs_argmax_better_mlx(v, k, best_v, best_i)) {
+                    best_v = v;
+                    best_i = k;
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);
     if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
 }
 
@@ -618,7 +624,9 @@ kernel void qs_cum_axis_bf16(
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
                 val = is_max ? qs_fmax_mlx_ge(excl_local, carry) : (carry + excl_local);
             }
-            out[base + size_t(k) * stride] = bfloat16_t(val);
+            out[base + size_t(k) * stride] = is_max
+                ? as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(val))
+                : bfloat16_t(val);
         }
         carry = is_max ? qs_fmax_mlx_ge(scratch[255], carry) : (carry + scratch[255]);
         threadgroup_barrier(mem_flags::mem_threadgroup);

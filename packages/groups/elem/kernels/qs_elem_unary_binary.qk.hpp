@@ -446,10 +446,16 @@ kernel void qs_bin_bf16(
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
-    if (p.op == 7u) {
-        out[tid] = qs_logaddexp_bf16(a[oa], b[ob]);
+    const bfloat16_t va = a[oa];
+    const bfloat16_t vb = b[ob];
+    if (p.op == 5u) {
+        out[tid] = qs_fmax_mlx_gt_bf16(va, vb);
+    } else if (p.op == 6u) {
+        out[tid] = qs_fmin_mlx_lt_bf16(va, vb);
+    } else if (p.op == 7u) {
+        out[tid] = qs_logaddexp_bf16(va, vb);
     } else {
-        out[tid] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(a[oa]), float(b[ob]), p.op));
+        out[tid] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(va), float(vb), p.op));
     }
 }
 
@@ -508,7 +514,19 @@ kernel void qs_bin_bf16_bcast_v8(
     }
 
     vec<bfloat16_t, 4> r0, r1;
-    if (p.op == 7u) {
+    if (p.op == 5u) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            r0[i] = qs_fmax_mlx_gt_bf16(a0[i], b0[i]);
+            r1[i] = qs_fmax_mlx_gt_bf16(a1[i], b1[i]);
+        }
+    } else if (p.op == 6u) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            r0[i] = qs_fmin_mlx_lt_bf16(a0[i], b0[i]);
+            r1[i] = qs_fmin_mlx_lt_bf16(a1[i], b1[i]);
+        }
+    } else if (p.op == 7u) {
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 4u; ++i) {
             r0[i] = qs_logaddexp_bf16(a0[i], b0[i]);
