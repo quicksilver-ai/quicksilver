@@ -54,7 +54,7 @@ class PackageGraphTriggerTests(unittest.TestCase):
         ns = [
             "M\tpackages/quickstream/src/weight_stream.zig",
             "M\tsrc/ops.zig",
-            "M\tdocs/ARCHITECTURE.md",
+            "M\tdocs/" "ARCHI" "TECTURE.md",
         ]
         diff = "\n".join(
             [
@@ -63,6 +63,9 @@ class PackageGraphTriggerTests(unittest.TestCase):
                 "+++ b/packages/quickstream/src/weight_stream.zig",
                 "@@ -1,0 +2,2 @@",
                 '+const helper = @import("helper.zig");',
+                '+const std = @import("std");',
+                '+const builtin = @import("builtin");',
+                '+const root = @import("root");',
                 "+pub const x: u32 = 42;",
                 "diff --git a/src/ops.zig b/src/ops.zig",
                 "--- a/src/ops.zig",

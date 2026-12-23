@@ -55,6 +55,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve pinned Zig cache key (Linux-x86_64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Linux-x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
       - name: Install pinned Zig 0.17.1
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
@@ -129,6 +143,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (${{ matrix.target }})
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (${{ matrix.target }})
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Verify native host and install pinned Zig 0.17.1
         run: |

@@ -41,6 +41,10 @@ jobs:
       parity_rows: ${{ steps.plan.outputs.parity_rows }}
       gpu_test_scope: ${{ steps.plan.outputs.gpu_test_scope }}
       gpu_test_filters: ${{ steps.plan.outputs.gpu_test_filters }}
+      run_linux_quickpack: ${{ steps.plan.outputs.run_linux_quickpack }}
+      run_linux_fsopen: ${{ steps.plan.outputs.run_linux_fsopen }}
+      run_linux_tsan: ${{ steps.plan.outputs.run_linux_tsan }}
+      run_linux_mg1: ${{ steps.plan.outputs.run_linux_mg1 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -219,6 +223,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (Darwin-arm64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Darwin-arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install Zig 0.17.1 and pinned Metal toolchain
         run: |
@@ -737,7 +755,7 @@ jobs:
   tsan-linux:
     name: TSan & ReleaseSafe race tests (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_tsan == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
@@ -789,7 +807,7 @@ jobs:
   fsopen-core-linux:
     name: fsopen & ShellCheck (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_fsopen == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04-arm
     env:
@@ -861,7 +879,7 @@ jobs:
   quickpack-linux:
     name: Quickpack core & recovery (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04-arm
     env:
@@ -911,7 +929,7 @@ jobs:
   quickpack-projects-linux:
     name: Quickpack project suites (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
     timeout-minutes: 20
     runs-on: ubuntu-24.04-arm
     env:
@@ -967,6 +985,9 @@ jobs:
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
           BATCH_TREE_VERIFIED: ${{ needs.ci-plan.outputs.batch_tree_verified }}
+          RUN_LINUX_QPK: ${{ needs.ci-plan.outputs.run_linux_quickpack }}
+          RUN_LINUX_FSOPEN: ${{ needs.ci-plan.outputs.run_linux_fsopen }}
+          RUN_LINUX_TSAN: ${{ needs.ci-plan.outputs.run_linux_tsan }}
           RES_STATIC: ${{ needs.static-checks-linux.result }}
           RES_TSAN: ${{ needs.tsan-linux.result }}
           RES_FSOPEN: ${{ needs.fsopen-core-linux.result }}
@@ -974,7 +995,7 @@ jobs:
           RES_QPK_PROJECTS: ${{ needs.quickpack-projects-linux.result }}
         run: |
           failed=0
-          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, batch_tree_verified=${BATCH_TREE_VERIFIED:-missing})"
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, batch_tree_verified=${BATCH_TREE_VERIFIED:-missing}, qpk=${RUN_LINUX_QPK:-missing}, fsopen=${RUN_LINUX_FSOPEN:-missing}, tsan=${RUN_LINUX_TSAN:-missing})"
           if [ "$RES_PLAN" != "success" ]; then
             echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
             failed=1
@@ -995,21 +1016,42 @@ jobs:
             echo "::error::Invalid ci-plan run_builds flag (${RUN_BUILDS:-missing})"
             failed=1
           fi
+          for flag_entry in \
+            "run_linux_quickpack:${RUN_LINUX_QPK}" \
+            "run_linux_fsopen:${RUN_LINUX_FSOPEN}" \
+            "run_linux_tsan:${RUN_LINUX_TSAN}"; do
+            fname="${flag_entry%%:*}"
+            fval="${flag_entry#*:}"
+            if [ "$fval" != "true" ] && [ "$fval" != "false" ]; then
+              echo "::error::Invalid ci-plan ${fname} flag (${fval:-missing})"
+              failed=1
+            fi
+            if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" = "true" ] && [ "$fval" != "true" ]; then
+              echo "::error::Non-PR event '${EVENT_NAME}' with run_builds=true must set ${fname}=true (got ${fval:-missing})"
+              failed=1
+            fi
+          done
           for entry in \
-            "static-checks-linux:${RES_STATIC}" \
-            "tsan-linux:${RES_TSAN}" \
-            "fsopen-core-linux:${RES_FSOPEN}" \
-            "quickpack-linux:${RES_QPK}" \
-            "quickpack-projects-linux:${RES_QPK_PROJECTS}"; do
+            "static-checks-linux:${RUN_BUILDS}:${RES_STATIC}" \
+            "tsan-linux:${RUN_LINUX_TSAN}:${RES_TSAN}" \
+            "fsopen-core-linux:${RUN_LINUX_FSOPEN}:${RES_FSOPEN}" \
+            "quickpack-linux:${RUN_LINUX_QPK}:${RES_QPK}" \
+            "quickpack-projects-linux:${RUN_LINUX_QPK}:${RES_QPK_PROJECTS}"; do
             name="${entry%%:*}"
-            res="${entry#*:}"
-            echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
-            if [ "$RUN_BUILDS" = "true" ] && [ "$res" != "success" ]; then
-              echo "::error::Linux CI part '${name}' did not succeed (result=${res:-missing})"
-              failed=1
-            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
-              echo "::error::Docs-skipped Linux CI part '${name}' had unexpected result (result=${res:-missing})"
-              failed=1
+            rest="${entry#*:}"
+            want="${rest%%:*}"
+            res="${rest#*:}"
+            echo "  ${name}: run_builds=${RUN_BUILDS:-missing} want=${want:-missing} result=${res:-missing}"
+            if [ "$RUN_BUILDS" = "true" ] && [ "$want" = "true" ]; then
+              if [ "$res" != "success" ]; then
+                echo "::error::Linux CI part '${name}' did not succeed (result=${res:-missing})"
+                failed=1
+              fi
+            else
+              if [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+                echo "::error::Skipped Linux CI part '${name}' had unexpected result (result=${res:-missing})"
+                failed=1
+              fi
             fi
           done
           exit "$failed"
@@ -1017,7 +1059,7 @@ jobs:
   mg1-selftests:
     name: MG-1 checker self-tests (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_mg1 == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:
