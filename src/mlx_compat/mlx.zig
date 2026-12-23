@@ -34,6 +34,7 @@ pub const stock_reduce = @import("stock_reduce.zig");
 pub const stock_kernel = @import("stock_kernel.zig");
 pub const stock_ternary = @import("stock_ternary.zig");
 pub const stock_arange = @import("stock_arange.zig");
+pub const stock_logsumexp = @import("stock_logsumexp.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -13408,125 +13409,170 @@ pub fn mlx_prod_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_
     return runStockReduceAxes("prod", res, a, axes, axes_num, keepdims, .prod, s);
 }
 
-/// Stock's logsumexp(a, axes, keepdims) (ops.cpp): rejects empty arrays and non-empty axes on 0-d
-/// arrays; routes contiguous trailing last-dim reductions (preceding axes of size 1) through the
-/// single-pass logsumexp kernel and composes general multi-axis reductions as
-/// where(isinf(maxval), maxval, log(sum(exp(a - maxval), axes)) + maxval).
+/// `LogSumExp::eval_gpu` (mlx/backend/metal/logsumexp.cpp:15-80): one value per row of the last
+/// axis. `x` has a float dtype and is not empty.
+fn logSumExpLastAxis(x: *ArrayBox) ext.Error!*ArrayBox {
+    const last = x.meta().ndim - 1;
+    const in = if (x.layout_flags.contiguous and x.meta().strides[last] == 1) blk: {
+        x.retain();
+        break :blk x;
+    } else try copyBoxContiguous(x);
+    defer in.release();
+
+    const n = in.meta().shape[last];
+    var shape = in.meta().shape;
+    shape[last] = 1;
+    var out_layout = rowMajorLayout(shape[0..in.meta().ndim]);
+    if (!in.layout_flags.row_contiguous) {
+        // The rows stay where the input has them.
+        out_layout.strides = in.meta().strides;
+        for (out_layout.strides[0..in.meta().ndim]) |*st| st.* = @divTrunc(st.*, n);
+        out_layout.data_size = in.data_size / @as(usize, @intCast(n));
+        out_layout.flags = in.layout_flags;
+        var col = out_layout.strides[0] == 1;
+        for (1..in.meta().ndim) |i| {
+            col = col and (shape[i] == 1 or out_layout.strides[i - 1] == shape[i] * out_layout.strides[i]);
+        }
+        out_layout.flags.col_contiguous = col;
+    }
+    const dt = in.meta().dtype;
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, axis_size: u32) ext.Error!void {
+            return stock_logsumexp.encodeLogSumExp(ctx, enc, it, outs[0].outputTensor(), axis_size);
+        }
+    };
+    const axis_size: u32 = @intCast(n);
+    return encodeInLayout(&.{in}, out_layout, dt, Runner.run, .{ try in.gpuTensor(), axis_size }) catch |e| {
+        _ = failStockKernel(stock_logsumexp.kernelName(dt, axis_size).sliceZ(), e);
+        return e;
+    };
+}
+
+/// Stock's `logsumexp(a, axes, keepdims)` (mlx/ops.cpp:3211-3257).
 pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("logsumexp_axes", a) orelse return -1;
     if (src.storage == .empty) return failErr("[logsumexp] the array handle is empty");
     if (src.meta().elemCount() == 0) return failErr("[logsumexp] Received empty array.");
     const nd: usize = src.meta().ndim;
     if (nd == 0 and axes_num > 0) return failErr("[logsumexp] Received non-empty axes for array with 0 dimensions.");
-    const out_dt: ext.DType = if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32;
-    if (axes_num == 0) return mlx_astype(res, a, fromQsDType(out_dt), s);
-    const ap = axes orelse return failErr("[logsumexp] the axes pointer is null");
-    var norm: [ext.types.MAX_DIMS]usize = undefined;
-    var seen: [ext.types.MAX_DIMS]bool = @splat(false);
-    for (0..axes_num) |i| {
-        const ax = normAxis(ap[i], nd) orelse return failErr("[logsumexp] axis is out of bounds for the array's dimensions.");
-        if (seen[ax]) return failErr("[logsumexp] Received duplicate axis.");
-        seen[ax] = true;
-        norm[i] = ax;
-    }
+    const ap: []const c_int = if (axes_num > 0) (axes orelse return failErr("[logsumexp] the axes pointer is null"))[0..axes_num] else &.{};
 
-    // Match stock ops.cpp: check raw caller axes (`axes[i] + 1 == axes[i + 1]`) so e.g.
-    // `{0, -1}` on shape `1xN` takes the composed path just as stock does.
-    var reduce_last_dim = (ap[axes_num - 1] == @as(c_int, @intCast(nd - 1)) or ap[axes_num - 1] == -1);
-    if (reduce_last_dim and axes_num >= 2) {
+    // Stock compares the caller's axes as given, so {0, -1} on shape (1, N) takes the composition.
+    var reduce_last_dim = axes_num > 0 and (ap[axes_num - 1] == @as(c_int, @intCast(nd)) - 1 or ap[axes_num - 1] == -1);
+    if (reduce_last_dim) {
         var i = axes_num - 1;
         while (i > 0) : (i -= 1) {
-            if (ap[i - 1] + 1 != ap[i] or src.meta().shape[norm[i - 1]] != 1) {
+            const ax = normAxis(ap[i - 1], nd) orelse return failErr("[logsumexp] axis is out of bounds for the array's dimensions.");
+            if (ap[i - 1] + 1 != ap[i] or src.meta().shape[ax] != 1) {
                 reduce_last_dim = false;
                 break;
             }
         }
     }
     if (reduce_last_dim) {
-        const src_cast = castBox(src, out_dt) catch return -1;
-        defer src_cast.release();
-        const src_c = ensureContiguousBox(src_cast) catch return -1;
-        defer src_c.release();
-        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-        for (0..nd) |d| out_dims[d] = if (d == nd - 1) 1 else src_c.meta().shape[d];
-        const RunnerLse = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
-                return ext.ops.mlx_abi.logsumexpLastDim(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor());
-            }
-        };
-        const out_box = encodeOpAlloc1(
-            &.{src_c},
-            .{ .dims = out_dims[0..nd], .dt = out_dt },
-            RunnerLse.run,
-            .{src_c.gpuTensor() catch return -1},
-        ) catch return -1;
-        defer out_box.release();
-        if (!keepdims) return mlx_squeeze_axes(res, arrFromBox(out_box), axes, axes_num, s);
-        assignRetained(res, out_box);
+        const x = astypeKeepLayout(src, if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32) catch |e| return failErr(@errorName(e));
+        defer x.release();
+        const out = logSumExpLastAxis(x) catch return -1;
+        defer out.release();
+        if (!keepdims) return mlx_squeeze_axes(res, arrFromBox(out), axes, axes_num, s);
+        assignRetained(res, out);
         return 0;
     }
 
-    var maxval = mlx_array_new();
-    defer _ = mlx_array_free(maxval);
-    if (mlx_max_axes(&maxval, a, axes, axes_num, true, s) != 0) return -1;
-    if (isFloatDType(src.meta().dtype)) {
-        // Stock's Max reduction propagates NaN (unlike Metal's fmax), so preserve NaN in maxval.
-        var nan_mask = mlx_array_new();
-        defer _ = mlx_array_free(nan_mask);
-        if (mlx_isnan(&nan_mask, a, s) != 0) return -1;
-        var any_nan = mlx_array_new();
-        defer _ = mlx_array_free(any_nan);
-        if (mlx_any_axes(&any_nan, nan_mask, axes, axes_num, true, s) != 0) return -1;
-        const nan_s = floatScalar(std.math.nan(f64), src.meta().dtype);
-        if (nan_s.ctx == null) return -1;
-        defer _ = mlx_array_free(nan_s);
-        var max_with_nan = mlx_array_new();
-        defer _ = mlx_array_free(max_with_nan);
-        if (mlx_where(&max_with_nan, any_nan, nan_s, maxval, s) != 0) return -1;
-        if (mlx_array_set(&maxval, max_with_nan) != 0) return -1;
+    // where(isinf(maxval), maxval, log(sum(exp(a - maxval))) + maxval)
+    var c: Chain = .{ .s = s };
+    defer c.deinit();
+    const maxval = c.reduce(mlx_max_axes, a, ap, true);
+    const sum = c.reduce(mlx_sum_axes, c.unary(mlx_exp, c.binary(mlx_subtract, a, maxval)), ap, keepdims);
+    const log_sum = c.unary(mlx_log, sum);
+    const max_out = if (keepdims) maxval else c.reduce(null, maxval, ap, false);
+    const out = c.binary(mlx_add, log_sum, max_out);
+    return c.finish(res, c.select(c.isInf(max_out), max_out, out));
+}
+
+/// A stock composition written as one expression: every intermediate lives until `deinit`, and
+/// after a failed call the rest are skipped.
+const Chain = struct {
+    s: mlx_stream,
+    live: [48]mlx_array = @splat(.{}),
+    n: usize = 0,
+    failed: bool = false,
+
+    const Unary = fn (*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int;
+    const Binary = fn (*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int;
+    const Reduce = fn (*mlx_array, mlx_array, ?[*]const c_int, usize, bool, mlx_stream) callconv(.c) c_int;
+
+    fn deinit(c: *Chain) void {
+        for (c.live[0..c.n]) |a| _ = mlx_array_free(a);
     }
 
-    var diff = mlx_array_new();
-    defer _ = mlx_array_free(diff);
-    if (mlx_subtract(&diff, a, maxval, s) != 0) return -1;
-    var ex = mlx_array_new();
-    defer _ = mlx_array_free(ex);
-    if (mlx_exp(&ex, diff, s) != 0) return -1;
-    var summed = mlx_array_new();
-    defer _ = mlx_array_free(summed);
-    if (mlx_sum_axes(&summed, ex, axes, axes_num, keepdims, s) != 0) return -1;
-    var logged = mlx_array_new();
-    defer _ = mlx_array_free(logged);
-    if (mlx_log(&logged, summed, s) != 0) return -1;
+    fn keep(c: *Chain, rc: c_int, a: mlx_array) mlx_array {
+        if (rc != 0 or a.ctx == null) c.failed = true;
+        std.debug.assert(c.n < c.live.len);
+        c.live[c.n] = a;
+        c.n += 1;
+        return a;
+    }
 
-    const lb = deviceBoxFromArr("logsumexp_axes", logged) orelse return -1;
-    var out_sh: [ext.types.MAX_DIMS]c_int = undefined;
-    for (0..lb.meta().ndim) |d| out_sh[d] = @intCast(lb.meta().shape[d]);
-    var max_r = mlx_array_new();
-    defer _ = mlx_array_free(max_r);
-    if (mlx_reshape(&max_r, maxval, &out_sh, lb.meta().ndim, s) != 0) return -1;
-    var out = mlx_array_new();
-    defer _ = mlx_array_free(out);
-    if (mlx_add(&out, logged, max_r, s) != 0) return -1;
+    fn unary(c: *Chain, comptime op: Unary, a: mlx_array) mlx_array {
+        var r: mlx_array = .{};
+        if (c.failed) return r;
+        const rc = op(&r, a, c.s);
+        return c.keep(rc, r);
+    }
 
-    if (!isFloatDType(src.meta().dtype)) return mlx_array_set(res, out);
-    var is_fin = mlx_array_new();
-    defer _ = mlx_array_free(is_fin);
-    if (mlx_isfinite(&is_fin, max_r, s) != 0) return -1;
-    var not_fin = mlx_array_new();
-    defer _ = mlx_array_free(not_fin);
-    if (mlx_logical_not(&not_fin, is_fin, s) != 0) return -1;
-    var is_nan = mlx_array_new();
-    defer _ = mlx_array_free(is_nan);
-    if (mlx_isnan(&is_nan, max_r, s) != 0) return -1;
-    var not_nan = mlx_array_new();
-    defer _ = mlx_array_free(not_nan);
-    if (mlx_logical_not(&not_nan, is_nan, s) != 0) return -1;
-    var is_inf = mlx_array_new();
-    defer _ = mlx_array_free(is_inf);
-    if (mlx_logical_and(&is_inf, not_fin, not_nan, s) != 0) return -1;
-    return mlx_where(res, is_inf, max_r, out, s);
-}
+    fn binary(c: *Chain, comptime op: Binary, a: mlx_array, b: mlx_array) mlx_array {
+        var r: mlx_array = .{};
+        if (c.failed) return r;
+        const rc = op(&r, a, b, c.s);
+        return c.keep(rc, r);
+    }
+
+    /// `op` over `axes`; a null `op` only drops the (size-1) axes.
+    fn reduce(c: *Chain, comptime op: ?Reduce, a: mlx_array, axes: []const c_int, keepdims: bool) mlx_array {
+        var r: mlx_array = .{};
+        if (c.failed) return r;
+        const rc = if (op) |f| f(&r, a, axes.ptr, axes.len, keepdims, c.s) else mlx_squeeze_axes(&r, a, axes.ptr, axes.len, c.s);
+        return c.keep(rc, r);
+    }
+
+    fn astype(c: *Chain, a: mlx_array, dt: ext.DType) mlx_array {
+        var r: mlx_array = .{};
+        if (c.failed) return r;
+        const rc = mlx_astype(&r, a, fromQsDType(dt), c.s);
+        return c.keep(rc, r);
+    }
+
+    fn select(c: *Chain, cond: mlx_array, a: mlx_array, b: mlx_array) mlx_array {
+        var r: mlx_array = .{};
+        if (c.failed) return r;
+        const rc = mlx_where(&r, cond, a, b, c.s);
+        return c.keep(rc, r);
+    }
+
+    /// `array(v, dt)` for a float `dt`.
+    fn scalar(c: *Chain, v: f64, dt: ext.DType) mlx_array {
+        return c.keep(0, floatScalar(v, dt));
+    }
+
+    /// `isinf(a)` (mlx/ops.cpp:2108-2116).
+    fn isInf(c: *Chain, a: mlx_array) mlx_array {
+        if (c.failed) return .{};
+        const box = deviceBoxFromArr("isinf", a) orelse return c.keep(-1, .{});
+        const dt = box.meta().dtype;
+        if (!isFloatDType(dt)) {
+            var r: mlx_array = .{};
+            const rc = mlx_zeros(&r, box.shapePtr(), box.meta().ndim, .bool_, c.s);
+            return c.keep(rc, r);
+        }
+        const inf = std.math.inf(f64);
+        return c.binary(mlx_logical_or, c.binary(mlx_equal, a, c.scalar(inf, dt)), c.binary(mlx_equal, a, c.scalar(-inf, dt)));
+    }
+
+    fn finish(c: *const Chain, res: *mlx_array, out: mlx_array) c_int {
+        return if (c.failed) -1 else mlx_array_set(res, out);
+    }
+};
 
 pub fn mlx_logsumexp(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("logsumexp", a) orelse return -1;

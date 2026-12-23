@@ -3920,6 +3920,43 @@ static void f_logsumexp(const row *r) {
     RUN(mlx_logsumexp(&y,x,r->param!=0,s));
     release(x);
 }
+// logsumexp over the last axis (param below 20) or over axes {0, 1} (+ 20) of a rank-3 view with the
+// row's shape: one layout per branch of logsumexp.cpp's copy and output rules. + 10 emits strides.
+static void f_logsumexp_layout(const row *r) {
+    const int *d=r->dims;
+    note_input(r,r->dt);
+    bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
+    int l=r->param%10,b[3]={d[0],d[1],d[2]};
+    if(l==1) { b[0]=d[1]; b[1]=d[0]; }               // rows permuted, last axis still dense
+    if(l==2) b[0]=1;                                   // rows broadcast
+    if(l==3) { b[0]=d[2]; b[1]=d[1]; b[2]=d[0]; }      // last axis strided
+    if(l==5) b[2]=2*d[2];
+    if(l==6) b[2]=d[2]+1;
+    row q=*r;
+    memcpy(q.dims,b,sizeof b);
+    size_t n=(size_t)b[0]*(size_t)b[1]*(size_t)b[2];
+    float *vals=malloc(n*sizeof(float));
+    for(size_t i=0;i<n;i++) vals[i]=(float)(hashed_bits((int)i,r->seeds[0])%4001)/256.f-8.f;
+    mlx_array x=fl ? make_float_bits(r->dt,b,3,vals,n) : make_hashed_int(r->dt,b,3,r->seeds[0]);
+    free(vals);
+    mlx_array v=mlx_array_new();
+    const int one[3]={1,1,1};
+    switch(l) {
+        case 1: OK(mlx_transpose_axes(&v,x,(int[]){1,0,2},3,s)); break;
+        case 2: OK(mlx_broadcast_to(&v,x,d,3,s)); break;
+        case 3: OK(mlx_transpose(&v,x,s)); break;
+        case 4: OK(reverse_last(&v,x,d,3)); break;
+        case 5: OK(mlx_slice(&v,x,(int[]){0,0,0},3,b,3,(int[]){1,1,2},3,s)); break;
+        case 6: OK(mlx_slice(&v,x,(int[]){0,0,1},3,b,3,one,3,s)); break;
+        case 7: OK(mlx_slice(&v,x,(int[]){0,0,0},3,(int[]){d[0],d[1],1},3,one,3,s)); break; // one element per row
+        default: OK(mlx_array_set(&v,x));
+    }
+    int rc=r->param>=20 ? mlx_logsumexp_axes(&y,v,(int[]){0,1},2,true,s) : mlx_logsumexp_axis(&y,v,-1,true,s);
+    if(rc) refuse(r->id,"mlx_logsumexp");
+    else if(r->param%20>=10) emit_strides(r->id,y);
+    else emit(r->id,y);
+    release(v); release(x);
+}
 static void f_logsumexp_special(const row *r) {
     static const float vals[16]={
         -INFINITY,-INFINITY,-INFINITY,-INFINITY,
