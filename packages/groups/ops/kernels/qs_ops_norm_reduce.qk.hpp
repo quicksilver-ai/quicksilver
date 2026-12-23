@@ -968,6 +968,150 @@ inline bfloat16_t qs_store_reduce_mlx_order<bfloat16_t>(float v) {
 }
 
 template <typename InT, typename OutT>
+inline void qs_reduce_small_minmax_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 gid) {
+    const uint i = gid.x;
+    const uint o = gid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    if (p.op == 2u) {
+        float acc = -INFINITY;
+        float nan_chk = 0.0f;
+        for (uint r = 0; r < R; ++r) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmax(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = -INFINITY;
+            for (uint r = 0; r < R; ++r) {
+                acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(r) * step]));
+            }
+        }
+        dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(acc);
+    } else {
+        float acc = INFINITY;
+        float nan_chk = 0.0f;
+        for (uint r = 0; r < R; ++r) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmin(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = INFINITY;
+            for (uint r = 0; r < R; ++r) {
+                acc = qs_fmin_mlx_le(acc, float(src[base + size_t(r) * step]));
+            }
+        }
+        dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(acc);
+    }
+}
+
+template <typename InT, typename OutT>
+inline void qs_reduce_tree_minmax_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 tgid,
+    uint tid,
+    uint lane,
+    uint sgi,
+    threadgroup float* sg_buf) {
+    const uint i = tgid.x;
+    const uint o = tgid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    if (p.op == 2u) {
+        float a0 = -INFINITY, a1 = -INFINITY, a2 = -INFINITY, a3 = -INFINITY;
+        float nan_chk = 0.0f;
+        uint r = tid;
+        for (; r + 768u < R; r += 1024u) {
+            const float v0 = float(src[base + size_t(r) * step]);
+            const float v1 = float(src[base + size_t(r + 256u) * step]);
+            const float v2 = float(src[base + size_t(r + 512u) * step]);
+            const float v3 = float(src[base + size_t(r + 768u) * step]);
+            a0 = metal::fmax(a0, v0);
+            a1 = metal::fmax(a1, v1);
+            a2 = metal::fmax(a2, v2);
+            a3 = metal::fmax(a3, v3);
+            nan_chk = metal::fma(v0, 0.0f, nan_chk);
+            nan_chk = metal::fma(v1, 0.0f, nan_chk);
+            nan_chk = metal::fma(v2, 0.0f, nan_chk);
+            nan_chk = metal::fma(v3, 0.0f, nan_chk);
+        }
+        float acc = metal::fmax(metal::fmax(a0, a1), metal::fmax(a2, a3));
+        for (; r < R; r += 256u) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmax(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = -INFINITY;
+            for (uint rk = tid; rk < R; rk += 256u) {
+                acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(rk) * step]));
+            }
+        }
+        const float sg = qs_simd32_max_mlx_f32(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmax_mlx_ge(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(tot);
+        }
+    } else {
+        float a0 = INFINITY, a1 = INFINITY, a2 = INFINITY, a3 = INFINITY;
+        float nan_chk = 0.0f;
+        uint r = tid;
+        for (; r + 768u < R; r += 1024u) {
+            const float v0 = float(src[base + size_t(r) * step]);
+            const float v1 = float(src[base + size_t(r + 256u) * step]);
+            const float v2 = float(src[base + size_t(r + 512u) * step]);
+            const float v3 = float(src[base + size_t(r + 768u) * step]);
+            a0 = metal::fmin(a0, v0);
+            a1 = metal::fmin(a1, v1);
+            a2 = metal::fmin(a2, v2);
+            a3 = metal::fmin(a3, v3);
+            nan_chk = metal::fma(v0, 0.0f, nan_chk);
+            nan_chk = metal::fma(v1, 0.0f, nan_chk);
+            nan_chk = metal::fma(v2, 0.0f, nan_chk);
+            nan_chk = metal::fma(v3, 0.0f, nan_chk);
+        }
+        float acc = metal::fmin(metal::fmin(a0, a1), metal::fmin(a2, a3));
+        for (; r < R; r += 256u) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmin(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = INFINITY;
+            for (uint rk = tid; rk < R; rk += 256u) {
+                acc = qs_fmin_mlx_le(acc, float(src[base + size_t(rk) * step]));
+            }
+        }
+        const float sg = qs_simd32_min_mlx_f32(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmin_mlx_le(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(tot);
+        }
+    }
+}
+
+template <typename InT, typename OutT>
 inline void qs_reduce_small_float_impl(
     const device InT* src,
     device OutT* dst,
@@ -1204,6 +1348,15 @@ kernel void qs_reduce_axis_small_bf16(
     qs_reduce_small_float_impl(src, dst, p, gid);
 }
 
+// Dedicated 0-fptrunc bf16 small max/min reduction (canonical 0x7FC0 on NaN).
+kernel void qs_reduce_axis_small_minmax_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]) {
+    qs_reduce_small_minmax_impl(src, dst, p, gid);
+}
+
 kernel void qs_reduce_axis_small_bf16_to_f32(
     const device bfloat16_t* src [[buffer(0)]],
     device float* dst            [[buffer(1)]],
@@ -1260,6 +1413,19 @@ kernel void qs_reduce_axis_bf16(
     uint sgi                     [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sg_buf[8];
     qs_reduce_tree_float_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
+// Dedicated 0-fptrunc bf16 tree max/min reduction (canonical 0x7FC0 on NaN).
+kernel void qs_reduce_axis_minmax_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_reduce_tree_minmax_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
 }
 
 // Plan parameters computed by single owner `stockMlxReducePlan` in `src/ops.zig`
@@ -1948,503 +2114,6 @@ kernel void qs_reduce_axis_bool_col(
             }
         }
     }
-}
-
-// Fast simdgroup + multi-TG 2-pass ArgMax (tie-break: lowest index wins) driven by `stockMlxReducePlan`.
-struct QsArgmaxParams {
-    uint outer;
-    uint reduce_len;
-    uint inner;
-    uint outer_blocks;
-    uint chunk_len;
-    uint blocks;
-    uint extra;
-};
-
-template <typename V>
-inline void qs_argmax_combine(thread V& bv, thread uint& bi, V ov, uint oi) {
-    if (oi != 0xFFFFFFFFu) {
-        if (bi == 0xFFFFFFFFu || ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-}
-
-template <>
-inline void qs_argmax_combine<float>(thread float& bv, thread uint& bi, float ov, uint oi) {
-    if (oi != 0xFFFFFFFFu) {
-        if (bi == 0xFFFFFFFFu || qs_argmax_better_mlx(ov, oi, bv, bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-}
-
-inline void qs_argmax_fast_step_f32(float ov, uint oi, thread float& bv, thread uint& bi, thread uint& max_mag) {
-    max_mag = metal::max(max_mag, as_type<uint>(ov) & 0x7FFFFFFFu);
-    if (bi == 0xFFFFFFFFu || ov > bv) {
-        bv = ov;
-        bi = oi;
-    }
-}
-
-inline void qs_argmax_fast_step_bf16(ushort raw, uint oi, thread float& bv, thread uint& bi, thread ushort& max_mag) {
-    max_mag = metal::max(max_mag, ushort(raw & 0x7FFFu));
-    const float ov = float(as_type<bfloat16_t>(raw));
-    if (bi == 0xFFFFFFFFu || ov > bv) {
-        bv = ov;
-        bi = oi;
-    }
-}
-
-template <typename V>
-inline void qs_argmax_simd_reduce(thread V& bv, thread uint& bi, uint lane) {
-    for (ushort delta = 16u; delta > 0u; delta >>= 1) {
-        const V ov = simd_shuffle_down(bv, delta);
-        const uint oi = simd_shuffle_down(bi, delta);
-        if (lane + uint(delta) < 32u) {
-            qs_argmax_combine(bv, bi, ov, oi);
-        }
-    }
-}
-
-template <typename V>
-inline void qs_argmax_tg_reduce(
-    thread V& bv,
-    thread uint& bi,
-    V init_v,
-    uint lane,
-    uint sgi,
-    uint simds_per_tg,
-    threadgroup V* sh_v,
-    threadgroup uint* sh_i) {
-    qs_argmax_simd_reduce(bv, bi, lane);
-    if (simds_per_tg > 1u) {
-        if (lane == 0u) {
-            sh_v[sgi] = bv;
-            sh_i[sgi] = bi;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgi == 0u) {
-            bv = (lane < simds_per_tg) ? sh_v[lane] : init_v;
-            bi = (lane < simds_per_tg) ? sh_i[lane] : 0xFFFFFFFFu;
-            qs_argmax_simd_reduce(bv, bi, lane);
-        }
-    }
-}
-
-inline void qs_argmax_scan4_f32_fast(const device float* ptr, uint base_idx, thread float& bv, thread uint& bi, thread uint& max_mag) {
-    const float4 v = *(const device float4*)ptr;
-    qs_argmax_fast_step_f32(v.x, base_idx, bv, bi, max_mag);
-    qs_argmax_fast_step_f32(v.y, base_idx + 1u, bv, bi, max_mag);
-    qs_argmax_fast_step_f32(v.z, base_idx + 2u, bv, bi, max_mag);
-    qs_argmax_fast_step_f32(v.w, base_idx + 3u, bv, bi, max_mag);
-}
-
-inline void qs_argmax_scan4_bf16_fast(const device bfloat16_t* ptr, uint base_idx, thread float& bv, thread uint& bi, thread ushort& max_mag) {
-    const ushort4 v = *(const device ushort4*)ptr;
-    qs_argmax_fast_step_bf16(v.x, base_idx, bv, bi, max_mag);
-    qs_argmax_fast_step_bf16(v.y, base_idx + 1u, bv, bi, max_mag);
-    qs_argmax_fast_step_bf16(v.z, base_idx + 2u, bv, bi, max_mag);
-    qs_argmax_fast_step_bf16(v.w, base_idx + 3u, bv, bi, max_mag);
-}
-
-inline void qs_argmax_scan4_i32(const device int* ptr, uint base_idx, thread int& bv, thread uint& bi) {
-    const int4 v = *(const device int4*)ptr;
-    qs_argmax_combine(bv, bi, v.x, base_idx);
-    qs_argmax_combine(bv, bi, v.y, base_idx + 1u);
-    qs_argmax_combine(bv, bi, v.z, base_idx + 2u);
-    qs_argmax_combine(bv, bi, v.w, base_idx + 3u);
-}
-
-template <typename T, typename V>
-inline void qs_argmax_scan_chunk(
-    const device T* row,
-    uint start_idx,
-    uint blocks,
-    uint extra,
-    uint tid,
-    uint lsize_x,
-    thread V& bv,
-    thread uint& bi);
-
-template <>
-inline void qs_argmax_scan_chunk<float, float>(
-    const device float* row,
-    uint start_idx,
-    uint blocks,
-    uint extra,
-    uint tid,
-    uint lsize_x,
-    thread float& bv,
-    thread uint& bi) {
-    const uint stride = lsize_x * 4u;
-    uint idx = tid * 4u;
-    uint max_mag = 0u;
-    if ((size_t(row) & 15ul) == 0ul) {
-        for (uint b = 0u; b < blocks; ++b) {
-            qs_argmax_scan4_f32_fast(row + idx, start_idx + idx, bv, bi, max_mag);
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        if (tail_off + 4u <= extra) {
-            qs_argmax_scan4_f32_fast(row + idx, start_idx + idx, bv, bi, max_mag);
-        } else {
-            for (uint j = 0u; tail_off + j < extra; ++j) {
-                qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
-            }
-        }
-    } else {
-        for (uint b = 0u; b < blocks; ++b) {
-            for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
-            }
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
-        }
-    }
-    if (max_mag > 0x7F800000u) {
-        bv = -INFINITY;
-        bi = 0xFFFFFFFFu;
-        idx = tid * 4u;
-        for (uint b = 0u; b < blocks; ++b) {
-            for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_combine<float>(bv, bi, row[idx + j], start_idx + idx + j);
-            }
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_combine<float>(bv, bi, row[idx + j], start_idx + idx + j);
-        }
-    }
-}
-
-template <>
-inline void qs_argmax_scan_chunk<bfloat16_t, float>(
-    const device bfloat16_t* row,
-    uint start_idx,
-    uint blocks,
-    uint extra,
-    uint tid,
-    uint lsize_x,
-    thread float& bv,
-    thread uint& bi) {
-    const uint stride = lsize_x * 4u;
-    uint idx = tid * 4u;
-    ushort max_mag = 0u;
-    if ((size_t(row) & 7ul) == 0ul) {
-        for (uint b = 0u; b < blocks; ++b) {
-            qs_argmax_scan4_bf16_fast(row + idx, start_idx + idx, bv, bi, max_mag);
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        if (tail_off + 4u <= extra) {
-            qs_argmax_scan4_bf16_fast(row + idx, start_idx + idx, bv, bi, max_mag);
-        } else {
-            for (uint j = 0u; tail_off + j < extra; ++j) {
-                qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
-            }
-        }
-    } else {
-        for (uint b = 0u; b < blocks; ++b) {
-            for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
-            }
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
-        }
-    }
-    if (max_mag > 0x7F80u) {
-        bv = -INFINITY;
-        bi = 0xFFFFFFFFu;
-        idx = tid * 4u;
-        for (uint b = 0u; b < blocks; ++b) {
-            for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_combine<float>(bv, bi, float(row[idx + j]), start_idx + idx + j);
-            }
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_combine<float>(bv, bi, float(row[idx + j]), start_idx + idx + j);
-        }
-    }
-}
-
-template <>
-inline void qs_argmax_scan_chunk<int, int>(
-    const device int* row,
-    uint start_idx,
-    uint blocks,
-    uint extra,
-    uint tid,
-    uint lsize_x,
-    thread int& bv,
-    thread uint& bi) {
-    const uint stride = lsize_x * 4u;
-    uint idx = tid * 4u;
-    if ((size_t(row) & 15ul) == 0ul) {
-        for (uint b = 0u; b < blocks; ++b) {
-            qs_argmax_scan4_i32(row + idx, start_idx + idx, bv, bi);
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        if (tail_off + 4u <= extra) {
-            qs_argmax_scan4_i32(row + idx, start_idx + idx, bv, bi);
-        } else {
-            for (uint j = 0u; tail_off + j < extra; ++j) {
-                qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
-            }
-        }
-    } else {
-        for (uint b = 0u; b < blocks; ++b) {
-            for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
-            }
-            idx += stride;
-        }
-        const uint tail_off = tid * 4u;
-        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
-        }
-    }
-}
-
-template <typename T, typename V>
-inline void qs_argmax_1p_impl(
-    const device T* src,
-    device uint* dst,
-    constant QsArgmaxParams& p,
-    V init_v,
-    uint2 tgid,
-    uint tid,
-    uint2 lsize,
-    uint lane,
-    uint sgi,
-    uint simds_per_tg,
-    threadgroup V* sh_v,
-    threadgroup uint* sh_i) {
-    const uint inn = tgid.x;
-    const uint o = tgid.y;
-    if (inn >= p.inner || o >= p.outer) return;
-    V bv = init_v;
-    uint bi = 0xFFFFFFFFu;
-    if (p.inner == 1u) {
-        const device T* row = src + size_t(o) * size_t(p.reduce_len);
-        qs_argmax_scan_chunk<T, V>(row, 0u, p.blocks, p.extra, tid, lsize.x, bv, bi);
-    } else {
-        const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(inn);
-        const size_t step = size_t(p.inner);
-        for (uint k = tid; k < p.reduce_len; k += lsize.x) {
-            qs_argmax_combine(bv, bi, V(src[base + size_t(k) * step]), k);
-        }
-    }
-    qs_argmax_tg_reduce(bv, bi, init_v, lane, sgi, simds_per_tg, sh_v, sh_i);
-    if (tid == 0u) {
-        dst[size_t(o) * size_t(p.inner) + size_t(inn)] = (bi == 0xFFFFFFFFu) ? 0u : bi;
-    }
-}
-
-template <typename T, typename V>
-inline void qs_argmax_p1_impl(
-    const device T* src,
-    device uint* scratch,
-    constant QsArgmaxParams& p,
-    V init_v,
-    uint3 tgid,
-    uint tid,
-    uint3 lsize,
-    uint lane,
-    uint sgi,
-    uint simds_per_tg,
-    threadgroup V* sh_v,
-    threadgroup uint* sh_i) {
-    const uint o = tgid.y;
-    const uint b = tgid.z;
-    if (o >= p.outer || b >= p.outer_blocks) return;
-    const size_t R = size_t(p.reduce_len);
-    const size_t row_size = size_t(p.chunk_len);
-    const size_t start_idx = size_t(b) * row_size;
-    uint c_blocks = p.blocks;
-    uint c_extra = p.extra;
-    if (start_idx + row_size > R) {
-        const uint actual_row = (start_idx < R) ? uint(R - start_idx) : 0u;
-        const uint stride = lsize.x * 4u;
-        c_blocks = actual_row / stride;
-        c_extra = actual_row - c_blocks * stride;
-    }
-    V bv = init_v;
-    uint bi = 0xFFFFFFFFu;
-    if (start_idx < R) {
-        const device T* row = src + size_t(o) * R + start_idx;
-        qs_argmax_scan_chunk<T, V>(row, uint(start_idx), c_blocks, c_extra, tid, lsize.x, bv, bi);
-    }
-    qs_argmax_tg_reduce(bv, bi, init_v, lane, sgi, simds_per_tg, sh_v, sh_i);
-    if (tid == 0u) {
-        const size_t total_slots = size_t(p.outer) * size_t(p.outer_blocks);
-        const size_t slot = size_t(o) * size_t(p.outer_blocks) + size_t(b);
-        scratch[slot] = as_type<uint>(bv);
-        scratch[total_slots + slot] = bi;
-    }
-}
-
-template <typename V>
-inline void qs_argmax_p2_impl(
-    const device uint* scratch,
-    device uint* dst,
-    constant QsArgmaxParams& p,
-    V init_v,
-    uint2 tgid,
-    uint tid,
-    uint2 lsize,
-    uint lane,
-    uint sgi,
-    uint simds_per_tg,
-    threadgroup V* sh_v,
-    threadgroup uint* sh_i) {
-    const uint o = tgid.y;
-    if (o >= p.outer) return;
-    const size_t total_slots = size_t(p.outer) * size_t(p.outer_blocks);
-    const size_t row_off = size_t(o) * size_t(p.outer_blocks);
-    V bv = init_v;
-    uint bi = 0xFFFFFFFFu;
-    for (uint k = tid; k < p.outer_blocks; k += lsize.x) {
-        const V ov = as_type<V>(scratch[row_off + size_t(k)]);
-        const uint oi = scratch[total_slots + row_off + size_t(k)];
-        qs_argmax_combine(bv, bi, ov, oi);
-    }
-    qs_argmax_tg_reduce(bv, bi, init_v, lane, sgi, simds_per_tg, sh_v, sh_i);
-    if (tid == 0u) {
-        dst[o] = (bi == 0xFFFFFFFFu) ? 0u : bi;
-    }
-}
-
-kernel void qs_argmax_axis_1p_f32(
-    const device float* src      [[buffer(0)]],
-    device uint* dst             [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint2 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup float sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_1p_impl<float, float>(src, dst, p, -INFINITY, tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
-}
-
-kernel void qs_argmax_axis_1p_bf16(
-    const device bfloat16_t* src [[buffer(0)]],
-    device uint* dst             [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint2 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup float sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_1p_impl<bfloat16_t, float>(src, dst, p, -INFINITY, tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
-}
-
-kernel void qs_argmax_axis_1p_i32(
-    const device int* src        [[buffer(0)]],
-    device uint* dst             [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint2 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup int sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_1p_impl<int, int>(src, dst, p, metal::numeric_limits<int>::min(), tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
-}
-
-kernel void qs_argmax_axis_p1_f32(
-    const device float* src      [[buffer(0)]],
-    device uint* scratch         [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint3 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint3 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup float sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_p1_impl<float, float>(src, scratch, p, -INFINITY, tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
-}
-
-kernel void qs_argmax_axis_p1_bf16(
-    const device bfloat16_t* src [[buffer(0)]],
-    device uint* scratch         [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint3 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint3 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup float sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_p1_impl<bfloat16_t, float>(src, scratch, p, -INFINITY, tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
-}
-
-kernel void qs_argmax_axis_p1_i32(
-    const device int* src        [[buffer(0)]],
-    device uint* scratch         [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint3 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint3 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup int sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_p1_impl<int, int>(src, scratch, p, metal::numeric_limits<int>::min(), tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
-}
-
-kernel void qs_argmax_axis_p2_f32(
-    const device uint* scratch   [[buffer(0)]],
-    device uint* dst             [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint2 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup float sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_p2_impl<float>(scratch, dst, p, -INFINITY, tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
-}
-
-kernel void qs_argmax_axis_p2_i32(
-    const device uint* scratch   [[buffer(0)]],
-    device uint* dst             [[buffer(1)]],
-    constant QsArgmaxParams& p   [[buffer(2)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint2 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
-    threadgroup int sh_v[32];
-    threadgroup uint sh_i[32];
-    qs_argmax_p2_impl<int>(scratch, dst, p, metal::numeric_limits<int>::min(), tgid, tid, lsize, lane, sgi, simds_per_tg, sh_v, sh_i);
 }
 
 kernel void qs_reduce_axis_bf16_to_f32(

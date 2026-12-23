@@ -185,6 +185,51 @@ static void f_layer_norm_affine(const row *r) {
     RUN(mlx_fast_layer_norm(&y,x,w,b,1e-5f,s));
     release(x); release(w); release(b);
 }
+// Extended LayerNorm coverage (Stock MLX layer_norm.metal):
+// param 0 = weight-only, 1 = bias-only, 2 = bias-only mixed dtype (f32 bias, verifies fast.cpp:337),
+// 3 = strided 1D w+b (offset 1, step 2), 4 = transposed non-contiguous 2D x, 5 = mixed affine (f32 w).
+static float rms_sensitive_value(size_t i, int seed);
+static void f_layer_norm_ext(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    int tdims[2]={cols,rows};
+    mlx_array x=none,w=none,b=none;
+    if(r->param==4) {
+        mlx_array x_raw=make_with(r->dt,tdims,2,r->seeds[0],rms_sensitive_value);
+        x=mlx_array_new();
+        OK(mlx_transpose(&x,x_raw,s));
+        release(x_raw);
+    } else {
+        x=make_with(r->dt,r->dims,2,r->seeds[0],rms_sensitive_value);
+    }
+    if(r->param==0) {
+        w=make_with(r->dt,&cols,1,r->seeds[1],rms_sensitive_value);
+    } else if(r->param==1) {
+        b=make_with(r->dt,&cols,1,r->seeds[2],rms_sensitive_value);
+    } else if(r->param==2) {
+        b=make_with(MLX_FLOAT32,&cols,1,r->seeds[2],rms_sensitive_value);
+    } else if(r->param==3) {
+        int n2=2*cols+1;
+        mlx_array w_raw=make_with(r->dt,&n2,1,r->seeds[1],rms_sensitive_value);
+        mlx_array b_raw=make_with(r->dt,&n2,1,r->seeds[2],rms_sensitive_value);
+        w=mlx_array_new(); b=mlx_array_new();
+        OK(mlx_slice(&w,w_raw,(int[]){1},1,(int[]){n2},1,(int[]){2},1,s));
+        OK(mlx_slice(&b,b_raw,(int[]){1},1,(int[]){n2},1,(int[]){2},1,s));
+        release(w_raw); release(b_raw);
+    } else if(r->param==4) {
+        w=make_with(r->dt,&cols,1,r->seeds[1],rms_sensitive_value);
+        b=make_with(r->dt,&cols,1,r->seeds[2],rms_sensitive_value);
+    } else if(r->param==5) {
+        w=make_with(MLX_FLOAT32,&cols,1,r->seeds[1],rms_sensitive_value);
+        b=make_with(r->dt,&cols,1,r->seeds[2],rms_sensitive_value);
+    } else {
+        exit(3);
+    }
+    RUN(mlx_fast_layer_norm(&y,x,w,b,1e-5f,s));
+    release(x);
+    if(r->param!=1 && r->param!=2) release(w);
+    if(r->param!=0) release(b);
+}
 X_FORM(f_topk,mlx_topk(&y,x,1,s))
 X_FORM(f_topk_axis,mlx_topk_axis(&y,x,1,1,s))
 X_FORM(f_view,mlx_view(&y,x,MLX_FLOAT32,s))
@@ -1069,6 +1114,80 @@ static void f_order_cummax(const row *r) {
     RUN(mlx_cummax_axis(&y,x,1,rev,incl,s));
     release(x);
 }
+// #1328 bf16 edge inputs: +0, -0, +min_subnormal, -min_subnormal, +max_subnormal,
+// +0.5, -0.5, +1.5, -1.5, +100.0, -100.0, +inf, -inf, +qNaN, -qNaN, +payload qNaN (0x7fc5).
+static const uint16_t bf16_edge16[16]={
+    0x0000u,0x8000u,0x0001u,0x8001u,0x007fu,0x3f00u,0xbf00u,0x3fc0u,
+    0xbfc0u,0x42c8u,0xc2c8u,0x7f80u,0xff80u,0x7fc0u,0xffc0u,0x7fc5u};
+static float bf16_edge_f32(uint16_t bits) {
+    uint32_t u=(uint32_t)bits<<16;
+    float f;
+    memcpy(&f,&u,4);
+    return f;
+}
+static void f_bf16_edge_fill(const row *r) {
+    static const uint16_t vals[4]={0x3fc0u,0x8000u,0x0000u,0x7fc0u};
+    note_input(r,r->dt);
+    mlx_array v=mlx_array_new_float(bf16_edge_f32(vals[r->param]));
+    RUN(mlx_full(&y,r->dims,r->rank,v,r->dt,s));
+    release(v);
+}
+static void f_bf16_edge_cast_i32(const row *r) {
+    static const int32_t vals[20]={
+        0,-1,1,255,256,257,258,259,-257,-258,65535,65536,
+        16777215,16777216,2147483647,(-2147483647-1),1073741823,-1073741823,
+        1077936129,-1077936129};
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    int32_t *buf=malloc((size_t)n*sizeof(int32_t));
+    for(int i=0;i<n;i++) buf[i]=vals[i%20];
+    mlx_array x=mlx_array_new_data(buf,r->dims,1,MLX_INT32);
+    free(buf);
+    RUN(mlx_astype(&y,x,MLX_BFLOAT16,s));
+    release(x);
+}
+static void f_bf16_edge_binary(const row *r) {
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    uint16_t *ab=malloc((size_t)n*sizeof(uint16_t)),*bb=malloc((size_t)n*sizeof(uint16_t));
+    for(int i=0;i<n;i++){
+        if(n<16){ ab[i]=bf16_edge16[(i*3+1)%16]; bb[i]=bf16_edge16[(i*5+2)%16]; }
+        else { ab[i]=bf16_edge16[(i/16)%16]; bb[i]=bf16_edge16[i%16]; }
+    }
+    mlx_array a=mlx_array_new_data(ab,r->dims,1,MLX_BFLOAT16);
+    mlx_array b=mlx_array_new_data(bb,r->dims,1,MLX_BFLOAT16);
+    free(ab); free(bb);
+    if(r->param==0) RUN(mlx_add(&y,a,b,s));
+    else RUN(mlx_multiply(&y,a,b,s));
+    release(a); release(b);
+}
+static void f_bf16_edge_reduce(const row *r) {
+    note_input(r,r->dt);
+    size_t outer=(size_t)r->dims[0],R=(size_t)r->dims[1];
+    uint16_t *buf=malloc(outer*R*sizeof(uint16_t));
+    for(size_t o=0;o<outer;o++){
+        for(size_t k=0;k<R;k++){
+            size_t slot=o%8;
+            uint16_t v;
+            switch(slot){
+                case 0: v=bf16_edge16[(k%6)+5]; break; // ordinary finite (+0.5..-100)
+                case 1: v=(k&1)?0x0001u:0x007fu; break; // positive subnormals
+                case 2: v=(k&1)?0x8001u:0x0001u; break; // signed subnormals
+                case 3: v=0x8000u; break; // all -0.0
+                case 4: v=(k==R/2)?0x0000u:0x8000u; break; // -0.0 + +0.0
+                case 5: v=(k==R/3)?0x7fc5u:0x3fc0u; break; // +payload qNaN 0x7fc5
+                case 6: v=(k==R/2)?0xffc0u:0xbfc0u; break; // -qNaN 0xffc0
+                default: v=(k==0)?0xff80u:((k==R-1)?0x7f80u:bf16_edge16[(k%4)+5]); break; // +-inf + finite
+            }
+            buf[o*R+k]=v;
+        }
+    }
+    mlx_array x=mlx_array_new_data(buf,r->dims,2,MLX_BFLOAT16);
+    free(buf);
+    if(r->param==2) RUN(mlx_max_axis(&y,x,1,false,s));
+    else RUN(mlx_min_axis(&y,x,1,false,s));
+    release(x);
+}
 static mlx_array make_order_argmax_in(const row *r) {
     note_input(r,r->dt);
     int rows=r->dims[0],cols=r->dims[1];
@@ -1137,6 +1256,66 @@ static mlx_array make_order_argmax_in(const row *r) {
 static void f_order_argmax(const row *r) {
     mlx_array x=make_order_argmax_in(r);
     RUN(mlx_argmax_axis(&y,x,1,false,s));
+    release(x);
+}
+static void ignore_error(const char *msg,void *data);
+// Argmax coverage across all 12 dtypes, high-precision 64-bit integers (>2^53), strided transpose,
+// keepdims, 1D -> 0D scalar output, and empty-array refusal.
+// param: 0=last axis, 1=axis 0, 2=axis 1 keepdims, 3=transposed view axis 0,
+//        4=i64/u64 high-bit precision (>2^53), 5=empty refusal.
+static void f_argmax_stock(const row *r) {
+    int p=r->param;
+    if(p==4) {
+        note_input(r,r->dt);
+        if(r->dt==MLX_INT64) {
+            int64_t vals[8]={
+                ((int64_t)1<<53)+1, ((int64_t)1<<53)+4, ((int64_t)1<<53)+2, ((int64_t)1<<53)+4,
+                -((int64_t)1<<53)-5, ((int64_t)1<<53)+1, -1, ((int64_t)1<<53)+1
+            };
+            mlx_array x=mlx_array_new_data(vals,r->dims,r->rank,MLX_INT64);
+            RUN(mlx_argmax_axis(&y,x,1,false,s));
+            release(x);
+        } else {
+            uint64_t vals[8]={
+                ((uint64_t)1<<53)+1, ((uint64_t)1<<53)+2, ((uint64_t)1<<53)+5, ((uint64_t)1<<53)+5,
+                ((uint64_t)1<<62)+1, ((uint64_t)1<<62)+3, ((uint64_t)1<<62)+2, ((uint64_t)1<<62)+3
+            };
+            mlx_array x=mlx_array_new_data(vals,r->dims,r->rank,MLX_UINT64);
+            RUN(mlx_argmax_axis(&y,x,1,false,s));
+            release(x);
+        }
+        return;
+    }
+    if(p==5) {
+        note_input(r,r->dt);
+        int32_t dummy=0;
+        int dims0[2]={2,0}, dims1[2]={0,4};
+        mlx_array x0=mlx_array_new_data(&dummy,dims0,2,r->dt),out0=mlx_array_new();
+        mlx_array x1=mlx_array_new_data(&dummy,dims1,2,r->dt),out1=mlx_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int32_t rc[2]={
+            mlx_argmax_axis(&out0,x0,1,false,s)!=0?1:0,
+            mlx_argmax_axis(&out1,x1,1,false,s)!=0?1:0,
+        };
+        mlx_set_error_handler(NULL,NULL,NULL);
+        release(out0); release(x0); release(out1); release(x1);
+        mlx_array y=mlx_array_new_data(rc,(int[]){2},1,MLX_INT32);
+        emit(r->id,y); release(y);
+        return;
+    }
+    mlx_array x=in(r,0);
+    if(p==3) {
+        mlx_array xt=mlx_array_new();
+        if(mlx_transpose(&xt,x,s)!=0){fprintf(stderr,"%s: transpose failed\n",r->id);exit(2);}
+        RUN(mlx_argmax_axis(&y,xt,0,false,s));
+        release(xt);
+    } else if(p==2) {
+        RUN(mlx_argmax_axis(&y,x,1,true,s));
+    } else if(p==1) {
+        RUN(mlx_argmax_axis(&y,x,0,false,s));
+    } else {
+        RUN(mlx_argmax_axis(&y,x,-1,false,s));
+    }
     release(x);
 }
 static mlx_array make_order_sort_in(const row *r) {
@@ -1778,6 +1957,41 @@ static void rms_mlx(const row *r,bool weighted,mlx_dtype wdt) {
 static void f_rms_norm_mlx_w(const row *r) { rms_mlx(r,true,r->dt); }
 static void f_rms_norm_mlx_nw(const row *r) { rms_mlx(r,false,r->dt); }
 static void f_rms_norm_w32(const row *r) { rms_mlx(r,true,MLX_FLOAT32); }
+// Extended RMSNorm coverage (Stock MLX rms_norm.metal):
+// param 0 = strided 1D w (offset 1, step 2), 1 = transposed non-contiguous 2D x,
+// 2 = broadcast 1D w (w_stride=0).
+static void f_rms_norm_ext(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    int tdims[2]={cols,rows};
+    mlx_array x=none,w=none;
+    if(r->param==1) {
+        mlx_array x_raw=make_with(r->dt,tdims,2,r->seeds[0],rms_sensitive_value);
+        x=mlx_array_new();
+        OK(mlx_transpose(&x,x_raw,s));
+        release(x_raw);
+        w=make_with(r->dt,&cols,1,r->seeds[1],rms_sensitive_value);
+    } else {
+        x=make_with(r->dt,r->dims,2,r->seeds[0],rms_sensitive_value);
+        if(r->param==0) {
+            int n2=2*cols+1;
+            mlx_array w_raw=make_with(r->dt,&n2,1,r->seeds[1],rms_sensitive_value);
+            w=mlx_array_new();
+            OK(mlx_slice(&w,w_raw,(int[]){1},1,(int[]){n2},1,(int[]){2},1,s));
+            release(w_raw);
+        } else if(r->param==2) {
+            int one=1;
+            mlx_array w_raw=make_with(r->dt,&one,1,r->seeds[1],rms_sensitive_value);
+            w=mlx_array_new();
+            OK(mlx_broadcast_to(&w,w_raw,&cols,1,s));
+            release(w_raw);
+        } else {
+            exit(3);
+        }
+    }
+    RUN(mlx_fast_rms_norm(&y,x,w,1e-5f,s));
+    release(x); release(w);
+}
 static const mlx_optional_float rope_base={10000,true};
 X_FORM(f_rope,mlx_fast_rope(&y,x,r->dims[3],false,rope_base,1,13,none,s))
 // param: the position offset.

@@ -855,65 +855,6 @@ kernel void qs_gated_delta(device const float* q [[buffer(0)]], device const flo
     }
 }
 
-// MLX math order. Keep the two simd reductions separate and zero inactive lanes.
-inline float qs_ln_sum(float v, threadgroup float* partial, uint lane, uint group, uint threads) {
-    float local = simd_sum(v);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) partial[group] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return simd_sum(lane < threads / 32 ? partial[lane] : 0.f);
-}
-
-template<typename T>
-inline void qs_ln_row(device const T* x, device const T* w, device const T* b, device T* out,
-    constant uint* p, threadgroup float* sums, uint row, uint tid, uint threads, uint lane, uint group) {
-    const uint width = p[0];
-    const uint reads = width <= 6656u ? 8u : 4u;
-    const uint stride = threads * reads;
-    const size_t base = size_t(row) * width;
-    float sum = 0.f;
-    for (uint r = 0; r < width; r += stride) {
-        for (uint i = 0; i < reads; ++i) {
-            uint j = r + tid * reads + i;
-            if (j < width) sum += float(x[base + j]);
-            else if (reads == 8) sum += 0.f;
-        }
-    }
-    float mean = qs_ln_sum(sum, sums, lane, group, threads) / float(width);
-    float ss = 0.f;
-    for (uint r = 0; r < width; r += stride) {
-        for (uint i = 0; i < reads; ++i) {
-            uint j = r + tid * reads + i;
-            if (j >= width && reads == 4) continue;
-            float d = (j < width ? float(x[base + j]) : mean) - mean;
-            ss += d * d;
-        }
-    }
-    float inv = metal::precise::rsqrt(qs_ln_sum(ss, sums, lane, group, threads) / float(width) + as_type<float>(p[1]));
-    for (uint r = 0; r < width; r += stride) {
-        for (uint i = 0; i < reads; ++i) {
-            uint j = r + tid * reads + i;
-            if (j >= width) continue;
-            T scale = p[2] ? w[j] : T(1);
-            T bias = p[3] ? b[j] : T(0);
-            out[base+j] = scale * T((float(x[base+j]) - mean) * inv) + bias;
-        }
-    }
-}
-#define QS_LN(NAME, T) \
-kernel void NAME(device const T* x [[buffer(0)]], device const T* w [[buffer(1)]], \
-    device const T* b [[buffer(2)]], device T* y [[buffer(3)]], constant uint* p [[buffer(4)]], \
-    uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]], \
-    uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
-    uint group [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup float sums[32]; \
-    qs_ln_row(x,w,b,y,p,sums,row,tid,threads,lane,group); \
-}
-QS_LN(qs_ln_f32, float)
-QS_LN(qs_ln_f16, half)
-QS_LN(qs_ln_bf16, bfloat16_t)
-#undef QS_LN
-
 // One output per lane. K is traversed in increasing order in all three paths.
 kernel void qs_interval_mm(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]],
     device const uint* ranges [[buffer(2)]], device float* y [[buffer(3)]],
