@@ -66,6 +66,22 @@ pub const mlx_map_string_to_string_iterator = extern struct { ctx: ?*anyopaque =
 pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_fast_metal_kernel_config = extern struct { ctx: ?*anyopaque = null };
 
+pub const mlx_fast_cuda_kernel = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_fast_cuda_kernel_config = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_io_reader = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_io_writer = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_io_vtable = extern struct {
+    is_open: *const fn (?*anyopaque) callconv(.c) bool,
+    good: *const fn (?*anyopaque) callconv(.c) bool,
+    tell: *const fn (?*anyopaque) callconv(.c) usize,
+    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) c_int,
+    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) usize,
+    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) usize,
+    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) usize,
+    label: *const fn (?*anyopaque) callconv(.c) [*:0]const u8,
+    free: *const fn (?*anyopaque) callconv(.c) void,
+};
+
 pub const mlx_error_handler_func = ?*const fn ([*:0]const u8, ?*anyopaque) callconv(.c) void;
 
 pub const mlx_device_type = enum(c_int) {
@@ -6254,6 +6270,15 @@ pub fn mlx_device_info_get(info: *mlx_device_info, dev: mlx_device) callconv(.c)
     return 0;
 }
 
+/// An integer sysctl of 4 or 8 bytes, or null.
+fn sysctlSize(name: [*:0]const u8) ?usize {
+    if (comptime !builtin.os.tag.isDarwin()) return null;
+    var v: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    if (std.c.sysctlbyname(name, &v, &len, null, 0) != 0) return null;
+    return std.math.cast(usize, v);
+}
+
 pub fn mlx_device_info_get_string(res: *[*:0]const u8, info: mlx_device_info, key: [*:0]const u8) callconv(.c) c_int {
     const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return -1));
     const k = std.mem.span(key);
@@ -6275,8 +6300,18 @@ pub fn mlx_device_info_get_size(res: *usize, info: mlx_device_info, key: [*:0]co
         res.* = b.max_buffer_length;
         return 0;
     }
-    if (std.mem.eql(u8, k, "max_recommended_working_set_size") or std.mem.eql(u8, k, "memory_size") or std.mem.eql(u8, k, "total_memory")) {
+    if (std.mem.eql(u8, k, "max_recommended_working_set_size") or std.mem.eql(u8, k, "total_memory")) {
         res.* = b.max_recommended_working_set_size;
+        return 0;
+    }
+    if (std.mem.eql(u8, k, "memory_size")) {
+        res.* = sysctlSize("hw.memsize") orelse 0;
+        return 0;
+    }
+    if (std.mem.eql(u8, k, "resource_limit")) {
+        // Stock's fallback when the system does not report a limit.
+        const n = sysctlSize("iogpu.rsrc_limit") orelse 0;
+        res.* = if (n == 0) 499000 else n;
         return 0;
     }
     if (std.mem.eql(u8, k, "max_threadgroup_memory_length")) {
@@ -6284,6 +6319,17 @@ pub fn mlx_device_info_get_size(res: *usize, info: mlx_device_info, key: [*:0]co
         return 0;
     }
     return -1;
+}
+
+/// Stock's keys (`mlx/backend/metal/device_info.cpp:44-51`).
+pub fn mlx_device_info_get_keys(keys: *mlx_vector_string, info: mlx_device_info) callconv(.c) c_int {
+    if (info.ctx == null) return failErr("expected a non-empty mlx_device_info");
+    const names = [_]?[*:0]const u8{ "architecture", "device_name", "max_buffer_length", "max_recommended_working_set_size", "memory_size", "resource_limit" };
+    const fresh = mlx_vector_string_new_data(&names, names.len);
+    if (fresh.ctx == null) return failErr("mlx_device_info_get_keys: out of memory");
+    if (keys.ctx != null) _ = mlx_vector_string_free(keys.*);
+    keys.* = fresh;
+    return 0;
 }
 
 pub fn mlx_default_gpu_stream_new() callconv(.c) mlx_stream {
@@ -6348,6 +6394,85 @@ pub fn mlx_stream_from_thread_local(res: *mlx_stream, tls: mlx_stream_thread_loc
     if (tls.ctx == null) return failErr("[stream_from_thread_local] the thread-local stream handle is empty");
     res.* = .{ .ctx = tls.ctx };
     return 0;
+}
+
+/// Quicksilver has one stream per device, so this is that stream too.
+pub fn mlx_stream_new_thread_unsafe(dev: mlx_device) callconv(.c) mlx_stream {
+    return mlx_stream_new_device(dev);
+}
+
+pub fn mlx_synchronize_thread_local(tls: mlx_stream_thread_local) callconv(.c) c_int {
+    if (tls.ctx == null) return failErr("expected a non-empty mlx_stream_thread_local");
+    return mlx_synchronize(.{ .ctx = tls.ctx });
+}
+
+/// The GPU stream is 0 and the CPU stream 1, the order stock creates them in a GPU program.
+pub fn mlx_stream_get_index(index: *c_int, stream: mlx_stream) callconv(.c) c_int {
+    if (stream.ctx == null) return failErr("expected a non-empty mlx_stream");
+    index.* = if (streamOnGpuDevice(stream)) 0 else 1;
+    return 0;
+}
+
+pub fn mlx_device_tostring(str: *mlx_string, dev: mlx_device) callconv(.c) c_int {
+    if (dev.ctx == null) return failErr("expected a non-empty mlx_device");
+    return setString(str, if (dev.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_device_token))) "Device(cpu, 0)" else "Device(gpu, 0)");
+}
+
+pub fn mlx_stream_tostring(str: *mlx_string, stream: mlx_stream) callconv(.c) c_int {
+    if (stream.ctx == null) return failErr("expected a non-empty mlx_stream");
+    return setString(str, if (streamOnGpuDevice(stream)) "Stream(Device(gpu, 0), 0)" else "Stream(Device(cpu, 0), 1)");
+}
+
+/// There is no CUDA device: stock's no_cuda build (`mlx/backend/cuda/no_cuda.cpp`).
+pub fn mlx_cuda_is_available(res: *bool) callconv(.c) c_int {
+    res.* = false;
+    return 0;
+}
+pub fn mlx_cuda_get_arch_list(res: *mlx_vector_string) callconv(.c) c_int {
+    const fresh = mlx_vector_string_new();
+    if (fresh.ctx == null) return failErr("mlx_cuda_get_arch_list: out of memory");
+    if (res.ctx != null) _ = mlx_vector_string_free(res.*);
+    res.* = fresh;
+    return 0;
+}
+pub fn mlx_fast_cuda_kernel_new(_: [*:0]const u8, _: mlx_vector_string, _: mlx_vector_string, _: [*:0]const u8, _: [*:0]const u8, _: bool, _: c_int) callconv(.c) mlx_fast_cuda_kernel {
+    recordError("[cuda_kernel] No CUDA back-end.");
+    return .{};
+}
+pub fn mlx_fast_cuda_kernel_free(_: mlx_fast_cuda_kernel) callconv(.c) void {}
+pub fn mlx_fast_cuda_kernel_apply(_: *mlx_vector_array, _: mlx_fast_cuda_kernel, _: mlx_vector_array, _: mlx_fast_cuda_kernel_config, _: mlx_stream) callconv(.c) c_int {
+    return failErr("expected a non-empty mlx_fast_cuda_kernel");
+}
+// The config object is the same record as Metal's; only the kernel that would read it is missing.
+pub fn mlx_fast_cuda_kernel_config_new() callconv(.c) mlx_fast_cuda_kernel_config {
+    return .{ .ctx = mlx_fast_metal_kernel_config_new().ctx };
+}
+pub fn mlx_fast_cuda_kernel_config_free(c: mlx_fast_cuda_kernel_config) callconv(.c) void {
+    _ = mlx_fast_metal_kernel_config_free(.{ .ctx = c.ctx });
+}
+pub fn mlx_fast_cuda_kernel_config_set_grid(c: mlx_fast_cuda_kernel_config, x: c_int, y: c_int, z: c_int) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_set_grid(.{ .ctx = c.ctx }, x, y, z);
+}
+pub fn mlx_fast_cuda_kernel_config_set_thread_group(c: mlx_fast_cuda_kernel_config, x: c_int, y: c_int, z: c_int) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_set_thread_group(.{ .ctx = c.ctx }, x, y, z);
+}
+pub fn mlx_fast_cuda_kernel_config_set_init_value(c: mlx_fast_cuda_kernel_config, val: f32) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_set_init_value(.{ .ctx = c.ctx }, val);
+}
+pub fn mlx_fast_cuda_kernel_config_set_verbose(c: mlx_fast_cuda_kernel_config, verbose: bool) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_set_verbose(.{ .ctx = c.ctx }, verbose);
+}
+pub fn mlx_fast_cuda_kernel_config_add_output_arg(c: mlx_fast_cuda_kernel_config, shape: [*]const c_int, size: usize, dtype: mlx_dtype) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_add_output_arg(.{ .ctx = c.ctx }, shape, size, dtype);
+}
+pub fn mlx_fast_cuda_kernel_config_add_template_arg_int(c: mlx_fast_cuda_kernel_config, name: [*:0]const u8, val: c_int) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_add_template_arg_int(.{ .ctx = c.ctx }, name, val);
+}
+pub fn mlx_fast_cuda_kernel_config_add_template_arg_bool(c: mlx_fast_cuda_kernel_config, name: [*:0]const u8, val: bool) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_add_template_arg_bool(.{ .ctx = c.ctx }, name, val);
+}
+pub fn mlx_fast_cuda_kernel_config_add_template_arg_dtype(c: mlx_fast_cuda_kernel_config, name: [*:0]const u8, dt: mlx_dtype) callconv(.c) c_int {
+    return mlx_fast_metal_kernel_config_add_template_arg_dtype(.{ .ctx = c.ctx }, name, dt);
 }
 
 pub fn noGpuBackend() bool {
@@ -6579,6 +6704,29 @@ pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
     defer lease.release();
     res.* = lease.rt.memory_limit.swap(limit, .acq_rel);
     lease.rt.pool.trimForMemoryLimit(limit);
+    return 0;
+}
+
+pub fn mlx_get_memory_limit(res: *usize) callconv(.c) c_int {
+    const lease = RuntimeOwner.acquireOrInit() catch return failErr("mlx_get_memory_limit: no GPU runtime");
+    defer lease.release();
+    res.* = lease.rt.memory_limit.load(.acquire);
+    return 0;
+}
+
+/// Bytes of the distinct buffers behind `arrays`: arrays that share a buffer count once.
+pub fn mlx_get_array_buffer_size(res: *usize, arrays: mlx_vector_array) callconv(.c) c_int {
+    const v: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return failErr("expected a non-empty mlx_vector_array")));
+    var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer seen.deinit(std.heap.c_allocator);
+    var total: usize = 0;
+    for (v.items.items) |a| {
+        const box = rawBoxFromArr(a) orelse return failErr("expected a non-empty mlx_array");
+        if (box.storage == .empty) return failErr("expected a non-empty mlx_array");
+        const e = seen.getOrPut(std.heap.c_allocator, @intFromPtr(box.rootBox())) catch return failErr("mlx_get_array_buffer_size: out of memory");
+        if (!e.found_existing) total += boxBufferBytes(@ptrCast(box));
+    }
+    res.* = total;
     return 0;
 }
 
@@ -7624,6 +7772,18 @@ pub fn mlx_vector_array_get(res: *mlx_array, vec: mlx_vector_array, idx: usize) 
     return mlx_array_set(res, v.items.items[idx]);
 }
 
+pub fn mlx_vector_array_set(vec: *mlx_vector_array, src: mlx_vector_array) callconv(.c) c_int {
+    const sv: *VecArrayBox = @ptrCast(@alignCast(src.ctx orelse return failErr("expected a non-empty mlx_vector_array")));
+    if (vec.ctx == src.ctx) return 0;
+    const copy = mlx_vector_array_new_data(sv.items.items.ptr, sv.items.items.len);
+    const cv: *VecArrayBox = @ptrCast(@alignCast(copy.ctx orelse return failErr("mlx_vector_array_set: out of memory")));
+    if (vec.ctx) |old| {
+        std.mem.swap(VecArrayBox, @as(*VecArrayBox, @ptrCast(@alignCast(old))), cv);
+        _ = mlx_vector_array_free(copy);
+    } else vec.* = copy;
+    return 0;
+}
+
 pub fn mlx_vector_array_free(vec: mlx_vector_array) callconv(.c) c_int {
     const v: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
     for (v.items.items) |a| _ = mlx_array_free(a);
@@ -7673,6 +7833,19 @@ pub fn mlx_vector_string_new_data(data: ?[*]const ?[*:0]const u8, size: usize) c
         }
     }
     return .{ .ctx = @ptrCast(v) };
+}
+
+pub fn mlx_vector_string_size(vec: mlx_vector_string) callconv(.c) usize {
+    const v: *VecStringBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
+    return v.items.items.len;
+}
+
+/// The pointer stays valid while the vector lives, as in mlx-c.
+pub fn mlx_vector_string_get(res: *[*:0]const u8, vec: mlx_vector_string, idx: usize) callconv(.c) c_int {
+    const v: *VecStringBox = @ptrCast(@alignCast(vec.ctx orelse return failErr("expected a non-empty mlx_vector_string")));
+    if (idx >= v.items.items.len) return failErr("vector");
+    res.* = v.items.items[idx].ptr;
+    return 0;
 }
 
 pub fn mlx_vector_string_free(vec: mlx_vector_string) callconv(.c) c_int {
@@ -7920,7 +8093,74 @@ fn appendSafetensorsMetadata(alloc: std.mem.Allocator, hdr: *std.ArrayListUnmana
     try hdr.append(alloc, '}');
 }
 
-fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: *MapStrStrBox) !void {
+/// A caller's stream (mlx-c `mlx_io_vtable`). `free` runs when the handle is freed: loads keep no reference to it.
+const IoBox = struct { desc: ?*anyopaque, vtable: mlx_io_vtable };
+
+fn newIo(desc: ?*anyopaque, vtable: mlx_io_vtable) ?*anyopaque {
+    const io = std.heap.c_allocator.create(IoBox) catch {
+        recordError("mlx_io: out of memory");
+        return null;
+    };
+    io.* = .{ .desc = desc, .vtable = vtable };
+    return @ptrCast(io);
+}
+
+fn freeIo(ctx: ?*anyopaque) c_int {
+    const io: *IoBox = @ptrCast(@alignCast(ctx orelse return 0));
+    io.vtable.free(io.desc);
+    std.heap.c_allocator.destroy(io);
+    return 0;
+}
+
+pub fn mlx_io_reader_new(desc: ?*anyopaque, vtable: mlx_io_vtable) callconv(.c) mlx_io_reader {
+    return .{ .ctx = newIo(desc, vtable) };
+}
+pub fn mlx_io_reader_free(io: mlx_io_reader) callconv(.c) c_int {
+    return freeIo(io.ctx);
+}
+pub fn mlx_io_writer_new(desc: ?*anyopaque, vtable: mlx_io_vtable) callconv(.c) mlx_io_writer {
+    return .{ .ctx = newIo(desc, vtable) };
+}
+pub fn mlx_io_writer_free(io: mlx_io_writer) callconv(.c) c_int {
+    return freeIo(io.ctx);
+}
+
+/// The stream, or null after recording stock's error when it is empty, closed or bad.
+fn readyIo(ctx: ?*anyopaque, comptime prefix: []const u8) ?*IoBox {
+    const io: *IoBox = @ptrCast(@alignCast(ctx orelse {
+        recordError("expected a non-empty mlx_io object");
+        return null;
+    }));
+    if (io.vtable.good(io.desc) and io.vtable.is_open(io.desc)) return io;
+    var buf: [512]u8 = undefined;
+    recordError(std.fmt.bufPrint(&buf, prefix ++ "{s}", .{std.mem.span(io.vtable.label(io.desc))}) catch prefix);
+    return null;
+}
+
+const SaveTarget = union(enum) {
+    file: [*:0]const u8,
+    writer: *IoBox,
+
+    /// Writes the chunks in order: to a file that replaces `name` + `suffix` when complete, or to the stream.
+    fn write(self: SaveTarget, suffix: []const u8, chunks: []const []const u8) !void {
+        switch (self) {
+            .writer => |io| for (chunks) |c| {
+                if (c.len > 0 and io.vtable.write(io.desc, c.ptr, c.len) != c.len) return error.WriterShortWrite;
+            },
+            .file => |file| {
+                // Stock appends the suffix when the name does not end in it (io/safetensors.cpp:299-302,
+                // io/load.cpp `save`), the empty name included.
+                const alloc = std.heap.c_allocator;
+                const name = std.mem.span(file);
+                const path = if (std.mem.endsWith(u8, name, suffix)) name else try std.mem.concat(alloc, u8, &.{ name, suffix });
+                defer if (path.ptr != name.ptr) alloc.free(path);
+                try fsopen.replaceFileChunks(alloc, fsopen.CWD, path, chunks, .{ .source = .typed, .max_bytes = 0 });
+            },
+        }
+    }
+};
+
+fn saveSafetensorsImpl(target: SaveTarget, pm: *MapStrArrBox, mm: *MapStrStrBox) !void {
     const alloc = std.heap.c_allocator;
 
     const n_tensors = pm.entries.count();
@@ -8064,16 +8304,76 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: *MapStrStrBox
         chunks.appendAssumeCapacity(ptr[0..nb]);
     }
 
-    // Stock appends ".safetensors" when the name does not end in it (io/safetensors.cpp:299-302),
-    // including empty path "" -> ".safetensors".
-    const name = std.mem.span(file);
-    const suffix = ".safetensors";
-    const path = if (std.mem.endsWith(u8, name, suffix)) name else try std.mem.concat(alloc, u8, &.{ name, suffix });
-    defer if (path.ptr != name.ptr) alloc.free(path);
-    try fsopen.replaceFileChunks(alloc, fsopen.CWD, path, chunks.items, .{
-        .source = .typed,
-        .max_bytes = 0,
-    });
+    try target.write(".safetensors", chunks.items);
+}
+
+/// Stock's `.npy` writer (`mlx/io/load.cpp` `save`), header padding included.
+fn saveNpyImpl(target: SaveTarget, a: mlx_array) !void {
+    var c = mlx_array_new();
+    defer _ = mlx_array_free(c);
+    if (mlx_contiguous(&c, a, true, mlx_default_cpu_stream_new()) != 0) return error.InvalidArray;
+    const box = logicalBoxFromArr("mlx_save", c) orelse return error.InvalidArray;
+    if (box.isEmpty()) return error.InvalidArray;
+    try box.ensureHostReadable();
+    const m = box.meta();
+    const kind: struct { u8, []const u8 } = switch (m.dtype) {
+        .bool_ => .{ 'b', "1" },
+        .uint8 => .{ 'u', "1" },
+        .uint16 => .{ 'u', "2" },
+        .uint32 => .{ 'u', "4" },
+        .uint64 => .{ 'u', "8" },
+        .int8 => .{ 'i', "1" },
+        .int16 => .{ 'i', "2" },
+        .int32 => .{ 'i', "4" },
+        .int64 => .{ 'i', "8" },
+        .float16 => .{ 'f', "2" },
+        .float32 => .{ 'f', "4" },
+        .float64 => .{ 'f', "8" },
+        .bfloat16 => .{ 'V', "2" },
+        .complex64 => .{ 'c', "8" },
+    };
+    const alloc = std.heap.c_allocator;
+    var hdr: std.ArrayListUnmanaged(u8) = .empty;
+    defer hdr.deinit(alloc);
+    try hdr.appendSlice(alloc, if (mlx_dtype_size(m.dtype) > 1) "{'descr': '<" else "{'descr': '|");
+    try hdr.append(alloc, kind[0]);
+    try hdr.appendSlice(alloc, kind[1]);
+    const col = m.flags.col_contiguous or isColContiguousLayout(box.layout());
+    try hdr.appendSlice(alloc, if (col) "', 'fortran_order': True, 'shape': (" else "', 'fortran_order': False, 'shape': (");
+    for (m.shapeSlice()) |d| {
+        try appendDecI32(alloc, &hdr, d);
+        try hdr.appendSlice(alloc, ", ");
+    }
+    try hdr.appendSlice(alloc, ")}");
+    const v1 = hdr.items.len + 15 < std.math.maxInt(u16);
+    const len_size: usize = if (v1) 2 else 4;
+    try hdr.appendNTimes(alloc, ' ', (6 + 2 + (2 + 2 * @as(usize, @intFromBool(v1))) + hdr.items.len + 1) % 16);
+    try hdr.append(alloc, '\n');
+    var head = [_]u8{ 0x93, 'N', 'U', 'M', 'P', 'Y', if (v1) 1 else 2, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u32, head[8..12], @intCast(hdr.items.len), .little);
+    const nbytes = m.nbytes();
+    const data: []const u8 = if (nbytes == 0) &.{} else blk: {
+        const t = &box.rawConst()._tensor_raw;
+        const p: [*]const u8 = t.hostPtr() orelse @ptrCast(t.inlinePtr() orelse return error.UnreadableBuffer);
+        break :blk p[0..nbytes];
+    };
+    try target.write(".npy", &.{ head[0 .. 8 + len_size], hdr.items, data });
+}
+
+pub fn mlx_save(file: [*:0]const u8, a: mlx_array) callconv(.c) c_int {
+    saveNpyImpl(.{ .file = file }, a) catch |err| return failWithError("mlx_save", err);
+    return 0;
+}
+
+pub fn mlx_save_writer(out_stream: mlx_io_writer, a: mlx_array) callconv(.c) c_int {
+    const io = readyIo(out_stream.ctx, "[save] Failed to open ") orelse return -1;
+    saveNpyImpl(.{ .writer = io }, a) catch |err| return failWithError("mlx_save_writer", err);
+    return 0;
+}
+
+pub fn mlx_save_safetensors_writer(out_stream: mlx_io_writer, param: mlx_map_string_to_array, metadata: mlx_map_string_to_string) callconv(.c) c_int {
+    const io = readyIo(out_stream.ctx, "[save_safetensors] Failed to open ") orelse return -1;
+    return saveSafetensorsTo(.{ .writer = io }, param, metadata);
 }
 
 pub fn mlx_save_safetensors(
@@ -8081,6 +8381,10 @@ pub fn mlx_save_safetensors(
     param: mlx_map_string_to_array,
     metadata: mlx_map_string_to_string,
 ) callconv(.c) c_int {
+    return saveSafetensorsTo(.{ .file = file }, param, metadata);
+}
+
+fn saveSafetensorsTo(target: SaveTarget, param: mlx_map_string_to_array, metadata: mlx_map_string_to_string) c_int {
     const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse {
         recordError("expected a non-empty mlx_map_string_to_array");
         return 1;
@@ -8089,7 +8393,7 @@ pub fn mlx_save_safetensors(
         recordError("expected a non-empty mlx_map_string_to_string");
         return 1;
     }));
-    saveSafetensorsImpl(file, pm, mm) catch |err| {
+    saveSafetensorsImpl(target, pm, mm) catch |err| {
         if (err == error.InvalidDType) {
             recordError("[save_safetensors] received invalid dtype.");
             return 1;
@@ -8218,7 +8522,9 @@ fn mapLoadInput(file: [*:0]const u8) !fsopen.MappedFile {
 /// The last drop unmaps the file. So the mapping lives until the last array viewing it is freed,
 /// whichever is freed first, the caller's handles or the maps that hold the arrays.
 pub const LoadMapping = struct {
-    file: fsopen.MappedFile,
+    data: []align(std.heap.page_size_min) const u8,
+    /// Whether `data` is a mapping of a file or pages filled from a reader.
+    source: enum { mapped_file, reader_pages },
     refs: std.atomic.Value(usize) = .init(1),
 
     /// Mappings not yet unmapped (read by tests through `loadMappingsLiveForTest`).
@@ -8228,7 +8534,24 @@ pub const LoadMapping = struct {
         var mapped = try mapLoadInput(file);
         errdefer mapped.close();
         const self = try std.heap.c_allocator.create(LoadMapping);
-        self.* = .{ .file = mapped };
+        self.* = .{ .data = mapped.data, .source = .mapped_file };
+        _ = live.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    /// Everything from the reader's position to its end. Stock reads a tensor's bytes at eval; the position
+    /// after a load is the end of the data here.
+    fn readAll(io: *IoBox) !*LoadMapping {
+        const start = io.vtable.tell(io.desc);
+        if (io.vtable.seek(io.desc, 0, 2) < 0) return error.ReaderSeekFailed;
+        const end = io.vtable.tell(io.desc);
+        if (io.vtable.seek(io.desc, std.math.cast(i64, start) orelse return error.ReaderSeekFailed, 0) < 0) return error.ReaderSeekFailed;
+        if (end <= start) return error.EmptyInput;
+        const pages = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), end - start);
+        errdefer std.heap.page_allocator.free(pages);
+        if (io.vtable.read(io.desc, pages.ptr, pages.len) != pages.len) return error.ReaderShortRead;
+        const self = try std.heap.c_allocator.create(LoadMapping);
+        self.* = .{ .data = pages, .source = .reader_pages };
         _ = live.fetchAdd(1, .monotonic);
         return self;
     }
@@ -8239,7 +8562,13 @@ pub const LoadMapping = struct {
 
     fn release(self: *LoadMapping) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-        self.file.close();
+        switch (self.source) {
+            .mapped_file => {
+                var mapped: fsopen.MappedFile = .{ .data = self.data };
+                mapped.close();
+            },
+            .reader_pages => std.heap.page_allocator.free(self.data),
+        }
         std.heap.c_allocator.destroy(self);
         _ = live.fetchSub(1, .monotonic);
     }
@@ -8277,8 +8606,8 @@ pub const LoadMapping = struct {
     /// `quickdevice.hostPageSize()` returns `0`.
     fn wrapsInPlace(self: *const LoadMapping, offset: usize, nbytes: usize, item: usize) bool {
         return wrapsInPlaceWithPage(
-            @intFromPtr(self.file.data.ptr),
-            self.file.data.len,
+            @intFromPtr(self.data.ptr),
+            self.data.len,
             offset,
             nbytes,
             item,
@@ -8292,7 +8621,7 @@ pub const LoadMapping = struct {
     /// element size, and a wrap that would reach outside the mapping. Zero-byte arrays have no
     /// bytes to map.
     fn array(self: *LoadMapping, offset: usize, nbytes: usize, dims: *const [ext.types.MAX_DIMS]c_int, ndim: usize, dtype: mlx_dtype) !mlx_array {
-        const bytes = self.file.data[offset..][0..nbytes];
+        const bytes = self.data[offset..][0..nbytes];
         if (self.wrapsInPlace(offset, nbytes, mlx_dtype_size(dtype))) {
             self.retain();
             const arr = mlx_array_new_data_managed_payload(@ptrCast(@constCast(bytes.ptr)), dims, @intCast(ndim), dtype, self, dropArrayRef);
@@ -8322,7 +8651,7 @@ pub fn loadMappingOfArrayForTest(arr: mlx_array) ?LoadMappingProbe {
     const d = mp.user_dtor orelse return null;
     if (d != &LoadMapping.dropArrayRef) return null;
     const lm: *LoadMapping = @ptrCast(@alignCast(mp.user_payload orelse return null));
-    return .{ .bytes = lm.file.data, .refs = lm.refs.load(.acquire) };
+    return .{ .bytes = lm.data, .refs = lm.refs.load(.acquire) };
 }
 
 /// Test-only: the number of load mappings not yet unmapped.
@@ -8392,12 +8721,24 @@ fn mlxDTypeFromSafetensors(tag: qf.DTypeTag) ?mlx_dtype {
     };
 }
 
-fn loadSafetensorsImpl(file: [*:0]const u8, arrays: mlx_map_string_to_array, meta: mlx_map_string_to_string) !void {
+const LoadSource = union(enum) {
+    file: [*:0]const u8,
+    reader: *IoBox,
+
+    fn open(self: LoadSource) !*LoadMapping {
+        return switch (self) {
+            .file => |f| LoadMapping.mapFile(f),
+            .reader => |r| LoadMapping.readAll(r),
+        };
+    }
+};
+
+fn loadSafetensorsImpl(source: LoadSource, arrays: mlx_map_string_to_array, meta: mlx_map_string_to_string) !void {
     const alloc = std.heap.c_allocator;
-    const mapping = try LoadMapping.mapFile(file);
+    const mapping = try source.open();
     // The loader's reference; every array that views the mapping holds its own.
     defer mapping.release();
-    const bytes = mapping.file.data;
+    const bytes = mapping.data;
     // Framing, JSON, dtype tags, shapes, data_offsets and `__metadata__` are the format owner's.
     var header = try qf.safetensors_meta.parseHeaderMax(alloc, bytes, MLX_SAFETENSORS_MAX_HEADER_BYTES);
     defer header.deinit();
@@ -8428,22 +8769,31 @@ fn loadSafetensorsImpl(file: [*:0]const u8, arrays: mlx_map_string_to_array, met
     }
 }
 
-pub fn mlx_load_safetensors(res_0: *mlx_map_string_to_array, res_1: *mlx_map_string_to_string, file: [*:0]const u8, _: mlx_stream) callconv(.c) c_int {
+fn loadSafetensorsFrom(comptime what: []const u8, res_0: *mlx_map_string_to_array, res_1: *mlx_map_string_to_string, source: LoadSource) c_int {
     const arrays = mlx_map_string_to_array_new();
-    if (arrays.ctx == null) return failErr("mlx_load_safetensors: out of memory");
+    if (arrays.ctx == null) return failErr(what ++ ": out of memory");
     const meta = mlx_map_string_to_string_new();
     if (meta.ctx == null) {
         _ = mlx_map_string_to_array_free(arrays);
-        return failErr("mlx_load_safetensors: out of memory");
+        return failErr(what ++ ": out of memory");
     }
-    loadSafetensorsImpl(file, arrays, meta) catch |err| {
+    loadSafetensorsImpl(source, arrays, meta) catch |err| {
         _ = mlx_map_string_to_array_free(arrays);
         _ = mlx_map_string_to_string_free(meta);
-        return failWithError("mlx_load_safetensors", err);
+        return failWithError(what, err);
     };
     setMapStrArr(res_0, arrays);
     setMapStrStr(res_1, meta);
     return 0;
+}
+
+pub fn mlx_load_safetensors(res_0: *mlx_map_string_to_array, res_1: *mlx_map_string_to_string, file: [*:0]const u8, _: mlx_stream) callconv(.c) c_int {
+    return loadSafetensorsFrom("mlx_load_safetensors", res_0, res_1, .{ .file = file });
+}
+
+pub fn mlx_load_safetensors_reader(res_0: *mlx_map_string_to_array, res_1: *mlx_map_string_to_string, in_stream: mlx_io_reader, _: mlx_stream) callconv(.c) c_int {
+    const io = readyIo(in_stream.ctx, "[load_safetensors] Failed to open ") orelse return -1;
+    return loadSafetensorsFrom("mlx_load_safetensors_reader", res_0, res_1, .{ .reader = io });
 }
 
 const NpyHeader = struct {
@@ -8562,11 +8912,11 @@ fn parseNpyHeader(bytes: []const u8) !NpyHeader {
     return out;
 }
 
-fn loadNpyImpl(file: [*:0]const u8, s: mlx_stream) !mlx_array {
-    const mapping = try LoadMapping.mapFile(file);
+fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
+    const mapping = try source.open();
     // The loader's reference; the array holds its own when it views the mapping.
     defer mapping.release();
-    const bytes = mapping.file.data;
+    const bytes = mapping.data;
     const hdr = try parseNpyHeader(bytes);
     if (hdr.dtype == .float64) {
         if (!isCpuStream(s)) return error.Float64OnGpu;
@@ -8624,7 +8974,16 @@ fn loadNpyImpl(file: [*:0]const u8, s: mlx_stream) !mlx_array {
 }
 
 pub fn mlx_load(res: *mlx_array, file: [*:0]const u8, s: mlx_stream) callconv(.c) c_int {
-    const arr = loadNpyImpl(file, s) catch |err| {
+    return loadNpyFrom(res, .{ .file = file }, s);
+}
+
+pub fn mlx_load_reader(res: *mlx_array, in_stream: mlx_io_reader, s: mlx_stream) callconv(.c) c_int {
+    const io = readyIo(in_stream.ctx, "[load] Failed to open ") orelse return -1;
+    return loadNpyFrom(res, .{ .reader = io }, s);
+}
+
+fn loadNpyFrom(res: *mlx_array, source: LoadSource, s: mlx_stream) c_int {
+    const arr = loadNpyImpl(source, s) catch |err| {
         if (err == error.Float64OnGpu) return failErr("[load] float64 is not supported on the GPU");
         return failWithError("mlx_load", err);
     };

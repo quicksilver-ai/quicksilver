@@ -3720,6 +3720,150 @@ static void emit_saved_file(const char *id,int rc,const char *path) {
     emit(id,a);
     release(a);
 }
+// Streams in memory for the mlx_io_* exports.
+typedef struct { uint8_t data[65536]; size_t len,pos; int freed; } mem_io;
+static bool mem_ok(void *d){ (void)d; return true; }
+static size_t mem_tell(void *d){ return ((mem_io*)d)->pos; }
+static int mem_seek(void *d,int64_t off,int whence){ mem_io *m=d; m->pos=(size_t)(off+(whence==SEEK_SET?0:whence==SEEK_CUR?(int64_t)m->pos:(int64_t)m->len)); return 0; }
+static size_t mem_read_at(void *d,char *out,size_t n,size_t off){ mem_io *m=d; if(off>m->len) return 0; if(n>m->len-off) n=m->len-off; memcpy(out,m->data+off,n); return n; }
+static size_t mem_read(void *d,char *out,size_t n){ mem_io *m=d; n=mem_read_at(d,out,n,m->pos); m->pos+=n; return n; }
+static size_t mem_write(void *d,const char *in_,size_t n){ mem_io *m=d; if(m->pos+n>sizeof m->data) return 0; memcpy(m->data+m->pos,in_,n); m->pos+=n; if(m->pos>m->len) m->len=m->pos; return n; }
+static const char *mem_label(void *d){ (void)d; return "memory"; }
+static void mem_free(void *d){ ((mem_io*)d)->freed++; }
+static const mlx_io_vtable mem_vtable={mem_ok,mem_ok,mem_tell,mem_seek,mem_read,mem_read_at,mem_write,mem_label,mem_free};
+static void emit_bytes(const char *id,const uint8_t *p,size_t n) {
+    int d=(int)n;
+    mlx_array a=mlx_array_new_data(p,&d,1,MLX_UINT8);
+    emit(id,a);
+    release(a);
+}
+// The input of the save rows: 0 as made, 1 transposed, 2 every other element of the last axis.
+static mlx_array save_input(const row *r) {
+    mlx_stream w=r->dt==MLX_FLOAT64?cpu_s:s;
+    mlx_array x=in(r,0),v=mlx_array_new();
+    if(r->param==0){ release(v); return x; }
+    if(r->param==1) OK(mlx_transpose(&v,x,w));
+    else {
+        int start[6]={0},stride[6]={1,1,1,1,1,1};
+        stride[r->rank-1]=2;
+        OK(mlx_slice(&v,x,start,(size_t)r->rank,r->dims,(size_t)r->rank,stride,(size_t)r->rank,w));
+    }
+    release(x);
+    return v;
+}
+static void f_save_npy(const row *r) {
+    char dir[]="/tmp/qs-parity-npy-XXXXXX",path[96],full[96];
+    if(!mkdtemp(dir)) exit(2);
+    snprintf(path,sizeof path,"%s/out",dir);
+    snprintf(full,sizeof full,"%s/out.npy",dir);
+    mlx_array x=save_input(r);
+    int rc=mlx_save(path,x);
+    emit_saved_file(r->id,rc,full);
+    rmdir(dir);
+    release(x);
+}
+static void f_save_npy_writer(const row *r) {
+    static mem_io m; memset(&m,0,sizeof m);
+    mlx_array x=save_input(r);
+    mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+    OK(mlx_save_writer(w,x));
+    OK(mlx_io_writer_free(w));
+    m.data[m.len++]=(uint8_t)m.freed;
+    emit_bytes(r->id,m.data,m.len);
+    release(x);
+}
+static void f_load_npy_reader(const row *r) {
+    static mem_io m; memset(&m,0,sizeof m);
+    mlx_array x=save_input(r),y=mlx_array_new();
+    mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+    OK(mlx_save_writer(w,x));
+    OK(mlx_io_writer_free(w));
+    m.pos=0;
+    mlx_io_reader rd=mlx_io_reader_new(&m,mem_vtable);
+    OK(mlx_load_reader(&y,rd,cpu_s));
+    OK(mlx_array_eval(y));
+    OK(mlx_io_reader_free(rd));
+    emit(r->id,y);
+    release(y);
+    release(x);
+}
+static void f_safetensors_stream(const row *r) {
+    static mem_io m; memset(&m,0,sizeof m);
+    mlx_array x=save_input(r),y=mlx_array_new();
+    mlx_map_string_to_array a=mlx_map_string_to_array_new(),b=mlx_map_string_to_array_new();
+    mlx_map_string_to_string c=mlx_map_string_to_string_new(),d=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(a,"x",x));
+    OK(mlx_map_string_to_string_insert(c,"k","v"));
+    mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+    OK(mlx_save_safetensors_writer(w,a,c));
+    OK(mlx_io_writer_free(w));
+    if(r->seeds[0]%2==0) { emit_bytes(r->id,m.data,m.len); }
+    else {
+        m.pos=0;
+        mlx_io_reader rd=mlx_io_reader_new(&m,mem_vtable);
+        OK(mlx_load_safetensors_reader(&b,&d,rd,cpu_s));
+        OK(mlx_map_string_to_array_get(&y,b,"x"));
+        OK(mlx_array_eval(y));
+        OK(mlx_io_reader_free(rd));
+        emit(r->id,y);
+    }
+    OK(mlx_map_string_to_array_free(a)); OK(mlx_map_string_to_array_free(b));
+    OK(mlx_map_string_to_string_free(c)); OK(mlx_map_string_to_string_free(d));
+    release(y);
+    release(x);
+}
+static int key_order(const void *a,const void *b){ return strcmp(*(char *const*)a,*(char *const*)b); }
+// Device, stream, memory, vector and CUDA exports: one text of every answer that does not depend on the program's history.
+static void f_runtime_text(const row *r) {
+    char out[2048]; int n=0;
+#define PUT(...) n+=snprintf(out+n,sizeof out-(size_t)n,__VA_ARGS__)
+    mlx_device gpu=mlx_device_new_type(MLX_GPU,0),cpu=mlx_device_new_type(MLX_CPU,0);
+    mlx_string t=mlx_string_new();
+    OK(mlx_device_tostring(&t,gpu)); PUT("%s;",mlx_string_data(t));
+    OK(mlx_device_tostring(&t,cpu)); PUT("%s;",mlx_string_data(t));
+    OK(mlx_stream_tostring(&t,s)); PUT("%.23s;",mlx_string_data(t));
+    int idx=-1; OK(mlx_stream_get_index(&idx,s)); PUT("%d;",idx>=0);
+    mlx_stream u=mlx_stream_new_thread_unsafe(gpu); mlx_device ud=mlx_device_new();
+    OK(mlx_stream_get_device(&ud,u)); PUT("%d;",mlx_device_equal(ud,gpu));
+    mlx_stream_thread_local tls=mlx_stream_thread_local_new(gpu);
+    OK(mlx_synchronize_thread_local(tls)); OK(mlx_stream_thread_local_free(tls));
+    mlx_device_info info=mlx_device_info_new(); OK(mlx_device_info_get(&info,gpu));
+    mlx_vector_string keys=mlx_vector_string_new(); OK(mlx_device_info_get_keys(&keys,info));
+    char *names[16]; size_t nk=mlx_vector_string_size(keys);
+    for(size_t i=0;i<nk&&i<16;i++) OK(mlx_vector_string_get(&names[i],keys,i));
+    qsort(names,nk,sizeof names[0],key_order);
+    for(size_t i=0;i<nk;i++) PUT("%s,",names[i]);
+    size_t v=0; OK(mlx_device_info_get_size(&v,info,"memory_size")); PUT("%zu;",v);
+    OK(mlx_device_info_get_size(&v,info,"resource_limit")); PUT("%zu;",v);
+    char *none;
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    PUT("%d;",mlx_vector_string_get(&none,keys,nk)!=0);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    OK(mlx_vector_string_free(keys)); OK(mlx_device_info_free(info));
+    size_t before=0,old=0,now=0;
+    OK(mlx_get_memory_limit(&before)); OK(mlx_set_memory_limit(&old,before)); OK(mlx_get_memory_limit(&now)); PUT("%d;",before==old&&now==before);
+    mlx_array a=mlx_array_new_int(3),b=mlx_array_new_int(4);
+    mlx_vector_array va=mlx_vector_array_new_data((mlx_array[]){a,b},2),vb=mlx_vector_array_new_value(b);
+    OK(mlx_vector_array_set(&vb,va)); PUT("%zu;",mlx_vector_array_size(vb));
+    OK(mlx_get_array_buffer_size(&v,vb)); PUT("%d;",v>0);
+    OK(mlx_vector_array_free(va)); OK(mlx_vector_array_free(vb)); release(a); release(b);
+    bool cuda=true; OK(mlx_cuda_is_available(&cuda)); PUT("%d;",cuda);
+    mlx_fast_cuda_kernel_config c=mlx_fast_cuda_kernel_config_new();
+    PUT("%d",mlx_fast_cuda_kernel_config_set_grid(c,1,1,1)|mlx_fast_cuda_kernel_config_set_thread_group(c,1,1,1)|
+        mlx_fast_cuda_kernel_config_set_init_value(c,0)|mlx_fast_cuda_kernel_config_set_verbose(c,false)|
+        mlx_fast_cuda_kernel_config_add_output_arg(c,(int[]){1},1,MLX_FLOAT32)|mlx_fast_cuda_kernel_config_add_template_arg_int(c,"a",1)|
+        mlx_fast_cuda_kernel_config_add_template_arg_bool(c,"b",true)|mlx_fast_cuda_kernel_config_add_template_arg_dtype(c,"c",MLX_FLOAT32));
+    mlx_vector_array res=mlx_vector_array_new(),none_in=mlx_vector_array_new();
+    mlx_vector_string ns=mlx_vector_string_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    mlx_fast_cuda_kernel k=mlx_fast_cuda_kernel_new("k",ns,ns,"","",true,0);
+    PUT("%d%d;",k.ctx!=NULL,mlx_fast_cuda_kernel_apply(&res,k,none_in,c,s)!=0);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    mlx_fast_cuda_kernel_free(k); mlx_fast_cuda_kernel_config_free(c);
+    OK(mlx_vector_array_free(res)); OK(mlx_vector_array_free(none_in)); OK(mlx_vector_string_free(ns)); OK(mlx_string_free(t));
+#undef PUT
+    emit_bytes(r->id,(const uint8_t*)out,(size_t)n);
+}
 // mlx_save_safetensors' file name rule, read back from the file system: x saved to <dir>/out and to
 // <dir>/w.safetensors in a fresh directory; 1 where <dir>/out, <dir>/out.safetensors,
 // <dir>/w.safetensors and <dir>/w.safetensors.safetensors exist.

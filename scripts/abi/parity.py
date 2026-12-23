@@ -152,6 +152,8 @@ FORMS = {
     'compile_clear_cache_refusal': (0, (0, 0), None),
     'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
     'save_safetensors_suffix': (1, ANY, None),
+    'save_npy': (1, ANY, (0, 1, 2)), 'save_npy_writer': (1, ANY, (0, 1, 2)), 'load_npy_reader': (1, ANY, (0, 1, 2)),
+    'safetensors_stream': (1, ANY, (0, 1, 2)), 'runtime_text': (0, (0, 0), None),
     'save_safetensors_empty_path': (1, ANY, None),
     'save_safetensors_header_key_order': (1, ANY, None),
     'save_safetensors_entry_field_order': (1, ANY, None),

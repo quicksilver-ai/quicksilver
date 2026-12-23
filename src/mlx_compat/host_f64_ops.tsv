@@ -73,6 +73,7 @@ mlx_copy	view	f64_stream
 mlx_contiguous	view	f64_stream
 mlx_stop_gradient	view	f64_stream
 mlx_load	io	f64_stream
+mlx_save	io	f64
 mlx_zeros	alloc	f64_stream
 mlx_zeros_like	alloc	f64_stream
 mlx_zeros_like_dtype	alloc	f64_stream
