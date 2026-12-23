@@ -17376,9 +17376,9 @@ pub fn mlx_fast_metal_kernel_apply(
             return -1;
         };
         defer gen.deinit(std.heap.c_allocator);
-        const compiled = pso_ctx.pipelines.getOrCompile(pso_ctx.dev, gen.source, gen.fn_name_z, desc.math_mode) catch |e| {
-            recordError(@errorName(e));
-            return -1;
+        const compiled = ext.custom_kernel.compileGenerated(pso_ctx.dev, &pso_ctx.pipelines, &gen, desc.math_mode) catch |e| {
+            var err_buf: [512]u8 = undefined;
+            return failErr(ext.custom_kernel.formatCompileError(&err_buf, e, pso_ctx.dev));
         };
         if (pso_ctx_id == 0) break :blk_pso compiled;
         const cache_key: KernelPsoKey = .{ .ctx_id = pso_ctx_id, .spec_key = spec_key };

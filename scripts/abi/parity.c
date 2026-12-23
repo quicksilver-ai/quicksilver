@@ -3082,6 +3082,50 @@ static void f_custom_kernel(const row *r) {
     OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
     release(x);
 }
+static void f_custom_bf16_precise_exp(const row *r) {
+    uint16_t raw[]={0xC000,0xBF80,0xBF00,0x0000,0x3F00,0x3F80,0x4000,0x4080}; // -2,-1,-0.5,0,0.5,1,2,4
+    mlx_array x=mlx_array_new_data(raw,(int[]){8},1,MLX_BFLOAT16);
+    mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
+    mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
+    mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
+    mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_1060_precise_exp",in,out,
+        "uint i=thread_position_in_grid.x; bfloat16_t v=src[i]; "
+        "bfloat16_t pe=metal::precise::exp(-v); auto fe=metal::fast::exp(v); "
+        "dst[i]=(i<4u)?(v/(bfloat16_t(1.0f)+pe)):bfloat16_t(fe);","",true,false);
+    mlx_fast_metal_kernel_config cfg=mlx_fast_metal_kernel_config_new();
+    OK(mlx_fast_metal_kernel_config_add_output_arg(cfg,(int[]){8},1,MLX_BFLOAT16));
+    OK(mlx_fast_metal_kernel_config_set_grid(cfg,8,1,1));
+    OK(mlx_fast_metal_kernel_config_set_thread_group(cfg,8,1,1));
+    OK(mlx_fast_metal_kernel_apply(&outputs,kernel,inputs,cfg,s));
+    RUN(mlx_vector_array_get(&y,outputs,0));
+    mlx_fast_metal_kernel_config_free(cfg);mlx_fast_metal_kernel_free(kernel);
+    OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
+    OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
+    release(x);
+}
+static void f_custom_bf16_math(const row *r) {
+    uint16_t raw[]={0x3F80,0x4000,0xBF80,0x4040}; // 1,2,-1,3
+    mlx_array x=mlx_array_new_data(raw,(int[]){4},1,MLX_BFLOAT16);
+    mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
+    mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
+    mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
+    mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_1060_bf16_math",in,out,
+        "uint i=thread_position_in_grid.x; bfloat16_t v=src[i]; "
+        "bfloat16_t m=metal::atan2(v,bfloat16_t(1.0f))+metal::fmod(v,bfloat16_t(2.0f))"
+        "+metal::sinh(v)+metal::rint(v); "
+        "complex64_t z=complex64_t(float(m),1.0f)*complex64_t(1.0f,-1.0f); "
+        "dst[i]=bfloat16_t(z.real);","",true,false);
+    mlx_fast_metal_kernel_config cfg=mlx_fast_metal_kernel_config_new();
+    OK(mlx_fast_metal_kernel_config_add_output_arg(cfg,(int[]){4},1,MLX_BFLOAT16));
+    OK(mlx_fast_metal_kernel_config_set_grid(cfg,4,1,1));
+    OK(mlx_fast_metal_kernel_config_set_thread_group(cfg,4,1,1));
+    OK(mlx_fast_metal_kernel_apply(&outputs,kernel,inputs,cfg,s));
+    RUN(mlx_vector_array_get(&y,outputs,0));
+    mlx_fast_metal_kernel_config_free(cfg);mlx_fast_metal_kernel_free(kernel);
+    OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
+    OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
+    release(x);
+}
 // The empty handle, the only one a consumer can pass, is refused by both providers.
 static void f_compile_clear_cache_refusal(const row *r) {
     REFUSAL(mlx_detail_compile_clear_cache((mlx_compile_cache){0}));
