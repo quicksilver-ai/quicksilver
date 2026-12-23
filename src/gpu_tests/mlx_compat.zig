@@ -7659,3 +7659,281 @@ test "gpu: #1231 Row 1 & Row 2 refuse-then-recover across calls and within same 
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "invalid slice step") == null);
     try case.finish();
 }
+
+test "gpu: #1351 mlx_compile fuses SwigluOAI with captured alpha/limit, edge matrix, broadcasts, and mutants" {
+    const m = qs.mlx;
+    const cf = m.compile_fuse;
+    const s = m.mlx_default_gpu_stream_new();
+    const ctx = try m.getContext();
+
+    const OaiPayload = struct {
+        c_alpha: m.mlx_array,
+        c_limit: m.mlx_array,
+        c_neg_limit: m.mlx_array,
+        c_1: m.mlx_array,
+        calls: usize = 0,
+        swap_gate_min: bool = false,
+        asym_lo: ?m.mlx_array = null,
+    };
+
+    const Fns = struct {
+        fn expectExactBytes(a: m.mlx_array, b: m.mlx_array, st: m.mlx_stream) !void {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(st));
+            try std.testing.expectEqual(m.mlx_array_nbytes(a), m.mlx_array_nbytes(b));
+            const n = m.mlx_array_nbytes(a);
+            const pa: [*]const u8 = @ptrCast(m.mlx_array_data_uint8(a).?);
+            const pb: [*]const u8 = @ptrCast(m.mlx_array_data_uint8(b).?);
+            try std.testing.expectEqualSlices(u8, pa[0..n], pb[0..n]);
+        }
+
+        fn applyVec(cls: m.mlx_closure, args: []const m.mlx_array) !m.mlx_vector_array {
+            const ins = m.mlx_vector_array_new_data(args.ptr, args.len);
+            defer _ = m.mlx_vector_array_free(ins);
+            var outs = m.mlx_vector_array_new();
+            errdefer _ = m.mlx_vector_array_free(outs);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs, cls, ins));
+            return outs;
+        }
+
+        fn clsSwigluOai(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *OaiPayload = @ptrCast(@alignCast(payload.?));
+            p.calls += 1;
+            const st = m.mlx_default_gpu_stream_new();
+            var gate = m.mlx_array_new();
+            var x = m.mlx_array_new();
+            var g = m.mlx_array_new();
+            var x_cl = m.mlx_array_new();
+            var x_p1 = m.mlx_array_new();
+            var ag = m.mlx_array_new();
+            var sg = m.mlx_array_new();
+            var glu = m.mlx_array_new();
+            var res = m.mlx_array_new();
+            defer _ = m.mlx_array_free(gate);
+            defer _ = m.mlx_array_free(x);
+            defer _ = m.mlx_array_free(g);
+            defer _ = m.mlx_array_free(x_cl);
+            defer _ = m.mlx_array_free(x_p1);
+            defer _ = m.mlx_array_free(ag);
+            defer _ = m.mlx_array_free(sg);
+            defer _ = m.mlx_array_free(glu);
+            defer _ = m.mlx_array_free(res);
+
+            if (m.mlx_vector_array_get(&gate, inp, 0) != 0) return -1;
+            if (m.mlx_vector_array_get(&x, inp, 1) != 0) return -1;
+            if (p.swap_gate_min) {
+                if (m.mlx_minimum(&g, p.c_limit, gate, st) != 0) return -1;
+            } else {
+                if (m.mlx_minimum(&g, gate, p.c_limit, st) != 0) return -1;
+            }
+            const lo = p.asym_lo orelse p.c_neg_limit;
+            if (m.mlx_clip(&x_cl, x, lo, p.c_limit, st) != 0) return -1;
+            if (m.mlx_add(&x_p1, x_cl, p.c_1, st) != 0) return -1;
+            if (m.mlx_multiply(&ag, p.c_alpha, g, st) != 0) return -1;
+            if (m.mlx_sigmoid(&sg, ag, st) != 0) return -1;
+            if (m.mlx_multiply(&glu, g, sg, st) != 0) return -1;
+            if (m.mlx_multiply(&res, x_p1, glu, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(res);
+            return 0;
+        }
+
+        fn makeScalar(case: *test_operands.Case, name: []const u8, dt: qs.DType, v: f32) !m.mlx_array {
+            return switch (dt) {
+                .float32 => (try case.mlxScalar(name, .float32, .{ .literal_f32 = &.{v} })).mlx_arr.?,
+                .float16 => blk: {
+                    const bits: u16 = @bitCast(@as(f16, @floatCast(v)));
+                    break :blk (try case.mlxScalar(name, .float16, .{ .literal_u16 = &.{bits} })).mlx_arr.?;
+                },
+                .bfloat16 => blk: {
+                    const bits: u16 = cf.f32ToBf16Rne(v);
+                    break :blk (try case.mlxScalar(name, .bfloat16, .{ .literal_u16 = &.{bits} })).mlx_arr.?;
+                },
+                else => unreachable,
+            };
+        }
+
+        fn makeEdgeArray(case: *test_operands.Case, name: []const u8, dt: qs.DType, vals: []const f32) !m.mlx_array {
+            const dims = [_]i32{@intCast(vals.len)};
+            return switch (dt) {
+                .float32 => (try case.mlxInput(name, .float32, &dims, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = vals } })).mlx_arr.?,
+                .float16 => blk: {
+                    var buf: [256]u16 = undefined;
+                    for (vals, 0..) |v, i| {
+                        const u: u32 = @bitCast(v);
+                        if ((u & 0x7FFF_FFFF) > 0x7F80_0000) {
+                            buf[i] = @truncate(((u >> 16) & 0x8000) | 0x7E00 | ((u >> 13) & 0x03FF));
+                        } else {
+                            buf[i] = @bitCast(@as(f16, @floatCast(v)));
+                        }
+                    }
+                    break :blk (try case.mlxInput(name, .float16, &dims, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = buf[0..vals.len] } })).mlx_arr.?;
+                },
+                .bfloat16 => blk: {
+                    var buf: [256]u16 = undefined;
+                    for (vals, 0..) |v, i| {
+                        buf[i] = cf.f32ToBf16Rne(v);
+                    }
+                    break :blk (try case.mlxInput(name, .bfloat16, &dims, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = buf[0..vals.len] } })).mlx_arr.?;
+                },
+                else => unreachable,
+            };
+        }
+    };
+
+    const dtypes = [_]qs.DType{ .bfloat16, .float16, .float32 };
+    const configs = [_][2]f32{ .{ 1.702, 7.0 }, .{ 1.5, 5.0 } };
+
+    for (dtypes) |dt| {
+        var case = try test_operands.Case.init(ctx, std.testing.allocator, .{
+            .seed = 0x1351_3000 + @as(u64, @intFromEnum(dt)),
+        });
+        defer case.deinit();
+
+        const c_1 = try Fns.makeScalar(&case, "c1", dt, 1.0);
+
+        for (configs, 0..) |cfg, ci| {
+            const alpha = cfg[0];
+            const limit = cfg[1];
+            var p: OaiPayload = .{
+                .c_alpha = try Fns.makeScalar(&case, if (ci == 0) "a0" else "a1", dt, alpha),
+                .c_limit = try Fns.makeScalar(&case, if (ci == 0) "l0" else "l1", dt, limit),
+                .c_neg_limit = try Fns.makeScalar(&case, if (ci == 0) "nl0" else "nl1", dt, -limit),
+                .c_1 = c_1,
+            };
+
+            const eager = m.mlx_closure_new_func_payload(Fns.clsSwigluOai, &p, null);
+            defer _ = m.mlx_closure_free(eager);
+            var comp: m.mlx_closure = .{ .ctx = null };
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+            defer _ = m.mlx_closure_free(comp);
+
+            // 1. Edge matrix: NaN, -NaN, payload NaN, -0.0, +0.0, +/-1, +/-limit, +/-(limit+-0.5), +/-inf (15x15 = 225)
+            const qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+            const nnan: f32 = @bitCast(@as(u32, 0xFFC0_0000));
+            const pnan: f32 = @bitCast(@as(u32, 0x7FC5_A000));
+            const neg0: f32 = @bitCast(@as(u32, 0x8000_0000));
+            const pos_inf = std.math.inf(f32);
+            const neg_inf = -std.math.inf(f32);
+            const edge_vals = [_]f32{
+                neg_inf,     -(limit + 0.5), -limit, -(limit - 0.5), -1.0,
+                neg0,        0.0,            1.0,    limit - 0.5,    limit,
+                limit + 0.5, pos_inf,        qnan,   nnan,           pnan,
+            };
+            var g_edges_f32: [225]f32 = undefined;
+            var x_edges_f32: [225]f32 = undefined;
+            for (edge_vals, 0..) |gv, i| {
+                for (edge_vals, 0..) |xv, j| {
+                    g_edges_f32[i * 15 + j] = gv;
+                    x_edges_f32[i * 15 + j] = xv;
+                }
+            }
+            const g_edge = try Fns.makeEdgeArray(&case, if (ci == 0) "ge0" else "ge1", dt, &g_edges_f32);
+            const x_edge = try Fns.makeEdgeArray(&case, if (ci == 0) "xe0" else "xe1", dt, &x_edges_f32);
+
+            const st0 = cf.statsSnapshot();
+            const got_edge = try Fns.applyVec(comp, &.{ g_edge, x_edge });
+            defer _ = m.mlx_vector_array_free(got_edge);
+            const st1 = cf.statsSnapshot();
+            try std.testing.expectEqual(@as(usize, 1), p.calls);
+            try std.testing.expectEqual(st0.fused_by_kind[@backingInt(cf.ChainKind.swiglu_oai)] + 1, st1.fused_by_kind[@backingInt(cf.ChainKind.swiglu_oai)]);
+            const ref_edge = try Fns.applyVec(eager, &.{ g_edge, x_edge });
+            defer _ = m.mlx_vector_array_free(ref_edge);
+            var r_e = m.mlx_array_new();
+            var g_e = m.mlx_array_new();
+            defer _ = m.mlx_array_free(r_e);
+            defer _ = m.mlx_array_free(g_e);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r_e, ref_edge, 0));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g_e, got_edge, 0));
+            try Fns.expectExactBytes(r_e, g_e, s);
+
+            // 2. GPT-OSS decode (1x4x1x2880 -> vv), large (>=65536 -> vvn), broadcast (4x1 x 4x64 -> g2),
+            //    and transposed non-contiguous (4x4 -> g2 after contiguous cache hit).
+            if (ci == 0) {
+                const g_dec_2d = (try case.mlxInput("g_dec", dt, &.{ 4, 2880 }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const x_dec_2d = (try case.mlxInput("x_dec", dt, &.{ 4, 2880 }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const g_big_3d = (try case.mlxInput("g_big", dt, &.{ 32, 4, 2880 }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const x_big_3d = (try case.mlxInput("x_big", dt, &.{ 32, 4, 2880 }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const g_bc_1d = (try case.mlxInput("g_bc", dt, &.{4}, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const x_bc = (try case.mlxInput("x_bc", dt, &.{ 4, 64 }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const g_sq = (try case.mlxInput("g_sq", dt, &.{ 4, 4 }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                const x_sq = (try case.mlxInput("x_sq", dt, &.{ 4, 4 }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+                var g_dec = m.mlx_array_new();
+                var x_dec = m.mlx_array_new();
+                var g_big = m.mlx_array_new();
+                var x_big = m.mlx_array_new();
+                var g_bc = m.mlx_array_new();
+                var g_sq_t = m.mlx_array_new();
+                defer _ = m.mlx_array_free(g_dec);
+                defer _ = m.mlx_array_free(x_dec);
+                defer _ = m.mlx_array_free(g_big);
+                defer _ = m.mlx_array_free(x_big);
+                defer _ = m.mlx_array_free(g_bc);
+                defer _ = m.mlx_array_free(g_sq_t);
+                const sh_dec = [_]c_int{ 1, 4, 1, 2880 };
+                const sh_big = [_]c_int{ 32, 4, 1, 2880 };
+                const sh_bc = [_]c_int{ 4, 1 };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&g_dec, g_dec_2d, &sh_dec, 4, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x_dec, x_dec_2d, &sh_dec, 4, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&g_big, g_big_3d, &sh_big, 4, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x_big, x_big_3d, &sh_big, 4, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&g_bc, g_bc_1d, &sh_bc, 2, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&g_sq_t, g_sq, s));
+
+                const pair_list = [_][2]m.mlx_array{
+                    .{ g_dec, x_dec },
+                    .{ g_big, x_big },
+                    .{ g_bc, x_bc },
+                    .{ g_sq, x_sq },
+                    .{ g_sq_t, x_sq },
+                };
+                for (pair_list) |pr| {
+                    const st_a = cf.statsSnapshot();
+                    const gv = try Fns.applyVec(comp, &.{ pr[0], pr[1] });
+                    defer _ = m.mlx_vector_array_free(gv);
+                    const st_b = cf.statsSnapshot();
+                    try std.testing.expectEqual(st_a.fused_by_kind[@backingInt(cf.ChainKind.swiglu_oai)] + 1, st_b.fused_by_kind[@backingInt(cf.ChainKind.swiglu_oai)]);
+                    const rv = try Fns.applyVec(eager, &.{ pr[0], pr[1] });
+                    defer _ = m.mlx_vector_array_free(rv);
+                    var r0 = m.mlx_array_new();
+                    var g0 = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(r0);
+                    defer _ = m.mlx_array_free(g0);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r0, rv, 0));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g0, gv, 0));
+                    try Fns.expectExactBytes(r0, g0, s);
+                }
+
+                // 3. Mutant closures must NOT fuse and must still match eager bit-for-bit:
+                //    (a) reversed minimum(limit, gate); (b) asymmetric clip(-5, 7)
+                var p_swap = p;
+                p_swap.swap_gate_min = true;
+                var p_asym = p;
+                p_asym.asym_lo = try Fns.makeScalar(&case, "lo_m5", dt, -5.0);
+                for ([_]*OaiPayload{ &p_swap, &p_asym }) |mp| {
+                    const m_eager = m.mlx_closure_new_func_payload(Fns.clsSwigluOai, mp, null);
+                    defer _ = m.mlx_closure_free(m_eager);
+                    var m_comp: m.mlx_closure = .{ .ctx = null };
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&m_comp, m_eager, true));
+                    defer _ = m.mlx_closure_free(m_comp);
+
+                    const st_m0 = cf.statsSnapshot();
+                    const mv = try Fns.applyVec(m_comp, &.{ g_edge, x_edge });
+                    defer _ = m.mlx_vector_array_free(mv);
+                    const st_m1 = cf.statsSnapshot();
+                    try std.testing.expectEqual(st_m0.fused_by_kind[@backingInt(cf.ChainKind.swiglu_oai)], st_m1.fused_by_kind[@backingInt(cf.ChainKind.swiglu_oai)]);
+                    const rv = try Fns.applyVec(m_eager, &.{ g_edge, x_edge });
+                    defer _ = m.mlx_vector_array_free(rv);
+                    var r0 = m.mlx_array_new();
+                    var g0 = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(r0);
+                    defer _ = m.mlx_array_free(g0);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r0, rv, 0));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g0, mv, 0));
+                    try Fns.expectExactBytes(r0, g0, s);
+                }
+            }
+        }
+
+        try case.finish();
+    }
+}
