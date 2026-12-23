@@ -1143,7 +1143,7 @@ const ActiveStream = struct {
     }
 
     fn effectiveCompletedEpoch(self: *const ActiveStream) u64 {
-        return @max(self.completed_epoch.load(.acquire), self.event.signaledValue());
+        return self.completedEpochFast();
     }
 
     /// Single owner for CPU-signalling `self.event` (R2-1: only called once every epoch < `ep` is terminal).
@@ -1371,6 +1371,10 @@ const ActiveStream = struct {
                     next_ht = cand;
                 }
                 if (next_ht > cur_ht) {
+                    // Publish `completed_epoch` strictly over the contiguous prefix, AFTER recording
+                    // any failure for `ep` and BEFORE publishing `handled_through` + broadcasting
+                    // `handler_cv`, so any woken waiter or `isEpochTerminal` reader sees it.
+                    self.advanceCompletedEpoch(next_ht);
                     self.handled_through.store(next_ht, .release);
                 }
             } else if (!ok and ep != EPOCH_NONE) {
@@ -1399,16 +1403,12 @@ const ActiveStream = struct {
         }
     }
 
-    /// Fact 1 ("terminal through E"): event value >= E, dense and never ahead of a
-    /// running epoch. Used by cross-stream waits and host readback fast paths.
+    /// Fact 1 ("terminal through E"): `completed_epoch >= E`, dense over the contiguous
+    /// prefix of completed command buffers and never ahead of a still-running earlier epoch.
+    /// Used by host readback fast paths and release checks without per-CB GPU event signals.
     fn isEpochTerminal(self: *ActiveStream, target_epoch: u64) bool {
         if (target_epoch == EPOCH_NONE) return true;
-        if (target_epoch <= self.completedEpochFast()) return true;
-        const open_ep = self.currentOpenEpochFast();
-        if (open_ep != EPOCH_NONE and target_epoch >= open_ep) return false;
-        const hw = self.event.signaledValue();
-        if (hw > EPOCH_NONE) self.advanceCompletedEpoch(hw);
-        return target_epoch <= hw;
+        return target_epoch <= self.completedEpochFast();
     }
 
     /// Alias kept for existing terminal-fact readers (pool, const rings, deferred frees).
@@ -1799,7 +1799,8 @@ const ActiveStream = struct {
     /// The owner's ONLY commit path (§3):
     /// 1. Drain busy ring slot `slot_idx` (S05: never drop the new CB).
     /// 2. Register the completion callback (every backend installs the mandatory hook in `commitAsync`).
-    /// 3. Encode `signal(ep)` + commit residency.
+    /// 3. Commit residency (no per-CB GPU `encodeSignalEvent`: Metal serializes CBs carrying shared-event
+    ///    signals on the same queue; completion handlers advance `completed_epoch` over the contiguous prefix).
     /// 4. Commit async + place in inflight ring.
     fn commitAndTrackLocked(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!void {
         var cb = cb_ptr.take();
@@ -1820,16 +1821,7 @@ const ActiveStream = struct {
             return e;
         };
 
-        // 3. Encode GPU `signal(ep)` + commit residency.
-        self.encodeSignalEventOwner(cb, ep) catch |e| {
-            cb.release();
-            if (ep > 1) {
-                _ = self.makeCommittedEpochTerminalAndHandledLocked(ep - 1, false);
-            }
-            self.completeEpoch(ep, false);
-            _ = self.submitted_epoch.fetchMax(ep, .release);
-            return e;
-        };
+        // 3. Commit residency (explicit GPU event signals are reserved for cross-stream handoffs).
         if (self.residency_stream) |rs| {
             rs.commitResidency();
         }
@@ -1849,11 +1841,10 @@ const ActiveStream = struct {
         self.inflight[slot_idx] = .{ .epoch = ep, .cb = cb };
         _ = self.submitted_epoch.fetchMax(ep, .release);
 
-        const hw_done = self.event.signaledValue();
-        if (hw_done > self.reaped_epoch) {
-            self.advanceCompletedEpoch(hw_done);
-            self.reapCompletedSlotsLocked(hw_done);
-            self.reaped_epoch = hw_done;
+        const done = self.completedEpochFast();
+        if (done > self.reaped_epoch) {
+            self.reapCompletedSlotsLocked(done);
+            self.reaped_epoch = done;
         }
     }
 

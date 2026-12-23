@@ -2002,6 +2002,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
         var next_ev_id: std.atomic.Value(usize) = .init(0x7000);
         var ev_vals: [8]std.atomic.Value(u64) = @splat(.init(0));
         var last_stream0_sig_committed: std.atomic.Value(u64) = .init(0);
+        var stream0_cbs_committed: std.atomic.Value(u64) = .init(0);
 
         fn reset() void {
             mu = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -2012,6 +2013,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
             next_ev_id.store(0x7000, .release);
             for (&ev_vals) |*v| v.store(0, .release);
             last_stream0_sig_committed.store(0, .release);
+            stream0_cbs_committed.store(0, .release);
         }
 
         fn evIndex(raw: *anyopaque) usize {
@@ -2094,6 +2096,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
         }
         fn cmdCommitAsync(raw: *anyopaque) Error!void {
             const cb: *EventCb = @ptrCast(@alignCast(raw));
+            _ = stream0_cbs_committed.fetchAdd(1, .acq_rel);
             if (cb.sig_ev) |sev| {
                 if (evIndex(sev) == 0) {
                     _ = last_stream0_sig_committed.fetchMax(cb.sig_val, .acq_rel);
@@ -2165,7 +2168,8 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
     try sa.runtimeFlushStream0(rt);
 
     try sa.runtimeSyncAll(rt);
-    try std.testing.expectEqual(prod_ep, EventWorker.last_stream0_sig_committed.load(.acquire));
+    try std.testing.expectEqual(prod_ep, EventWorker.stream0_cbs_committed.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), EventWorker.last_stream0_sig_committed.load(.acquire));
 }
 
 // ── Test 21 (Residency rev 2.7 D3 Test 2 & Mutant 4): built-in CUDA/HIP/rdna4 hook refusal + zero-hold CB hook ──

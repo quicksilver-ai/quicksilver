@@ -27,6 +27,7 @@ fn sleepMs(ms: u32) void {
 const FakeCmdBuf = struct {
     backend: *FakeGpuBackend = undefined,
     in_use: bool = false,
+    commit_epoch: u64 = 0,
     signal_epoch: u64 = 0,
     handler_fn: ?hal.CmdCompletedFn = null,
     handler_ctx: ?*anyopaque = null,
@@ -53,6 +54,8 @@ const FakeGpuBackend = struct {
 
     committed_epochs: [512]u64 = @splat(0),
     committed_len: usize = 0,
+    next_commit_epoch: u64 = 0,
+    gpu_signal_calls: u32 = 0,
     cpu_signals: [64]u64 = @splat(0),
     cpu_signals_len: usize = 0,
     wait_calls: u32 = 0,
@@ -171,7 +174,7 @@ const FakeGpuBackend = struct {
         while (i > 0) {
             i -= 1;
             const slot = &self.pool[i % self.pool.len];
-            if (slot.in_use and slot.committed and slot.signal_epoch == ep) return slot;
+            if (slot.in_use and slot.committed and slot.commit_epoch == ep) return slot;
         }
         return null;
     }
@@ -344,10 +347,8 @@ const FakeGpuBackend = struct {
         const self = cb.backend;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.gpu_signal_calls += 1;
         cb.signal_epoch = value;
-        cb.faulted = (self.fault_epoch != 0 and self.fault_epoch == value);
-        cb.not_terminal = (self.not_terminal_epoch != 0 and self.not_terminal_epoch == value);
-        cb.inject_wait_fail = (self.inject_wait_fail_epoch != 0 and self.inject_wait_fail_epoch == value);
     }
 
     fn cmdBeginCompute(cmd: *anyopaque) ext.Error!*anyopaque {
@@ -380,8 +381,14 @@ const FakeGpuBackend = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         cb.committed = true;
+        self.next_commit_epoch += 1;
+        const ep = if (cb.signal_epoch != 0) cb.signal_epoch else self.next_commit_epoch;
+        cb.commit_epoch = ep;
+        cb.faulted = (self.fault_epoch != 0 and self.fault_epoch == ep);
+        cb.not_terminal = (self.not_terminal_epoch != 0 and self.not_terminal_epoch == ep);
+        cb.inject_wait_fail = (self.inject_wait_fail_epoch != 0 and self.inject_wait_fail_epoch == ep);
         if (self.committed_len < self.committed_epochs.len) {
-            self.committed_epochs[self.committed_len] = cb.signal_epoch;
+            self.committed_epochs[self.committed_len] = ep;
             self.committed_len += 1;
         }
         if (self.commit_events_len < self.commit_events.len) {
@@ -1111,21 +1118,27 @@ test "slice A: 5b out-of-order handlers advance handled_through only over contig
     _ = try sa.openEager(&st);
     try sa.flushAsync(&st);
 
-    // GPU signals all 3 epochs (Fact 1 "terminal" is true), while handlers fire 3 -> 2 -> 1.
-    fake.signalGpuEvent(3);
-    try std.testing.expect(sa.isTerminal(&st, 3));
-    try std.testing.expect(!sa.isSucceeded(&st, 3));
-
+    // Handlers fire 3 -> 2 -> 1 while earlier epochs are still running. Neither
+    // `completed_epoch` (`isTerminal`) nor `handled_through` (`isSucceeded`) may advance
+    // past an incomplete earlier epoch.
     fake.runHandler(3, true);
     try std.testing.expectEqual(@as(u64, 0), sa.handledThrough(&st));
+    try std.testing.expectEqual(@as(u64, 0), sa.completedEpoch(&st));
+    try std.testing.expect(!sa.isTerminal(&st, 3));
     try std.testing.expect(!sa.isSucceeded(&st, 3));
 
     fake.runHandler(2, true);
     try std.testing.expectEqual(@as(u64, 0), sa.handledThrough(&st));
+    try std.testing.expectEqual(@as(u64, 0), sa.completedEpoch(&st));
+    try std.testing.expect(!sa.isTerminal(&st, 2));
     try std.testing.expect(!sa.isSucceeded(&st, 2));
 
     fake.runHandler(1, true);
     try std.testing.expectEqual(@as(u64, 3), sa.handledThrough(&st));
+    try std.testing.expectEqual(@as(u64, 3), sa.completedEpoch(&st));
+    try std.testing.expect(sa.isTerminal(&st, 1));
+    try std.testing.expect(sa.isTerminal(&st, 2));
+    try std.testing.expect(sa.isTerminal(&st, 3));
     try std.testing.expect(sa.isSucceeded(&st, 1));
     try std.testing.expect(sa.isSucceeded(&st, 2));
     try std.testing.expect(sa.isSucceeded(&st, 3));
@@ -1562,4 +1575,121 @@ test "slice A (#1309): async completion handler alone captures backend cause wit
     try std.testing.expectError(error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, ext_open.epoch));
     const msg2 = qs.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("CommandBufferExecutionFailed", msg2);
+}
+
+test "slice A: out-of-order command buffer completion never makes later epoch look complete" {
+    // Part A: normal commits emit zero per-CB GPU shared-event signals, and when CB 2
+    // finishes on GPU before CB 1 (which really happens with two CBs executing concurrently),
+    // neither `isTerminal(2)` nor a blocked waiter on epoch 2 may observe completion until CB 1 finishes.
+    {
+        var fake: FakeGpuBackend = .{ .auto_complete = false };
+        defer fake.deinit();
+        var st: sa.EpochStream = undefined;
+        try sa.initInPlace(&st, fake.stream(), fake.event());
+        defer sa.deinit(&st);
+        defer fake.finishAllPending();
+
+        try std.testing.expectEqual(@as(u64, 1), try sa.openEager(&st));
+        try sa.flushAsync(&st);
+        try std.testing.expectEqual(@as(u64, 2), try sa.openEager(&st));
+        try sa.flushAsync(&st);
+        try std.testing.expectEqual(@as(u64, 3), try sa.openEager(&st));
+        try sa.flushAsync(&st);
+
+        // No per-CB GPU encodeSignalEvent calls on normal single-stream commits.
+        try std.testing.expectEqual(@as(u32, 0), fake.gpu_signal_calls);
+
+        // CB 2 and CB 3 complete before CB 1: epochs 1, 2, 3 must all remain non-terminal.
+        fake.finishEpoch(2, true);
+        fake.finishEpoch(3, true);
+        try std.testing.expectEqual(@as(u64, 0), sa.completedEpoch(&st));
+        try std.testing.expectEqual(@as(u64, 0), sa.handledThrough(&st));
+        try std.testing.expect(!sa.isTerminal(&st, 1));
+        try std.testing.expect(!sa.isTerminal(&st, 2));
+        try std.testing.expect(!sa.isTerminal(&st, 3));
+        try std.testing.expect(!sa.isSucceeded(&st, 2));
+
+        // A waiter on epoch 2 must stay blocked while CB 1 is still running, and upon waking
+        // must immediately observe `completed_epoch >= 2` (`isTerminal(2) == true`).
+        var waiter_done = std.atomic.Value(bool).init(false);
+        var saw_terminal_on_wake = std.atomic.Value(bool).init(false);
+        const WaitCtx = struct {
+            st: *sa.EpochStream,
+            done: *std.atomic.Value(bool),
+            saw_term: *std.atomic.Value(bool),
+            fn run(ctx: @This()) void {
+                sa.waitForEpochTerminal(ctx.st, 2);
+                ctx.saw_term.store(sa.isTerminal(ctx.st, 2) and sa.completedEpoch(ctx.st) >= 2, .release);
+                ctx.done.store(true, .release);
+            }
+        };
+        const t_w = try std.Thread.spawn(.{}, WaitCtx.run, .{WaitCtx{
+            .st = &st,
+            .done = &waiter_done,
+            .saw_term = &saw_terminal_on_wake,
+        }});
+        sleepMs(20);
+        try std.testing.expect(!waiter_done.load(.acquire));
+
+        // Once CB 1 finishes, contiguous prefix advances 0 -> 3 and unblocks the waiter.
+        fake.finishEpoch(1, true);
+        t_w.join();
+        try std.testing.expect(waiter_done.load(.acquire));
+        try std.testing.expect(saw_terminal_on_wake.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 3), sa.completedEpoch(&st));
+        try std.testing.expectEqual(@as(u64, 3), sa.handledThrough(&st));
+        try std.testing.expect(sa.isSucceeded(&st, 1));
+        try std.testing.expect(sa.isSucceeded(&st, 2));
+        try std.testing.expect(sa.isSucceeded(&st, 3));
+    }
+
+    // Part B: out-of-order fault on CB 2 before CB 1 finishes must record failure BEFORE
+    // publishing `completed_epoch` / `handled_through` once CB 1 completes.
+    {
+        var fake: FakeGpuBackend = .{ .auto_complete = false };
+        defer fake.deinit();
+        var st: sa.EpochStream = undefined;
+        try sa.initInPlace(&st, fake.stream(), fake.event());
+        defer sa.deinit(&st);
+        defer fake.finishAllPending();
+
+        _ = try sa.openEager(&st);
+        try sa.flushAsync(&st);
+        _ = try sa.openEager(&st);
+        try sa.flushAsync(&st);
+
+        fake.finishEpoch(2, false);
+        try std.testing.expect(sa.isFailed(&st, 2));
+        try std.testing.expectEqual(@as(u64, 0), sa.completedEpoch(&st));
+        try std.testing.expect(!sa.isTerminal(&st, 1));
+        try std.testing.expect(!sa.isTerminal(&st, 2));
+
+        var waiter_failed = std.atomic.Value(bool).init(false);
+        var waiter_saw_term = std.atomic.Value(bool).init(false);
+        const FailWaitCtx = struct {
+            st: *sa.EpochStream,
+            failed: *std.atomic.Value(bool),
+            saw_term: *std.atomic.Value(bool),
+            fn run(ctx: @This()) void {
+                const res = sa.waitForEpoch(ctx.st, 2);
+                ctx.saw_term.store(sa.isTerminal(ctx.st, 2), .release);
+                ctx.failed.store(res == error.CommandBufferExecutionFailed, .release);
+            }
+        };
+        const t_f = try std.Thread.spawn(.{}, FailWaitCtx.run, .{FailWaitCtx{
+            .st = &st,
+            .failed = &waiter_failed,
+            .saw_term = &waiter_saw_term,
+        }});
+        sleepMs(20);
+        try std.testing.expect(!waiter_failed.load(.acquire));
+
+        fake.finishEpoch(1, true);
+        t_f.join();
+        try std.testing.expect(waiter_saw_term.load(.acquire));
+        try std.testing.expect(waiter_failed.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 2), sa.completedEpoch(&st));
+        try std.testing.expect(sa.isSucceeded(&st, 1));
+        try std.testing.expect(!sa.isSucceeded(&st, 2));
+    }
 }
