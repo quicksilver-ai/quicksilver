@@ -588,8 +588,8 @@ fn stockBinaryContract(comptime op: BinaryOp, comptime dt: ext.DType) op_contrac
                 .rank = op_contract.Rank.any,
                 .dtypes = op_contract.DTypeSet.only(out_dt),
                 .dtype_as = null,
-                .layout = .init(.{ .stock = .row_contiguous }),
-                .extent = .exact,
+                .layout = .init(.{ .stock = .strided }), // a contiguous input gives the output its strides
+                .extent = .at_least,
                 .in_place_with = null,
             },
         }),
