@@ -102,7 +102,7 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
 
     // 119 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal,
     // qs_matmul_gen_{bf16,f32,f16} with #1369 and qs_elem_rope_{bf16,f32} with #1371),
-    // plus 6 arange kernels for the integer dtypes stock MLX accepts, plus 5 binary kernels for
+    // plus 5 binary kernels for
     // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
     // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
     // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
@@ -110,9 +110,10 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190), minus 4 legacy hand-written
     // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369),
-    // minus 4 qs_where kernels replaced by MLX's ternary kernels (#1369).
-    try std.testing.expectEqual(@as(usize, 100), total_entries);
+    // minus 4 qs_where and 5 qs_arange kernels replaced by MLX's ternary and arange kernels (#1369).
+    try std.testing.expectEqual(@as(usize, 89), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_where_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_arange_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_bf16") == null);

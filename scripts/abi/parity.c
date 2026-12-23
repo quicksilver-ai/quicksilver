@@ -541,6 +541,19 @@ static void f_arange_step(const row *r) {
     double start=pairs[r->param][0],step=pairs[r->param][1];
     RUN(mlx_arange(&y,start,start+(r->dims[0]-.5)*step,step,r->dt,s));
 }
+// param 0: stop behind start; 1: an infinite step toward stop; 2: away from it; 3: every refusal.
+static void f_arange_edge(const row *r) {
+    if(r->param==3) {
+        static const double bad[][3]={{NAN,1,1},{0,NAN,1},{0,1,NAN},{INFINITY,1,1},{0,INFINITY,1},{0,1,0},{0,3e9,1}};
+        int32_t refused[8];
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        for(int i=0;i<7;i++) refused[i]=mlx_arange(&y,bad[i][0],bad[i][1],bad[i][2],MLX_FLOAT32,s)!=0;
+        refused[7]=mlx_arange(&y,0,4,1,MLX_BOOL,s)!=0;
+        mlx_set_error_handler(report_error,NULL,NULL);
+        emit_ints(r->id,refused,8);
+    } else if(r->param==1) RUN(mlx_arange(&y,2.75,-10,-INFINITY,r->dt,s));
+    else RUN_EMPTY(mlx_arange(&y,2.75,r->param ? 10 : -10,r->param ? -INFINITY : 1,MLX_FLOAT16,s));
+}
 static void f_full(const row *r) {
     mlx_array low=mlx_array_new_float(.25f);
     RUN(mlx_full(&y,r->dims,r->rank,low,r->dt,s));

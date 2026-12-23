@@ -155,6 +155,7 @@ FORMS = {
     'where_layout': (1, ANY, tuple(range(13)) + tuple(range(20, 33)) + tuple(range(40, 53))),
     'where_strides': (1, ANY, tuple(range(13)) + tuple(range(20, 33)) + tuple(range(40, 53))),
     'where_edge': (0, (0, 0), (0, 1, 2)),
+    'arange_edge': (0, (0, 1), (0, 1, 2, 3)),
     'take': (2, (2, 2), None), 'take_axis': (2, (2, 2), None), 'take_along_axis': (2, (2, 2), None),
     'swapaxes': (1, (2, 2), None), 'transpose_axes': (1, (2, 2), None), 'expand_dims': (1, ANY, None),
     'expand_dims_axes': (1, (2, 3), (0, 1)), 'expand_dims_axes_strides': (1, (2, 3), (0, 1, 2)),

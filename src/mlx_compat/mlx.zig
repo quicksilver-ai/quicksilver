@@ -33,6 +33,7 @@ pub const stock_binary = @import("stock_binary.zig");
 pub const stock_reduce = @import("stock_reduce.zig");
 pub const stock_kernel = @import("stock_kernel.zig");
 pub const stock_ternary = @import("stock_ternary.zig");
+pub const stock_arange = @import("stock_arange.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -2826,7 +2827,7 @@ const LazyInitSpec = struct {
     in_progress: bool = false,
     op: union(enum) {
         fill: struct { bits: u64 },
-        arange: struct { scalars: [2]u64, count: u32 },
+        arange: struct { scalars: [2]u64 },
         uniform: struct { key: LazyKey, low: LazyUniformBound, high: LazyUniformBound },
         normal: struct {
             key: LazyKey,
@@ -4255,7 +4256,7 @@ fn makeLazyInitBox(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Er
 fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Error!*ArrayBox {
     return switch (spec.op) {
         .fill => |f| allocFillBoxConstant(dims, dt, 0.0, f.bits),
-        .arange => |a| materializeArange(dims, dt, a.scalars, a.count),
+        .arange => |a| materializeArange(dims, dt, a.scalars),
         .uniform => |u| materializeRandomUniform(dims, dt, u.key, u.low, u.high),
         .normal => |n| if (n.loc_box != null or n.scale_box != null)
             materializeRandomNormalBroadcast(dims, dt, n.key, n.loc_box, n.scale_box)
@@ -11694,60 +11695,47 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
     return mlx_copy(res, bcast, mlx_default_gpu_stream_new());
 }
 
-fn materializeArange(dims: []const i32, dt: ext.DType, scalars: [2]u64, count: u32) ext.Error!*ArrayBox {
-    if (count == 0) return allocOutputBox(dims, dt);
-    const fn_name: [:0]const u8 = switch (dt) {
-        .float32 => "qs_arange_f32",
-        .bfloat16 => "qs_arange_bf16",
-        .float16 => "qs_arange_f16",
-        .int8 => "qs_arange_i8",
-        .int16 => "qs_arange_i16",
-        .int32 => "qs_arange_i32",
-        .int64 => "qs_arange_i64",
-        .uint8 => "qs_arange_u8",
-        .uint16 => "qs_arange_u16",
-        .uint32 => "qs_arange_u32",
-        .uint64 => "qs_arange_u64",
-        .bool_ => unreachable,
-    };
+fn materializeArange(dims: []const i32, dt: ext.DType, scalars: [2]u64) ext.Error!*ArrayBox {
+    if (dims[0] == 0) return allocOutputBox(dims, dt);
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, s: [2]u64, n: u32, nm: [:0]const u8) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensor(outs[0].outputTensor(), 0);
-            try enc.setValue(u64, &s[0], 1);
-            try enc.setValue(u64, &s[1], 2);
-            try enc.setValue(u32, &n, 3);
-            try enc.dispatchThreads(.{ n, 1, 1 }, .{ @min(n, 256), 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, s: [2]u64) ext.Error!void {
+            return stock_arange.encodeArange(ctx, enc, outs[0].outputTensor(), s);
         }
     };
-    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt }, Runner.run, .{ scalars, count, fn_name });
+    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt }, Runner.run, .{scalars}) catch |e| {
+        _ = failStockKernel(stock_arange.kernelName(dt).sliceZ(), e);
+        return e;
+    };
 }
 
+/// Stock's `arange` (mlx/ops.cpp:185-227): its checks and its length.
 pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
-    // Stock's checks and length (ops.cpp arange): an infinite step toward stop gives one element,
-    // start; a length above INT_MAX is refused.
-    const dt = toQsDType(dtype) catch return -1;
-    if (dt == .bool_) return -1;
-    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step) or step == 0.0) return -1;
-    const toward_stop = (step > 0 and start < stop) or (step < 0 and start > stop);
-    const one_step = std.math.isInf(step) and toward_stop;
-    const real_size = if (one_step) 1.0 else @ceil((stop - start) / step);
-    if (!(real_size <= std.math.maxInt(i32))) return -1;
-    const count: u32 = if (real_size <= 0) 0 else @intFromFloat(real_size);
-    const dims = [_]i32{@intCast(count)};
-    const scalars = arangeScalars(dt, start, if (one_step) 0 else step);
+    const dt = toQsDType(dtype) catch return failErr("[Arange::eval_gpu] Does not support type.");
+    if (dt == .bool_) return failErr("bool not supported for arange.");
+    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step)) return failErr("[arange] Cannot compute length.");
+    if (step == 0.0) return failErr("[arange] step must be nonzero.");
+    if (std.math.isInf(step) and ((step > 0 and start < stop) or (step < 0 and start > stop))) {
+        const one = arangeScalars(dt, start, 0)[0]; // array({start}, dtype)
+        const out = mlx_array_new_data(&one, &[_]c_int{1}, 1, dtype);
+        if (out.ctx == null) return -1;
+        assignResult(res, deviceBoxFromArr("arange", out).?);
+        return 0;
+    }
+    const real_size = @ceil((stop - start) / step);
+    if (real_size > std.math.maxInt(i32)) return failErr("[arange] Maximum size exceeded.");
+    const dims = [_]i32{@max(safeFloatToInt(i32, real_size), 0)};
+    const scalars = arangeScalars(dt, start, step);
     if (tls_session == null) {
-        const spec = std.heap.c_allocator.create(LazyInitSpec) catch return -1;
-        spec.* = .{ .op = .{ .arange = .{ .scalars = scalars, .count = count } } };
-        const out = makeLazyInitBox(&dims, dt, spec) catch {
+        const spec = std.heap.c_allocator.create(LazyInitSpec) catch return failErr("OutOfMemory");
+        spec.* = .{ .op = .{ .arange = .{ .scalars = scalars } } };
+        const out = makeLazyInitBox(&dims, dt, spec) catch |e| {
             spec.deinit();
-            return -1;
+            return failErr(@errorName(e));
         };
         assignResult(res, out);
         return 0;
     }
-    const out = materializeArange(&dims, dt, scalars, count) catch return -1;
+    const out = materializeArange(&dims, dt, scalars) catch return -1;
     assignResult(res, out);
     return 0;
 }
