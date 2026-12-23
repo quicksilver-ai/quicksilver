@@ -126,7 +126,8 @@ pub const MapCore = struct {
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
     smem_bytes: u32,
-    minimal_metal_attrs: bool,
+    smem_decls: []const c.SmemArrayDecl,
+    metal_attrs: c.MetalAttrProfile,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: MapSlots,
@@ -146,7 +147,8 @@ pub const MapCore = struct {
             .contract = contract,
             .operand_constraints = operand_constraints,
             .smem_bytes = 0,
-            .minimal_metal_attrs = false,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .slots = map_slots,
@@ -169,7 +171,33 @@ pub const MapCore = struct {
             .contract = contract,
             .operand_constraints = operand_constraints,
             .smem_bytes = smem_bytes,
-            .minimal_metal_attrs = true,
+            .smem_decls = &.{},
+            .metal_attrs = .minimal,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .slots = map_slots,
+            .slot_contracts = map_slot_contracts,
+        };
+    }
+
+    pub fn initTypedSmem(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        smem_decls: []const c.SmemArrayDecl,
+        metal_attrs: c.MetalAttrProfile,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        map_slots: MapSlots,
+        map_slot_contracts: MapSlotContracts,
+    ) MapCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .smem_bytes = 0,
+            .smem_decls = smem_decls,
+            .metal_attrs = metal_attrs,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .slots = map_slots,
@@ -1489,7 +1517,18 @@ const ValidateVisitor = struct {
         }
         if (root == .map) {
             const sb = root.map.smem_bytes;
-            if (sb > 32768 or (sb % 16) != 0) {
+            const sd = root.map.smem_decls;
+            if (sb > 0 and sd.len > 0) {
+                self.failure = .{
+                    .parent = root.id(),
+                    .child = root.id(),
+                    .slot = .root_core,
+                    .rule = .rule2_granularity_and_tile,
+                    .reason = "MapCore cannot specify both smem_bytes and smem_decls",
+                };
+                return;
+            }
+            if (sb > c.MAX_SMEM_BYTES or (sb % 16) != 0) {
                 self.failure = .{
                     .parent = root.id(),
                     .child = root.id(),
@@ -1498,6 +1537,18 @@ const ValidateVisitor = struct {
                     .reason = "MapCore smem_bytes must be <= 32768 and 16-byte aligned",
                 };
                 return;
+            }
+            if (sd.len > 0) {
+                if (c.validateSmemDecls(sd)) |reason| {
+                    self.failure = .{
+                        .parent = root.id(),
+                        .child = root.id(),
+                        .slot = .root_core,
+                        .rule = .rule2_granularity_and_tile,
+                        .reason = reason,
+                    };
+                    return;
+                }
             }
         }
         if (self.recordOperandsAndSymbol(root.id(), root.id(), .root_core, core_contract)) |fail| {
