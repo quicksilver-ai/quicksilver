@@ -16,7 +16,7 @@ const FakeEngineMode = enum {
     split_utf8,
     stop_seq,
     busy,
-    slow_stream,
+    hold_until_cancel,
     disconnect_stream,
     fail_midstream,
     cancel_finish,
@@ -25,6 +25,7 @@ const FakeEngineMode = enum {
 
 const FakeJob = struct {
     id: u64,
+    mode: FakeEngineMode,
     prompt_len: u32,
     max_tokens: u32,
     logprobs: u8,
@@ -33,6 +34,27 @@ const FakeJob = struct {
 };
 
 const FakeEngineState = struct {
+    /// Generous deadline for every condition wait in tests: never decides a passing
+    /// result, only turns a broken cancel or lost wake into a loud failure naming the wait (#1413).
+    const WAIT_TIMEOUT_MS: i64 = 3_000;
+    /// Hard upper bound on lockstep tokens emitted during a client-disconnect test (#1413).
+    const MAX_DISCONNECT_LOCKSTEP_TOKENS: u32 = 4096;
+
+    const OrderState = struct {
+        active_mode: FakeEngineMode = .normal,
+        opened_initial_mode: FakeEngineMode = .normal,
+        opened: bool = false,
+        wait_timeout_label: ?[]const u8 = null,
+        hold_reader: bool = false,
+        reader_parked: bool = false,
+        burst_done: bool = false,
+        lockstep_active: bool = false,
+        reader_tokens_decoded: u64 = 0,
+        disconnect_releases: u32 = 0,
+        disconnect_consumed: u32 = 0,
+        set_mode_waiters: u32 = 0,
+    };
+
     gpa: Allocator,
     io: std.Io,
     caps: qe.Caps = .{
@@ -44,8 +66,15 @@ const FakeEngineState = struct {
     },
     context_window: u32 = 128,
     vocab_size: u32 = 256,
-    mode: FakeEngineMode = .normal,
+    /// Initial mode copied into `order.active_mode` by `fakeOpen`. Never mutate after open;
+    /// always use `setMode(...)` (#1413).
+    initial_mode: FakeEngineMode = .normal,
     model_name: []const u8 = "fake-llm",
+
+    // Stress-test-only delay hooks (0 = disabled, used by #1413 slow-engine / slow-reader tests).
+    burst_write_delay_ns: u64 = 0,
+    reader_delay_ns: u64 = 0,
+    reader_delay_calls: std.atomic.Value(u32) = .init(0),
 
     // Last observed request sampling parameters (for assertion in tests).
     last_temp: f32 = -1,
@@ -76,6 +105,7 @@ const FakeEngineState = struct {
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
+    order: OrderState = .{},
     closing: bool = false,
     running_job_id: ?u64 = null,
     running_cancelled: bool = false,
@@ -115,6 +145,112 @@ const FakeEngineState = struct {
         };
     }
 
+    fn makeDeadline(self: *const FakeEngineState) std.Io.Clock.Timestamp {
+        return std.Io.Clock.Timestamp.fromNow(self.io, .{
+            .raw = std.Io.Duration.fromMilliseconds(WAIT_TIMEOUT_MS),
+            .clock = .awake,
+        });
+    }
+
+    fn recordWaitTimeoutLocked(self: *FakeEngineState, label: []const u8) void {
+        if (self.order.wait_timeout_label == null) {
+            self.order.wait_timeout_label = label;
+        }
+        std.debug.print("FakeEngineState WAIT TIMEOUT: {s}\n", .{label});
+        // Always release any parked reader so the failing test exits loudly instead of deadlocking.
+        self.order.hold_reader = false;
+        self.order.burst_done = true;
+        self.order.lockstep_active = false;
+        self.cond.broadcast(self.io);
+    }
+
+    fn waitCondLocked(self: *FakeEngineState, deadline: std.Io.Clock.Timestamp, label: []const u8) bool {
+        self.cond.waitTimeout(self.io, &self.mu, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Timeout => {
+                self.recordWaitTimeoutLocked(label);
+                return false;
+            },
+            error.Canceled => return false,
+        };
+        return true;
+    }
+
+    fn setMode(self: *FakeEngineState, next: FakeEngineMode) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.order.set_mode_waiters += 1;
+        defer self.order.set_mode_waiters -= 1;
+        self.cond.broadcast(self.io);
+        const deadline = self.makeDeadline();
+        while ((self.running_job_id != null or self.jobs.items.len > 0) and !self.closing) {
+            if (!self.waitCondLocked(deadline, "setMode: wait for worker idle")) {
+                return error.FakeEngineWaitTimeout;
+            }
+        }
+        self.order.active_mode = next;
+        self.cond.broadcast(self.io);
+    }
+
+    fn currentMode(self: *FakeEngineState) FakeEngineMode {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.order.active_mode;
+    }
+
+    fn waitFinishedCount(self: *FakeEngineState, target: u32) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const deadline = self.makeDeadline();
+        while (self.finished_count.load(.acquire) < target and !self.closing) {
+            if (!self.waitCondLocked(deadline, "waitFinishedCount: wait for finished")) {
+                return error.FakeEngineWaitTimeout;
+            }
+        }
+        if (self.order.wait_timeout_label != null) {
+            return error.FakeEngineWaitTimeout;
+        }
+    }
+
+    fn releaseDisconnect(self: *FakeEngineState) void {
+        self.mu.lockUncancelable(self.io);
+        self.order.disconnect_releases += 1;
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    fn expectNoWaitTimeout(self: *FakeEngineState) !void {
+        self.mu.lockUncancelable(self.io);
+        const lbl = self.order.wait_timeout_label;
+        self.mu.unlock(self.io);
+        if (lbl) |name| {
+            std.debug.print("FakeEngineState failed due to wait timeout: {s}\n", .{name});
+            return error.FakeEngineWaitTimeout;
+        }
+    }
+
+    fn onReaderTokenBytes(self: *FakeEngineState) void {
+        if (self.reader_delay_ns > 0) {
+            const call_idx = self.reader_delay_calls.fetchAdd(1, .acq_rel);
+            if (call_idx == 0 or (call_idx % 256 == 0)) {
+                self.io.sleep(std.Io.Duration.fromNanoseconds(@intCast(self.reader_delay_ns)), .awake) catch {};
+            }
+        }
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.order.hold_reader and !self.order.burst_done and !self.closing) {
+            self.order.reader_parked = true;
+            self.cond.broadcast(self.io);
+            const deadline = self.makeDeadline();
+            while (self.order.hold_reader and !self.order.burst_done and !self.closing) {
+                if (!self.waitCondLocked(deadline, "overflow_burst: reader wait for burst_done")) break;
+            }
+        }
+        if (self.order.lockstep_active) {
+            self.order.reader_tokens_decoded += 1;
+            self.cond.broadcast(self.io);
+        }
+    }
+
     fn workerMain(self: *FakeEngineState) void {
         while (true) {
             self.mu.lockUncancelable(self.io);
@@ -128,6 +264,7 @@ const FakeEngineState = struct {
             const job = self.jobs.orderedRemove(0);
             self.running_job_id = job.id;
             self.running_cancelled = job.cancelled;
+            self.cond.broadcast(self.io);
             self.mu.unlock(self.io);
 
             self.runJob(job);
@@ -135,13 +272,12 @@ const FakeEngineState = struct {
             self.mu.lockUncancelable(self.io);
             self.running_job_id = null;
             self.running_cancelled = false;
+            self.cond.broadcast(self.io);
             self.mu.unlock(self.io);
         }
     }
 
-    fn isJobCancelled(self: *FakeEngineState, id: u64) bool {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+    fn isJobCancelledLocked(self: *const FakeEngineState, id: u64) bool {
         if (self.closing) return true;
         if (self.running_job_id == id and self.running_cancelled) return true;
         for (self.jobs.items) |j| {
@@ -150,12 +286,21 @@ const FakeEngineState = struct {
         return false;
     }
 
+    fn isJobCancelled(self: *FakeEngineState, id: u64) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.isJobCancelledLocked(id);
+    }
+
     fn deliverFinished(self: *FakeEngineState, job: FakeJob, fin: *const qe.Event) void {
         // Increment BEFORE delivering `.finished` so `RequestBridge.finished_atomic`'s
         // release/acquire synchronization establishes a happens-before edge to callers
-        // that drain via `waitFinished()` / `srv_thread.join()`.
+        // that drain via `waitFinished()` / `srv_thread.join()` (#1305).
         _ = self.finished_count.fetchAdd(1, .acq_rel);
         _ = job.sink.event(job.sink.ctx, job.id, fin);
+        self.mu.lockUncancelable(self.io);
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
     }
 
     fn runJob(self: *FakeEngineState, job: FakeJob) void {
@@ -184,7 +329,7 @@ const FakeEngineState = struct {
             return;
         }
 
-        if (self.mode == .fail_midstream) {
+        if (job.mode == .fail_midstream) {
             const fin: qe.Event = .{
                 .kind = .finished,
                 .reason = .failed,
@@ -195,13 +340,75 @@ const FakeEngineState = struct {
             return;
         }
 
-        if (self.mode == .overflow_burst) {
-            var burst: [qs.stream_bridge.RING_CAPACITY + 76]u32 = @splat(200);
-            const ev: qe.Event = .{
+        if (job.mode == .overflow_burst) {
+            self.mu.lockUncancelable(self.io);
+            self.order.hold_reader = true;
+            self.order.reader_parked = false;
+            self.order.burst_done = false;
+            self.mu.unlock(self.io);
+            defer {
+                self.mu.lockUncancelable(self.io);
+                self.order.hold_reader = false;
+                self.order.burst_done = true;
+                self.cond.broadcast(self.io);
+                self.mu.unlock(self.io);
+            }
+
+            // 1. Emit 1 trigger token so the HTTP reader enters `onReaderTokenBytes` and parks.
+            const trig = [_]u32{200};
+            const trig_ev: qe.Event = .{
                 .kind = .tokens,
-                .tokens = qe.span(u32, &burst),
+                .tokens = qe.span(u32, &trig),
             };
-            _ = job.sink.event(job.sink.ctx, job.id, &ev);
+            if (job.sink.event(job.sink.ctx, job.id, &trig_ev) != .stop) {
+                var parked_ok = true;
+                {
+                    self.mu.lockUncancelable(self.io);
+                    defer self.mu.unlock(self.io);
+                    const deadline = self.makeDeadline();
+                    while (!self.order.reader_parked and !self.closing and !self.isJobCancelledLocked(job.id)) {
+                        if (!self.waitCondLocked(deadline, "overflow_burst: wait for reader_parked")) {
+                            parked_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!parked_ok) {
+                    const fail_fin: qe.Event = .{
+                        .kind = .finished,
+                        .reason = .failed,
+                        .verdict = qe.Verdict.refuse(.failed, "overflow_burst: wait for reader_parked"),
+                        .prompt_tokens = job.prompt_len,
+                    };
+                    self.deliverFinished(job, &fail_fin);
+                    return;
+                }
+
+                // 2. While the reader is parked inside `onReaderTokenBytes`, push `RING_CAPACITY + 1`
+                //    tokens so `SpscTokenRing` overflows by construction regardless of engine speed.
+                var burst: [qs.stream_bridge.RING_CAPACITY + 1]u32 = @splat(200);
+                var off: usize = 0;
+                while (off < burst.len) {
+                    const n = @min(@as(usize, 64), burst.len - off);
+                    const ev: qe.Event = .{
+                        .kind = .tokens,
+                        .tokens = qe.span(u32, burst[off .. off + n]),
+                    };
+                    if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) break;
+                    off += n;
+                    if (self.burst_write_delay_ns > 0 and off < burst.len) {
+                        self.io.sleep(std.Io.Duration.fromNanoseconds(@intCast(self.burst_write_delay_ns)), .awake) catch {};
+                    }
+                }
+            }
+
+            // 3. Unpark reader after the burst has overflowed the ring, then deliver `.finished`.
+            self.mu.lockUncancelable(self.io);
+            self.order.hold_reader = false;
+            self.order.burst_done = true;
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+
             const fin: qe.Event = .{
                 .kind = .finished,
                 .reason = .stop,
@@ -211,37 +418,216 @@ const FakeEngineState = struct {
             return;
         }
 
-        const seq: []const u32 = switch (self.mode) {
-            .normal => &.{ 200, 201, 202, 203 },
+        if (job.mode == .hold_until_cancel) {
+            const t_arr = [_]u32{200};
+            const ev: qe.Event = .{
+                .kind = .tokens,
+                .tokens = qe.span(u32, &t_arr),
+            };
+            if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
+                _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
+                const fin: qe.Event = .{
+                    .kind = .finished,
+                    .reason = .stop,
+                    .prompt_tokens = job.prompt_len,
+                };
+                self.deliverFinished(job, &fin);
+                return;
+            }
+            var wait_ok = true;
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                const deadline = self.makeDeadline();
+                while (!self.isJobCancelledLocked(job.id)) {
+                    if (!self.waitCondLocked(deadline, "hold_until_cancel: wait for cancel")) {
+                        wait_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!wait_ok) {
+                const fail_fin: qe.Event = .{
+                    .kind = .finished,
+                    .reason = .failed,
+                    .verdict = qe.Verdict.refuse(.failed, "hold_until_cancel: wait for cancel"),
+                    .prompt_tokens = job.prompt_len,
+                };
+                self.deliverFinished(job, &fail_fin);
+                return;
+            }
+            _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
+            const fin: qe.Event = .{
+                .kind = .finished,
+                .reason = .cancelled,
+                .prompt_tokens = job.prompt_len,
+            };
+            self.deliverFinished(job, &fin);
+            return;
+        }
+
+        if (job.mode == .disconnect_stream and job.max_tokens > 4) {
+            self.mu.lockUncancelable(self.io);
+            self.order.lockstep_active = true;
+            self.mu.unlock(self.io);
+            defer {
+                self.mu.lockUncancelable(self.io);
+                self.order.lockstep_active = false;
+                self.cond.broadcast(self.io);
+                self.mu.unlock(self.io);
+            }
+
+            // 1. Emit initial token so the client observes HTTP 200 + first SSE chunk.
+            const first_tok = [_]u32{200};
+            const first_ev: qe.Event = .{
+                .kind = .tokens,
+                .tokens = qe.span(u32, &first_tok),
+            };
+            if (job.sink.event(job.sink.ctx, job.id, &first_ev) == .stop) {
+                _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
+                const fin: qe.Event = .{
+                    .kind = .finished,
+                    .reason = .stop,
+                    .prompt_tokens = job.prompt_len,
+                };
+                self.deliverFinished(job, &fin);
+                return;
+            }
+
+            // 2. Wait for the test client to close its socket and call `releaseDisconnect()`,
+            //    or for an early cancel / close.
+            var release_ok = true;
+            var cancelled_early = false;
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                const deadline = self.makeDeadline();
+                while (self.order.disconnect_releases == self.order.disconnect_consumed and !self.isJobCancelledLocked(job.id)) {
+                    if (!self.waitCondLocked(deadline, "disconnect_stream: wait for releaseDisconnect")) {
+                        release_ok = false;
+                        break;
+                    }
+                }
+                if (release_ok) {
+                    if (self.isJobCancelledLocked(job.id)) {
+                        cancelled_early = true;
+                    } else {
+                        self.order.disconnect_consumed += 1;
+                    }
+                }
+            }
+            if (!release_ok) {
+                const fail_fin: qe.Event = .{
+                    .kind = .finished,
+                    .reason = .failed,
+                    .verdict = qe.Verdict.refuse(.failed, "disconnect_stream: wait for releaseDisconnect"),
+                    .prompt_tokens = job.prompt_len,
+                };
+                self.deliverFinished(job, &fail_fin);
+                return;
+            }
+            if (cancelled_early) {
+                _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
+                const fin: qe.Event = .{
+                    .kind = .finished,
+                    .reason = .cancelled,
+                    .prompt_tokens = job.prompt_len,
+                };
+                self.deliverFinished(job, &fin);
+                return;
+            }
+
+            // 3. Emit tokens in 1-token lockstep with `onReaderTokenBytes` until the server's
+            //    socket write hits EPIPE/ECONNRESET and invokes `fakeCancel`.
+            const cycle = [_]u32{ 200, 201, 202, 203 };
+            var step: u32 = 0;
+            while (step < MAX_DISCONNECT_LOCKSTEP_TOKENS) : (step += 1) {
+                self.mu.lockUncancelable(self.io);
+                if (self.isJobCancelledLocked(job.id)) {
+                    self.mu.unlock(self.io);
+                    _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
+                    const fin: qe.Event = .{
+                        .kind = .finished,
+                        .reason = .cancelled,
+                        .prompt_tokens = job.prompt_len,
+                    };
+                    self.deliverFinished(job, &fin);
+                    return;
+                }
+                const prev_decoded = self.order.reader_tokens_decoded;
+                self.mu.unlock(self.io);
+
+                const t_arr = [_]u32{cycle[step % cycle.len]};
+                const ev: qe.Event = .{
+                    .kind = .tokens,
+                    .tokens = qe.span(u32, &t_arr),
+                };
+                if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
+                    _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
+                    const fin: qe.Event = .{
+                        .kind = .finished,
+                        .reason = .stop,
+                        .prompt_tokens = job.prompt_len,
+                    };
+                    self.deliverFinished(job, &fin);
+                    return;
+                }
+
+                self.mu.lockUncancelable(self.io);
+                const deadline = self.makeDeadline();
+                var step_ok = true;
+                while (self.order.reader_tokens_decoded == prev_decoded and !self.isJobCancelledLocked(job.id)) {
+                    if (!self.waitCondLocked(deadline, "disconnect_stream: lockstep wait for reader or cancel")) {
+                        step_ok = false;
+                        break;
+                    }
+                }
+                self.mu.unlock(self.io);
+                if (!step_ok) {
+                    const fail_fin: qe.Event = .{
+                        .kind = .finished,
+                        .reason = .failed,
+                        .verdict = qe.Verdict.refuse(.failed, "disconnect_stream: lockstep wait for reader or cancel"),
+                        .prompt_tokens = job.prompt_len,
+                    };
+                    self.deliverFinished(job, &fail_fin);
+                    return;
+                }
+            }
+
+            self.mu.lockUncancelable(self.io);
+            self.recordWaitTimeoutLocked("disconnect_stream: exceeded MAX_DISCONNECT_LOCKSTEP_TOKENS");
+            self.mu.unlock(self.io);
+            const fail_fin: qe.Event = .{
+                .kind = .finished,
+                .reason = .failed,
+                .verdict = qe.Verdict.refuse(.failed, "disconnect_stream: exceeded MAX_DISCONNECT_LOCKSTEP_TOKENS"),
+                .prompt_tokens = job.prompt_len,
+            };
+            self.deliverFinished(job, &fail_fin);
+            return;
+        }
+
+        const seq: []const u32 = switch (job.mode) {
+            .normal, .disconnect_stream => &.{ 200, 201, 202, 203 },
             .split_utf8 => &.{ 200, 204, 205, 203 },
-            .stop_seq => &.{ 200, 201, 206, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207 },
-            .slow_stream => &.{ 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203 },
-            .disconnect_stream => &.{
-                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
-                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
-                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
-                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
-            },
+            .stop_seq => &.{ 200, 201, 206 },
             else => &.{ 200, 203 },
         };
 
         var emitted: u32 = 0;
         var reason: qe.Reason = .stop;
+        var stopped_early = false;
         for (seq) |tok| {
             if (emitted >= job.max_tokens) {
                 reason = .length;
+                stopped_early = true;
                 break;
-            }
-            if (self.mode == .slow_stream) {
-                self.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
-            } else if (self.mode == .disconnect_stream and emitted >= 1) {
-                self.io.sleep(std.Io.Duration.fromMilliseconds(15), .awake) catch {};
-            } else if (self.mode == .stop_seq and emitted >= 3) {
-                self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
             }
             if (self.isJobCancelled(job.id)) {
                 _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
                 reason = .cancelled;
+                stopped_early = true;
                 break;
             }
             const t_arr = [_]u32{tok};
@@ -260,13 +646,41 @@ const FakeEngineState = struct {
             if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
                 _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
                 reason = .stop;
+                stopped_early = true;
                 break;
             }
+        }
+        if (job.mode == .stop_seq and !stopped_early) {
+            // Wait deterministically for the reader to match "END" and call `cancel` (#1413).
+            var cancel_ok = true;
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                const deadline = self.makeDeadline();
+                while (!self.isJobCancelledLocked(job.id)) {
+                    if (!self.waitCondLocked(deadline, "stop_seq: wait for cancel")) {
+                        cancel_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!cancel_ok) {
+                const fail_fin: qe.Event = .{
+                    .kind = .finished,
+                    .reason = .failed,
+                    .verdict = qe.Verdict.refuse(.failed, "stop_seq: wait for cancel"),
+                    .prompt_tokens = job.prompt_len,
+                };
+                self.deliverFinished(job, &fail_fin);
+                return;
+            }
+            _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
+            reason = .cancelled;
         }
         if (emitted >= job.max_tokens and emitted < seq.len) {
             reason = .length;
         }
-        if (self.mode == .cancel_finish) {
+        if (job.mode == .cancel_finish) {
             reason = .cancelled;
         }
 
@@ -296,6 +710,12 @@ fn fakeOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*
         out.* = qe.Verdict.refuse(.failed, "fake state not configured");
         return null;
     };
+    st.mu.lockUncancelable(st.io);
+    st.order.active_mode = st.initial_mode;
+    st.order.opened_initial_mode = st.initial_mode;
+    st.order.opened = true;
+    st.mu.unlock(st.io);
+
     st.worker = std.Thread.spawn(.{}, FakeEngineState.workerMain, .{st}) catch {
         out.* = qe.Verdict.refuse(.failed, "spawn failed");
         return null;
@@ -320,6 +740,10 @@ fn fakeOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*
 fn fakeClose(e: *anyopaque) callconv(.c) void {
     const st: *FakeEngineState = @ptrCast(@alignCast(e));
     st.mu.lockUncancelable(st.io);
+    if (st.order.opened and st.initial_mode != st.order.opened_initial_mode) {
+        st.mu.unlock(st.io);
+        @panic("FakeEngineState.initial_mode mutated after open; use setMode()");
+    }
     st.closing = true;
     st.cond.broadcast(st.io);
     st.mu.unlock(st.io);
@@ -340,11 +764,16 @@ fn fakeClose(e: *anyopaque) callconv(.c) void {
 
 fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
     const st: *FakeEngineState = @ptrCast(@alignCast(e));
-    if (st.mode == .busy) {
-        return qe.Verdict.refuse(.busy, "fake engine busy");
-    }
     st.mu.lockUncancelable(st.io);
     defer st.mu.unlock(st.io);
+
+    if (st.order.opened and st.initial_mode != st.order.opened_initial_mode) {
+        @panic("FakeEngineState.initial_mode mutated after open; use setMode()");
+    }
+    const mode = st.order.active_mode;
+    if (mode == .busy) {
+        return qe.Verdict.refuse(.busy, "fake engine busy");
+    }
 
     st.last_temp = r.sampling.temperature;
     st.last_top_p = r.sampling.top_p;
@@ -373,6 +802,7 @@ fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callc
 
     st.jobs.append(st.gpa, .{
         .id = id,
+        .mode = mode,
         .prompt_len = @intCast(r.prompt.len),
         .max_tokens = r.max_tokens,
         .logprobs = r.logprobs,
@@ -393,6 +823,7 @@ fn fakeCancel(e: *anyopaque, id: u64) callconv(.c) void {
     for (st.jobs.items) |*j| {
         if (j.id == id) j.cancelled = true;
     }
+    st.cond.broadcast(st.io);
 }
 
 fn fakeStatus(_: *anyopaque, out: *qe.Status) callconv(.c) void {
@@ -416,12 +847,28 @@ fn mockTokenBytes(_: ?*anyopaque, token: u32) ?[]const u8 {
     return FakeEngineState.tokenBytesLookup(token);
 }
 
+fn mockTokenBytesWithState(ctx: ?*anyopaque, token: u32) ?[]const u8 {
+    if (ctx) |ptr| {
+        const st: *FakeEngineState = @ptrCast(@alignCast(ptr));
+        st.onReaderTokenBytes();
+    }
+    return FakeEngineState.tokenBytesLookup(token);
+}
+
 var g_quiet_sink: qs.diag.LogSink = qs.diag.LogSink.discard();
 
 fn makeMockTokenizer() qs.Tokenizer {
     return qs.Tokenizer.initMock(.{
         .encode_fn = mockEncode,
         .token_bytes_fn = mockTokenBytes,
+    });
+}
+
+fn makeMockTokenizerFor(fake: *FakeEngineState) qs.Tokenizer {
+    return qs.Tokenizer.initMock(.{
+        .ctx = @ptrCast(fake),
+        .encode_fn = mockEncode,
+        .token_bytes_fn = mockTokenBytesWithState,
     });
 }
 
@@ -676,7 +1123,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
@@ -686,7 +1133,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -848,7 +1295,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .split_utf8 };
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .split_utf8 };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
@@ -858,7 +1305,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
@@ -887,7 +1334,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     }
 
     // 2. Stop sequence halts output cleanly before "END", omits "TAIL", and cancels the engine (SSE + non-streaming)
-    fake.mode = .stop_seq;
+    try fake.setMode(.stop_seq);
     {
         const cancel_before = fake.running_cancel_observed.load(.acquire);
         const req_json =
@@ -917,6 +1364,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
         try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
     }
+    try fake.expectNoWaitTimeout();
 }
 
 test "http: capability refusal, busy 429, and Bearer api-key auth" {
@@ -992,7 +1440,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     }
 
     // Engine busy -> 429
-    fake.mode = .busy;
+    try fake.setMode(.busy);
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\"}", "top-secret-key");
         defer r.deinit(gpa);
@@ -1001,7 +1449,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     }
 
     // Engine mid-stream failure -> 500 on non-streaming
-    fake.mode = .fail_midstream;
+    try fake.setMode(.fail_midstream);
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\"}", "top-secret-key");
         defer r.deinit(gpa);
@@ -1010,7 +1458,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     }
 
     // max_tokens truncation -> finish_reason == "length"
-    fake.mode = .normal;
+    try fake.setMode(.normal);
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"max_tokens\":2}", "top-secret-key");
         defer r.deinit(gpa);
@@ -1024,7 +1472,7 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .slow_stream };
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .disconnect_stream };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
@@ -1034,7 +1482,7 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -1048,27 +1496,28 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
 
     const ClientWorker = struct {
         fn runFull(alloc: Allocator, io_arg: std.Io, p: u16, ok_out: *std.atomic.Value(u32)) void {
-            var r = sendRawHttp(alloc, io_arg, p, "POST", "/v1/completions", "{\"model\":\"conc-model\",\"prompt\":\"a\",\"stream\":true}", null) catch return;
+            var r = sendRawHttp(alloc, io_arg, p, "POST", "/v1/completions", "{\"model\":\"conc-model\",\"prompt\":\"a\",\"max_tokens\":4,\"stream\":true}", null) catch return;
             defer r.deinit(alloc);
             if (r.status == 200 and std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null) {
                 _ = ok_out.fetchAdd(1, .acq_rel);
             }
         }
 
-        fn runDisconnect(io_arg: std.Io, p: u16, disc_ok: *std.atomic.Value(u32)) void {
+        fn runDisconnect(io_arg: std.Io, p: u16, st_ptr: *FakeEngineState, disc_ok: *std.atomic.Value(u32)) void {
             const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
             const stream = addr.connect(io_arg, .{ .mode = .stream }) catch return;
-            defer stream.close(io_arg);
+            var closed = false;
+            defer if (!closed) stream.close(io_arg);
             var wbuf: [512]u8 = undefined;
             var sw = stream.writer(io_arg, &wbuf);
-            const body = "{\"model\":\"conc-model\",\"prompt\":\"a\",\"stream\":true}";
+            const body = "{\"model\":\"conc-model\",\"prompt\":\"a\",\"max_tokens\":64,\"stream\":true}";
             sw.interface.print(
                 "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
                 .{ p, body.len, body },
             ) catch return;
             sw.interface.flush() catch return;
             // Read the response status line (proving the server submitted the job and started
-            // streaming), then abruptly drop TCP to exercise mid-stream disconnect cancellation.
+            // streaming), then abruptly drop TCP and release the fake engine lockstep gate.
             var rbuf: [256]u8 = undefined;
             var sr = stream.reader(io_arg, &rbuf);
             var line_buf: [64]u8 = undefined;
@@ -1082,6 +1531,9 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
             if (std.mem.startsWith(u8, line_buf[0..got], "HTTP/1.1 200")) {
                 _ = disc_ok.fetchAdd(1, .acq_rel);
             }
+            stream.close(io_arg);
+            closed = true;
+            st_ptr.releaseDisconnect();
         }
     };
 
@@ -1090,10 +1542,11 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     var threads: [4]std.Thread = undefined;
     threads[0] = try std.Thread.spawn(.{}, ClientWorker.runFull, .{ gpa, io, port, &ok_count });
     threads[1] = try std.Thread.spawn(.{}, ClientWorker.runFull, .{ gpa, io, port, &ok_count });
-    threads[2] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port, &disc_ok });
-    threads[3] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port, &disc_ok });
+    threads[2] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port, &fake, &disc_ok });
+    threads[3] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port, &fake, &disc_ok });
 
     for (&threads) |t| t.join();
+    try fake.waitFinishedCount(4);
     const submitted_before_stop = fake.submit_count.load(.acquire);
 
     srv.stop();
@@ -1103,9 +1556,11 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     try std.testing.expectEqual(@as(u32, 2), ok_count.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), disc_ok.load(.acquire));
     try std.testing.expectEqual(@as(u32, 4), submitted_before_stop);
-    // All 4 submitted jobs must deliver `finished`, and disconnect paths must invoke cancel.
+    // All 4 submitted jobs must deliver `finished`, and both disconnect paths must cancel mid-stream.
     try std.testing.expectEqual(@as(u32, 4), fake.finished_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), fake.running_cancel_observed.load(.acquire));
     try std.testing.expect(fake.cancel_count.load(.acquire) >= 4);
+    try fake.expectNoWaitTimeout();
 }
 
 test "http: ring overflow fails closed (500 non-streaming, error finish_reason on SSE)" {
@@ -1115,7 +1570,7 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .overflow_burst,
+        .initial_mode = .overflow_burst,
         .context_window = 4096,
     };
     g_fake_state = &fake;
@@ -1127,7 +1582,7 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
@@ -1155,13 +1610,14 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"error\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") == null);
     }
+    try fake.expectNoWaitTimeout();
 }
 
 test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
@@ -1171,7 +1627,7 @@ test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
@@ -1194,7 +1650,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .slow_stream };
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .hold_until_cancel };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
@@ -1204,7 +1660,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     // 1. max_connections=1 rejects 2nd connection with 503 AND idle keep-alive unblocks on stop()
@@ -1330,6 +1786,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
         srv2_cleaned = true;
         try std.testing.expectEqual(@as(u32, 1), fake.finished_count.load(.acquire));
         try std.testing.expect(fake.running_cancel_observed.load(.acquire) >= 1);
+        try fake.expectNoWaitTimeout();
     }
 }
 
@@ -1401,7 +1858,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .normal,
+        .initial_mode = .normal,
         .context_window = 128,
         .vocab_size = 512,
     };
@@ -1414,7 +1871,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -1571,14 +2028,14 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
 
     // 8. context_window == 0 enforces MAX_UNBOUNDED_TOKENS on HTTP /v1/completions
     {
-        var fake0: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal, .context_window = 0, .vocab_size = 512 };
+        var fake0: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal, .context_window = 0, .vocab_size = 512 };
         const prev = g_fake_state;
         g_fake_state = &fake0;
         defer g_fake_state = prev;
 
         var host0 = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
         defer host0.close();
-        var tok0 = makeMockTokenizer();
+        var tok0 = makeMockTokenizerFor(&fake0);
         defer tok0.deinit();
         var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
         const port0 = srv0.boundPort();
@@ -1604,7 +2061,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         var fake_no_tmpl: FakeEngineState = .{
             .gpa = gpa,
             .io = io,
-            .mode = .normal,
+            .initial_mode = .normal,
         };
         g_fake_state = &fake_no_tmpl;
         defer g_fake_state = null;
@@ -1614,7 +2071,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
             .served_model_name = "no-tmpl-model",
         }, 1700000000, null);
         defer host.close();
-        var tok = makeMockTokenizer();
+        var tok = makeMockTokenizerFor(&fake_no_tmpl);
         defer tok.deinit();
 
         var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -1645,7 +2102,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .normal,
+        .initial_mode = .normal,
         .context_window = 128,
         .vocab_size = 512,
         .caps = .{
@@ -1662,7 +2119,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         .served_model_name = "chat-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
     const chat_tpl = makeMockChatTemplate(&fake);
 
@@ -1737,7 +2194,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
     }
 
     // 2c. Stop sequence halts BOTH SSE AND non-streaming chat cleanly, omits tail, and cancels engine
-    fake.mode = .stop_seq;
+    try fake.setMode(.stop_seq);
     {
         const cancel_before_sse = fake.running_cancel_observed.load(.acquire);
         const req_sse =
@@ -1767,7 +2224,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
     }
 
     // 2d. Ring overflow fails closed: non-streaming -> 500 stream_overflow, SSE -> finish_reason:"error"
-    fake.mode = .overflow_burst;
+    try fake.setMode(.overflow_burst);
     {
         var r_ovf_ns = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
         defer r_ovf_ns.deinit(gpa);
@@ -1783,7 +2240,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
     }
 
     // 2e. Midstream engine failure fails closed: non-streaming -> 500 engine_failed
-    fake.mode = .fail_midstream;
+    try fake.setMode(.fail_midstream);
     {
         var r_fail = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
         defer r_fail.deinit(gpa);
@@ -1792,7 +2249,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
     }
 
     // 2f. Validation & fail-closed error paths
-    fake.mode = .normal;
+    try fake.setMode(.normal);
     {
         // Multimodal content part rejected with 400 unsupported_content_part
         var r1 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/a.png\"}}]}]}", null);
@@ -1840,7 +2297,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .stop_seq,
+        .initial_mode = .stop_seq,
         .context_window = 128,
         .vocab_size = 512,
     };
@@ -1849,7 +2306,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
 
     var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
     defer host.close();
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     const prompt = [_]u32{ 10, 20 };
@@ -1912,6 +2369,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
         try std.testing.expect(fake.finished_count.load(.acquire) > before_fin);
     }
+    try fake.expectNoWaitTimeout();
 }
 
 test "http: SSE client disconnect cancels active generation on /v1/completions and /v1/chat/completions" {
@@ -1921,7 +2379,7 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .disconnect_stream,
+        .initial_mode = .disconnect_stream,
         .context_window = 128,
         .vocab_size = 512,
         .caps = .{
@@ -1937,7 +2395,7 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
         .served_model_name = "dc-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
     const chat_tpl = makeMockChatTemplate(&fake);
 
@@ -1981,19 +2439,13 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
         const n = try sr.interface.readSliceShort(&chunk);
         try std.testing.expect(n > 0);
         st.close(io);
+        fake.releaseDisconnect();
 
-        // Wait bounded time for the server to detect disconnect, cancel the engine, and drain `finished`.
-        var observed = false;
-        for (0..400) |_| {
-            if (fake.running_cancel_observed.load(.acquire) > before_cancel and
-                fake.finished_count.load(.acquire) > before_fin)
-            {
-                observed = true;
-                break;
-            }
-            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
-        }
-        try std.testing.expect(observed);
+        // Wait deterministically on `FakeEngineState.cond` (bounded) for the server to detect
+        // disconnect, cancel the engine, and drain `finished` (#1413).
+        try fake.waitFinishedCount(before_fin + 1);
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        try fake.expectNoWaitTimeout();
     }
 }
 
@@ -2085,7 +2537,7 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .normal,
+        .initial_mode = .normal,
         .context_window = 128,
         .vocab_size = 512,
         .caps = .{
@@ -2102,7 +2554,7 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         .served_model_name = "gc-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
     const chat_tpl = makeMockChatTemplate(&fake);
 
@@ -2419,7 +2871,7 @@ test "quickserve (#962): sendRawHttp checkAllAllocationFailures has no leak" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
@@ -2429,7 +2881,7 @@ test "quickserve (#962): sendRawHttp checkAllAllocationFailures has no leak" {
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -2459,7 +2911,7 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
@@ -2469,7 +2921,7 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
     }, 1700000000, null);
     defer host.close();
 
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
     const chat_tpl = makeMockChatTemplate(&fake);
 
@@ -2783,6 +3235,7 @@ test "diag: 600-byte open refusal prints whole, 5000-byte refusal prints cut wit
             out.* = qe.Verdict.ok;
             return @ptrCast(&saved_host);
         }
+        fn closeNoop(_: *anyopaque) callconv(.c) void {}
     };
 
     // 1. 600-byte refusal preserved whole (larger than old 512B cap).
@@ -2813,6 +3266,7 @@ test "diag: 600-byte open refusal prints whole, 5000-byte refusal prints cut wit
     LogCapture.post_warn_seen.store(0, .monotonic);
     var tbl_ok = fake_engine_table;
     tbl_ok.open = LogCapture.openOk;
+    tbl_ok.close = LogCapture.closeNoop;
     var host = try qs.EngineHost.open(gpa, &tbl_ok, .{ .model_dir = "m", .log_fn = LogCapture.logCb }, 0, null);
     defer host.close();
     const hcb = LogCapture.saved_host.?;
@@ -2830,7 +3284,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .normal,
+        .initial_mode = .normal,
         .context_window = 128,
         .vocab_size = 512,
     };
@@ -2842,7 +3296,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
         .served_model_name = "diag-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var log_buf: CaptureLogBuf = .{ .gpa = gpa };
@@ -2902,7 +3356,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
     }
 
     // 2. Stop-sequence cancel writes one line with finish=stop.
-    fake.mode = .stop_seq;
+    try fake.setMode(.stop_seq);
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\",\"stop\":[\"END\"]}", null);
         defer r.deinit(gpa);
@@ -2916,7 +3370,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
 
     // 3. Midstream failure writes one line with finish=failed.
     readLogsLocked.clear(io, &diag_sink, &log_buf);
-    fake.mode = .fail_midstream;
+    try fake.setMode(.fail_midstream);
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\"}", null);
         defer r.deinit(gpa);
@@ -2929,7 +3383,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
 
     // 4. Ring overflow writes one line with finish=overflow.
     readLogsLocked.clear(io, &diag_sink, &log_buf);
-    fake.mode = .overflow_burst;
+    try fake.setMode(.overflow_burst);
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\"}", null);
         defer r.deinit(gpa);
@@ -2942,7 +3396,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
 
     // 5. Client disconnect mid-SSE writes one line with finish=disconnected.
     readLogsLocked.clear(io, &diag_sink, &log_buf);
-    fake.mode = .slow_stream;
+    try fake.setMode(.disconnect_stream);
     {
         const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
         const st = try addr.connect(io, .{ .mode = .stream });
@@ -2960,6 +3414,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
         var iov = [_][]u8{&chunk};
         _ = sr.interface.readVec(&iov) catch {};
         st.close(io);
+        fake.releaseDisconnect();
         readLogsLocked.waitLine(io, &diag_sink, &log_buf, 1);
         const snap = try readLogsLocked.snapshot(gpa, io, &diag_sink, &log_buf);
         defer gpa.free(snap);
@@ -2968,7 +3423,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
 
     // 6. Two concurrent requests write two whole non-interleaved lines.
     readLogsLocked.clear(io, &diag_sink, &log_buf);
-    fake.mode = .normal;
+    try fake.setMode(.normal);
     {
         const Worker = struct {
             gpa: Allocator,
@@ -3013,7 +3468,7 @@ test "diag: HTTP StepClock verifies exact ttft_s/prefill_tok_s/decode_tok_s/wall
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .normal,
+        .initial_mode = .normal,
         .context_window = 128,
         .vocab_size = 512,
     };
@@ -3025,7 +3480,7 @@ test "diag: HTTP StepClock verifies exact ttft_s/prefill_tok_s/decode_tok_s/wall
         .served_model_name = "clock-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = makeMockTokenizer();
+    var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
     var log_buf: CaptureLogBuf = .{ .gpa = gpa };
@@ -3133,7 +3588,7 @@ test "diag: server-side decode errors log finish=failed (never disconnected) for
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .normal,
+        .initial_mode = .normal,
         .context_window = 128,
         .vocab_size = 512,
     };
@@ -3465,7 +3920,7 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
-        .mode = .normal,
+        .initial_mode = .normal,
         .context_window = 256,
         .vocab_size = 512,
     };
@@ -3636,8 +4091,8 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
 
     // 4. Engine failure midstream must fail closed.
     fake.forced_cached_tokens = 0;
-    fake.mode = .fail_midstream;
-    defer fake.mode = .normal;
+    try fake.setMode(.fail_midstream);
+    defer fake.setMode(.normal) catch {};
     try std.testing.expectError(
         error.GenerationFailed,
         qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
@@ -3648,7 +4103,7 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     );
 
     // 5. Abnormal finish (`cancelled`) must fail closed with error.AbnormalFinish (kills finish check mutant).
-    fake.mode = .cancel_finish;
+    try fake.setMode(.cancel_finish);
     try std.testing.expectError(
         error.AbnormalFinish,
         qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
@@ -4068,4 +4523,160 @@ test "quickserve.constants: USAGE, defaults, top_logprobs cap, and bound error m
         std.fmt.comptimePrint("'repetition_penalty' must be in (0, {d}]", .{@as(u32, @intFromFloat(qs.openai.MAX_REPETITION_PENALTY))}),
         rep_too_high.err.message,
     );
+}
+
+test "#1413: overflow_burst passes 100/100 under forced slow engine and 100/100 under forced slow reader" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Case = struct {
+        burst_delay_ns: u64,
+        reader_delay_ns: u64,
+    };
+    const cases = [_]Case{
+        // Forced slow engine (delay between burst chunks): fails on main, must pass 100/100 here.
+        .{ .burst_delay_ns = 100_000, .reader_delay_ns = 0 },
+        // Forced slow reader (delay inside onReaderTokenBytes): must also pass 100/100 here.
+        .{ .burst_delay_ns = 0, .reader_delay_ns = 200_000 },
+    };
+
+    for (cases) |c| {
+        var fake: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .initial_mode = .overflow_burst,
+            .context_window = 4096,
+            .burst_write_delay_ns = c.burst_delay_ns,
+            .reader_delay_ns = c.reader_delay_ns,
+        };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "stress-ovf",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = makeMockTokenizerFor(&fake);
+        defer tok.deinit();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        for (0..100) |iter| {
+            if (iter % 2 == 0) {
+                var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"stress-ovf\",\"prompt\":\"go\",\"max_tokens\":2000}", null);
+                defer r.deinit(gpa);
+                try std.testing.expectEqual(@as(u16, 500), r.status);
+                try std.testing.expect(std.mem.indexOf(u8, r.body, "stream_overflow") != null);
+            } else {
+                var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"stress-ovf\",\"prompt\":\"go\",\"max_tokens\":2000,\"stream\":true}", null);
+                defer r.deinit(gpa);
+                try std.testing.expectEqual(@as(u16, 200), r.status);
+                try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"error\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") == null);
+            }
+        }
+        try fake.expectNoWaitTimeout();
+    }
+}
+
+test "#1413: FakeEngineState.setMode blocks until active worker job is idle" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .initial_mode = .hold_until_cancel,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+    defer host.close();
+
+    const prompt = [_]u32{ 10, 20 };
+    var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{}, 0, .{})) {
+        .ok => |g| g,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer gen.deinit();
+
+    // Pop the initial token emitted by `.hold_until_cancel` so we know the worker is active in `runJob`.
+    switch (gen.bridge.next()) {
+        .token => {},
+        .finished => return error.TestUnexpectedResult,
+    }
+
+    const Setter = struct {
+        st: *FakeEngineState,
+        done: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.st.setMode(.normal) catch {
+                self.failed.store(true, .release);
+            };
+            self.done.store(true, .release);
+        }
+    };
+    var setter: Setter = .{ .st = &fake };
+    const t = try std.Thread.spawn(.{}, Setter.run, .{&setter});
+
+    // Wait until `setMode` enters its idle wait while the job is still running.
+    // A mutant removing the idle wait finishes `setMode` immediately (`done == true` and `set_mode_waiters == 0`).
+    var observed_waiting = false;
+    {
+        fake.mu.lockUncancelable(io);
+        defer fake.mu.unlock(io);
+        const deadline = fake.makeDeadline();
+        while (fake.order.set_mode_waiters == 0 and !setter.done.load(.acquire)) {
+            if (!fake.waitCondLocked(deadline, "test setMode: wait for waiter registration")) break;
+        }
+        observed_waiting = fake.order.set_mode_waiters > 0 and !setter.done.load(.acquire);
+    }
+    try std.testing.expect(observed_waiting);
+    try std.testing.expectEqual(FakeEngineMode.hold_until_cancel, fake.currentMode());
+
+    // Cancelling and draining the active job lets `workerMain` become idle and unblocks `setMode`.
+    _ = gen.cancelAndDrain();
+    t.join();
+    try std.testing.expect(!setter.failed.load(.acquire));
+    try std.testing.expect(setter.done.load(.acquire));
+    try std.testing.expectEqual(FakeEngineMode.normal, fake.currentMode());
+    try fake.expectNoWaitTimeout();
+}
+
+test "#1413: source gate forbids bare mode mutations outside FakeEngineState.setMode" {
+    const src = @embedFile("tests.zig");
+    const forbidden = [_][]const u8{
+        "fake." ++ "mode =",
+        "st." ++ "mode =",
+        "fake." ++ "initial_mode =",
+        "st." ++ "initial_mode =",
+    };
+    for (forbidden) |pat| {
+        try std.testing.expect(std.mem.indexOf(u8, src, pat) == null);
+    }
+    // Active-mode assignment may appear ONLY twice in this file: `fakeOpen` and `setMode`.
+    const active_pat = ".active_" ++ "mode =";
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, src, pos, active_pat)) |idx| {
+        count += 1;
+        pos = idx + active_pat.len;
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
 }
