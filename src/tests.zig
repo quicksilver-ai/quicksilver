@@ -13109,7 +13109,7 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
         call.bits = bits;
         switch (sr.routeQmm(call)) {
             .stock => |pl| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pl.unit).metal_std),
-            .invalid => {},
+            .legacy_fallback => {},
         }
     };
     try std.testing.expectEqual(.metal3_2, qs.metal_units.get(sr.SPLITK_ACCUM_UNIT).metal_std);
@@ -13123,7 +13123,7 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
     calls[4].m = 1; // qmv_quad (bf16 stays legacy_fallback)
     calls[4].k = 128;
     calls[5].bits = 6; // 6-bit matrices
-    for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .invalid);
+    for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
 }
 
 test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)" {
@@ -13581,10 +13581,10 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         }
         var bad_bits = base;
         bad_bits.bits = 7;
-        try std.testing.expect(sr.routeGatherQmm(bad_bits) == .invalid);
+        try std.testing.expect(sr.routeGatherQmm(bad_bits) == .legacy_fallback);
         var bad_gs = base;
         bad_gs.group_size = 16;
-        try std.testing.expect(sr.routeGatherQmm(bad_gs) == .invalid);
+        try std.testing.expect(sr.routeGatherQmm(bad_gs) == .legacy_fallback);
     }
 
     // Route condition boundaries: unsorted, lhs_indices, B < 16, or B/E < 4 take stock gather_qmv
@@ -13677,26 +13677,26 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
                     try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.offsets_unit).metal_std);
                 },
                 .qmv => |p| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std),
-                .invalid => return error.UnexpectedFallback,
+                .legacy_fallback => return error.UnexpectedFallback,
             }
         };
 
         // M > 1, non-transposed, non-bf16 stay on legacy_fallback.
         var m2 = base;
         m2.m = 2;
-        try std.testing.expect(sr.routeGatherQmm(m2) == .invalid);
+        try std.testing.expect(sr.routeGatherQmm(m2) == .legacy_fallback);
 
         var nt = base;
         nt.transpose = false;
-        try std.testing.expect(sr.routeGatherQmm(nt) == .invalid);
+        try std.testing.expect(sr.routeGatherQmm(nt) == .legacy_fallback);
 
         var c_f16 = base;
         c_f16.dtype = .float16;
-        try std.testing.expect(sr.routeGatherQmm(c_f16) == .invalid);
+        try std.testing.expect(sr.routeGatherQmm(c_f16) == .legacy_fallback);
 
         var c_f32 = base;
         c_f32.dtype = .float32;
-        try std.testing.expect(sr.routeGatherQmm(c_f32) == .invalid);
+        try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
     }
 }
 

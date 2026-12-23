@@ -14929,8 +14929,8 @@ const MatmulOperand = struct {
     strides: [ext.types.MAX_DIMS]i64,
 
     fn init(box: *ArrayBox) MatmulOperand {
-        const t = box.viewBaseTensor();
-        return .{ .box = box, .nd = t.ndim, .shape = t.shape, .strides = t.strides };
+        const m = box.meta();
+        return .{ .box = box, .nd = m.ndim, .shape = m.shape, .strides = m.strides };
     }
 
     /// `expand_dims`: the new axis has size 1 and stride 1.
@@ -14980,7 +14980,7 @@ const MatmulOperand = struct {
 
     /// Copies the operand, broadcast axes included, into a new row-contiguous array.
     fn copyContiguous(self: *MatmulOperand) ext.Error!void {
-        var t = self.box.viewBaseTensor();
+        var t = try self.box.gpuTensor();
         t.ndim = @intCast(self.nd);
         t.shape = self.shape;
         t.strides = self.strides;
@@ -15175,8 +15175,14 @@ fn dotStock(a: *ArrayBox, b: *ArrayBox, a_t: ext.Tensor, b_t: ext.Tensor, dtype:
     if (mlx_sum(&total, arrFromBox(partials), false, s) != 0) return ext.Error.CommandBufferExecutionFailed;
     const cast = try castBox(deviceBoxFromArr("matmul", total) orelse return ext.Error.CommandBufferExecutionFailed, spec.dt);
     defer cast.release();
-    const shaped = cast.viewBaseTensor().tryReshapeView(spec.dims) orelse return ext.Error.InvalidShape;
-    return makeViewBox(cast, shaped);
+    var out_sh: [ext.types.MAX_DIMS]c_int = @splat(1);
+    for (spec.dims, 0..) |d, i| out_sh[i] = d;
+    var shaped = mlx_array_new();
+    defer _ = mlx_array_free(shaped);
+    if (mlx_reshape(&shaped, arrFromBox(cast), &out_sh, spec.dims.len, s) != 0) return ext.Error.CommandBufferExecutionFailed;
+    const out = deviceBoxFromArr("matmul", shaped) orelse return ext.Error.CommandBufferExecutionFailed;
+    out.retain();
+    return out;
 }
 
 /// `matmul` and `addmm` of `mlx/ops.cpp` (:3738 and :6154): checks, type promotion, 1-D

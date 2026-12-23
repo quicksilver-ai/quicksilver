@@ -1875,7 +1875,7 @@ pub fn routeGemvWide(call: GemvWideCall) ?GemvWidePlan {
     };
 }
 
-fn validateGemv(dtype: FloatDType, route: GemvRoute, a: ext.Tensor, b: ext.Tensor, c_opt: ?ext.Tensor, y_out: ext.Tensor, uses_c: bool, args: MatmulEncodeArgs) op_contract.Error!op_contract.DispatchTicket {
+fn validateGemv(dtype: FloatDType, route: GemvRoute, a: ext.Tensor, b: ext.Tensor, c_opt: ?ext.Tensor, y_out: ext.Tensor, uses_c: bool, args: MatmulEncodeArgs) op_contract.Error!op_contract.Validated(GemvRoute, MatmulDims) {
     if (uses_c and (c_opt == null or args.bias == null)) return error.InvalidShape;
     const facts: op_contract.Facts(MatmulArg) = .init(.{
         .a = a.facts(),
@@ -1884,7 +1884,7 @@ fn validateGemv(dtype: FloatDType, route: GemvRoute, a: ext.Tensor, b: ext.Tenso
         .y_out = y_out.facts(),
     });
     return switch (dtype) {
-        inline else => |dt| (try op_contract.validate(&MatmulContracts(dt).gemv_contract, route, &facts, args.dims(1, uses_c))).ticket(),
+        inline else => |dt| op_contract.validate(&MatmulContracts(dt).gemv_contract, route, &facts, args.dims(1, uses_c)),
     };
 }
 
@@ -1899,7 +1899,8 @@ pub fn encodeGemvWide(
     y_out: ext.Tensor,
     args: MatmulEncodeArgs,
 ) ext.Error!void {
-    const ticket = try validateGemv(plan.dtype, .gemv_wide, a, b, c_opt, y_out, plan.do_axpby, args);
+    const v = try validateGemv(plan.dtype, .gemv_wide, a, b, c_opt, y_out, plan.do_axpby, args);
+    const ticket = v.ticket();
     const fc = plan.fnConstants();
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
@@ -2037,7 +2038,8 @@ pub fn encodeGemv(
     y_out: ext.Tensor,
     args: MatmulEncodeArgs,
 ) ext.Error!void {
-    const ticket = try validateGemv(plan.dtype, .gemv, a, b, c_opt, y_out, plan.do_axpby, args);
+    const v = try validateGemv(plan.dtype, .gemv, a, b, c_opt, y_out, plan.do_axpby, args);
+    const ticket = v.ticket();
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
     const out_vec_len: i32 = if (plan.is_b_matrix) args.n else args.m;

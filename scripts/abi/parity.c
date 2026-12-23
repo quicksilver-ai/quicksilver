@@ -1076,21 +1076,48 @@ static mlx_array make_f32_mixed(const int *dims,int rank,int seed) {
     free(data);
     return x;
 }
-// a: (1,B,M,K) seeds[0]; w: (1,1,param=N,K) seeds[1], shared by the batch, used transposed. f32 gemv_wide.
-static void f_matmul_f32_wide(const row *r) {
+// Host f16 values in +-[0.5, 2) with full mantissas.
+static mlx_array make_f16_mixed(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    uint16_t *data=malloc(n*sizeof(uint16_t));
+    uint32_t v=(uint32_t)seed*2654435761u+1u;
+    for(size_t i=0;i<n;i++) { v=v*1664525u+1013904223u; data[i]=(uint16_t)(((v>>31)<<15)|(0x3800u+((v>>16)&0x7ffu))); }
+    mlx_array x=mlx_array_new_data(data,dims,rank,MLX_FLOAT16);
+    free(data);
+    return x;
+}
+static mlx_array make_mixed_float(mlx_dtype dt,const int *dims,int rank,int seed) {
+    if(dt==MLX_FLOAT32) return make_f32_mixed(dims,rank,seed);
+    if(dt==MLX_BFLOAT16) return make_bf16_mixed(dims,rank,seed);
+    return make_f16_mixed(dims,rank,seed);
+}
+// a: (1,B,M,K) seeds[0]; w: (1,1,param=N,K) seeds[1], shared by the batch, used transposed. gemv_wide.
+static void f_matmul_wide(const row *r) {
     int adims[4]={1,r->dims[0],r->dims[1],r->dims[2]},wdims[4]={1,1,r->param,r->dims[2]};
     note_input(r,r->dt);
-    mlx_array a=make_f32_mixed(adims,4,r->seeds[0]),w=make_f32_mixed(wdims,4,r->seeds[1]),wt=mlx_array_new();
+    mlx_array a=make_mixed_float(r->dt,adims,4,r->seeds[0]),w=make_mixed_float(r->dt,wdims,4,r->seeds[1]),wt=mlx_array_new();
     OK(mlx_transpose_axes(&wt,w,(int[]){0,1,3,2},4,s));
     RUN(mlx_matmul(&y,a,wt,s));
     release(a); release(w); release(wt);
 }
-// shape: BxMxKxN, full-mantissa f32 inputs.
-// param: 0=nn, 1=nt, 2=tn, 3=tt, 4=nn shared-B fold, 5=nt shared-B fold, 6=nt shared-B with a inner-stride-2 slice.
-static void f_matmul_f32_mn(const row *r) {
+// shape: BxMxKxN, mixed-sign inputs.
+// param: 0=nn, 1=nt, 2=tn, 3=tt, 4=nn shared-B fold, 5=nt shared-B fold, 6=nt shared-B with a inner-stride-2 slice,
+//        7=nn and 8=nt with batch axes (B,1) by (1,3), 9=addmm (2.5, 0.5) of 8 with c (3,1,N).
+static void f_matmul_mn(const row *r) {
     int B=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
     int ta=(p==2||p==3), tb=(p==1||p==3||p==5||p==6), shared_b=(p==4||p==5||p==6), stride2_a=(p==6);
     note_input(r,r->dt);
+    if(p>=7) {
+        int nt=(p!=7);
+        mlx_array x=make_mixed_float(r->dt,(int[]){B,1,M,K},4,r->seeds[0]), z=make_mixed_float(r->dt,(int[]){1,3,nt?N:K,nt?K:N},4,r->seeds[1]);
+        mlx_array c=make_mixed_float(r->dt,(int[]){3,1,N},3,r->seeds[1]), zt=mlx_array_new();
+        if(nt) OK(mlx_transpose_axes(&zt,z,(int[]){0,1,3,2},4,s));
+        if(p==9) RUN(mlx_addmm(&y,c,x,zt,2.5f,0.5f,s));
+        else RUN(mlx_matmul(&y,x,nt?zt:z,s));
+        release(x); release(z); release(c); release(zt);
+        return;
+    }
     int rank=(B>1||shared_b)?3:2;
     int adims[3], bdims[3];
     if(rank==2) {
@@ -1100,7 +1127,7 @@ static void f_matmul_f32_mn(const row *r) {
         adims[0]=B; adims[1]=ta?K:M; adims[2]=ta?M:(stride2_a?2*K:K);
         bdims[0]=shared_b?1:B; bdims[1]=tb?N:K; bdims[2]=tb?K:N;
     }
-    mlx_array a_raw=make_f32_mixed(adims,rank,r->seeds[0]), b_raw=make_f32_mixed(bdims,rank,r->seeds[1]);
+    mlx_array a_raw=make_mixed_float(r->dt,adims,rank,r->seeds[0]), b_raw=make_mixed_float(r->dt,bdims,rank,r->seeds[1]);
     mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
     int ax2[2]={1,0}, ax3[3]={0,2,1};
     const int *ax=(rank==2)?ax2:ax3;
@@ -1129,13 +1156,13 @@ static void f_addmm(const row *r) {
     RUN(mlx_addmm(&y,a,a,b,1,1,s));
     release(a); release(b);
 }
-// shape: MxK (rank 2), BxMxK (rank 3), or B0xB1xMxK (rank 4), full-mantissa f32 inputs.
+// shape: MxK (rank 2), BxMxK (rank 3), or B0xB1xMxK (rank 4), mixed-sign inputs.
 // param = N * 1000 + trans_mode * 100 + bias_kind * 10 + ab_kind:
 //   trans_mode: 0=nn, 1=nt, 2=tn, 3=tt, 4=nt shared-B, 5=nn shared-B, 6=nt stride2-a, 7=nt offset4-a,
 //               8=nt 2D-b with last-token sliced rank-3 a (ops.cpp:6211 reshape), 9=nt 2D-b (rank 4)
 //   bias_kind:  0=(N,), 1=(M,N), 2=(1,), 3=(M,1), 4=(B,M,N), 5=(B,1,N) [or (B1,1,N) for rank 4], 6=(N,M)^T
 //   ab_kind:    0=(1,1), 1=(2.5,0.5), 2=(1,0), 3=(0,0.75), 4=(-1.25,-0.5), 5=(0,1)
-static void f_addmm_f32(const row *r) {
+static void f_addmm_mn(const row *r) {
     int rank=r->rank;
     int B0=(rank==4)?r->dims[0]:1;
     int B=(rank==4)?r->dims[1]:((rank==3)?r->dims[0]:1);
@@ -1161,8 +1188,8 @@ static void f_addmm_f32(const row *r) {
         if(b_2d) { bdims[0]=tb?N:K; bdims[1]=tb?K:N; }
         else { bdims[0]=shared_b?1:B0; bdims[1]=shared_b?1:B; bdims[2]=tb?N:K; bdims[3]=tb?K:N; }
     }
-    mlx_array a_raw=make_f32_mixed(adims,rank,r->seeds[0]);
-    mlx_array b_raw=make_f32_mixed(bdims,b_rank,r->seeds[1]);
+    mlx_array a_raw=make_mixed_float(r->dt,adims,rank,r->seeds[0]);
+    mlx_array b_raw=make_mixed_float(r->dt,bdims,b_rank,r->seeds[1]);
     mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
     int ax2[2]={1,0}, ax3[3]={0,2,1}, ax4[4]={0,1,3,2};
     const int *ax=(rank==2)?ax2:((rank==3)?ax3:ax4);
@@ -1192,17 +1219,17 @@ static void f_addmm_f32(const row *r) {
         b=bt;
     }
     mlx_array c_raw=mlx_array_new(), ct=mlx_array_new(), c;
-    if(bk==0) { int cd[1]={N}; c_raw=make_f32_mixed(cd,1,r->seeds[2]); c=c_raw; }
-    else if(bk==1) { int cd[2]={M,N}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); c=c_raw; }
-    else if(bk==2) { int cd[1]={1}; c_raw=make_f32_mixed(cd,1,r->seeds[2]); c=c_raw; }
-    else if(bk==3) { int cd[2]={M,1}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); c=c_raw; }
-    else if(bk==4) { int cd[3]={B,M,N}; c_raw=make_f32_mixed(cd,3,r->seeds[2]); c=c_raw; }
-    else if(bk==5) { int cd[3]={B,1,N}; c_raw=make_f32_mixed(cd,3,r->seeds[2]); c=c_raw; }
-    else { int cd[2]={N,M}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); OK(mlx_transpose_axes(&ct,c_raw,ax2,2,s)); c=ct; }
+    if(bk==0) { int cd[1]={N}; c_raw=make_mixed_float(r->dt,cd,1,r->seeds[2]); c=c_raw; }
+    else if(bk==1) { int cd[2]={M,N}; c_raw=make_mixed_float(r->dt,cd,2,r->seeds[2]); c=c_raw; }
+    else if(bk==2) { int cd[1]={1}; c_raw=make_mixed_float(r->dt,cd,1,r->seeds[2]); c=c_raw; }
+    else if(bk==3) { int cd[2]={M,1}; c_raw=make_mixed_float(r->dt,cd,2,r->seeds[2]); c=c_raw; }
+    else if(bk==4) { int cd[3]={B,M,N}; c_raw=make_mixed_float(r->dt,cd,3,r->seeds[2]); c=c_raw; }
+    else if(bk==5) { int cd[3]={B,1,N}; c_raw=make_mixed_float(r->dt,cd,3,r->seeds[2]); c=c_raw; }
+    else { int cd[2]={N,M}; c_raw=make_mixed_float(r->dt,cd,2,r->seeds[2]); OK(mlx_transpose_axes(&ct,c_raw,ax2,2,s)); c=ct; }
     RUN(mlx_addmm(&y,c,a,b,alpha,beta,s));
     release(a_raw); release(b_raw); release(at); release(bt); release(c_raw); release(ct);
 }
-static void f_addmm_f32_refusal(const row *r) {
+static void f_addmm_refusal(const row *r) {
     int M=r->dims[0], K=r->dims[1], N=r->param;
     note_input(r,r->dt);
     mlx_array a=make_f32_mixed(r->dims,2,r->seeds[0]);
@@ -1211,11 +1238,6 @@ static void f_addmm_f32_refusal(const row *r) {
     mlx_array c=make_f32_mixed(cdims,3,r->seeds[2]);
     REFUSAL(mlx_addmm(&y,c,a,b,1.f,1.f,s));
     release(a); release(b); release(c);
-}
-static mlx_array make_mixed_float(mlx_dtype dt,const int *dims,int rank,int seed) {
-    if(dt==MLX_FLOAT32) return make_f32_mixed(dims,rank,seed);
-    if(dt==MLX_BFLOAT16) return make_bf16_mixed(dims,rank,seed);
-    return make_with(dt,dims,rank,seed,signed_value);
 }
 // 1-D operand mlx_matmul parity (#1337): shape = BxMxKxN.
 // param: 0=[M,K]@[K], 1=[K]@[K,N], 2=[K]@[K]->0D, 3=[B,M,K]@[K], 4=[K]@[B,K,N],
