@@ -3778,17 +3778,15 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
             try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 248320 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
             try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
 
-            // 3. softmax MLX row at 512 limit: 2048 <= 4*512 takes block (op=0); 4096 > 4*512 and
-            //    8192 > 4*512 both take looped (op=1) so tail elements are never dropped.
+            // 3. softmax MLX row at 512 limit: 2048 <= 4*512 takes block_softmax_* (safe at 512
+            //    because `softmax_single_row` initializes `local_max[0..31]`); 4096 > 4*512 and
+            //    8192 > 4096 require `softmax_looped` which reads all 32 simdgroup slots -> fail closed.
+            CountingMock.resetCounts();
             try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 2048 }, .bfloat16), 1, true, .mlx);
             try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
-            try std.testing.expectEqual(@as(u32, 0), CountingMock.lastReduceParamsOp());
-            try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4096 }, .bfloat16), 1, true, .mlx);
-            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
-            try std.testing.expectEqual(@as(u32, 1), CountingMock.lastReduceParamsOp());
-            try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8192 }, .bfloat16), 1, true, .mlx);
-            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
-            try std.testing.expectEqual(@as(u32, 1), CountingMock.lastReduceParamsOp());
+            try std.testing.expectEqualStrings("block_softmax_precise_bfloat16", CountingMock.dispatchedPipelines()[0]);
+            try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4096 }, .bfloat16), 1, true, .mlx));
+            try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .float16), makeBufTensor(0x20000, 0, &.{ 2, 8192 }, .float16), 1, false, .mlx));
 
             // 4. RMSNorm MLX (both <= 4096 and > 4096): clamped to 512
             try qs.ops.rmsNorm(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x40000, 0, &.{4096}, .bfloat16), makeBufTensor(0x80000, 0, &.{ 2, 4096 }, .bfloat16), 1e-5, .mlx);

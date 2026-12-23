@@ -303,6 +303,19 @@ fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     return cache.getOrCompileBundle(dev, groupOpsNormReduceBundle(fn_name_z, caller));
 }
 
+pub fn groupOpsSoftmaxMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    _ = caller;
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_softmax_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getGroupOpsSoftmaxMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsSoftmaxMlxBundle(fn_name_z, caller));
+}
+
 pub fn groupOpsArgReduceMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
     _ = caller;
     return .{
@@ -8863,6 +8876,7 @@ pub const SoftmaxAxisDims = struct {
 
 fn isSoftmaxDTypePairSupported(src_dt: types.DType, dst_dt: types.DType) bool {
     if (src_dt == .bfloat16 and (dst_dt == .bfloat16 or dst_dt == .float32)) return true;
+    if (src_dt == .float16 and dst_dt == .float16) return true;
     if (src_dt == .float32 and dst_dt == .float32) return true;
     return false;
 }
@@ -8913,7 +8927,7 @@ pub const softmax_axis_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.at_least_1,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = SOFTMAX_LAYOUT_RC,
             .extent = .exact,
@@ -8923,7 +8937,7 @@ pub const softmax_axis_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = SOFTMAX_LAYOUT_RC,
             .extent = .exact,
@@ -8931,12 +8945,38 @@ pub const softmax_axis_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .mlx_row = &.{ "qs_softmax_mlx_precise_f32", "qs_softmax_mlx_precise_bf16", "qs_softmax_mlx_bf16" },
+        .mlx_row = &.{
+            "block_softmax_float32",
+            "looped_softmax_float32",
+            "block_softmax_float16",
+            "looped_softmax_float16",
+            "block_softmax_bfloat16",
+            "looped_softmax_bfloat16",
+            "block_softmax_precise_float16",
+            "looped_softmax_precise_float16",
+            "block_softmax_precise_bfloat16",
+            "looped_softmax_precise_bfloat16",
+        },
         .small = &.{ "qs_softmax_axis_small_bf16", "qs_softmax_axis_small_bf16_to_f32", "qs_softmax_axis_small_f32" },
         .tree = &.{ "qs_softmax_axis_bf16", "qs_softmax_axis_bf16_to_f32", "qs_softmax_axis_f32" },
     }),
     .dims = softmaxAxisDims,
 };
+
+fn stockSoftmaxKernelName(dt: types.DType, precise: bool, looped: bool) [:0]const u8 {
+    return switch (dt) {
+        .float32 => if (looped) "looped_softmax_float32" else "block_softmax_float32",
+        .float16 => if (precise)
+            (if (looped) "looped_softmax_precise_float16" else "block_softmax_precise_float16")
+        else
+            (if (looped) "looped_softmax_float16" else "block_softmax_float16"),
+        .bfloat16 => if (precise)
+            (if (looped) "looped_softmax_precise_bfloat16" else "block_softmax_precise_bfloat16")
+        else
+            (if (looped) "looped_softmax_bfloat16" else "block_softmax_bfloat16"),
+        else => unreachable,
+    };
+}
 
 fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, order: MathOrder) Error!SoftmaxAxisRoute {
     return switch (dev.vt.kind) {
@@ -8949,9 +8989,12 @@ fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, order: M
                 const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
                 inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch break :blk .tree;
             }
-            if (order == .mlx and inner_u == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
+            if (order == .mlx and inner_u == 1 and src.dtype == dst.dtype and
+                (src.dtype == .bfloat16 or src.dtype == .float16 or src.dtype == .float32))
+            {
                 break :blk .mlx_row;
             }
+            if (src.dtype == .float16 or dst.dtype == .float16) return Error.InvalidDType;
             if (reduce_len <= 32) break :blk .small;
             break :blk .tree;
         },
@@ -8979,21 +9022,55 @@ fn dispatchSoftmaxAxisMetal(
     const ticket = v.ticket();
     switch (v.route) {
         .mlx_row => {
-            const pso_mlx = try getGroupOpsNormReducePso(
+            // Verbatim Stock MLX 0.33.0 softmax dispatch (`mlx/backend/metal/softmax.cpp`):
+            // `axis_size <= 4096` -> `block_softmax_*` (fallback to `looped_softmax_*` if a
+            // device caps `max_tg_threads` so `4 * tg_x < axis_size`); `axis_size > 4096` ->
+            // `looped_softmax_*` with `tg_x = min(pso.max_tg_threads, 1024)`.
+            const SOFTMAX_LOOPED_LIMIT: u32 = 4096;
+            const axis_size_i32: i32 = @intCast(v.dims.reduce_len);
+            var looped: bool = v.dims.reduce_len > SOFTMAX_LOOPED_LIMIT;
+            var pso = try getGroupOpsSoftmaxMlxPso(
                 dev,
                 cache,
-                if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
+                stockSoftmaxKernelName(src.dtype, precise, looped),
                 caller,
             );
-            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
-            var mlx_params = params;
-            // Force looped path whenever one N_READS=4 block pass cannot cover reduce_len
-            // (matches the kernel's `p.op == 0u && R <= 4u * lsize` guard).
-            mlx_params.op = if (v.dims.reduce_len > tg_x * 4) 1 else 0;
-            try enc.bindPipeline(ticket, pso_mlx);
+            var tg_x: u32 = mlxThreadgroupThreads(
+                pso,
+                v.dims.reduce_len,
+                4,
+                if (looped) 0 else SOFTMAX_LOOPED_LIMIT,
+                32,
+                MLX_LOCAL_REDUCE_MAX_THREADS,
+            );
+            if (!looped and v.dims.reduce_len > tg_x * 4) {
+                looped = true;
+                pso = try getGroupOpsSoftmaxMlxPso(
+                    dev,
+                    cache,
+                    stockSoftmaxKernelName(src.dtype, precise, true),
+                    caller,
+                );
+                tg_x = mlxThreadgroupThreads(
+                    pso,
+                    v.dims.reduce_len,
+                    4,
+                    0,
+                    32,
+                    MLX_LOCAL_REDUCE_MAX_THREADS,
+                );
+            }
+            // Stock MLX `softmax_looped` (`softmax.h:113-163`) writes `local_max[simd_group_id]`
+            // and reduces across all 32 simd lanes without pre-zeroing `local_max[0..31]`, so it
+            // requires a full 32-simdgroup (1024-thread) threadgroup. Fail closed if a device caps
+            // `max_tg_threads < 1024` rather than reading uninitialized threadgroup memory.
+            if (looped and tg_x < MLX_LOCAL_REDUCE_MAX_THREADS) {
+                return Error.ThreadgroupSizeExceeded;
+            }
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &mlx_params, 2);
+            try enc.setValue(i32, &axis_size_i32, 2);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {
