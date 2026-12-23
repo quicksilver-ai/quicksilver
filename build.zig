@@ -463,6 +463,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_rms_norm.metal",
         "packages/groups/ops/kernels/qs_mlx_layer_norm.metal",
         "packages/groups/ops/kernels/qs_mlx_softmax.metal",
+        "packages/groups/ops/kernels/qs_mlx_sdpa_vector_f16.metal",
+        "packages/groups/ops/kernels/qs_mlx_sdpa_vector_f32.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_f16.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_f32.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_nax_f16.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_nax_f32.metal",
+        "packages/groups/ops/kernels/qs_mlx_conv.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_conv.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_conv_general.metal",
     }) |wrapper| {
         flatten_ops_steel.addFileArg(b.path(wrapper));
     }
@@ -502,6 +511,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     _ = flatten_elem_stock.addDepFileOutputArg("quickgroup_elem_stock.d");
     for ([_][]const u8{
         "packages/groups/elem/kernels/qs_mlx_unary.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_same.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_bf16.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_float.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i8.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i16.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i32.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i64.metal",
+        "packages/groups/elem/kernels/qs_mlx_sort.metal",
+        "packages/groups/elem/kernels/qs_mlx_compiled_act.metal",
     }) |wrapper| {
         flatten_elem_stock.addFileArg(b.path(wrapper));
     }

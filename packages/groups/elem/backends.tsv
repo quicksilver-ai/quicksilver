@@ -11,6 +11,15 @@ kernels/qs_mlx_binary_float.metal	metal	mlx_safe
 kernels/qs_mlx_binary_int.metal	metal	mlx_safe
 kernels/qs_mlx_binary_cmp.metal	metal	mlx_safe
 kernels/qs_mlx_unary.metal	metal	mlx_safe
+kernels/qs_mlx_copy_same.metal	metal	mlx_safe
+kernels/qs_mlx_copy_cast_to_bf16.metal	metal	mlx_safe
+kernels/qs_mlx_copy_cast_to_float.metal	metal	mlx_safe
+kernels/qs_mlx_copy_cast_to_i8.metal	metal	mlx_safe
+kernels/qs_mlx_copy_cast_to_i16.metal	metal	mlx_safe
+kernels/qs_mlx_copy_cast_to_i32.metal	metal	mlx_safe
+kernels/qs_mlx_copy_cast_to_i64.metal	metal	mlx_safe
 kernels/qs_mlx_reduce_sum_prod.metal	metal	mlx_safe
 kernels/qs_mlx_reduce_minmax.metal	metal	mlx_safe
 kernels/qs_mlx_reduce_bool.metal	metal	mlx_safe
+kernels/qs_mlx_sort.metal	metal	mlx_safe
+kernels/qs_mlx_compiled_act.metal	metal	mlx_safe
