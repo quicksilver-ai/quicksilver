@@ -4022,6 +4022,11 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     // L1 rows 3 & 4: sinks HQ=8 HKV=1 SQ=5 (SQ*gqa=40 > 32) -> .unfused (both bool mask and unmasked).
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 8, 1, 5, 64, 128, false, true, true, -1, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 8, 1, 5, 64, 128, false, false, true, -1, false));
+    // #1369 part2 #14e: non-fused bf16 masked/sinks/window shapes (e.g. D=48, SQ>SK) route to Stock .unfused (never null / elem PSO).
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 4, 2, 2, 16, 48, true, false, true, -1, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 4, 2, 2, 4096, 48, true, false, true, -1, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m4_max, 1, 4, 2, 2, 16, 48, false, true, true, -1, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16KernelWithOpts(m5_max, 1, 4, 2, 20, 16, 64, true, false, true, -1, false));
 
     // Scratch sizing: 3 specs for .split_nax and .two_pass; null for .vector, .full_nax, .full_nax_stock, .generic, .unfused.
     const sn_scr = (try qs.ops.sdpaMlxBf16Scratch(k_sn, 1, 16, 6, 256)).?;
