@@ -696,6 +696,23 @@ for quiet_cmd in (['path', 'cdep'], ['tree'], ['why', 'cdep']):
     assert 'qpk: device ' not in p_q.stderr, (quiet_cmd, p_q.stderr)
     assert 'no usable GPU backend' not in p_q.stderr, (quiet_cmd, p_q.stderr)
 
+# #1400 (`--device <file>` path via loadDeviceProfileFile): CPU fallback from a profile
+# with `endpoints: []` must emit the fallback notice once, inline on the `qpk: device ` line.
+cpu_dev_prof = write(
+    'cpu_only_profile_1400.yaml',
+    'schema_version: 1\ndevice_id: cpu-box-1400\nos: linux\narch: arm64\nendpoints: []\n',
+)
+p_cpu_dev = subprocess.run(
+    [qpk, 'resolve', '--device', cpu_dev_prof],
+    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=10,
+)
+assert p_cpu_dev.returncode == 0, (p_cpu_dev.returncode, p_cpu_dev.stdout, p_cpu_dev.stderr)
+assert 'endpoint: cpu' in p_cpu_dev.stdout, p_cpu_dev.stdout
+assert p_cpu_dev.stderr.count('no usable GPU backend; using cpu') == 1, p_cpu_dev.stderr
+dev_lines = [ln for ln in p_cpu_dev.stderr.splitlines() if ln.startswith('qpk: device ')]
+assert len(dev_lines) == 1, p_cpu_dev.stderr
+assert 'no usable GPU backend; using cpu' in dev_lines[0], p_cpu_dev.stderr
+
 cpu_rec = write('cpu_fallback_recipe.yaml', 'recipe:\n  schema: 2\ntarget:\n  endpoint: cpu\n')
 p_cpu_qd = subprocess.run(
     [qd_bin, 'check', '--recipe', cpu_rec],
