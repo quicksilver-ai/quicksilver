@@ -1910,4 +1910,13 @@ test "#1028: Stock-compatible clamping in setAllocLimitReturningPrevious and set
     try std.testing.expectEqual(@as(u64, 490 * gib), r2.prev);
     try std.testing.expect(!r2.clamped);
     try std.testing.expectEqual(@as(u64, 400 * gib), f.ledger.wiredLimit());
+
+    // 3. External qsrv budget (`setExternalBudget`) is narrow-only and holds even if mlx_set_memory_limit widens.
+    try std.testing.expectEqual(@as(u64, 200 * gib), f.ledger.setExternalBudget(200 * gib));
+    try std.testing.expectEqual(@as(u64, 200 * gib), f.ledger.effectiveAllocLimitBytes());
+    _ = f.ledger.setAllocLimitReturningPrevious(480 * gib);
+    try std.testing.expectEqual(@as(u64, 200 * gib), f.ledger.effectiveAllocLimitBytes());
+    // Attempting to widen external budget above hardware alloc_ceiling (480 GiB) clamps to 480 GiB.
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setExternalBudget(600 * gib));
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setExternalBudget(0));
 }

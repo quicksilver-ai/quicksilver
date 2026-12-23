@@ -2047,3 +2047,90 @@ test "#987: serve.engine_options resolves only explicit ./ or ../ prefixes (no k
         try std.testing.expect(saw_draft and saw_bare);
     }
 }
+
+test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling clamp, and startup log" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const gib: u64 = 1024 * 1024 * 1024;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10.yaml", .data = METAL_APPLE10_YAML });
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null);
+    defer rset.deinit(gpa);
+
+    // 512 GiB Apple10 profile with ws=500 GiB -> device alloc_ceiling = 480 GiB = 491520 MiB.
+    var mac512 = try makeApple10Profile(gpa, false);
+    defer mac512.deinit(gpa);
+    try mac512.setField(gpa, .unified_memory, true, .host);
+    try mac512.setField(gpa, .total_memory_bytes, 512 * gib, .host);
+    try mac512.setField(gpa, .recommended_working_set_bytes, 500 * gib, .host);
+
+    // 1. Default without recipe memory_budget_mb -> device alloc_ceiling (491520 MiB).
+    var empty_set = try qs.recipes.loadServeRecipeSet(gpa, io, null, null, null);
+    defer empty_set.deinit(gpa);
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = &empty_set,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 480 * 1024), res.memory_budget_mb);
+        try std.testing.expectEqualStrings("device-alloc-ceiling", res.memory_budget_source);
+        try std.testing.expectEqual(@as(?u64, null), res.memory_budget_clamped_from_mb);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.recipes.formatStartupLine(gpa, &aw.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: memory_budget=491520 MiB (source=device-alloc-ceiling)") != null);
+    }
+
+    // 2. Recipe serve.memory_budget_mb (65536) overrides default; env (32768) overrides recipe; flag (16384) overrides env.
+    {
+        var res_env = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = &rset,
+            .env_memory_budget_mb = 32768,
+        }, null);
+        defer res_env.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 32768), res_env.memory_budget_mb);
+        try std.testing.expectEqualStrings("env", res_env.memory_budget_source);
+    }
+    {
+        var res_flag = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = &rset,
+            .env_memory_budget_mb = 32768,
+            .flags = .{ .memory_budget_mb = 16384 },
+        }, null);
+        defer res_flag.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 16384), res_flag.memory_budget_mb);
+        try std.testing.expectEqualStrings("flag", res_flag.memory_budget_source);
+    }
+
+    // 3. Narrow-only clamp: requesting 500000 MiB (> 491520 MiB ceiling) clamps to 491520 MiB and logs clamp.
+    {
+        var res_clamp = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = &rset,
+            .flags = .{ .memory_budget_mb = 500000 },
+        }, null);
+        defer res_clamp.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 480 * 1024), res_clamp.memory_budget_mb);
+        try std.testing.expectEqual(@as(?u64, 500000), res_clamp.memory_budget_clamped_from_mb);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_clamp);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "clamped from 500000 MiB to device alloc_ceiling") != null);
+    }
+}

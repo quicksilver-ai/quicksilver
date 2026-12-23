@@ -21,52 +21,25 @@ pub const MAX_ENTRIES: usize = 8;
 
 /// Minimum macOS unified-memory OS headroom reserve (`4 GiB`, `#1028`) kept unwired/unreserved
 /// for macOS kernel + WindowServer + `watchdogd` on real Macs (`total >= 8 GiB`).
-pub const MIN_OS_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MIN_OS_HEADROOM_BYTES: u64 = quickdevice.MIN_OS_HEADROOM_BYTES;
 /// Maximum OS headroom reserve (`32 GiB`, capped at `total / 8` on smaller hosts) kept
 /// unwired/unreserved for the OS and watchdog (`#1028`, `#1056` D4, `#1121` D5).
-pub const MAX_OS_HEADROOM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+pub const MAX_OS_HEADROOM_BYTES: u64 = quickdevice.MAX_OS_HEADROOM_BYTES;
 /// Minimum budget floor (`512 MiB`) so tiny synthetic test profiles keep `min(total, 512 MiB)`.
-pub const MIN_BUDGET_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+pub const MIN_BUDGET_FLOOR_BYTES: u64 = quickdevice.MIN_BUDGET_FLOOR_BYTES;
 /// Backwards-compatible aliases for macOS unified-memory headroom constants.
 pub const MAX_MACOS_OS_HEADROOM_BYTES: u64 = MAX_OS_HEADROOM_BYTES;
 pub const MIN_MACOS_BUDGET_FLOOR_BYTES: u64 = MIN_BUDGET_FLOOR_BYTES;
 
-/// Computes the hardware total GPU-allocation ceiling (`alloc_ceiling`, `#1028` addendum):
-/// - Unknown or zero `recommended_working_set_bytes` -> `0` (fail-closed, `#306` D5).
-/// - On unified-memory macOS when `total_memory_bytes >= 8 GiB` (all real Macs):
-///   `total - clamp(total / 8, 4 GiB, 32 GiB)` (12 / 28 / 56 / 112 / 480 GiB on 16 / 32 / 64 / 128 / 512 GiB Macs).
-/// - On tiny synthetic unified-memory macOS test profiles (`0 < total < 8 GiB`):
-///   `max(total - min(32 GiB, total / 8), min(ws, 512 MiB))`.
-/// - Otherwise (non-macOS, discrete GPU, or unset `total_memory_bytes`): `ws`.
+/// Computes the hardware total GPU-allocation ceiling (`alloc_ceiling`, `#1028` addendum).
+/// Delegates to `quickdevice.effectiveAllocCeiling` so core `MemoryLedger` and `qsrv` share one owner.
 pub fn effectiveAllocCeiling(profile: *const quickdevice.DeviceProfile) u64 {
-    if (!profile.present(.recommended_working_set_bytes) or profile.recommended_working_set_bytes == 0) {
-        return 0;
-    }
-    const ws = profile.recommended_working_set_bytes;
-    if (profile.present(.total_memory_bytes) and
-        profile.total_memory_bytes > 0 and
-        profile.os == .macos and
-        profile.unified_memory)
-    {
-        const total = profile.total_memory_bytes;
-        if (total >= 2 * MIN_OS_HEADROOM_BYTES) {
-            const reserve = std.math.clamp(total / 8, MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES);
-            return total -| reserve;
-        }
-        const headroom = @min(MAX_MACOS_OS_HEADROOM_BYTES, total / 8);
-        const floor = @min(ws, MIN_MACOS_BUDGET_FLOOR_BYTES);
-        return @max(total -| headroom, floor);
-    }
-    return ws;
+    return quickdevice.effectiveAllocCeiling(profile);
 }
 
-/// Computes the Metal wired-residency ceiling (`wired_ceiling` / `budget`, `#1028`, `#1056` D1/D4):
-/// `min(recommended_working_set_bytes, effectiveAllocCeiling(profile))` (`0` when `ws` unknown).
+/// Computes the Metal wired-residency ceiling (`wired_ceiling` / `budget`, `#1028`, `#1056` D1/D4).
 pub fn effectiveBudget(profile: *const quickdevice.DeviceProfile) u64 {
-    if (!profile.present(.recommended_working_set_bytes) or profile.recommended_working_set_bytes == 0) {
-        return 0;
-    }
-    return @min(profile.recommended_working_set_bytes, effectiveAllocCeiling(profile));
+    return quickdevice.effectiveWiredCeiling(profile);
 }
 
 /// Computes the host-mapped backing ceiling (`host_mapped_budget`, `#1121` D5):
@@ -167,6 +140,9 @@ pub const MemoryLedger = struct {
     alloc_ceiling: u64 = 0,
     /// Caller-configured allocation limit (`mlx_set_memory_limit`); internally clamped to `alloc_ceiling`.
     configured_alloc_limit: ?u64 = null,
+    /// External host/server budget cap (`qsrv` `Open.memory_budget`, `#1028`); narrow-only,
+    /// applied alongside `configured_alloc_limit` so `effective = min(alloc_ceiling, configured, external)`.
+    external_budget: ?u64 = null,
     /// Hard wired-residency ceiling (`min(recommended_working_set_bytes, alloc_ceiling)`, `#1028`, `#1056`).
     budget: u64 = 0,
     reserved: u64 = 0,
@@ -195,6 +171,7 @@ pub const MemoryLedger = struct {
         return .{
             .alloc_ceiling = eff_alloc,
             .configured_alloc_limit = null,
+            .external_budget = null,
             .budget = wired_ceiling,
             .host_mapped_budget = if (discrete_domains) host_mapped_budget else eff_alloc,
             .discrete_domains = discrete_domains,
@@ -204,7 +181,10 @@ pub const MemoryLedger = struct {
     }
 
     inline fn effectiveAllocLimitLocked(self: *const MemoryLedger) u64 {
-        return if (self.configured_alloc_limit) |cl| @min(self.alloc_ceiling, cl) else self.alloc_ceiling;
+        var lim = self.alloc_ceiling;
+        if (self.configured_alloc_limit) |cl| lim = @min(lim, cl);
+        if (self.external_budget) |eb| lim = @min(lim, eb);
+        return lim;
     }
 
     inline fn effectiveWiredLimitLocked(self: *const MemoryLedger) u64 {
@@ -406,6 +386,22 @@ pub const MemoryLedger = struct {
         if (self.effectiveAllocLimitLocked() > prev_effective) {
             _ = self.epoch.fetchAdd(1, .release);
         }
+    }
+
+    /// Applies an external host/server memory budget (`qsrv` `Open.memory_budget`, `#1028`).
+    /// Narrow-only: `budget_bytes == 0` clears the external cap; positive values narrow
+    /// `effective_alloc_limit` to `min(alloc_ceiling, configured_alloc_limit, budget_bytes)`.
+    /// Returns the resulting effective allocation limit.
+    pub fn setExternalBudget(self: *MemoryLedger, budget_bytes: u64) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const prev_effective = self.effectiveAllocLimitLocked();
+        self.external_budget = if (budget_bytes == 0) null else budget_bytes;
+        const next_effective = self.effectiveAllocLimitLocked();
+        if (next_effective > prev_effective) {
+            _ = self.epoch.fetchAdd(1, .release);
+        }
+        return next_effective;
     }
 
     /// Updates `wired_limit` (must be `<= budget`); returns the previous effective `wired_limit`.

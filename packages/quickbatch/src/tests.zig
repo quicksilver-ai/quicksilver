@@ -1647,3 +1647,24 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     try std.testing.expectEqual(@as(u32, 1), trim_res.evicted_nodes);
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_trim(rc, 1024, null));
 }
+
+test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights + scratch" {
+    const base: qb.SchedulerConfig = .{
+        .total_kv_pages = 16,
+        .bytes_per_page = 1024,
+        .memory_budget_bytes = 0,
+        .state_kinds = .attention_only,
+    };
+    // 100 KiB total - (80 KiB weights + 12 KiB scratch) = 8 KiB remaining.
+    try std.testing.expectEqual(@as(u64, 8192), qb.postWeightMemoryBudget(100 * 1024, 80 * 1024, 12 * 1024));
+    const narrowed = base.withPostWeightBudget(100 * 1024, 80 * 1024, 12 * 1024);
+    try std.testing.expectEqual(@as(u64, 8192), narrowed.memory_budget_bytes);
+
+    // Narrow-only: never widens an existing tighter memory_budget_bytes.
+    const tighter = narrowed.withPostWeightBudget(200 * 1024, 80 * 1024, 12 * 1024);
+    try std.testing.expectEqual(@as(u64, 8192), tighter.memory_budget_bytes);
+
+    // Zero total budget is a no-op.
+    const unchanged = narrowed.withPostWeightBudget(0, 80 * 1024, 12 * 1024);
+    try std.testing.expectEqual(@as(u64, 8192), unchanged.memory_budget_bytes);
+}

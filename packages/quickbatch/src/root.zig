@@ -43,6 +43,7 @@ pub const RollbackResult = slot_pool.RollbackResult;
 pub const Scheduler = scheduler.Scheduler;
 pub const BatchScheduler = scheduler.Scheduler;
 pub const SchedulerConfig = scheduler.SchedulerConfig;
+pub const postWeightMemoryBudget = scheduler.postWeightMemoryBudget;
 pub const Bill = scheduler.Bill;
 pub const AdmissionVerdict = scheduler.AdmissionVerdict;
 pub const Priority = scheduler.Priority;
