@@ -28,3 +28,6 @@ kernels/qs_mlx_steel_attention_nax_bf16.metal	metal	mlx_safe
 kernels/qs_mlx_dequantize.metal	metal	mlx_safe
 kernels/qs_mlx_fp_dequantize.metal	metal	mlx_safe
 kernels/qs_mlx_arg_reduce.metal	metal	mlx_safe
+kernels/qs_mlx_rms_norm.metal	metal	mlx_safe
+kernels/qs_mlx_layer_norm.metal	metal	mlx_safe
+kernels/qs_mlx_softmax.metal	metal	mlx_safe
