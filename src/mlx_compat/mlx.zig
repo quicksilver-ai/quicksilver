@@ -31,6 +31,8 @@ pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
 pub const stock_binary = @import("stock_binary.zig");
 pub const stock_reduce = @import("stock_reduce.zig");
+pub const stock_kernel = @import("stock_kernel.zig");
+pub const stock_ternary = @import("stock_ternary.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -4165,7 +4167,11 @@ fn makeViewBoxWithOffset(parent: *ArrayBox, t: ext.Tensor, rel_byte_offset: usiz
         .storage = .{ .view_of = .{ .parent = parent, .rel_byte_offset = rel_byte_offset } },
         .mat_state = .init(needs_sync),
         .logical_dtype = fromQsDType(vt.dtype),
-        .data_size = if (vt.elemCount() == 0) 0 else parent.data_size,
+        // A gapless view covers its own elements; any other one keeps the parent's span, in its dtype.
+        .data_size = if (cc.row_contiguous or cc.col_contiguous or vt.elemCount() == 0)
+            vt.elemCount()
+        else
+            parent.data_size * parent._tensor_raw.dtype.byteSize() / vt.dtype.byteSize(),
         .layout_flags = .{
             .contiguous = cc.row_contiguous or cc.col_contiguous or parent.layout_flags.contiguous,
             .row_contiguous = cc.row_contiguous,
@@ -8617,17 +8623,6 @@ const QsUnaryParams = extern struct {
     strides: [8]i64 = @splat(0),
 };
 
-const QsWhereParams = extern struct {
-    total: u32,
-    ndim: u32,
-    is_contig: u32,
-    _pad: u32 = 0,
-    shape: [8]i32 = @splat(0),
-    c_strides: [8]i64 = @splat(0),
-    a_strides: [8]i64 = @splat(0),
-    b_strides: [8]i64 = @splat(0),
-};
-
 const QsCastAnyParams = extern struct {
     total: u32,
     ndim: u32,
@@ -12944,87 +12939,130 @@ fn runLogicalOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
 pub fn mlx_logical_and(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runLogicalOp(res, a, b, 0); }
 pub fn mlx_logical_or(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runLogicalOp(res, a, b, 1); }
 
+/// The `data_size` elements behind a contiguous array, as one dense 1-D view.
+fn flatDataView(src: *ArrayBox) ext.Error!*ArrayBox {
+    var l: TensorLayout = .{
+        .ndim = 1,
+        .shape = @splat(0),
+        .strides = @splat(0),
+        .data_size = src.data_size,
+        .flags = .{ .contiguous = true, .row_contiguous = true, .col_contiguous = true },
+    };
+    l.shape[0] = std.math.cast(i32, src.data_size) orelse return ext.Error.InvalidShape;
+    l.strides[0] = 1;
+    return (try makeLogicalView(src.toLogical(), l)).raw();
+}
+
+/// Stock `astype` keeps a contiguous input's strides and flags (`CopyType::Vector`,
+/// mlx/backend/gpu/primitives.cpp `AsType::eval_gpu`); `castBox` always gives row-major output.
+/// The strides decide which kernel stock picks next.
+fn astypeKeepLayout(src: *ArrayBox, dt: ext.DType) ext.Error!*ArrayBox {
+    if (src.meta().dtype == dt or !src.layout_flags.contiguous or src.layout_flags.row_contiguous) return castBox(src, dt);
+    const flat = try flatDataView(src);
+    defer flat.release();
+    const cast = try castBox(flat, dt);
+    defer cast.release();
+    return (try makeLogicalView(cast.toLogical(), src.layout())).raw();
+}
+
+/// Stock chose `name` and the dispatch was refused: say so, count it, and run nothing else.
+fn failStockKernel(name: []const u8, e: anyerror) c_int {
+    _ = stock_kernel.unavailable.fetchAdd(1, .monotonic);
+    var buf: [256]u8 = undefined;
+    return failErr(std.fmt.bufPrint(&buf, "MLX chose {s}, not available: {s}", .{ name, @errorName(e) }) catch name);
+}
+
+/// Encodes a kernel that writes `layout.data_size` elements in memory order, and returns the array
+/// those elements form in `layout` (stock's `out.set_data(buffer, data_size, strides, flags)`).
+fn encodeInLayout(inputs: []const *ArrayBox, layout: TensorLayout, dt: ext.DType, comptime body: anytype, args: anytype) ext.Error!*ArrayBox {
+    const shape = layout.shapeSlice();
+    const row_major = try ext.Tensor.initContiguous(null, 0, null, shape, dt);
+    if (layout.data_size == row_major.elemCount() and std.mem.eql(i64, layout.stridesSlice(), row_major.strides[0..shape.len])) {
+        return encodeOpAlloc1(inputs, .{ .dims = shape, .dt = dt }, body, args);
+    }
+    const flat_dims = [_]i32{std.math.cast(i32, layout.data_size) orelse return ext.Error.InvalidShape};
+    const flat = try encodeOpAlloc1(inputs, .{ .dims = &flat_dims, .dt = dt }, body, args);
+    defer flat.release();
+    return (try makeLogicalView(flat.toLogical(), layout)).raw();
+}
+
+fn rowMajorLayout(shape: []const i32) TensorLayout {
+    const t = ext.Tensor.initContiguous(null, 0, null, shape, .uint8) catch unreachable;
+    return .{ .ndim = t.ndim, .shape = t.shape, .strides = t.strides, .data_size = t.elemCount(), .flags = LayoutFlags.forContiguous(shape) };
+}
+
+const BroadcastShape = struct {
+    ndim: usize = 0,
+    dims: [ext.types.MAX_DIMS]i32 = @splat(1),
+
+    fn slice(self: *const BroadcastShape) []const i32 {
+        return self.dims[0..self.ndim];
+    }
+};
+
+/// `broadcast_shapes` (mlx/utils.cpp:155-186); null when the shapes do not broadcast.
+fn broadcastShapes(shapes: []const []const i32) ?BroadcastShape {
+    var out: BroadcastShape = .{};
+    for (shapes) |sh| out.ndim = @max(out.ndim, sh.len);
+    if (out.ndim > ext.types.MAX_DIMS) return null;
+    for (shapes) |sh| {
+        const lead = out.ndim - sh.len;
+        for (sh, out.dims[lead..out.ndim]) |d, *o| {
+            if (o.* == 1) o.* = d else if (d != 1 and d != o.*) return null;
+        }
+    }
+    return out;
+}
+
+fn stockLayoutOf(l: TensorLayout) stock_binary.ArrayLayout {
+    return .{ .data_size = l.data_size, .contiguous = l.flags.contiguous, .row_contiguous = l.flags.row_contiguous, .col_contiguous = l.flags.col_contiguous };
+}
+
+/// Stock's `where` (mlx/ops.cpp:2139-2154) and `Select::eval_gpu` (mlx/backend/metal/ternary.cpp:161).
 pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, _: mlx_stream) callconv(.c) c_int {
     const cb_raw = deviceBoxFromArr("where", condition) orelse return -1;
     const xb_raw = deviceBoxFromArr("where", x) orelse return -1;
     const yb_raw = deviceBoxFromArr("where", y) orelse return -1;
-    if (cb_raw.storage == .empty or xb_raw.storage == .empty or yb_raw.storage == .empty) return -1;
+    if (cb_raw.storage == .empty or xb_raw.storage == .empty or yb_raw.storage == .empty) return failErr("[where] an array handle is empty");
 
     const dt = dtype_rules.promote(xb_raw.meta().dtype, yb_raw.meta().dtype);
-    const cb = castBox(cb_raw, .bool_) catch return -1;
+    const cb = astypeKeepLayout(cb_raw, .bool_) catch |e| return failErr(@errorName(e));
     defer cb.release();
-    const xb = castBox(xb_raw, dt) catch return -1;
+    const xb = astypeKeepLayout(xb_raw, dt) catch |e| return failErr(@errorName(e));
     defer xb.release();
-    const yb = castBox(yb_raw, dt) catch return -1;
+    const yb = astypeKeepLayout(yb_raw, dt) catch |e| return failErr(@errorName(e));
     defer yb.release();
 
-    const out_nd: usize = @max(@as(usize, cb.meta().ndim), @max(@as(usize, xb.meta().ndim), @as(usize, yb.meta().ndim)));
-    if (out_nd > ext.types.MAX_DIMS) return -1;
-    var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    var c_st: [ext.types.MAX_DIMS]i64 = @splat(0);
-    var a_st: [ext.types.MAX_DIMS]i64 = @splat(0);
-    var b_st: [ext.types.MAX_DIMS]i64 = @splat(0);
-
-    for (0..out_nd) |i| {
-        const dc: i32 = if (i + cb.meta().ndim >= out_nd) cb.meta().shape[i + cb.meta().ndim - out_nd] else 1;
-        const da: i32 = if (i + xb.meta().ndim >= out_nd) xb.meta().shape[i + xb.meta().ndim - out_nd] else 1;
-        const db: i32 = if (i + yb.meta().ndim >= out_nd) yb.meta().shape[i + yb.meta().ndim - out_nd] else 1;
-        const od = @max(dc, @max(da, db));
-        if ((dc != 1 and dc != od) or (da != 1 and da != od) or (db != 1 and db != od)) return -1;
-        out_dims[i] = od;
-        c_st[i] = if (i + cb.meta().ndim >= out_nd and dc == od) cb.meta().strides[i + cb.meta().ndim - out_nd] else 0;
-        a_st[i] = if (i + xb.meta().ndim >= out_nd and da == od) xb.meta().strides[i + xb.meta().ndim - out_nd] else 0;
-        b_st[i] = if (i + yb.meta().ndim >= out_nd and db == od) yb.meta().strides[i + yb.meta().ndim - out_nd] else 0;
-    }
-
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..out_nd], dt) catch return -1;
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
-    if (total == 0) {
-        const out_empty = allocOutputBox(out_dims[0..out_nd], dt) catch return -1;
-        assignResult(res, out_empty);
+    const bs = broadcastShapes(&.{ cb.meta().shapeSlice(), xb.meta().shapeSlice(), yb.meta().shapeSlice() }) orelse
+        return failErr("[broadcast_shapes] Shapes cannot be broadcast.");
+    const shape = bs.slice();
+    for (shape) |d| if (d == 0) {
+        assignResult(res, allocOutputBox(shape, dt) catch |e| return failErr(@errorName(e)));
         return 0;
-    }
-
-    const fn_name: [:0]const u8 = switch (dt.byteSize()) {
-        1 => "qs_where_u8",
-        2 => "qs_where_u16",
-        4 => "qs_where_u32",
-        8 => "qs_where_u64",
-        else => return -1,
     };
-    var nd: u32 = @intCast(out_nd);
-    if (nd == 0) {
-        nd = 1;
-        out_dims[0] = 1;
-    }
-    const is_contig = (cb.meta().ndim == out_nd and xb.meta().ndim == out_nd and yb.meta().ndim == out_nd and
-        cb.meta().isRowContiguous() and xb.meta().isRowContiguous() and yb.meta().isRowContiguous() and
-        std.mem.eql(i32, cb.meta().shapeSlice(), out_dims[0..out_nd]) and
-        std.mem.eql(i32, xb.meta().shapeSlice(), out_dims[0..out_nd]) and
-        std.mem.eql(i32, yb.meta().shapeSlice(), out_dims[0..out_nd]));
-
-    const params: QsWhereParams = .{
-        .total = total,
-        .ndim = nd,
-        .is_contig = if (is_contig) 1 else 0,
-        .shape = out_dims,
-        .c_strides = c_st,
-        .a_strides = a_st,
-        .b_strides = b_st,
-    };
+    const cl = broadcastLayout(cb.layout(), shape);
+    const xl = broadcastLayout(xb.layout(), shape);
+    const yl = broadcastLayout(yb.layout(), shape);
+    const d = stock_ternary.decideSelect(
+        dt,
+        shape,
+        .{ .strides = cl.strides, .layout = stockLayoutOf(cl) },
+        .{ .strides = xl.strides, .layout = stockLayoutOf(xl) },
+        .{ .strides = yl.strides, .layout = stockLayoutOf(yl) },
+    );
+    const out_layout = if (d.out_like_b) xl else rowMajorLayout(shape);
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, ct: ext.Tensor, at: ext.Tensor, bt: ext.Tensor, p: QsWhereParams, nm: [:0]const u8) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(ct, 0);
-            try enc.setTensorReadOnly(at, 1);
-            try enc.setTensorReadOnly(bt, 2);
-            try enc.setTensor(outs[0].outputTensor(), 3);
-            try enc.setValue(QsWhereParams, &p, 4);
-            try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, dec: stock_ternary.Decision, ct: ext.Tensor, at: ext.Tensor, bt: ext.Tensor, l: TensorLayout) ext.Error!void {
+            return stock_ternary.encodeSelect(ctx, enc, dec, ct, at, bt, outs[0].outputTensor(), l.shapeSlice(), l.stridesSlice());
         }
     };
-    const out = encodeOpAlloc1(&.{ cb, xb, yb }, .{ .dims = out_dims[0..out_nd], .dt = dt }, Runner.run, .{ (cb.gpuTensor() catch return -1), (xb.gpuTensor() catch return -1), (yb.gpuTensor() catch return -1), params, fn_name }) catch return -1;
+    const out = encodeInLayout(&.{ cb, xb, yb }, out_layout, dt, Runner.run, .{
+        d,
+        cb.gpuTensor() catch |e| return failErr(@errorName(e)),
+        xb.gpuTensor() catch |e| return failErr(@errorName(e)),
+        yb.gpuTensor() catch |e| return failErr(@errorName(e)),
+        out_layout,
+    }) catch |e| return failStockKernel(d.name.sliceZ(), e);
     assignResult(res, out);
     return 0;
 }

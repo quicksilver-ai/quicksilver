@@ -38,10 +38,6 @@ pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
 };
 
 pub const MOVEMENT_ENTRIES = [_][:0]const u8{
-    "qs_where_u8",
-    "qs_where_u16",
-    "qs_where_u32",
-    "qs_where_u64",
     "qs_arange_f32",
     "qs_arange_bf16",
     "qs_arange_f16",

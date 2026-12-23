@@ -2452,7 +2452,7 @@ test "gpu: op_contract stride-capable sliceUpdate and copyStrided accept strided
 
 // ============================================================================
 // #667 quickgroup-elem Slice 2 (#651): 18 previously untested movement kernels
-// (qs_where_{u8,u16,u64}, qs_arange_{bf16,f16,i32,u32}, qs_fill_{u8,u16},
+// (mlx_where {u8,u16,u64}, qs_arange_{bf16,f16,i32,u32}, qs_fill_{u8,u16},
 //  qs_pad_{u8,u64}, qs_elem_slice_update_{u8,u16,u32,u64},
 //  qs_dyn_slice_update_{u8,u16,u64})
 // ============================================================================
@@ -2495,7 +2495,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
     const cond_bc_arr = try mlxLiteral(&case, "cond_bc", bool, .bool_, &.{ 3, 1, 5 }, &cond_bc, .default_inner_unit);
     const cond_ct_arr = try mlxLiteral(&case, "cond_ct", bool, .bool_, &.{15}, &cond_ct, .packed_no_contract);
 
-    // 1. qs_where_u8
+    // 1. mlx_where u8
     {
         var a_bc: [4 * 5]u8 = undefined;
         var b_bc: [3 * 4]u8 = undefined;
@@ -2526,7 +2526,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
         for (0..15) |i| try std.testing.expectEqual(if (cond_ct[i]) a_ct[i] else b_ct[i], got_ct[i]);
     }
 
-    // 2. qs_where_u16
+    // 2. mlx_where u16
     {
         var a_bc: [4 * 5]u16 = undefined;
         var b_bc: [3 * 4]u16 = undefined;
@@ -2545,7 +2545,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
         };
     }
 
-    // 3. qs_where_u64 (distinct upper and lower 32-bit halves)
+    // 3. mlx_where u64 (distinct upper and lower 32-bit halves)
     {
         var a_bc: [4 * 5]u64 = undefined;
         var b_bc: [3 * 4]u64 = undefined;
@@ -3024,7 +3024,7 @@ test "gpu: #667 qs_elem_tail movement & tile (where_u32, pad_u32, tile_general_u
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_where_u32 (3-way broadcast [3,1,5] / [1,4,5] / [3,4,1] -> [3,4,5])
+    // 1. mlx_where u32 (3-way broadcast [3,1,5] / [1,4,5] / [3,4,1] -> [3,4,5])
     {
         var cond_h: [15]bool = undefined;
         for (&cond_h, 0..) |*v, i| v.* = ((i * 3 + 1) % 2) == 0;

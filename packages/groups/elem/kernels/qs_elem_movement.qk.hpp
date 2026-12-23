@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// quickgroup-elem Slice 2: Where, Arange, Fill, Pad, SliceUpdate, DynSliceUpdate Metal kernels.
+// quickgroup-elem Slice 2: Arange, Fill, Pad, SliceUpdate, DynSliceUpdate Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
 #include "qs_kernel.h"
 #include <metal_stdlib>
@@ -9,96 +9,6 @@ using namespace metal;
 
 typedef bfloat bfloat16_t;
 typedef half float16_t;
-
-// ---------------------------------------------------------------------------
-// 3. Broadcasting `where(cond, a, b)`
-// ---------------------------------------------------------------------------
-struct QsWhereParams {
-    uint total;
-    uint ndim;
-    uint is_contig;
-    uint _pad;
-    int shape[8];
-    int64_t c_strides[8];
-    int64_t a_strides[8];
-    int64_t b_strides[8];
-};
-
-inline void qs_decode_where(
-    uint tid,
-    constant QsWhereParams& p,
-    thread int64_t& oc,
-    thread int64_t& oa,
-    thread int64_t& ob) {
-    if (p.is_contig != 0u) {
-        oc = int64_t(tid);
-        oa = int64_t(tid);
-        ob = int64_t(tid);
-        return;
-    }
-    uint rem = tid;
-    oc = 0; oa = 0; ob = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        oc += int64_t(idx) * p.c_strides[d];
-        oa += int64_t(idx) * p.a_strides[d];
-        ob += int64_t(idx) * p.b_strides[d];
-    }
-}
-
-kernel void qs_where_u8(
-    const device uchar* cond  [[buffer(0)]],
-    const device uchar* a     [[buffer(1)]],
-    const device uchar* b     [[buffer(2)]],
-    device uchar* out         [[buffer(3)]],
-    constant QsWhereParams& p [[buffer(4)]],
-    uint tid                  [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
-
-kernel void qs_where_u16(
-    const device uchar* cond  [[buffer(0)]],
-    const device ushort* a    [[buffer(1)]],
-    const device ushort* b    [[buffer(2)]],
-    device ushort* out        [[buffer(3)]],
-    constant QsWhereParams& p [[buffer(4)]],
-    uint tid                  [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
-
-kernel void qs_where_u32(
-    const device uchar* cond  [[buffer(0)]],
-    const device uint* a      [[buffer(1)]],
-    const device uint* b      [[buffer(2)]],
-    device uint* out          [[buffer(3)]],
-    constant QsWhereParams& p [[buffer(4)]],
-    uint tid                  [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
-
-kernel void qs_where_u64(
-    const device uchar* cond    [[buffer(0)]],
-    const device uint64_t* a    [[buffer(1)]],
-    const device uint64_t* b    [[buffer(2)]],
-    device uint64_t* out        [[buffer(3)]],
-    constant QsWhereParams& p   [[buffer(4)]],
-    uint tid                    [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
 
 // ---------------------------------------------------------------------------
 // 5. Creation & Movement: arange, fill_u8/u16/u64, pad, slice_update,

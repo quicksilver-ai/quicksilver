@@ -1489,7 +1489,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     // 1. quickgroup-elem + quickgroup-ops units across all declared modes (including .mlx_stock).
     const ops_checks = [_]struct { id: qs.metal_units.UnitId, src: []const u8, fn_z: [:0]const u8 }{
         .{ .id = .kg_elem_unary_binary, .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_isfinite_bf16" },
-        .{ .id = .kg_elem_movement, .src = kg_elem.MOVEMENT_MSL, .fn_z = "qs_where_u8" },
+        .{ .id = .kg_elem_movement, .src = kg_elem.MOVEMENT_MSL, .fn_z = "qs_pad_u8" },
         .{ .id = .kg_elem_reduce_tile, .src = kg_elem.REDUCE_TILE_MSL, .fn_z = "qs_copy_into_slice_u8" },
         .{ .id = .kg_elem_index_sort_quant, .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_take_axis_u8" },
         .{ .id = .kg_elem_nn_sdpa, .src = kg_elem.NN_SDPA_MSL, .fn_z = "qs_conv1d_f32" },

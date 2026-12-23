@@ -268,6 +268,108 @@ static void f_where(const row *r) {
     RUN(mlx_where(&y,mask,x,b,s));
     release(mask); release(x); release(b);
 }
+// Any bit pattern of any dtype (bool: 0 or 1): an op that only moves elements must keep them all.
+static mlx_array make_raw(mlx_dtype dt,const int *dims,int rank,int seed) {
+    size_t n=1,w=mlx_dtype_size(dt);
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    unsigned char *data=malloc(n*w+1);
+    uint64_t h=(uint64_t)(uint32_t)seed*0x9e3779b97f4a7c15ull+1;
+    for(size_t i=0;i<n*w;i++) {
+        h^=h<<13; h^=h>>7; h^=h<<17;
+        data[i]=dt==MLX_BOOL ? (h>>11)&1 : (unsigned char)(h>>11);
+    }
+    mlx_array a=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return a;
+}
+// base[..., ::-1] as a view with stride -1; quicksilver's mlx_slice copies for a negative step.
+static int reverse_last(mlx_array *v,mlx_array base,const int *dims,int rank) {
+    int64_t st[6],step=1;
+    for(int i=rank-1;i>=0;i--) { st[i]=step; step*=dims[i]; }
+    st[rank-1]=-1;
+    return mlx_as_strided(v,base,dims,(size_t)rank,st,(size_t)rank,(size_t)dims[rank-1]-1,s);
+}
+// The operand layouts stock's elementwise kernels are chosen by, each giving a view of shape dims.
+enum operand_layout { DENSE, SCALAR, TRANSPOSED, REVERSED, STEP2, OFFSET1, BCAST_FIRST, BCAST_SECOND, BCAST_LAST };
+static mlx_array make_operand(mlx_dtype dt,const int *dims,int rank,int seed,enum operand_layout layout) {
+    int d[6],lo[6]={0},hi[6],st[6],n=rank-1;
+    memcpy(d,dims,sizeof(int)*(size_t)rank);
+    for(int i=0;i<rank;i++) { hi[i]=dims[i]; st[i]=1; }
+    mlx_array base,v=mlx_array_new();
+    switch(layout) {
+        case DENSE: release(v); return make_raw(dt,dims,rank,seed);
+        case SCALAR: release(v); return make_raw(dt,dims,0,seed);
+        case TRANSPOSED:
+            for(int i=0;i<rank;i++) d[i]=dims[n-i];
+            base=make_raw(dt,d,rank,seed);
+            OK(mlx_transpose(&v,base,s));
+            break;
+        case REVERSED:
+            base=make_raw(dt,dims,rank,seed);
+            OK(reverse_last(&v,base,dims,rank));
+            break;
+        case STEP2: case OFFSET1:
+            d[n]=layout==STEP2 ? 2*dims[n] : dims[n]+1;
+            base=make_raw(dt,d,rank,seed);
+            lo[n]=layout==OFFSET1; hi[n]=d[n]; st[n]=layout==STEP2 ? 2 : 1;
+            OK(mlx_slice(&v,base,lo,(size_t)rank,hi,(size_t)rank,st,(size_t)rank,s));
+            break;
+        default: // a size-1 dim, which the op broadcasts
+            release(v);
+            d[layout==BCAST_FIRST ? 0 : layout==BCAST_SECOND ? 1 : n]=1;
+            return make_raw(dt,d,rank,seed);
+    }
+    release(base);
+    return v;
+}
+static void emit_strides(const char *name,mlx_array out);
+// The layouts of (condition, x, y), one per branch of stock's choice (ternary.h get_ternary_op_type).
+static const enum operand_layout where_layouts[][3]={
+    {DENSE,DENSE,DENSE}, {SCALAR,SCALAR,SCALAR}, {DENSE,SCALAR,DENSE}, {DENSE,DENSE,SCALAR},
+    {DENSE,SCALAR,SCALAR}, {SCALAR,DENSE,DENSE}, {TRANSPOSED,TRANSPOSED,TRANSPOSED},
+    {DENSE,TRANSPOSED,DENSE}, {REVERSED,REVERSED,REVERSED}, {STEP2,DENSE,OFFSET1},
+    {BCAST_FIRST,BCAST_SECOND,BCAST_LAST}, {TRANSPOSED,SCALAR,TRANSPOSED}, {OFFSET1,OFFSET1,OFFSET1}};
+
+// param: a row of where_layouts; + 20 broadcasts all three to the row's shape first; + 40 takes a
+// uint8 condition and an int32 y, so stock casts both.
+static mlx_array where_operands(const row *r,mlx_array v[3]) {
+    const enum operand_layout *l=where_layouts[r->param%20];
+    bool cast=r->param>=40;
+    note_input(r,r->dt);
+    mlx_dtype dts[3]={cast ? MLX_UINT8 : MLX_BOOL,r->dt,cast ? MLX_INT32 : r->dt};
+    for(int k=0;k<3;k++) {
+        v[k]=make_operand(dts[k],r->dims,r->rank,r->seeds[0]+k,l[k]);
+        if(r->param/20==1) OK(mlx_broadcast_to(&v[k],v[k],r->dims,(size_t)r->rank,s));
+    }
+    return v[0];
+}
+static void f_where_layout(const row *r) {
+    mlx_array v[3];
+    where_operands(r,v);
+    RUN(mlx_where(&y,v[0],v[1],v[2],s));
+    for(int k=0;k<3;k++) release(v[k]);
+}
+static void f_where_strides(const row *r) {
+    mlx_array v[3];
+    where_operands(r,v);
+    OK(mlx_where(&y,v[0],v[1],v[2],s));
+    emit_strides(r->id,y);
+    for(int k=0;k<3;k++) release(v[k]);
+}
+static void ignore_error(const char *msg,void *data);
+// param 0: a size-0 dim against size 1; 1: a size-0 dim in all three; 2: shapes that do not broadcast.
+static void f_where_edge(const row *r) {
+    mlx_array c=make_raw(MLX_BOOL,(int[]){0,r->param==0 ? 1 : 3},2,1);
+    mlx_array x=make_raw(r->dt,(int[]){r->param==1 ? 0 : 1,3},2,2),b=make_raw(r->dt,(int[]){3},1,3);
+    if(r->param==2) {
+        mlx_array bad=make_raw(r->dt,(int[]){4},1,4);
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        REFUSAL(mlx_where(&y,c,x,bad,s));
+        mlx_set_error_handler(report_error,NULL,NULL);
+        release(bad);
+    } else RUN_EMPTY(mlx_where(&y,c,x,b,s));
+    release(c); release(x); release(b);
+}
 // Index forms: x is the row dtype, the indices are an int32 ramp (seeds[1]) of the same shape.
 static void take_form(const row *r,int which) {
     mlx_array x=in(r,0),i=make(MLX_INT32,r->dims,r->rank,r->seeds[1]);

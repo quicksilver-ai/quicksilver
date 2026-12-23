@@ -8931,7 +8931,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(std.mem.indexOf(u8, src, "QS_KERNEL_H") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "#include \"qs_kernel.h\"") == null);
     }
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_where_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_pad_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_conv1d_f32").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
@@ -8950,7 +8950,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_where_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_pad_u8")).math_mode,
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
@@ -14320,6 +14320,89 @@ test "stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mappin
     try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_minmax, sr.mapStockReduceUnit(.max));
     try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_bool, sr.mapStockReduceUnit(.and_));
     try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_bool, sr.mapStockReduceUnit(.or_));
+}
+
+test "stock_ternary (#1369): Select picks MLX 0.33.0's kernel, layout and grid" {
+    const st = qs.mlx.stock_ternary;
+    const Op = st.Operand;
+    const scalar = Op{ .strides = @splat(0), .layout = .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false } };
+    const opOf = struct {
+        fn go(strides: []const i64, data_size: u64, row: bool, col: bool) Op {
+            var o: Op = .{ .strides = @splat(0), .layout = .{ .data_size = data_size, .contiguous = row or col, .row_contiguous = row, .col_contiguous = col } };
+            @memcpy(o.strides[0..strides.len], strides);
+            return o;
+        }
+    }.go;
+    const row = opOf(&.{ 13, 1 }, 65, true, false);
+    const col = opOf(&.{ 1, 5 }, 65, false, true);
+    const sh = [_]i32{ 5, 13 };
+    const big = opOf(&.{1}, 70001, true, true);
+    const huge: u64 = (1 << 31) + 8;
+    const huge_op = opOf(&.{ 1 << 30, 1 }, huge, true, false);
+    // A gap in memory past INT32_MAX elements selects the 64-bit index kernels.
+    const wide = opOf(&.{ huge / 4, 1 }, huge, false, false);
+    const Case = struct { name: []const u8, dt: qs.DType, shape: []const i32, a: Op, b: Op, c: Op, like_b: bool, elems: u64 };
+    for ([_]Case{
+        .{ .name = "v_Selectfloat32", .dt = .float32, .shape = &sh, .a = row, .b = row, .c = row, .like_b = true, .elems = 65 },
+        .{ .name = "v_Selectfloat32", .dt = .float32, .shape = &sh, .a = col, .b = col, .c = col, .like_b = true, .elems = 65 },
+        .{ .name = "v_Selectbool_", .dt = .bool_, .shape = &sh, .a = scalar, .b = scalar, .c = scalar, .like_b = true, .elems = 1 },
+        .{ .name = "vn_Selectbfloat16", .dt = .bfloat16, .shape = &.{70001}, .a = big, .b = big, .c = big, .like_b = true, .elems = 70001 },
+        .{ .name = "v_Selectint64", .dt = .int64, .shape = &.{70001}, .a = big, .b = big, .c = big, .like_b = true, .elems = 70001 },
+        .{ .name = "svn_Selectuint8", .dt = .uint8, .shape = &.{70001}, .a = big, .b = scalar, .c = big, .like_b = false, .elems = 70001 },
+        .{ .name = "vs_Selectint16", .dt = .int16, .shape = &sh, .a = row, .b = row, .c = scalar, .like_b = false, .elems = 65 },
+        .{ .name = "v2_Selectint8", .dt = .int8, .shape = &.{ 2, 1 << 30 }, .a = huge_op, .b = huge_op, .c = huge_op, .like_b = true, .elems = huge },
+        // Two scalar values and a dense condition: neither value is row_contiguous, so stock goes general.
+        .{ .name = "g1_Selectfloat16", .dt = .float16, .shape = &sh, .a = row, .b = scalar, .c = scalar, .like_b = false, .elems = 65 },
+        .{ .name = "g2_Selectuint32", .dt = .uint32, .shape = &sh, .a = row, .b = col, .c = row, .like_b = false, .elems = 65 },
+        .{ .name = "g2large_Selectuint32", .dt = .uint32, .shape = &sh, .a = row, .b = wide, .c = row, .like_b = false, .elems = 65 },
+    }) |c| {
+        const d = st.decideSelect(c.dt, c.shape, c.a, c.b, c.c);
+        try std.testing.expectEqualStrings(c.name, d.name.sliceZ());
+        try std.testing.expectEqual(c.like_b, d.out_like_b);
+        try std.testing.expectEqual(c.elems, d.out_data_size);
+    }
+    // Four dims that do not collapse.
+    const s4 = [_]i32{ 3, 4, 5, 7 };
+    const d4 = st.decideSelect(.float32, &s4, opOf(&.{ 35, 0, 7, 1 }, 105, false, false), opOf(&.{ 0, 5, 1, 0 }, 20, false, false), opOf(&.{ 28, 7, 0, 1 }, 84, false, false));
+    try std.testing.expectEqualStrings("gn2_Selectfloat32", d4.name.sliceZ());
+    try std.testing.expectEqual(@as(usize, 4), d4.collapsed.ndim);
+}
+
+test "stock_kernel (#1369): collapse, 2-D grids and row slices match MLX 0.33.0" {
+    const sk = qs.mlx.stock_kernel;
+    const strides = struct {
+        fn go(v: []const i64) sk.Strides {
+            var o: sk.Strides = @splat(0);
+            @memcpy(o[0..v.len], v);
+            return o;
+        }
+    }.go;
+    // transpose({2,2,2}, {2,0,1}) collapses to {2,4} with strides {1,2} (mlx/backend/common/utils.h:47).
+    const one = sk.collapse_contiguous_dims(1, &.{ 2, 2, 2 }, .{strides(&.{ 1, 4, 2 })});
+    try std.testing.expectEqual(@as(usize, 2), one.ndim);
+    try std.testing.expectEqualSlices(i32, &.{ 2, 4 }, one.shape[0..2]);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 2 }, one.strides[0][0..2]);
+    // Size-1 dims vanish; an all-1 shape stays {1} with stride 0.
+    const ones = sk.collapse_contiguous_dims(2, &.{ 1, 1 }, .{ strides(&.{ 9, 1 }), strides(&.{ 1, 1 }) });
+    try std.testing.expectEqual(@as(usize, 1), ones.ndim);
+    try std.testing.expectEqual(@as(i64, 0), ones.strides[0][0]);
+    // Dims are not joined past INT32_MAX elements.
+    const cap = sk.collapse_contiguous_dims(1, &.{ 65536, 65536 }, .{strides(&.{ 65536, 1 })});
+    try std.testing.expectEqual(@as(usize, 2), cap.ndim);
+
+    try std.testing.expectEqual([2]u32{ 2, 1 }, try sk.get_2d_grid_dims_divisor(&.{ 2, 4, 9 }, &.{ 36, 9, 1 }, 36));
+    const g = try sk.get_2d_grid_dims_divisor(&.{ 65537, 65537 }, &.{ 65537, 1 }, 4);
+    try std.testing.expect(@as(u64, g[0]) * g[1] * 4 >= 65537 * 65537);
+
+    var slices: sk.RowSlices = .{ .n_rows = 10_000_000, .group_size = 1024 };
+    var next: u64 = 0;
+    while (slices.next()) |s| {
+        try std.testing.expectEqual(next, s.start);
+        try std.testing.expect(@as(u64, s.rows) * 1024 <= std.math.maxInt(u32));
+        next += s.rows;
+        try std.testing.expect(next == 10_000_000 or s.rows % 16 == 0);
+    }
+    try std.testing.expectEqual(@as(u64, 10_000_000), next);
 }
 
 test "stock_binary (#1362): routing contract matches Stock MLX v0.33.0" {
