@@ -20228,11 +20228,11 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     // unfused stays once in `runUnfusedSdpaMlx` and non-NAX blocked D=512 in `runBlockedSdpaD512Mlx`.
     if (work_dt == .bfloat16) {
         if (ext.ops.sdpaMlxBf16KernelWithOpts(ctx_sdpa.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused)) |kernel| {
-            // Stock MLX `scaled_dot_product_attention.cpp:1913-1934,2031`: full & split NAX kernels
+            // Stock MLX `scaled_dot_product_attention.cpp:1913-1934,2031`: full & split NAX/Steel kernels
             // accept inner-unit strided Q and write transposed O strides `{HQ*SQ*D, D, HQ*D, 1}` so
             // `output.transpose(0, 2, 1, 3).reshape(B, L, -1)` is a zero-copy view.
             const supports_strided_qo = switch (kernel) {
-                .full_nax_stock, .full_nax, .split_nax => true,
+                .full_nax_stock, .full_nax, .split_nax, .full_steel, .split_steel => true,
                 else => false,
             };
             const qb = if (supports_strided_qo and qb_strided_ok) blk_q: {
