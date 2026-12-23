@@ -903,7 +903,7 @@ pub const Encoder = struct {
     raw: ?*anyopaque,
     handle: Handle = Handle.invalid,
     enc_handle: Handle = Handle.invalid,
-    current_max_tg: u32 = types.DEFAULT_MAX_THREADGROUP_THREADS,
+    current_max_tg: u32 = 0,
     dispatch_count: u32 = 0,
     // Per-encoder caches (always fresh on `beginCompute*`; never carried across encoders).
     last_pso_raw: ?*anyopaque = null,
@@ -1013,6 +1013,7 @@ pub const Encoder = struct {
 
     pub fn invalidateCachedState(self: *Encoder) void {
         self.last_pso_raw = null;
+        self.current_max_tg = 0;
         self.bound_kernel_id = 0;
         self.bound_written_slots = null;
         self.bound_inline_mask = 0;
@@ -1554,6 +1555,8 @@ pub const Encoder = struct {
         try self.verifyLive(true);
         try self.checkCustomKernelDispatchAllowed();
         if (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0) return Error.InvalidShape;
+        const req_tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
+        if (req_tg_total == 0 or req_tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
         const cx = @min(tg_threads[0], grid_threads[0]);
         const cy = @min(tg_threads[1], grid_threads[1]);
         const cz = @min(tg_threads[2], grid_threads[2]);
@@ -1578,6 +1581,7 @@ pub const Encoder = struct {
     }
 
     pub fn end(self: *Encoder) void {
+        self.current_max_tg = 0;
         self.bound_kernel_id = 0;
         self.bound_written_slots = null;
         self.bound_inline_mask = 0;

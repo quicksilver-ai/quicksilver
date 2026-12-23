@@ -914,12 +914,25 @@ fn rmsNormRoute(dev: Device, x: Tensor, order: MathOrder) Error!RmsNormRoute {
 /// block/looped reduction kernels (`local_sums[32]`, `local_max[32]`, `local_normalizer[32]`).
 pub const MLX_LOCAL_REDUCE_MAX_THREADS: u32 = 32 * 32;
 
+/// Fixed threadgroup size (`BN = 32` simdgroups × `32` lanes) required by MLX-order SDPA kernels.
+pub const SDPA_MLX_THREADS: u32 = 32 * 32;
+
+/// Single owner for fixed-threadgroup MLX-order launches (e.g. `BN = 32` SDPA kernels that cannot
+/// clamp below `required` without dropping K/V blocks): fails closed with `ThreadgroupSizeExceeded`
+/// if the pipeline's hardware limit is below `required`.
+pub fn mlxRequiredThreadgroupThreads(pso: Pipeline, required: u32) Error!u32 {
+    if (required == 0 or required > pso.maxTotalThreadsPerThreadgroup()) {
+        return Error.ThreadgroupSizeExceeded;
+    }
+    return required;
+}
+
 /// Single owner of MLX-order 1-D threadgroup sizing (`N_READS`-element-per-thread block vs looped
 /// kernels, matching Stock MLX `normalization.cpp`, `softmax.cpp`, and `logsumexp.cpp`).
-/// Rounds to SIMD groups, never exceeds `pso.maxTotalThreadsPerThreadgroup()`, and never exceeds
+/// Rounds to SIMD groups, never exceeds `pso_max_threads`, and never exceeds
 /// `kernel_array_max_threads` so a larger PSO maximum cannot overrun fixed threadgroup arrays.
-pub fn mlxThreadgroupThreads(
-    pso: Pipeline,
+pub fn mlxThreadgroupThreadsWithMax(
+    pso_max_threads: u32,
     axis_len: u32,
     n_reads: u32,
     looped_limit: u32,
@@ -928,12 +941,31 @@ pub fn mlxThreadgroupThreads(
 ) u32 {
     const sw: u32 = @max(simd_width, 1);
     const array_cap: u32 = @max((kernel_array_max_threads / sw) * sw, sw);
-    const pso_cap: u32 = @max((pso.maxTotalThreadsPerThreadgroup() / sw) * sw, sw);
+    const pso_cap: u32 = @max((pso_max_threads / sw) * sw, sw);
     const cap: u32 = @min(pso_cap, array_cap);
     if (axis_len > looped_limit) return cap;
     const needed = ceilDiv(axis_len, @max(n_reads, 1));
     const simd_rounded = @max(ceilDiv(needed, sw) * sw, sw);
     return @min(simd_rounded, cap);
+}
+
+/// Pipeline-bound convenience wrapper over `mlxThreadgroupThreadsWithMax`.
+pub fn mlxThreadgroupThreads(
+    pso: Pipeline,
+    axis_len: u32,
+    n_reads: u32,
+    looped_limit: u32,
+    simd_width: u32,
+    kernel_array_max_threads: u32,
+) u32 {
+    return mlxThreadgroupThreadsWithMax(
+        pso.maxTotalThreadsPerThreadgroup(),
+        axis_len,
+        n_reads,
+        looped_limit,
+        simd_width,
+        kernel_array_max_threads,
+    );
 }
 
 fn dispatchRmsNormMetal(
@@ -5506,7 +5538,8 @@ fn dispatchDenseSdpaKernel(
     try enc.setTensorReadOnly(v, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x, 1, 1 });
 }
 
 fn dispatchDenseSdpaMetal(
@@ -5777,7 +5810,8 @@ fn dispatchDenseSdpa2PassMetal(
     try enc.setTensorReadOnly(partial_l, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x2 = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x2, 1, 1 });
 }
 
 /// Exact MathOrder.mlx 2-pass GQA SDPA (`qs_dense_sdpa_mlx_2pass_1_bf16` + `qs_dense_sdpa_mlx_2pass_2_bf16`),
@@ -7138,6 +7172,9 @@ pub const StockMlxReducePlan = struct {
     }
 
     pub fn pass2Params(self: StockMlxReducePlan, orig_reduce_len: u32, op: ReduceOp) QsMlxReduceParams {
+        const stride: u32 = self.tg2 * 4;
+        const p2_blocks: u32 = if (stride > 0) self.outer_blocks / stride else 0;
+        const p2_extra: u32 = self.outer_blocks - p2_blocks * stride;
         return .{
             .outer = 1,
             .reduce_len = self.outer_blocks,
@@ -7146,8 +7183,8 @@ pub const StockMlxReducePlan = struct {
             .plan_kind = @intFromEnum(StockMlxReduceKind.all_1pass),
             .outer_blocks = 1,
             .chunk_len = orig_reduce_len,
-            .blocks = 1,
-            .extra = 0,
+            .blocks = p2_blocks,
+            .extra = p2_extra,
             .tg2 = 0,
         };
     }
@@ -7170,10 +7207,11 @@ pub const StockMlxReducePlan = struct {
 
 /// Single owner of Stock MLX 0.33.0 reduction dispatch (`mlx/backend/metal/reduce.cpp`):
 /// computes the exact reduction kernel kind, threadgroup width (`tg_x`), outer block split,
-/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans.
+/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans,
+/// bounded by `pso_max_threads` for scalable 1D/row plans.
 /// Both `reduceAxisRoute` and `dispatchReduceAxisMetal` query this owner; the Metal kernels
 /// consume the plan verbatim and never re-decide Stock MLX thresholds.
-pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+pub fn stockMlxReducePlanWithLimit(dims: ReduceAxisDims, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
     const r = dims.reduce_len;
     if (r == 1) {
         return .{
@@ -7213,7 +7251,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         if (r > 256 and (out_size / 32) < 1024) {
             return .{
                 .kind = .col_2pass,
-                .tg_x = 1024,
+                .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
                 .outer_blocks = 32,
                 .chunk_len = r,
                 .blocks = 0,
@@ -7223,7 +7261,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         return .{
             .kind = .col_looped,
-            .tg_x = 1024,
+            .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
             .outer_blocks = 1,
             .chunk_len = r,
             .blocks = 0,
@@ -7234,8 +7272,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
 
     if (dims.all_reduce) {
         if (r <= 4096) {
-            const reads = ceilDiv(r, 4);
-            const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+            const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             const stride: u32 = tg_x * 4;
             const blocks: u32 = r / stride;
             return .{
@@ -7250,10 +7287,10 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         const n_rows: u32 = if (@as(u64, r) * @as(u64, elem_bytes) <= (@as(u64, 1) << 26)) 128 else 4096;
         const row_size = ceilDiv(r, n_rows);
-        const reads = ceilDiv(row_size, 4);
-        const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+        const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, row_size, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         const stride: u32 = tg_x * 4;
         const blocks: u32 = row_size / stride;
+        const tg2: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, n_rows, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         return .{
             .kind = .all_2pass,
             .tg_x = tg_x,
@@ -7261,7 +7298,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
             .chunk_len = row_size,
             .blocks = blocks,
             .extra = row_size - blocks * stride,
-            .tg2 = if (n_rows == 128) 32 else 1024,
+            .tg2 = tg2,
         };
     }
 
@@ -7280,11 +7317,9 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
     const tg_x: u32 = if (r <= 512)
         32
     else if (r <= 1024)
-        128
-    else blk: {
-        const reads = ceilDiv(r, 4);
-        break :blk @min(@as(u32, 1024), ceilDiv(reads, 32) * 32);
-    };
+        mlxThreadgroupThreadsWithMax(pso_max_threads, 512, 4, std.math.maxInt(u32), 32, 128)
+    else
+        mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
     const stride: u32 = tg_x * 4;
     const blocks: u32 = r / stride;
     return .{
@@ -7296,6 +7331,11 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         .extra = r - blocks * stride,
         .tg2 = 0,
     };
+}
+
+/// Route-level and test wrapper for `stockMlxReducePlanWithLimit` at the default 1024-thread cap.
+pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+    return stockMlxReducePlanWithLimit(dims, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
 }
 
 fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: ReduceOp, order: MathOrder) Error!ReduceAxisRoute {
@@ -7378,18 +7418,19 @@ fn dispatchReduceAxisMetal(
         },
         .mlx_col_bf16, .mlx_col_f32 => {
             const is_bf16 = v.route == .mlx_col_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_col_bf16" else "qs_reduce_axis_mlx_col_f32";
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .col_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const p1 = plan.toParams(v.dims, .sum);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(sc, 1);
                 try enc.setValue(QsMlxReduceParams, &p1, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
                 if (enc.recorder == null) enc.memoryBarrierBuffers();
 
                 const p2 = plan.colPass2Params(v.dims, op);
@@ -7397,15 +7438,16 @@ fn dispatchReduceAxisMetal(
                 try enc.setTensorReadOnly(sc, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &p2, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const mlx_params = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else {
                 const mlx_params = plan.toParams(v.dims, op);
                 try enc.bindPipeline(ticket, pso);
@@ -7417,9 +7459,9 @@ fn dispatchReduceAxisMetal(
         },
         .mlx_row_bf16, .mlx_row_f32 => {
             const is_bf16 = v.route == .mlx_row_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .all_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
                 const p1 = plan.toParams(v.dims, .sum);
@@ -7446,8 +7488,8 @@ fn dispatchReduceAxisMetal(
             }
         },
         .bool_row => {
-            const plan = stockMlxReducePlan(v.dims, 1);
             const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_row", caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .all_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
                 const p1 = plan.toParams(v.dims, op);
@@ -7475,17 +7517,18 @@ fn dispatchReduceAxisMetal(
             }
         },
         .bool_col => {
-            const plan = stockMlxReducePlan(v.dims, 1);
             const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_col", caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .col_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const p1 = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(sc, 1);
                 try enc.setValue(QsMlxReduceParams, &p1, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
                 if (enc.recorder == null) enc.memoryBarrierBuffers();
 
                 const p2 = plan.colPass2Params(v.dims, op);
@@ -7493,15 +7536,16 @@ fn dispatchReduceAxisMetal(
                 try enc.setTensorReadOnly(sc, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &p2, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
                 const mlx_params = plan.toParams(v.dims, op);
                 const col_tiles = ceilDiv(v.dims.inner, 32);
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(src, 0);
                 try enc.setTensor(dst, 1);
                 try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
-                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ 1024, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
             } else if (plan.kind == .col_longcolumn) {
                 const mlx_params = plan.toParams(v.dims, op);
                 try enc.bindPipeline(ticket, pso);
@@ -7677,13 +7721,17 @@ fn argmaxUseTwoPass(dims: ArgmaxAxisDims) bool {
     return dims.inner == 1 and dims.outer > 0 and dims.outer <= 16 and dims.reduce_len > 4096;
 }
 
-fn argmaxPlan(reduce_len: u32, elem_bytes: u32) StockMlxReducePlan {
-    return stockMlxReducePlan(.{
+fn argmaxPlanWithLimit(reduce_len: u32, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
+    return stockMlxReducePlanWithLimit(.{
         .outer = 1,
         .reduce_len = reduce_len,
         .inner = 1,
         .all_reduce = true,
-    }, elem_bytes);
+    }, elem_bytes, pso_max_threads);
+}
+
+fn argmaxPlan(reduce_len: u32, elem_bytes: u32) StockMlxReducePlan {
+    return argmaxPlanWithLimit(reduce_len, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
 }
 
 fn argmaxAxisDims(
@@ -7892,7 +7940,6 @@ fn argmaxAxisWithScratchWithCaller(
     switch (v.route) {
         .two_pass_bf16, .two_pass_f32, .two_pass_i32 => {
             const sc = scratch_opt orelse return Error.InvalidShape;
-            const plan = argmaxPlan(v.dims.reduce_len, reduceElemBytes(src.dtype));
             const p1_name: [:0]const u8 = switch (v.route) {
                 .two_pass_bf16 => "qs_argmax_axis_p1_bf16",
                 .two_pass_f32 => "qs_argmax_axis_p1_f32",
@@ -7902,6 +7949,8 @@ fn argmaxAxisWithScratchWithCaller(
             const p2_name: [:0]const u8 = if (v.route == .two_pass_i32) "qs_argmax_axis_p2_i32" else "qs_argmax_axis_p2_f32";
             const pso1 = try getGroupOpsNormReducePso(dev, cache, p1_name, caller);
             const pso2 = try getGroupOpsNormReducePso(dev, cache, p2_name, caller);
+            const plan = argmaxPlanWithLimit(v.dims.reduce_len, reduceElemBytes(src.dtype), pso1.maxTotalThreadsPerThreadgroup());
+            const tg2 = mlxThreadgroupThreads(pso2, plan.outer_blocks, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             const ap: QsArgmaxParams = .{
                 .outer = v.dims.outer,
                 .reduce_len = v.dims.reduce_len,
@@ -7922,7 +7971,7 @@ fn argmaxAxisWithScratchWithCaller(
             try enc.setTensorReadOnly(sc, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsArgmaxParams, &ap, 2);
-            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ plan.tg2, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ tg2, 1, 1 });
         },
         .one_pass_bf16, .one_pass_f32, .one_pass_i32 => {
             const fn_name: [:0]const u8 = switch (v.route) {
@@ -7932,10 +7981,10 @@ fn argmaxAxisWithScratchWithCaller(
                 else => unreachable,
             };
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
-            const tg_x: u32 = if (v.dims.inner == 1) blk: {
-                const reads = ceilDiv(v.dims.reduce_len, 4);
-                break :blk @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
-            } else 256;
+            const tg_x: u32 = if (v.dims.inner == 1)
+                mlxThreadgroupThreads(pso, v.dims.reduce_len, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS)
+            else
+                256;
             const stride: u32 = tg_x * 4;
             const blocks: u32 = if (v.dims.inner == 1) v.dims.reduce_len / stride else 0;
             const extra: u32 = if (v.dims.inner == 1) v.dims.reduce_len - blocks * stride else v.dims.reduce_len;
@@ -8086,12 +8135,14 @@ fn reduceRowLooped3dWithCaller(
     });
     const v = try op_contract.validate(&reduce_row_looped_3d_contract, r, &facts, {});
     const is_bf16 = v.route == .bf16;
-    const plan = stockMlxReducePlan(.{
+    const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    const plan = stockMlxReducePlanWithLimit(.{
         .outer = v.dims.kept,
         .reduce_len = v.dims.row_len,
         .inner = 1,
         .all_reduce = false,
-    }, if (is_bf16) 2 else 4);
+    }, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
     const mlx_params: QsMlxReduceParams = .{
         .outer = v.dims.kept,
         .reduce_len = v.dims.row_len,
@@ -8104,8 +8155,6 @@ fn reduceRowLooped3dWithCaller(
         .extra = plan.extra,
         .tg2 = 0,
     };
-    const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
-    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -8431,11 +8480,15 @@ fn dispatchSoftmaxAxisMetal(
                 if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
                 caller,
             );
+            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+            var mlx_params = params;
+            // Force looped path whenever one N_READS=4 block pass cannot cover reduce_len
+            // (matches the kernel's `p.op == 0u && R <= 4u * lsize` guard).
+            mlx_params.op = if (v.dims.reduce_len > tg_x * 4) 1 else 0;
             try enc.bindPipeline(ticket, pso_mlx);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
-            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+            try enc.setValue(QsReduceParams, &mlx_params, 2);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {
