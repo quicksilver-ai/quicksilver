@@ -138,6 +138,8 @@ pub fn main(init: std.process.Init) !void {
             } else null;
 
             const forced_recipe = show_args.recipe orelse env_cfg.get(.qsrv_recipe);
+            const env_mb_raw = env_cfg.get(.qsrv_memory_budget_mb);
+            const env_memory_budget_mb: ?u64 = if (env_mb_raw > 0) env_mb_raw else null;
             var rdiag: qs.recipes.Diagnostic = .{};
             var resolved = qs.recipes.resolveServeConfig(gpa, .{
                 .device = &backend_res.resolution.profile,
@@ -148,6 +150,7 @@ pub fn main(init: std.process.Init) !void {
                 .forced_recipe = forced_recipe,
                 .variant = show_args.variant,
                 .generation_config_defaults = gen_cfg_defaults,
+                .env_memory_budget_mb = env_memory_budget_mb,
                 .flags = .{
                     .context = show_args.context,
                     .max_concurrent = show_args.max_concurrent,
@@ -254,6 +257,8 @@ pub fn main(init: std.process.Init) !void {
             } else null;
 
             const forced_recipe = parsed.recipe orelse env_cfg.get(.qsrv_recipe);
+            const env_mb_raw = env_cfg.get(.qsrv_memory_budget_mb);
+            const env_memory_budget_mb: ?u64 = if (env_mb_raw > 0) env_mb_raw else null;
             var rdiag: qs.recipes.Diagnostic = .{};
             var resolved = qs.recipes.resolveServeConfig(gpa, .{
                 .device = &backend_res.resolution.profile,
@@ -264,6 +269,7 @@ pub fn main(init: std.process.Init) !void {
                 .forced_recipe = forced_recipe,
                 .variant = parsed.variant,
                 .generation_config_defaults = gen_cfg_defaults,
+                .env_memory_budget_mb = env_memory_budget_mb,
                 .flags = .{
                     .context = if (parsed.context_set) parsed.context else null,
                     .max_concurrent = if (parsed.max_concurrent_set) parsed.max_concurrent else null,

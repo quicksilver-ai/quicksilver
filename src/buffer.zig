@@ -22,6 +22,10 @@ const HoldContext = hold_mod.HoldContext;
 pub const WrapMode = enum {
     round_out,
     exact,
+    /// Like `.round_out`, skipping duplicate headroom check when caller already holds a `Lease`.
+    round_out_preleased,
+    /// Like `.exact`, skipping duplicate headroom check when caller already holds a `Lease`.
+    exact_preleased,
 };
 
 pub const PageBounds = struct {
@@ -43,10 +47,11 @@ pub fn computePageBoundsWithPage(
     return .{ .base = base, .off = off, .len = end - base };
 }
 
-/// Single-owner host-range zero-copy wrapper (I-2).
-/// Rounds to the joined device's exact host page size in `.round_out` mode, refuses unknown
-/// `page_size` (in `.round_out`) or `max_buffer_bytes` (in both modes, D5), and refuses spans
-/// exceeding `max_buffer_bytes` before calling `dev.vt.bufferWrapHostNoCopy`.
+/// Single-owner host-range zero-copy wrapper (I-2, `#1028`, `PS-4`).
+/// Rounds to the joined device's exact host page size in `.round_out*` modes, refuses unknown
+/// `page_size` (in `.round_out*`) or `max_buffer_bytes` (in all modes, D5), refuses spans
+/// exceeding `max_buffer_bytes`, and enforces `MemoryLedger` allocation headroom on unbacked
+/// wraps (`.round_out`, `.exact`) BEFORE calling `dev.vt.bufferWrapHostNoCopy`.
 pub fn wrapHostRange(
     dev: device.Device,
     data_ptr: *const anyopaque,
@@ -56,14 +61,25 @@ pub fn wrapHostRange(
     const max_buf = try dev.maxBufferBytes();
     const ptr_addr = @intFromPtr(data_ptr);
     const eff_len = @max(nbytes, 1);
+    const check_alloc_headroom = switch (mode) {
+        .round_out, .exact => true,
+        .round_out_preleased, .exact_preleased => false,
+    };
     const bounds: PageBounds = switch (mode) {
-        .round_out => blk: {
+        .round_out, .round_out_preleased => blk: {
             const page = try dev.pageSize();
             break :blk computePageBoundsWithPage(ptr_addr, eff_len, page) orelse return Error.InvalidShape;
         },
-        .exact => .{ .base = ptr_addr, .off = 0, .len = eff_len },
+        .exact, .exact_preleased => .{ .base = ptr_addr, .off = 0, .len = eff_len },
     };
     if (bounds.len > max_buf) return Error.BufferWrapFailed;
+    if (check_alloc_headroom) {
+        if (dev.facts) |f| {
+            if (f.ledger.allocHeadroom() < @as(u64, @intCast(bounds.len))) {
+                return Error.OutOfMemory;
+            }
+        }
+    }
     const wrapped = try dev.vt.bufferWrapHostNoCopy(
         dev.raw,
         @ptrFromInt(bounds.base),
@@ -309,11 +325,32 @@ pub const Buffer = struct {
         return allocDomainWithHoldContext(dev, length, default_domain, hold_ctx);
     }
 
-    /// Allocate a `Buffer` in `domain` attached to `hold_ctx`.
+    threadlocal var tls_preleased_alloc: bool = false;
+
+    /// Allocate a `Buffer` in `domain` attached to `hold_ctx`, enforcing `MemoryLedger`
+    /// allocation admission (`#1028`, `PS-5`) BEFORE `dev.vt.bufferAlloc` unless the caller
+    /// (`Buffer.allocWithPolicy` with a non-null `Lease`) already holds a covering lease.
     pub fn allocDomainWithHoldContext(dev: device.Device, length: usize, domain: MemoryDomain, hold_ctx: *HoldContext) Error!Buffer {
+        var owned_lease: device_facts.Lease = .{};
+        if (!tls_preleased_alloc and length > 0) {
+            if (hold_ctx.ledger) |led| {
+                const charge_usize = if (dev.pageSize()) |page|
+                    types.alignUpChecked(length, page) orelse return Error.InvalidShape
+                else |_|
+                    length;
+                owned_lease = led.lease(@intCast(charge_usize), .device) catch return Error.OutOfMemory;
+            }
+        }
+        errdefer owned_lease.release();
+
         const rb = try dev.vt.bufferAlloc(dev.raw, length, domain);
         errdefer dev.vt.bufferRelease(rb.raw);
         const gh = try GpuHold.create(dev.vt, rb.raw, rb.len, hold_ctx);
+        if (owned_lease.ledger != null) {
+            owned_lease.reconcileActual(@intCast(rb.len));
+            gh.owned_lease = owned_lease;
+            owned_lease = .{};
+        }
         return .{
             .vt = dev.vt,
             .raw = rb.raw,
@@ -344,6 +381,9 @@ pub const Buffer = struct {
             if (lease.ledger == null) return Error.NotAdmitted;
             if (covered_u64 > lease.reserved) return Error.MemoryBudgetExceeded;
         }
+        const prev_preleased = tls_preleased_alloc;
+        if (lease_opt != null) tls_preleased_alloc = true;
+        defer tls_preleased_alloc = prev_preleased;
         var buf = try allocDomainWithHoldContext(dev, length, domain, hold_ctx);
         errdefer buf.deinit();
         const gh = buf.hold.?;
@@ -382,6 +422,10 @@ pub const Buffer = struct {
 
     pub fn isWired(self: *const Buffer) bool {
         return if (self.hold) |gh| gh.isWired() else false;
+    }
+
+    pub fn hasReservedBacking(self: *const Buffer) bool {
+        return if (self.hold) |gh| gh.hasReservedBacking() else false;
     }
 
     pub fn deinit(self: *Buffer) void {
@@ -648,6 +692,9 @@ pub const WrapCache = struct {
                 if (cur == null) {
                     mb.retain();
                     entry.backing = .{ .wrapped = mb };
+                    if (mb.lease.reserved > 0) {
+                        entry.owned_lease.release();
+                    }
                 }
             },
             .owned, .external => {},
@@ -701,7 +748,17 @@ pub const WrapCache = struct {
             }
         }
 
-        const wrapped_view = try wrapHostRange(dev, @ptrFromInt(bounds.base), bounds.len, .exact);
+        // Unbacked wraps (not covered by a `MappedBacking.lease`) must admit against `MemoryLedger`
+        // BEFORE calling `bufferWrapHostNoCopy` (`#1028`).
+        var wrap_lease: device_facts.Lease = .{};
+        if (backing == null) {
+            if (self.hold_ctx.ledger) |led| {
+                wrap_lease = led.lease(@intCast(bounds.len), .device) catch return Error.OutOfMemory;
+            }
+        }
+        errdefer wrap_lease.release();
+
+        const wrapped_view = try wrapHostRange(dev, @ptrFromInt(bounds.base), bounds.len, .exact_preleased);
         const wrapped = wrapped_view.mtl_buf;
         errdefer dev.vt.bufferRelease(wrapped);
         const ent = try GpuHold.createWrapped(dev.vt, wrapped, bounds.len, self.hold_ctx, backing);
@@ -721,6 +778,11 @@ pub const WrapCache = struct {
         if (n_enclosed > 0) {
             self.retired.ensureUnusedCapacity(self.allocator, n_enclosed) catch return Error.OutOfMemory;
         }
+
+        // Transfer lease ownership only past the final fallible host allocation so `errdefer
+        // wrap_lease.release()` always reclaims it on host-allocator failure.
+        ent.owned_lease = wrap_lease;
+        wrap_lease = .{};
 
         // Atomically retire strictly-enclosed sub-spans (never releasing them here; they stay alive
         // in `self.retired` until `invalidateRange` or `deinit`), then insert the enclosing span.

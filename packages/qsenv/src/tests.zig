@@ -388,3 +388,41 @@ test "qsenv: QSRV_RECIPE owned by qsrv image treats empty as unset and passes no
     );
     try std.testing.expectEqualStrings("metal/apple10", set_cfg.get(.qsrv_recipe).?);
 }
+
+test "qsenv: QSRV_MEMORY_BUDGET_MB owned by qsrv image parses uint MiB and fails closed on invalid" {
+    var diag: qsenv.ParseDiagnostic = .{};
+    const unset_cfg = try qsenv.Config.initForImageFromLookup(
+        .qsrv,
+        SingleVarLookup{ .key = "QSRV_MEMORY_BUDGET_MB", .val = null },
+        SingleVarLookup.lookup,
+        &diag,
+    );
+    try std.testing.expectEqual(@as(u64, 0), unset_cfg.get(.qsrv_memory_budget_mb));
+
+    const empty_cfg = try qsenv.Config.initForImageFromLookup(
+        .qsrv,
+        SingleVarLookup{ .key = "QSRV_MEMORY_BUDGET_MB", .val = "" },
+        SingleVarLookup.lookup,
+        &diag,
+    );
+    try std.testing.expectEqual(@as(u64, 0), empty_cfg.get(.qsrv_memory_budget_mb));
+
+    const set_cfg = try qsenv.Config.initForImageFromLookup(
+        .qsrv,
+        SingleVarLookup{ .key = "QSRV_MEMORY_BUDGET_MB", .val = "32768" },
+        SingleVarLookup.lookup,
+        &diag,
+    );
+    try std.testing.expectEqual(@as(u64, 32768), set_cfg.get(.qsrv_memory_budget_mb));
+
+    try std.testing.expectError(
+        qsenv.Error.InvalidEnvValue,
+        qsenv.Config.initForImageFromLookup(
+            .qsrv,
+            SingleVarLookup{ .key = "QSRV_MEMORY_BUDGET_MB", .val = "32GiB" },
+            SingleVarLookup.lookup,
+            &diag,
+        ),
+    );
+    try std.testing.expectEqualStrings("QSRV_MEMORY_BUDGET_MB", diag.var_name);
+}

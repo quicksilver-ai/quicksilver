@@ -960,6 +960,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try prof.setField(alloc, .page_size, 16384, .host);
         try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
         try prof.setField(alloc, .total_memory_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(alloc, .recommended_working_set_bytes, 64 * 1024 * 1024, .host);
         const kv_facts = try qs.device_facts.initForTest(&prof);
         defer qs.device_facts.deinitForTest(kv_facts);
 
