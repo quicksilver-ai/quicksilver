@@ -5871,3 +5871,78 @@ test "gpu: #1313 mlx_quantize reads bf16/f16/f32 directly (exact 2/4/6/8-bit and
         try std.testing.expect(peak_bytes < 1600 * 1024 * 1024);
     }
 }
+
+test "gpu: #1378 mlx_slice_update / inplace / donate refuse higher-rank and non-broadcastable empty-slice updates" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1378_0001 });
+    defer case.deinit();
+
+    const st_2x2 = [_]c_int{ 0, 0 };
+    const sp_2x2 = [_]c_int{ 2, 2 };
+    const st_empty = [_]c_int{ 2, 0 };
+    const sp_empty4 = [_]c_int{ 2, 4 };
+    const sp_empty2 = [_]c_int{ 2, 2 };
+    const sr_1 = [_]c_int{ 1, 1 };
+
+    const base_2x2 = try case.mlxInput("base_2x2", .float32, &.{ 2, 2 }, .{ .layout = .packed_no_contract });
+    var extra1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(extra1);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_expand_dims(&extra1, base_2x2.mlx_arr.?, 0, s));
+    const extra5 = try case.mlxInput("extra5", .float32, &.{ 5, 2, 2 }, .{ .layout = .packed_no_contract });
+    const big = try case.mlxInput("big", .float32, &.{ 4, 4 }, .{ .layout = .packed_no_contract });
+    const base_4 = try case.mlxInput("base_4", .float32, &.{4}, .{ .layout = .packed_no_contract });
+    var ok_empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ok_empty);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_expand_dims(&ok_empty, base_4.mlx_arr.?, 0, s));
+
+    // 1. Direct `mlx_slice_update_inplace` refuses higher-rank and non-broadcastable empty-slice updates,
+    // leaving `dst` untouched, while still accepting broadcastable `(1, 4)` into empty `(0, 4)`.
+    {
+        const dst_op = try case.mlxInput("dst", .float32, &.{ 6, 8 }, .{ .layout = .packed_no_contract });
+        var dst = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dst);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&dst, dst_op.mlx_arr.?, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(dst));
+        var before: [48]f32 = undefined;
+        @memcpy(&before, m.mlx_array_data_float32(dst).?[0..48]);
+
+        try std.testing.expect(m.mlx_slice_update_inplace(dst, extra1, &st_2x2, 2, &sp_2x2, 2, &sr_1, 2, s) != 0);
+        try std.testing.expect(m.mlx_slice_update_inplace(dst, extra5.mlx_arr.?, &st_2x2, 2, &sp_2x2, 2, &sr_1, 2, s) != 0);
+        try std.testing.expect(m.mlx_slice_update_inplace(dst, big.mlx_arr.?, &st_empty, 2, &sp_empty4, 2, &sr_1, 2, s) != 0);
+        try std.testing.expect(m.mlx_slice_update_inplace(dst, extra1, &st_empty, 2, &sp_empty2, 2, &sr_1, 2, s) != 0);
+        // Valid broadcastable empty slice still succeeds:
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(dst, ok_empty, &st_empty, 2, &sp_empty4, 2, &sr_1, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(dst));
+        try std.testing.expectEqualSlices(f32, &before, m.mlx_array_data_float32(dst).?[0..48]);
+    }
+
+    // 2. Donated `mlx_slice_update` (`res == src`) and `qsSliceUpdateDonate` refuse and leave `src` intact.
+    {
+        const src_op = try case.mlxInput("don_src", .float32, &.{ 6, 8 }, .{ .layout = .packed_no_contract });
+        // Copy into a sole-owner pooled_buf array so `sliceUpdateDonated` enters `mlx_slice_update_inplace`.
+        var don = m.mlx_array_new();
+        defer _ = m.mlx_array_free(don);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&don, src_op.mlx_arr.?, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(don));
+        var before: [48]f32 = undefined;
+        @memcpy(&before, m.mlx_array_data_float32(don).?[0..48]);
+
+        try std.testing.expect(m.mlx_slice_update(&don, don, extra1, &st_2x2, 2, &sp_2x2, 2, &sr_1, 2, s) != 0);
+        try std.testing.expect(m.mlx_slice_update(&don, don, extra5.mlx_arr.?, &st_2x2, 2, &sp_2x2, 2, &sr_1, 2, s) != 0);
+        try std.testing.expect(m.mlx_slice_update(&don, don, big.mlx_arr.?, &st_empty, 2, &sp_empty4, 2, &sr_1, 2, s) != 0);
+        try std.testing.expect(m.mlx_slice_update(&don, don, extra1, &st_empty, 2, &sp_empty2, 2, &sr_1, 2, s) != 0);
+        var out_don = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_don);
+        try std.testing.expect(m.qsSliceUpdateDonate(&out_don, don, extra1, &st_2x2, 2, &sp_2x2, 2, &sr_1, 2, s) != 0);
+        try std.testing.expect(m.qsSliceUpdateDonate(&out_don, don, big.mlx_arr.?, &st_empty, 2, &sp_empty4, 2, &sr_1, 2, s) != 0);
+        // Valid broadcastable empty slice still succeeds on donated path:
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&don, don, ok_empty, &st_empty, 2, &sp_empty4, 2, &sr_1, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(don));
+        try std.testing.expectEqualSlices(f32, &before, m.mlx_array_data_float32(don).?[0..48]);
+    }
+    try case.finish();
+}

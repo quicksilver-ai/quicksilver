@@ -162,6 +162,75 @@ X_FORM(f_cummax_axis,mlx_cummax_axis(&y,x,1,false,true,s))
 X_FORM(f_cumsum_axis,mlx_cumsum_axis(&y,x,1,false,true,(mlx_optional_dtype){0},s))
 X_FORM(f_softmax_axes,mlx_softmax_axes(&y,x,axis1,1,true,s))
 X_FORM(f_astype,mlx_astype(&y,x,(mlx_dtype)r->param,s))
+// Extended Stock copy.metal coverage (#1369):
+// param 0 = transposed 2D astype to bfloat16 (g2_copy)
+// param 1 = transposed 4D astype to float32 (gn2_copy, odd inner tail)
+// param 2 = 4D KV-style slice_update (gg1/gg2)
+// param 3 = 4D strided slice_update with step=2 on all axes (ggn2)
+// param 4 = 2D negative-step (-2) slice_update (negative out_strides)
+// param 5 = 2D broadcast scalar slice_update
+// param 6 = 2D transposed constant pad (fill + barrier + gg2)
+// param 7 = 3D transposed concatenate along axis 1 (concurrent GeneralGeneral wave)
+static void f_copy_ext1(const row *r) {
+    note_input(r,r->dt);
+    if(r->param==0) {
+        mlx_array x=in(r,0),t=mlx_array_new();
+        OK(mlx_transpose(&t,x,s));
+        RUN(mlx_astype(&y,t,MLX_BFLOAT16,s));
+        release(t); release(x);
+    } else if(r->param==1) {
+        mlx_array x=in(r,0),t=mlx_array_new();
+        OK(mlx_transpose_axes(&t,x,(int[]){2,0,3,1},4,s));
+        RUN(mlx_astype(&y,t,MLX_FLOAT32,s));
+        release(t); release(x);
+    } else if(r->param==6) {
+        mlx_array x=in(r,0),t=mlx_array_new(),pv=mlx_array_new_float(1.5f),pvc=mlx_array_new();
+        OK(mlx_transpose(&t,x,s));
+        OK(mlx_astype(&pvc,pv,r->dt,s));
+        RUN(mlx_pad(&y,t,(int[]){0,1},2,(int[]){1,2},2,(int[]){2,1},2,pvc,"constant",s));
+        release(pvc); release(pv); release(t); release(x);
+    } else {
+        exit(3);
+    }
+}
+static void f_copy_ext2(const row *r) {
+    note_input(r,r->dt);
+    if(r->param==2) {
+        mlx_array dst=in(r,0);
+        int udims[4]={r->dims[0],r->dims[1],3,r->dims[3]};
+        mlx_array upd=make_with(r->dt,udims,4,r->seeds[1],signed_value);
+        RUN(mlx_slice_update(&y,dst,upd,(int[]){0,0,5,0},4,(int[]){r->dims[0],r->dims[1],8,r->dims[3]},4,(int[]){1,1,1,1},4,s));
+        release(dst); release(upd);
+    } else if(r->param==3) {
+        mlx_array dst=in(r,0);
+        int udims[4]={(r->dims[0]+1)/2,(r->dims[1]+1)/2,(r->dims[2]+1)/2,(r->dims[3]+1)/2};
+        mlx_array upd=make_with(r->dt,udims,4,r->seeds[1],signed_value);
+        RUN(mlx_slice_update(&y,dst,upd,(int[]){0,0,0,0},4,r->dims,4,(int[]){2,2,2,2},4,s));
+        release(dst); release(upd);
+    } else if(r->param==4) {
+        mlx_array dst=in(r,0);
+        int cols=r->dims[1],len=(cols-2+1)/2;
+        int udims[2]={r->dims[0],len};
+        mlx_array upd=make_with(r->dt,udims,2,r->seeds[1],signed_value);
+        RUN(mlx_slice_update(&y,dst,upd,(int[]){0,cols-1},2,(int[]){r->dims[0],1},2,(int[]){1,-2},2,s));
+        release(dst); release(upd);
+    } else if(r->param==5) {
+        mlx_array dst=in(r,0);
+        int one=1;
+        mlx_array upd=make_with(r->dt,&one,1,r->seeds[1],signed_value);
+        RUN(mlx_slice_update(&y,dst,upd,(int[]){1,2},2,(int[]){r->dims[0],r->dims[1]-3},2,(int[]){1,2},2,s));
+        release(dst); release(upd);
+    } else if(r->param==7) {
+        mlx_array a=in(r,0),b=in(r,1),ta=mlx_array_new(),tb=mlx_array_new();
+        OK(mlx_transpose_axes(&ta,a,(int[]){1,0,2},3,s));
+        OK(mlx_transpose_axes(&tb,b,(int[]){1,0,2},3,s));
+        mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){ta,tb},2);
+        RUN(mlx_concatenate_axis(&y,v,1,s));
+        mlx_vector_array_free(v); release(ta); release(tb); release(a); release(b);
+    } else {
+        exit(3);
+    }
+}
 X_FORM(f_layer_norm,mlx_fast_layer_norm(&y,x,none,none,1e-5f,s))
 // x: (rows, cols) seeds[0], with row 2 constant 3.3f when rows >= 3 to exercise the var+eps floor;
 // weight, bias: (cols) seeds[1], seeds[2].
@@ -232,6 +301,46 @@ static void f_layer_norm_ext(const row *r) {
 }
 X_FORM(f_topk,mlx_topk(&y,x,1,s))
 X_FORM(f_topk_axis,mlx_topk_axis(&y,x,1,1,s))
+static void f_topk_full(const row *r) {
+    mlx_array x=in(r,0);
+    if(r->param==0) RUN(mlx_topk_axis(&y,x,r->dims[1],1,s));
+    else RUN(mlx_topk(&y,x,r->dims[0]*r->dims[1],s));
+    release(x);
+}
+// Stock sort.metal / sort.cpp matrix:
+// param 0: argsort axis=-1; 1: sort axis=-1; 2: argsort axis=0; 3: sort axis=0;
+// param 4: argsort transposed axis=-1 (nc); 5: sort neg-stride reversed slice axis=-1 (nc);
+// param 6: argsort 3D middle axis=1 (nc); 7: sort 3D middle axis=1 (nc).
+static void f_sort_stock(const row *r) {
+    mlx_array x=in(r,0);
+    if(r->param==0) {
+        RUN(mlx_argsort_axis(&y,x,-1,s));
+    } else if(r->param==1) {
+        RUN(mlx_sort_axis(&y,x,-1,s));
+    } else if(r->param==2) {
+        RUN(mlx_argsort_axis(&y,x,0,s));
+    } else if(r->param==3) {
+        RUN(mlx_sort_axis(&y,x,0,s));
+    } else if(r->param==4) {
+        mlx_array t=mlx_array_new();
+        OK(mlx_transpose(&t,x,s));
+        RUN(mlx_argsort_axis(&y,t,-1,s));
+        release(t);
+    } else if(r->param==5) {
+        mlx_array sl=mlx_array_new();
+        int st[2]={0,r->dims[1]-1}, sp[2]={r->dims[0],-r->dims[1]-1}, sr[2]={1,-1};
+        OK(mlx_slice(&sl,x,st,2,sp,2,sr,2,s));
+        RUN(mlx_sort_axis(&y,sl,-1,s));
+        release(sl);
+    } else if(r->param==6) {
+        RUN(mlx_argsort_axis(&y,x,1,s));
+    } else if(r->param==7) {
+        RUN(mlx_sort_axis(&y,x,1,s));
+    } else {
+        exit(3);
+    }
+    release(x);
+}
 X_FORM(f_view,mlx_view(&y,x,MLX_FLOAT32,s))
 X_FORM(f_argpartition_axis,mlx_argpartition_axis(&y,x,0,1,s))
 XB_FORM(f_array_equal,mlx_array_equal(&y,x,b,false,s))
@@ -5235,6 +5344,32 @@ static void f_slice_update_op_refusals(const row *r) {
     mlx_set_error_handler(report_error,NULL,NULL);
     emit_ints(r->id,refused,12);
     release(extra_dim); release(big); release(ok); release(out); release(src);
+}
+static void f_slice_update_refusals(const row *r) {
+    mlx_array src=in(r,0), out=mlx_array_new();
+    mlx_array big=make(r->dt,(int[]){4,4},2,r->seeds[1]);
+    mlx_array extra1=make(r->dt,(int[]){1,2,2},3,r->seeds[1]);
+    mlx_array extra5=make(r->dt,(int[]){5,2,2},3,r->seeds[1]);
+    mlx_array don1=in(r,0);
+    mlx_array don2=in(r,0);
+    mlx_array don3=in(r,0);
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[8];
+    // Non-donated: update with more dims than src (leading size-1 or >1 dim) must refuse (#1378):
+    refused[0]=mlx_slice_update(&out,src,extra1,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    refused[1]=mlx_slice_update(&out,src,extra5,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    // Empty slice (0,4) / (0,2): non-broadcastable or higher-rank update must still refuse:
+    refused[2]=mlx_slice_update(&out,src,big,(int[]){2,0},2,(int[]){2,4},2,(int[]){1,1},2,s)!=0;
+    refused[3]=mlx_slice_update(&out,src,extra1,(int[]){2,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    // Donated path (res == src): higher-rank and empty-slice non-broadcastable must refuse:
+    refused[4]=mlx_slice_update(&don1,don1,extra1,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    refused[5]=mlx_slice_update(&don2,don2,big,(int[]){2,0},2,(int[]){2,4},2,(int[]){1,1},2,s)!=0;
+    refused[6]=mlx_slice_update(&don3,don3,extra5,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    // Negative stride with higher-rank update into (2,2) slice:
+    refused[7]=mlx_slice_update(&out,src,extra1,(int[]){5,6},2,(int[]){1,2},2,(int[]){-2,-2},2,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,8);
+    release(don3); release(don2); release(don1); release(extra5); release(extra1); release(big); release(out); release(src);
 }
 
 static void f_device(const row *r) {
