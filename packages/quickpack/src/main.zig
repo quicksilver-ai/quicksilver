@@ -3,6 +3,8 @@
 //! and Quicksilver toolchain updates).
 
 const std = @import("std");
+const builtin = @import("builtin");
+const backend_catalog = @import("backend_catalog");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
@@ -718,7 +720,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                     const section_key = try triple.formatKeyAlloc(allocator);
                                     defer allocator.free(section_key);
                                     const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key, d, d.name);
-                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os, adapter_kind) catch |err| {
+                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend, triple.os, adapter_kind) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -799,7 +801,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned, dep_adapter_kind) catch |err| {
+                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep, active_os_owned.?, dep_adapter_kind) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -1063,6 +1065,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 const SelectedLockSection = struct {
     entries: []const manifest.LockEntry,
     section_key: ?[]const u8 = null,
+    target_os: []const u8,
 };
 
 /// Selects the target triple's lock section for `qpk licenses`, `notices`, `publish`,
@@ -1081,7 +1084,7 @@ fn selectTargetLockSection(
     emit_uncovered: bool,
 ) !SelectedLockSection {
     if (lf.isLegacy() or lf.sections.items.len == 0) {
-        return .{ .entries = lf.defaultEntries(), .section_key = null };
+        return .{ .entries = lf.defaultEntries(), .section_key = null, .target_os = backend_catalog.osNameFromTag(builtin.os.tag) };
     }
     var tc = try target_context.resolveTargetContext(
         allocator,
@@ -1124,7 +1127,7 @@ fn selectTargetLockSection(
             std.debug.print("\n", .{});
         }
     }
-    return .{ .entries = sec.entries.items, .section_key = sec.key };
+    return .{ .entries = sec.entries.items, .section_key = sec.key, .target_os = sec.os };
 }
 
 fn printDigestMismatch(cmd: []const u8, e: *const manifest.LockEntry, mm: fetcher.DigestMismatch) void {
@@ -2579,11 +2582,12 @@ fn verifyStoreTrusted(
     gpa: std.mem.Allocator,
     store_root_path: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, &wired_kinds);
-    try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, null, trusted_files);
+    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
+    try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
 }
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
@@ -2659,7 +2663,7 @@ fn buildScanTrust(
     }
 
     const verify_ok = blk_v: {
-        verifyStoreTrusted(gpa, store_root_path, sel.entries, &out.trusted_files) catch |err| {
+        verifyStoreTrusted(gpa, store_root_path, sel.entries, sel.target_os, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});

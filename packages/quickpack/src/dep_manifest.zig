@@ -124,6 +124,7 @@ pub fn loadDepManifestAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?manife
 /// 2. Installed dependency's effective manifest specific match
 /// 3. Consumer-side `default` fallback
 /// 4. Installed dependency's `default` fallback
+/// Expands `{ext}` in `library` for required target `os_name` (no host default).
 /// Returns an owned `EntrypointSpec` clone (caller must call `deinit(allocator)`), or `null` if none matched.
 pub fn loadDepEntrypoint(
     allocator: Allocator,
@@ -131,20 +132,7 @@ pub fn loadDepEntrypoint(
     dep_opt: ?*const manifest.DepSpec,
     dir: ?*const store.Dir,
     endpoint: []const u8,
-    adapter_kind: ?[]const u8,
-) !?manifest.EntrypointSpec {
-    return loadDepEntrypointForOs(allocator, io, dep_opt, dir, endpoint, null, adapter_kind);
-}
-
-/// Resolves an entrypoint for `endpoint` and expands `{ext}` in `library` for `os_name`
-/// (`null` selects the host OS dynamic library suffix via `std.Target.dynamicLibSuffix`).
-pub fn loadDepEntrypointForOs(
-    allocator: Allocator,
-    io: std.Io,
-    dep_opt: ?*const manifest.DepSpec,
-    dir: ?*const store.Dir,
-    endpoint: []const u8,
-    os_name: ?[]const u8,
+    os_name: []const u8,
     adapter_kind: ?[]const u8,
 ) !?manifest.EntrypointSpec {
     if (manifest.resolveDepEntrypointWithSource(dep_opt, null, endpoint)) |resolved| {
@@ -166,11 +154,12 @@ pub fn loadDepEntrypointAt(
     dep_opt: ?*const manifest.DepSpec,
     dep_dir: []const u8,
     endpoint: []const u8,
+    os_name: []const u8,
     adapter_kind: ?[]const u8,
 ) !?manifest.EntrypointSpec {
     var dir = try store.Dir.openPath(allocator, dep_dir);
     defer dir.close();
-    return loadDepEntrypoint(allocator, io, dep_opt, &dir, endpoint, adapter_kind);
+    return loadDepEntrypoint(allocator, io, dep_opt, &dir, endpoint, os_name, adapter_kind);
 }
 
 test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt" {
@@ -213,16 +202,16 @@ test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt" {
     // P20: non-native adapter_kind selects `.quickpack-adapted.yaml` over `quickpack.yaml`;
     // null / "native_quickpack" selects `quickpack.yaml`.
     {
-        var ep_adapted = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "raw_asset")).?;
+        var ep_adapted = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", "raw_asset")).?;
         defer ep_adapted.deinit(gpa);
         try std.testing.expectEqualStrings("libadapted.so", ep_adapted.library);
         try std.testing.expectEqualStrings("adapted_init", ep_adapted.symbol.?);
 
-        var ep_native = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", null)).?;
+        var ep_native = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", null)).?;
         defer ep_native.deinit(gpa);
         try std.testing.expectEqualStrings("libnative.so", ep_native.library);
 
-        var ep_native_kind = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "native_quickpack")).?;
+        var ep_native_kind = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", "native_quickpack")).?;
         defer ep_native_kind.deinit(gpa);
         try std.testing.expectEqualStrings("libnative.so", ep_native_kind.library);
     }
@@ -243,7 +232,7 @@ test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt" {
 
     const runs_ep = try qsgate.run(struct {
         fn runEp(a: Allocator, io_h: std.Io, path: []const u8) !void {
-            if (try loadDepEntrypointAt(a, io_h, null, path, "cpu", "raw_asset")) |ep_val| {
+            if (try loadDepEntrypointAt(a, io_h, null, path, "cpu", "linux", "raw_asset")) |ep_val| {
                 var ep = ep_val;
                 ep.deinit(a);
             }
