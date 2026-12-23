@@ -1644,6 +1644,15 @@ order.softmax.bf16_nonprecise.ax0_small	mlx_softmax_axis	order_softmax	3	bfloat1
 order.softmax.ax0_unit_inner.float32	mlx_softmax_axis	order_softmax	1	float32	64x1	-
 order.softmax.ax0_unit_inner.bfloat16	mlx_softmax_axis	order_softmax	1	bfloat16	64x1	-
 order.softmax.ax0_unit_inner.bf16_nonprecise	mlx_softmax_axis	order_softmax	3	bfloat16	4x1	-
+sdpa.bf16.gqa8.vector.sq1	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	1	bfloat16	1x2x512x256	11,19,31
+sdpa.bf16.gqa8.vector.sq4_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	4	bfloat16	1x2x512x256	11,19,31
+sdpa.bf16.gqa8.twopass.sq1	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	1	bfloat16	1x2x4096x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq6_sk64_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	6	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq6_sk64_nocausal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_nocausal	6	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq12_d256_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	12	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq12_d256_nocausal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_nocausal	12	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq12_d192_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	12	bfloat16	1x2x64x192	11,19,31
+sdpa.bf16.gqa8.unfused.masked_sq1_d192	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_masked	1	bfloat16	1x2x64x192	11,19,31,37
 qmm_f16.quad_k64_b8_g64	mlx_quantized_matmul	qmm_f16_t	720648	float16	2x64	11,12
 qmm_f16.quad_k64_b2_g32	mlx_quantized_matmul	qmm_f16_t	640322	float16	1x64	13,14
 qmm_f16.quad_k128_b4_g128	mlx_quantized_matmul	qmm_f16_t	961284	float16	3x128	15,16

@@ -194,14 +194,19 @@ pub fn supportsFullNax(D: u32) bool {
 
 /// Exact match to Stock MLX `scaled_dot_product_attention.cpp:38-65` (`use_split` + `use_nax_split`)
 /// for BF16 unmasked, no-sinks, non-windowed attention on NAX-capable Apple Silicon.
-pub fn shouldUseSplitNax(dev: Device, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u32) bool {
-    if (!dev.info.supportsNax()) return false;
+pub fn shouldUseSplitNaxForInfo(info: device.DeviceInfo, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u32) bool {
+    if (!info.supportsNax()) return false;
     if (!supportsFullNax(D)) return false;
     if (HKV == 0 or (HQ % HKV) != 0) return false;
     if (SQ == 0 or SQ > 8) return false;
     const gqa_factor: u64 = @as(u64, HQ / HKV);
     const rows: u64 = @as(u64, SQ) * gqa_factor;
     return rows > 32 and rows <= 128 and SK >= 128;
+}
+
+/// Device convenience wrapper over `shouldUseSplitNaxForInfo`.
+pub fn shouldUseSplitNax(dev: Device, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u32) bool {
+    return shouldUseSplitNaxForInfo(dev.info, HQ, HKV, SQ, SK, D);
 }
 
 fn splitNaxBlocksForTarget(target_tgs: u32, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
@@ -223,8 +228,13 @@ fn splitNaxBlocksForTarget(target_tgs: u32, B: u32, HQ: u32, HKV: u32, SQ: u32, 
 
 /// Exact match to Stock MLX `scaled_dot_product_attention.cpp:1017-1054` block partitioning
 /// for `attention_split_nax` (`bq = 16`, `bk = 32`).
+pub fn splitNaxBlocksForInfo(info: device.DeviceInfo, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
+    return splitNaxBlocksForTarget(targetTgsForInfo(info), B, HQ, HKV, SQ, SK);
+}
+
+/// Device convenience wrapper over `splitNaxBlocksForInfo`.
 pub fn splitNaxBlocks(dev: Device, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
-    return splitNaxBlocksForTarget(targetTgsForInfo(dev.info), B, HQ, HKV, SQ, SK);
+    return splitNaxBlocksForInfo(dev.info, B, HQ, HKV, SQ, SK);
 }
 
 fn fullSdpaMlxNaxImpl(
