@@ -20,6 +20,12 @@ pub fn build(b: *std.Build) void {
     });
     const qslifecycle_mod = qslifecycle_dep.module("qslifecycle");
 
+    const quickcache_dep = b.dependency("quickcache", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickcache_mod = quickcache_dep.module("quickcache");
+
     const qdev_dep = b.dependency("quickdevice", .{
         .target = target,
         .optimize = optimize,
@@ -33,6 +39,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -77,6 +84,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickbatch", .module = qb_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
