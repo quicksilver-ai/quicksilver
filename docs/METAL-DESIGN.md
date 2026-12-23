@@ -65,7 +65,7 @@ Otherwise `replayWithMode` encodes each command in a loop. For each command, tha
 
 ## Inference state
 
-The KV-cache rules have one owner, the [KV ownership spec](specs/kv-ownership.md). The code is in `packages/quickcache/src/ledger.zig`. It covers sequence generations, copy-on-write prefix pages, leases and rewind. `RecurrentStateSlot` ([recurrent_slot.zig](../packages/quickcache/src/recurrent_slot.zig)) owns the recurrent state. The submission layer would add only one rule. It would publish accepted tokens, KV mappings and the matching recurrent state together, and only when the submission succeeds.
+The KV-cache rules have one owner, the [KV ownership spec](specs/kv-ownership.md). The code is in `packages/quickcache/src/ledger.zig`. It covers sequence generations, copy-on-write prefix pages, leases and rewind. `RecurrentStateSlot` ([`packages/quickcache/src/recurrent_slot.zig`](../packages/quickcache/src/recurrent_slot.zig)) owns the recurrent state. The submission layer would add only one rule. It would publish accepted tokens, KV mappings and the matching recurrent state together, and only when the submission succeeds.
 
 ## Recovery
 

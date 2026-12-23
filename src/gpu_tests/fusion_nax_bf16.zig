@@ -1375,11 +1375,13 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         try case.finish();
     }
 
-    // Dedicated MXFP4 e8m0 == 0 FTZ edge-case parity test:
-    // True scale is 2^-127 (FP32 subnormal), while E2M1 codes {4,5,6,7} ({2,3,4,6}) * 2^-127
-    // produce normal BF16/FP32 weights {2^-126, 1.5*2^-126, 2^-125, 1.5*2^-125}.
-    // Multiply by large normal BF16 activations (2^125) so outputs land in O(1..100).
-    {
+    // Dedicated MXFP4 e8m0 boundary parity test (#922 Ruling (b) / P1 / PR 1a):
+    // - e8m0 == 0 (`2^-127` subnormal scale): Metal FP32 DAZ/FTZ flushes to 0.0, matching stock MLX 0.33.0.
+    // - e8m0 == 1 (`2^-126` normal scale): codes >= 1.0 stay exact; code 1 (+-0.5) flushes to 0.0.
+    // - e8m0 == 253 (`2^126`) and 254 (`2^127`): high-exponent finite scales match exact reference
+    //   without overflow/truncation when paired with 2^-125 activations and finite E2M1 codes.
+    // - e8m0 == 255 (`+qNaN`): propagates NaN to every output element.
+    for ([_]u8{ 0, 1, 253, 254, 255 }) |test_e8m0| {
         const M: usize = 16;
         const N: usize = 64;
         const K: usize = 64;
@@ -1392,27 +1394,50 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         const w_ref_mx = try a.alloc(f32, N * K);
         defer a.free(w_ref_mx);
 
-        const pow2_125: f32 = @bitCast(@as(u32, (125 + 127) << 23));
+        const x_base: f32 = if (test_e8m0 <= 1)
+            @bitCast(@as(u32, (125 + 127) << 23)) // 2^+125
+        else if (test_e8m0 == 253 or test_e8m0 == 254)
+            @bitCast(@as(u32, (127 - 125) << 23)) // 2^-125
+        else
+            1.0;
         for (0..M) |m_idx| {
             for (0..K) |k_idx| {
                 const scale_a: f32 = if (((m_idx + k_idx) & 1) == 0) 1.0 else 1.5;
-                x_h[m_idx * K + k_idx] = qs.f32ToBf16(pow2_125 * scale_a);
+                x_h[m_idx * K + k_idx] = qs.f32ToBf16(x_base * scale_a);
             }
         }
+        const sc_f32 = qf.codecs.common.decodeE8M0(test_e8m0);
         for (0..N) |n_idx| {
             for (0..k_blocks) |b_idx| {
                 const blk_off = (n_idx * k_blocks + b_idx) * 17;
                 for (0..16) |byte_i| {
-                    // Use codes {4,5,6,7} (magnitudes 2,3,4,6); alternate signs on odd rows.
-                    const c0: u8 = @intCast(4 + ((n_idx + byte_i) & 3));
-                    const c1: u8 = @intCast(4 + ((n_idx + byte_i + 1) & 3));
+                    // For e8m0 <= 1: codes {1,4,5,6,7} (e8m0=1 exercises both subnormal +-0.5 FTZ and normal >=2.0).
+                    // For e8m0 == 253: codes {1,2,3,4,5} ({0.5..3.0} * 2^126 <= 1.5*2^127, all finite in BF16).
+                    // For e8m0 == 254: codes {1,2,3} ({0.5, 1.0, 1.5} * 2^127 <= 1.5*2^127, all finite in BF16).
+                    // For e8m0 == 255: codes {0,1,2,3} (including 0 * qNaN = qNaN).
+                    const c0: u8 = switch (test_e8m0) {
+                        0 => @intCast(4 + ((n_idx + byte_i) & 3)),
+                        1 => if ((byte_i & 3) == 0) 1 else @intCast(4 + ((n_idx + byte_i) & 3)),
+                        253 => @intCast(1 + ((n_idx + byte_i) % 5)),
+                        254 => @intCast(1 + ((n_idx + byte_i) % 3)),
+                        else => @intCast((n_idx + byte_i) & 3),
+                    };
+                    const c1: u8 = switch (test_e8m0) {
+                        0 => @intCast(4 + ((n_idx + byte_i + 1) & 3)),
+                        1 => @intCast(4 + ((n_idx + byte_i + 1) & 3)),
+                        253 => @intCast(1 + ((n_idx + byte_i + 1) % 5)),
+                        254 => @intCast(1 + ((n_idx + byte_i + 1) % 3)),
+                        else => @intCast((n_idx + byte_i + 1) & 3),
+                    };
                     const sign_mask: u8 = if ((n_idx & 1) != 0) 0x8 else 0x0;
-                    w_mx_h[blk_off + byte_i] = (c0 | sign_mask) | ((c1 | sign_mask) << 4);
+                    const n0 = c0 | sign_mask;
+                    const n1 = c1 | sign_mask;
+                    w_mx_h[blk_off + byte_i] = n0 | (n1 << 4);
+                    w_ref_mx[n_idx * K + b_idx * 32 + byte_i * 2 + 0] = qf.codecs.common.ftzMulF32(qf.codecs.ocp_mx.E2M1_LUT[n0], sc_f32);
+                    w_ref_mx[n_idx * K + b_idx * 32 + byte_i * 2 + 1] = qf.codecs.common.ftzMulF32(qf.codecs.ocp_mx.E2M1_LUT[n1], sc_f32);
                 }
-                w_mx_h[blk_off + 16] = 0; // e8m0 == 0 -> scale = 2^-127!
+                w_mx_h[blk_off + 16] = test_e8m0;
             }
-            const row_bytes = w_mx_h[n_idx * k_blocks * 17 .. (n_idx + 1) * k_blocks * 17];
-            try qf.dequantizeRow(.mxfp4, row_bytes, w_ref_mx[n_idx * K .. (n_idx + 1) * K]);
         }
 
         var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0xBF16_04B0 });
@@ -1451,17 +1476,24 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
                     ref64 += xv * wv;
                 }
                 const got_f: f64 = @floatCast(qs.bf16ToF32(got[m_idx * N + n_idx]));
-                // Must NEVER flush to zero!
-                try std.testing.expect(@abs(ref64) > 10.0);
-                try std.testing.expect(@abs(got_f) > 10.0);
-                const abs_err = @abs(got_f - ref64);
-                if (abs_err > max_abs_err) max_abs_err = abs_err;
-                try std.testing.expect(abs_err <= 0.015 * @abs(ref64) + 1.0e-3);
+                if (test_e8m0 == 0) {
+                    try std.testing.expectEqual(@as(f64, 0.0), ref64);
+                    try std.testing.expectEqual(@as(f64, 0.0), got_f);
+                } else if (test_e8m0 == 255) {
+                    try std.testing.expect(std.math.isNan(ref64));
+                    try std.testing.expect(std.math.isNan(got_f));
+                } else {
+                    try std.testing.expect(@abs(ref64) > 10.0);
+                    try std.testing.expect(@abs(got_f) > 10.0);
+                    const abs_err = @abs(got_f - ref64);
+                    if (abs_err > max_abs_err) max_abs_err = abs_err;
+                    try std.testing.expect(abs_err <= 0.015 * @abs(ref64) + 1.0e-3);
+                }
             }
         }
         std.debug.print(
-            "[nax_bf16_formats] mxfp4 e8m0=0 FTZ edge case shape=({d},{d},{d}) max_abs_err={e:.3}\n",
-            .{ M, N, K, max_abs_err },
+            "[nax_bf16_formats] mxfp4 e8m0={d} boundary edge case shape=({d},{d},{d}) max_abs_err={e:.3}\n",
+            .{ test_e8m0, M, N, K, max_abs_err },
         );
         try markChecked(op_y);
         try case.finish();
@@ -3186,15 +3218,15 @@ test "gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
                     x_h[mi * K + ki] = qs.f32ToBf16(rngUniform(&rng, 0.25, 1.0) * mag);
                 }
             }
-            const edge_scales = [_]u8{ 0, 127, 254, 255 };
+            const edge_scales = [_]u8{ 0, 1, 127, 254, 255 };
             for (0..N) |ni| {
-                const e8 = edge_scales[ni & 3];
+                const e8 = edge_scales[ni % edge_scales.len];
                 for (0..nb) |g| {
                     const off = (ni * nb + g) * 17;
                     for (0..16) |bi| {
-                        // Use nibble codes 4..7 for e8m0=0 (normal BF16) and codes 1..2 ({0.5, 1.0})
+                        // Use nibble codes 4..7 for e8m0={0,1} and codes 1..2 ({0.5, 1.0})
                         // for e8m0=254 so e2m1 * 2^127 stays finite in BF16 (max ~1.992 * 2^127).
-                        blk_h[off + bi] = if (e8 == 0)
+                        blk_h[off + bi] = if (e8 == 0 or e8 == 1)
                             0x74
                         else if (e8 == 254)
                             0x21
@@ -3258,10 +3290,12 @@ test "gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         try std.testing.expectEqualSlices(u16, g_ref, g_u8);
         try std.testing.expectEqualSlices(u16, g_ref, g_u32);
         if (tc.edge_e8m0) {
-            // Confirm e8m0=0 produced finite nonzero BF16 on row 0, e8m0=254 produced finite nonzero BF16 on row 2, and e8m0=255 propagated NaN.
-            try std.testing.expect(qs.bf16ToF32(g_u8[0 * N + 0]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[0 * N + 0])));
-            try std.testing.expect(qs.bf16ToF32(g_u8[2 * N + 2]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[2 * N + 2])));
-            try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u8[1 * N + 3])));
+            // Confirm e8m0=0 flushes to 0.0 (Metal DAZ/FTZ matching stock MLX P1), e8m0=1 is finite nonzero on row 0,
+            // e8m0=254 is finite nonzero on row 2, and e8m0=255 propagates NaN.
+            try std.testing.expectEqual(@as(f32, 0.0), qs.bf16ToF32(g_u8[0 * N + 0]));
+            try std.testing.expect(qs.bf16ToF32(g_u8[0 * N + 1]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[0 * N + 1])));
+            try std.testing.expect(qs.bf16ToF32(g_u8[2 * N + 3]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[2 * N + 3])));
+            try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u8[1 * N + 4])));
         }
         try markChecked(op_y_ref);
         try markChecked(op_y_u8);

@@ -1634,11 +1634,11 @@ pub fn validateQpkPathsSection(raw: []const u8, section: []const u8) error{Inval
 
 fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []const u8) [
     blk: {
-        @setEvalBranchQuota(200_000);
+        @setEvalBranchQuota(1_000_000);
         break :blk validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
     }
 ][]const u8 {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(1_000_000);
     const n = validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
     var out: [n][]const u8 = undefined;
     var idx: usize = 0;

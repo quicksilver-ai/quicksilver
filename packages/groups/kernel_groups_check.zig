@@ -88,8 +88,8 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/groups/elem/kernels/qs_elem_nn_sdpa.qk.hpp",
         .sincos_calls = 4,
-        .exp2_calls = 4,
-        .reason = "stock-MLX fallback qs_elem_rope_{bf16,f32} + MXFP4 e8m0 scale",
+        .exp2_calls = 2,
+        .reason = "stock-MLX fallback qs_elem_rope_{bf16,f32}",
     },
     .{
         .rel_path = "packages/groups/elem/kernels/qs_elem_unary_binary.qk.hpp",
@@ -963,6 +963,11 @@ pub fn scanCppIncludes(
 
         if (std.mem.eql(u8, inc, "qs_kernel.h")) {
             try pkg.addRef(a, "quickgroup-common", .c_include, rel_file, inc);
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, inc, "mlx/") and std.mem.indexOf(u8, inc, "..") == null) {
+            try pkg.addRef(a, "mlx-stock-metal", .c_include, rel_file, inc);
             continue;
         }
 
