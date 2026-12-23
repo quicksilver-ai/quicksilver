@@ -110,6 +110,8 @@ pub const UnitId = enum {
     kg_elem_mlx_binary_int,
     kg_elem_mlx_binary_cmp,
     kg_ops_steel_attention_nax_bf16,
+    kg_ops_dequantize_mlx,
+    kg_ops_fp_dequantize_mlx,
     kg_elem_mlx_reduce_sum_prod,
     kg_elem_mlx_reduce_minmax,
     kg_elem_mlx_reduce_bool,
@@ -681,6 +683,13 @@ pub const static_units = [_]Unit{
         .metal_std = .metal3_2,
     },
     .{
+        .id = .kg_ops_dequantize_mlx,
+        .name = "qs_mlx_dequantize.metal",
+        .source = kg_ops_steel_msl.qs_mlx_dequantize,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
         .id = .kg_elem_mlx_binary_float,
         .name = "qs_mlx_binary_float.metal",
         .source = kg_elem_mlx_msl.qs_mlx_binary_float,
@@ -707,6 +716,13 @@ pub const static_units = [_]Unit{
         .source = kg_ops_steel_msl.qs_mlx_steel_attention_nax_bf16,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_fp_dequantize_mlx,
+        .name = "qs_mlx_fp_dequantize.metal",
+        .source = kg_ops_steel_msl.qs_mlx_fp_dequantize,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
     },
     .{
         .id = .kg_elem_mlx_reduce_sum_prod,

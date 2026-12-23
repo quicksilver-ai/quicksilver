@@ -21,15 +21,6 @@ typedef bfloat bfloat16_t;
 // Parameter Structs (exact ABI match with `src/mlx_mxfp.zig`)
 // ============================================================================
 
-struct QsMxfpDequantParams {
-    uint rows;
-    uint K;
-    uint out_dtype;        // 0 = f32, 1 = bf16, 2 = f16
-    uint has_global_scale; // 0 or 1 (nvfp4)
-    uint _pad0;
-    uint _pad1;
-};
-
 struct QsMxfpQuantParams {
     uint rows;
     uint K;
@@ -127,95 +118,6 @@ inline uint qs_read_gather_idx(const device uint* idx, uint pos, uint bound, uin
     int v = (reinterpret_cast<const device int*>(idx))[pos];
     if (v < 0) v += int(bound);
     return uint(clamp(v, 0, int(bound) - 1));
-}
-
-// ============================================================================
-// 1. Dequantize Kernels: MXFP8, MXFP4, NVFP4 (supports BOTH uint32 & uint8 w)
-// ============================================================================
-
-// Grid: (K / 4, rows, 1). Each thread dequantizes 4 consecutive MXFP8 elements.
-kernel void qs_dequant_mxfp8(
-    const device uchar* w_raw  [[buffer(0)]],
-    const device uchar* scales [[buffer(1)]],
-    const device float* gscale [[buffer(2)]],
-    device uchar* out_raw      [[buffer(3)]],
-    constant QsMxfpDequantParams& p [[buffer(4)]],
-    uint2 gid                  [[thread_position_in_grid]]) {
-    (void)gscale;
-    const uint k0 = gid.x * 4u;
-    const uint r = gid.y;
-    if (r >= p.rows || k0 >= p.K) return;
-
-    const uint ng = p.K >> 5;
-    const uint g = k0 >> 5;
-    const float sc = qs_fmt_e8m0_to_f32(qs_u8(scales[size_t(r) * size_t(ng) + size_t(g)]));
-    const size_t base = size_t(r) * size_t(p.K) + size_t(k0);
-    const bool al4 = ((reinterpret_cast<ulong>(w_raw) & 3ul) == 0ul);
-    const uint w32 = qs_load_u32(w_raw + base, al4);
-    const float4 v = qs_fmt_fp8_e4m3x4_to_f32x4(w32) * sc;
-
-    qs_store_f(out_raw, base + 0u, v.x, p.out_dtype);
-    qs_store_f(out_raw, base + 1u, v.y, p.out_dtype);
-    qs_store_f(out_raw, base + 2u, v.z, p.out_dtype);
-    qs_store_f(out_raw, base + 3u, v.w, p.out_dtype);
-}
-
-// Grid: (K / 8, rows, 1). Each thread dequantizes 8 consecutive MXFP4 nibbles.
-kernel void qs_dequant_mxfp4(
-    const device uchar* w_raw  [[buffer(0)]],
-    const device uchar* scales [[buffer(1)]],
-    const device float* gscale [[buffer(2)]],
-    device uchar* out_raw      [[buffer(3)]],
-    constant QsMxfpDequantParams& p [[buffer(4)]],
-    uint2 gid                  [[thread_position_in_grid]]) {
-    (void)gscale;
-    const uint k0 = gid.x * 8u;
-    const uint r = gid.y;
-    if (r >= p.rows || k0 >= p.K) return;
-
-    const uint ng = p.K >> 5;
-    const uint g = k0 >> 5;
-    const float sc = qs_fmt_e8m0_to_f32(qs_u8(scales[size_t(r) * size_t(ng) + size_t(g)]));
-    const size_t w_byte = size_t(r) * size_t(p.K >> 1) + size_t(k0 >> 1);
-    const bool al4 = ((reinterpret_cast<ulong>(w_raw) & 3ul) == 0ul);
-    const uint w32 = qs_load_u32(w_raw + w_byte, al4);
-
-    const size_t out_base = size_t(r) * size_t(p.K) + size_t(k0);
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 8u; ++i) {
-        const float v = qs_fmt_e2m1_to_f32(qs_u8((w32 >> (4u * i)) & 0xFu)) * sc;
-        qs_store_f(out_raw, out_base + i, v, p.out_dtype);
-    }
-}
-
-// Grid: (K / 8, rows, 1). Each thread dequantizes 8 consecutive NVFP4 nibbles (group_size=16, E4M3 scale).
-kernel void qs_dequant_nvfp4(
-    const device uchar* w_raw  [[buffer(0)]],
-    const device uchar* scales [[buffer(1)]],
-    const device float* gscale [[buffer(2)]],
-    device uchar* out_raw      [[buffer(3)]],
-    constant QsMxfpDequantParams& p [[buffer(4)]],
-    uint2 gid                  [[thread_position_in_grid]]) {
-    const uint k0 = gid.x * 8u;
-    const uint r = gid.y;
-    if (r >= p.rows || k0 >= p.K) return;
-
-    const uint ng = p.K >> 4;
-    const uint g = k0 >> 4;
-    float sc = qs_fmt_fp8_e4m3_to_f32(qs_u8(scales[size_t(r) * size_t(ng) + size_t(g)]));
-    if (p.has_global_scale != 0u) {
-        sc *= gscale[0] / (448.0f * 6.0f);
-    }
-    const size_t w_byte = size_t(r) * size_t(p.K >> 1) + size_t(k0 >> 1);
-    const bool al4 = ((reinterpret_cast<ulong>(w_raw) & 3ul) == 0ul);
-    const uint w32 = qs_load_u32(w_raw + w_byte, al4);
-
-    const size_t out_base = size_t(r) * size_t(p.K) + size_t(k0);
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 8u; ++i) {
-        const float v = qs_fmt_e2m1_to_f32(qs_u8((w32 >> (4u * i)) & 0xFu)) * sc;
-        qs_store_f(out_raw, out_base + i, v, p.out_dtype);
-    }
 }
 
 // ============================================================================

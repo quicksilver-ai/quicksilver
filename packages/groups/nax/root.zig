@@ -100,9 +100,6 @@ pub const QMM_ENTRIES = [_][:0]const u8{
 };
 
 pub const MXFP_ENTRIES = [_][:0]const u8{
-    "qs_dequant_mxfp8",
-    "qs_dequant_mxfp4",
-    "qs_dequant_nvfp4",
     "qs_quant_mxfp8",
     "qs_quant_mxfp4",
     "qs_quant_nvfp4",
