@@ -209,6 +209,18 @@ pub const DeviceInfo = struct {
         return capability.skuTier(obs);
     }
 
+    /// Reported GPU core count, or the full SKU tier fallback when the backend does not report one
+    /// (matches MLX `metal::gpu_core_count()` for split-K sizing).
+    pub fn gpuCoreCount(self: DeviceInfo) u32 {
+        if (self.gpu_core_count != 0) return self.gpu_core_count;
+        return switch (self.skuTier()) {
+            .ultra => 80,
+            .max => 40,
+            .pro => 20,
+            .base => 10,
+        };
+    }
+
     /// Single-owner Apple Silicon Mac chip family (`"M1"`..`"M5"`) delegating strictly to
     /// `capability.appleChipFamily`. Returns `null` on non-Metal backends.
     pub fn appleChipFamily(self: DeviceInfo) ?[]const u8 {
