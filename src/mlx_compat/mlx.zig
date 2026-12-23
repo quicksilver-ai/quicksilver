@@ -35,6 +35,7 @@ pub const ops_compositions = @import("ops_compositions.zig");
 pub const linalg = @import("linalg.zig");
 pub const stock_binary = @import("stock_binary.zig");
 pub const stock_copy = @import("stock_copy.zig");
+pub const stock_slicing = @import("stock_slicing.zig");
 
 // Forwarded #1369 exports (implementations in `random_ext.zig`, `ops_compositions.zig`, `linalg.zig`).
 pub fn mlx_random_multivariate_normal(res: *mlx_array, mean: mlx_array, cov: mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_multivariate_normal(res, mean, cov, shape, shape_num, dtype, key, s); }
@@ -9741,16 +9742,6 @@ const QsPadParams = extern struct {
     in_strides: [8]i64 = @splat(0),
 };
 
-const QsDynSliceUpdateParams = extern struct {
-    total: u32,
-    ndim: u32,
-    upd_shape: [8]i32 = @splat(0),
-    out_shape: [8]i32 = @splat(0),
-    axes_map: [8]i32 = @splat(-1),
-    upd_strides: [8]i64 = @splat(0),
-    out_strides: [8]i64 = @splat(0),
-};
-
 const QsTileGeneralParams = extern struct {
     total: u32,
     ndim: u32,
@@ -11197,6 +11188,142 @@ pub fn mlx_slice_update_inplace(
     return 0;
 }
 
+/// Stock `DynamicSliceUpdate::eval_gpu` (`mlx/backend/gpu/primitives.cpp:139-143`) +
+/// `set_copy_output_data` (`mlx/backend/common/copy.h:25-48`): copy `src` into a fresh output buffer
+/// keeping `src`'s strides iff `data_size != 1 && flags.contiguous && size == data_size`.
+fn copyBoxForDynamicSliceUpdate(src: *ArrayBox) ext.Error!*ArrayBox {
+    try src.materializeIfLazy();
+    const total = src.meta().elemCount();
+    const dt = src.meta().dtype;
+    if (total == 0) return allocOutputBox(src.meta().shapeSlice(), dt);
+
+    const nd: usize = src.meta().ndim;
+    const dst_tmp = try ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), dt);
+    const l = src.layout();
+    const keep_layout = (l.data_size != 1) and l.flags.contiguous and (total == l.data_size);
+    const ctype: stock_copy.CopyType = if (l.data_size == 1)
+        .Scalar
+    else if (keep_layout)
+        .Vector
+    else
+        .General;
+    const plan = try stock_copy.planCopy(
+        dt,
+        dt,
+        src.meta().shape[0..nd],
+        src.meta().strides[0..nd],
+        dst_tmp.strides[0..nd],
+        l.data_size,
+        total,
+        ctype,
+        false,
+    );
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
+        }
+    };
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = dt, .layout = if (keep_layout) l else null }, Runner.run, .{ (try src.gpuTensor()), plan });
+}
+
+fn computeDynamicOffsetBox(
+    st_raw: *ArrayBox,
+    strides_arr: [ext.types.MAX_DIMS]i64,
+    nd: usize,
+    norm: stock_slicing.NormalizedDynamicSlice,
+) ext.Error!*ArrayBox {
+    const st_contig = try ensureContiguousBox(st_raw);
+    defer st_contig.release();
+    try st_contig.materializeIfLazy();
+    const OffsetRunner = struct {
+        fn run(
+            ctx: *root.Context,
+            enc: *ext.Encoder,
+            outs: []const *ArrayBox,
+            idx_t: ext.Tensor,
+            strides: [ext.types.MAX_DIMS]i64,
+            ndim: usize,
+            nrm: stock_slicing.NormalizedDynamicSlice,
+        ) ext.Error!void {
+            return stock_slicing.encodeComputeDynamicOffset(ctx, enc, idx_t, outs[0].outputTensor(), strides[0..ndim], nrm.axesSlice());
+        }
+    };
+    return encodeOpAlloc1(&.{st_contig}, .{ .dims = &.{1}, .dt = .int64 }, OffsetRunner.run, .{ (try st_contig.gpuTensor()), strides_arr, nd, norm });
+}
+
+/// Stock MLX v0.33.0 `slice` dynamic (`mlx/ops.cpp:855-886`, `mlx/backend/gpu/primitives.cpp:93-118`).
+pub fn mlx_slice_dynamic(
+    res: *mlx_array,
+    a: mlx_array,
+    start: mlx_array,
+    axes: ?[*]const c_int,
+    axes_num: usize,
+    slice_size: ?[*]const c_int,
+    slice_size_num: usize,
+    _: mlx_stream,
+) callconv(.c) c_int {
+    const src = deviceBoxFromArr("slice_dynamic", a) orelse return -1;
+    const st_raw = deviceBoxFromArr("slice_dynamic", start) orelse return -1;
+    if (src.storage == .empty or st_raw.storage == .empty) return failErr("[slice] the array handle is empty");
+
+    const nd: usize = src.meta().ndim;
+    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("[slice] axes pointer is null"))[0..axes_num];
+    const size_slice: []const c_int = if (slice_size_num == 0) &.{} else (slice_size orelse return failErr("[slice] slice_size pointer is null"))[0..slice_size_num];
+
+    const norm = stock_slicing.normalizeDynamicSliceInputs(
+        nd,
+        st_raw.meta().ndim,
+        st_raw.meta().elemCount(),
+        st_raw.meta().dtype,
+        axes_slice,
+    ) catch return failErr("[slice] invalid dynamic slice inputs");
+    const out_dims = stock_slicing.validateDynamicSliceSize(src.meta().shapeSlice(), size_slice) catch return failErr("[slice] invalid slice size");
+
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], src.meta().dtype) catch return -1;
+    if (out_tmp.elemCount() == 0) {
+        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch return -1;
+        assignResult(res, out_empty);
+        return 0;
+    }
+
+    src.materializeIfLazy() catch return -1;
+    const plan = stock_copy.planCopy(
+        src.meta().dtype,
+        src.meta().dtype,
+        out_dims[0..nd],
+        src.meta().strides[0..nd],
+        out_tmp.strides[0..nd],
+        src.layout().data_size,
+        out_tmp.elemCount(),
+        .GeneralGeneral,
+        true,
+    ) catch return -1;
+
+    const CopyRunner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, io: ?ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyDynamicInplace(ctx, enc, st, outs[0].outputTensor(), io, null, &pl);
+        }
+    };
+    const out = if (norm.n_axes > 0) blk: {
+        const off_box = computeDynamicOffsetBox(st_raw, src.meta().strides, nd, norm) catch return -1;
+        defer off_box.release();
+        break :blk encodeOpAlloc1(
+            &.{ src, off_box },
+            .{ .dims = out_dims[0..nd], .dt = src.meta().dtype },
+            CopyRunner.run,
+            .{ (src.gpuTensor() catch return -1), (off_box.gpuTensor() catch return -1), plan },
+        ) catch return -1;
+    } else encodeOpAlloc1(
+        &.{src},
+        .{ .dims = out_dims[0..nd], .dt = src.meta().dtype },
+        CopyRunner.run,
+        .{ (src.gpuTensor() catch return -1), null, plan },
+    ) catch return -1;
+    assignResult(res, out);
+    return 0;
+}
+
+/// Stock MLX v0.33.0 `slice_update` dynamic (`mlx/ops.cpp:938-966`, `mlx/backend/gpu/primitives.cpp:120-157`).
 pub fn mlx_slice_update_dynamic(
     res: *mlx_array,
     src_arr: mlx_array,
@@ -11209,77 +11336,85 @@ pub fn mlx_slice_update_dynamic(
     const src = deviceBoxFromArr("slice_update_dynamic", src_arr) orelse return -1;
     const upd_raw = deviceBoxFromArr("slice_update_dynamic", update_arr) orelse return -1;
     const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return -1;
-    if (src.storage == .empty or upd_raw.storage == .empty or st_raw.storage == .empty) return -1;
+    if (src.storage == .empty or upd_raw.storage == .empty or st_raw.storage == .empty) return failErr("[slice_update] the array handle is empty");
+
     const nd: usize = src.meta().ndim;
-    if (nd == 0 or axes_num > nd) return -1;
+    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("[slice_update] axes pointer is null"))[0..axes_num];
+    const norm = stock_slicing.normalizeDynamicSliceInputs(
+        nd,
+        st_raw.meta().ndim,
+        st_raw.meta().elemCount(),
+        st_raw.meta().dtype,
+        axes_slice,
+    ) catch return failErr("[slice_update] invalid dynamic slice inputs");
 
-    const upd = castBox(upd_raw, src.meta().dtype) catch return -1;
-    defer upd.release();
-    const st_i32 = castBox(st_raw, .int32) catch return -1;
-    defer st_i32.release();
-    const st_contig = ensureContiguousBox(st_i32) catch return -1;
-    defer st_contig.release();
+    const up_shape = stock_slicing.computeDynamicSliceUpdateShape(
+        src.meta().shapeSlice(),
+        upd_raw.meta().shapeSlice(),
+        norm.axesSlice(),
+    ) catch return failErr("[slice_update] invalid update shape");
 
-    const out = copyBoxContiguous(src) catch return -1;
-    defer out.release();
+    const lead = nd - upd_raw.meta().ndim;
+    for (lead..nd) |i| {
+        const sd = upd_raw.meta().shape[i - lead];
+        if (sd != up_shape[i] and sd != 1) return failErr("[slice_update] cannot broadcast update to slice shape");
+    }
 
-    var params: QsDynSliceUpdateParams = .{
-        .total = std.math.cast(u32, upd.meta().elemCount()) orelse {
-            return -1;
-        },
-        .ndim = @intCast(nd),
-        .out_shape = out.meta().shape,
-        .out_strides = out.meta().strides,
-    };
-    if (params.total == 0) {
-        assignRetained(res, out);
+    if (src.meta().elemCount() == 0) {
+        const out_empty = allocOutputBox(src.meta().shapeSlice(), src.meta().dtype) catch return -1;
+        assignResult(res, out_empty);
         return 0;
     }
-    if (axes_num > 0) {
-        const ap = axes orelse {
-            return -1;
-        };
-        for (0..axes_num) |i| {
-            const ax = normAxis(ap[i], nd) orelse {
-                return -1;
-            };
-            params.axes_map[ax] = @intCast(i);
-        }
-    }
-    for (0..nd) |d| {
-        if (d + upd.meta().ndim >= nd) {
-            const ui = d + upd.meta().ndim - nd;
-            params.upd_shape[d] = upd.meta().shape[ui];
-            params.upd_strides[d] = upd.meta().strides[ui];
-        } else {
-            params.upd_shape[d] = 1;
-            params.upd_strides[d] = 0;
-        }
+
+    var upd_total: u64 = 1;
+    for (up_shape[0..nd]) |d| upd_total *= @intCast(d);
+    if (upd_total == 0) {
+        assignRetained(res, src);
+        return 0;
     }
 
-    const fn_name: [:0]const u8 = switch (src.meta().dtype.byteSize()) {
-        1 => "qs_dyn_slice_update_u8",
-        2 => "qs_dyn_slice_update_u16",
-        4 => "qs_dyn_slice_update_u32",
-        8 => "qs_dyn_slice_update_u64",
-        else => {
-            return -1;
-        },
-    };
-    const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, st: ext.Tensor, ot: ext.Tensor, p: QsDynSliceUpdateParams, nm: [:0]const u8) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(ut, 0);
-            try enc.setTensorReadOnly(st, 1);
-            try enc.setTensor(ot, 2);
-            try enc.setValue(QsDynSliceUpdateParams, &p, 3);
-            try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
+    const upd_cast = castBox(upd_raw, src.meta().dtype) catch return -1;
+    defer upd_cast.release();
+    upd_cast.materializeIfLazy() catch return -1;
+    const upd_bc_layout = broadcastLayout(upd_cast.layout(), up_shape[0..nd]);
+
+    const out = copyBoxForDynamicSliceUpdate(src) catch return -1;
+    defer out.release();
+
+    const plan = stock_copy.planCopy(
+        src.meta().dtype,
+        src.meta().dtype,
+        up_shape[0..nd],
+        upd_bc_layout.strides[0..nd],
+        out.meta().strides[0..nd],
+        upd_bc_layout.data_size,
+        out.layout().data_size,
+        .GeneralGeneral,
+        true,
+    ) catch return -1;
+
+    const CopyRunner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, oo: ?ext.Tensor, ot: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyDynamicInplace(ctx, enc, ut, ot, null, oo, &pl);
         }
     };
-    encodeOp(&.{ upd, st_contig }, &.{out}, Runner.run, .{ (upd.gpuTensor() catch return -1), (st_contig.gpuTensor() catch return -1), out.outputTensor(), params, fn_name }) catch {
-        return -1;
-    };
+    if (norm.n_axes > 0) {
+        const off_box = computeDynamicOffsetBox(st_raw, out.meta().strides, nd, norm) catch return -1;
+        defer off_box.release();
+        encodeOp(
+            &.{ upd_cast, off_box },
+            &.{out},
+            CopyRunner.run,
+            .{ (upd_cast.gpuTensor() catch return -1), (off_box.gpuTensor() catch return -1), out.outputTensor(), plan },
+        ) catch return -1;
+    } else {
+        encodeOp(
+            &.{upd_cast},
+            &.{out},
+            CopyRunner.run,
+            .{ (upd_cast.gpuTensor() catch return -1), null, out.outputTensor(), plan },
+        ) catch return -1;
+    }
     assignRetained(res, out);
     return 0;
 }

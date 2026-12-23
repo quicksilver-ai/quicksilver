@@ -240,6 +240,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_flatten",
             "mlx_unflatten",
             "mlx_slice",
+            "mlx_slice_dynamic",
             "mlx_slice_update",
             "mlx_slice_update_dynamic",
             "mlx_slice_update_add",

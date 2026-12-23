@@ -5,4 +5,3 @@ mlx_fft_fftn	fft::fftn
 mlx_fft_ifftn	fft::ifftn
 mlx_fft_irfftn	fft::irfftn
 mlx_fft_rfftn	fft::rfftn
-mlx_slice_dynamic	slice

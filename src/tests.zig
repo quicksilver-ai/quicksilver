@@ -16313,3 +16313,53 @@ test "random keys: one sequence per thread, seeding one leaves the others alone"
     try std.testing.expectEqual(first, b[1]);
     try std.testing.expectEqual(expect_second, RandomSequence.next());
 }
+
+test "#1369 stock_slicing: normalizeDynamicSliceInputs, validateDynamicSliceSize, computeDynamicSliceUpdateShape, dynamic copy plans" {
+    const ss = qs.mlx.stock_slicing;
+    const sc = qs.mlx.stock_copy;
+
+    // 1. normalizeDynamicSliceInputs (mlx/ops.cpp:766-813)
+    const ok1 = try ss.normalizeDynamicSliceInputs(3, 1, 2, .int32, &.{ -1, 0 });
+    try std.testing.expectEqualSlices(i32, &.{ 2, 0 }, ok1.axesSlice());
+    const ok0d = try ss.normalizeDynamicSliceInputs(2, 0, 1, .uint8, &.{-2});
+    try std.testing.expectEqualSlices(i32, &.{0}, ok0d.axesSlice());
+    const ok_empty = try ss.normalizeDynamicSliceInputs(2, 1, 0, .int64, &.{});
+    try std.testing.expectEqual(@as(usize, 0), ok_empty.n_axes);
+
+    // Refusals: too many starts, >1D start, mismatched axes len, non-integer start, OOB axis, repeat axis.
+    try std.testing.expectError(qs.Error.InvalidShape, ss.normalizeDynamicSliceInputs(2, 1, 3, .int32, &.{ 0, 1, 0 }));
+    try std.testing.expectError(qs.Error.InvalidShape, ss.normalizeDynamicSliceInputs(2, 2, 1, .int32, &.{0}));
+    try std.testing.expectError(qs.Error.InvalidShape, ss.normalizeDynamicSliceInputs(2, 1, 2, .int32, &.{0}));
+    try std.testing.expectError(qs.Error.InvalidDType, ss.normalizeDynamicSliceInputs(2, 1, 1, .float32, &.{0}));
+    try std.testing.expectError(qs.Error.InvalidDType, ss.normalizeDynamicSliceInputs(2, 1, 1, .bool_, &.{0}));
+    try std.testing.expectError(qs.Error.InvalidShape, ss.normalizeDynamicSliceInputs(2, 1, 1, .int32, &.{2}));
+    try std.testing.expectError(qs.Error.InvalidShape, ss.normalizeDynamicSliceInputs(2, 1, 1, .int32, &.{-3}));
+    try std.testing.expectError(qs.Error.InvalidShape, ss.normalizeDynamicSliceInputs(2, 1, 2, .int32, &.{ 0, -2 }));
+
+    // 2. validateDynamicSliceSize (mlx/ops.cpp:862-876)
+    const sz_ok = try ss.validateDynamicSliceSize(&.{ 4, 5 }, &.{ 2, 5 });
+    try std.testing.expectEqualSlices(i32, &.{ 2, 5 }, sz_ok[0..2]);
+    try std.testing.expectError(qs.Error.InvalidShape, ss.validateDynamicSliceSize(&.{ 4, 5 }, &.{2}));
+    try std.testing.expectError(qs.Error.InvalidShape, ss.validateDynamicSliceSize(&.{ 4, 5 }, &.{ 4, 6 }));
+    try std.testing.expectError(qs.Error.InvalidShape, ss.validateDynamicSliceSize(&.{ 4, 5 }, &.{ -1, 2 }));
+
+    // 3. computeDynamicSliceUpdateShape (mlx/ops.cpp:946-959)
+    // src=(2,3,4), upd=(2,), axes=[1] -> dim_diff=2 -> [2, 3, 2] -> ax=1<2 => [2, 1, 2]
+    const upd1 = try ss.computeDynamicSliceUpdateShape(&.{ 2, 3, 4 }, &.{2}, &.{1});
+    try std.testing.expectEqualSlices(i32, &.{ 2, 1, 2 }, upd1[0..3]);
+    // src=(2,3), upd=(), axes=[0] -> dim_diff=2 -> [1, 3]
+    const upd0 = try ss.computeDynamicSliceUpdateShape(&.{ 2, 3 }, &.{}, &.{0});
+    try std.testing.expectEqualSlices(i32, &.{ 1, 3 }, upd0[0..2]);
+    // upd ndim > src ndim rejected cleanly
+    try std.testing.expectError(qs.Error.InvalidShape, ss.computeDynamicSliceUpdateShape(&.{ 2, 3 }, &.{ 1, 2, 3 }, &.{0}));
+
+    // 4. Stock dynamic copy kernel names across 1D/2D/3D/4D/large (mlx/backend/metal/copy.cpp:69-105)
+    const p1 = try sc.planCopy(.float32, .float32, &.{6}, &.{1}, &.{1}, 17, 6, .GeneralGeneral, true);
+    try std.testing.expectEqualStrings("gg1_dynamic_copyfloat32float32", p1.fnNameZ());
+    const p2 = try sc.planCopy(.bfloat16, .bfloat16, &.{ 3, 4 }, &.{ 8, 1 }, &.{ 4, 1 }, 48, 12, .GeneralGeneral, true);
+    try std.testing.expectEqualStrings("gg2_dynamic_copybfloat16bfloat16", p2.fnNameZ());
+    const p4 = try sc.planCopy(.bfloat16, .bfloat16, &.{ 2, 2, 2, 2 }, &.{ 60, 5, 20, 1 }, &.{ 8, 4, 2, 1 }, 120, 16, .GeneralGeneral, true);
+    try std.testing.expectEqualStrings("ggn2_dynamic_copybfloat16bfloat16", p4.fnNameZ());
+    const p4l = try sc.planCopy(.float16, .float16, &.{ 2, 2, 2, 2 }, &.{ 60, 5, 20, 1 }, &.{ 8, 4, 2, 1 }, @as(u64, std.math.maxInt(i32)) + 1, 16, .GeneralGeneral, true);
+    try std.testing.expectEqualStrings("ggn4large_dynamic_copyfloat16float16", p4l.fnNameZ());
+}
