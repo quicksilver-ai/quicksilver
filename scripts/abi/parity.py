@@ -152,6 +152,8 @@ FORMS = {
     'compile_clear_cache_refusal': (0, (0, 0), None),
     'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
     'save_safetensors_suffix': (1, ANY, None),
+    'save_npy': (1, ANY, (0, 1, 2)), 'save_npy_writer': (1, ANY, (0, 1, 2)), 'load_npy_reader': (1, ANY, (0, 1, 2)),
+    'safetensors_stream': (1, ANY, (0, 1, 2)), 'runtime_text': (0, (0, 0), None),
     'save_safetensors_empty_path': (1, ANY, None),
     'save_safetensors_header_key_order': (1, ANY, None),
     'save_safetensors_entry_field_order': (1, ANY, None),
@@ -214,7 +216,7 @@ FORMS = {
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
     'gather_mm': (2, (3, 3), None), 'gather_mm_ext': (2, (4, 4), tuple(range(10))),
-    'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
+    'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)), 'gated_delta_stock': (4, (4, 4), 'int'),
     'segmented_mm': (2, (2, 2), None), 'segmented_mm_ext': (2, (3, 3), tuple(range(6))),
     'block_masked_mm': (2, (2, 2), 'int'), 'block_masked_mm_ext': (2, (4, 4), tuple(range(10))),
     'qqmm': (2, (2, 2), None),
@@ -555,7 +557,7 @@ _COMPUTE_MARKERS = (
     'mlx_segmented_mm', 'mlx_qqmm', 'mlx_cumsum', 'mlx_cummax', 'mlx_arg',
     'mlx_multiply(', 'mlx_roll_axes(',
     'mlx_subtract(',
-    'LoadMapping', 'runStock', 'runArgReduce',
+    'LoadMapping', 'loadSafetensorsFrom', 'runStock', 'runArgReduce',
 )
 
 
