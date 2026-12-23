@@ -12488,3 +12488,278 @@ test "#1315: standalone installDepWithOptions wires Linux kernel and backend .so
         _ = try std.Io.Dir.cwd().statFile(io, c.wired, .{});
     }
 }
+
+test "#53: failed standalone reinstall preserves prior install and wired libraries on commit/wiring failure" {
+    const approval = @import("approval.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
+    defer alloc.free(orig_cwd_z);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_rel);
+    const proj_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ orig_cwd, root_rel });
+    defer alloc.free(proj_dir);
+    const proj_dir_z = try alloc.dupeSentinel(u8, proj_dir, 0);
+    defer alloc.free(proj_dir_z);
+
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.createDirPath(io, "kern");
+    try tmp.dir.createDirPath(io, "qpk_home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/data.txt", .data = "version-1\n" });
+
+    // 1. Mid-way failure (bad patch on reinstall) preserves v1 install intact and leaves zero .staging residue.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(proj_dir_z.ptr));
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    const cwd = std.Io.Dir.cwd();
+    const linux_triple = manifest.TargetTriple{ .backend = "cuda", .os = "linux", .arch = "x86_64" };
+    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{proj_dir});
+    defer alloc.free(qpk_home);
+
+    var m_v1 = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: staged-53
+        \\  version: 0.1.0
+        \\libs:
+        \\  demo:
+        \\    source: path
+        \\    path: ./pkg
+        \\
+    );
+    defer m_v1.deinit();
+    var e1 = try fetcher.installDepWithOptions(alloc, io, m_v1.findDepConst("demo").?, "cuda", .{
+        .target_triple = linux_triple,
+        .store_root = ".store53",
+        .defer_wiring = false,
+        .run_builds = false,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer e1.deinit(alloc);
+    {
+        const got = try cwd.readFileAlloc(io, ".store53/libs/demo/data.txt", alloc, .limited(1024));
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("version-1\n", got);
+    }
+
+    // Mutate source to v2 and attach a broken patch -> reinstall MUST fail and keep v1 bit-for-bit!
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/data.txt", .data = "version-2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.patch", .data = "--- a/data.txt\n+++ b/data.txt\n@@ -1 +1 @@\n-nonexistent-line\n+patched\n" });
+    var m_bad = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: staged-53
+        \\  version: 0.1.0
+        \\libs:
+        \\  demo:
+        \\    source: path
+        \\    path: ./pkg
+        \\    patches:
+        \\      - bad.patch
+        \\
+    );
+    defer m_bad.deinit();
+    try std.testing.expectError(
+        fetcher.FetchError.PatchFailed,
+        fetcher.installDepWithOptions(alloc, io, m_bad.findDepConst("demo").?, "cuda", .{
+            .target_triple = linux_triple,
+            .store_root = ".store53",
+            .defer_wiring = false,
+            .run_builds = false,
+            .home_env = .{ .quickpack_home = qpk_home },
+        }),
+    );
+    {
+        const got = try cwd.readFileAlloc(io, ".store53/libs/demo/data.txt", alloc, .limited(1024));
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("version-1\n", got);
+    }
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53/.staging", .{}));
+
+    // Clean v2 reinstall swaps new tree in atomically and leaves zero .staging residue.
+    var e2 = try fetcher.installDepWithOptions(alloc, io, m_v1.findDepConst("demo").?, "cuda", .{
+        .target_triple = linux_triple,
+        .store_root = ".store53",
+        .defer_wiring = false,
+        .run_builds = false,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer e2.deinit(alloc);
+    {
+        const got = try cwd.readFileAlloc(io, ".store53/libs/demo/data.txt", alloc, .limited(1024));
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("version-2\n", got);
+    }
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53/.staging", .{}));
+
+    // 2. Kernel with wired shared library:
+    //    (a) read-only `<store>/kernels` fails commit BEFORE touching `<store>/plugins/libk53.so`;
+    //    (b) read-only `<store>/plugins` fails wiring AFTER commit and rolls back `kernels/k53` to v1.
+    const elf_v1_cmd = "(printf '\\177ELF\\002\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\003\\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null && printf 'V1') > libk53.so";
+    const elf_v2_cmd = "(printf '\\177ELF\\002\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\003\\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null && printf 'V2') > libk53.so";
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    const k_yaml_v1 = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: k53
+        \\  version: 0.1.0
+        \\  kind: kernel
+        \\  license: MIT
+        \\entrypoints:
+        \\  cuda:
+        \\    library: libk53{{ext}}
+        \\    symbol: k53_init
+        \\    build: {s}
+        \\
+    , .{elf_v1_cmd});
+    defer alloc.free(k_yaml_v1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/quickpack.yaml", .data = k_yaml_v1 });
+
+    var m_k = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: staged-53-k
+        \\  version: 0.1.0
+        \\kernels:
+        \\  k53:
+        \\    source: path
+        \\    path: ./kern
+        \\
+    );
+    defer m_k.deinit();
+    const k_dep = m_k.findDepConst("k53").?;
+
+    // Approve & install v1.
+    var req1: approval.Request = .{ .name = "k53" };
+    var k_pre1 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+        .target_triple = linux_triple,
+        .store_root = ".store53k",
+        .defer_wiring = false,
+        .run_builds = false,
+        .request = &req1,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer k_pre1.deinit(alloc);
+    try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req1.digest.?, true);
+    var k_v1 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+        .target_triple = linux_triple,
+        .store_root = ".store53k",
+        .defer_wiring = false,
+        .run_builds = true,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer k_v1.deinit(alloc);
+    {
+        const wired1 = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
+        defer alloc.free(wired1);
+        try std.testing.expect(std.mem.endsWith(u8, wired1, "V1"));
+    }
+
+    // Prepare approved v2 source.
+    const k_yaml_v2 = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: k53
+        \\  version: 0.2.0
+        \\  kind: kernel
+        \\  license: MIT
+        \\entrypoints:
+        \\  cuda:
+        \\    library: libk53{{ext}}
+        \\    symbol: k53_init
+        \\    build: {s}
+        \\
+    , .{elf_v2_cmd});
+    defer alloc.free(k_yaml_v2);
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/quickpack.yaml", .data = k_yaml_v2 });
+    var req2: approval.Request = .{ .name = "k53" };
+    var k_pre2 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+        .target_triple = linux_triple,
+        .store_root = ".store53k_req",
+        .defer_wiring = true,
+        .run_builds = false,
+        .request = &req2,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer k_pre2.deinit(alloc);
+    try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req2.digest.?, true);
+
+    if (std.c.geteuid() != 0) {
+        // (a) Make `.store53k/kernels` read-only -> commit fails BEFORE wiring, so both install and plugins stay V1.
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/kernels", 0o555));
+        defer _ = std.c.chmod(".store53k/kernels", 0o755);
+        try std.testing.expectError(
+            fetcher.FetchError.IoFailed,
+            fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+                .target_triple = linux_triple,
+                .store_root = ".store53k",
+                .defer_wiring = false,
+                .run_builds = true,
+                .enforce_approval = true,
+                .home_env = .{ .quickpack_home = qpk_home },
+            }),
+        );
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/kernels", 0o755));
+        {
+            const inst = try cwd.readFileAlloc(io, ".store53k/kernels/k53/libk53.so", alloc, .limited(1024));
+            defer alloc.free(inst);
+            const wired = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
+            defer alloc.free(wired);
+            try std.testing.expect(std.mem.endsWith(u8, inst, "V1"));
+            try std.testing.expect(std.mem.endsWith(u8, wired, "V1"));
+        }
+
+        // (b) Make `.store53k/plugins` AND its existing `.so` read-only -> commit succeeds,
+        //     wiring fails (`cp -f` cannot overwrite or unlink), rollback restores kernels/k53 to V1.
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins/libk53.so", 0o444));
+        defer _ = std.c.chmod(".store53k/plugins/libk53.so", 0o644);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins", 0o555));
+        defer _ = std.c.chmod(".store53k/plugins", 0o755);
+        try std.testing.expectError(
+            fetcher.FetchError.Exited,
+            fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+                .target_triple = linux_triple,
+                .store_root = ".store53k",
+                .defer_wiring = false,
+                .run_builds = true,
+                .enforce_approval = true,
+                .home_env = .{ .quickpack_home = qpk_home },
+            }),
+        );
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins", 0o755));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins/libk53.so", 0o644));
+        {
+            const inst = try cwd.readFileAlloc(io, ".store53k/kernels/k53/libk53.so", alloc, .limited(1024));
+            defer alloc.free(inst);
+            const wired = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
+            defer alloc.free(wired);
+            try std.testing.expect(std.mem.endsWith(u8, inst, "V1"));
+            try std.testing.expect(std.mem.endsWith(u8, wired, "V1"));
+        }
+    }
+
+    // (c) Clean v2 reinstall updates both install and wired plugin to V2 with zero .staging residue.
+    var k_v2 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+        .target_triple = linux_triple,
+        .store_root = ".store53k",
+        .defer_wiring = false,
+        .run_builds = true,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer k_v2.deinit(alloc);
+    {
+        const inst = try cwd.readFileAlloc(io, ".store53k/kernels/k53/libk53.so", alloc, .limited(1024));
+        defer alloc.free(inst);
+        const wired = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
+        defer alloc.free(wired);
+        try std.testing.expect(std.mem.endsWith(u8, inst, "V2"));
+        try std.testing.expect(std.mem.endsWith(u8, wired, "V2"));
+    }
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53k/.staging", .{}));
+}
