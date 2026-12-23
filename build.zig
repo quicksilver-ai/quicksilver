@@ -455,6 +455,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_gemv_f16.metal",
         "packages/groups/ops/kernels/qs_mlx_dot.metal",
         "packages/groups/ops/kernels/qs_mlx_rope.metal",
+        "packages/groups/ops/kernels/qs_mlx_sdpa_vector_bf16.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_attention_nax_bf16.metal",
         "packages/groups/ops/kernels/qs_mlx_dequantize.metal",
         "packages/groups/ops/kernels/qs_mlx_fp_dequantize.metal",
@@ -481,6 +482,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/elem/kernels/qs_mlx_binary_float.metal",
         "packages/groups/elem/kernels/qs_mlx_binary_int.metal",
         "packages/groups/elem/kernels/qs_mlx_binary_cmp.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_sum_prod.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_minmax.metal",
+        "packages/groups/elem/kernels/qs_mlx_reduce_bool.metal",
     }) |wrapper| {
         flatten_elem_mlx.addFileArg(b.path(wrapper));
     }
@@ -498,6 +502,13 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     _ = flatten_elem_stock.addDepFileOutputArg("quickgroup_elem_stock.d");
     for ([_][]const u8{
         "packages/groups/elem/kernels/qs_mlx_unary.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_same.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_bf16.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_float.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i8.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i16.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i32.metal",
+        "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i64.metal",
         "packages/groups/elem/kernels/qs_mlx_sort.metal",
     }) |wrapper| {
         flatten_elem_stock.addFileArg(b.path(wrapper));
@@ -508,7 +519,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
     });
-
     const math_mode_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/backend/math_mode.zig"),
         .target = opts.target,

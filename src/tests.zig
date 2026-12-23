@@ -8935,7 +8935,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_conv1d_f32").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_tile_general_u8").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
 
     // Getter mode enforcement (#922 PR 1a / #1210 / #919 / #520 MM-2a): ops SDPA forwards its
@@ -8966,7 +8966,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_copy_into_slice_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_tile_general_u8")).math_mode,
     );
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
@@ -9132,10 +9132,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "mlx.getElemPso (precise unit)",
         .bundles = .{
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .native),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .mlx_abi),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .native),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .mlx_abi),
         },
         .native_fast = .precise,
         .native_mlx = .precise,
@@ -9211,6 +9211,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             count += 1;
             return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
+        fn kernCompileFc(raw: *anyopaque, lang: qs.KernelLanguage, src: []const u8, fn_name_z: [:0]const u8, mode: qs.MathMode, _: *const qs.backend.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return kernCompile(raw, lang, src, fn_name_z, mode);
+        }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
         }
@@ -9266,7 +9269,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
-            .kernelCompileFc = null,
+            .kernelCompileFc = kernCompileFc,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -9321,6 +9324,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
     const x = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const ids_i32 = try arena.allocTensor(&.{4}, .int32);
     const w = try arena.allocTensor(&.{64}, .bfloat16);
     const y = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
     const y_f32 = try arena.allocTensor(&.{ 4, 64 }, .float32);
@@ -9359,7 +9363,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
 
     // Site 1: ops.getGroupOpsCopyPso
     try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
-    try qs.ops.mlx_abi.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
+    try qs.ops.mlx_abi.embedTake(ctx.dev, &ctx.pipelines, &enc, x, ids_i32, y);
     // Site 2: ops.getGroupOpsLayoutPso
     try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
     try qs.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
@@ -9414,7 +9418,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
     _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_isfinite_bf16");
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u8");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_tile_general_u8");
     enc.end();
 
     const expected_modes = [_]qs.MathMode{
@@ -9449,6 +9453,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     for (expected_modes, 0..) |want, i| {
         try std.testing.expectEqual(want, Rec.entries[i].mode);
     }
+    // Site 6 isolation (#1345): native ops.sdpa keeps qs_dense_sdpa_mlx_bf16; mlx_abi.sdpa compiles vendored sdpa_vector.
+    try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", Rec.entries[10].name);
+    try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_64_64", Rec.entries[11].name);
 }
 
 test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor, and shouldFlush" {
@@ -14106,6 +14113,216 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
     }
 }
 
+test "stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mapping contract" {
+    const sr = qs.mlx.stock_reduce;
+
+    // Helper to build a contiguous ArrayMeta
+    const makeContig = struct {
+        fn f(shape_in: []const i32, dt: qs.DType) sr.ArrayMeta {
+            var shape: [sr.MAX_DIMS]i32 = @splat(0);
+            var strides: [sr.MAX_DIMS]i64 = @splat(0);
+            var size: u64 = 1;
+            var stride: i64 = 1;
+            var i: usize = shape_in.len;
+            while (i > 0) {
+                i -= 1;
+                shape[i] = shape_in[i];
+                strides[i] = stride;
+                size *= @intCast(shape_in[i]);
+                stride *= shape_in[i];
+            }
+            const elem_bytes: u64 = dt.byteSize();
+            return .{
+                .ndim = shape_in.len,
+                .shape = shape,
+                .strides = strides,
+                .size = size,
+                .data_size = size,
+                .nbytes = size * elem_bytes,
+                .dtype = dt,
+                .contiguous = true,
+                .row_contiguous = true,
+            };
+        }
+    }.f;
+
+    // 1. get_kernel_reduce_ndim branches (mlx/backend/metal/reduce.cpp:212-220)
+    try std.testing.expectEqual(@as(u32, 1), sr.get_kernel_reduce_ndim(0));
+    try std.testing.expectEqual(@as(u32, 1), sr.get_kernel_reduce_ndim(1));
+    try std.testing.expectEqual(@as(u32, 2), sr.get_kernel_reduce_ndim(2));
+    try std.testing.expectEqual(@as(u32, 5), sr.get_kernel_reduce_ndim(3));
+    try std.testing.expectEqual(@as(u32, 5), sr.get_kernel_reduce_ndim(6));
+
+    // 2. threadgroup_size_from_row_size branches (mlx/backend/metal/reduce.cpp:222-238)
+    try std.testing.expectEqual(@as(u32, 32), sr.threadgroup_size_from_row_size(65));
+    try std.testing.expectEqual(@as(u32, 32), sr.threadgroup_size_from_row_size(512));
+    try std.testing.expectEqual(@as(u32, 128), sr.threadgroup_size_from_row_size(513));
+    try std.testing.expectEqual(@as(u32, 128), sr.threadgroup_size_from_row_size(1024));
+    try std.testing.expectEqual(@as(u32, 288), sr.threadgroup_size_from_row_size(1025));
+    try std.testing.expectEqual(@as(u32, 1024), sr.threadgroup_size_from_row_size(4096));
+    try std.testing.expectEqual(@as(u32, 1024), sr.threadgroup_size_from_row_size(100000));
+
+    // 3. remap_reduce_types + effectiveOp + outputDType branches (mlx/backend/metal/reduce.cpp:248-302, 980-999)
+    try std.testing.expectEqual(sr.ReduceOp.and_, sr.ReduceOp.min.effectiveOp(.bool_));
+    try std.testing.expectEqual(sr.ReduceOp.or_, sr.ReduceOp.max.effectiveOp(.bool_));
+    try std.testing.expectEqual(sr.ReduceOp.min, sr.ReduceOp.min.effectiveOp(.float16));
+    try std.testing.expectEqual(qs.DType.int32, sr.ReduceOp.sum.outputDType(.bool_));
+    try std.testing.expectEqual(qs.DType.int32, sr.ReduceOp.prod.outputDType(.int8));
+    try std.testing.expectEqual(qs.DType.uint32, sr.ReduceOp.prod.outputDType(.uint16));
+    try std.testing.expectEqual(qs.DType.int64, sr.ReduceOp.sum.outputDType(.int64));
+    try std.testing.expectEqual(qs.DType.uint64, sr.ReduceOp.prod.outputDType(.uint64));
+    try std.testing.expectEqual(qs.DType.float16, sr.ReduceOp.sum.outputDType(.float16));
+
+    const rm_bool_sum = sr.remap_reduce_types(.bool_, .sum);
+    try std.testing.expectEqual(qs.DType.int8, rm_bool_sum.in_type);
+    try std.testing.expectEqual(qs.DType.int32, rm_bool_sum.out_type);
+    const rm_u16_and = sr.remap_reduce_types(.uint16, .and_);
+    try std.testing.expectEqual(qs.DType.int16, rm_u16_and.in_type);
+    try std.testing.expectEqual(qs.DType.bool_, rm_u16_and.out_type);
+    const rm_u64_or = sr.remap_reduce_types(.uint64, .or_);
+    try std.testing.expectEqual(qs.DType.int64, rm_u64_or.in_type);
+    try std.testing.expectEqual(qs.DType.bool_, rm_u64_or.out_type);
+    const rm_f16_max = sr.remap_reduce_types(.float16, .max);
+    try std.testing.expectEqual(qs.DType.float16, rm_f16_max.in_type);
+    try std.testing.expectEqual(qs.DType.float16, rm_f16_max.out_type);
+
+    // 4. get_reduction_plan all 6 ReductionPlanType branches (mlx/backend/common/reduce.cpp:29-154)
+    {
+        // ContiguousAllReduce
+        const m_all = makeContig(&.{ 4, 8 }, .float32);
+        const p_all = sr.get_reduction_plan(m_all, &.{ 0, 1 });
+        try std.testing.expectEqual(sr.ReductionPlanType.ContiguousAllReduce, p_all.plan_type);
+
+        // ContiguousReduce (row-contiguous, last reduced stride == 1)
+        const m_row = makeContig(&.{ 4, 137 }, .bfloat16);
+        const p_row = sr.get_reduction_plan(m_row, &.{1});
+        try std.testing.expectEqual(sr.ReductionPlanType.ContiguousReduce, p_row.plan_type);
+        try std.testing.expectEqual(@as(usize, 1), p_row.dims.len);
+        try std.testing.expectEqual(@as(i32, 137), p_row.dims.shape[0]);
+
+        // ContiguousStridedReduce (row-contiguous, last reduced stride > 1)
+        const m_col = makeContig(&.{ 2, 300, 5 }, .float16);
+        const p_col = sr.get_reduction_plan(m_col, &.{1});
+        try std.testing.expectEqual(sr.ReductionPlanType.ContiguousStridedReduce, p_col.plan_type);
+        try std.testing.expectEqual(@as(i64, 5), p_col.dims.strides[0]);
+
+        // GeneralContiguousReduce (non-row-contiguous view where reduced axis has stride 1)
+        var m_gc = makeContig(&.{ 3, 7, 70 }, .bfloat16);
+        m_gc.shape[1] = 70;
+        m_gc.shape[2] = 7;
+        m_gc.strides[1] = 1;
+        m_gc.strides[2] = 70;
+        m_gc.row_contiguous = false;
+        const p_gc = sr.get_reduction_plan(m_gc, &.{1});
+        try std.testing.expectEqual(sr.ReductionPlanType.GeneralContiguousReduce, p_gc.plan_type);
+
+        // GeneralStridedReduce (transposed [7, 5, 9] with strides [9, 63, 1], reduce axis 0 -> stride 9 > 1, tail contig)
+        var m_gs = makeContig(&.{ 5, 7, 9 }, .float16);
+        m_gs.shape[0] = 7;
+        m_gs.shape[1] = 5;
+        m_gs.strides[0] = 9;
+        m_gs.strides[1] = 63;
+        m_gs.row_contiguous = false;
+        const p_gs = sr.get_reduction_plan(m_gs, &.{0});
+        try std.testing.expectEqual(sr.ReductionPlanType.GeneralStridedReduce, p_gs.plan_type);
+
+        // GeneralReduce (non-contiguous strided slice with non-unit inner stride -> forces copy)
+        var m_gr = makeContig(&.{ 8, 6 }, .float32);
+        m_gr.strides[0] = 2;
+        m_gr.strides[1] = 24;
+        m_gr.contiguous = false;
+        m_gr.row_contiguous = false;
+        const p_gr = sr.get_reduction_plan(m_gr, &.{0});
+        try std.testing.expectEqual(sr.ReductionPlanType.GeneralReduce, p_gr.plan_type);
+    }
+
+    // 5. decideReduce all 10 ReduceStrategy branches + exact Stock MLX kernel names (formatKernelName)
+    var name_buf: [96]u8 = undefined;
+    {
+        // init_only (empty input)
+        const m_empty = makeContig(&.{ 2, 0, 3 }, .float16);
+        const d_init = sr.decideReduce(.prod, m_empty, 6, &.{1}, .{ .plan_type = .ContiguousStridedReduce });
+        try std.testing.expectEqual(sr.ReduceStrategy.init_only, d_init.strategy);
+        try std.testing.expectEqualStrings("init_reduce_prodfloat16", sr.formatKernelName(&name_buf, d_init.strategy, d_init.op, d_init.out_type, d_init.large, d_init.kernel_ndim));
+
+        // all_1pass (<= 4096)
+        const m_a1 = makeContig(&.{4096}, .bfloat16);
+        const d_a1 = sr.decideReduce(.sum, m_a1, 1, &.{0}, sr.get_reduction_plan(m_a1, &.{0}));
+        try std.testing.expectEqual(sr.ReduceStrategy.all_1pass, d_a1.strategy);
+        try std.testing.expectEqualStrings("all_reduce_sumbfloat16", sr.formatKernelName(&name_buf, d_a1.strategy, d_a1.op, d_a1.in_type, d_a1.large, d_a1.kernel_ndim));
+
+        // all_2pass <= 64 MiB (128 blocks, tg2=32) and > 64 MiB (4096 blocks, tg2=1024)
+        const m_a2s = makeContig(&.{5000}, .float32);
+        const d_a2s = sr.decideReduce(.prod, m_a2s, 1, &.{0}, sr.get_reduction_plan(m_a2s, &.{0}));
+        try std.testing.expectEqual(sr.ReduceStrategy.all_2pass, d_a2s.strategy);
+        try std.testing.expectEqual(@as(u64, 128), d_a2s.outer_blocks);
+        try std.testing.expectEqual(@as(u32, 32), d_a2s.all_2pass_tg2);
+
+        const m_a2b = makeContig(&.{ (1 << 24) + 1 }, .float32);
+        const d_a2b = sr.decideReduce(.sum, m_a2b, 1, &.{0}, sr.get_reduction_plan(m_a2b, &.{0}));
+        try std.testing.expectEqual(sr.ReduceStrategy.all_2pass, d_a2b.strategy);
+        try std.testing.expectEqual(@as(u64, 4096), d_a2b.outer_blocks);
+        try std.testing.expectEqual(@as(u32, 1024), d_a2b.all_2pass_tg2);
+
+        // row_small (row_size <= 64)
+        const m_rs = makeContig(&.{ 3, 64 }, .float16);
+        const d_rs = sr.decideReduce(.sum, m_rs, 3, &.{1}, sr.get_reduction_plan(m_rs, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.row_small, d_rs.strategy);
+        try std.testing.expectEqualStrings("row_reduce_small_1_reduce_sumfloat16", sr.formatKernelName(&name_buf, d_rs.strategy, d_rs.op, d_rs.in_type, d_rs.large, d_rs.kernel_ndim));
+
+        // row_simple (ContiguousReduce, red.len==0, rows >= 32, row_size > 64)
+        const m_rsim = makeContig(&.{ 32, 137 }, .bfloat16);
+        const d_rsim = sr.decideReduce(.max, m_rsim, 32, &.{1}, sr.get_reduction_plan(m_rsim, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.row_simple, d_rsim.strategy);
+        try std.testing.expectEqualStrings("row_reduce_simple_maxbfloat16", sr.formatKernelName(&name_buf, d_rsim.strategy, d_rsim.op, d_rsim.in_type, d_rsim.large, d_rsim.kernel_ndim));
+
+        // row_looped (rows < 32 or non-row reductions)
+        const m_rloop = makeContig(&.{ 12, 137 }, .float32);
+        const d_rloop = sr.decideReduce(.sum, m_rloop, 12, &.{1}, sr.get_reduction_plan(m_rloop, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.row_looped, d_rloop.strategy);
+        try std.testing.expectEqualStrings("row_reduce_looped_1_reduce_sumfloat32", sr.formatKernelName(&name_buf, d_rloop.strategy, d_rloop.op, d_rloop.in_type, d_rloop.large, d_rloop.kernel_ndim));
+
+        // col_small (total < 32)
+        const m_cs = makeContig(&.{ 2, 13, 5 }, .bfloat16);
+        const d_cs = sr.decideReduce(.min, m_cs, 10, &.{1}, sr.get_reduction_plan(m_cs, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.col_small, d_cs.strategy);
+        try std.testing.expectEqualStrings("col_reduce_small_1_reduce_minbfloat16", sr.formatKernelName(&name_buf, d_cs.strategy, d_cs.op, d_cs.in_type, d_cs.large, d_cs.kernel_ndim));
+
+        // col_longcolumn (reduction_stride < 32 && total >= 1024; 32 vs 128 blocks at 32768)
+        const m_cl1 = makeContig(&.{ 2, 1024, 5 }, .float16);
+        const d_cl1 = sr.decideReduce(.sum, m_cl1, 10, &.{1}, sr.get_reduction_plan(m_cl1, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.col_longcolumn, d_cl1.strategy);
+        try std.testing.expectEqual(@as(u64, 32), d_cl1.outer_blocks);
+        try std.testing.expectEqualStrings("col_reduce_longcolumn_1_reduce_sumfloat16", sr.formatKernelName(&name_buf, d_cl1.strategy, d_cl1.op, d_cl1.in_type, d_cl1.large, d_cl1.kernel_ndim));
+
+        const m_cl2 = makeContig(&.{ 1, 32768, 2 }, .float16);
+        const d_cl2 = sr.decideReduce(.sum, m_cl2, 2, &.{1}, sr.get_reduction_plan(m_cl2, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.col_longcolumn, d_cl2.strategy);
+        try std.testing.expectEqual(@as(u64, 128), d_cl2.outer_blocks);
+
+        // col_2pass (total > 256 && out_size / 32 < 1024)
+        const m_c2p = makeContig(&.{ 2, 300, 37 }, .float32);
+        const d_c2p = sr.decideReduce(.sum, m_c2p, 74, &.{1}, sr.get_reduction_plan(m_c2p, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.col_2pass, d_c2p.strategy);
+        try std.testing.expectEqual(@as(u64, 32), d_c2p.outer_blocks);
+        try std.testing.expectEqualStrings("col_reduce_2pass_1_32_32_reduce_sumfloat32", sr.formatKernelName(&name_buf, d_c2p.strategy, d_c2p.op, d_c2p.in_type, d_c2p.large, d_c2p.kernel_ndim));
+
+        // col_looped (32 <= total <= 256 or large out_size)
+        const m_cloop = makeContig(&.{ 2, 137, 5 }, .bool_);
+        const d_cloop = sr.decideReduce(.and_, m_cloop, 10, &.{1}, sr.get_reduction_plan(m_cloop, &.{1}));
+        try std.testing.expectEqual(sr.ReduceStrategy.col_looped, d_cloop.strategy);
+        try std.testing.expectEqualStrings("col_reduce_looped_1_32_32_reduce_andbool_", sr.formatKernelName(&name_buf, d_cloop.strategy, d_cloop.op, d_cloop.in_type, d_cloop.large, d_cloop.kernel_ndim));
+    }
+
+    // 6. Stage 2 unit mapping
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_sum_prod, sr.mapStockReduceUnit(.sum));
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_sum_prod, sr.mapStockReduceUnit(.prod));
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_minmax, sr.mapStockReduceUnit(.min));
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_minmax, sr.mapStockReduceUnit(.max));
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_bool, sr.mapStockReduceUnit(.and_));
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_reduce_bool, sr.mapStockReduceUnit(.or_));
+}
+
 test "stock_binary (#1362): routing contract matches Stock MLX v0.33.0" {
     const sb = qs.mlx.stock_binary;
 
@@ -14381,6 +14598,62 @@ test "stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/conti
     const p_nc = try ss.planSort(.float16, &.{ 2, 32, 3 }, &.{ 96, 3, 1 }, &.{ 96, 3, 1 }, true, 1, true);
     try std.testing.expect(!p_nc.contiguous);
     try std.testing.expectEqualStrings("ncarg_block_sort_float16_uint32_bn32_tn4", p_nc.fnNameZ());
+}
+
+test "stock_copy.planCopy and mapStockCopyUnit match Stock MLX 0.33.0 copy.cpp routing (#1369)" {
+    const sc = qs.mlx.stock_copy;
+    try std.testing.expectEqual(@as(u32, 1), sc.get_work_per_thread(.bfloat16, 1024));
+    try std.testing.expectEqual(@as(u32, 4), sc.get_work_per_thread(.bfloat16, 65536));
+    try std.testing.expectEqual(@as(u32, 8), sc.get_work_per_thread(.uint8, 65536));
+    try std.testing.expectEqual(@as(u32, 2), sc.get_work_per_thread(.float32, 65536));
+    try std.testing.expectEqual(@as(u32, 1), sc.get_work_per_thread(.int64, 100000));
+
+    // Vector copy & cast (small vs >=65536 wpt, 8-byte dst always base v_copy)
+    const p_v_small = try sc.planCopy(.float32, .bfloat16, &.{ 4, 64 }, &.{ 64, 1 }, &.{ 64, 1 }, 256, 256, .Vector, false);
+    try std.testing.expectEqualStrings("v_copyfloat32bfloat16", p_v_small.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_bf16, p_v_small.unit);
+
+    const p_v_wpt = try sc.planCopy(.float32, .float16, &.{ 256, 512 }, &.{ 512, 1 }, &.{ 512, 1 }, 131072, 131072, .Vector, false);
+    try std.testing.expectEqualStrings("vn_copyfloat32float16", p_v_wpt.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 4), p_v_wpt.wpt);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_float, p_v_wpt.unit);
+
+    const p_v_i64 = try sc.planCopy(.int32, .int64, &.{100000}, &.{1}, &.{1}, 100000, 100000, .Vector, false);
+    try std.testing.expectEqualStrings("v_copyint32int64", p_v_i64.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_i64, p_v_i64.unit);
+
+    // Scalar fill (small vs >=65536 wpt)
+    const p_s_small = try sc.planCopy(.bfloat16, .bfloat16, &.{ 2, 16 }, &.{}, &.{}, 1, 32, .Scalar, false);
+    try std.testing.expectEqualStrings("s_copybfloat16bfloat16", p_s_small.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_same, p_s_small.unit);
+
+    const p_s_wpt = try sc.planCopy(.bfloat16, .bfloat16, &.{ 1024, 128 }, &.{}, &.{}, 1, 131072, .Scalar, false);
+    try std.testing.expectEqualStrings("sn_copybfloat16bfloat16", p_s_wpt.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 4), p_s_wpt.wpt);
+
+    // General transpose collapses to 2D g2_copy; 4D strided GeneralGeneral uses ggn2_copy
+    const p_g2 = try sc.planCopy(.float16, .float16, &.{ 3, 5 }, &.{ 1, 3 }, &.{ 5, 1 }, 15, 15, .General, false);
+    try std.testing.expectEqualStrings("g2_copyfloat16float16", p_g2.fnNameZ());
+
+    const p_gg4 = try sc.planCopy(
+        .bfloat16,
+        .bfloat16,
+        &.{ 2, 3, 4, 5 },
+        &.{ 200, 50, 10, 2 },
+        &.{ 300, 70, 14, 3 },
+        120,
+        1000,
+        .GeneralGeneral,
+        false,
+    );
+    try std.testing.expectEqualStrings("ggn2_copybfloat16bfloat16", p_gg4.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 2), p_gg4.wpt);
+
+    // Cross-dtype GeneralGeneral must fail closed
+    try std.testing.expectError(
+        qs.Error.InvalidDType,
+        sc.planCopy(.float16, .float32, &.{4}, &.{1}, &.{1}, 4, 4, .GeneralGeneral, false),
+    );
 }
 
 test "chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)" {
