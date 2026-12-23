@@ -4035,7 +4035,7 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
             all_b[idx] = b_val_u16;
         }
         const ta_bf = try case.input("all_a_bf", .bfloat16, &.{d.ALL}, .{
-            .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .a, .bcast_bf16),
+            .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .a, .metal_v8),
             .set = .{ .literal_u16 = all_a },
         });
         const tb_bf_full = try case.input("all_b_bf", .bfloat16, &.{d.ALL}, .{
