@@ -1,6 +1,6 @@
 # Quicksilver Metal execution design
 
-**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Inference state section and the KLD gloss against aab72e36 on 2026-12-22, and the replay batch conditions against 562671dd.
+**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Inference state section and the KLD gloss against aab72e36 on 2026-12-22, and the replay batch conditions against 562671dd. We checked the KV graph refusal against 58cbf3a0 on 2026-12-23.
 
 This proposal refines the [decode flow](DESIGN.md#4-decode-flow) of the first design (commit 2bf2b0f2) for Apple Silicon. It would keep direct Zig encoding, the existing replay path and the existing MLX boundary. It would put lifetime and validation decisions in one submission layer, shared by eager execution and replay. No submission layer exists today. Each section below states the proposal and then names the nearest code that exists today.
 
@@ -55,7 +55,7 @@ Before it encodes a dispatch, the submission layer would validate each patch ID,
 
 For ordering, the submission layer would run concurrent waves only after it proves independence across backing ranges, including scratch after compaction. Barriers would separate conflicting reads and writes. Across queues, each producer would use its own monotonic shared event. For a dependency that can fail, the submission layer would submit the consumer only after the producer succeeds, so a failed signal cannot block a queue.
 
-**Code today:** callers capture once per `(B, Q, seq_bucket)`: the batch size, the tokens per request and a sequence-length bucket (header of [replay.zig](../src/replay.zig)). `ReplayGraph` has no key, schema or generation field. `bakeReplayBatch` builds a baked table. `replayWithMode` uses that table in one backend call (`VTable.encReplayBatch`) when these conditions hold:
+**Code today:** callers capture once per `(B, Q, seq_bucket)`: the batch size, the tokens per request and a sequence-length bucket (header of [replay.zig](../src/replay.zig)). `ReplayGraph` has no key, schema or generation field. `replay` and `replayWithMode` refuse a graph that holds a KV kernel (`ReplayGraph.isKvGraph`) with `UnsupportedOperation`; the [KV ownership spec](specs/kv-ownership.md) plans a separate replay path for those graphs. `bakeReplayBatch` builds a baked table. `replayWithMode` uses that table in one backend call (`VTable.encReplayBatch`) when these conditions hold:
 
 - the table is valid, the commands and bindings did not change since the bake, and the table was baked for the same backend vtable;
 - the encoder is live, not recording, and its backend fills the `encReplayBatch` slot;

@@ -416,6 +416,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/gather/kernels/qs_mlx_fp_gather_nax.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_qmm_nax.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_qmm.metal",
+        "packages/groups/gather/kernels/qs_mlx_quantized_qmv_bf16.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f32.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_qmv_f32.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_qmm_f32_nax.metal",

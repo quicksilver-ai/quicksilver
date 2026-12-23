@@ -10054,34 +10054,6 @@ pub const mlx_abi = struct {
     ) Error!void {
         return matmulWithCaller(dev, cache, enc, a, b, out, transpose_b, order, .mlx_abi);
     }
-    pub fn q4G64GemmWithScratch(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        x: Tensor,
-        w_q: Tensor,
-        scales: Tensor,
-        biases: Tensor,
-        y: Tensor,
-        scratch_opt: ?Tensor,
-        order: MathOrder,
-    ) Error!void {
-        return q4G64GemmWithScratchWithCaller(dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, order, .mlx_abi);
-    }
-    pub fn q2G64GemmWithScratch(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        x: Tensor,
-        w_q: Tensor,
-        scales: Tensor,
-        biases: Tensor,
-        y: Tensor,
-        scratch_opt: ?Tensor,
-        order: MathOrder,
-    ) Error!void {
-        return q2G64GemmWithScratchWithCaller(dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, order, .mlx_abi);
-    }
     pub fn concatAxis(
         dev: Device,
         cache: *PipelineCache,
