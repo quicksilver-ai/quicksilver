@@ -2538,19 +2538,15 @@ inline void qs_softmax_small_impl(
     const size_t step = size_t(p.inner);
     const uint R = p.reduce_len;
 
-    float m = -INFINITY;
+    float m = -metal::numeric_limits<float>::max();
     for (uint r = 0; r < R; ++r) {
-        m = metal::max(m, float(src[base + size_t(r) * step]));
-    }
-    if (!metal::isfinite(m)) {
-        for (uint r = 0; r < R; ++r) dst[base + size_t(r) * step] = OutT(0.0f);
-        return;
+        m = qs_fmax_mlx_ge(m, float(src[base + size_t(r) * step]));
     }
     float s = 0.0f;
     for (uint r = 0; r < R; ++r) {
         s += metal::exp(float(src[base + size_t(r) * step]) - m);
     }
-    const float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    const float inv_s = 1.0f / s;
     for (uint r = 0; r < R; ++r) {
         const float w = metal::exp(float(src[base + size_t(r) * step]) - m) * inv_s;
         dst[base + size_t(r) * step] = OutT(w);
@@ -2575,24 +2571,20 @@ inline void qs_softmax_tree_impl(
     const size_t step = size_t(p.inner);
     const uint R = p.reduce_len;
 
-    float acc_m = -INFINITY;
+    float acc_m = -metal::numeric_limits<float>::max();
     for (uint r = tid; r < R; r += 256u) {
-        acc_m = metal::max(acc_m, float(src[base + size_t(r) * step]));
+        acc_m = qs_fmax_mlx_ge(acc_m, float(src[base + size_t(r) * step]));
     }
-    const float sg_m = simd_max(acc_m);
+    const float sg_m = qs_simd32_max_mlx_f32(acc_m);
     if (lane == 0u) sg_buf[sgi] = sg_m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         float m = sg_buf[0];
-        for (uint s = 1u; s < 8u; ++s) m = metal::max(m, sg_buf[s]);
+        for (uint s = 1u; s < 8u; ++s) m = qs_fmax_mlx_ge(m, sg_buf[s]);
         sg_buf[0] = m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float m_tot = sg_buf[0];
-    if (!metal::isfinite(m_tot)) {
-        for (uint r = tid; r < R; r += 256u) dst[base + size_t(r) * step] = OutT(0.0f);
-        return;
-    }
 
     float acc_s = 0.0f;
     for (uint r = tid; r < R; r += 256u) {
@@ -2604,7 +2596,7 @@ inline void qs_softmax_tree_impl(
     if (tid == 0u) {
         float tot = 0.0f;
         for (uint s = 0; s < 8u; ++s) tot += sg_buf[s];
-        sg_buf[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+        sg_buf[0] = 1.0f / tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_s = sg_buf[0];

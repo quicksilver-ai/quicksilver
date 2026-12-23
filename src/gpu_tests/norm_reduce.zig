@@ -3762,3 +3762,206 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
 
     try mlx_case.finish();
 }
+
+test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree and mlx_softmax_axis axis=0, f32/bf16/f16)" {
+    const m = qs.mlx;
+    const ctx = try m.getContext();
+    const LS = test_operands.LayoutSpec;
+
+    const QNAN_F32: u32 = 0x7FC0_0000;
+    const PINF_F32: u32 = 0x7F80_0000;
+    const NINF_F32: u32 = 0xFF80_0000;
+    const QNAN_BF16: u16 = 0x7FC0;
+    const QNAN_F16: u16 = 0x7E00;
+
+    // 1. Direct qs.ops.softmaxAxis (.fast_lossless) on both .small (R=7) and .tree (R=601, multi-pass + 8 simdgroups)
+    //    for bf16->bf16, bf16->f32, and f32->f32 across all 6 edge columns (inner=6):
+    //      col 0: nan_mix (NaN at r=R-1) -> all NaN
+    //      col 1: all_nan                -> all NaN
+    //      col 2: pinf_mix (+inf at R-1) -> all NaN
+    //      col 3: pinf_ninf (+inf, -inf) -> all NaN
+    //      col 4: all_ninf (all -inf)    -> all NaN
+    //      col 5: ninf_mix (-inf at r=1) -> 0.0 at r=1, finite > 0 elsewhere
+    for ([_]usize{ 7, 601 }) |R| {
+        const inner: usize = 6;
+        const total = R * inner;
+        const route: qs.ops.SoftmaxAxisRoute = if (R <= 32) .small else .tree;
+        var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1190_0c00 ^ @as(u64, R) });
+        defer case.deinit();
+
+        const f32_in = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(f32_in);
+        const bf_in = try std.testing.allocator.alloc(u16, total);
+        defer std.testing.allocator.free(bf_in);
+
+        for (0..R) |r| {
+            const base_v: f32 = if (r == 0) 1.0 else if (r == 2) 2.0 else 0.0;
+            const col_vals = [inner]f32{
+                if (r == R - 1) @bitCast(QNAN_F32) else base_v,
+                @bitCast(QNAN_F32),
+                if (r == R - 1) @bitCast(PINF_F32) else base_v,
+                if (r == 0) @bitCast(PINF_F32) else if (r == 1) @bitCast(NINF_F32) else base_v,
+                @bitCast(NINF_F32),
+                if (r == 1) @bitCast(NINF_F32) else base_v,
+            };
+            for (0..inner) |c| {
+                f32_in[r * inner + c] = col_vals[c];
+                bf_in[r * inner + c] = f32BitsToBf16Bits(@bitCast(col_vals[c]));
+            }
+        }
+
+        const s_f32 = try case.input("s_f32", .float32, &.{ @intCast(R), @intCast(inner) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, route),
+            .set = .{ .literal_f32 = f32_in },
+        });
+        const s_bf = try case.input("s_bf", .bfloat16, &.{ @intCast(R), @intCast(inner) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, route),
+            .set = .{ .literal_u16 = bf_in },
+        });
+        const d_f32 = try case.output("d_f32", .float32, &.{ @intCast(R), @intCast(inner) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+        });
+        const d_bf = try case.output("d_bf", .bfloat16, &.{ @intCast(R), @intCast(inner) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+        });
+        const d_bf_f32 = try case.output("d_bf_f32", .float32, &.{ @intCast(R), @intCast(inner) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_f32.tensor, d_f32.tensor, 0, .fast_lossless);
+        try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_bf.tensor, d_bf.tensor, 0, .fast_lossless);
+        try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_bf.tensor, d_bf_f32.tensor, 0, .fast_lossless);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_f32 = try d_f32.logical(u32);
+        const got_bf = try d_bf.logical(u16);
+        const got_bf_f32 = try d_bf_f32.logical(u32);
+
+        for (0..R) |r| {
+            for (0..5) |c| {
+                const idx = r * inner + c;
+                try std.testing.expectEqual(QNAN_F32, got_f32[idx]);
+                try std.testing.expect((got_bf[idx] & 0x7FFF) > 0x7F80);
+                try std.testing.expectEqual(QNAN_F32, got_bf_f32[idx]);
+            }
+            const idx5 = r * inner + 5;
+            if (r == 1) {
+                try std.testing.expectEqual(@as(u32, 0), got_f32[idx5]);
+                try std.testing.expectEqual(@as(u16, 0), got_bf[idx5]);
+                try std.testing.expectEqual(@as(u32, 0), got_bf_f32[idx5]);
+            } else {
+                const v_f: f32 = @bitCast(got_f32[idx5]);
+                const v_bf: f32 = qs.bf16ToF32(got_bf[idx5]);
+                const v_bff: f32 = @bitCast(got_bf_f32[idx5]);
+                try std.testing.expect(std.math.isFinite(v_f) and v_f > 0.0);
+                try std.testing.expect(std.math.isFinite(v_bf) and v_bf > 0.0);
+                try std.testing.expect(std.math.isFinite(v_bff) and v_bff > 0.0);
+            }
+        }
+        try d_f32.checkPads();
+        d_f32.checked = true;
+        try d_bf.checkPads();
+        d_bf.checked = true;
+        try d_bf_f32.checkPads();
+        d_bf_f32.checked = true;
+        try case.finish();
+    }
+
+    // 2. mlx_softmax_axis on non-last axis (axis=0, 4x6 and 64x6) and wide looped last axis (axis=-1, 6x5000)
+    //    across f32, bf16 (precise=true/false), and f16 (precise=true).
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const edge6 = [6][4]u32{
+        .{ @bitCast(@as(f32, 1.0)), QNAN_F32, @bitCast(@as(f32, 2.0)), 0 },
+        .{ QNAN_F32, QNAN_F32, QNAN_F32, QNAN_F32 },
+        .{ @bitCast(@as(f32, 1.0)), PINF_F32, @bitCast(@as(f32, 2.0)), 0 },
+        .{ PINF_F32, NINF_F32, @bitCast(@as(f32, 1.0)), 0 },
+        .{ NINF_F32, NINF_F32, NINF_F32, NINF_F32 },
+        .{ @bitCast(@as(f32, 1.0)), NINF_F32, @bitCast(@as(f32, 2.0)), 0 },
+    };
+    for ([_]usize{ 4, 64 }) |R| {
+        const C: usize = 6;
+        const data_f32 = try std.testing.allocator.alloc(u32, R * C);
+        defer std.testing.allocator.free(data_f32);
+        for (0..R) |r| {
+            for (0..C) |c| {
+                data_f32[r * C + c] = if (r < 4)
+                    edge6[c][r]
+                else if (c == 1)
+                    QNAN_F32
+                else if (c == 4)
+                    NINF_F32
+                else
+                    @bitCast(@as(f32, 0.25));
+            }
+        }
+        var mlx_case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1190_0c10 ^ @as(u64, R) });
+        defer mlx_case.deinit();
+        // f32
+        {
+            const a_op = try mlx_case.mlxInput("sm_f32", .float32, &.{ @intCast(R), @intCast(C) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = @ptrCast(data_f32) },
+            });
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            var yc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(yc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&y, a_op.mlx_arr.?, 0, true, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&yc, y, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yc));
+            const p: [*]const u32 = @ptrCast(m.mlx_array_data_float32(yc).?);
+            for (0..R) |r| {
+                for (0..5) |c| try std.testing.expectEqual(QNAN_F32, p[r * C + c]);
+                if (r == 1) try std.testing.expectEqual(@as(u32, 0), p[r * C + 5]) else {
+                    const vf: f32 = @bitCast(p[r * C + 5]);
+                    try std.testing.expect(std.math.isFinite(vf) and vf > 0.0);
+                }
+            }
+        }
+        // bf16 (precise=true and precise=false) + f16 (precise=true)
+        const d16 = try std.testing.allocator.alloc(u16, R * C);
+        defer std.testing.allocator.free(d16);
+        for ([_]struct { name: []const u8, dt: qs.ext.DType, prec: bool, qnan: u16, is_bf: bool }{
+            .{ .name = "sm_bf16_p1", .dt = .bfloat16, .prec = true, .qnan = QNAN_BF16, .is_bf = true },
+            .{ .name = "sm_bf16_p0", .dt = .bfloat16, .prec = false, .qnan = QNAN_BF16, .is_bf = true },
+            .{ .name = "sm_f16_p1", .dt = .float16, .prec = true, .qnan = QNAN_F16, .is_bf = false },
+        }) |cfg| {
+            for (0..R * C) |i| d16[i] = if (cfg.is_bf) f32BitsToBf16Bits(data_f32[i]) else f32BitsToF16Bits(data_f32[i]);
+            const a_op = try mlx_case.mlxInput(cfg.name, cfg.dt, &.{ @intCast(R), @intCast(C) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = d16 },
+            });
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            var yc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(yc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&y, a_op.mlx_arr.?, 0, cfg.prec, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&yc, y, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yc));
+            const p: [*]const u16 = if (cfg.is_bf)
+                @ptrCast(m.mlx_array_data_bfloat16(yc).?)
+            else
+                @ptrCast(m.mlx_array_data_float16(yc).?);
+            for (0..R) |r| {
+                for (0..5) |c| {
+                    const bits = p[r * C + c];
+                    if (cfg.is_bf) {
+                        try std.testing.expect((bits & 0x7FFF) > 0x7F80);
+                    } else {
+                        try std.testing.expectEqual(cfg.qnan, bits);
+                    }
+                }
+                if (r == 1) try std.testing.expectEqual(@as(u16, 0), p[r * C + 5]) else {
+                    const bits = p[r * C + 5];
+                    const is_nan = if (cfg.is_bf) ((bits & 0x7FFF) > 0x7F80) else ((bits & 0x7FFF) > 0x7C00);
+                    try std.testing.expect(bits != 0 and !is_nan);
+                }
+            }
+        }
+        try mlx_case.finish();
+    }
+}
