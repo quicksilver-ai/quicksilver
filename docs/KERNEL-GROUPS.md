@@ -391,7 +391,7 @@ The maintainers plan a static choice: a serving recipe or a kernel pin decides i
 <summary>The mechanisms in short</summary>
 
 - A device profile reports features such as `nax_int8` and `nax_bf16` in its `features` list (`packages/quickdevice`). An Apple10 NAX device reports both. A feature match therefore says only that a tier is available.
-- `qpk` installs every dependency for the active backend (one Lock v4 section per `(backend, os, arch)` triple; dependency `target:` filters were removed in #953). Device-specific choices belong in serving recipes (`recipes/<backend>/<device>.yaml`) and runtime capability checks via `quickdevice`.
+- `qpk` installs every dependency for the active backend (one lock section per `(backend, os, arch)` triple; dependency `target:` filters were removed in #953). Device-specific choices belong in serving recipes (`recipes/<backend>/<device>.yaml`) and runtime capability checks via `quickdevice`.
 - The registry can pin one registered entry for an operation (`KernelPin`, `kernel_pins` in `src/kernel_groups/registry.zig`).
 
 </details>
