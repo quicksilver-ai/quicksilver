@@ -44,8 +44,9 @@ pub const BinaryOp = enum {
     nan_equal,
     logical_and,
     logical_or,
-    // Prebuilt fused compiled activations (`qs_mlx_compiled_act.metal`, #1351)
+    // Prebuilt fused compiled activations (`qs_mlx_compiled_{act,extra}.metal`, #1351)
     fused_swiglu,
+    fused_swiglu_f32,
     fused_geglu,
     fused_geglu_plain,
     fused_geglu_exact,
@@ -78,6 +79,7 @@ pub const BinaryOp = enum {
             .logical_and => "LogicalAnd",
             .logical_or => "LogicalOr",
             .fused_swiglu => "FusedSwiglu",
+            .fused_swiglu_f32 => "FusedSwigluF32",
             .fused_geglu => "FusedGeglu",
             .fused_geglu_plain => "FusedGegluPlain",
             .fused_geglu_exact => "FusedGegluExact",
@@ -87,7 +89,7 @@ pub const BinaryOp = enum {
 
     pub fn isFusedCompiled(self: BinaryOp) bool {
         return switch (self) {
-            .fused_swiglu, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => true,
+            .fused_swiglu, .fused_swiglu_f32, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => true,
             else => false,
         };
     }
@@ -397,7 +399,7 @@ pub const BinaryPlan = struct {
 pub fn mapStockBinaryUnit(op: BinaryOp, dt: ext.DType) ?metal_units.UnitId {
     if (op.isFusedCompiled()) {
         return switch (dt) {
-            .float16, .float32, .bfloat16 => .kg_elem_mlx_compiled_act,
+            .float16, .float32, .bfloat16 => if (op == .fused_swiglu_f32) .kg_elem_mlx_compiled_extra else .kg_elem_mlx_compiled_act,
             else => null,
         };
     }
@@ -725,7 +727,7 @@ pub fn encodeBinary(
     out_t: ext.Tensor,
     plan: BinaryPlan,
 ) ext.Error!void {
-    @setEvalBranchQuota(4000);
+    @setEvalBranchQuota(6000);
     switch (plan.op) {
         inline else => |comptime_op| switch (plan.dt) {
             inline else => |comptime_dt| {
