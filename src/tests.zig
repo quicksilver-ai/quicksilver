@@ -293,31 +293,39 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     try std.testing.expectEqual(@as(usize, 2), cuda_fast.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(cuda_fast[1]));
 
-    // `.mlx_safe` (= 3, never reusing deleted `relaxed` = 2) is Metal-only and fails closed on non-Metal and prebuilt binaries.
+    // `.mlx_safe` (= 3) and `.mlx_stock` (= 4) — never reusing deleted `relaxed` = 2 — are
+    // Metal-only and fail closed on non-Metal backends and prebuilt binaries.
     try std.testing.expectEqual(@as(?qs.types.MathMode, null), qs.types.MathMode.fromInt(2));
     try std.testing.expectEqual(@as(c_int, 3), @intFromEnum(qs.types.MathMode.mlx_safe));
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.nvrtcCompileFlags(.mlx_safe));
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.vtable.kernelCompile(@ptrFromInt(0x1000), .cuda_c, "x", "k", .mlx_safe));
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.vtable.kernelCompile(@ptrFromInt(0x1000), .ptx, "x", "k", .mlx_safe));
-    try std.testing.expectError(qs.Error.PipelineCompileFailed, qs.backend.metal.vtable.kernelCompile(@ptrFromInt(0x1000), .metallib, "MTLB", "k", .mlx_safe));
-    const mlx_safe_cuda_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .cuda_source = "extern \"C\" __global__ void k() {}", .math_mode = .mlx_safe };
-    try std.testing.expectError(qs.Error.UnsupportedOperation, mlx_safe_cuda_bundle.preflight(.cuda));
-    const mlx_safe_hip_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .hip_source = "extern \"C\" __global__ void k() {}", .math_mode = .mlx_safe };
-    try std.testing.expectError(qs.Error.UnsupportedOperation, mlx_safe_hip_bundle.preflight(.hip));
-    const mlx_safe_rdna4_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .hsaco_binary = "ELF", .math_mode = .mlx_safe };
-    try std.testing.expectError(qs.Error.UnsupportedOperation, mlx_safe_rdna4_bundle.preflight(.rdna4_hsa));
-    const mlx_safe_prebuilt_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .metallib_binary = "MTLB", .math_mode = .mlx_safe };
-    try std.testing.expectError(qs.Error.PipelineCompileFailed, mlx_safe_prebuilt_bundle.preflight(.metal));
+    try std.testing.expectEqual(@as(c_int, 4), @intFromEnum(qs.types.MathMode.mlx_stock));
+    for ([_]qs.types.MathMode{ .mlx_safe, .mlx_stock }) |metal_only| {
+        try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.nvrtcCompileFlags(metal_only));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.vtable.kernelCompile(@ptrFromInt(0x1000), .cuda_c, "x", "k", metal_only));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.vtable.kernelCompile(@ptrFromInt(0x1000), .ptx, "x", "k", metal_only));
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, qs.backend.metal.vtable.kernelCompile(@ptrFromInt(0x1000), .metallib, "MTLB", "k", metal_only));
+        const cuda_b: qs.KernelBundle = .{ .fn_name_z = "k", .cuda_source = "extern \"C\" __global__ void k() {}", .math_mode = metal_only };
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cuda_b.preflight(.cuda));
+        const hip_b: qs.KernelBundle = .{ .fn_name_z = "k", .hip_source = "extern \"C\" __global__ void k() {}", .math_mode = metal_only };
+        try std.testing.expectError(qs.Error.UnsupportedOperation, hip_b.preflight(.hip));
+        const rdna4_b: qs.KernelBundle = .{ .fn_name_z = "k", .hsaco_binary = "ELF", .math_mode = metal_only };
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rdna4_b.preflight(.rdna4_hsa));
+        const prebuilt_b: qs.KernelBundle = .{ .fn_name_z = "k", .metallib_binary = "MTLB", .math_mode = metal_only };
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, prebuilt_b.preflight(.metal));
+    }
 
-    // PipelineCache keys stay distinct across `.fast`, `.precise`, and `.mlx_safe`.
+    // PipelineCache keys stay distinct across `.fast`, `.precise`, `.mlx_safe`, and `.mlx_stock`.
     const k_fast = qs.PipelineCache.hashKey(.metal, .msl, "src", "fn", .fast);
     const k_prec = qs.PipelineCache.hashKey(.metal, .msl, "src", "fn", .precise);
     const k_safe = qs.PipelineCache.hashKey(.metal, .msl, "src", "fn", .mlx_safe);
+    const k_stock = qs.PipelineCache.hashKey(.metal, .msl, "src", "fn", .mlx_stock);
     try std.testing.expect(k_safe != k_fast and k_safe != k_prec and k_prec != k_fast);
+    try std.testing.expect(k_stock != k_fast and k_stock != k_prec and k_stock != k_safe);
     const ks_fast = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .fast);
     const ks_prec = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .precise);
     const ks_safe = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .mlx_safe);
+    const ks_stock = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .mlx_stock);
     try std.testing.expect(ks_safe != ks_fast and ks_safe != ks_prec and ks_prec != ks_fast);
+    try std.testing.expect(ks_stock != ks_fast and ks_stock != ks_prec and ks_stock != ks_safe);
 
     // `ext.llm` bundles derive their Metal math mode directly from `backends.tsv` via `quickgroup_llm`,
     // and fall back to `.precise` on non-Metal backends where `.mlx_safe` is refused.
@@ -2726,7 +2734,7 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         values: [qs.qsenv.TABLE.len]?[]const u8 = @splat(null),
 
         fn set(self: *@This(), comptime id: qs.qsenv.VarId, v: ?[]const u8) void {
-            self.values[@backingInt(id)] = v;
+            self.values[@intFromEnum(id)] = v;
         }
 
         fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
@@ -2781,7 +2789,7 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
 
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
         try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.math_order)) != null);
-        const total_after_first = env.counts[@backingInt(qs.qsenv.VarId.math_order)];
+        const total_after_first = env.counts[@intFromEnum(qs.qsenv.VarId.math_order)];
         try std.testing.expectEqual(@as(usize, 1), total_after_first);
 
         // V5: second entry point gets the same sticky error and performs zero retries;
@@ -2790,7 +2798,7 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
-        try std.testing.expectEqual(total_after_first, env.counts[@backingInt(qs.qsenv.VarId.math_order)]);
+        try std.testing.expectEqual(total_after_first, env.counts[@intFromEnum(qs.qsenv.VarId.math_order)]);
     }
 
     // V1 + D3 bounds: bad QPK_SETTING_CUDA_RMS_THREADS (including out-of-bounds 16 and 512,
@@ -2881,9 +2889,12 @@ test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
 
 test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches & comments (31-buffer QSA)" {
     const in_names = [_][]const u8{
-        "qb", "nkb", "nvb", "blkb", "metab",
-        "tk0", "tk1", "tk2", "tk3", "tk4", "tk5", "tk6", "tk7", "tk8", "tk9", "tk10", "tk11",
-        "tv0", "tv1", "tv2", "tv3", "tv4", "tv5", "tv6", "tv7", "tv8", "tv9", "tv10", "tv11",
+        "qb",   "nkb",  "nvb",  "blkb", "metab",
+        "tk0",  "tk1",  "tk2",  "tk3",  "tk4",
+        "tk5",  "tk6",  "tk7",  "tk8",  "tk9",
+        "tk10", "tk11", "tv0",  "tv1",  "tv2",
+        "tv3",  "tv4",  "tv5",  "tv6",  "tv7",
+        "tv8",  "tv9",  "tv10", "tv11",
     };
     const src =
         \\#define QSA_KERNEL 37
@@ -3224,7 +3235,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 0), t1.wait_value);
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
-            const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
+        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
         // Stale aborted ticket t0 MUST be rejected.
         var cb_stale = try qs.CommandBuffer.begin(mock_stream, false);
@@ -3299,7 +3310,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
-            const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
+        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
         var cb0 = try qs.CommandBuffer.begin(mock_stream, false);
@@ -6325,7 +6336,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         try cmd_b.bindTensor(0, fake_t);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
 
-            const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
+        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
         var cb = try qs.CommandBuffer.begin(stream, false);
         defer cb.release();
         var live_enc = try cb.beginCompute();
@@ -8747,6 +8758,17 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_mlx.macros[0]);
     try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", opt_mlx.macros[1]);
 
+    const opt_stock = mu.compileOptions(.mlx_stock, .metal3_2);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_stock.metal_math_mode_flag);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=precise", opt_stock.metal_fp32_functions_flag);
+    try std.testing.expectEqual(mu.MetalApiMathMode.safe, opt_stock.metal_api_math_mode);
+    try std.testing.expectEqual(mu.MetalFpFunctions.precise, opt_stock.metal_fp_functions);
+    try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE | mu.MACRO_FP_CONTRACT_ON, opt_stock.macro_mask);
+    try std.testing.expectEqual(@as(u32, 0x00030002), opt_stock.lang_ver);
+    try std.testing.expectEqual(@as(usize, 2), opt_stock.macros.len);
+    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_stock.macros[0]);
+    try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", opt_stock.macros[1]);
+
     const opt_fast = mu.compileOptions(.fast, .metal4_0);
     try std.testing.expectEqualStrings("-std=metal4.0", opt_fast.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=fast", opt_fast.metal_math_mode_flag);
@@ -8948,6 +8970,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_splitk_accum).source, .fast));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .mlx_stock));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_core).source, .mlx_stock));
     try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
 
     // T5 (exact lang_ver matching, no 0/<= wildcard), positive loud-miss telemetry, and B-T7 dynamic registry growth.
@@ -8992,6 +9016,407 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
             try std.testing.expectEqual(@as(c_int, 0), rc);
         }
         try std.testing.expect(mc.C.call(.qs_library_precompiled_count, .{}) >= 140);
+    }
+}
+
+// Completeness invariant (#919): every `mlx_*`-reachable Metal PSO lookup site lives in one of
+// six files (`src/ops.zig`, `src/mlx_mxfp.zig`, `src/mlx_nax_gemm.zig`, `src/mlx_nax_qmm.zig`,
+// `src/mlx_nax_sdpa.zig`, `src/mlx_compat/mlx.zig`), and each `get*Pso` helper delegates to an
+// exported `*Bundle` function that calls the single owner `types.resolveMode(caller, order, ...)`.
+// When adding a new `mlx_*`-reachable unit or `get*Pso` helper, add its `.mlx_stock` mode in
+// `src/metal_units.zig`, route its `mlx_*` callers through `.mlx_abi`, and add a row to `sites`
+// below so both native preservation (in `.fast_lossless` and `.mlx`) and `.mlx_abi => .mlx_stock`
+// stay pinned by `zig build qs-test`.
+test "mlx_* binding sites: every mlx_* AOT binding site resolves via MathCaller without changing native modes (#919)" {
+    const T = qs.types;
+    const mu = qs.metal_units;
+    const Site = struct {
+        name: []const u8,
+        // [0] = (.native, .fast_lossless), [1] = (.native, .mlx),
+        // [2] = (.mlx_abi, .fast_lossless), [3] = (.mlx_abi, .mlx)
+        bundles: [4]qs.KernelBundle,
+        native_fast: T.MathMode,
+        native_mlx: T.MathMode,
+    };
+    var sites: [14]Site = undefined;
+    var n: usize = 0;
+    // Order-independent ops bundles (same native mode in .fast_lossless and .mlx).
+    inline for (.{
+        .{ "ops.getGroupOpsCopyPso", qs.ops.groupOpsCopyBundle, mu.primaryMode(.kg_ops_copy) },
+        .{ "ops.getGroupOpsLayoutPso", qs.ops.groupOpsLayoutBundle, mu.primaryMode(.kg_ops_layout) },
+        .{ "ops.getGroupOpsNormReducePso", qs.ops.groupOpsNormReduceBundle, mu.primaryMode(.kg_ops_norm_reduce) },
+        .{ "ops.getGroupOpsMatmulMlxPso", qs.ops.groupOpsMatmulMlxBundle, mu.primaryMode(.kg_ops_matmul_mlx) },
+        .{ "ops.getGroupOpsSdpaPso", qs.ops.groupOpsSdpaBundle, mu.primaryMode(.kg_ops_sdpa) },
+    }) |s| {
+        sites[n] = .{
+            .name = s[0],
+            .bundles = .{
+                s[1]("k", .native),
+                s[1]("k", .native),
+                s[1]("k", .mlx_abi),
+                s[1]("k", .mlx_abi),
+            },
+            .native_fast = s[2],
+            .native_mlx = s[2],
+        };
+        n += 1;
+    }
+    // Order-dependent ops and NAX bundles (native keeps main's exact fast/mlx mode; mlx_abi -> .mlx_stock).
+    inline for (.{
+        .{ "ops.getGroupOpsMatmulFastPso", qs.ops.groupOpsMatmulFastBundle, T.MathMode.fast, mu.primaryMode(.kg_ops_matmul) },
+        .{ "ops.getNaxOpPso", qs.ops.naxOpBundle, T.MathMode.fast, mu.primaryMode(.qs_nax_ops) },
+        .{ "mlx_mxfp.getPso", qs.mlx_mxfp.bundle, T.MathMode.fast, T.MathMode.mlx_safe },
+        .{ "mlx_nax_qmm.getPso", qs.mlx_nax_qmm.bundle, T.MathMode.fast, T.MathMode.precise },
+        .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, T.MathMode.fast, mu.primaryMode(.qs_nax_ops) },
+        .{ "mlx_nax_sdpa.getPso", qs.mlx_nax_sdpa.bundle, T.MathMode.fast, T.MathMode.precise },
+    }) |s| {
+        sites[n] = .{
+            .name = s[0],
+            .bundles = .{
+                s[1]("k", .fast_lossless, .native),
+                s[1]("k", .mlx, .native),
+                s[1]("k", .fast_lossless, .mlx_abi),
+                s[1]("k", .mlx, .mlx_abi),
+            },
+            .native_fast = s[2],
+            .native_mlx = s[3],
+        };
+        n += 1;
+    }
+    sites[n] = .{
+        .name = "mlx_nax_gemm.getPsoFrom",
+        .bundles = .{
+            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "k", .fast_lossless, .native),
+            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "k", .mlx, .native),
+            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "k", .fast_lossless, .mlx_abi),
+            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "k", .mlx, .mlx_abi),
+        },
+        .native_fast = .fast,
+        .native_mlx = .precise,
+    };
+    n += 1;
+    // Cover both primary-mode classes in quickgroup-elem (.mlx_safe and .precise).
+    sites[n] = .{
+        .name = "mlx.getElemPso (mlx_safe unit)",
+        .bundles = .{
+            try qs.mlx.elemBundle("qs_unary_bf16", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_unary_bf16", .mlx, .native),
+            try qs.mlx.elemBundle("qs_unary_bf16", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_unary_bf16", .mlx, .mlx_abi),
+        },
+        .native_fast = .mlx_safe,
+        .native_mlx = .mlx_safe,
+    };
+    n += 1;
+    sites[n] = .{
+        .name = "mlx.getElemPso (precise unit)",
+        .bundles = .{
+            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .native),
+            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .mlx_abi),
+        },
+        .native_fast = .precise,
+        .native_mlx = .precise,
+    };
+    n += 1;
+    try std.testing.expectEqual(sites.len, n);
+
+    var bad: usize = 0;
+    for (sites) |s| {
+        const expected = [4]T.MathMode{ s.native_fast, s.native_mlx, .mlx_stock, .mlx_stock };
+        var ok = true;
+        for (0..4) |i| {
+            if (s.bundles[i].math_mode != expected[i]) ok = false;
+            if (!mu.expectsPrecompiled(s.bundles[i].msl_source.?, s.bundles[i].math_mode)) ok = false;
+        }
+        if (ok) continue;
+        bad += 1;
+        std.debug.print(
+            "binding site {s}: bound ({s}, {s}, {s}, {s}) expected ({s}, {s}, mlx_stock, mlx_stock)\n",
+            .{
+                s.name,
+                @tagName(s.bundles[0].math_mode),
+                @tagName(s.bundles[1].math_mode),
+                @tagName(s.bundles[2].math_mode),
+                @tagName(s.bundles[3].math_mode),
+                @tagName(s.native_fast),
+                @tagName(s.native_mlx),
+            },
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+    try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundle("qs_no_such_kernel", .mlx, .mlx_abi));
+    try std.testing.expectEqual(T.MathCaller.mlx_abi, qs.mlx.abi_caller);
+    try std.testing.expectEqual(T.MathOrder.mlx, qs.mlx.abi_order);
+}
+
+test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi compiles .mlx_stock (#919)" {
+    const Rec = struct {
+        const Entry = struct {
+            name: []const u8,
+            mode: qs.MathMode,
+        };
+        var entries: [64]Entry = undefined;
+        var count: usize = 0;
+        var next_buf_id: usize = 0x1000;
+
+        fn reset() void {
+            count = 0;
+            next_buf_id = 0x1000;
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.backend.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrFromInt(0x100);
+        }
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x200);
+        }
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            next_buf_id += 0x100;
+            return .{ .raw = @ptrFromInt(next_buf_id), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRetain(raw: *anyopaque) ?*anyopaque {
+            return raw;
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
+        fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, fn_name_z: [:0]const u8, mode: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            const idx = count;
+            entries[idx] = .{ .name = fn_name_z[0..fn_name_z.len], .mode = mode };
+            count += 1;
+            return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
+        }
+        fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x500);
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrFromInt(0x600);
+        }
+        fn cmdWaitEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdSigEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x700);
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
+        fn encReplayBatch(_: *anyopaque, _: [*]const qs.backend.ReplayCmd, _: u32, _: [*]const qs.backend.ReplayBind, _: u32, _: ?[*]const u8, _: usize, _: ?[*]const qs.backend.ReplayPatchTensor, _: u32, _: u8) qs.Error!void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetShared(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, f: qs.backend.CmdCompletedFn, c: ?*anyopaque) qs.Error!void {
+            f(c, 0);
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        const vt_metal: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = devInit,
+            .deviceRelease = noop1,
+            .deviceArchName = null,
+            .streamCreate = streamCreate,
+            .streamRelease = noop1,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = bufWrap,
+            .bufferRetain = bufRetain,
+            .bufferRelease = noop1,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernCompile,
+            .kernelCompileFc = null,
+            .kernelRelease = noop1,
+            .eventCreate = evCreate,
+            .eventRelease = noop1,
+            .eventValue = evVal,
+            .eventSignalCpu = evSig,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEv,
+            .cmdSignalEvent = cmdSigEv,
+            .cmdBeginCompute = cmdBeginCompute,
+            .cmdBeginComputeConcurrent = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBuffers = encSetBuffers,
+            .encReplayBatch = encReplayBatch,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetShared,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = noop1,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = noop1,
+            .lastError = lastErr,
+        };
+    };
+
+    Rec.reset();
+    const queue: qs.Stream = .{ .vt = &Rec.vt_metal, .raw = @ptrFromInt(0x200) };
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    const hc = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit, &facts.ledger);
+    defer hc.destroy();
+    var ctx = qs.Context{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &Rec.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts },
+        .queue = queue,
+        .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.vt_metal, hc),
+        .hold_ctx = hc,
+    };
+    defer ctx.pipelines.deinit();
+    defer ctx.wraps.deinit();
+
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+    const x = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const w = try arena.allocTensor(&.{64}, .bfloat16);
+    const y = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const y_f32 = try arena.allocTensor(&.{ 4, 64 }, .float32);
+    const vec_a = try arena.allocTensor(&.{64}, .bfloat16);
+    const vec_b = try arena.allocTensor(&.{64}, .bfloat16);
+    const dot_out = try arena.allocTensor(&.{1}, .bfloat16);
+    const mm_a = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const mm_b = try arena.allocTensor(&.{ 8, 64 }, .bfloat16);
+    const mm_c = try arena.allocTensor(&.{ 4, 8 }, .bfloat16);
+    const q_dec = try arena.allocTensor(&.{ 1, 4, 1, 64 }, .bfloat16);
+    const k_dec = try arena.allocTensor(&.{ 1, 4, 4, 64 }, .bfloat16);
+    const v_dec = try arena.allocTensor(&.{ 1, 4, 4, 64 }, .bfloat16);
+    const o_dec = try arena.allocTensor(&.{ 1, 4, 1, 64 }, .bfloat16);
+    const q_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const k_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const v_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const o_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
+    const mxfp_q = try arena.allocTensor(&.{ 4, 64 }, .uint8);
+    const mxfp_s = try arena.allocTensor(&.{ 4, 2 }, .uint8);
+
+    var nax_dev = ctx.dev;
+    nax_dev.info.matrix_accel = .apple_nax;
+
+    // 1. Activate process-wide `MathOrder.mlx`: native `qs.ops` and `mlx_*` helper calls must
+    //    keep exact `main` modes (.mlx_safe / .precise), NEVER switching to `.mlx_stock`.
+    //    Meanwhile, every one of the 14 `mlx_abi` / `getElemPso` binding sites must compile
+    //    `.mlx_stock` through its real getter -> `kernelCompile`.
+    qs.setMathOrder(.mlx);
+    defer qs.setMathOrder(null);
+    const active_order = try qs.defaultOrder();
+    try std.testing.expectEqual(qs.MathOrder.mlx, active_order);
+
+    var cmd = try ctx.beginCommandBuffer(false);
+    defer cmd.release();
+    var enc = try cmd.beginCompute();
+
+    // Site 1: ops.getGroupOpsCopyPso
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
+    try qs.ops.mlx_abi.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
+    // Site 2: ops.getGroupOpsLayoutPso
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, active_order);
+    try qs.ops.mlx_abi.sigmoid(ctx.dev, &ctx.pipelines, &enc, x, y, qs.mlx.abi_order);
+    // Site 3: ops.getGroupOpsNormReducePso
+    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, active_order);
+    try qs.ops.mlx_abi.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, qs.mlx.abi_order);
+    // Site 4: ops.getGroupOpsMatmulMlxPso
+    try qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
+    try qs.ops.mlx_abi.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
+    // Site 5: ops.getGroupOpsMatmulFastPso (native .fast_lossless, native .mlx, mlx_abi)
+    _ = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", .fast_lossless);
+    _ = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", active_order);
+    try qs.ops.mlx_abi.matmul(ctx.dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, true, .fast_lossless);
+    // Site 6: ops.getGroupOpsSdpaPso
+    try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, active_order);
+    try qs.ops.mlx_abi.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, qs.mlx.abi_order);
+    // Site 7: ops.getNaxOpPso
+    _ = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", .fast_lossless);
+    _ = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", active_order);
+    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", qs.mlx.abi_order);
+    // Site 8: mlx_mxfp.getPso
+    try qs.mlx_mxfp.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, .fast_lossless);
+    try qs.mlx_mxfp.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, active_order);
+    try qs.mlx_mxfp.mlx_abi.quant(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, 4, 64, qs.mlx.abi_order);
+    // Site 9: mlx_nax_gemm.getPsoFrom
+    _ = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
+    _ = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
+    try qs.mlx_nax_gemm.mlx_abi.bf16GemmMlxNax(nax_dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, null, true, qs.mlx.abi_order);
+    // Site 10: mlx_nax_qmm.getPso
+    _ = try qs.mlx_nax_qmm.getPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", .fast_lossless);
+    _ = try qs.mlx_nax_qmm.getPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", active_order);
+    _ = try qs.mlx_nax_qmm.getPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", qs.mlx.abi_order, .mlx_abi);
+    // Site 11: mlx_nax_qmm.getNaxOpsPso
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", active_order);
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
+    // Site 12: mlx_nax_sdpa.getPso
+    _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
+    _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", active_order);
+    try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax(nax_dev, &ctx.pipelines, &enc, q_pre, k_pre, v_pre, o_pre, 0.125, false, qs.mlx.abi_order);
+    // Sites 13 & 14: mlx.getElemPso (both .mlx_safe and .precise unit classes), also checked under .fast_lossless
+    qs.setMathOrder(.fast_lossless);
+    try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_unary_bf16");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u8");
+    enc.end();
+
+    const expected_modes = [_]qs.MathMode{
+        // Site 1: copy (native, mlx_abi)
+        .precise,   .mlx_stock,
+        // Site 2: layout (native .mlx, mlx_abi)
+        .precise,   .mlx_stock,
+        // Site 3: norm_reduce (native .mlx, mlx_abi)
+        .mlx_safe,  .mlx_stock,
+        // Site 4: matmul_mlx (native, mlx_abi)
+        .mlx_safe,  .mlx_stock,
+        // Site 5: matmul_fast (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Site 6: sdpa (native .mlx, mlx_abi)
+        .mlx_safe,  .mlx_stock,
+        // Site 7: nax_ops (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .mlx_safe,  .mlx_stock,
+        // Site 8: mlx_mxfp (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .mlx_safe,  .mlx_stock,
+        // Site 9: mlx_nax_gemm (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Site 10: mlx_nax_qmm.getPso (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Site 11: mlx_nax_qmm.getNaxOpsPso (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .mlx_safe,  .mlx_stock,
+        // Site 12: mlx_nax_sdpa (native .fast_lossless, native .mlx, mlx_abi)
+        .fast,      .precise,   .mlx_stock,
+        // Sites 13 & 14: mlx.getElemPso (mlx_safe unit, precise unit) under process .fast_lossless
+        .mlx_stock, .mlx_stock,
+    };
+    try std.testing.expectEqual(expected_modes.len, Rec.count);
+    for (expected_modes, 0..) |want, i| {
+        try std.testing.expectEqual(want, Rec.entries[i].mode);
     }
 }
 
@@ -10605,7 +11030,7 @@ test "FnConstants: sorted canonical bytes, validation, and PipelineCache static 
 
     const src: []const u8 = "kernel source";
     var h = std.hash.Wyhash.init(0x5153_5053_4f53_0001);
-    const meta: [3]u8 = .{ @backingInt(qs.BackendKind.metal), @backingInt(qs.KernelLanguage.msl), @intCast(@backingInt(qs.MathMode.precise)) };
+    const meta: [3]u8 = .{ @intFromEnum(qs.BackendKind.metal), @intFromEnum(qs.KernelLanguage.msl), @intCast(@intFromEnum(qs.MathMode.precise)) };
     h.update(&meta);
     const src_id: [2]u64 = .{ @intFromPtr(src.ptr), src.len };
     h.update(std.mem.asBytes(&src_id));
@@ -10679,18 +11104,18 @@ test "FnConstants: Device and C exporter route validated *const FnConstants thro
     // The C exporter validates raw entries through FnConstants.put and hands the HAL a sorted *const FnConstants.
     const c_vt = reg.exportZigVTable(&Rec.with_fc_vt, "0.1.0");
     const compile_fc = c_vt.kernel_compile_fc.?;
-    const lang: u8 = @backingInt(qs.KernelLanguage.msl);
-    const mm: i32 = @backingInt(qs.MathMode.precise);
+    const lang: u8 = @intFromEnum(qs.KernelLanguage.msl);
+    const mm: i32 = @intFromEnum(qs.MathMode.precise);
     var ck: reg.QsBackendCompiledKernel = .{};
     const unsorted = [_]reg.QsBackendFnConstant{
-        .{ .index = 201, .kind = @backingInt(qs.backend.FnConstantKind.uint32), .value = 64 },
-        .{ .index = 10, .kind = @backingInt(qs.backend.FnConstantKind.bool), .value = 1 },
+        .{ .index = 201, .kind = @intFromEnum(qs.backend.FnConstantKind.uint32), .value = 64 },
+        .{ .index = 10, .kind = @intFromEnum(qs.backend.FnConstantKind.bool), .value = 1 },
     };
     try std.testing.expectEqual(@as(c_int, 0), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &unsorted, 2, &ck));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fc.slice()), std.mem.sliceAsBytes(Rec.seen.slice()));
     const calls = Rec.with_fc;
     const bad_kind = [_]reg.QsBackendFnConstant{.{ .index = 1, .kind = 9, .value = 0 }};
-    const bad_bool = [_]reg.QsBackendFnConstant{.{ .index = 1, .kind = @backingInt(qs.backend.FnConstantKind.bool), .value = 2 }};
+    const bad_bool = [_]reg.QsBackendFnConstant{.{ .index = 1, .kind = @intFromEnum(qs.backend.FnConstantKind.bool), .value = 2 }};
     const repeated = [_]reg.QsBackendFnConstant{ .{ .index = 3, .kind = 1, .value = 0 }, .{ .index = 3, .kind = 1, .value = 1 } };
     try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &bad_kind, 1, &ck));
     try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &bad_bool, 1, &ck));
