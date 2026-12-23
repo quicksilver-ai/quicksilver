@@ -13752,68 +13752,35 @@ pub fn mlx_std(res: *mlx_array, a: mlx_array, keepdims: bool, ddof: c_int, s: ml
     return mlx_std_axes(res, a, if (nd > 0) &all_axes else null, nd, keepdims, ddof, s);
 }
 
-pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, s: mlx_stream) callconv(.c) c_int {
-    const src_raw = deviceBoxFromArr("softmax_axis", a) orelse return -1;
-    if (src_raw.storage == .empty) return -1;
-    const nd_raw: usize = src_raw.meta().ndim;
-    const ax_raw = normAxis(axis, nd_raw) orelse return -1;
-    const oai_raw = computeOuterAxisInner(src_raw.meta().shapeSlice(), ax_raw);
-    if (oai_raw.outer * oai_raw.inner > 0 and oai_raw.axis_len > 0 and ax_raw + 1 != nd_raw) {
-        // Non-last axis (`axis != ndim - 1`, even when trailing dims are size 1): match Stock MLX
-        // 0.33.0 (`mlx/ops.cpp:softmax`), which computes `exp(x - max(x, axis, keepdims=true)) /
-        // sum(exp(...), axis, keepdims=true)` in f32 when `precise=true` or in the input dtype
-        // when `precise=false`, then casts back to `a.dtype()`.
-        const orig_dt = src_raw.meta().dtype;
-        const orig_mlx_dt = fromQsDType(orig_dt);
-        const upcast = precise and orig_dt != .float32;
-        var work = mlx_array_new();
-        defer _ = mlx_array_free(work);
-        if (upcast) {
-            if (mlx_astype(&work, a, .float32, s) != 0) return -1;
-        } else {
-            if (mlx_array_set(&work, a) != 0) return -1;
-        }
-        var parts: [5]mlx_array = @splat(.{});
-        defer for (parts) |part| {
-            _ = mlx_array_free(part);
-        };
-        if (mlx_max_axis(&parts[0], work, @intCast(ax_raw), true, s) != 0 or
-            mlx_subtract(&parts[1], work, parts[0], s) != 0 or
-            mlx_exp(&parts[2], parts[1], s) != 0 or
-            mlx_sum_axis(&parts[3], parts[2], @intCast(ax_raw), true, s) != 0 or
-            mlx_divide(&parts[4], parts[2], parts[3], s) != 0) return -1;
-        if (mlx_array_dtype(parts[4]) != orig_mlx_dt) return mlx_astype(res, parts[4], orig_mlx_dt, s);
-        return mlx_array_set(res, parts[4]);
-    }
+fn softmaxLastDimKernel(res: *mlx_array, src_raw: *ArrayBox, precise: bool) c_int {
     const src_c = ensureContiguousBox(src_raw) catch return -1;
     defer src_c.release();
     const nd: usize = src_c.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return -1;
+    if (nd == 0) return -1;
 
-    const work_dt: ext.DType = if (src_c.meta().dtype == .bfloat16) .bfloat16 else .float32;
+    // Match Stock MLX `at_least_float(a.dtype())`: preserve f16/bf16/f32 natively,
+    // promote integer/bool inputs to f32.
+    const work_dt: ext.DType = switch (src_c.meta().dtype) {
+        .float16 => .float16,
+        .bfloat16 => .bfloat16,
+        else => .float32,
+    };
     const src = castBox(src_c, work_dt) catch return -1;
     defer src.release();
-    const oai = computeOuterAxisInner(src.meta().shapeSlice(), ax);
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
-        const out_empty = allocOutputBox(src.meta().shapeSlice(), work_dt) catch return -1;
-        assignResult(res, out_empty);
-        return 0;
-    }
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize, prec: bool) ext.Error!void {
             return ext.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor(), ax_u, prec, abi_order);
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt }, Runner.run, .{ (src.gpuTensor() catch return -1), ax, precise }) catch return -1;
-    defer out.release();
-    if (src_raw.meta().dtype == .float16) {
-        const f16_out = castBox(out, .float16) catch return -1;
-        assignResult(res, f16_out);
-        return 0;
-    }
-    assignRetained(res, out);
+    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt }, Runner.run, .{ (src.gpuTensor() catch return -1), nd - 1, precise }) catch return -1;
+    assignResult(res, out);
     return 0;
+}
+
+pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, s: mlx_stream) callconv(.c) c_int {
+    const ax = [_]c_int{axis};
+    return mlx_softmax_axes(res, a, &ax, 1, precise, s);
 }
 
 pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, _: mlx_stream) callconv(.c) c_int {
@@ -18824,54 +18791,68 @@ pub fn mlx_softmax(out: *mlx_array, a: mlx_array, precise: bool, s: mlx_stream) 
     var axes: [ext.types.MAX_DIMS]c_int = undefined;
     const n = mlx_array_ndim(a);
     for (0..n) |i| axes[i] = @intCast(i);
-    return mlx_softmax_axes(out, a, &axes, n, precise, s);
+    return mlx_softmax_axes(out, a, if (n > 0) &axes else null, n, precise, s);
 }
 
 pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n: usize, precise: bool, s: mlx_stream) callconv(.c) c_int {
-    const x = (optionalDeviceBox("softmax", a) catch return -1) orelse return -1;
-    const shape = x.meta().shapeSlice();
-    if (x.meta().elemCount() == 0) return mlx_array_set(out, a);
-    if (n == 0) return mlx_ones(out, shape.ptr, shape.len, mlx_array_dtype(a), s);
+    const src_raw = deviceBoxFromArr("softmax", a) orelse return -1;
+    if (src_raw.storage == .empty) return -1;
+    if (src_raw.meta().elemCount() == 0) return mlx_array_set(out, a);
+    const shape = src_raw.meta().shapeSlice();
+    if (shape.len == 0 and n > 0) {
+        return failErr("[softmax] Received non-empty axes for array with 0 dimensions.");
+    }
     if (n > shape.len) return -1;
-    const list = axes orelse return -1;
-    if (n == 1) return mlx_softmax_axis(out, a, list[0], precise, s);
-    var reduce: [ext.types.MAX_DIMS]bool = @splat(false);
-    for (list[0..n]) |axis| {
-        const d = normAxis(axis, shape.len) orelse return -1;
-        if (reduce[d]) return -1;
-        reduce[d] = true;
-    }
-    if (n == shape.len and x.meta().dtype == .float32 and x.meta().elemCount() != shape[shape.len - 1]) {
-        var parts: [4]mlx_array = @splat(.{});
-        defer for (parts) |part| { _ = mlx_array_free(part); };
-        if (mlx_max(&parts[0], a, true, s) != 0 or
-            mlx_subtract(&parts[1], a, parts[0], s) != 0 or
-            mlx_exp(&parts[2], parts[1], s) != 0 or
-            mlx_sum(&parts[3], parts[2], true, s) != 0) return -1;
-        return mlx_divide(out, parts[2], parts[3], s);
-    }
-    var order: [ext.types.MAX_DIMS]i32 = undefined;
-    var inverse: [ext.types.MAX_DIMS]i32 = undefined;
-    var dims: [ext.types.MAX_DIMS]i32 = undefined;
-    var cols: i32 = 1;
-    var pos: usize = 0;
-    for ([_]bool{ false, true }) |selected| {
-        for (shape, 0..) |d, i| {
-            if (reduce[i] != selected) continue;
-            order[pos] = @intCast(i);
-            inverse[i] = @intCast(pos);
-            dims[pos] = d;
-            if (selected) cols = std.math.mul(i32, cols, d) catch return -1;
-            pos += 1;
+
+    // Match Stock MLX 0.33.0 (`mlx/ops.cpp:softmax`): dispatch the verbatim Metal Softmax kernel
+    // iff `axes` is non-empty, ends at the last dim (`nd - 1` or `-1`), and any preceding axes in
+    // `axes` are contiguous with unit extent (`shape[axes[i]] == 1`).
+    var reduce_last_dim = false;
+    if (n > 0) {
+        const list = axes orelse return -1;
+        var seen: [ext.types.MAX_DIMS]bool = @splat(false);
+        for (list[0..n]) |axis| {
+            const d = normAxis(axis, shape.len) orelse return -1;
+            if (seen[d]) return -1;
+            seen[d] = true;
+        }
+        reduce_last_dim = (list[n - 1] == @as(c_int, @intCast(shape.len - 1)) or list[n - 1] == -1);
+        if (reduce_last_dim and n >= 2) {
+            var i: usize = n - 1;
+            while (i > 0) {
+                i -= 1;
+                const d_i = normAxis(list[i], shape.len) orelse unreachable;
+                if (list[i] + 1 != list[i + 1] or shape[d_i] != 1) {
+                    reduce_last_dim = false;
+                    break;
+                }
+            }
         }
     }
-    var tmp: [4]mlx_array = @splat(.{});
-    defer for (tmp) |t| { _ = mlx_array_free(t); };
-    if (mlx_transpose_axes(&tmp[0], a, &order, shape.len, s) != 0 or
-        mlx_reshape(&tmp[1], tmp[0], &.{ -1, cols }, 2, s) != 0 or
-        mlx_softmax_axis(&tmp[2], tmp[1], -1, precise, s) != 0 or
-        mlx_reshape(&tmp[3], tmp[2], &dims, shape.len, s) != 0) return -1;
-    return mlx_transpose_axes(out, tmp[3], &inverse, shape.len, s);
+    if (reduce_last_dim) return softmaxLastDimKernel(out, src_raw, precise);
+
+    // General path (`mlx/ops.cpp:softmax`): `astype(divide(ex, sum(ex, axes, keepdims=true)), a.dtype())`.
+    const orig_dt = src_raw.meta().dtype;
+    const orig_mlx_dt = fromQsDType(orig_dt);
+    const upcast = precise and orig_dt != .float32;
+    var work = mlx_array_new();
+    defer _ = mlx_array_free(work);
+    if (upcast) {
+        if (mlx_astype(&work, a, .float32, s) != 0) return -1;
+    } else {
+        if (mlx_array_set(&work, a) != 0) return -1;
+    }
+    var parts: [5]mlx_array = @splat(.{});
+    defer for (parts) |part| {
+        _ = mlx_array_free(part);
+    };
+    if (mlx_max_axes(&parts[0], work, axes, n, true, s) != 0 or
+        mlx_subtract(&parts[1], work, parts[0], s) != 0 or
+        mlx_exp(&parts[2], parts[1], s) != 0 or
+        mlx_sum_axes(&parts[3], parts[2], axes, n, true, s) != 0 or
+        mlx_divide(&parts[4], parts[2], parts[3], s) != 0) return -1;
+    if (mlx_array_dtype(parts[4]) != orig_mlx_dt) return mlx_astype(out, parts[4], orig_mlx_dt, s);
+    return mlx_array_set(out, parts[4]);
 }
 
 pub fn mlx_random_categorical_shape(out: *mlx_array, logits: mlx_array, axis: c_int, shape: ?[*]const c_int, n: usize, key: mlx_array, s: mlx_stream) callconv(.c) c_int {

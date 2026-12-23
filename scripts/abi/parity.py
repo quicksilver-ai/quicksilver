@@ -216,6 +216,7 @@ FORMS = {
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
     'stock_binary_1362': (2, (0, 4), tuple(range(18))),
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
+    'softmax_multi': (1, (1, 4), (0, 1, 2, 3, 4, 5)),
     'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),
     'sdpa_causal_sinks': (4, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),

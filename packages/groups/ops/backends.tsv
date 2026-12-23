@@ -25,3 +25,4 @@ kernels/qs_mlx_gemv_f16.metal	metal	mlx_safe
 kernels/qs_mlx_dot.metal	metal	mlx_safe
 kernels/qs_mlx_rope.metal	metal	mlx_safe
 kernels/qs_mlx_steel_attention_nax_bf16.metal	metal	mlx_safe
+kernels/qs_mlx_softmax.metal	metal	mlx_safe

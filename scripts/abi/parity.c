@@ -1992,7 +1992,7 @@ static void f_stock_binary_1362(const row *r) {
 }
 X_FORM(f_softmax_last,mlx_softmax_axis(&y,x,-1,true,s))
 // +100.0-shifted logits spanning non-integer negative deltas; chunk 1 (k>=4096) shifts up by +1.5
-// so looped softmax exercises online max rescaling, fast::exp vs precise::exp, and bf16 reciprocal multiply.
+// so looped softmax exercises online max rescaling, fast::exp vs precise::exp, and low-precision reciprocal multiply.
 // param: 0 = precise=false, 1 = precise=true.
 static void f_softmax_shifted(const row *r) {
     note_input(r,r->dt);
@@ -2000,31 +2000,40 @@ static void f_softmax_shifted(const row *r) {
     for(int d=0;d<r->rank-1;d++) outer*=(size_t)r->dims[d];
     size_t n=outer*R;
     int seed=r->seeds[0];
-    mlx_array x;
-    if(r->dt==MLX_FLOAT32) {
-        float *data=malloc(n*sizeof(float));
-        for(size_t o=0;o<outer;o++) {
-            for(size_t k=0;k<R;k++) {
-                float delta=(float)(((int64_t)(k+o*17)*seed+5)%73)*0.11f;
-                float bump=(k>=4096) ? 1.5f : 0.f;
-                data[o*R+k]=100.f+bump-delta;
-            }
+    float *vals=malloc(n*sizeof(float));
+    for(size_t o=0;o<outer;o++) {
+        for(size_t k=0;k<R;k++) {
+            float delta=(float)(((int64_t)(k+o*17)*seed+5)%73)*0.11f;
+            float bump=(k>=4096) ? 1.5f : 0.f;
+            vals[o*R+k]=100.f+bump-delta;
         }
-        x=mlx_array_new_data(data,r->dims,r->rank,r->dt);
-        free(data);
-    } else {
-        uint16_t *data=malloc(n*sizeof(uint16_t));
-        for(size_t o=0;o<outer;o++) {
-            for(size_t k=0;k<R;k++) {
-                float delta=(float)(((int64_t)(k+o*17)*seed+5)%73)*0.11f;
-                float bump=(k>=4096) ? 1.5f : 0.f;
-                data[o*R+k]=bf16_bits(100.f+bump-delta);
-            }
-        }
-        x=mlx_array_new_data(data,r->dims,r->rank,r->dt);
-        free(data);
     }
+    mlx_array x=make_float_bits(r->dt,r->dims,r->rank,vals,n);
+    free(vals);
     RUN(mlx_softmax_axis(&y,x,-1,r->param!=0,s));
+    release(x);
+}
+// Multi-axis and empty-axis mlx_softmax_axes coverage matching Stock MLX ops.cpp:
+// 0/1: 3D axes {0, 2} precise=false/true; 2/3: 2D axes {0, 1} precise=false/true;
+// 4: empty axes on {1.0, +inf, -inf, NaN}; 5: 2D axes {0, 1} int32 (precise=false).
+static void f_softmax_multi(const row *r) {
+    int p=r->param;
+    if(p==4) {
+        note_input(r,r->dt);
+        static const float edges[4]={1.f,INFINITY,-INFINITY,NAN};
+        mlx_array x=make_float_bits(r->dt,r->dims,r->rank,edges,4);
+        RUN(mlx_softmax_axes(&y,x,NULL,0,false,s));
+        release(x);
+        return;
+    }
+    mlx_array x=in(r,0);
+    if(p==0||p==1) {
+        const int axes[2]={0,2};
+        RUN(mlx_softmax_axes(&y,x,axes,2,p==1,s));
+    } else {
+        const int axes[2]={0,1};
+        RUN(mlx_softmax_axes(&y,x,axes,2,p==3,s));
+    }
     release(x);
 }
 // k: (B,H,T,D) seeds[0]; q: (B,H,1,D) seeds[1]; v: like k, seeds[2].

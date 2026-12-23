@@ -110,6 +110,7 @@ pub const UnitId = enum {
     kg_elem_mlx_binary_int,
     kg_elem_mlx_binary_cmp,
     kg_ops_steel_attention_nax_bf16,
+    kg_ops_softmax_mlx,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -704,6 +705,13 @@ pub const static_units = [_]Unit{
         .source = kg_ops_steel_msl.qs_mlx_steel_attention_nax_bf16,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_softmax_mlx,
+        .name = "qs_mlx_softmax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_softmax,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
     },
 };
 
