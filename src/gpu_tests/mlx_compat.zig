@@ -1794,9 +1794,9 @@ test "gpu: #667 qs_elem_slice4a scatter_add_axis (f32, bf16, i32) colliding + sc
 }
 
 // ============================================================================
-// #667 quickgroup-elem Slice 4b: 9 remaining kernels in qs_elem_index_sort_quant.qk.hpp
+// #667 quickgroup-elem Slice 4b: 9 kernels in qs_elem_index_sort_quant.qk.hpp
 // (qs_bitonic_{init,local_block,step_global,extract}, qs_quantize_affine_f32,
-//  qs_dequantize_affine_{bf16,f16}, qs_threefry_gen, qs_random_categorical)
+//  qs_dequantize_affine_{bf16,f16}) and the random ops
 // ============================================================================
 
 fn elemSlice4bEvalAndReadF16(arr: qs.mlx.mlx_array, n: usize) ![]const f16 {

@@ -126,13 +126,7 @@ mlx_partition	partition
 mlx_partition_axis	partition
 mlx_positive	positive
 mlx_radians	radians
-mlx_random_bernoulli	random::bernoulli
-mlx_random_gumbel	random::gumbel
-mlx_random_laplace	random::laplace
 mlx_random_multivariate_normal	random::multivariate_normal
-mlx_random_permutation	random::permutation
-mlx_random_permutation_arange	random::permutation
-mlx_random_truncated_normal	random::truncated_normal
 mlx_real	real
 mlx_reciprocal	reciprocal
 mlx_save	save
@@ -143,7 +137,6 @@ mlx_scatter_add	scatter_add
 mlx_scatter_max	scatter_max
 mlx_scatter_min	scatter_min
 mlx_scatter_prod	scatter_prod
-mlx_searchsorted	searchsorted
 mlx_sinh	sinh
 mlx_slice_dynamic	slice
 mlx_sort	sort

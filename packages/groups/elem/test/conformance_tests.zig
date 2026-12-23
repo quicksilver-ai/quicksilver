@@ -110,10 +110,13 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190), minus 4 legacy hand-written
     // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369),
-    // minus 4 qs_where and 5 qs_arange kernels replaced by MLX's ternary and arange kernels (#1369).
-    try std.testing.expectEqual(@as(usize, 89), total_entries);
+    // minus 4 qs_where and 5 qs_arange kernels replaced by MLX's ternary and arange kernels,
+    // and minus the random sampler and categorical kernels, composed from MLX's own as stock does (#1369).
+    try std.testing.expectEqual(@as(usize, 87), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_where_u8") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_arange_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_threefry_gen") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_random_categorical") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_bf16") == null);
