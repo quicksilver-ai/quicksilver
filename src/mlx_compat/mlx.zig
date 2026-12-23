@@ -14932,17 +14932,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
 /// The one builder of quantized kernel params (zigcheck QA-1): every param comes from a QuantDims,
 /// and for gather from the index owner.
 const QuantKernel = struct {
-    const QsQuantParams = extern struct {
-        rows: u32,
-        K: u32,
-        group_size: u32,
-        bits: u32,
-    };
     const QsGatherMmParams = ext.llm.QsGatherMmParams;
-
-    fn quantParams(qd: QuantDims) QsQuantParams {
-        return .{ .rows = qd.w_rows, .K = qd.k_len, .group_size = qd.group_size, .bits = qd.bits };
-    }
 
     fn gatherParams(qd: QuantDims, M: u32, gi: ?GatherIndices) QsGatherMmParams {
         return .{
@@ -14961,7 +14951,21 @@ const QuantKernel = struct {
         };
     }
 
+    fn stockAffineQuantName(dt: ext.DType, gs: u32, bits: u32, buf: *[64]u8) ext.Error![:0]const u8 {
+        const t_str: []const u8 = switch (dt) {
+            .float32 => "float",
+            .float16 => "half",
+            .bfloat16 => "bfloat16_t",
+            else => return ext.Error.InvalidDType,
+        };
+        const printed = std.fmt.bufPrint(buf[0 .. buf.len - 1], "affine_quantize_{s}_gs_{d}_b_{d}_hgs_0", .{ t_str, gs, bits }) catch return ext.Error.InvalidShape;
+        buf[printed.len] = 0;
+        return buf[0..printed.len :0];
+    }
+
     /// Returns w_q, scales and biases, allocated as `specs` gives them.
+    /// Verbatim Stock MLX 0.33.0 `affine_quantize` (`quantized.cpp:203-305`):
+    /// `per_thread = max(group_size / 32, 1)`, `nthreads = (rows * K) / per_thread`.
     fn quantize(qd: QuantDims, wb: *ArrayBox, specs: [3]OutputSpec) ext.Error![3]*ArrayBox {
         if (qd.w_rows == 0) {
             const wq = try allocOutputBox(specs[0].dims, specs[0].dt);
@@ -14970,27 +14974,32 @@ const QuantKernel = struct {
             errdefer sc.release();
             return .{ wq, sc, try allocOutputBox(specs[2].dims, specs[2].dt) };
         }
-        const fn_name: [:0]const u8 = switch (wb.meta().dtype) {
-            .bfloat16 => "qs_quantize_affine_bf16",
-            .float16 => "qs_quantize_affine_f16",
-            .float32 => "qs_quantize_affine_f32",
-            else => return ext.Error.InvalidDType,
-        };
+        var name_buf: [64]u8 = undefined;
+        const fn_name = try stockAffineQuantName(wb.meta().dtype, qd.group_size, qd.bits, &name_buf);
+        const dims = root.mlx_mxfp.stockQuantizeDims(qd.w_rows, qd.k_len, qd.group_size);
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
+            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8) ext.Error!void {
+                const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                    .fn_name_z = nm,
+                    .msl_source = root.metal_units.get(.kg_ops_quantize_mlx).source,
+                    .math_mode = .mlx_stock,
+                });
                 enc.setPipeline(pso);
                 try enc.setTensorReadOnly(wt, 0);
                 try enc.setTensor(os[0].outputTensor(), 1);
                 try enc.setTensor(os[1].outputTensor(), 2);
                 try enc.setTensor(os[2].outputTensor(), 3);
-                try enc.setValue(QsQuantParams, &p, 4);
-                const ng_v = p.K / p.group_size;
-                const tg_groups: u32 = @min(ng_v, 4);
-                try enc.dispatchThreadgroups(.{ ceilDiv(ng_v, 4), p.rows, 1 }, .{ tg_groups * 32, 1, 1 });
+                if (nt_total <= std.math.maxInt(u32)) {
+                    const nt: u32 = @intCast(nt_total);
+                    const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), nt);
+                    try enc.dispatchThreads(.{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+                } else {
+                    const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), gx_2d);
+                    try enc.dispatchThreads(.{ gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
+                }
             }
         };
-        return encodeOpAllocN(3, &.{wb}, specs, Runner.run, .{ try wb.gpuTensor(), quantParams(qd), fn_name });
+        return encodeOpAllocN(3, &.{wb}, specs, Runner.run, .{ try wb.gpuTensor(), qd.w_rows, dims.nthreads, dims.gx_2d, fn_name });
     }
 
     fn stockAffineDequantName(dt: ext.DType, gs: u32, bits: u32, buf: *[64]u8) ext.Error![:0]const u8 {
@@ -15010,10 +15019,7 @@ const QuantKernel = struct {
         _ = quant_dequantized_rows.fetchAdd(qd.w_rows, .monotonic);
         var name_buf: [64]u8 = undefined;
         const fn_name = try stockAffineDequantName(spec.dt, qd.group_size, qd.bits, &name_buf);
-        const pack_factor: u64 = if (qd.bits == 3 or qd.bits == 5) 8 else if (qd.bits == 6) 4 else 8 / qd.bits;
-        const p = quantParams(qd);
-        const nthreads: u64 = (@as(u64, p.rows) * @as(u64, p.K)) / pack_factor;
-        const gx: u32 = @intCast(@as(u64, p.K) / pack_factor);
+        const dims = root.mlx_mxfp.stockDequantizeDims(qd.w_rows, qd.k_len, qd.bits);
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8) ext.Error!void {
                 const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -15036,7 +15042,7 @@ const QuantKernel = struct {
                 }
             }
         };
-        return encodeOpAlloc1(&.{ wb, sb, bb }, spec, Runner.run, .{ try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), p.rows, nthreads, gx, fn_name });
+        return encodeOpAlloc1(&.{ wb, sb, bb }, spec, Runner.run, .{ try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.w_rows, dims.nthreads, dims.gx_2d, fn_name });
     }
 
     /// bf16 gather_qmm: row m of out is x[gi.lhs[m]] times w[gi.rhs[m]]^T.

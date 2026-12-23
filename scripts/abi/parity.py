@@ -101,7 +101,7 @@ FORMS = {
     'var_empty': (0, (0, 0), (0, 1, 2, 3)), 'all_any_empty': (0, (0, 0), (0, 1, 2, 3)),
     'prod_all': (1, ANY, (0, 1)), 'prod_axis': (1, (2, 3), (0, 1, 2, 3)),
     'prod_axes': (1, (3, 3), tuple(range(8))), 'prod_empty': (0, (0, 0), 'dtype'),
-    'prod_special': (0, (2, 2), (0, 1)), 'stock_red': (1, (2, 4), tuple(range(12))),
+    'prod_special': (0, (2, 2), (0, 1)), 'stock_red': (1, (2, 4), tuple(range(15))),
     'reduce_new_refusals': (1, (3, 3), None),
     'slice_update_op': (2, (2, 2), tuple(range(24))),
     'slice_update_neg': (2, (2, 2), (0, 1)),
