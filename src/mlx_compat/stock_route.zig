@@ -2056,7 +2056,10 @@ pub fn encodeGemv(
     try enc.setValue(Strides, if (plan.is_b_matrix) &args.batch.b else &args.batch.a, 12);
     if (plan.do_axpby) {
         const bias = args.bias.?;
-        // c has the output's shape, so its step along the output vector is fdc for a row and ldc for a column.
+        // Deliberate difference from MLX 0.33.0, which always steps by c's last stride
+        // (`matmul.cpp:1408`). For a column that is the wrong one: a column sliced from a wider array
+        // has its step in the row stride, and MLX reads other elements. GPU test: "#1369 mlx_addmm adds
+        // the right elements of a column c sliced from a wider array".
         const bias_stride: i32 = if (plan.is_b_matrix) bias.fdc else bias.ldc;
         try enc.setTensorReadOnly(c_opt.?, 2);
         try enc.setValue(f32, &bias.alpha, 7);
