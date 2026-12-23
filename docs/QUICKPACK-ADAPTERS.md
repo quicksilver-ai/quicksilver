@@ -17,7 +17,7 @@ Without an explicit kind, `qpk` infers one from marker files in the repository, 
 - The [Metal primitives overlay](../adapters/mlx-serve-primitives.yaml) keeps the root license and notice files and exposes `src` as source metadata. Use this pattern for header trees, loose Zig files or other projects without a package manifest.
 - Its kind, `raw_asset`, installs the files as source only. An explicit `raw_asset` turns off marker inference, so `qpk` infers no commands or libraries, even when a developer `Makefile` exists. Explicit entrypoints or consumer build overrides can still request execution.
 - A generic overlay, or an overlay with no kind, keeps marker inference.
-- A serving recipe (`recipes/<backend>/*.yaml`) belongs to the `quickdevice` and `qsrv` selection flow. `qpk` rejects a recipe passed as an adapter with `InvalidAdapter`.
+- A [serving recipe](#terms) is not an overlay. `qpk` rejects a recipe passed as an adapter with `InvalidAdapter`.
 
 ## Reproduce the source checks
 
@@ -82,7 +82,11 @@ kernels:
     files: [src/attention]
 ```
 
-Run `qpk lock --endpoint metal` to resolve the selector, then inspect the recorded commit and SHA-256 in `quickpack.lock`. Run `qpk install --endpoint metal` to install from the lock. `qpk install` alone fails with `UnboundEdge` for a tag, branch or range that has no lock entry ([dependency graph](QUICKPACK-GRAPH.md)). If the dependency declares entrypoints, run `qpk resolve attention --endpoint metal`. For `--offline` or `--frozen` replay, repeat the same `--endpoint`. If you installed with `--device`, repeat it too, because the device profile selects the lock section. A serving recipe never overrides package dependencies (see [Terms](#terms)).
+1. Run `qpk lock --endpoint metal` to resolve the selector. Inspect the recorded commit and SHA-256 in `quickpack.lock`.
+2. Run `qpk install --endpoint metal` to install from the lock. `qpk install` alone fails with `UnboundEdge` for a tag, branch or range that has no lock entry ([dependency graph](QUICKPACK-GRAPH.md)).
+3. If the dependency declares entrypoints, run `qpk resolve attention --endpoint metal`.
+
+For `--offline` or `--frozen` replay, repeat the same `--endpoint`. If you installed with `--device`, repeat it too, because the device profile selects the lock section.
 
 ## QuickMetal installation
 

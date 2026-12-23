@@ -14792,25 +14792,6 @@ const QuantKernel = struct {
         return encodeOpAlloc1(&.{ wb, sb, bb }, spec, Runner.run, .{ try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), quantParams(qd), fn_name });
     }
 
-    /// Generic bf16 quantized matmul with transpose: x [M, K] times w [N, K]^T.
-    fn qmmGeneric(qd: QuantDims, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
-        if (qd.x_rows == 0 or qd.n_len == 0) return allocOutputBox(spec.dims, spec.dt);
-        const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_qmm_affine_gen_bf16");
-                enc.setPipeline(pso);
-                try enc.setTensorReadOnly(xt, 0);
-                try enc.setTensorReadOnly(wt, 1);
-                try enc.setTensorReadOnly(st, 2);
-                try enc.setTensorReadOnly(bt, 3);
-                try enc.setTensor(outs[0].outputTensor(), 4);
-                try enc.setValue(QsGatherMmParams, &p, 5);
-                try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
-            }
-        };
-        return encodeOpAlloc1(&.{ xb, wb, sb, bb }, spec, Runner.run, .{ try xb.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), gatherParams(qd, qd.x_rows, null) });
-    }
-
     /// bf16 gather_qmm: row m of out is x[gi.lhs[m]] times w[gi.rhs[m]]^T.
     fn gatherQmm(qd: QuantDims, gi: GatherIndices, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
         if (gi.count == 0 or qd.n_len == 0) return allocOutputBox(spec.dims, spec.dt);
@@ -15044,130 +15025,38 @@ pub fn mlx_quantized_matmul(
         }
     }
     const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return -1;
-    if (qd.out_dtype == .float32 or qd.out_dtype == .float16) {
-        const dt = qd.out_dtype;
-        const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
-        defer xb.release();
-        var out_dims: [ext.types.MAX_DIMS]i32 = xb.meta().shape;
-        const out_last = if (transpose) qd.n_dim else qd.k_dim;
-        out_dims[xb.meta().ndim - 1] = out_last;
-        const out_spec: OutputSpec = .{ .dims = out_dims[0..xb.meta().ndim], .dt = dt };
-        if (qd.x_rows == 0 or out_last == 0) {
-            var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
-            for (0..xb.meta().ndim) |i| sh[i] = @intCast(out_dims[i]);
-            return mlx_zeros(res, &sh, xb.meta().ndim, if (dt == .float32) .float32 else .float16, s);
-        }
-        const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch return -1;
-        defer wb.release();
-        const sb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", scales).?) catch return -1;
-        defer sb.release();
-        const bb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", biases).?) catch return -1;
-        defer bb.release();
-        const x_dt = castBox(xb, dt) catch return -1;
-        defer x_dt.release();
-        const s_dt = castBox(sb, dt) catch return -1;
-        defer s_dt.release();
-        const b_dt = castBox(bb, dt) catch return -1;
-        defer b_dt.release();
-        const out = (qmmStock(qd, transpose, x_dt, wb, s_dt, b_dt, out_spec, s) catch return -1) orelse return -1;
-        assignResult(res, out);
-        return 0;
-    }
-    if (!transpose or !bf16KernelAdmits(qd.out_dtype)) {
-        const wd_box = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
-        const wd = arrFromBox(wd_box);
-        defer _ = mlx_array_free(wd);
-        if (transpose) {
-            var wd_t = mlx_array_new();
-            defer _ = mlx_array_free(wd_t);
-            if (mlx_swapaxes(&wd_t, wd, -1, -2, s) != 0) return -1;
-            return mlx_matmul(res, x, wd_t, s);
-        }
-        return mlx_matmul(res, x, wd, s);
-    }
-
+    const dt = qd.out_dtype;
+    const out_c_dt: mlx_dtype = switch (dt) {
+        .float32 => .float32,
+        .float16 => .float16,
+        .bfloat16 => .bfloat16,
+        else => return failErr("mlx_quantized_matmul: unsupported output dtype"),
+    };
     const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
     defer xb.release();
+    var out_dims: [ext.types.MAX_DIMS]i32 = xb.meta().shape;
+    const out_last = if (transpose) qd.n_dim else qd.k_dim;
+    out_dims[xb.meta().ndim - 1] = out_last;
+    const out_spec: OutputSpec = .{ .dims = out_dims[0..xb.meta().ndim], .dt = dt };
+    if (qd.x_rows == 0 or out_last == 0) {
+        var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..xb.meta().ndim) |i| sh[i] = @intCast(out_dims[i]);
+        return mlx_zeros(res, &sh, xb.meta().ndim, out_c_dt, s);
+    }
     const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch return -1;
     defer wb.release();
     const sb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", scales).?) catch return -1;
     defer sb.release();
     const bb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", biases).?) catch return -1;
     defer bb.release();
-
-    const x_bf = castBox(xb, .bfloat16) catch return -1;
-    defer x_bf.release();
-    const s_bf = castBox(sb, .bfloat16) catch return -1;
-    defer s_bf.release();
-    const b_bf = castBox(bb, .bfloat16) catch return -1;
-    defer b_bf.release();
-
-    var out_dims: [ext.types.MAX_DIMS]i32 = x_bf.meta().shape;
-    out_dims[x_bf.meta().ndim - 1] = qd.n_dim;
-    const out_spec: OutputSpec = .{ .dims = out_dims[0..x_bf.meta().ndim], .dt = .bfloat16 };
-
-    const out: *ArrayBox = (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec, s) catch return -1) orelse
-        if (qd.group_size == 64 and (qd.bits == 4 or qd.bits == 2)) blk_qmm: {
-            const ac_q = activeContext() catch return -1;
-            defer ac_q.release();
-            const ctx_q = ac_q.ctx;
-            const x_bf_t = x_bf.gpuTensor() catch return -1;
-            const wb_t = wb.gpuTensor() catch return -1;
-            const s_bf_t = s_bf.gpuTensor() catch return -1;
-            const b_bf_t = b_bf.gpuTensor() catch return -1;
-            const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
-                ctx_q.dev,
-                qd.x_rows,
-                qd.n_len,
-                qd.k_len,
-                qd.bits,
-                x_bf_t.byteOffset(),
-                wb_t.byteOffset(),
-                s_bf_t.byteOffset(),
-            );
-            if (qd.bits == 4) {
-                const Runner = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor) ext.Error!void {
-                        const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
-                        const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
-                        return ext.ops.mlx_abi.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc, abi_order);
-                    }
-                };
-                if (scratch_bytes > 0) {
-                    const s_len = std.math.cast(i32, scratch_bytes) orelse return -1;
-                    const s_dims = [_]i32{s_len};
-                    const outs = encodeOpAllocN(2, &.{ x_bf, wb, s_bf, b_bf }, .{
-                        .{ .dims = &s_dims, .dt = .uint8 },
-                        out_spec,
-                    }, Runner.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-                    outs[0].release();
-                    break :blk_qmm outs[1];
-                }
-                break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, Runner.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-            } else {
-                const RunnerQ2 = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor) ext.Error!void {
-                        const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
-                        const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
-                        return ext.ops.mlx_abi.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc, abi_order);
-                    }
-                };
-                if (scratch_bytes > 0) {
-                    const s_len = std.math.cast(i32, scratch_bytes) orelse return -1;
-                    const s_dims = [_]i32{s_len};
-                    const outs = encodeOpAllocN(2, &.{ x_bf, wb, s_bf, b_bf }, .{
-                        .{ .dims = &s_dims, .dt = .uint8 },
-                        out_spec,
-                    }, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-                    outs[0].release();
-                    break :blk_qmm outs[1];
-                }
-                break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
-            }
-        } else (QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1);
-    defer out.release();
-
-    assignRetained(res, out);
+    const x_dt = castBox(xb, dt) catch return -1;
+    defer x_dt.release();
+    const s_dt = castBox(sb, dt) catch return -1;
+    defer s_dt.release();
+    const b_dt = castBox(bb, dt) catch return -1;
+    defer b_dt.release();
+    const out = (qmmStock(qd, transpose, x_dt, wb, s_dt, b_dt, out_spec, s) catch return -1) orelse return -1;
+    assignResult(res, out);
     return 0;
 }
 

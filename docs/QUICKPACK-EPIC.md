@@ -1,6 +1,6 @@
 # Quickpack and Quickdevice epic
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21.
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. "We" is the Quicksilver maintainers. We checked the lock and store sentences against e1df9175 on 2026-12-22.
 
 [Support and layout](QUICKPACK-SUPPORT.md) · [Roadmap](EPIC.md) · [Installation design](QUICKPACK-DESIGN.md) · [CLI source](../packages/quickpack/src/) · [Probe source](../packages/quickdevice/src/)
 
@@ -18,7 +18,7 @@ The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation e
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 
-Version the manifest, lock and installation record. Write version 4 locks with one section per `(backend, os, arch)` triple. Specify migrations, backend-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
+Version the manifest, lock and installation record. Write locks with one section per `(backend, os, arch)` triple. [The lock](QUICKPACK-DESIGN.md#the-lock) owns the current version. Specify migrations, backend-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
 
 **Exit** Two clean workspaces resolve the same pinned inputs to byte-identical canonical locks. Frozen mode refuses drift without rewriting files. Offline installation with a warm store makes zero network requests. A missing object reports its digest and dependency chain. A previous-version project has an explicit migration fixture.
 
@@ -32,7 +32,7 @@ Give Quickdevice a versioned profile and fixture corpus. Record the provenance o
 
 ## [Q3](https://github.com/quicksilver-ai/quicksilver/issues/42) · Install and recover
 
-Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record the detected licenses and notices for native and vendored inputs. Run one `qpk` command at a time per project and store. Recover interrupted [generations](QUICKPACK-DESIGN.md#terms) before the next command reads project state. Protect active rollback chains during garbage collection.
+Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record the detected licenses and notices for native and vendored inputs. Run one `qpk` command at a time per project. Synchronize access to the shared per-user store across projects. Recover interrupted [generations](QUICKPACK-DESIGN.md#terms) before the next command reads project state. Protect active rollback chains during garbage collection.
 
 **Exit** Inject interruption at every transition, disk exhaustion and simultaneous writers. Readers see one complete generation. Tampered content, denied licenses and unauthorized scripts never activate. Rollback works offline. Reclamation preserves pinned and in-use history [slots](QUICKPACK-DESIGN.md#terms).
 
