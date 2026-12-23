@@ -28,8 +28,38 @@ pub fn digest(
     overlay: anytype,
     patches: anytype,
 ) [64]u8 {
+    return digestCommand(
+        build_path,
+        name,
+        .{ .shell = command },
+        source,
+        prepared,
+        identity,
+        endpoint,
+        section_key,
+        overlay,
+        patches,
+    );
+}
+
+pub fn digestCommand(
+    build_path: []const u8,
+    name: []const u8,
+    command: manifest.BuildCommandView,
+    source: []const u8,
+    prepared: []const u8,
+    identity: []const u8,
+    endpoint: []const u8,
+    section_key: []const u8,
+    overlay: anytype,
+    patches: anytype,
+) [64]u8 {
     var hash = Sha.init(.{});
-    for ([_][]const u8{ "qpk-build-v4", build_path, name, command, source, prepared, identity, endpoint, section_key }) |v| field(&hash, v);
+    field(&hash, "qpk-build-v4");
+    field(&hash, build_path);
+    field(&hash, name);
+    command.hashApprovalSlot(&hash);
+    for ([_][]const u8{ source, prepared, identity, endpoint, section_key }) |v| field(&hash, v);
     for (patches) |patch| {
         field(&hash, patch.path);
         field(&hash, patch.sha256);

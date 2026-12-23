@@ -234,7 +234,7 @@ pub const ExtraDep = struct {
         errdefer if (rev_d) |s| a.free(s);
         const sha_d = if (self.sha256) |s| try a.dupe(u8, s) else null;
         errdefer if (sha_d) |s| a.free(s);
-        const build_d = if (self.build_cmd) |s| try a.dupe(u8, s) else null;
+        const build_d = if (self.build_cmd) |s| try manifest.BuildSpec.fromShellAlloc(a, s) else null;
         return .{
             .name = name_d,
             .kind = self.kind,
@@ -267,7 +267,7 @@ pub const ExtraDep = struct {
         errdefer if (rev_d) |s| a.free(s);
         const sha_d = if (d.sha256) |s| try a.dupe(u8, s) else null;
         errdefer if (sha_d) |s| a.free(s);
-        const build_d = if (d.build_cmd) |s| try a.dupe(u8, s) else null;
+        const build_d = if (d.build_cmd) |*b| if (b.legacyShell()) |s| try a.dupe(u8, s) else null else null;
         return .{
             .name = name_d,
             .kind = d.kind,
@@ -1236,7 +1236,7 @@ pub fn detectAndSynthesize(
             errdefer if (sym_d) |s| allocator.free(s);
             const shut_d = if (shut_owned) |sh| try allocator.dupe(u8, sh) else null;
             errdefer if (shut_d) |sh| allocator.free(sh);
-            const bld_d = if (build_owned) |b| try allocator.dupe(u8, b) else null;
+            const bld_d = if (build_owned) |b| try manifest.BuildSpec.fromShellAlloc(allocator, b) else null;
             break :blk_ep .{
                 .library = lib_d,
                 .symbol = sym_d,

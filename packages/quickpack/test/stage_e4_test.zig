@@ -68,16 +68,16 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
     const StageCase = struct {
         name: []u8,
         files: [][]u8,
-        build_cmd: []u8,
+        build_cmd: manifest.BuildSpec,
     };
 
     var cases: std.ArrayListUnmanaged(StageCase) = .empty;
     defer {
-        for (cases.items) |c| {
+        for (cases.items) |*c| {
             a.free(c.name);
             for (c.files) |f| a.free(f);
             a.free(c.files);
-            a.free(c.build_cmd);
+            c.build_cmd.deinit(a);
         }
         cases.deinit(a);
     }
@@ -94,7 +94,7 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
         try cases.append(a, .{
             .name = try a.dupe(u8, "backend:metal"),
             .files = files_copy,
-            .build_cmd = try a.dupe(u8, metal_dep.build_cmd.?),
+            .build_cmd = try metal_dep.build_cmd.?.clone(a),
         });
     }
 
@@ -164,7 +164,7 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
                 try cases.append(a, .{
                     .name = try std.fmt.allocPrint(a, "{s}:{s}", .{ mrel, dep.name }),
                     .files = files_copy,
-                    .build_cmd = try a.dupe(u8, dep.build_cmd.?),
+                    .build_cmd = try dep.build_cmd.?.clone(a),
                 });
             }
         }
@@ -172,9 +172,21 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
 
     try std.testing.expect(cases.items.len >= 1);
 
+    const host_os: []const u8 = switch (builtin.os.tag) {
+        .macos => "macos",
+        .linux => "linux",
+        else => return error.SkipZigTest,
+    };
+
     // 3. Stage each case via qpk's own `fetcher.copySelection` and run `build_cmd` verbatim
     //    with isolated scratch HOME, TMPDIR, and ZIG_GLOBAL_CACHE_DIR.
-    for (cases.items, 0..) |sc, idx| {
+    for (cases.items, 0..) |*sc, idx| {
+        const resolved = sc.build_cmd.resolveForOs(host_os) orelse continue;
+        var disp_w = std.Io.Writer.Allocating.init(a);
+        defer disp_w.deinit();
+        try resolved.writeDisplay(&disp_w.writer);
+        const cmd_disp = disp_w.written();
+
         const stage_dir = try std.fmt.allocPrint(a, "{s}/stage-{d}", .{ tmp_abs, idx });
         defer a.free(stage_dir);
         const home_rel = try std.fmt.allocPrint(a, "home-{d}", .{idx});
@@ -197,9 +209,21 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
 
         try fetcher.copySelection(a, io, archive_dir, stage_dir, sc.files);
 
-        const shell_cmd = "cd \"$1\" && HOME=\"$2\" TMPDIR=\"$3\" ZIG_GLOBAL_CACHE_DIR=\"$4\" exec /bin/sh -c \"$5\"";
+        var run_args: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer run_args.deinit(a);
+        switch (resolved) {
+            .shell => |cmd_str| {
+                const shell_cmd = "cd \"$1\" && HOME=\"$2\" TMPDIR=\"$3\" ZIG_GLOBAL_CACHE_DIR=\"$4\" exec /bin/sh -c \"$5\"";
+                try run_args.appendSlice(a, &.{ "/bin/sh", "-c", shell_cmd, "--", stage_dir, scratch_home, scratch_tmp, scratch_gc, cmd_str });
+            },
+            .exec => |exec_args| {
+                const exec_cmd = "cd \"$1\" && export HOME=\"$2\" TMPDIR=\"$3\" ZIG_GLOBAL_CACHE_DIR=\"$4\" && shift 4 && exec \"$@\"";
+                try run_args.appendSlice(a, &.{ "/bin/sh", "-c", exec_cmd, "--", stage_dir, scratch_home, scratch_tmp, scratch_gc });
+                try run_args.appendSlice(a, exec_args);
+            },
+        }
         const res = try std.process.run(a, io, .{
-            .argv = &.{ "/bin/sh", "-c", shell_cmd, "--", stage_dir, scratch_home, scratch_tmp, scratch_gc, sc.build_cmd },
+            .argv = run_args.items,
             .stdout_limit = .limited(2 * 1024 * 1024),
             .stderr_limit = .limited(2 * 1024 * 1024),
         });
@@ -209,10 +233,10 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
         if (res.term != .exited or res.term.exited != 0) {
             std.debug.print(
                 "E4 FAIL stage '{s}' ({d} files, cmd='{s}'):\nstdout:\n{s}\nstderr:\n{s}\n",
-                .{ sc.name, sc.files.len, sc.build_cmd, res.stdout, res.stderr },
+                .{ sc.name, sc.files.len, cmd_disp, res.stdout, res.stderr },
             );
             return error.StagedBuildFailed;
         }
-        std.debug.print("PASS E4 stage '{s}' ({d} files, cmd='{s}')\n", .{ sc.name, sc.files.len, sc.build_cmd });
+        std.debug.print("PASS E4 stage '{s}' ({d} files, cmd='{s}')\n", .{ sc.name, sc.files.len, cmd_disp });
     }
 }

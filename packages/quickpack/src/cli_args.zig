@@ -46,6 +46,8 @@ pub const Passthrough = enum {
     after_script,
     /// `--` ends flag parsing; remaining tokens become positionals (e.g. `qpk scan -- -path`).
     double_dash_positionals,
+    /// `--` ends flag parsing; remaining tokens go to `parsed.passthrough` (e.g. `qpk build -- -Dfoo`).
+    after_double_dash,
 };
 
 pub const CommandId = enum {
@@ -65,6 +67,7 @@ pub const CommandId = enum {
     approve,
     lock,
     install,
+    build,
     update,
     update_quicksilver,
     adapt,
@@ -488,6 +491,13 @@ pub const COMMANDS = [_]Spec{
         .summary = "List configured entrypoints, dependencies, and scripts",
     },
     .{
+        .id = .build,
+        .name = "build",
+        .flags = &TARGET_AND_GLOBAL_FLAGS,
+        .passthrough = .after_double_dash,
+        .summary = "Build the project using entrypoints.<ep>.build, scripts.build, or build.zig",
+    },
+    .{
         .id = .run,
         .name = "run",
         .flags = &TARGET_AND_GLOBAL_FLAGS,
@@ -764,7 +774,7 @@ fn parseWithParent(
 
         if (after_double_dash) {
             switch (spec.passthrough) {
-                .after_script => try parsed.passthrough.append(allocator, tok),
+                .after_script, .after_double_dash => try parsed.passthrough.append(allocator, tok),
                 .double_dash_positionals => {
                     if (spec.positionals.max) |max_pos| {
                         if (parsed.positionals.items.len >= max_pos) {
@@ -804,7 +814,7 @@ fn parseWithParent(
                     setDiag(diag_opt, .{ .kind = .too_few_positionals, .spec = spec, .parent = parent, .token = "<script>" });
                     return error.InvalidArgs;
                 },
-                .double_dash_positionals => {
+                .double_dash_positionals, .after_double_dash => {
                     after_double_dash = true;
                     continue;
                 },
@@ -1000,6 +1010,9 @@ fn writeSpecLine(w: anytype, parent: ?*const Spec, spec: *const Spec) !void {
             try w.writeAll(pn);
         }
         for (spec.flags) |f| try writeFlagSynopsis(w, f);
+        if (spec.passthrough == .after_double_dash) {
+            try w.writeAll(" [-- args...]");
+        }
     }
     try w.writeAll("\n    ");
     try w.writeAll(spec.summary);

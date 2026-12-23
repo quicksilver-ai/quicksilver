@@ -148,6 +148,7 @@ pub const UnitId = enum {
     kg_ops_mlx_steel_gemm_segmented,
     kg_ops_mlx_steel_gemm_segmented_nax,
     kg_ops_mlx_sort,
+    kg_ops_mlx_compiled_act,
     kg_ops_mlx_ternary,
     kg_ops_mlx_all_binary,
     kg_ops_mlx_all_dot,
@@ -1046,6 +1047,13 @@ pub const static_units = [_]Unit{
         .source = kg_ops_steel_msl.qs_mlx_steel_gemm_segmented_nax,
         .modes = &.{.mlx_stock},
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_mlx_compiled_act,
+        .name = "qs_mlx_compiled_act.metal",
+        .source = kg_ops_steel_msl.qs_mlx_compiled_act,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
     },
     .{
         .id = .kg_ops_mlx_sort,

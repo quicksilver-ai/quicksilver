@@ -260,9 +260,9 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         dep.sha256 = dup;
     }
     if (explicit_build) |bc| {
-        const dup = try allocator.dupe(u8, bc);
-        if (dep.build_cmd) |old| allocator.free(old);
-        dep.build_cmd = dup;
+        const parsed_b = try manifest.BuildSpec.fromShellAlloc(allocator, bc);
+        if (dep.build_cmd) |*old| old.deinit(allocator);
+        dep.build_cmd = parsed_b;
     }
 
     // Fail closed on legacy v1/v2 lockfiles before editing quickpack.yaml.
@@ -950,10 +950,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try qsyaml.writeScalar(w, sh);
         try w.writeByte('\n');
     }
-    if (resolved.build) |bc| {
-        try w.writeAll("build: ");
-        try qsyaml.writeScalar(w, bc);
-        try w.writeByte('\n');
+    if (resolved.build) |*bc| {
+        try bc.writeYamlField(w, "", "build");
     }
     const out = try aw.toOwnedSlice();
     defer allocator.free(out);
@@ -2388,8 +2386,15 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         ancestors[1] = d.name;
         printTransitiveTree(allocator, list_entries, d.name, 1, &ancestors, 2);
     }
-    if (m.scripts.items.len > 0) {
-        std.debug.print("Scripts ({d}):\n", .{m.scripts.items.len});
+    const script_count = m.scripts.items.len + @as(usize, if (m.build_script != null) 1 else 0);
+    if (script_count > 0) {
+        std.debug.print("Scripts ({d}):\n", .{script_count});
+        if (m.build_script) |*bs| {
+            var bs_aw: std.Io.Writer.Allocating = .init(allocator);
+            defer bs_aw.deinit();
+            try bs.writeYamlField(&bs_aw.writer, "  ", "build");
+            std.debug.print("{s}", .{bs_aw.written()});
+        }
         for (m.scripts.items) |s| {
             std.debug.print("  {s}: {s}\n", .{ s.name, s.cmd });
         }
@@ -3096,6 +3101,43 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
 }
 
+fn cmdBuild(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+
+    var gen = try fetcher.openGeneration(gpa, io);
+    defer gen.deinit();
+    var m_opt = try parseOptionalManifest(gpa, &gen);
+    defer if (m_opt) |*m| m.deinit();
+    var rc = try target_context.resolveTargetContext(
+        gpa,
+        io,
+        ctx.cli_env.targetEnv(),
+        if (m_opt) |*m| m else null,
+        explicit_ep,
+        explicit_dev,
+    );
+    defer rc.deinit(gpa);
+    recipe.printDeviceSummaryLine(rc.triple(), &rc.probe);
+    const exit_code = runner.runBuildWithDeclaration(
+        gpa,
+        io,
+        ctx.env,
+        ctx.cli_env.runEnv(),
+        if (m_opt) |*m| m else null,
+        parsed.passthrough.items,
+        &rc,
+    ) catch |err| {
+        if (err == error.NoBuildDefined) {
+            std.debug.print("qpk build: no build command configured (set entrypoints.<ep>.build, scripts.build, or add build.zig)\n", .{});
+        }
+        return err;
+    };
+    if (exit_code != 0) std.process.exit(exit_code);
+}
+
 fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const gpa = ctx.gpa;
     const io = ctx.io;
@@ -3140,6 +3182,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .approve => cmdApprove,
         .lock => cmdLock,
         .install => cmdInstall,
+        .build => cmdBuild,
         .update => cmdUpdate,
         .update_quicksilver => cmdRuntimeInstall,
         .adapt => cmdAdapt,

@@ -63,6 +63,7 @@ kernels/qs_mlx_steel_gemm_masked.metal	metal	mlx_stock
 kernels/qs_mlx_steel_gemm_segmented.metal	metal	mlx_stock
 kernels/qs_mlx_steel_gemm_segmented_nax.metal	metal	mlx_stock
 kernels/qs_mlx_sort.metal	metal	mlx_stock
+kernels/qs_mlx_compiled_act.metal	metal	mlx_safe
 kernels/qs_mlx_ternary.metal	metal	mlx_stock
 kernels/qs_mlx_all_binary.metal	metal	mlx_stock
 kernels/qs_mlx_all_dot.metal	metal	mlx_stock
