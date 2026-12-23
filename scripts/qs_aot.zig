@@ -1801,6 +1801,11 @@ const DumpModeRecord = struct {
     macro_mask: u32,
 };
 
+const DumpHeaderRecord = struct {
+    path: []const u8,
+    sha256: [64]u8,
+};
+
 const DumpUnitRecord = struct {
     id: ?[]const u8,
     name: []const u8,
@@ -1812,6 +1817,7 @@ const DumpUnitRecord = struct {
     aot: []const u8,
     is_generated: bool,
     entries: []const []const u8,
+    headers: []const DumpHeaderRecord,
     modes: []const DumpModeRecord,
 };
 
@@ -1853,6 +1859,14 @@ fn writeUnitDump(
             break :blk arr;
         } else &.{};
 
+        const header_recs = try aa.alloc(DumpHeaderRecord, u.headers.len);
+        for (u.headers, 0..) |hdr, hi| {
+            header_recs[hi] = .{
+                .path = hdr.path,
+                .sha256 = std.fmt.bytesToHex(metal_units.sourceSha256(hdr.source), .lower),
+            };
+        }
+
         const mode_recs = try aa.alloc(DumpModeRecord, u.modes.len);
         for (u.modes, 0..) |mode, mi| {
             const opts = metal_units.compileOptions(mode, u.metal_std);
@@ -1879,6 +1893,7 @@ fn writeUnitDump(
             .aot = @tagName(u.aot),
             .is_generated = u.is_generated,
             .entries = entries_slice,
+            .headers = header_recs,
             .modes = mode_recs,
         };
     }
@@ -2290,10 +2305,24 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
         const id_val = uobj.get("id").?;
         if (id_val != .string) continue;
         const id_str = id_val.string;
-        if (std.mem.eql(u8, id_str, "kg_llm_core")) saw_core = true;
-        if (std.mem.eql(u8, id_str, "kg_llm_argmax_partials")) saw_argmax = true;
+        if (std.mem.eql(u8, id_str, "kg_llm_core")) {
+            saw_core = true;
+            const hdrs_arr = uobj.get("headers").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), hdrs_arr.len);
+            try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
+        }
+        if (std.mem.eql(u8, id_str, "kg_llm_argmax_partials")) {
+            saw_argmax = true;
+            const hdrs_arr = uobj.get("headers").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), hdrs_arr.len);
+            try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
+        }
         if (std.mem.eql(u8, id_str, "kg_llm_transcendental")) {
             saw_trans = true;
+            const hdrs_arr = uobj.get("headers").?.array.items;
+            try std.testing.expectEqual(@as(usize, 2), hdrs_arr.len);
+            try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
+            try std.testing.expectEqualStrings("packages/groups/common/include/qs_rope_math.h", hdrs_arr[1].object.get("path").?.string);
             const src_file = uobj.get("source_file").?.string;
             const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(dumped_msl);

@@ -2145,6 +2145,33 @@ inline void qs_argmax_combine(thread V& bv, thread uint& bi, V ov, uint oi) {
     }
 }
 
+template <>
+inline void qs_argmax_combine<float>(thread float& bv, thread uint& bi, float ov, uint oi) {
+    if (oi != 0xFFFFFFFFu) {
+        if (bi == 0xFFFFFFFFu || qs_argmax_better_mlx(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+}
+
+inline void qs_argmax_fast_step_f32(float ov, uint oi, thread float& bv, thread uint& bi, thread uint& max_mag) {
+    max_mag = metal::max(max_mag, as_type<uint>(ov) & 0x7FFFFFFFu);
+    if (bi == 0xFFFFFFFFu || ov > bv) {
+        bv = ov;
+        bi = oi;
+    }
+}
+
+inline void qs_argmax_fast_step_bf16(ushort raw, uint oi, thread float& bv, thread uint& bi, thread ushort& max_mag) {
+    max_mag = metal::max(max_mag, ushort(raw & 0x7FFFu));
+    const float ov = float(as_type<bfloat16_t>(raw));
+    if (bi == 0xFFFFFFFFu || ov > bv) {
+        bv = ov;
+        bi = oi;
+    }
+}
+
 template <typename V>
 inline void qs_argmax_simd_reduce(thread V& bv, thread uint& bi, uint lane) {
     for (ushort delta = 16u; delta > 0u; delta >>= 1) {
@@ -2181,20 +2208,20 @@ inline void qs_argmax_tg_reduce(
     }
 }
 
-inline void qs_argmax_scan4_f32(const device float* ptr, uint base_idx, thread float& bv, thread uint& bi) {
+inline void qs_argmax_scan4_f32_fast(const device float* ptr, uint base_idx, thread float& bv, thread uint& bi, thread uint& max_mag) {
     const float4 v = *(const device float4*)ptr;
-    qs_argmax_combine(bv, bi, v.x, base_idx);
-    qs_argmax_combine(bv, bi, v.y, base_idx + 1u);
-    qs_argmax_combine(bv, bi, v.z, base_idx + 2u);
-    qs_argmax_combine(bv, bi, v.w, base_idx + 3u);
+    qs_argmax_fast_step_f32(v.x, base_idx, bv, bi, max_mag);
+    qs_argmax_fast_step_f32(v.y, base_idx + 1u, bv, bi, max_mag);
+    qs_argmax_fast_step_f32(v.z, base_idx + 2u, bv, bi, max_mag);
+    qs_argmax_fast_step_f32(v.w, base_idx + 3u, bv, bi, max_mag);
 }
 
-inline void qs_argmax_scan4_bf16(const device bfloat16_t* ptr, uint base_idx, thread float& bv, thread uint& bi) {
+inline void qs_argmax_scan4_bf16_fast(const device bfloat16_t* ptr, uint base_idx, thread float& bv, thread uint& bi, thread ushort& max_mag) {
     const ushort4 v = *(const device ushort4*)ptr;
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.x)), base_idx);
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.y)), base_idx + 1u);
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.z)), base_idx + 2u);
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.w)), base_idx + 3u);
+    qs_argmax_fast_step_bf16(v.x, base_idx, bv, bi, max_mag);
+    qs_argmax_fast_step_bf16(v.y, base_idx + 1u, bv, bi, max_mag);
+    qs_argmax_fast_step_bf16(v.z, base_idx + 2u, bv, bi, max_mag);
+    qs_argmax_fast_step_bf16(v.w, base_idx + 3u, bv, bi, max_mag);
 }
 
 inline void qs_argmax_scan4_i32(const device int* ptr, uint base_idx, thread int& bv, thread uint& bi) {
@@ -2228,29 +2255,45 @@ inline void qs_argmax_scan_chunk<float, float>(
     thread uint& bi) {
     const uint stride = lsize_x * 4u;
     uint idx = tid * 4u;
+    uint max_mag = 0u;
     if ((size_t(row) & 15ul) == 0ul) {
         for (uint b = 0u; b < blocks; ++b) {
-            qs_argmax_scan4_f32(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_f32_fast(row + idx, start_idx + idx, bv, bi, max_mag);
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         if (tail_off + 4u <= extra) {
-            qs_argmax_scan4_f32(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_f32_fast(row + idx, start_idx + idx, bv, bi, max_mag);
         } else {
             for (uint j = 0u; tail_off + j < extra; ++j) {
-                qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
+                qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
             }
         }
     } else {
         for (uint b = 0u; b < blocks; ++b) {
             for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
+                qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
             }
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
+            qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
+        }
+    }
+    if (max_mag > 0x7F800000u) {
+        bv = -INFINITY;
+        bi = 0xFFFFFFFFu;
+        idx = tid * 4u;
+        for (uint b = 0u; b < blocks; ++b) {
+            for (uint j = 0u; j < 4u; ++j) {
+                qs_argmax_combine<float>(bv, bi, row[idx + j], start_idx + idx + j);
+            }
+            idx += stride;
+        }
+        const uint tail_off = tid * 4u;
+        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
+            qs_argmax_combine<float>(bv, bi, row[idx + j], start_idx + idx + j);
         }
     }
 }
@@ -2267,29 +2310,45 @@ inline void qs_argmax_scan_chunk<bfloat16_t, float>(
     thread uint& bi) {
     const uint stride = lsize_x * 4u;
     uint idx = tid * 4u;
+    ushort max_mag = 0u;
     if ((size_t(row) & 7ul) == 0ul) {
         for (uint b = 0u; b < blocks; ++b) {
-            qs_argmax_scan4_bf16(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_bf16_fast(row + idx, start_idx + idx, bv, bi, max_mag);
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         if (tail_off + 4u <= extra) {
-            qs_argmax_scan4_bf16(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_bf16_fast(row + idx, start_idx + idx, bv, bi, max_mag);
         } else {
             for (uint j = 0u; tail_off + j < extra; ++j) {
-                qs_argmax_combine(bv, bi, float(row[idx + j]), start_idx + idx + j);
+                qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
             }
         }
     } else {
         for (uint b = 0u; b < blocks; ++b) {
             for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_combine(bv, bi, float(row[idx + j]), start_idx + idx + j);
+                qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
             }
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_combine(bv, bi, float(row[idx + j]), start_idx + idx + j);
+            qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
+        }
+    }
+    if (max_mag > 0x7F80u) {
+        bv = -INFINITY;
+        bi = 0xFFFFFFFFu;
+        idx = tid * 4u;
+        for (uint b = 0u; b < blocks; ++b) {
+            for (uint j = 0u; j < 4u; ++j) {
+                qs_argmax_combine<float>(bv, bi, float(row[idx + j]), start_idx + idx + j);
+            }
+            idx += stride;
+        }
+        const uint tail_off = tid * 4u;
+        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
+            qs_argmax_combine<float>(bv, bi, float(row[idx + j]), start_idx + idx + j);
         }
     }
 }
@@ -2653,19 +2712,15 @@ inline void qs_softmax_small_impl(
     const size_t step = size_t(p.inner);
     const uint R = p.reduce_len;
 
-    float m = -INFINITY;
+    float m = -metal::numeric_limits<float>::max();
     for (uint r = 0; r < R; ++r) {
-        m = metal::max(m, float(src[base + size_t(r) * step]));
-    }
-    if (!metal::isfinite(m)) {
-        for (uint r = 0; r < R; ++r) dst[base + size_t(r) * step] = OutT(0.0f);
-        return;
+        m = qs_fmax_mlx_ge(m, float(src[base + size_t(r) * step]));
     }
     float s = 0.0f;
     for (uint r = 0; r < R; ++r) {
         s += metal::exp(float(src[base + size_t(r) * step]) - m);
     }
-    const float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    const float inv_s = 1.0f / s;
     for (uint r = 0; r < R; ++r) {
         const float w = metal::exp(float(src[base + size_t(r) * step]) - m) * inv_s;
         dst[base + size_t(r) * step] = OutT(w);
@@ -2690,24 +2745,20 @@ inline void qs_softmax_tree_impl(
     const size_t step = size_t(p.inner);
     const uint R = p.reduce_len;
 
-    float acc_m = -INFINITY;
+    float acc_m = -metal::numeric_limits<float>::max();
     for (uint r = tid; r < R; r += 256u) {
-        acc_m = metal::max(acc_m, float(src[base + size_t(r) * step]));
+        acc_m = qs_fmax_mlx_ge(acc_m, float(src[base + size_t(r) * step]));
     }
-    const float sg_m = simd_max(acc_m);
+    const float sg_m = qs_simd32_max_mlx_f32(acc_m);
     if (lane == 0u) sg_buf[sgi] = sg_m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         float m = sg_buf[0];
-        for (uint s = 1u; s < 8u; ++s) m = metal::max(m, sg_buf[s]);
+        for (uint s = 1u; s < 8u; ++s) m = qs_fmax_mlx_ge(m, sg_buf[s]);
         sg_buf[0] = m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float m_tot = sg_buf[0];
-    if (!metal::isfinite(m_tot)) {
-        for (uint r = tid; r < R; r += 256u) dst[base + size_t(r) * step] = OutT(0.0f);
-        return;
-    }
 
     float acc_s = 0.0f;
     for (uint r = tid; r < R; r += 256u) {
@@ -2719,7 +2770,7 @@ inline void qs_softmax_tree_impl(
     if (tid == 0u) {
         float tot = 0.0f;
         for (uint s = 0; s < 8u; ++s) tot += sg_buf[s];
-        sg_buf[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+        sg_buf[0] = 1.0f / tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_s = sg_buf[0];

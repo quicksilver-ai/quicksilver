@@ -5,8 +5,8 @@
 //! Zero dependency on MLX or vendored MLX `steel/` headers. All kernels live in
 //! `packages/groups/nax/kernels/qs_mxfp.metal` (single-owner `quickgroup-nax` unit,
 //! AOT-precompiled via `precompiled_metallibs` when Metal 4 is available, with transparent
-//! runtime compilation fallback) and compile with `.math_mode = .mlx_safe` when the caller's
-//! `order` is `.mlx`, or `.fast` otherwise.
+//! runtime compilation fallback) with pipeline math mode owned by `math_mode.resolveOrderMode`
+//! (`.native` follows `fromOrder(.fast_lossless)` / `metal_units.primaryMode(.qs_mxfp)`; `.mlx_abi` compiles `.mlx_stock`).
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -24,6 +24,7 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
 pub const SOURCE: []const u8 = @import("quickgroup_nax").MXFP_MSL;
 
@@ -163,7 +164,7 @@ pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Ker
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = types.resolveMode(caller, order, .fast, .mlx_safe),
+        .math_mode = types.resolveOrderMode(caller, order, metal_units.primaryMode(.qs_mxfp)),
     };
 }
 

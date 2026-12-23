@@ -334,6 +334,8 @@ pub const rows = [_]Row{
             .{ .path = "src/encoder.zig" },
             .{ .path = "src/replay.zig", .decl = "ReplayGraph.bakeReplayBatch" },
             .{ .path = "src/replay.zig", .decl = "ReplayGraph.replayWithMode" },
+            // Holds back and reorders commands that `Encoder` has already validated (#579).
+            .{ .path = "src/mlx_compat/order_window.zig" },
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/cuda.zig" },
@@ -342,6 +344,41 @@ pub const rows = [_]Row{
             .{ .path = "src/backend/registry.zig" },
         },
         .allow = &.{
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.start" },
+                .name = "encSetKernel",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.start" },
+                .name = "encLaunchBlocks",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.start" },
+                .name = "encLaunchThreads",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.op" },
+                .name = "encSetKernel",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.op" },
+                .name = "encLaunchThreads",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
             .{
                 .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "makeMockVTable" },
                 .name = "encLaunchBlocks",
@@ -747,6 +784,7 @@ test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, wit
             "src/backend/cuda.zig",
             "src/backend/hip.zig",
             "src/backend/rdna4_hsa.zig",
+            "src/mlx_compat/order_window.zig",
             "src/backend/registry.zig",
         };
         const bad_z2_cases = [_]struct { src: []const u8, col: u32 }{

@@ -3758,3 +3758,58 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     try std.testing.expectEqual(active_before, active_post_borrow);
     for (borrowed, 0..) |v, i| try std.testing.expectEqual(@as(u8, @truncate(i ^ 0x5A)), v);
 }
+
+test "gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+    const N: usize = 1024;
+    var init_vals: [N]u32 = undefined;
+    for (&init_vals, 0..) |*v, i| v.* = @intCast(i);
+    const sh = [_]c_int{@intCast(N)};
+    const in_names = m.mlx_vector_string_new_data(&.{"x"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(&.{"y"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(N), 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const k = m.mlx_fast_metal_kernel_new("replay_then_eager_plus_one", in_names, out_names,
+        \\uint i = thread_position_in_grid.x;
+        \\if (i < 1024u) { y[i] = x[i] + 1u; }
+    , "", true, false);
+    defer _ = m.mlx_fast_metal_kernel_free(k);
+    const x = m.mlx_array_new_data(&init_vals, &sh, 1, .uint32);
+    defer _ = m.mlx_array_free(x);
+
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    defer ng.deinit();
+    try ng.beginCaptureDefault();
+    const dyn_x = try ng.bindDynamic(x);
+    defer _ = m.mlx_array_free(dyn_x);
+    const in_v = m.mlx_vector_array_new_value(dyn_x);
+    defer _ = m.mlx_vector_array_free(in_v);
+    var outs = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, k, in_v, cfg, gs));
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, 0));
+    try ng.finalizeCapture(&.{y});
+
+    // An eager op first, so the eager encoder (and its window) is open when the graph replays.
+    var a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(a);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&a, x, x, gs));
+    var r = [_]m.mlx_array{m.mlx_array_new()};
+    defer _ = m.mlx_array_free(r[0]);
+    _ = try ng.replayAsync(&.{x}, &r);
+    var z = m.mlx_array_new();
+    defer _ = m.mlx_array_free(z);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, r[0], a, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const got = m.mlx_array_data_uint32(z) orelse return error.NullHostData;
+    for (0..N) |i| try std.testing.expectEqual(@as(u32, @intCast(3 * i + 1)), got[i]);
+}

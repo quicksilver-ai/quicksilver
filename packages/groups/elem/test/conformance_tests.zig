@@ -110,10 +110,11 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
     // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
-    // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 5
-    // zero-fptrunc native bfloat16 split kernels (#1328: qs_unary_bf16_native,
-    // qs_bin_bf16_native, qs_bin_bf16_bcast_v8_native, qs_cast_to_bf16_native, qs_cummax_axis_bf16).
-    try std.testing.expectEqual(@as(usize, 160), total_entries);
+    // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), 1 native
+    // bfloat sort gather kernel (qs_take_along_bf16, #1190), plus 5 zero-fptrunc native bfloat16
+    // split kernels (#1328: qs_unary_bf16_native, qs_bin_bf16_native, qs_bin_bf16_bcast_v8_native,
+    // qs_cast_to_bf16_native, qs_cummax_axis_bf16).
+    try std.testing.expectEqual(@as(usize, 161), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);

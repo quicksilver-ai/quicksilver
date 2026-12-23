@@ -1,6 +1,6 @@
 # Quicksilver Metal migration plan (history)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21. This is the original migration plan, not the current state. The plan was written in `docs/EPIC.md` on 2026-12-14. It moved into `docs/METAL-EPIC.md` on 2026-12-15 and was edited there until 2026-12-20. This page keeps that plan lightly edited. The edits replace arrows, em-dashes and repository names, remove wrong current-state claims and keep the qualification caveats.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against e0e1752c on 2026-12-22. "We" is the Quicksilver maintainers. This is the original migration plan, not the current state. The plan was written in `docs/EPIC.md` on 2026-12-14. It moved into `docs/METAL-EPIC.md` on 2026-12-15 and was edited there until 2026-12-20. This page keeps that plan lightly edited. The edits replace arrows, em-dashes and repository names, remove wrong current-state claims and keep the qualification caveats.
 
 This page owns no live rule. The [Metal epic](METAL-EPIC.md) owns the current outcome, the promotion gates and the status. Read this page for the reasons behind the design and for the record of the original phase gates.
 
@@ -90,10 +90,10 @@ Every ABI requirement below is a source-reading observation against the external
     - `QsBuffer` & `QsArena` (native `MTLResourceStorageModeShared` buffers, 16 KB page-aligned wrap for external pointers, bump-pointer scratch arena with `reset()` / `mark()` / `restore()`).
     - `QsWrapCache` (thread-safe `(page_base, page_len)` to `id<MTLBuffer>` no-copy cache for MLX weight tensors + `setBytes` fast path for `<= 4096 B`).
     - `QsCommandBuffer` / `QsEncoder` (`begin`, `waitSharedEvent`, `setPipeline`, `setBuffer`, `setBytes`, `setThreadgroupMemoryLength`, `memoryBarrier`, `dispatchThreadgroups`, `dispatchThreads`, `signalSharedEvent`, `commitAsync`, `commitAndWait`, GPU start/end timestamps).
-  - **Zig High-Level API** (`src/root.zig`, `src/types.zig`, `src/device.zig`, `src/arena.zig`, `src/buffer.zig`, `src/encoder.zig`, `src/custom_kernel.zig`, `src/ops.zig`, `src/mlx_bridge.zig`):
+  - **Zig High-Level API** (`src/root.zig`, `src/types.zig`, `src/device.zig`, `src/arena.zig`, `src/buffer.zig`, `src/encoder.zig`, `src/custom_kernel.zig`, `src/ops.zig`, `src/mlx_bridge.zig` [never landed]):
     - `Tensor` descriptor (`buf`, `byte_offset`, `shape[8]`, `strides[8]`, `ndim`, `dtype`, `inline_data` for `<= 4096 B`). Zero-copy view ops (`reshape`, `sliceContiguous`, `subview`).
     - `CustomKernel` (100% MLX `metal_kernel` MSL compatibility: prelude + header + template instantiation + `shape`/`strides`/`ndim` + Metal attribute auto-scan + PSO caching).
-  - **Foundation MSL Ops** (`src/metal/qs_prelude.h` [replaced by `packages/mlx_stock_metal/jit/utils_preamble.metal` in #1060], `src/metal/qs_ops.metal`):
+  - **Foundation MSL Ops** (`src/metal/qs_prelude.h` [replaced by `packages/mlx_stock_metal/jit/utils_preamble.metal` in #1060], `src/metal/qs_ops.metal` [deleted; its kernels are now the `quickgroup-ops` package, see [KERNEL-GROUPS.md](KERNEL-GROUPS.md)]):
     - `qs_embed_take` (bf16/f16/f32 gather `[V, H]` by `ids [M]`)
     - `qs_embed_take_tile` (fused gather + replicate `hc_count` streams `[M, H] -> [M, hc*H]` for Qwen4 Seg 0)
     - `qs_rms_norm` (FP32 accumulation RMSNorm bf16/f16/f32)
@@ -105,7 +105,7 @@ Every ABI requirement below is a source-reading observation against the external
     - `qs_dense_sdpa` (deterministic causal/tree dense GQA SDPA for short-context `< 2048` QSA)
   - **Verification Gate (Apple Silicon GPU host)**:
     - Headless `zig build test` (all CPU/metadata/signature-gen/arena tests pass without GPU).
-    - GPU `zig build gpu-test` target: compiles and executes both the foundation ops and a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This was a qualification target, not a pass. The plan noted that the max-error oracles had no NaN guard, and the 2026-12-17 commits for issue 239 (listed at the top of this page) withdrew the device claims as gate evidence.
+    - GPU `zig build gpu-test` target: compiles and executes both the foundation ops and a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This was a qualification target, not a pass. The plan claimed 0-ULP, bit-exact outputs. The 2026-12-17 commits for issue 239 (listed at the top of this page) withdrew the device claims as gate evidence. Commit [51b08a47](https://github.com/quicksilver-ai/quicksilver/commit/51b08a47) notes that the max-error oracles lack a NaN guard.
 
 ---
 
@@ -174,12 +174,20 @@ The risk register moved to [Metal safety rules in the code today](METAL-EPIC.md#
 
 | Term | Meaning |
 |---|---|
+| B | The number of concurrent client requests. |
+| tok/s | Tokens per second: tokens processed (prompt tokens for prefill, generated tokens for decode) divided by elapsed time. |
+| DFlash2 | The speculative drafter model that proposes candidate tokens for Qwen4 to verify. |
+| NAX | The Neural Accelerator matrix units of Apple M5 GPUs, used through Metal 4 ([ARCHITECTURE.md](ARCHITECTURE.md#terms)). |
+| MSL | Metal Shading Language, the language of the Metal kernels. |
+| BF16 | Brain floating point: a 16-bit float with the same 8-bit exponent as FP32. |
+| GEMV, GEMM | General matrix-vector multiply, and general matrix-matrix multiply ([KERNEL-GROUPS.md](KERNEL-GROUPS.md#terms)). |
+| ULP | Unit in the last place. 0 ULP means identical bits ([ARCHITECTURE.md](ARCHITECTURE.md#terms)). |
 | HINT4L, HINT8 | Hadamard-rotated block codecs for quantized weights, `hint4l_g16_h256` and `hint8_h256` ([hint.zig](../packages/quickformats/src/codecs/hint.zig)). HINT4L uses 4.5 bits per weight ([bit_alloc.zig](../packages/quickquant/src/bit_alloc.zig)). |
 | Website | The B=64 decode workload that the plan targets at 5,049 tok/s or more. The earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) describes it as web-app code generation. |
 | Hard TUI | A second B=64 decode workload in the same benchmark set. The plan does not describe it further. |
 | Seg 0 | The first segment of the Qwen4 decode pass: the embedding lookup and its tiling. |
-| HC | Hyper-Connection, a Qwen4 layer block that runs on `hc_count` replicated streams. The plan does not expand the name, and the earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) does. |
-| PLE | Per-Layer Embedding, a Qwen4 layer block with a GPU gather and a `conv_cat` concatenation. The plan does not expand the name, and the earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) does. |
+| HC | Hyper-Connection, a Qwen4 layer block that runs on `hc_count` replicated streams. The plan does not expand the name. The earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) expands it in its op inventory. |
+| PLE | Per-Layer Embedding, a Qwen4 layer block with a GPU gather and a `conv_cat` concatenation. The plan does not expand the name. The earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) expands it in its op inventory. |
 | GDN | Gated DeltaNet, a linear-attention recurrent layer in Qwen4. |
 | QSA | Query-Sparse Attention, an attention layer in Qwen4. |
 | PSO | Pipeline state object: a compiled GPU compute pipeline (`MTLComputePipelineState` on Metal). |

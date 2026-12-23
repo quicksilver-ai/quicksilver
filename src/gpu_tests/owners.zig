@@ -240,32 +240,24 @@ fn isNanF32Bits(bits: u32) bool {
 
 fn fmaxMlxGeBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a >= b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) >= qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fminMlxLeBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a <= b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) <= qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fmaxMlxGtBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits)) return a_bits;
     if (isNanF32Bits(b_bits)) return b_bits;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a > b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) > qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fminMlxLtBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits)) return a_bits;
     if (isNanF32Bits(b_bits)) return b_bits;
-    const a: f32 = @bitCast(a_bits);
-    const b: f32 = @bitCast(b_bits);
-    return if (a < b) a_bits else b_bits;
+    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) < qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax bit-exact across precise, mlx_safe, and fast" {
@@ -276,6 +268,10 @@ test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax
     const vals = [_]u32{
         0x0000_0000, // +0.0
         0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x007F_FFFF, // +max subnormal
+        0x807F_FFFF, // -max subnormal
         0x3F80_0000, // +1.0
         0xBF80_0000, // -1.0
         0x4020_0000, // +2.5
@@ -719,6 +715,129 @@ test "gpu: #922 PR 1a owners.zig: FP8/E5M2/E2M1/E8M0/MXFP4 device owners bit-exa
             op.checked = true;
         }
         try out_sw_x4.expectEqual(u32, &want_sw_x4);
+        try case.finish();
+    }
+}
+
+test "gpu: #1190 PR B / #922 K01-K06 owners.zig: qs_f32_sort_key_mlx and qs_argmax_better_mlx bit-exact vs CPU twins across precise, mlx_safe, and fast" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
+    const vals = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x007F_FFFF, // +max subnormal
+        0x807F_FFFF, // -max subnormal
+        0x0080_0000, // +min normal
+        0x8080_0000, // -min normal
+        0x3F80_0000, // +1.0
+        0xBF80_0000, // -1.0
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // +canonical qNaN
+        0x7FC1_0020, // +payload qNaN
+        0xFFC0_0000, // -canonical qNaN
+        0x7F81_0000, // +sNaN
+        0xFF81_0000, // -sNaN
+    };
+    var want_sort_key: [vals.len]u32 = undefined;
+    for (vals, 0..) |bits, i| {
+        want_sort_key[i] = qs.mlx.floatToSortKey(@bitCast(bits));
+    }
+
+    // All (am_vals x am_vals) x 3 index relations (cand_i <, ==, > best_i), including
+    // all subnormal-vs-zero pairs so precise, mlx_safe, and fast obey one explicit bit-level rule.
+    const am_vals = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x007F_FFFF, // +max subnormal
+        0x807F_FFFF, // -max subnormal
+        0x0080_0000, // +min normal
+        0x8080_0000, // -min normal
+        0x3F80_0000, // +1.0
+        0xBF80_0000, // -1.0
+        0x4020_0000, // +2.5
+        0xC020_0000, // -2.5
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // +qNaN
+        0x7FC1_0020, // +payload qNaN
+        0xFFC0_0000, // -qNaN
+        0x7F81_0000, // +sNaN
+        0xFF81_0000, // -sNaN
+    };
+    const M = am_vals.len * am_vals.len * 3;
+    var cand_v: [M]u32 = undefined;
+    var cand_i: [M]u32 = undefined;
+    var best_v: [M]u32 = undefined;
+    var best_i: [M]u32 = undefined;
+    var want_better: [M]u8 = undefined;
+    const idx_pairs = [_][2]u32{ .{ 1, 5 }, .{ 5, 5 }, .{ 9, 5 } };
+    var k: usize = 0;
+    for (am_vals) |cv| for (am_vals) |bv| for (idx_pairs) |ip| {
+        cand_v[k] = cv;
+        cand_i[k] = ip[0];
+        best_v[k] = bv;
+        best_i[k] = ip[1];
+        want_better[k] = if (qs.llm_ref.argmaxBetterMlx(@bitCast(cv), ip[0], @bitCast(bv), ip[1])) 1 else 0;
+        k += 1;
+    };
+
+    for (modes, 0..) |mode, mi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1190_0200 + @as(u64, mi) });
+        defer case.deinit();
+
+        const pso_sk = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_f32_sort_key_mlx",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_am = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_argmax_better_mlx",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+
+        const in_v = try case.input("vals", .uint32, &.{vals.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &vals } });
+        const out_sk = try case.output("out_sk", .uint32, &.{vals.len}, .{ .layout = .packed_no_contract });
+
+        const in_cv = try case.input("cand_v", .uint32, &.{M}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &cand_v } });
+        const in_ci = try case.input("cand_i", .uint32, &.{M}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &cand_i } });
+        const in_bv = try case.input("best_v", .uint32, &.{M}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &best_v } });
+        const in_bi = try case.input("best_i", .uint32, &.{M}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &best_i } });
+        const out_am = try case.output("out_am", .uint8, &.{M}, .{ .layout = .packed_no_contract });
+
+        const p_sk: OwnerProbeParams = .{ .count = vals.len };
+        const p_am: OwnerProbeParams = .{ .count = M };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        enc.setPipeline(pso_sk);
+        try enc.setTensorReadOnly(in_v.tensor, 0);
+        try enc.setTensor(out_sk.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p_sk, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_am);
+        try enc.setTensorReadOnly(in_cv.tensor, 0);
+        try enc.setTensorReadOnly(in_ci.tensor, 1);
+        try enc.setTensorReadOnly(in_bv.tensor, 2);
+        try enc.setTensorReadOnly(in_bi.tensor, 3);
+        try enc.setTensor(out_am.tensor, 4);
+        try enc.setValue(OwnerProbeParams, &p_am, 5);
+        try enc.dispatchThreadgroups(.{ (M + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_sk.expectEqual(u32, &want_sort_key);
+        try out_am.expectEqual(u8, &want_better);
         try case.finish();
     }
 }

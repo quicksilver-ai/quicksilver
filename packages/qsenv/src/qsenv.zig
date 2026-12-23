@@ -169,7 +169,7 @@ pub const TABLE = [_]VarSpec{
         .default_math_order = .fast_lossless,
         .grammar_hint = "`fast_lossless` \\| `mlx`",
         .consumer = "src/types.zig (defaultOrder)",
-        .doc = "Default floating-point reduction order of the native API (`qs_*`, `llm.Step`). The `mlx_*` ABI ignores it and always runs MLX's order.",
+        .doc = "Default floating-point reduction order of the native API (`qs_*`, `llm.Step`). The `mlx_*` ABI ignores it and always runs the `mlx` math order.",
     },
     .{
         .id = .warm_pool_mb,

@@ -1,6 +1,6 @@
 # Qwen4 port to Quicksilver Metal
 
-**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the term definitions and the GDN and QSA links against 740b80d5). "We" is the Quicksilver maintainers. We checked the TurboNAX and DFlash2 links against c0412d31 on 2026-12-22. We checked the `AlignedWeightArena` limits and its discrete GPU path against 84df38f4 on 2026-12-22. We checked the Summary's array wording and NativeGraph link against b272be84 on 2026-12-22. We checked the plugin code that this page names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). That check covers the native-mode summary, the weight-copy condition and the `QWEN4_ZERO_MLX` alias.
+**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the term definitions and the GDN and QSA links against 740b80d5). "We" is the Quicksilver maintainers. We checked the TurboNAX and DFlash2 links against c0412d31 on 2026-12-22. We checked the `AlignedWeightArena` limits and its discrete GPU path against 84df38f4 on 2026-12-22. We checked the Summary's array wording and NativeGraph link against b272be84 on 2026-12-22. We checked the plugin code that this page names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). That check covers the native-mode summary, the weight-copy condition and the `QWEN4_ZERO_MLX` alias. We checked the math order sentence of the native arm against f721f4ed on 2026-12-22.
 
 ## Summary
 
@@ -80,7 +80,7 @@ Within Quicksilver, follow [NativeGraph](../src/mlx_compat/mlx.zig), [dispatch r
 A recheck compares two runs of one plugin binary, built as in [Where the switch lives](#where-the-switch-lives). Both runs use the [HINT4L](METAL-MIGRATION-HISTORY.md#terms) model weights, DFlash2, the same request and the same seed.
 
 - The stock arm sets `MLX_SERVE_QWEN4_ZERO_MLX=0`, leaves `QWEN4_ZERO_MLX` unset and runs on mlx-serve's MLX.
-- The native arm sets `MLX_SERVE_QWEN4_ZERO_MLX=1` and runs on Quicksilver Metal. It needs no `QUICKSILVER_MATH_ORDER`: the `mlx_*` ABI always runs the `mlx` math order (#562).
+- The native arm sets `MLX_SERVE_QWEN4_ZERO_MLX=1` and runs on Quicksilver Metal. It needs no `QUICKSILVER_MATH_ORDER`: the `mlx_*` ABI always runs the [`mlx` math order](ARCHITECTURE.md#math-order-selection) (#562).
 - Each NativeGraph has its own flag. In native mode, the solo and batched target graphs are on by default when available. The drafter graph is on by default only when `MLX_SERVE_QWEN4_QUICKSILVER` or `MLX_SERVE_QWEN4_QUICKSILVER_DF2` is also set. `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0` turns off only the solo target graph. `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH=0` turns off the batched target graph, and `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2=0` turns off the drafter graph. The HINT4L defaults file (`qwen4_hint4l.env`) turns all three on, and a flag set in the environment overrides it. To run the native arm with no replay, set all three flags to `0`.
 
 Compare the request bytes, the SHA-256 of the loaded plugin, the runtime mode, the token counts and the generated-text hashes. The native log line `ZERO-MLX Native Metal mode ACTIVE` shows the runtime mode. Model paths must agree. Equal text hashes do not show equal logits. This repository ships no checker for these runs.

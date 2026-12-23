@@ -26,6 +26,33 @@ pub const rows = [_]Row{
             },
         } },
     },
+    .{
+        .id = "RT-2",
+        .added_by = "runtime-epoch-id-1317",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "RuntimeEpoch" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "AtomicRuntimeEpoch" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "ActiveStream" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "slice_a_test" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{
+            .names = &.{
+                .{ .exact = "_raw" },
+                .{ .exact = "resolveForRuntime" },
+                .{ .exact = "openRuntimeEpoch" },
+                .{ .exact = "flushAsyncIfEpoch" },
+                .{ .exact = "isEpochTerminal" },
+                .{ .exact = "isEpochCompleted" },
+                .{ .exact = "isEpochSucceeded" },
+                .{ .exact = "isEpochFailed" },
+                .{ .exact = "waitForEpochTerminal" },
+                .{ .exact = "waitForEpochSucceededWithTiming" },
+                .{ .exact = "waitForCommittedEpoch" },
+            },
+        } },
+    },
 };
 
 test "RT-1 confines RuntimeOwner gate and TLS lease internals to RuntimeOwner (#777 D5)" {
@@ -109,5 +136,94 @@ test "RT-1 confines RuntimeOwner gate and TLS lease internals to RuntimeOwner (#
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, null);
         try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "RuntimeOwner") != null);
+    }
+}
+
+test "RT-2 confines RuntimeEpoch opening and raw-u64 epoch stream operations to owners (#1317)" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectSingleFinding = th.expectSingleFinding;
+    const findLiveRow = th.findLiveRow;
+    const a = std.testing.allocator;
+    const rt2_row = findLiveRow("RT-2") orelse return error.MissingRt2Row;
+    const owner_stubs =
+        \\pub const RuntimeEpoch = struct { _raw: u64 = 0, fn resolveForRuntime(self: @This(), id: u64) u64 { _ = id; return self._raw; } };
+        \\const AtomicRuntimeEpoch = struct { fn load(e: RuntimeEpoch) u64 { return e._raw; } };
+        \\const ActiveStream = struct {
+        \\    fn openRuntimeEpoch(e: RuntimeEpoch) u64 { return e.resolveForRuntime(1); }
+        \\    fn flushAsyncIfEpoch(x: u64) void { _ = x; }
+        \\    fn isEpochTerminal(x: u64) bool { return x == 0; }
+        \\    fn isEpochCompleted(x: u64) bool { return x == 0; }
+        \\    fn isEpochSucceeded(x: u64) bool { return x == 0; }
+        \\    fn isEpochFailed(x: u64) bool { return x == 0; }
+        \\    fn waitForEpochTerminal(x: u64) void { _ = x; }
+        \\    fn waitForEpochSucceededWithTiming(x: u64) void { _ = x; }
+        \\    fn waitForCommittedEpoch(x: u64) void { _ = x; }
+        \\};
+        \\pub const slice_a_test = struct {};
+        \\
+    ;
+
+    // 1. Passing control: owners may reference every confined identifier; external callers stay opaque.
+    {
+        const test_rows = [_]zc.Row{rt2_row};
+        var st = try zc.rules.RunState.init(a, &test_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", owner_stubs ++ "pub fn caller(e: RuntimeEpoch) bool { return e.eql(e); }\n", &test_rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_rows, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Negative fixtures: every confined identifier referenced outside its owners is refused.
+    const bad_cases = [_]struct { name: []const u8, stmt: []const u8 }{
+        .{ .name = "_raw", .stmt = "_ = e._raw;" },
+        .{ .name = "resolveForRuntime", .stmt = "_ = e.resolveForRuntime(1);" },
+        .{ .name = "openRuntimeEpoch", .stmt = "_ = st.openRuntimeEpoch(e);" },
+        .{ .name = "flushAsyncIfEpoch", .stmt = "st.flushAsyncIfEpoch(1);" },
+        .{ .name = "isEpochTerminal", .stmt = "_ = st.isEpochTerminal(1);" },
+        .{ .name = "isEpochCompleted", .stmt = "_ = st.isEpochCompleted(1);" },
+        .{ .name = "isEpochSucceeded", .stmt = "_ = st.isEpochSucceeded(1);" },
+        .{ .name = "isEpochFailed", .stmt = "_ = st.isEpochFailed(1);" },
+        .{ .name = "waitForEpochTerminal", .stmt = "st.waitForEpochTerminal(1);" },
+        .{ .name = "waitForEpochSucceededWithTiming", .stmt = "st.waitForEpochSucceededWithTiming(1);" },
+        .{ .name = "waitForCommittedEpoch", .stmt = "st.waitForCommittedEpoch(1);" },
+    };
+    try std.testing.expectEqual(rt2_row.rule.names_only_in_owners.names.len, bad_cases.len);
+    for (bad_cases) |bc| {
+        const test_rows = [_]zc.Row{rt2_row};
+        var st = try zc.rules.RunState.init(a, &test_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        const src_code = try std.fmt.allocPrint(a, "{s}fn leak(st: anytype, e: RuntimeEpoch) void {{ {s} }}\n", .{ owner_stubs, bc.stmt });
+        defer a.free(src_code);
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", src_code, &test_rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_rows, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("RT-2", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, bc.name) != null);
+    }
+
+    // 3. Fail-closed: renaming RuntimeEpoch triggers ZC-SCOPE.
+    {
+        const test_rows = [_]zc.Row{rt2_row};
+        var st = try zc.rules.RunState.init(a, &test_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        const renamed =
+            \\const AtomicRuntimeEpoch = struct {};
+            \\const ActiveStream = struct {};
+            \\pub const slice_a_test = struct {};
+            \\
+        ;
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", renamed, &test_rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_rows, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, null);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "RuntimeEpoch") != null);
     }
 }
