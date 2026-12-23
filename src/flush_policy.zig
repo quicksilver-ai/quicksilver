@@ -34,7 +34,25 @@ pub const FlushPolicy = struct {
     /// First-CB early-kick threshold for NativeDirectSession.
     direct_early_kick_dispatches: u32 = 64,
 
+    /// The chip's limits for stock MLX's commit rule, which `shouldFlush` applies when they are set.
+    mlx: ?MlxLimits = null,
+
     pub const defaults: FlushPolicy = .{};
+
+    /// Limits of stock MLX 0.33.0's `CommandEncoder::needs_commit` (`metal/device.cpp:598-603`).
+    pub const MlxLimits = struct {
+        /// `max_ops_per_buffer`: GPU dispatches.
+        dispatches: u32,
+        /// `max_mb_per_buffer`. Stock sums `array::data_size()`, which counts elements, so the unit is
+        /// Mi elements of the distinct buffers bound, not MB.
+        mi_elems: u32,
+    };
+
+    /// The defaults with stock's per-chip limits (`metal/device.cpp:745-767`): 50 on Max and Ultra, 40 on the others.
+    pub fn forChip(is_max_or_ultra: bool) FlushPolicy {
+        const limit: u32 = if (is_max_or_ultra) 50 else 40;
+        return .{ .mlx = .{ .dispatches = limit, .mi_elems = limit } };
+    }
 
     pub fn isHeavyOp(elem_count: usize) bool {
         return elem_count >= FlushPolicy.HEAVY_OP_ELEM_THRESHOLD;
@@ -54,7 +72,7 @@ pub const FlushPolicy = struct {
     /// `qs_mlx_set_stream_cb_dispatches`:
     /// - `0` restores `defaults.decode_dispatches` (`48`).
     /// - Non-zero clamps to `[MIN_DECODE_DISPATCHES (1), MAX_DECODE_DISPATCHES (8192)]`.
-    /// All other fields remain untouched.
+    /// Any threshold but the default also replaces the MLX rule. All other fields remain untouched.
     pub fn withDecodeOverride(self: FlushPolicy, max_dispatches: u32) Error!FlushPolicy {
         var next = self;
         next.decode_dispatches = if (max_dispatches == 0)
@@ -86,14 +104,25 @@ pub const FlushPolicy = struct {
         return self.decode_dispatches;
     }
 
-    /// Unified eager-CB flush predicate based on dispatch thresholds.
+    /// True when the stream commits by stock MLX's rule: no dispatch override is set.
+    pub fn usesMlxRule(self: FlushPolicy) bool {
+        return self.mlx != null and self.decode_dispatches == defaults.decode_dispatches;
+    }
+
+    /// Unified eager-CB flush predicate. `pending_elems` counts the elements of the distinct buffers the
+    /// open CB binds; only the MLX rule reads it. A CB with a graph replay keeps the graph threshold.
     pub fn shouldFlush(
         self: FlushPolicy,
         pending_dispatches: u32,
+        pending_elems: u64,
         cb_has_heavy_op: bool,
         prefill_early_kicked: bool,
         cb_has_graph_replay: bool,
     ) bool {
+        if (self.usesMlxRule() and !cb_has_graph_replay) {
+            const m = self.mlx.?;
+            return pending_dispatches > m.dispatches or (pending_elems >> 20) > m.mi_elems;
+        }
         return pending_dispatches >= self.limitFor(cb_has_heavy_op, prefill_early_kicked, cb_has_graph_replay);
     }
 };

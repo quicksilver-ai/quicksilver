@@ -11,10 +11,10 @@ pub const E2M1_LUT = [16]f32{
 };
 
 pub fn encodeE2M1(val: f32) u4 {
-    if (std.math.isNan(val)) return 0;
-    const sign: u4 = if (val < 0.0) 8 else 0;
+    if (std.math.isNan(val)) return 0x7;
+    const sign: u4 = if (std.math.signbit(val)) 8 else 0;
     const a = @abs(val);
-    // Round-to-nearest-even at midpoints (matches Metal `qs_round4`):
+    // Round-to-nearest-even at midpoints (matches MLX `fp4.h:7-34` and `qs_fmt_f32_to_e2m1`):
     // even codes (0, 2, 4, 6) absorb exact ties; odd codes (1, 3, 5) yield to even.
     const mag: u4 = if (a <= 0.25)
         0
