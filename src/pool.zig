@@ -421,11 +421,26 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
+    fn pageAlignedCharge(dev: device.Device, bytes: usize) u64 {
+        const page = dev.pageSize() catch 16384;
+        const aligned = types.alignUpChecked(bytes, page) orelse bytes;
+        return @intCast(aligned);
+    }
+
+    fn allocBufferRaw(self: *SlabPool, size: usize, alloc_hc: *hold.HoldContext) types.Error!buffer.Buffer {
+        return if (self.dev.info.backend == .cuda)
+            buffer.Buffer.allocDomainWithHoldContext(self.dev, size, .unified_shared, alloc_hc)
+        else
+            buffer.Buffer.allocWithHoldContext(self.dev, size, alloc_hc);
+    }
+
     /// Acquire a GPU-idle exact-sized unpooled buffer (for static weight loads and fusions so
     /// large weight banks do not waste memory on power-of-two/1.5x size-class rounding).
     /// Intentionally skips the pooled-cache backpressure loop: these allocations are long-lived
     /// static weights that bypass `SlabPool` buckets and are never recycled into `live_pooled_bytes`.
     pub fn acquireExactIdle(self: *SlabPool, exact_bytes: usize) types.Error!PooledBuf {
+        const alloc_sz = @max(exact_bytes, 16);
+        const charge_bytes = pageAlignedCharge(self.dev, alloc_sz);
         var alloc_hc: *hold.HoldContext = undefined;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
@@ -434,6 +449,9 @@ pub const SlabPool = struct {
             alloc_hc = self.alloc_hold_ctx;
             alloc_hc.retain();
             self.checked_out += 1;
+            if (alloc_hc.ledger != null and alloc_hc.allocHeadroom() < charge_bytes) {
+                self.evictForAllocHeadroomLocked(charge_bytes);
+            }
         }
         defer alloc_hc.unref();
         errdefer {
@@ -446,11 +464,16 @@ pub const SlabPool = struct {
             }
             if (destroy_core) self.destroyCore();
         }
-        const alloc_sz = @max(exact_bytes, 16);
-        var buf = if (self.dev.info.backend == .cuda)
-            try buffer.Buffer.allocDomainWithHoldContext(self.dev, alloc_sz, .unified_shared, alloc_hc)
-        else
-            try buffer.Buffer.allocWithHoldContext(self.dev, alloc_sz, alloc_hc);
+        var buf = self.allocBufferRaw(alloc_sz, alloc_hc) catch |err| blk: {
+            if (err != types.Error.OutOfMemory) return err;
+            {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                if (self.closed) return types.Error.OutOfMemory;
+                self.evictAllIdleLocked();
+            }
+            break :blk try self.allocBufferRaw(alloc_sz, alloc_hc);
+        };
         _ = self.tryRegisterSlabResidency(&buf);
         return .{
             .buf = buf,
@@ -631,13 +654,18 @@ pub const SlabPool = struct {
 
             // Cache miss: trim pooled entries if adding this class (+ in-flight dead bytes) would
             // exceed `max_pool_bytes` or `memory_limit`, or for huge unpooled (>1 GiB) allocations
-            // trim above 4 GiB.
+            // trim above 4 GiB. Also evict idle slabs if `MemoryLedger.allocHeadroom()` is below
+            // this miss's page-aligned charge (`#1028`).
             const miss_bytes = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
+            const miss_charge = pageAlignedCharge(self.dev, miss_bytes);
             var target = self.computeMissEvictTargetLocked(class_opt, miss_bytes);
 
             const evict_target0 = target -| hc.inflightDeadBytes();
             if (self.live_pooled_bytes > evict_target0) {
                 self.evictToLimitLocked(evict_target0);
+            }
+            if (hc.ledger != null and hc.allocHeadroom() < miss_charge) {
+                self.evictForAllocHeadroomLocked(miss_charge);
             }
 
             // Deadlock-free GPU backpressure for large (>=16 MiB) misses when active + dead GPU
@@ -739,10 +767,17 @@ pub const SlabPool = struct {
         // MLX array_data exposes a stable pointer after synchronization.
         // Keep ordinary discrete buffers device-local outside MemPool.
         // Rule 6 (V3): slabs belong to the Runtime/Context's `HoldContext`, never the fallback.
-        var buf = if (self.dev.info.backend == .cuda)
-            try buffer.Buffer.allocDomainWithHoldContext(self.dev, alloc_size, .unified_shared, alloc_hc.?)
-        else
-            try buffer.Buffer.allocWithHoldContext(self.dev, alloc_size, alloc_hc.?);
+        // On `#1028` ledger `OutOfMemory`, drain all remaining idle slabs and retry once.
+        var buf = self.allocBufferRaw(alloc_size, alloc_hc.?) catch |err| blk: {
+            if (err != types.Error.OutOfMemory) return err;
+            {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                if (self.closed) return types.Error.OutOfMemory;
+                self.evictAllIdleLocked();
+            }
+            break :blk try self.allocBufferRaw(alloc_size, alloc_hc.?);
+        };
         // Mark residency dirty only — qs_cmdbuf_commit commits the MTLResidencySet
         // once per command buffer instead of issuing an IOGPU ioctl per alloc.
         _ = self.tryRegisterSlabResidency(&buf);
@@ -1188,22 +1223,50 @@ pub const SlabPool = struct {
         return @as(u64, @intCast(extra_bytes)) <= hc.wiredUnreservedCap();
     }
 
+    fn idleWiredBytesLocked(self: *const SlabPool) u64 {
+        var total: u64 = 0;
+        for (self.wide_idle.items) |ent| {
+            if (ent.buf.isWired() and isSlabSoleIdleForFree(&ent.buf)) {
+                total +|= @intCast(ent.buf.len);
+            }
+        }
+        for (&self.buckets) |*bucket| {
+            for (bucket.items) |ent| {
+                if (ent.buf.isWired() and isSlabSoleIdleForFree(&ent.buf)) {
+                    total +|= @intCast(ent.buf.len);
+                }
+            }
+        }
+        return total;
+    }
+
+    fn canFitResidencyAfterIdleTrimLocked(self: *const SlabPool, extra_bytes: usize, reserved_backed: bool) bool {
+        const hc = self.alloc_hold_ctx;
+        const extra_u64: u64 = @intCast(extra_bytes);
+        if (!reserved_backed and !canEverFitUnreservedWired(hc, extra_bytes)) return false;
+        const base_headroom = if (reserved_backed) hc.wiredLimitHeadroom() else hc.wiredHeadroom();
+        return extra_u64 <= (base_headroom +| self.idleWiredBytesLocked());
+    }
+
     fn tryRegisterSlabResidency(self: *SlabPool, buf: *buffer.Buffer) bool {
         if (buf.wire()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
-        if (!canEverFitUnreservedWired(self.alloc_hold_ctx, buf.len)) return false;
+        const reserved_backed = buf.hasReservedBacking();
+        if (!reserved_backed and !canEverFitUnreservedWired(self.alloc_hold_ctx, buf.len)) return false;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return false;
-        self.trimIdleResidencyForLocked(buf.len);
+        if (!self.canFitResidencyAfterIdleTrimLocked(buf.len, reserved_backed)) return false;
+        self.trimIdleResidencyForBufLocked(buf.len, reserved_backed);
         return buf.wire();
     }
 
     fn tryRegisterSlabResidencyLocked(self: *SlabPool, buf: *buffer.Buffer) bool {
         if (buf.wire()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
-        if (!canEverFitUnreservedWired(self.alloc_hold_ctx, buf.len)) return false;
-        self.trimIdleResidencyForLocked(buf.len);
+        const reserved_backed = buf.hasReservedBacking();
+        if (!self.canFitResidencyAfterIdleTrimLocked(buf.len, reserved_backed)) return false;
+        self.trimIdleResidencyForBufLocked(buf.len, reserved_backed);
         return buf.wire();
     }
 
@@ -1263,14 +1326,18 @@ pub const SlabPool = struct {
 
     /// Evict residency (never freeing buffers or touching busy slabs) from idle pooled slabs in
     /// huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets), oldest-LRU order until
-    /// `wiredHeadroom() >= extra_bytes` (or no idle resident slabs remain).
+    /// headroom reaches `extra_bytes` (or no idle resident slabs remain).
     fn trimIdleResidencyForLocked(self: *SlabPool, extra_bytes: usize) void {
+        if (!self.canFitResidencyAfterIdleTrimLocked(extra_bytes, true)) return;
+        self.trimIdleResidencyForBufLocked(extra_bytes, true);
+    }
+
+    fn trimIdleResidencyForBufLocked(self: *SlabPool, extra_bytes: usize, reserved_backed: bool) void {
         const hc = self.alloc_hold_ctx;
         if (!hc.hasOwnerResidency()) return;
-        if (!canEverFitUnreservedWired(hc, extra_bytes)) return;
         const extra_u64: u64 = @intCast(extra_bytes);
         const huge_evict_min = self.hugeEvictThresholdLocked();
-        while (hc.wiredHeadroom() < extra_u64) {
+        while ((if (reserved_backed) hc.wiredLimitHeadroom() else hc.wiredHeadroom()) < extra_u64) {
             if (!self.evictOneIdleResidencyLocked(huge_evict_min)) break;
         }
     }
@@ -1319,6 +1386,64 @@ pub const SlabPool = struct {
         }
     }
 
+    /// Evict one pooled slab from `self.buckets` in huge-first, oldest-LRU order.
+    fn evictOneBucketSlabLocked(self: *SlabPool, huge_evict_min: usize) bool {
+        var best_huge_class: ?usize = null;
+        var best_huge_idx: usize = 0;
+        var best_huge_lru: u64 = std.math.maxInt(u64);
+
+        var best_any_class: ?usize = null;
+        var best_any_idx: usize = 0;
+        var best_any_lru: u64 = std.math.maxInt(u64);
+
+        for (&self.buckets, 0..) |*bucket, cidx| {
+            const is_huge = CLASS_SIZES[cidx] >= huge_evict_min;
+            for (bucket.items, 0..) |ent, idx| {
+                if (is_huge) {
+                    if (ent.lru_seq < best_huge_lru) {
+                        best_huge_lru = ent.lru_seq;
+                        best_huge_class = cidx;
+                        best_huge_idx = idx;
+                    }
+                } else if (best_huge_class == null) {
+                    if (ent.lru_seq < best_any_lru) {
+                        best_any_lru = ent.lru_seq;
+                        best_any_class = cidx;
+                        best_any_idx = idx;
+                    }
+                }
+            }
+        }
+
+        const cidx = best_huge_class orelse (best_any_class orelse return false);
+        const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
+        var ent = self.buckets[cidx].swapRemove(victim_idx);
+        self.live_pooled_bytes -= ent.capacity;
+        self.releaseSlabLocked(&ent.buf);
+        return true;
+    }
+
+    /// Evict pooled slabs in huge-first, oldest-LRU order until `allocHeadroom() >= need_bytes`
+    /// or no pooled slabs remain (`#1028`).
+    fn evictForAllocHeadroomLocked(self: *SlabPool, need_bytes: u64) void {
+        const hc = self.alloc_hold_ctx;
+        const huge_evict_min = self.hugeEvictThresholdLocked();
+        while (hc.allocHeadroom() < need_bytes) {
+            if (!self.evictOneBucketSlabLocked(huge_evict_min)) break;
+        }
+    }
+
+    /// Drain all pooled slabs across every size-class bucket (used on `#1028` OOM retry).
+    fn evictAllIdleLocked(self: *SlabPool) void {
+        for (&self.buckets) |*bucket| {
+            while (bucket.pop()) |ent_val| {
+                var ent = ent_val;
+                self.live_pooled_bytes -= ent.capacity;
+                self.releaseSlabLocked(&ent.buf);
+            }
+        }
+    }
+
     /// Evict slabs until `live_pooled_bytes <= target_bytes`.
     /// Two-pass policy: evict huge slabs (`>= 64 MiB`, e.g. transient prefill or KV-cache
     /// growth slabs) in oldest-LRU order FIRST so boot-prewarmed / hot small decode slabs
@@ -1328,38 +1453,7 @@ pub const SlabPool = struct {
     fn evictToLimitLocked(self: *SlabPool, target_bytes: usize) void {
         const huge_evict_min = self.hugeEvictThresholdLocked();
         while (self.live_pooled_bytes > target_bytes) {
-            var best_huge_class: ?usize = null;
-            var best_huge_idx: usize = 0;
-            var best_huge_lru: u64 = std.math.maxInt(u64);
-
-            var best_any_class: ?usize = null;
-            var best_any_idx: usize = 0;
-            var best_any_lru: u64 = std.math.maxInt(u64);
-
-            for (&self.buckets, 0..) |*bucket, cidx| {
-                const is_huge = CLASS_SIZES[cidx] >= huge_evict_min;
-                for (bucket.items, 0..) |ent, idx| {
-                    if (is_huge) {
-                        if (ent.lru_seq < best_huge_lru) {
-                            best_huge_lru = ent.lru_seq;
-                            best_huge_class = cidx;
-                            best_huge_idx = idx;
-                        }
-                    } else if (best_huge_class == null) {
-                        if (ent.lru_seq < best_any_lru) {
-                            best_any_lru = ent.lru_seq;
-                            best_any_class = cidx;
-                            best_any_idx = idx;
-                        }
-                    }
-                }
-            }
-
-            const cidx = best_huge_class orelse (best_any_class orelse break);
-            const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
-            var ent = self.buckets[cidx].swapRemove(victim_idx);
-            self.live_pooled_bytes -= ent.capacity;
-            self.releaseSlabLocked(&ent.buf);
+            if (!self.evictOneBucketSlabLocked(huge_evict_min)) break;
         }
     }
 };

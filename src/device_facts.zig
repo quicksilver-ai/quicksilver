@@ -19,6 +19,9 @@ const Error = types.Error;
 
 pub const MAX_ENTRIES: usize = 8;
 
+/// Minimum macOS unified-memory OS headroom reserve (`4 GiB`, `#1028`) kept unwired/unreserved
+/// for macOS kernel + WindowServer + `watchdogd` on real Macs (`total >= 8 GiB`).
+pub const MIN_OS_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum OS headroom reserve (`32 GiB`, capped at `total / 8` on smaller hosts) kept
 /// unwired/unreserved for the OS and watchdog (`#1028`, `#1056` D4, `#1121` D5).
 pub const MAX_OS_HEADROOM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
@@ -28,13 +31,14 @@ pub const MIN_BUDGET_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_MACOS_OS_HEADROOM_BYTES: u64 = MAX_OS_HEADROOM_BYTES;
 pub const MIN_MACOS_BUDGET_FLOOR_BYTES: u64 = MIN_BUDGET_FLOOR_BYTES;
 
-/// Computes the single device memory & wired-residency ceiling (`budget`, `#1056` D1/D4):
+/// Computes the hardware total GPU-allocation ceiling (`alloc_ceiling`, `#1028` addendum):
 /// - Unknown or zero `recommended_working_set_bytes` -> `0` (fail-closed, `#306` D5).
-/// - On unified-memory macOS when `total_memory_bytes > 0`:
-///   `min(ws, max(total - min(32 GiB, total / 8), min(ws, 512 MiB)))` so wiring can never
-///   starve macOS / watchdogd while tiny test profiles retain `min(ws, 512 MiB)`.
-/// - Otherwise (or when `total_memory_bytes` is unset on synthetic test profiles): `ws`.
-pub fn effectiveBudget(profile: *const quickdevice.DeviceProfile) u64 {
+/// - On unified-memory macOS when `total_memory_bytes >= 8 GiB` (all real Macs):
+///   `total - clamp(total / 8, 4 GiB, 32 GiB)` (12 / 28 / 56 / 112 / 480 GiB on 16 / 32 / 64 / 128 / 512 GiB Macs).
+/// - On tiny synthetic unified-memory macOS test profiles (`0 < total < 8 GiB`):
+///   `max(total - min(32 GiB, total / 8), min(ws, 512 MiB))`.
+/// - Otherwise (non-macOS, discrete GPU, or unset `total_memory_bytes`): `ws`.
+pub fn effectiveAllocCeiling(profile: *const quickdevice.DeviceProfile) u64 {
     if (!profile.present(.recommended_working_set_bytes) or profile.recommended_working_set_bytes == 0) {
         return 0;
     }
@@ -45,12 +49,24 @@ pub fn effectiveBudget(profile: *const quickdevice.DeviceProfile) u64 {
         profile.unified_memory)
     {
         const total = profile.total_memory_bytes;
+        if (total >= 2 * MIN_OS_HEADROOM_BYTES) {
+            const reserve = std.math.clamp(total / 8, MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES);
+            return total -| reserve;
+        }
         const headroom = @min(MAX_MACOS_OS_HEADROOM_BYTES, total / 8);
         const floor = @min(ws, MIN_MACOS_BUDGET_FLOOR_BYTES);
-        const capped = @max(total -| headroom, floor);
-        return @min(ws, capped);
+        return @max(total -| headroom, floor);
     }
     return ws;
+}
+
+/// Computes the Metal wired-residency ceiling (`wired_ceiling` / `budget`, `#1028`, `#1056` D1/D4):
+/// `min(recommended_working_set_bytes, effectiveAllocCeiling(profile))` (`0` when `ws` unknown).
+pub fn effectiveBudget(profile: *const quickdevice.DeviceProfile) u64 {
+    if (!profile.present(.recommended_working_set_bytes) or profile.recommended_working_set_bytes == 0) {
+        return 0;
+    }
+    return @min(profile.recommended_working_set_bytes, effectiveAllocCeiling(profile));
 }
 
 /// Computes the host-mapped backing ceiling (`host_mapped_budget`, `#1121` D5):
@@ -80,6 +96,8 @@ pub const LeaseDomain = enum {
 };
 
 pub const LedgerSnapshot = struct {
+    alloc_ceiling: u64 = 0,
+    effective_alloc_limit: u64 = 0,
     budget: u64 = 0,
     reserved: u64 = 0,
     host_mapped_budget: u64 = 0,
@@ -105,6 +123,18 @@ pub const Lease = struct {
         self.ledger = null;
         self.reserved = 0;
         if (n > 0) l.releaseReserved(n, dom);
+    }
+
+    /// Reconciles this lease after a backend allocation returned `actual_bytes` (which may be
+    /// rounded up or down relative to the pre-leased `self.reserved`). Never refuses post-alloc.
+    pub fn reconcileActual(self: *Lease, actual_bytes: u64) void {
+        const l = self.ledger orelse return;
+        if (actual_bytes > self.reserved) {
+            l.addReservedUnchecked(actual_bytes - self.reserved, self.domain);
+        } else if (actual_bytes < self.reserved) {
+            l.releaseReserved(self.reserved - actual_bytes, self.domain);
+        }
+        self.reserved = actual_bytes;
     }
 
     /// Draws `covered_bytes` (`alignUp(requested_len, page)`) from this lease for one
@@ -133,6 +163,11 @@ pub const Lease = struct {
 /// Nothing external is ever called while `mu` is held.
 pub const MemoryLedger = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    /// Hard total allocation ceiling (`total_memory_bytes - os_reserve` on macOS UMA, `#1028`).
+    alloc_ceiling: u64 = 0,
+    /// Caller-configured allocation limit (`mlx_set_memory_limit`); internally clamped to `alloc_ceiling`.
+    configured_alloc_limit: ?u64 = null,
+    /// Hard wired-residency ceiling (`min(recommended_working_set_bytes, alloc_ceiling)`, `#1028`, `#1056`).
     budget: u64 = 0,
     reserved: u64 = 0,
     host_mapped_budget: u64 = 0,
@@ -141,29 +176,39 @@ pub const MemoryLedger = struct {
     wired: u64 = 0,
     wired_unreserved: u64 = 0,
     /// Explicit wired-residency limit set by `setWiredLimit*`; `null` means default (`budget`).
-    /// Keeping explicit vs default state on `MemoryLedger` eliminates `Runtime.wired_limit`
-    /// shadow atomics while preserving MLX's `prev == 0` first-call return semantics (`#1121` P3).
+    /// Internally clamped to `budget` (`wired_ceiling`) via `effectiveWiredLimitLocked()`.
     explicit_wired_limit: ?u64 = null,
     /// Monotonic generation bumped under `mu` on headroom growth/release; read lock-free via
     /// `currentEpoch()` so refused-weight hot paths stay a single atomic load.
     epoch: std.atomic.Value(u64) = .init(1),
 
     pub fn init(budget_bytes: u64) MemoryLedger {
-        return initWithDomains(budget_bytes, budget_bytes, false);
+        return initWithCeilings(budget_bytes, budget_bytes, budget_bytes, false);
     }
 
     pub fn initWithDomains(device_budget: u64, host_mapped_budget: u64, discrete_domains: bool) MemoryLedger {
+        return initWithCeilings(device_budget, device_budget, host_mapped_budget, discrete_domains);
+    }
+
+    pub fn initWithCeilings(alloc_ceiling: u64, wired_ceiling: u64, host_mapped_budget: u64, discrete_domains: bool) MemoryLedger {
+        const eff_alloc = @max(alloc_ceiling, wired_ceiling);
         return .{
-            .budget = device_budget,
-            .host_mapped_budget = if (discrete_domains) host_mapped_budget else device_budget,
+            .alloc_ceiling = eff_alloc,
+            .configured_alloc_limit = null,
+            .budget = wired_ceiling,
+            .host_mapped_budget = if (discrete_domains) host_mapped_budget else eff_alloc,
             .discrete_domains = discrete_domains,
             .explicit_wired_limit = null,
             .epoch = .init(1),
         };
     }
 
+    inline fn effectiveAllocLimitLocked(self: *const MemoryLedger) u64 {
+        return if (self.configured_alloc_limit) |cl| @min(self.alloc_ceiling, cl) else self.alloc_ceiling;
+    }
+
     inline fn effectiveWiredLimitLocked(self: *const MemoryLedger) u64 {
-        return self.explicit_wired_limit orelse self.budget;
+        return if (self.explicit_wired_limit) |wl| @min(self.budget, wl) else self.budget;
     }
 
     pub fn deinit(self: *MemoryLedger) void {
@@ -174,15 +219,36 @@ pub const MemoryLedger = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return .{
+            .alloc_ceiling = self.alloc_ceiling,
+            .effective_alloc_limit = self.effectiveAllocLimitLocked(),
             .budget = self.budget,
             .reserved = self.reserved,
-            .host_mapped_budget = if (self.discrete_domains) self.host_mapped_budget else self.budget,
+            .host_mapped_budget = if (self.discrete_domains) self.host_mapped_budget else self.alloc_ceiling,
             .host_mapped_reserved = if (self.discrete_domains) self.host_mapped_reserved else self.reserved,
             .wired = self.wired,
             .wired_unreserved = self.wired_unreserved,
             .wired_limit = self.effectiveWiredLimitLocked(),
             .epoch = self.epoch.load(.acquire),
         };
+    }
+
+    pub fn allocCeilingBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.alloc_ceiling;
+    }
+
+    pub fn effectiveAllocLimitBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.effectiveAllocLimitLocked();
+    }
+
+    pub fn allocHeadroom(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const used_total = self.reserved +| self.wired_unreserved;
+        return self.effectiveAllocLimitLocked() -| used_total;
     }
 
     pub fn budgetBytes(self: *MemoryLedger) u64 {
@@ -200,7 +266,7 @@ pub const MemoryLedger = struct {
     pub fn hostMappedBudgetBytes(self: *MemoryLedger) u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        return if (self.discrete_domains) self.host_mapped_budget else self.budget;
+        return if (self.discrete_domains) self.host_mapped_budget else self.alloc_ceiling;
     }
 
     pub fn hostMappedReservedBytes(self: *MemoryLedger) u64 {
@@ -221,37 +287,42 @@ pub const MemoryLedger = struct {
         return self.effectiveWiredLimitLocked();
     }
 
+    /// Remaining headroom for wiring an ALREADY-reserved allocation (`effective_wired_limit -| wired`).
+    pub fn wiredLimitHeadroom(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.effectiveWiredLimitLocked() -| self.wired;
+    }
+
     pub fn currentEpoch(self: *const MemoryLedger) u64 {
         return self.epoch.load(.acquire);
     }
 
     /// Remaining headroom for wiring an unreserved GPU allocation (`#1056` N3):
-    /// `min(wired_limit -| wired, budget -| reserved -| wired_unreserved)`.
+    /// `min(wired_limit -| wired, effective_alloc_limit -| reserved -| wired_unreserved)`.
     pub fn wiredHeadroom(self: *MemoryLedger) u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const by_limit = self.effectiveWiredLimitLocked() -| self.wired;
         const used_total = self.reserved +| self.wired_unreserved;
-        const by_budget = self.budget -| used_total;
-        return @min(by_limit, by_budget);
+        const by_alloc = self.effectiveAllocLimitLocked() -| used_total;
+        return @min(by_limit, by_alloc);
     }
 
     /// Upper bound on an unreserved wired allocation even if every currently wired unreserved
-    /// allocation were evicted: `min(wired_limit -| wired_reserved_backed, budget -| reserved)`.
-    /// Used before trimming idle slabs so a `wired_limit` filled by reserved weight windows or
-    /// a `budget` filled by `reserved` never triggers a futile idle-slab sweep.
+    /// allocation were evicted: `min(wired_limit -| wired_reserved_backed, effective_alloc_limit -| reserved)`.
     pub fn wiredUnreservedCap(self: *MemoryLedger) u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const wired_reserved_backed = self.wired -| self.wired_unreserved;
         const by_limit = self.effectiveWiredLimitLocked() -| wired_reserved_backed;
-        const by_budget = self.budget -| self.reserved;
-        return @min(by_limit, by_budget);
+        const by_alloc = self.effectiveAllocLimitLocked() -| self.reserved;
+        return @min(by_limit, by_alloc);
     }
 
-    /// Hard backing admission (`#1056` D1, `#1121` D2/D5):
+    /// Hard backing admission (`#1028`, `#1056` D1, `#1121` D2/D5):
     /// - On `.device` (and `.host_mapped` on unified-memory devices): enforces
-    ///   `reserved + wired_unreserved + bytes <= budget`. Unknown budget (`0`) refuses (`#306` D5).
+    ///   `reserved + wired_unreserved + bytes <= effective_alloc_limit`. Unknown ceiling (`0`) refuses.
     /// - On `.host_mapped` on discrete GPUs: enforces `host_mapped_reserved + bytes <= host_mapped_budget`.
     pub fn lease(self: *MemoryLedger, bytes: u64, domain: LeaseDomain) Error!Lease {
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -263,19 +334,20 @@ pub const MemoryLedger = struct {
             self.host_mapped_reserved = next_hm;
             return .{ .ledger = self, .domain = .host_mapped, .reserved = bytes };
         }
-        if (self.budget == 0) return Error.MemoryBudgetExceeded;
+        const alloc_lim = self.effectiveAllocLimitLocked();
+        if (alloc_lim == 0) return Error.MemoryBudgetExceeded;
         const next_res = std.math.add(u64, self.reserved, bytes) catch return Error.MemoryBudgetExceeded;
         const next_total = std.math.add(u64, next_res, self.wired_unreserved) catch return Error.MemoryBudgetExceeded;
-        if (next_total > self.budget) return Error.MemoryBudgetExceeded;
+        if (next_total > alloc_lim) return Error.MemoryBudgetExceeded;
         self.reserved = next_res;
         return .{ .ledger = self, .domain = domain, .reserved = bytes };
     }
 
     /// Reserves `bytes` for Metal residency wiring (`HoldContext.wireSlot`):
-    /// - When `reserved_backed == false` (unreserved slabs, arenas, `.managed_payload` weights):
-    ///   requires `reserved + wired_unreserved + bytes <= budget` AND `wired + bytes <= wired_limit`.
-    /// - When `reserved_backed == true` (wrapped windows of a shard already counted in `reserved`, N1):
-    ///   requires `wired + bytes <= wired_limit` (no double-count against `reserved`).
+    /// - When `reserved_backed == false`: requires `reserved + wired_unreserved + bytes <= effective_alloc_limit`
+    ///   AND `wired + bytes <= effective_wired_limit`.
+    /// - When `reserved_backed == true` (all buffers/wraps/shards holding a `Lease`):
+    ///   requires `wired + bytes <= effective_wired_limit` (no double-count against `reserved`).
     pub fn tryReserveWired(self: *MemoryLedger, bytes: u64, reserved_backed: bool) bool {
         if (bytes == 0) return false;
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -284,9 +356,11 @@ pub const MemoryLedger = struct {
         const next_wired = std.math.add(u64, self.wired, bytes) catch return false;
         if (next_wired > self.effectiveWiredLimitLocked()) return false;
         if (!reserved_backed) {
+            const alloc_lim = self.effectiveAllocLimitLocked();
+            if (alloc_lim == 0) return false;
             const next_unres = std.math.add(u64, self.wired_unreserved, bytes) catch return false;
             const next_total = std.math.add(u64, self.reserved, next_unres) catch return false;
-            if (next_total > self.budget) return false;
+            if (next_total > alloc_lim) return false;
             self.wired_unreserved = next_unres;
         }
         self.wired = next_wired;
@@ -308,6 +382,32 @@ pub const MemoryLedger = struct {
         _ = self.epoch.fetchAdd(1, .release);
     }
 
+    /// Updates caller-configured allocation limit (`mlx_set_memory_limit`, `#1028` addendum §2):
+    /// accepts any `u64` (never errors), stores caller's value, returns previous configured value
+    /// (defaulting to `alloc_ceiling`), and clamps internally to `min(alloc_ceiling, limit_bytes)`.
+    pub fn setAllocLimitReturningPrevious(self: *MemoryLedger, limit_bytes: u64) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const prev_effective = self.effectiveAllocLimitLocked();
+        const prev_configured = self.configured_alloc_limit orelse self.alloc_ceiling;
+        self.configured_alloc_limit = limit_bytes;
+        if (self.effectiveAllocLimitLocked() > prev_effective) {
+            _ = self.epoch.fetchAdd(1, .release);
+        }
+        return prev_configured;
+    }
+
+    /// Resets caller-configured allocation limit back to `alloc_ceiling` on `Runtime` shutdown.
+    pub fn resetAllocLimitToDefault(self: *MemoryLedger) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const prev_effective = self.effectiveAllocLimitLocked();
+        self.configured_alloc_limit = null;
+        if (self.effectiveAllocLimitLocked() > prev_effective) {
+            _ = self.epoch.fetchAdd(1, .release);
+        }
+    }
+
     /// Updates `wired_limit` (must be `<= budget`); returns the previous effective `wired_limit`.
     /// Bumps `epoch` when growing so denied/unwired slots re-probe.
     pub fn setWiredLimit(self: *MemoryLedger, limit_bytes: u64) Error!u64 {
@@ -324,14 +424,29 @@ pub const MemoryLedger = struct {
     /// (`0` if never explicitly set, matching MLX `mlx_set_wired_limit` parity without a
     /// duplicate shadow atomic on `Runtime`, `#1121` P3).
     pub fn setWiredLimitReturningExplicit(self: *MemoryLedger, limit_bytes: u64) Error!u64 {
+        const r = try self.setWiredLimitWithRawCap(limit_bytes, self.budget);
+        return r.prev;
+    }
+
+    /// Stock MLX compatible `mlx_set_wired_limit` (`#1028` addendum §2):
+    /// - Refuses `limit_bytes > raw_working_set` with `Error.MemoryBudgetExceeded`.
+    /// - For `wired_ceiling < limit_bytes <= raw_working_set`, accepts and returns previous
+    ///   explicit limit while clamping effective residency internally to `wired_ceiling` (`self.budget`).
+    pub fn setWiredLimitWithRawCap(
+        self: *MemoryLedger,
+        limit_bytes: u64,
+        raw_working_set: u64,
+    ) Error!struct { prev: u64, clamped: bool } {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (limit_bytes > self.budget) return Error.MemoryBudgetExceeded;
+        const cap = @max(self.budget, raw_working_set);
+        if (limit_bytes > cap) return Error.MemoryBudgetExceeded;
         const prev_effective = self.effectiveWiredLimitLocked();
         const prev_explicit = self.explicit_wired_limit orelse 0;
         self.explicit_wired_limit = limit_bytes;
-        if (limit_bytes > prev_effective) _ = self.epoch.fetchAdd(1, .release);
-        return prev_explicit;
+        const next_effective = self.effectiveWiredLimitLocked();
+        if (next_effective > prev_effective) _ = self.epoch.fetchAdd(1, .release);
+        return .{ .prev = prev_explicit, .clamped = limit_bytes > self.budget };
     }
 
     /// Resets `wired_limit` back to full device `budget` and clears explicit-limit history
@@ -488,13 +603,14 @@ fn createFactsHeap(
         return Error.OutOfMemory;
     };
     const klen = @min(join_key.len, ent.join_key_buf.len);
-    const budget = effectiveBudget(&profile_owned);
+    const alloc_ceiling = effectiveAllocCeiling(&profile_owned);
+    const wired_ceiling = effectiveBudget(&profile_owned);
     const is_discrete = profile_owned.present(.unified_memory) and !profile_owned.unified_memory;
     const hm_budget = effectiveHostMappedBudget(&profile_owned, host_memory_bytes);
     ent.* = .{
         .join_key_len = klen,
         .profile = profile_owned,
-        .ledger = MemoryLedger.initWithDomains(budget, hm_budget, is_discrete),
+        .ledger = MemoryLedger.initWithCeilings(alloc_ceiling, wired_ceiling, hm_budget, is_discrete),
         .is_test = is_test,
     };
     @memcpy(ent.join_key_buf[0..klen], join_key[0..klen]);

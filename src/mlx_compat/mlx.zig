@@ -2139,7 +2139,7 @@ const Runtime = struct {
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
         errdefer if (self.med_ring) |mr| mr.deinit(&self.ctx);
         self.shutting_down = .init(false);
-        const memory_default = defaultMemoryLimit(self.ctx.holdContext().budgetBytes());
+        const memory_default = defaultMemoryLimit(self.ctx.holdContext().allocCeilingBytes());
         self.memory_limit = .init(memory_default);
         // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
         _ = self.pool.setCacheLimit(memory_default);
@@ -2203,10 +2203,11 @@ const Runtime = struct {
         }
         const wide_freed = self.pool.deinitReportingWideFreed();
         if (wide_freed > 0) noteFreeBytes(wide_freed);
-        // Reset the shared per-device ledger's wired_limit back to full budget and clear explicit
-        // history so a tight `mlx_set_wired_limit` cannot outlive this Runtime.
+        // Reset the shared per-device ledger's limits back to defaults and clear explicit
+        // history so a tight `mlx_set_wired_limit` or `mlx_set_memory_limit` cannot outlive this Runtime.
         if (self.ctx.holdContext().ledger) |led| {
             led.resetWiredLimitToDefault();
+            led.resetAllocLimitToDefault();
         }
         self.ctx.deinit();
     }
@@ -3744,7 +3745,8 @@ pub const ArrayBox = struct {
                 const ep = hc.ledgerEpoch();
                 if (m.gpu_hold.residency_slot.last_failed_epoch.load(.acquire) == ep) return;
                 var admitted = m.gpu_hold.wireTracked();
-                if (!admitted and @as(u64, @intCast(m.gpu_hold.len)) <= hc.wiredUnreservedCap()) {
+                const can_fit_cap = if (m.gpu_hold.hasReservedBacking()) hc.wiredLimit() else hc.wiredUnreservedCap();
+                if (!admitted and @as(u64, @intCast(m.gpu_hold.len)) <= can_fit_cap) {
                     if (RuntimeOwner.tryAcquireExistingNoWait()) |lease| {
                         defer lease.release();
                         if (lease.rt.ctx.holdContext() == hc) {
@@ -6524,18 +6526,13 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
     return 0;
 }
 
-/// MLX's default memory limit: min(1.5 * recommended working set, 0.95 * physical memory).
-fn defaultMemoryLimit(recommended: u64) usize {
-    var limit = 1.5 * @as(f64, @floatFromInt(recommended));
-    if (builtin.os.tag.isDarwin()) {
-        var memsize: u64 = 0;
-        var len: usize = @sizeOf(u64);
-        if (std.c.sysctlbyname("hw.memsize", &memsize, &len, null, 0) == 0) {
-            limit = @min(limit, 0.95 * @as(f64, @floatFromInt(memsize)));
-        }
-    }
-    return std.math.lossyCast(usize, limit);
+/// Default total GPU memory limit (`#1028`): the hardware `alloc_ceiling` computed by
+/// `DeviceFacts` (`total_memory_bytes - clamp(total / 8, 4 GiB, 32 GiB)` on macOS UMA).
+fn defaultMemoryLimit(alloc_ceiling: u64) usize {
+    return std.math.lossyCast(usize, alloc_ceiling);
 }
+
+var g_wired_limit_clamp_warned: std.atomic.Value(bool) = .init(false);
 
 // The limit setters create the runtime, as MLX creates its allocator, so a limit set before the
 // first array is kept and the previous value is always the one returned.
@@ -6549,8 +6546,17 @@ pub fn mlx_set_cache_limit(res: *usize, limit: usize) callconv(.c) c_int {
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const lease = RuntimeOwner.acquireOrInit() catch return failErr("mlx_set_memory_limit: no GPU runtime");
     defer lease.release();
-    res.* = lease.rt.memory_limit.swap(limit, .acq_rel);
-    lease.rt.pool.trimForMemoryLimit(limit);
+    const rt = lease.rt;
+    if (rt.ctx.holdContext().ledger) |led| {
+        const prev_u64 = led.setAllocLimitReturningPrevious(@intCast(limit));
+        res.* = std.math.lossyCast(usize, prev_u64);
+        const eff = std.math.lossyCast(usize, led.effectiveAllocLimitBytes());
+        rt.memory_limit.store(eff, .release);
+        rt.pool.trimForMemoryLimit(eff);
+    } else {
+        res.* = rt.memory_limit.swap(limit, .acq_rel);
+        rt.pool.trimForMemoryLimit(limit);
+    }
     return 0;
 }
 
@@ -6561,16 +6567,22 @@ pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const hc = rt.ctx.holdContext();
     const led = hc.ledger orelse return failErr("[metal::set_wired_limit] No device memory ledger.");
     const limit_u64: u64 = @intCast(limit);
-    // Update the single device ledger limit first so concurrent admissions cannot exceed `limit`
-    // (returning the previous explicit limit, or `0` on first call, with zero shadow atomic on
-    // `Runtime`), then unwire idle pooled slabs FIRST down to `limit` so live weights and arenas
-    // are only unwired if idle pool residency eviction alone cannot reach the new ceiling;
-    // finally sync HoldContext's tracked live allocations to the ledger limit (`#554`, `#1056`, `#1121`).
-    const prev_u64 = led.setWiredLimitReturningExplicit(limit_u64) catch {
+    const raw_ws = if (rt.ctx.dev.facts) |f| (f.workingSetBytes() orelse led.budgetBytes()) else led.budgetBytes();
+    // Update the single device ledger limit first so concurrent admissions cannot exceed the
+    // clamped ceiling (returning the previous explicit limit, or `0` on first call), then unwire
+    // idle pooled slabs FIRST down to the effective limit so live weights and arenas are only
+    // unwired if idle pool residency eviction alone cannot reach the new ceiling (`#554`, `#1028`, `#1056`).
+    const set_res = led.setWiredLimitWithRawCap(limit_u64, raw_ws) catch {
         return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
     };
-    res.* = std.math.lossyCast(usize, prev_u64);
-    rt.pool.trimResidencyToLimit(limit);
+    if (set_res.clamped and !g_wired_limit_clamp_warned.swap(true, .acq_rel)) {
+        std.log.warn(
+            "mlx_set_wired_limit: requested {d} MiB clamped to OS-safe wired ceiling {d} MiB",
+            .{ limit_u64 / (1024 * 1024), led.budgetBytes() / (1024 * 1024) },
+        );
+    }
+    res.* = std.math.lossyCast(usize, set_res.prev);
+    rt.pool.trimResidencyToLimit(std.math.lossyCast(usize, led.wiredLimit()));
     hc.syncWiredToLedger();
     return 0;
 }
@@ -7092,20 +7104,41 @@ pub fn mlx_array_new_data_managed_payload(
 
     var raw: ?*anyopaque = null;
     var wired_len: usize = 0;
+    var wrap_lease: root.device_facts.Lease = .{};
+    errdefer wrap_lease.release();
     if (tracked_bytes > 0) {
         const dp = data orelse return .{ .ctx = null };
-        const view = root.buffer.wrapHostRange(ctx.dev, dp, tracked_bytes, .round_out) catch return .{ .ctx = null };
+        if (ctx.dev.facts) |f| {
+            const page = ctx.dev.pageSize() catch return .{ .ctx = null };
+            const bounds = root.buffer.computePageBoundsWithPage(@intFromPtr(dp), tracked_bytes, page) orelse return .{ .ctx = null };
+            wrap_lease = f.ledger.lease(@intCast(bounds.len), .device) catch blk: {
+                if (RuntimeOwner.tryAcquireExistingNoWait()) |rt_lease| {
+                    defer rt_lease.release();
+                    rt_lease.rt.pool.clearCache();
+                }
+                break :blk f.ledger.lease(@intCast(bounds.len), .device) catch {
+                    _ = failErr("mlx_array_new_data_managed_payload: out of memory");
+                    return .{ .ctx = null };
+                };
+            };
+        }
+        const view = root.buffer.wrapHostRange(ctx.dev, dp, tracked_bytes, .round_out_preleased) catch {
+            wrap_lease.release();
+            return .{ .ctx = null };
+        };
         raw = view.mtl_buf;
         wired_len = view.wrapped_len;
         const page_base: [*]u8 = @ptrFromInt(@intFromPtr(dp) - view.byte_offset);
         t = t.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, null) catch {
             ctx.dev.vt.bufferRelease(view.mtl_buf);
+            wrap_lease.release();
             return .{ .ctx = null };
         };
     }
 
     const box = std.heap.c_allocator.create(ArrayBox) catch {
         if (raw) |r| ctx.dev.vt.bufferRelease(r);
+        wrap_lease.release();
         return .{ .ctx = null };
     };
     const policy: root.lifecycle.hold.ResidencyPolicy = if (tracked_bytes == 0) .never else .allow;
@@ -7130,6 +7163,8 @@ pub fn mlx_array_new_data_managed_payload(
         } },
         .logical_dtype = fromQsDType(dt),
     };
+    box.storage.managed_payload.gpu_hold.owned_lease = wrap_lease;
+    wrap_lease = .{};
     box._tensor_raw.owner = &box.storage.managed_payload.gpu_hold.hold;
     box.initContiguousLayout();
     box.assertDTypeInvariant();
