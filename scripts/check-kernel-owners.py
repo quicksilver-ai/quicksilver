@@ -44,19 +44,25 @@ E2_PINNED_HASHES: dict[str, str] = {
         "c77d43c90becbdde3b431c94d8a21324df6f55346d98d695e6ea5f8bf62fe547",
     "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal":
         "b157c7f9fe312ff6f4abad8dc5beff9bd1a4e385966103b0e3589cf8392e2dbf",
-    "src/metal/qs_prelude.h":
-        "8a203fd9b3f193e5bada51a2115c4549112385e4b7ca89d75d48c5b688f6a422",
 }
 
-# Families turned ON in PR 0 (zero violations on main under BOTH non-kernel definitions
+# Families turned ON in PR 0 + PR 1a (zero violations under BOTH non-kernel definitions
 # and the Design Section 7 exempt-kernel K-owner rule). Remaining families (`argmax`,
-# `topk`, `to_bf16`, `sigmoid`, `e2m1`, `e8m0`, etc.) turn ON in PR 1a / PR 2 / PR 3a / PR 4
-# once their kernel entries call their `qs_kernel.h` owners.
+# `topk`, `to_bf16`, `sigmoid`, `sort_key`, `to_i8`, `fp8`, `mxfp4`) turn ON in
+# PR 2 / PR 3a / PR 1b / PR 4 once their kernel entries and helpers are migrated.
 ENABLED_FAMILIES: tuple[str, ...] = (
+    "e2m1",
+    "e8m0",
     "e4m3",
+    "e5m2",
+    "pack_e4",
+    "unpack_e4",
+    "round4",
+    "levels",
     "silu",
     "swiglu",
     "gelu",
+    "sort_key",
 )
 
 # Full catalog of all design section 7 name families (for --all-families and self-test).
@@ -98,7 +104,7 @@ FAMILY_K_OWNERS: dict[str, tuple[str, ...]] = {
     "silu": ("qs_silu_",),
     "swiglu": ("qs_swiglu_", "qs_silu_mul_"),
     "gelu": ("qs_gelu_",),
-    "sort_key": ("qs_f32_to_ord", "qs_i32_to_ord"),
+    "sort_key": ("qs_f32_to_ord", "qs_f32_sort_key_mlx", "qs_i32_to_ord"),
     "argmax": ("QS_GREEDY_ARGMAX_", "qs_argmax_"),
     "topk": ("qs_topk_", "qs_f32_to_ord"),
     "to_bf16": ("qs_f32_to_bf16", "qs_bf16_from_f32"),

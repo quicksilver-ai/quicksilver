@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quickbatch Public C ABI v2 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
+// Quickbatch Public C ABI v4 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 // Pinned `extern "C"` ABI with fixed-width layouts for C, C++, Rust, Swift, Python, and Go FFI.
 //
 // Handle & Error Contract:
@@ -21,10 +21,15 @@ extern "C" {
 
 // ── Version, Constants & Status Codes ────────────────────────────────────────
 
-#define QB_ABI_VERSION          2u
+#define QB_ABI_VERSION          4u
 #define QB_MAX_BATCH_SIZE       64u
 #define QB_MAX_DECODE_SHARE_BPS 9000u
 #define QB_HANDLE_INVALID       UINT64_C(0x00000000FFFFFFFF)
+
+// Declared model state kinds (`QbSchedulerConfig.state_kinds`, `qb_radix_create`, `qb_slot_pool_create`).
+// There is no default; 0 and any value other than these constants are rejected with invalid-arg.
+#define QB_STATE_ATTENTION_ONLY 1u
+#define QB_STATE_HYBRID         2u
 
 #define QB_OK                  0
 #define QB_ERR_INVALID_ARG    (-1)
@@ -78,6 +83,7 @@ typedef enum QbAdmissionVerdict {
 
 // ── Opaque Handles ───────────────────────────────────────────────────────────
 
+typedef struct QbLedger     QbLedger;
 typedef struct QbRadixCache QbRadixCache;
 typedef struct QbSlotPool   QbSlotPool;
 typedef struct QbScheduler  QbScheduler;
@@ -185,7 +191,9 @@ typedef struct QbSchedulerConfig {
     uint64_t bytes_per_page;                  // offset 40
     uint64_t memory_budget_bytes;             // offset 48
     uint64_t radix_max_bytes;                 // offset 56
-} QbSchedulerConfig;                          // size 64
+    uint32_t state_kinds;                     // offset 64 (QB_STATE_ATTENTION_ONLY=1 or QB_STATE_HYBRID=2; 0 invalid)
+    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=4)
+} QbSchedulerConfig;                          // size 72
 
 typedef struct QbSubmitRequest {
     uint64_t       request_id;            // offset 0
@@ -248,7 +256,7 @@ _Static_assert(sizeof(QbRadixStats) == 48, "QbRadixStats ABI size");
 _Static_assert(sizeof(QbRollbackResult) == 24, "QbRollbackResult ABI size");
 _Static_assert(sizeof(QbSlotInfo) == 56, "QbSlotInfo ABI size");
 _Static_assert(sizeof(QbSlotPoolStats) == 32, "QbSlotPoolStats ABI size");
-_Static_assert(sizeof(QbSchedulerConfig) == 64, "QbSchedulerConfig ABI size");
+_Static_assert(sizeof(QbSchedulerConfig) == 72, "QbSchedulerConfig ABI size");
 _Static_assert(sizeof(QbStepItem) == 48, "QbStepItem ABI size");
 _Static_assert(sizeof(QbStepPlan) == 3096, "QbStepPlan ABI size");
 _Static_assert(sizeof(QbSchedulerStats) == 64, "QbSchedulerStats ABI size");
@@ -260,9 +268,34 @@ const char* qb_last_error(void);
 uint32_t    qb_version(QbVersion* out_ver);
 const char* qb_version_string(void);
 
+// ── Shared KV Ledger API (`qb_ledger_*`) ─────────────────────────────────────
+// A `QbLedger` is bound to the OS thread that created it (`enforce_owner_thread = true`);
+// the C ABI has no thread-handoff call. Every `qb_slot_pool_create_with_ledger`,
+// `qb_scheduler_create_with_ledger`, borrower mutation, and `qb_ledger_destroy` call must
+// run on that creator thread.
+//
+// Lifetime: all borrowing `QbSlotPool` and `QbScheduler` handles must be destroyed before
+// `qb_ledger_destroy`. Calling `qb_ledger_destroy` while borrowers remain live (or from a
+// non-owner thread, or while leases are active) returns `QB_ERR_INVALID_STATE`, sets
+// `qb_last_error()`, and leaves the ledger alive. Passing `NULL` is a no-op returning `QB_OK`.
+
+QbLedger* qb_ledger_create(
+    uint16_t max_slots,
+    uint32_t num_pages,
+    uint32_t page_size,
+    uint64_t bytes_per_page,
+    uint32_t state_kinds
+);
+int32_t qb_ledger_destroy(QbLedger* handle);
+
 // ── Radix Prefix Cache API (`qb_radix_*`) ────────────────────────────────────
 
-QbRadixCache* qb_radix_create(uint32_t page_size, uint64_t bytes_per_page, uint64_t max_bytes);
+QbRadixCache* qb_radix_create(
+    uint32_t page_size,
+    uint64_t bytes_per_page,
+    uint64_t max_bytes,
+    uint32_t state_kinds
+);
 void          qb_radix_destroy(QbRadixCache* handle);
 
 int32_t qb_radix_insert(
@@ -290,8 +323,6 @@ int32_t  qb_radix_unpin_chain(QbRadixCache* handle, uint64_t pin_handle);
 int32_t  qb_radix_trim(
     QbRadixCache* handle,
     uint64_t want_bytes,
-    uint32_t* out_freed_pages,
-    uint32_t max_freed_pages,
     QbTrimResult* out_trim
 );
 uint64_t qb_radix_reclaimable_for(const QbRadixCache* handle, const int32_t* tokens, uint32_t num_tokens);
@@ -303,8 +334,10 @@ QbSlotPool* qb_slot_pool_create(
     uint16_t max_slots,
     uint32_t total_pages,
     uint32_t page_size,
-    uint64_t bytes_per_page
+    uint64_t bytes_per_page,
+    uint32_t state_kinds
 );
+QbSlotPool* qb_slot_pool_create_with_ledger(QbLedger* ledger, uint16_t max_slots);
 void qb_slot_pool_destroy(QbSlotPool* handle);
 
 int32_t qb_slot_acquire(
@@ -330,11 +363,14 @@ uint32_t qb_slot_decoding_handles(const QbSlotPool* handle, uint64_t* out_handle
 int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats);
 
 // ── Scheduler API (`qb_scheduler_*`) ─────────────────────────────────────────
-// `qb_scheduler_config_default` leaves `bytes_per_page = 0`; callers must populate it
-// before `qb_scheduler_create` (passing `NULL` or `bytes_per_page == 0` returns `NULL`).
+// `qb_scheduler_config_default` sets `abi_version = QB_ABI_VERSION` and leaves
+// `bytes_per_page = 0` and `state_kinds = 0`; callers must populate both before
+// `qb_scheduler_create` (passing `NULL`, `abi_version != QB_ABI_VERSION`,
+// `bytes_per_page == 0`, or invalid `state_kinds` returns `NULL`).
 
 void         qb_scheduler_config_default(QbSchedulerConfig* out_cfg);
 QbScheduler* qb_scheduler_create(const QbSchedulerConfig* cfg);
+QbScheduler* qb_scheduler_create_with_ledger(const QbSchedulerConfig* cfg, QbLedger* ledger);
 void         qb_scheduler_destroy(QbScheduler* handle);
 
 int32_t qb_scheduler_check_admission(

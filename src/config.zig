@@ -2,7 +2,7 @@
 //! Single process-wide environment configuration owner for the Quicksilver host runtime (`libquicksilver`).
 //!
 //! Three-rule ownership invariant (#494):
-//! 1. Pre-object paths (backend discovery/lookup, `qs.getMathOrder()`, `qs.lastError()`) ask
+//! 1. Pre-object paths (backend discovery/lookup, `qs.defaultOrder()`, `qs.lastError()`) ask
 //!    `config.zig`, which loads the single private memo (`g_memo`) on first use and returns
 //!    `types.Error.InvalidEnvValue` with a sticky diagnostic on any malformed value.
 //! 2. Objects (`Device`) capture an immutable `Snapshot` at init (`config.snapshot()`) and hot

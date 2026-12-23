@@ -3,7 +3,7 @@
 //!
 //! Zero MLX dependency. High-level backend-agnostic API (`Context`, `Device`, `Stream`, `Buffer`,
 //! `Arena`, `Tensor`, `Event`, `Encoder`, `ReplayGraph`, `CustomKernel`, `ops`) backed by a
-//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 4`):
+//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 6`):
 //!   - `metal` (`quickmetal`): Apple Metal 3.2 / 4.x (NAX MPP) on macOS / Apple Silicon — live backend (built-in and plugin)
 //!   - `cuda` (`quickcuda`): NVIDIA CUDA Driver + NVRTC on 64-bit Linux/WSL — live backend (built-in and plugin)
 //!   - `rdna4_hsa` (`quickrdna4`): Direct AMD RDNA 4 (GFX12) over `/dev/kfd` HSA AQL + HSACO — portable VTable contract stub
@@ -93,9 +93,8 @@ pub const Error = types.Error;
 pub const DType = types.DType;
 pub const MathMode = types.MathMode;
 pub const MathOrder = types.MathOrder;
-pub const getMathOrder = types.getMathOrder;
+pub const defaultOrder = types.defaultOrder;
 pub const setMathOrder = types.setMathOrder;
-pub const isMlxMathOrder = types.isMlxMathOrder;
 pub const Tensor = types.Tensor;
 pub const DeviceFacts = device_facts.DeviceFacts;
 pub const MemoryLedger = device_facts.MemoryLedger;
@@ -131,6 +130,7 @@ pub const f32ToBf16 = types.f32ToBf16;
 pub const bf16ToF32 = types.bf16ToF32;
 
 var g_next_queue_id: std.atomic.Value(u64) = .init(1);
+var g_next_context_id: std.atomic.Value(u64) = .init(0);
 
 fn nextQueueId() Error!u64 {
     while (true) {
@@ -144,6 +144,7 @@ fn nextQueueId() Error!u64 {
 /// Convenience runtime context bundling `Device`, `Stream` (`Queue`), `PipelineCache`,
 /// `WrapCache`, and the per-context `HoldContext` (teardown handler drain & reuse gate).
 pub const Context = struct {
+    id: u64 = 0,
     allocator: std.mem.Allocator,
     dev: Device,
     queue: Stream,
@@ -152,6 +153,11 @@ pub const Context = struct {
     hold_ctx: *HoldContext,
     queue_id: u64 = 0,
     deinited: bool = false,
+
+    /// Monotonic non-zero context identity (single owner for `PipelineCache` & lifetime handles, `#777`).
+    pub fn nextId() u64 {
+        return g_next_context_id.fetchAdd(1, .monotonic) + 1;
+    }
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
         return initWithVTable(allocator, try backend.defaultVTableChecked());
@@ -210,6 +216,7 @@ pub const Context = struct {
             try dev.ledger(),
         );
         return .{
+            .id = Context.nextId(),
             .allocator = allocator,
             .dev = dev,
             .queue = stream,
@@ -302,6 +309,7 @@ pub const Context = struct {
 test {
     _ = types;
     _ = plugin_boundary;
+    _ = mlx.host_f64_ops;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;
     _ = ops;

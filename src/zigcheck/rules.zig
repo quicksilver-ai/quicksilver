@@ -14,6 +14,7 @@ const root = @import("root.zig");
 const walk = @import("walk.zig");
 const ast = @import("ast.zig");
 const ep1 = @import("ep1.zig");
+const twin_ns = @import("twin_ns.zig");
 
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
@@ -135,6 +136,7 @@ pub const RunState = struct {
     allow_hits: [][]u32,
     computed_hits: []u32,
     ep1_state: ep1.State,
+    twin_ns_state: twin_ns.State,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -207,6 +209,9 @@ pub const RunState = struct {
         var ep1_state = try ep1.State.init(allocator, rows.len);
         errdefer ep1_state.deinit(allocator);
 
+        var twin_ns_state = try twin_ns.State.init(allocator, rows);
+        errdefer twin_ns_state.deinit(allocator);
+
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
@@ -216,6 +221,7 @@ pub const RunState = struct {
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
             .ep1_state = ep1_state,
+            .twin_ns_state = twin_ns_state,
         };
     }
 
@@ -233,6 +239,7 @@ pub const RunState = struct {
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
         self.ep1_state.deinit(allocator);
+        self.twin_ns_state.deinit(allocator);
     }
 
     /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls
@@ -325,6 +332,7 @@ pub const RunState = struct {
             }
         }
         try ep1.finalize(allocator, rows, &self.ep1_state, report, null);
+        try twin_ns.finalize(allocator, rows, &self.twin_ns_state, report);
     }
 };
 
@@ -463,6 +471,7 @@ const Walker = struct {
     has_no_error_dropping_handlers_rule: bool = false,
     has_no_method_on_call_result_rule: bool = false,
     has_no_raw_mul_in_len_guard_rule: bool = false,
+    has_no_literal_launch_size_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -475,7 +484,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -2038,6 +2047,134 @@ const Walker = struct {
                 .walker = self,
                 .row_i = ri,
                 .include_tests = row.include_tests,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalNoLiteralLaunchSizeRules(self: *Walker) !void {
+        if (!self.has_no_literal_launch_size_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const cfg = switch (row.rule) {
+                .no_literal_launch_size => |c| c,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+                forbidden: u64,
+
+                fn isComparisonTag(tag: Ast.Node.Tag) bool {
+                    return switch (tag) {
+                        .less_than, .less_or_equal, .greater_than, .greater_or_equal, .equal_equal, .bang_equal => true,
+                        else => false,
+                    };
+                }
+
+                fn scanExprForForbidden(ctx: *const @This(), expr: Ast.Node.Index, name: []const u8) !void {
+                    const tree = ctx.walker.tree;
+                    const scratch = ctx.walker.scratch;
+                    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer stack.deinit(scratch);
+                    try stack.append(scratch, expr);
+                    var kids: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer kids.deinit(scratch);
+
+                    while (stack.items.len > 0) {
+                        const n = stack.pop().?;
+                        const tag = tree.nodeTag(n);
+                        if (isComparisonTag(tag)) continue;
+                        if (tag == .number_literal) {
+                            const tok = tree.nodeMainToken(n);
+                            const slice = tree.tokenSlice(tok);
+                            if (std.fmt.parseInt(u64, slice, 0)) |val| {
+                                if (val == ctx.forbidden) {
+                                    const cur_decl = ctx.walker.tokDecl(tok);
+                                    try ctx.walker.emitRowHitAtDecl(
+                                        ctx.row_i,
+                                        tok,
+                                        cur_decl,
+                                        name,
+                                        "hardcoded launch size literal forbidden; compute via ops.mlxThreadgroupThreads / ops.mlxRequiredThreadgroupThreads (TG-1)",
+                                    );
+                                }
+                            } else |_| {}
+                            continue;
+                        }
+                        const sub = try ast.children(tree, n, &kids, scratch);
+                        var k = sub.len;
+                        while (k > 0) {
+                            k -= 1;
+                            try stack.append(scratch, sub[k]);
+                        }
+                    }
+                }
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tree.nodeTag(node)) {
+                        .call, .call_comma, .call_one, .call_one_comma => {
+                            var buf: [1]Ast.Node.Index = undefined;
+                            const full = tree.fullCall(&buf, node) orelse return true;
+                            const callee_tok = tree.lastToken(full.ast.fn_expr);
+                            if (tree.tokenTag(callee_tok) != .identifier) return true;
+                            const callee = tree.tokenSlice(callee_tok);
+                            const tg_arg_idx: ?usize = if (std.mem.eql(u8, callee, "launchThreadgroups") or std.mem.eql(u8, callee, "launchThreads"))
+                                2
+                            else if (std.mem.eql(u8, callee, "dispatchThreadgroups") or std.mem.eql(u8, callee, "dispatchThreads"))
+                                1
+                            else
+                                null;
+                            if (tg_arg_idx) |idx| {
+                                if (idx < full.ast.params.len) {
+                                    try ctx.scanExprForForbidden(full.ast.params[idx], callee);
+                                }
+                            }
+                        },
+                        .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => {
+                            const vd = tree.fullVarDecl(node) orelse return true;
+                            const name_tok = vd.ast.mut_token + 1;
+                            if (name_tok >= tree.tokens.len or tree.tokenTag(name_tok) != .identifier) return true;
+                            const vname = tree.tokenSlice(name_tok);
+                            if (std.mem.eql(u8, vname, "tg_x") or std.mem.eql(u8, vname, "tg2")) {
+                                if (vd.ast.init_node.unwrap()) |init_n| {
+                                    try ctx.scanExprForForbidden(init_n, vname);
+                                }
+                            }
+                        },
+                        .struct_init, .struct_init_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma => {
+                            var sbuf: [2]Ast.Node.Index = undefined;
+                            const si = tree.fullStructInit(&sbuf, node) orelse return true;
+                            for (si.ast.fields) |val_node| {
+                                const first_t = tree.firstToken(val_node);
+                                // Field init syntax: `.field = val_node`, so `first_t - 1` is `=` and `first_t - 2` is `field`.
+                                if (first_t >= 2 and tree.tokenTag(first_t - 1) == .equal and tree.tokenTag(first_t - 2) == .identifier) {
+                                    const fname = tree.tokenSlice(first_t - 2);
+                                    if (std.mem.eql(u8, fname, "tg_x") or std.mem.eql(u8, fname, "tg2")) {
+                                        try ctx.scanExprForForbidden(val_node, fname);
+                                    }
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+                .forbidden = cfg.forbidden_value,
             };
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
@@ -4111,6 +4248,7 @@ pub fn checkBytes(
     var has_no_error_dropping_handlers_rule = false;
     var has_no_method_on_call_result_rule = false;
     var has_no_raw_mul_in_len_guard_rule = false;
+    var has_no_literal_launch_size_rule = false;
     var has_ep1_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
@@ -4151,6 +4289,8 @@ pub fn checkBytes(
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
+            .no_literal_launch_size => has_no_literal_launch_size_rule = true,
+            .require_twin_namespace => {},
             .error_path_coverage => has_ep1_rule = true,
         }
     }
@@ -4180,6 +4320,7 @@ pub fn checkBytes(
         .has_no_error_dropping_handlers_rule = has_no_error_dropping_handlers_rule,
         .has_no_method_on_call_result_rule = has_no_method_on_call_result_rule,
         .has_no_raw_mul_in_len_guard_rule = has_no_raw_mul_in_len_guard_rule,
+        .has_no_literal_launch_size_rule = has_no_literal_launch_size_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -4203,6 +4344,7 @@ pub fn checkBytes(
         try walker.evalNoErrorDroppingHandlersRules(pm);
     }
     try walker.evalNoInlineAsmRules();
+    try walker.evalNoLiteralLaunchSizeRules();
     try walker.evalNoRawMulInLenGuardRules();
     try walker.evalNoMethodOnCallResultRules();
     try walker.evalNoSelfAfterRmwRules();
@@ -4210,6 +4352,7 @@ pub fn checkBytes(
     if (has_ep1_rule) {
         try ep1.checkFile(allocator, scratch, rel_path, &tree, rows, &state.ep1_state, report);
     }
+    try twin_ns.checkFile(allocator, scratch, rel_path, &tree, rows, &state.twin_ns_state);
 }
 
 fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {
@@ -5033,6 +5176,55 @@ test "error-path: Walker.evalNoRawMulInLenGuardRules" {
             };
             defer walker.deinit();
             try walker.evalNoRawMulInLenGuardRules();
+            try std.testing.expect(rep.findings.items.len >= 2);
+        }
+    }.runCheck, .{ &tree, &rows, &st });
+    try std.testing.expect(runs >= 3);
+}
+
+test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
+    const qsgate = @import("qsgate");
+    const src_z: [:0]const u8 =
+        \\pub fn f(enc: anytype, ticket: anytype) !void {
+        \\    const tg_x: u32 = @min(@as(u32, 1024), 512);
+        \\    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+        \\    _ = tg_x;
+        \\}
+        \\
+    ;
+    const rows = [_]root.Row{.{
+        .id = "TG-1",
+        .added_by = "mlx-tg-owner",
+        .scope = &.{"src/ops.zig"},
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{ .no_literal_launch_size = .{ .forbidden_value = 1024 } },
+    }};
+    var tree = try Ast.parse(std.testing.allocator, src_z, .{ .mode = .zig });
+    defer tree.deinit(std.testing.allocator);
+    var st = try RunState.init(std.testing.allocator, &rows, &.{});
+    defer st.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, t: *const Ast, rs: []const root.Row, s: *RunState) !void {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var walker: Walker = .{
+                .allocator = a,
+                .scratch = scratch_arena.allocator(),
+                .rel_path = "src/ops.zig",
+                .tree = t,
+                .rows = rs,
+                .computed_allow = &.{},
+                .state = s,
+                .report = &rep,
+                .has_no_literal_launch_size_rule = true,
+            };
+            defer walker.deinit();
+            try walker.evalNoLiteralLaunchSizeRules();
             try std.testing.expect(rep.findings.items.len >= 2);
         }
     }.runCheck, .{ &tree, &rows, &st });

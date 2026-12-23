@@ -28,7 +28,8 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk add https://<host>/<file>[//subdir][#sha256=<hex>]` | Add a direct URL asset or archive/tarball subdir (always pin `#sha256=`) |
 | `qpk add path:<../local-pkg>[//subdir]` | Add a local package directory or monorepo subdir |
 | `qpk approve <name> [--endpoint <ep>] [--device <dev>]` | Review and record a local permit for that package's exact build inputs (stages inputs, runs no build) |
-| `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), **deny builds by default** unless `--allow-builds` runs approved builds (`--no-build` skips), and write deterministic YAML `quickpack.lock` |
+| `qpk install [name\|spec...] [--endpoint <ep>] [--local] [--rebuild] [-g\|--global]` / `qpk i` | Fetch dependencies into `.quickpack/` (reusing verified entries from `$QUICKPACK_HOME/store/` via copy-on-write clone unless `--local`; `--rebuild` forces fresh builds; `-g`/`--global` targets `$QUICKPACK_HOME/global/`), run approved builds by default in an isolated scratch dir (prompting once `[y/N]` on an interactive TTY for unapproved versions, failing closed on non-TTY; `--no-build` skips builds; `--allow-builds` remains accepted), and write portable v5 YAML `quickpack.lock` (plus `.quickpack/.qpk-receipt` when any package was built) |
+| `qpk store <gc [--dry-run] [--all] \| path>` | Print `$QUICKPACK_HOME/store` path or garbage-collect orphaned staging dirs, corrupted entries, and unreferenced cached sources/builds |
 | `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
 | `qpk resolve [dep] [--endpoint <metal\|cuda\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
@@ -39,7 +40,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
 | `qpk remove <name>` / `qpk clean` | Remove a dependency or wipe `.quickpack/` |
 
-> **Concurrency**: Run one `qpk` command at a time per project and store; running two at once is unsupported. Crash recovery runs automatically before every command reads project state.
+> **Concurrency**: Run one `qpk` command at a time per project directory; shared-store operations under `$QUICKPACK_HOME/store/` are synchronized with `flock(2)` (`LOCK_SH` for installs/clones, `LOCK_EX` for `qpk store gc`). Crash recovery runs automatically before every command reads project state.
 
 ### Monorepo Subpaths (`//subdir` / `subdir:`) & npm-Like SemVer Ranges (`version:`)
 
@@ -62,7 +63,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
   - Handles cycles cleanly without infinite recursion and verifies diamond dependencies satisfy all requesters' SemVer ranges (returning `DependencyVersionConflict` naming both requesters and ranges on conflict).
   - Records `transitive: true` and `required_by: [...]` deterministically in `quickpack.lock` so `qpk list` / `qpk status` displays the dependency tree and `qpk verify` verifies every direct and transitive package bit-for-bit.
 - **Package Adapter Layer (`adapter:` / `endpoints:` / `qpk adapt`)**:
-  - Pull in, adapt, build, and expose non-Quicksilver upstream repos (Cargo/Rust, CMake/C/C++/HIP/CUDA, Zig `build.zig`/`build.zig.zon`, Make, HuggingFace models, or raw C-ABI libs) without forking upstream repos.
+  - Pull in, build, and expose non-Quicksilver upstream repos as vendored packages (Cargo/Rust, CMake/C/C++/HIP/CUDA, Zig `build.zig`/`build.zig.zon`, Make, HuggingFace models, or raw C-ABI libs) without forking upstream repos.
   - Supports inline `adapter:` maps (fields: `kind`, `language`, `build`, `library`, `symbol`, `shutdown_symbol`, `include`, `header`, `shim`, `env:`, `entrypoints:`, `extra_deps:`) or external adapter overlay files (`adapter: adapters/mlx-serve-primitives.yaml`), plus `endpoints: [cuda, hip]` filtering so platform-specific external deps are skipped cleanly on non-matching endpoints.
   - Synthesizes `.quickpack-adapted.yaml` (read automatically by `qpk resolve`, `qpk list`, `qpk run`, `qpk verify`, and transitive resolution) and records `adapter:` in `quickpack.lock`.
   - Use `qpk adapt <dir> [--write]` to inspect and emit a synthesized `quickpack.yaml` for any upstream repository.
@@ -129,7 +130,7 @@ An agent MUST NEVER blindly download, compile (`build: ...`), `dlopen`, or execu
 - **Pin exact commit SHAs** (`@<40-char-hex>`) or immutable tags, plus `#sha256=<64-hex>` wherever known (e.g. `qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc`).
 - Reject unpinned `@main` / `@HEAD` on third-party repos unless the user explicitly approves fetching HEAD for inspection first.
 - **Inspect `quickpack.yaml` BEFORE running `qpk install`**: check every `build:` command (both top-level dependency `build:` and every `entrypoints.<ep>.build:`) and `scripts:` entry for shell injection, piped downloads (`curl ... | sh`), or arbitrary code execution.
-- **Builds are denied by default**: `qpk install` and `qpk update` stage sources and skip all build commands unless `--allow-builds` is passed. Fetch source-only, complete Gates 2–5, then run `qpk approve <slot>` with the same `--endpoint` and `--device` inputs to grant a local permit (it stages inputs and runs no build). Only then run `qpk install --allow-builds` with the same target. Direct and transitive packages each require their own permit; any change to the build command, source, patch, prepared files or `PATH` requires fresh approval. A downloaded lockfile cannot grant permission.
+- **Builds require per-version approval**: `qpk add`, `qpk lock`, and `qpk update` stage sources and never execute builds. `qpk install` runs approved builds by default (`--no-build` skips builds; `--allow-builds` remains supported). On an interactive TTY, unapproved builds prompt once `[y/N]` after displaying the package details and the build command ([QUICKPACK-SUPPORT.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the exact fields); on non-TTY (agents/CI), unapproved builds fail closed with `BuildApprovalRequired`. Complete Gates 2–5 with `qpk install --no-build` first, then run `qpk approve <slot>` with the same `--endpoint` and `--device` inputs to record a user-global `qpk-build-v4` permit (stages inputs, runs no build), and only then run `qpk install` (or `qpk install --allow-builds`) with the same target. Direct and transitive packages each require their own permit; any change to the build command, source, patch, prepared files, target, or `PATH` requires fresh approval. A downloaded lockfile cannot grant permission. The post-build scan catches leftovers and mistakes; it is not a sandbox, because the user approved the command and it runs with the user's permissions.
 
 ### Gate 2 — Run `qpk scan` Immediately After Download (Before Any Build or Load)
 ```sh
@@ -156,7 +157,7 @@ Before running ANY `build` command, loading ANY `.dylib`/`.so`, or invoking `qpk
 
 ### Gate 5 — Check Backend & Entrypoint ABI Boundaries
 - Verify `qpk resolve <dep> --endpoint <ep>` resolves ONLY a safe store-relative `library` path and expected C `symbol` / `shutdown_symbol` identifiers.
-- For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init_v3` matches `QS_BACKEND_ABI_VERSION == 4` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
+- For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init_v3` matches `QS_BACKEND_ABI_VERSION == 6` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
 - For a built `libquickmetal.dylib`, run `zig build metal-plugin-abi-guard` in the Quicksilver checkout, then `zig-out/bin/metal-plugin-abi-guard <plugin-path>`. It loads the plugin into the current host with zero GPU calls, and exits non-zero if the host refuses it (for example with `PluginAbiMismatch`).
 
 ### Gate 6 — Lockfile & Hash Integrity

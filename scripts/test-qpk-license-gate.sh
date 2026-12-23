@@ -73,12 +73,13 @@ for s in ("qpk-base-inputs-v1", "name", dep, "kind", kind, "source", "github", "
     b = s.encode()
     h.update(struct.pack("<Q", len(b)) + b)
 base_id = "qpk-base-inputs-v1:" + h.hexdigest()
-print(f"""version: 4
+print(f"""version: 5
 sections:
   metal/macos/arm64:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages:
       {dep}:
@@ -88,7 +89,7 @@ sections:
         base_identity_sha256: "{base_id}"
         commit: {commit}
         install_path: .quickpack/{kind}/{dep}
-        sha256: {tree_sha}
+        prepared_sha256: {tree_sha}
         edges:
           - from: "root:{proj}"
             want: "rev:{commit}"
@@ -751,12 +752,13 @@ for s in ("qpk-base-inputs-v1", "name", dep, "kind", kind, "source", "github", "
     b = s.encode()
     h.update(struct.pack("<Q", len(b)) + b)
 base_id = "qpk-base-inputs-v1:" + h.hexdigest()
-print(f"""version: 4
+print(f"""version: 5
 sections:
   cuda/windows/x86_64:
     backend: cuda
     os: windows
     arch: x86_64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages:
       {dep}:
@@ -766,7 +768,7 @@ sections:
         base_identity_sha256: "{base_id}"
         commit: {commit}
         install_path: .quickpack/{kind}/{dep}
-        sha256: {tree_sha}
+        prepared_sha256: {tree_sha}
         edges:
           - from: "root:{proj}"
             want: "rev:{commit}"
@@ -774,6 +776,7 @@ sections:
     backend: rocm
     os: windows
     arch: x86_64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages:
       {dep}:
@@ -783,7 +786,7 @@ sections:
         base_identity_sha256: "{base_id}"
         commit: {commit}
         install_path: .quickpack/{kind}/{dep}
-        sha256: {tree_sha}
+        prepared_sha256: {tree_sha}
         edges:
           - from: "root:{proj}"
             want: "rev:{commit}"
@@ -820,12 +823,13 @@ for s in ("qpk-base-inputs-v1", "name", dep, "kind", kind, "source", "github", "
     b = s.encode()
     h.update(struct.pack("<Q", len(b)) + b)
 base_id = "qpk-base-inputs-v1:" + h.hexdigest()
-print(f"""version: 4
+print(f"""version: 5
 sections:
   metal/macos/arm64:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages:
       {dep}:
@@ -835,7 +839,7 @@ sections:
         base_identity_sha256: "{base_id}"
         commit: {commit}
         install_path: .quickpack/{kind}/{dep}
-        sha256: {sha_metal}
+        prepared_sha256: {sha_metal}
         edges:
           - from: "root:{proj}"
             want: "rev:{commit}"
@@ -843,6 +847,7 @@ sections:
     backend: cuda
     os: linux
     arch: x86_64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages:
       {dep}:
@@ -852,7 +857,7 @@ sections:
         base_identity_sha256: "{base_id}"
         commit: {commit}
         install_path: .quickpack/{kind}/{dep}
-        sha256: {sha_cuda}
+        prepared_sha256: {sha_cuda}
         edges:
           - from: "root:{proj}"
             want: "rev:{commit}"

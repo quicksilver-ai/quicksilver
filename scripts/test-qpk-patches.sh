@@ -5,7 +5,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo_root/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+trap 'chmod -R u+rwx "$root" 2>/dev/null || true; rm -rf "$root"' EXIT
 cd "$root"
 mkdir -p upstream/src
 printf 'original\n' > upstream/src/value.txt
@@ -50,6 +50,21 @@ reject "$qpk" verify
 grep -qx refreshed "$file"
 "$qpk" patch remove demo "$overlay"
 test -f "$overlay"
+"$qpk" install demo
+cmp upstream/src/value.txt "$file"
+# #1397: re-running `qpk patch edit` re-registers the kept file without overwriting user edits,
+# while still refusing a symlink placed at the patch path.
+"$qpk" patch edit demo src/value.txt
+grep -qx refreshed "$overlay"
+"$qpk" patch list demo 2>&1 | grep -F "$overlay"
+"$qpk" install demo
+grep -qx refreshed "$file"
+"$qpk" verify
+"$qpk" patch remove demo "$overlay"
+rm -f "$overlay"
+ln -s ../../../upstream/src/value.txt "$overlay"
+reject "$qpk" patch edit demo src/value.txt
+unlink "$overlay"
 "$qpk" install demo
 cmp upstream/src/value.txt "$file"
 cat > fix.patch <<'PATCH'

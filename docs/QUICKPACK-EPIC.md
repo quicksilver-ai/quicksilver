@@ -1,6 +1,6 @@
 # Quickpack and Quickdevice epic
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21.
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. "We" is the Quicksilver maintainers. We checked the lock and store sentences against e1df9175 on 2026-12-22, and the whole page against 2e9340b4 on 2026-12-23.
 
 [Support and layout](QUICKPACK-SUPPORT.md) · [Roadmap](EPIC.md) · [Installation design](QUICKPACK-DESIGN.md) · [CLI source](../packages/quickpack/src/) · [Probe source](../packages/quickdevice/src/)
 
@@ -10,7 +10,7 @@
 
 [Parent issue #22](https://github.com/quicksilver-ai/quicksilver/issues/22) tracks the epics below and their implementation issues. Each epic heading links to its tracking issue. Q2 also lists its acceptance tests.
 
-The [Verification](QUICKPACK-DESIGN.md#verification) section of the design page names the test suites and what they cover. `test_project_lifecycle` in `scripts/test-qpk-sources.py` compares a series of incremental installs with a reference set and with periodic full reinstalls. The graph fixture `scripts/test-qpk-graph.sh` covers two major versions of one package, a long cycle and an offline missing-object diagnostic from the project root.
+The [Verification](QUICKPACK-DESIGN.md#verification) section of the design page names the test suites and what they cover. `test_project_lifecycle` in `scripts/test-qpk-sources.py` compares a series of incremental installs against the set of installed names and against periodic full reinstalls. The graph fixture `scripts/test-qpk-graph.sh` covers two major versions of one package, a long cycle and an offline missing-object diagnostic from the project root.
 
 The [native qualification run](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) passed all three hosts and matched each downloaded archive to its receipt. The [support matrix](QUICKPACK-SUPPORT.md) records the rehearsal identifiers. The published [qpk-v0.6.0 release](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.6.0) is recorded under [Q5](#q5--bootstrap-and-release).
 
@@ -18,7 +18,7 @@ The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation e
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 
-Version the manifest, lock and installation record. Write version 4 locks with one section per `(backend, os, arch)` triple. Specify migrations, backend-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
+Version the manifest, lock and installation record. Write locks with one section per `(backend, os, arch)` triple. [The lock](QUICKPACK-DESIGN.md#the-lock) owns the current version. Specify migrations, backend-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
 
 **Exit** Two clean workspaces resolve the same pinned inputs to byte-identical canonical locks. Frozen mode refuses drift without rewriting files. Offline installation with a warm store makes zero network requests. A missing object reports its digest and dependency chain. A previous-version project has an explicit migration fixture.
 
@@ -26,21 +26,25 @@ Version the manifest, lock and installation record. Write version 4 locks with o
 
 Give Quickdevice a versioned profile and fixture corpus. Record the provenance of each observation. Define deterministic handling for missing probes, ties and overrides. Show rejected candidates and the predicate responsible. Test cross-target planning separately from execution on the host.
 
-**Exit** Keep Apple NAX, Apple non-NAX, M5 Ultra and RDNA4 recipe fixtures. Replay profiles for both Apple paths, gfx1201 and unknown hardware. Give identical selection output for every recipe order and for any filesystem enumeration order. Reject an incompatible driver or ABI. Run Quickdevice tests explicitly in CI.
+**Exit** Keep Apple NAX (the Neural Accelerator matrix units of Apple M5 GPUs), Apple non-NAX, M5 Ultra and RDNA4 recipe fixtures. Replay profiles for both Apple paths, gfx1201 and unknown hardware. Give identical selection output for every recipe order and for any filesystem enumeration order. Reject an incompatible driver or application binary interface (ABI). Run Quickdevice tests explicitly in CI.
 
-**Acceptance tests** [Quickdevice unit tests](../packages/quickdevice/src/tests.zig) (`zig build quickdevice-test`) and [test-selection.py](../packages/quickdevice/test-selection.py). The script replays the [profile fixtures](../packages/quickdevice/src/fixtures/) against the recipe fixtures in `src/fixtures/recipes/`, in every order. [test-qpk-device-profile.sh](../scripts/test-qpk-device-profile.sh) tests `quickdevice check`, profile selection with `qpk --device`, and the profile handling in `qpk`. It also checks that `qpk` refuses a narrowing project overlay named by `--device` or `QPK_DEVICE`. The macOS job in [ci.yml](../.github/workflows/ci.yml) runs all three ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when that job runs). [release-qpk.yml](../.github/workflows/release-qpk.yml) runs the native host matrix on tags, on manual dispatch, and on pushes to main that change Quickpack paths.
+**Acceptance tests** [Quickdevice unit tests](../packages/quickdevice/src/tests.zig) (`zig build quickdevice-test`) and [test-selection.py](../packages/quickdevice/test-selection.py). The script replays the [profile fixtures](../packages/quickdevice/src/fixtures/) against the recipe fixtures in `src/fixtures/recipes/`, in every order.
+
+[test-qpk-device-profile.sh](../scripts/test-qpk-device-profile.sh) tests `quickdevice check`, profile selection with `qpk --device`, and the profile handling in `qpk`. It also checks that `qpk` refuses a narrowing project overlay named by `--device` or `QPK_DEVICE`.
+
+The `macos-cpu` job in [ci.yml](../.github/workflows/ci.yml) runs all three ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when that job runs). [release-qpk.yml](../.github/workflows/release-qpk.yml) runs the native host matrix on tags, on manual dispatch, and on pushes to main that change Quickpack paths.
 
 ## [Q3](https://github.com/quicksilver-ai/quicksilver/issues/42) · Install and recover
 
-Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record the detected licenses and notices for native and adapted inputs. Run one `qpk` command at a time per project and store. Recover interrupted [generations](QUICKPACK-DESIGN.md#terms) before the next command reads project state. Protect active rollback chains during garbage collection.
+Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record the detected licenses and notices for native and vendored inputs. Run one `qpk` command at a time per project. Synchronize access to the shared per-user store across projects. Recover interrupted [generations](QUICKPACK-DESIGN.md#terms) before the next command reads project state. Protect active rollback chains during garbage collection.
 
 **Exit** Inject interruption at every transition, disk exhaustion and simultaneous writers. Readers see one complete generation. Tampered content, denied licenses and unauthorized scripts never activate. Rollback works offline. Reclamation preserves pinned and in-use history [slots](QUICKPACK-DESIGN.md#terms).
 
 ## [Q4](https://github.com/quicksilver-ai/quicksilver/issues/43) · Prove adapters on external projects
 
-Adapt external repositories (such as `ddalcu/mlx-serve` primitives through [`adapters/mlx-serve-primitives.yaml`](../adapters/mlx-serve-primitives.yaml)) while keeping the upstream checkouts unchanged. Record the resulting manifest, lock, attribution, applied patch digests and artifact inventory.
+Install external repositories as [vendored packages](QUICKPACK-DESIGN.md#terms) through adapters (such as `ddalcu/mlx-serve` primitives through [`adapters/mlx-serve-primitives.yaml`](../adapters/mlx-serve-primitives.yaml)) while keeping the upstream checkouts unchanged. Record the resulting manifest, lock, attribution, applied patch digests and artifact inventory.
 
-**Exit** Exercise adapt, install, verify and repeat installation on clean workspaces. Compare outputs and notices. Record actual execution separately on supported hosts. An unsupported endpoint yields an actionable failure.
+**Exit** Exercise `qpk adapt`, install, verify and repeat installation on clean workspaces. Compare outputs and notices. Record actual execution separately on supported hosts. An unsupported endpoint yields an actionable failure.
 
 ## [Q5](https://github.com/quicksilver-ai/quicksilver/issues/44) · Bootstrap and release
 

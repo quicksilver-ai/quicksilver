@@ -25,8 +25,12 @@ pub const MathMode = enum(c_int) {
     fast = 0,
     precise = 1,
     /// Metal-only: `MTLMathModeSafe` with FP contraction ON and default fast fp32 functions
-    /// (matching Stock MLX). Refused on non-Metal targets and prebuilt binaries.
+    /// (matching Stock MLX runtime/served kernels). Refused on non-Metal targets and prebuilt binaries.
     mlx_safe = 3,
+    /// Metal-only: `MTLMathModeSafe` with FP contraction ON and precise fp32 functions
+    /// (matching Stock MLX's `-fno-fast-math` AOT metallib build, #562 D1 / #919).
+    /// Refused on non-Metal targets and prebuilt binaries.
+    mlx_stock = 4,
 
     pub fn name(self: MathMode) []const u8 {
         return @tagName(self);
@@ -34,6 +38,14 @@ pub const MathMode = enum(c_int) {
 
     pub fn fromInt(v: c_int) ?MathMode {
         return std.enums.fromInt(MathMode, v);
+    }
+
+    pub fn isMetalOnly(self: MathMode) bool {
+        return self == .mlx_safe or self == .mlx_stock;
+    }
+
+    pub fn forbidsPrebuilt(self: MathMode) bool {
+        return self != .fast;
     }
 };
 
@@ -137,6 +149,10 @@ const METAL_MLX_SAFE_MATH_FLAG = "-fmetal-math-mode=safe";
 const METAL_MLX_SAFE_FP32_FLAG = "-fmetal-math-fp32-functions=fast";
 const METAL_MLX_SAFE_MACROS = [_][]const u8{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" };
 
+const METAL_MLX_STOCK_MATH_FLAG = "-fmetal-math-mode=safe";
+const METAL_MLX_STOCK_FP32_FLAG = "-fmetal-math-fp32-functions=precise";
+const METAL_MLX_STOCK_MACROS = [_][]const u8{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" };
+
 const METAL_FAST_MATH_FLAG = "-fmetal-math-mode=fast";
 const METAL_FAST_FP32_FLAG = "-fmetal-math-fp32-functions=fast";
 const METAL_FAST_MACROS = [_][]const u8{"-DQS_FAST_MATH=1"};
@@ -167,6 +183,7 @@ fn cliFlagsFromZ(comptime flags: []const [:0]const u8) [flags.len][]const u8 {
 
 const METAL_CLI_PRECISE_FLAGS = buildMetalCliFlags(METAL_PRECISE_MATH_FLAG, METAL_PRECISE_FP32_FLAG, &METAL_PRECISE_MACROS);
 const METAL_CLI_MLX_SAFE_FLAGS = buildMetalCliFlags(METAL_MLX_SAFE_MATH_FLAG, METAL_MLX_SAFE_FP32_FLAG, &METAL_MLX_SAFE_MACROS);
+const METAL_CLI_MLX_STOCK_FLAGS = buildMetalCliFlags(METAL_MLX_STOCK_MATH_FLAG, METAL_MLX_STOCK_FP32_FLAG, &METAL_MLX_STOCK_MACROS);
 const METAL_CLI_FAST_FLAGS = buildMetalCliFlags(METAL_FAST_MATH_FLAG, METAL_FAST_FP32_FLAG, &METAL_FAST_MACROS);
 
 const NVRTC_PRECISE_FLAGS = [_][:0]const u8{
@@ -234,6 +251,20 @@ pub fn spec(mode: MathMode, target: Target) SpecError!Spec {
                 .cli_flags = &METAL_CLI_MLX_SAFE_FLAGS,
                 .c_flags = &.{},
             },
+            .mlx_stock => .{
+                .mode = mode,
+                .target = target,
+                .metal_api_math_mode = .safe,
+                .metal_fp_functions = .precise,
+                .macro_mask = MACRO_REQUIRE_PRECISE | MACRO_FP_CONTRACT_ON,
+                .metal_math_mode_flag = METAL_MLX_STOCK_MATH_FLAG,
+                .metal_fp32_functions_flag = METAL_MLX_STOCK_FP32_FLAG,
+                .legacy_math_mode_flag = "-fmath-mode=safe",
+                .fallback_fast_math_flag = "-fno-fast-math",
+                .macros = &METAL_MLX_STOCK_MACROS,
+                .cli_flags = &METAL_CLI_MLX_STOCK_FLAGS,
+                .c_flags = &.{},
+            },
             .fast => .{
                 .mode = mode,
                 .target = target,
@@ -278,7 +309,7 @@ pub fn spec(mode: MathMode, target: Target) SpecError!Spec {
                 .cli_flags = &NVRTC_FAST_CLI_FLAGS,
                 .c_flags = &NVRTC_FAST_C_FLAGS,
             },
-            .mlx_safe => error.UnsupportedOperation,
+            .mlx_safe, .mlx_stock => error.UnsupportedOperation,
         },
         .zig_nvptx => switch (mode) {
             .precise => .{
@@ -309,7 +340,7 @@ pub fn spec(mode: MathMode, target: Target) SpecError!Spec {
                 .cli_flags = &ZIG_NVPTX_FAST_CLI_FLAGS,
                 .c_flags = &ZIG_NVPTX_FAST_C_FLAGS,
             },
-            .mlx_safe => error.UnsupportedOperation,
+            .mlx_safe, .mlx_stock => error.UnsupportedOperation,
         },
     };
 }
@@ -356,6 +387,64 @@ pub fn fromOrder(order: MathOrder) MathMode {
     };
 }
 
+/// Caller domain for pipeline math-mode resolution (`#562` D1 / `#919`):
+/// - `native`: direct Quicksilver callers (`qs.ops`, `qs.llm`, plugins); preserves `main`'s
+///   compile mode in every `MathOrder` (`.fast_lossless` and `.mlx`).
+/// - `mlx_abi`: `mlx_*` C-ABI exports (`src/mlx_compat/mlx.zig`); compiles `.mlx_stock`
+///   (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` + FP contraction ON) so
+///   Stock MLX 0.33.0 parity holds across chips without changing native callers.
+pub const MathCaller = enum(u8) {
+    native = 0,
+    mlx_abi = 1,
+};
+
+/// Single authoritative owner mapping `(MathCaller, MathOrder, fast_native, mlx_native)` to
+/// `MathMode` (`#520` / `#562` D1 / `#919`):
+/// - `caller == .mlx_abi`: ALWAYS returns `.mlx_stock` (independent of process `MathOrder`).
+/// - `caller == .native`: returns `mlx_native` when `order == .mlx`, else `fast_native`.
+pub inline fn resolveMode(
+    caller: MathCaller,
+    order: MathOrder,
+    fast_native: MathMode,
+    mlx_native: MathMode,
+) MathMode {
+    return switch (caller) {
+        .mlx_abi => .mlx_stock,
+        .native => if (order == .mlx) mlx_native else fast_native,
+    };
+}
+
+/// Single-owner resolver for units that compile in their declared `primary` mode under
+/// `MathCaller.native` (both `.fast_lossless` and `.mlx`, `#520` D5 / MM-2b) and in
+/// `.mlx_stock` under `MathCaller.mlx_abi` (`#562` D1 / `#919`).
+pub inline fn resolvePrimaryMode(
+    caller: MathCaller,
+    primary: MathMode,
+) MathMode {
+    return resolveMode(caller, .fast_lossless, primary, primary);
+}
+
+/// Single-owner order-to-mode resolver for sites whose `.fast_lossless` native mode follows
+/// `fromOrder(.fast_lossless)` while `.mlx` native mode uses an explicit per-unit mode
+/// (e.g. `metal_units.primaryMode(...)`). Under `MathCaller.mlx_abi`, always `.mlx_stock` (`#520` MM-2a).
+pub inline fn resolveOrderMode(
+    caller: MathCaller,
+    order: MathOrder,
+    mlx_native: MathMode,
+) MathMode {
+    return resolveMode(caller, order, fromOrder(.fast_lossless), mlx_native);
+}
+
+/// Single-owner order-to-mode resolver for sites whose native modes follow `fromOrder(order)`
+/// directly (`.fast_lossless` -> `.fast`, `.mlx` -> `.precise`), while `MathCaller.mlx_abi`
+/// compiles `.mlx_stock` (`#520` MM-2a).
+pub inline fn resolveFromOrder(
+    caller: MathCaller,
+    order: MathOrder,
+) MathMode {
+    return resolveMode(caller, order, fromOrder(.fast_lossless), fromOrder(.mlx));
+}
+
 /// Single table mapping each `KernelGroup` to its D4 bespoke reference `MathMode` override:
 ///   - `.qwen4`, `.nax_int8` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON;
 ///     all NAX INT8 graphs share one group tag and one compile mode across the `nax_int8/` headers).
@@ -378,16 +467,27 @@ pub fn pipelineMathMode(order: MathOrder, group: KernelGroup) MathMode {
 // ── T1 Unit Tests ────────────────────────────────────────────────────────────
 
 test "math_mode T1: MathMode omits relaxed and rejects reserved integer 2" {
-    try std.testing.expectEqual(@as(usize, 3), @typeInfo(MathMode).@"enum".field_names.len);
-    try std.testing.expectEqual(@as(c_int, 0), @backingInt(MathMode.fast));
-    try std.testing.expectEqual(@as(c_int, 1), @backingInt(MathMode.precise));
-    try std.testing.expectEqual(@as(c_int, 3), @backingInt(MathMode.mlx_safe));
+    try std.testing.expectEqual(@as(usize, 4), @typeInfo(MathMode).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(MathMode.fast));
+    try std.testing.expectEqual(@as(c_int, 1), @intFromEnum(MathMode.precise));
+    try std.testing.expectEqual(@as(c_int, 3), @intFromEnum(MathMode.mlx_safe));
+    try std.testing.expectEqual(@as(c_int, 4), @intFromEnum(MathMode.mlx_stock));
     try std.testing.expectEqual(@as(?MathMode, .fast), MathMode.fromInt(0));
     try std.testing.expectEqual(@as(?MathMode, .precise), MathMode.fromInt(1));
     try std.testing.expectEqual(@as(?MathMode, null), MathMode.fromInt(2));
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), MathMode.fromInt(3));
+    try std.testing.expectEqual(@as(?MathMode, .mlx_stock), MathMode.fromInt(4));
     try std.testing.expectEqual(@as(?MathMode, null), MathMode.fromInt(-1));
-    try std.testing.expectEqual(@as(?MathMode, null), MathMode.fromInt(4));
+    try std.testing.expectEqual(@as(?MathMode, null), MathMode.fromInt(5));
+
+    try std.testing.expect(!MathMode.fast.isMetalOnly());
+    try std.testing.expect(!MathMode.precise.isMetalOnly());
+    try std.testing.expect(MathMode.mlx_safe.isMetalOnly());
+    try std.testing.expect(MathMode.mlx_stock.isMetalOnly());
+    try std.testing.expect(!MathMode.fast.forbidsPrebuilt());
+    try std.testing.expect(MathMode.precise.forbidsPrebuilt());
+    try std.testing.expect(MathMode.mlx_safe.forbidsPrebuilt());
+    try std.testing.expect(MathMode.mlx_stock.forbidsPrebuilt());
 }
 
 test "math_mode T1: MetalStd.langVer returns exact non-zero MTLLanguageVersion constants" {
@@ -424,6 +524,18 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", m_mlx.cli_flags[2]);
     try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", m_mlx.cli_flags[3]);
 
+    const m_stock = try spec(.mlx_stock, .metal_cli);
+    try std.testing.expectEqual(MetalApiMathMode.safe, m_stock.metal_api_math_mode.?);
+    try std.testing.expectEqual(MetalFpFunctions.precise, m_stock.metal_fp_functions.?);
+    try std.testing.expectEqual(MACRO_REQUIRE_PRECISE | MACRO_FP_CONTRACT_ON, m_stock.macro_mask);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=safe", m_stock.metal_math_mode_flag);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=precise", m_stock.metal_fp32_functions_flag);
+    try std.testing.expectEqual(@as(usize, 4), m_stock.cli_flags.len);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=safe", m_stock.cli_flags[0]);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=precise", m_stock.cli_flags[1]);
+    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", m_stock.cli_flags[2]);
+    try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", m_stock.cli_flags[3]);
+
     const m_fast = try spec(.fast, .metal_api);
     try std.testing.expectEqual(MetalApiMathMode.fast, m_fast.metal_api_math_mode.?);
     try std.testing.expectEqual(MetalFpFunctions.fast, m_fast.metal_fp_functions.?);
@@ -435,7 +547,7 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
     try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=fast", m_fast.cli_flags[1]);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", m_fast.cli_flags[2]);
 
-    for ([_]MathMode{ .precise, .mlx_safe, .fast }) |mode| {
+    for ([_]MathMode{ .precise, .mlx_safe, .mlx_stock, .fast }) |mode| {
         const s = try spec(mode, .metal_cli);
         try std.testing.expectEqual(2 + s.macros.len, s.cli_flags.len);
         try std.testing.expectEqualStrings(s.metal_math_mode_flag, s.cli_flags[0]);
@@ -470,6 +582,7 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
         try std.testing.expectEqualStrings(w, nv_fast.cli_flags[i]);
     }
     try std.testing.expectError(SpecError.UnsupportedOperation, spec(.mlx_safe, .nvrtc));
+    try std.testing.expectError(SpecError.UnsupportedOperation, spec(.mlx_stock, .nvrtc));
 
     // zig_nvptx specs: assert every element and c_flags <-> cli_flags equality.
     const znv_prec = try spec(.precise, .zig_nvptx);
@@ -492,11 +605,34 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", znv_fast.cli_flags[0]);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(znv_fast.c_flags[0]));
     try std.testing.expectError(SpecError.UnsupportedOperation, spec(.mlx_safe, .zig_nvptx));
+    try std.testing.expectError(SpecError.UnsupportedOperation, spec(.mlx_stock, .zig_nvptx));
 }
 
-test "math_mode T1: fromOrder, groupMathMode, and pipelineMathMode" {
+test "math_mode T1: fromOrder, resolveMode, groupMathMode, and pipelineMathMode" {
     try std.testing.expectEqual(MathMode.fast, fromOrder(.fast_lossless));
     try std.testing.expectEqual(MathMode.precise, fromOrder(.mlx));
+
+    for ([_]MathMode{ .fast, .precise, .mlx_safe }) |fast_m| {
+        for ([_]MathMode{ .precise, .mlx_safe }) |mlx_m| {
+            try std.testing.expectEqual(fast_m, resolveMode(.native, .fast_lossless, fast_m, mlx_m));
+            try std.testing.expectEqual(mlx_m, resolveMode(.native, .mlx, fast_m, mlx_m));
+            try std.testing.expectEqual(MathMode.mlx_stock, resolveMode(.mlx_abi, .fast_lossless, fast_m, mlx_m));
+            try std.testing.expectEqual(MathMode.mlx_stock, resolveMode(.mlx_abi, .mlx, fast_m, mlx_m));
+        }
+    }
+
+    try std.testing.expectEqual(fromOrder(.fast_lossless), resolveFromOrder(.native, .fast_lossless));
+    try std.testing.expectEqual(fromOrder(.mlx), resolveFromOrder(.native, .mlx));
+    try std.testing.expectEqual(MathMode.mlx_stock, resolveFromOrder(.mlx_abi, .fast_lossless));
+    try std.testing.expectEqual(MathMode.mlx_stock, resolveFromOrder(.mlx_abi, .mlx));
+    for ([_]MathMode{ .precise, .mlx_safe }) |mlx_m| {
+        try std.testing.expectEqual(mlx_m, resolvePrimaryMode(.native, mlx_m));
+        try std.testing.expectEqual(MathMode.mlx_stock, resolvePrimaryMode(.mlx_abi, mlx_m));
+        try std.testing.expectEqual(fromOrder(.fast_lossless), resolveOrderMode(.native, .fast_lossless, mlx_m));
+        try std.testing.expectEqual(mlx_m, resolveOrderMode(.native, .mlx, mlx_m));
+        try std.testing.expectEqual(MathMode.mlx_stock, resolveOrderMode(.mlx_abi, .fast_lossless, mlx_m));
+        try std.testing.expectEqual(MathMode.mlx_stock, resolveOrderMode(.mlx_abi, .mlx, mlx_m));
+    }
 
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.qwen4));
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.nax_int8));

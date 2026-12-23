@@ -13,7 +13,7 @@ fi
 qd=$repo/packages/quickdevice
 fixtures=$qd/src/fixtures
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 if [[ -n ${QUICKDEVICE:-} ]]; then
   quickdevice_bin=$QUICKDEVICE
 elif [[ -x $repo/zig-out/bin/quickdevice ]]; then
@@ -662,6 +662,56 @@ p_cpu_qpk = subprocess.run(
 assert p_cpu_qpk.returncode == 0, (p_cpu_qpk.returncode, p_cpu_qpk.stdout, p_cpu_qpk.stderr)
 assert 'endpoint: cpu' in p_cpu_qpk.stdout, p_cpu_qpk.stdout
 assert 'no usable GPU backend; using cpu' in p_cpu_qpk.stderr, p_cpu_qpk.stderr
+# #1400: CPU fallback must emit a single `qpk: device` summary line (never doubled)
+# and must stay silent on stderr for quiet inspection commands (`path`, `tree`, `why`).
+assert p_cpu_qpk.stderr.count('qpk: device ') == 1, p_cpu_qpk.stderr
+
+cpu_dep = os.path.join(work, 'cpu-dep-1400')
+os.makedirs(cpu_dep, exist_ok=True)
+with open(os.path.join(cpu_dep, 'LICENSE'), 'w') as fh:
+    fh.write('MIT License\nPermission is hereby granted, free of charge, without restriction.\n')
+with open(os.path.join(cpu_dep, 'hello.txt'), 'w') as fh:
+    fh.write('hello\n')
+cpu_app2 = os.path.join(work, 'cpu-fallback-inspect-1400')
+os.makedirs(cpu_app2, exist_ok=True)
+with open(os.path.join(cpu_app2, 'quickpack.yaml'), 'w') as fh:
+    fh.write(
+        'package:\n  name: cpu-inspect\n  version: 0.1.0\n'
+        'entrypoints:\n  cpu:\n    library: libcpu.so\n    symbol: cpu_init\n'
+        f'libs:\n  cdep:\n    source: path\n    path: {cpu_dep}\n'
+    )
+p_cpu_inst = subprocess.run(
+    [qpk, 'install'],
+    cwd=cpu_app2, env=clean_env, capture_output=True, text=True, timeout=30,
+)
+assert p_cpu_inst.returncode == 0, (p_cpu_inst.returncode, p_cpu_inst.stdout, p_cpu_inst.stderr)
+assert p_cpu_inst.stderr.count('qpk: device ') == 1, p_cpu_inst.stderr
+assert 'no usable GPU backend; using cpu' in p_cpu_inst.stderr, p_cpu_inst.stderr
+for quiet_cmd in (['path', 'cdep'], ['tree'], ['why', 'cdep']):
+    p_q = subprocess.run(
+        [qpk] + quiet_cmd,
+        cwd=cpu_app2, env=clean_env, capture_output=True, text=True, timeout=15,
+    )
+    assert p_q.returncode == 0, (quiet_cmd, p_q.returncode, p_q.stderr)
+    assert 'qpk: device ' not in p_q.stderr, (quiet_cmd, p_q.stderr)
+    assert 'no usable GPU backend' not in p_q.stderr, (quiet_cmd, p_q.stderr)
+
+# #1400 (`--device <file>` path via loadDeviceProfileFile): CPU fallback from a profile
+# with `endpoints: []` must emit the fallback notice once, inline on the `qpk: device ` line.
+cpu_dev_prof = write(
+    'cpu_only_profile_1400.yaml',
+    'schema_version: 1\ndevice_id: cpu-box-1400\nos: linux\narch: arm64\nendpoints: []\n',
+)
+p_cpu_dev = subprocess.run(
+    [qpk, 'resolve', '--device', cpu_dev_prof],
+    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=10,
+)
+assert p_cpu_dev.returncode == 0, (p_cpu_dev.returncode, p_cpu_dev.stdout, p_cpu_dev.stderr)
+assert 'endpoint: cpu' in p_cpu_dev.stdout, p_cpu_dev.stdout
+assert p_cpu_dev.stderr.count('no usable GPU backend; using cpu') == 1, p_cpu_dev.stderr
+dev_lines = [ln for ln in p_cpu_dev.stderr.splitlines() if ln.startswith('qpk: device ')]
+assert len(dev_lines) == 1, p_cpu_dev.stderr
+assert 'no usable GPU backend; using cpu' in dev_lines[0], p_cpu_dev.stderr
 
 cpu_rec = write('cpu_fallback_recipe.yaml', 'recipe:\n  schema: 2\ntarget:\n  endpoint: cpu\n')
 p_cpu_qd = subprocess.run(

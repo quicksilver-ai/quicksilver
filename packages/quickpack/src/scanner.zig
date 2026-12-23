@@ -14,7 +14,16 @@
 //! - Validates `.safetensors` and `.gguf` headers before skipping text scan (spoofed files emit
 //!   HIGH `spoofed-weight-file` and are still fully text-scanned)
 //! - Flags unsafe deserialization weight formats (`.pkl`, `.pickle`, `.pt`, `.pth`, `.ckpt`, `.joblib`)
-//! - Flags unexpected Mach-O (32/64/Fat32/Fat64) / ELF / PE native binaries outside anchored store dirs
+//! - Flags unexpected Mach-O (32/64/Fat32/Fat64) / ELF / PE / ar / WebAssembly native binaries
+//!   outside anchored store dirs. During post-build install scanning (`fetcher.scanPackage`), at
+//!   most the single declared entrypoint shared library produced by an approved build (for any
+//!   package kind: `backend`, `kernel`, `model`, `lib`) is exempted from `unexpected-native-binary`,
+//!   and only after verifying it exists as a regular file whose header identifies a shared library
+//!   for the install target OS (`MH_DYLIB` on macOS, `ET_DYN` with no `PT_INTERP` on Linux). Pre-build downloaded
+//!   sources, `--no-build` installs, symlinks (`symlink-detected`), non-shared-library binaries
+//!   (executables, `ar` archives, WebAssembly), missing declared outputs, and any additional native
+//!   binary produced by the build's process group (which `tools.zig` tears down before `admitTree`
+//!   and scanning) remain strictly blocked.
 //! - Package mode (`ScanMode.package`) skips nothing. Project mode (`ScanMode.project`) skips only
 //!   real root `.git` storage (`objects`, `logs`, `refs` under a `manifest.isGitMetadataSegment` dir)
 //!   while text-scanning every hook and config (`hooks/*`, `config`, `config.worktree`,
@@ -365,6 +374,134 @@ pub fn detectNativeBinaryMagic(header: []const u8) ?[]const u8 {
     }
     if (header.len >= 2 and header[0] == 'M' and header[1] == 'Z') return "PE/MZ binary";
     return null;
+}
+
+const MACHO_MH_DYLIB: u32 = 6;
+const MACHO_MAX_FAT_ARCHS: u32 = 16;
+const ELF_ET_DYN: u16 = 3;
+const ELF_PT_INTERP: u32 = 3;
+const ELF_MAX_PHNUM: u16 = 128;
+
+pub const SharedLibFormat = manifest.SharedLibFormat;
+
+/// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
+/// This is a file-kind check (magic + `filetype` only, not full structural Mach-O validation).
+fn isThinMachoDylib(hdr: []const u8) bool {
+    if (hdr.len < 16) return false;
+    const magic_be = std.mem.readInt(u32, hdr[0..4], .big);
+    return switch (magic_be) {
+        0xFEEDFACE, 0xFEEDFACF => std.mem.readInt(u32, hdr[12..16], .big) == MACHO_MH_DYLIB,
+        0xCEFAEDFE, 0xCFFAEDFE => std.mem.readInt(u32, hdr[12..16], .little) == MACHO_MH_DYLIB,
+        else => false,
+    };
+}
+
+const ElfPhdrInfo = struct {
+    endian: std.builtin.Endian,
+    phoff: u64,
+    phentsize: u16,
+    phnum: u16,
+};
+
+/// Validates ELF32/ELF64 `e_type == ET_DYN` with in-bounds program headers and no `PT_INTERP`.
+/// File-kind check only (not full ELF structural validation): `e_phnum == 0` passes because it
+/// has no `PT_INTERP` segment.
+fn parseElfSharedHeader(hdr: []const u8, file_size: u64) ?ElfPhdrInfo {
+    if (hdr.len < 52) return null;
+    if (!(hdr[0] == 0x7f and hdr[1] == 'E' and hdr[2] == 'L' and hdr[3] == 'F')) return null;
+    const ei_class = hdr[4];
+    const endian: std.builtin.Endian = switch (hdr[5]) {
+        1 => .little,
+        2 => .big,
+        else => return null,
+    };
+    const e_type = std.mem.readInt(u16, hdr[16..18], endian);
+    if (e_type != ELF_ET_DYN) return null;
+
+    var phoff: u64 = 0;
+    var phentsize: u16 = 0;
+    var phnum: u16 = 0;
+    var min_phent: u16 = 0;
+    switch (ei_class) {
+        1 => {
+            phoff = std.mem.readInt(u32, hdr[28..32], endian);
+            phentsize = std.mem.readInt(u16, hdr[42..44], endian);
+            phnum = std.mem.readInt(u16, hdr[44..46], endian);
+            min_phent = 32;
+        },
+        2 => {
+            if (hdr.len < 64) return null;
+            phoff = std.mem.readInt(u64, hdr[32..40], endian);
+            phentsize = std.mem.readInt(u16, hdr[54..56], endian);
+            phnum = std.mem.readInt(u16, hdr[56..58], endian);
+            min_phent = 56;
+        },
+        else => return null,
+    }
+    if (phnum > 0) {
+        if (phnum > ELF_MAX_PHNUM or phentsize < min_phent) return null;
+        const mul_res = @mulWithOverflow(@as(u64, phnum), @as(u64, phentsize));
+        if (mul_res[1] != 0) return null;
+        const end_res = @addWithOverflow(phoff, mul_res[0]);
+        if (end_res[1] != 0 or end_res[0] > file_size) return null;
+    }
+    return .{
+        .endian = endian,
+        .phoff = phoff,
+        .phentsize = phentsize,
+        .phnum = phnum,
+    };
+}
+
+/// Validates that `bytes` holds a genuine shared library for `format` (#1315):
+/// - `.macho`: thin Mach-O `MH_DYLIB` (32/64-bit) or universal Fat32/Fat64 where every arch slice
+///   is an in-bounds `MH_DYLIB`.
+/// - `.elf`: ELF32/ELF64 `ET_DYN` with no `PT_INTERP` program header (rejecting both `ET_EXEC`
+///   and PIE `ET_DYN` executables).
+pub fn isValidSharedLibraryBytes(bytes: []const u8, format: SharedLibFormat) bool {
+    switch (format) {
+        .macho => {
+            if (isThinMachoDylib(bytes)) return true;
+            if (bytes.len < 8) return false;
+            const magic_be = std.mem.readInt(u32, bytes[0..4], .big);
+            const is_fat64 = switch (magic_be) {
+                0xCAFEBABE => false,
+                0xCAFEBABF => true,
+                else => return false,
+            };
+            const nfat = std.mem.readInt(u32, bytes[4..8], .big);
+            if (nfat == 0 or nfat > MACHO_MAX_FAT_ARCHS) return false;
+            const entry_size: usize = if (is_fat64) 32 else 20;
+            const table_end = 8 + @as(usize, nfat) * entry_size;
+            if (bytes.len < table_end) return false;
+            for (0..nfat) |i| {
+                const off = 8 + i * entry_size;
+                const slice_off: u64 = if (is_fat64)
+                    std.mem.readInt(u64, bytes[off + 8 ..][0..8], .big)
+                else
+                    std.mem.readInt(u32, bytes[off + 8 ..][0..4], .big);
+                const slice_size: u64 = if (is_fat64)
+                    std.mem.readInt(u64, bytes[off + 16 ..][0..8], .big)
+                else
+                    std.mem.readInt(u32, bytes[off + 12 ..][0..4], .big);
+                if (slice_size < 16) return false;
+                const end_res = @addWithOverflow(slice_off, slice_size);
+                if (end_res[1] != 0 or end_res[0] > bytes.len) return false;
+                const start: usize = @intCast(slice_off);
+                if (!isThinMachoDylib(bytes[start .. start + 16])) return false;
+            }
+            return true;
+        },
+        .elf => {
+            const info = parseElfSharedHeader(bytes, bytes.len) orelse return false;
+            for (0..info.phnum) |i| {
+                const off: usize = @intCast(info.phoff + @as(u64, i) * info.phentsize);
+                const p_type = std.mem.readInt(u32, bytes[off..][0..4], info.endian);
+                if (p_type == ELF_PT_INTERP) return false;
+            }
+            return true;
+        },
+    }
 }
 
 /// Validate a GGUF file header: 4-byte magic `"GGUF"` and little-endian `u32` version `2` or `3`.
@@ -1508,4 +1645,130 @@ test "quickpack.scanner (#692 h): isGitHookOrConfig uses realpath for hook reach
     var rep = try scanPath(alloc, alias_hook, .package);
     defer rep.deinit();
     try std.testing.expect(hasFindingRule(&rep, .high, "pipe-to-shell"));
+}
+
+test "quickpack.scanner (#1315): isValidSharedLibraryBytes enforces MH_DYLIB and non-PIE ET_DYN" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Helper: 16-byte thin Mach-O header.
+    const makeMacho = struct {
+        fn build(magic_be: u32, filetype: u32, endian: std.builtin.Endian) [16]u8 {
+            var b: [16]u8 = @splat(0);
+            std.mem.writeInt(u32, b[0..4], magic_be, .big);
+            std.mem.writeInt(u32, b[12..16], filetype, endian);
+            return b;
+        }
+    }.build;
+
+    const macho_dylib_64 = makeMacho(0xCFFAEDFE, 6, .little);
+    const macho_dylib_32_be = makeMacho(0xFEEDFACE, 6, .big);
+    const macho_exec_64 = makeMacho(0xCFFAEDFE, 2, .little);
+    const macho_obj_64 = makeMacho(0xCFFAEDFE, 1, .little);
+    const macho_bundle_64 = makeMacho(0xCFFAEDFE, 8, .little);
+
+    // Helper: 120-byte ELF64 LE with optional PT_LOAD or PT_INTERP phdr at offset 64.
+    const makeElf64 = struct {
+        fn build(e_type: u16, phnum: u16, p_type: u32) [120]u8 {
+            var b: [120]u8 = @splat(0);
+            @memcpy(b[0..4], "\x7fELF");
+            b[4] = 2; // ELF64
+            b[5] = 1; // LE
+            std.mem.writeInt(u16, b[16..18], e_type, .little);
+            if (phnum > 0) {
+                std.mem.writeInt(u64, b[32..40], 64, .little);
+                std.mem.writeInt(u16, b[54..56], 56, .little);
+                std.mem.writeInt(u16, b[56..58], phnum, .little);
+                std.mem.writeInt(u32, b[64..68], p_type, .little);
+            }
+            return b;
+        }
+    }.build;
+
+    const elf_so_noph = makeElf64(3, 0, 0);
+    const elf_so_load = makeElf64(3, 1, 1); // ET_DYN + PT_LOAD
+    const elf_pie_exec = makeElf64(3, 1, 3); // ET_DYN + PT_INTERP (PIE executable)
+    const elf_exec = makeElf64(2, 1, 1); // ET_EXEC
+    const elf_rel = makeElf64(1, 0, 0); // ET_REL
+
+    // Mach-O thin checks.
+    try std.testing.expect(isValidSharedLibraryBytes(&macho_dylib_64, .macho));
+    try std.testing.expect(isValidSharedLibraryBytes(&macho_dylib_32_be, .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes(&macho_exec_64, .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes(&macho_obj_64, .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes(&macho_bundle_64, .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes(&elf_so_load, .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes("!<arch>\nfake", .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes("\x00asm\x01\x00\x00\x00", .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes("MZ\x90\x00", .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes("plain text", .macho));
+    try std.testing.expect(!isValidSharedLibraryBytes(macho_dylib_64[0..12], .macho));
+
+    // Mach-O Fat32: 2 valid MH_DYLIB slices passes; 1 MH_DYLIB + 1 MH_EXECUTE fails.
+    var fat_ok: [8 + 40 + 32]u8 = @splat(0);
+    std.mem.writeInt(u32, fat_ok[0..4], 0xCAFEBABE, .big);
+    std.mem.writeInt(u32, fat_ok[4..8], 2, .big);
+    std.mem.writeInt(u32, fat_ok[8 + 8 ..][0..4], 48, .big);
+    std.mem.writeInt(u32, fat_ok[8 + 12 ..][0..4], 16, .big);
+    std.mem.writeInt(u32, fat_ok[28 + 8 ..][0..4], 64, .big);
+    std.mem.writeInt(u32, fat_ok[28 + 12 ..][0..4], 16, .big);
+    @memcpy(fat_ok[48..64], &macho_dylib_64);
+    @memcpy(fat_ok[64..80], &macho_dylib_32_be);
+    try std.testing.expect(isValidSharedLibraryBytes(&fat_ok, .macho));
+
+    var fat_mixed = fat_ok;
+    @memcpy(fat_mixed[64..80], &macho_exec_64);
+    try std.testing.expect(!isValidSharedLibraryBytes(&fat_mixed, .macho));
+
+    // ELF checks.
+    try std.testing.expect(isValidSharedLibraryBytes(&elf_so_noph, .elf));
+    try std.testing.expect(isValidSharedLibraryBytes(&elf_so_load, .elf));
+    try std.testing.expect(!isValidSharedLibraryBytes(&elf_pie_exec, .elf));
+    try std.testing.expect(!isValidSharedLibraryBytes(&elf_exec, .elf));
+    try std.testing.expect(!isValidSharedLibraryBytes(&elf_rel, .elf));
+    try std.testing.expect(!isValidSharedLibraryBytes(&macho_dylib_64, .elf));
+    try std.testing.expect(!isValidSharedLibraryBytes("!<arch>\nfake", .elf));
+    try std.testing.expect(!isValidSharedLibraryBytes("\x00asm\x01\x00\x00\x00", .elf));
+
+    // Mapped file checks via fsopen.mapReadOnly.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.dylib", .data = &fat_ok });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed.dylib", .data = &fat_mixed });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.so", .data = &elf_so_load });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pie.so", .data = &elf_pie_exec });
+
+    const root_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root_rel);
+    var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root_rel, .{ .source = .project, .max_bytes = 0 });
+    defer dir_h.close();
+
+    const cases = [_]struct { name: []const u8, fmt: SharedLibFormat, ok: bool }{
+        .{ .name = "ok.dylib", .fmt = .macho, .ok = true },
+        .{ .name = "mixed.dylib", .fmt = .macho, .ok = false },
+        .{ .name = "ok.so", .fmt = .elf, .ok = true },
+        .{ .name = "pie.so", .fmt = .elf, .ok = false },
+        .{ .name = "ok.so", .fmt = .macho, .ok = false },
+        .{ .name = "ok.dylib", .fmt = .elf, .ok = false },
+    };
+    for (cases) |c| {
+        var mapped = try fsopen.mapReadOnly(gpa, dir_h.fd, c.name, .{ .source = .project, .max_bytes = std.math.maxInt(usize) });
+        defer mapped.close();
+        try std.testing.expectEqual(c.ok, isValidSharedLibraryBytes(mapped.data, c.fmt));
+    }
+
+    const mac_t = manifest.sharedLibTargetForOs("macos").?;
+    try std.testing.expectEqualStrings(".dylib", mac_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, .macho), mac_t.format);
+    const darwin_t = manifest.sharedLibTargetForOs("darwin").?;
+    try std.testing.expectEqualStrings(".dylib", darwin_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, .macho), darwin_t.format);
+    const lin_t = manifest.sharedLibTargetForOs("linux").?;
+    try std.testing.expectEqualStrings(".so", lin_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, .elf), lin_t.format);
+    const win_t = manifest.sharedLibTargetForOs("windows").?;
+    try std.testing.expectEqualStrings(".dll", win_t.suffix);
+    try std.testing.expectEqual(@as(?SharedLibFormat, null), win_t.format);
+    try std.testing.expectEqual(@as(?manifest.SharedLibTarget, null), manifest.sharedLibTargetForOs(""));
+    try std.testing.expectEqual(@as(?manifest.SharedLibTarget, null), manifest.sharedLibTargetForOs("unknown"));
 }

@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows, build-matrix tags, `fusion` imports, R5, `rdna_attn` row, CI jobs, selection order, granularity, Terms and Qwen4 parity rows against `d19347a2` on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows, build-matrix tags, `fusion` imports, R5, `rdna_attn` row, CI jobs, selection order, granularity, Terms and Qwen4 parity rows against `d19347a2` on 2026-12-22. We checked the selection fallback, the SDPA and QMM terms and the `rdna_sampling` test step against `d9417d41` on 2026-12-22. We checked the Math mode term against `562671dd` on 2026-12-22, and the `ops`, `gather` and `elem` rows, the dependency diagram and the lock-section sentence against `d2bb728a` on 2026-12-23. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -27,6 +27,8 @@ The number of hand-written fused kernels grows with the product of weight format
 | Kernel group | A package under `packages/groups/` that holds the kernels for one family of operations. |
 | DAG | Directed acyclic graph: nodes joined by one-way edges, with no cycles. A fusion graph is a DAG of parts. |
 | GEMV, GEMM | General matrix-vector multiply, and general matrix-matrix multiply. |
+| SDPA | Scaled dot-product attention. |
+| QMM | Quantized matrix multiply: a GEMM whose weights are stored in a quantized format. |
 | BF16 | Brain floating point: a 16-bit float with the same 8-bit exponent as FP32. |
 | INT8 | An 8-bit integer type. |
 | Core | The main loop of a fused kernel. A core has a kind (map, rope, GEMV or matmul), which fixes its slots, and an implementation, which is a C++ struct in a `.qkh.hpp` file. |
@@ -40,8 +42,8 @@ The number of hand-written fused kernels grows with the product of weight format
 | Proof | One pair of kernels that the zero-overhead check compares. |
 | Graph | A fusion graph: one root core with its slots filled, or a two-stage or horizontal composite of cores. In code it is a tree (`fusion/src/tree.zig`). |
 | Build matrix | A list of entries (graph, math order, backend, math-mode tag) that the generator turns into source at build time. |
-| Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` is MLX's order. |
-| Math mode | The Metal compiler setting (`src/backend/math_mode.zig`, re-exported by `src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` with precise FP32 functions and without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with fast FP32 functions and contraction enabled, as stock MLX does. |
+| Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` matches stock MLX ([math order selection](ARCHITECTURE.md#math-order-selection)). |
+| Math mode | The Metal compiler setting (`src/backend/math_mode.zig`, re-exported by `src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` with precise FP32 functions and without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with fast FP32 functions and contraction enabled, as stock MLX's run-time kernels do. `mlx_stock` uses `MTLMathModeSafe` with precise FP32 functions and contraction enabled, as stock MLX's `-fno-fast-math` metallib build does. Only `mlx_*` ABI calls use `mlx_stock`, and `qs-fusion-gen` refuses it for fused kernels. |
 | Math-mode tag | The `math_mode.KernelGroup` value (re-exported by `contract.zig`) on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16` or `nax_int8`. It is not a package name. |
 | Smoke kernel | A minimal kernel that tests the generator and the toolchain. It is not a model operation. The `smoke` math-mode tag also covers two more sets in `fusion/src/graphs.zig`. The fusion extension graphs run on Metal in GPU tests (`src/gpu_tests/fusion_x.zig`). The example graphs exist only as host headers. They are the `PHASE1_AOT_MATRIX_HEAD` entries that `DEVICE_SMOKE_GRAPHS_HEAD` leaves out. |
 | NAX | The matrix units of Apple GPUs that Metal 4.0 exposes. |
@@ -73,10 +75,11 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
 | `formats` | `quickgroup-formats` | Kernels that decode quantized formats to BF16, and a quantize kernel that writes F32 activations as Q8_1 F32 blocks (`kernels/qs_formats_quant.qk.hpp`). | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
-| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
+| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also stock MLX 0.33.0 kernels (`kernels/qs_mlx_*.metal`). Most are instantiation wrappers over the headers in `packages/mlx_stock_metal`; a few, such as the split-K NAX GEMM files, adapt a stock kernel (see each file's header). | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX kernels (`src/mlx_compat/stock_route.zig`, `src/mlx_compat/mlx.zig`) |
+| `gather` | `quickgroup-gather` | Stock MLX 0.33.0 gather and quantized matmul kernels in `kernels/*.metal`. Most files are wrappers over the headers in `packages/mlx_stock_metal`; `qs_mlx_gather_offsets.metal` is a verbatim copy of one MLX kernel. | metal | Precompiled; the `mlx_*` ABI dispatches them through `src/mlx_compat/stock_route.zig` |
 | `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
-| `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime; precompiled |
-| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests. No runtime backend runs them |
+| `elem` | `quickgroup-elem` | Metal elementwise kernels. Also stock MLX 0.33.0 unary and binary kernels (`kernels/qs_mlx_*.metal`), which are wrappers over `packages/mlx_stock_metal`. | metal | Imported by the runtime; precompiled |
+| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-sampling-test`). No runtime backend runs them |
 | `rdna_attn` | `quickgroup-rdna-attn` | AMD RDNA assembly (`.s`) attention selection kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151 and gfx1201, with a CPU reference. `PROVENANCE.tsv` pins each file's upstream commit and local SHA-256. | hip, rdna4 (package-matching labels, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-attn-test`) and the mock-HSA parity harness tests (`rdna-hsa-parity-test`). No runtime backend runs them |
 | `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`packages/groups/qwen4/src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
 
@@ -97,6 +100,8 @@ flowchart BT
   ops["ops"]
   nax["nax"]
   elem["elem"]
+  gather["gather"]
+  msm["packages/mlx_stock_metal<br/>stock MLX Metal headers"]
   rdna["rdna_sampling<br/>AMD assembly"]
   rdna_attn["rdna_attn<br/>AMD assembly"]
   qwen4["qwen4<br/>parity and benchmark suites"]
@@ -107,6 +112,7 @@ flowchart BT
   core --> ops
   core --> nax
   core --> mu
+  core --> msm
   mu --> elem
   mu --> llm
   mu --> ops
@@ -115,6 +121,10 @@ flowchart BT
   mu --> attn
   mu --> common
   mu --> fusion
+  mu --> gather
+  gather --> msm
+  ops --> msm
+  elem --> msm
   fusion --> core
   fusion --> common
   fusion --> qf
@@ -138,7 +148,7 @@ flowchart BT
   qwen4 --> core
 ```
 
-`fusion` imports the runtime for shared types such as `MathOrder` and `DType`. Its Wave 2 model-op dispatchers (`src/wave2_ops.zig`, `src/wave2b_ops.zig`) also use the runtime's `Context`, `Encoder`, `Tensor` and `Pipeline` types. The NAX groups import it for the device, pipeline and tensor types of their dispatch APIs. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
+`fusion` imports the runtime for shared types such as `MathOrder` and `DType`. Its Wave 2 model-op dispatchers (`packages/groups/fusion/src/wave2_ops.zig`, `packages/groups/fusion/src/wave2b_ops.zig`) also use the runtime's `Context`, `Encoder`, `Tensor` and `Pipeline` types. The NAX groups import it for the device, pipeline and tensor types of their dispatch APIs. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
 
 The generator and its check programs (`packages/groups/fusion_*`) sit outside every group. Two of them, `fusion_gen_main.zig` and `fusion_zero_overhead_check.zig`, import the graphs of `fusion` and both NAX groups. The NAX groups import `fusion`, so these imports inside `fusion` would make a dependency cycle. The positive program, `fusion_gen_verify.cpp`, includes the generated matrix headers and the generated `<group>_all_units.h` umbrella headers. The negative program, `fusion_neg_matrix_hook_mismatch.cpp`, includes the generated matrix headers and also some group `.qkh.hpp` files directly.
 
@@ -368,7 +378,7 @@ Selection (`KernelState.resolve` in `src/ext/plugin_registry.zig`) first finds t
 2. Without a pin, the device match picks the deepest matching entry (`devmatch.selectFiltered` in `packages/quickdevice`).
 3. The entry must pass three checks in this order. Only `dispatchable` entries resolve; `capability_only` entries never do. The contract must have the same major version and an equal or higher minor version. The bundle's own preflight for the backend must pass.
 
-A pinned entry that fails a check in step 3 fails selection. Without a pin, a failed check moves selection to the parent entry of the device match, which gets the same checks.
+A pinned entry that fails a check in step 3 fails selection. Without a pin, selection skips an entry that fails a check and moves up the parent chain of the device match. Each parent gets the same checks, until one passes or the chain ends.
 
 </details>
 
@@ -382,7 +392,7 @@ The maintainers plan a static choice: a serving recipe or a kernel pin decides i
 <summary>The mechanisms in short</summary>
 
 - A device profile reports features such as `nax_int8` and `nax_bf16` in its `features` list (`packages/quickdevice`). An Apple10 NAX device reports both. A feature match therefore says only that a tier is available.
-- `qpk` installs every dependency for the active backend (one Lock v4 section per `(backend, os, arch)` triple; dependency `target:` filters were removed in #953). Device-specific choices belong in serving recipes (`recipes/<backend>/<device>.yaml`) and runtime capability checks via `quickdevice`.
+- `qpk` installs every dependency for the active backend (one lock section per `(backend, os, arch)` triple; dependency `target:` filters were removed in #953). Device-specific choices belong in serving recipes (`recipes/<backend>/<device>.yaml`) and runtime capability checks via `quickdevice`.
 - The registry can pin one registered entry for an operation (`KernelPin`, `kernel_pins` in `src/kernel_groups/registry.zig`).
 
 </details>

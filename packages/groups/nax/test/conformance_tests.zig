@@ -80,6 +80,6 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
             try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
         }
     }
-    try std.testing.expectEqual(@as(usize, 88), seen.count());
+    try std.testing.expectEqual(@as(usize, 85), seen.count());
     try std.testing.expect(!try hasKernelDef(kg_nax.SDPA_MSL, "row_reduce", &buf));
 }

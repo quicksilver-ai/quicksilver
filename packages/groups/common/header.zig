@@ -9,8 +9,16 @@ pub const backends_tsv = @import("backends_tsv.zig");
 pub const QS_KERNEL_HEADER: []const u8 = @embedFile("include/qs_kernel.h");
 pub const QS_ROPE_MATH_HEADER: []const u8 = @embedFile("include/qs_rope_math.h");
 
+pub const QS_KERNEL_HEADER_PATH: []const u8 = "packages/groups/common/include/qs_kernel.h";
+pub const QS_ROPE_MATH_HEADER_PATH: []const u8 = "packages/groups/common/include/qs_rope_math.h";
+
 pub const INCLUDE_MARKER: []const u8 = "#include \"qs_kernel.h\"";
 pub const ROPE_MATH_INCLUDE_MARKER: []const u8 = "#include \"qs_rope_math.h\"";
+
+pub const HeaderInput = struct {
+    path: []const u8,
+    source: []const u8,
+};
 
 pub const MslSplit = struct {
     prefix: []const u8,
@@ -54,6 +62,26 @@ pub fn assembleStaticMsl(comptime header_src: []const u8, comptime kernel_src: [
         const parts = splitPortableMsl(kernel_src);
         const with_kernel = parts.prefix ++ header_src ++ "\n" ++ parts.suffix;
         return inlineRopeMathStatic(with_kernel);
+    }
+}
+
+/// Repo-relative shared headers inlined into `kernel_src` by `assembleStaticMsl`.
+/// Single-owner companion to `assembleStaticMsl` so the unit dump (`qs-aot --dump-units`)
+/// reports exact header membership without a second table or regex scan (#1340).
+pub fn staticMslHeaders(comptime kernel_src: []const u8) []const HeaderInput {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const parts = splitPortableMsl(kernel_src);
+        const with_kernel = parts.prefix ++ QS_KERNEL_HEADER ++ "\n" ++ parts.suffix;
+        if (std.mem.indexOf(u8, with_kernel, ROPE_MATH_INCLUDE_MARKER) != null) {
+            return &.{
+                .{ .path = QS_KERNEL_HEADER_PATH, .source = QS_KERNEL_HEADER },
+                .{ .path = QS_ROPE_MATH_HEADER_PATH, .source = QS_ROPE_MATH_HEADER },
+            };
+        }
+        return &.{
+            .{ .path = QS_KERNEL_HEADER_PATH, .source = QS_KERNEL_HEADER },
+        };
     }
 }
 

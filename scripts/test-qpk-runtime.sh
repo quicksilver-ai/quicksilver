@@ -6,7 +6,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo_root/scripts/ci/test-lib.sh"
 qpk=$1
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
 export QUICKPACK_HOME="$PWD/runtime home"
 case "$(uname -s)" in
@@ -298,6 +298,30 @@ echo 'PASS R24 unpinned and floating hf refused'
 
 commit replacement
 replacement_sha=$(git -C upstream rev-parse HEAD)
+# #53: ENOSPC during cold-move of a fresh runtime version leaves target absent and
+# active runtime pointers untouched; clean re-run installs and activates the distinct version.
+cold_ver=coldtest
+cold_installed=$QUICKPACK_HOME/toolchains/quicksilver/$cold_ver
+git -C upstream tag "$cold_ver" "$replacement_sha"
+"$qpk" runtime approve "$cold_ver" --repo "$url" --commit "$replacement_sha"
+current_before=$(readlink "$QUICKPACK_HOME/current")
+pin_before=$(readlink .quickpack/runtime)
+fault enospc:runtime-cold-move runtime install "$cold_ver" --repo "$url" --commit "$replacement_sha" --allow-builds
+test ! -e "$cold_installed"
+test "$(readlink "$QUICKPACK_HOME/current")" = "$current_before"
+test "$(readlink .quickpack/runtime)" = "$pin_before"
+check prior
+"$qpk" runtime install "$cold_ver" --repo "$url" --commit "$replacement_sha" --allow-builds
+test -f "$cold_installed/bin/qpk"
+test "$(cat "$cold_installed/bin/qpk")" = replacement
+test "$(cat "$QUICKPACK_HOME/current/bin/qpk")" = replacement
+test "$(cat .quickpack/runtime/bin/qpk)" = replacement
+test "$(readlink "$QUICKPACK_HOME/current")" != "$current_before"
+test "$(readlink .quickpack/runtime)" != "$pin_before"
+"$qpk" runtime use latest
+check prior
+echo 'PASS enospc:runtime-cold-move-rerun'
+
 update=(runtime update latest --repo "$url" --commit "$replacement_sha" --allow-builds)
 for point in crash:runtime-locked crash:runtime-fetched crash:runtime-built enospc:runtime-marker crash:runtime-prepared; do
   fault "$point" "${update[@]}"

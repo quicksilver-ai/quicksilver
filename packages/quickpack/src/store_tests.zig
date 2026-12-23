@@ -673,14 +673,14 @@ test "store (#1086): Opened outcomes and verifyLockedDigest classify missing, wr
     defer entry.deinit(a);
 
     {
-        var d_ok = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64");
+        var d_ok = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null);
         defer d_ok.deinit(a);
         try std.testing.expect(d_ok == .match);
     }
 
     try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/good/data.txt", .data = "tampered\n" });
     {
-        var d_mm = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64");
+        var d_mm = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null);
         defer d_mm.deinit(a);
         try std.testing.expect(d_mm == .mismatch);
         try std.testing.expectEqualStrings("cpu/macos/arm64", d_mm.mismatch.section.?);
@@ -692,7 +692,7 @@ test "store (#1086): Opened outcomes and verifyLockedDigest classify missing, wr
         defer a.free(data_z);
         try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(data_z.ptr, 0));
         defer _ = std.c.chmod(data_z.ptr, 0o644);
-        var d_ur = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64");
+        var d_ur = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null);
         defer d_ur.deinit(a);
         try std.testing.expect(d_ur == .unreadable);
         try std.testing.expectEqualStrings(".quickpack/libs/good", d_ur.unreadable.path);

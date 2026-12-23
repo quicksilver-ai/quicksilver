@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 3: CopySlice, Tile, Reduce, Argmax, CumSum/Prod/Max Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
-#include <metal_stdlib>
-#include <metal_math>
-
-using namespace metal;
+#include "qs_kernel.h"
 
 typedef bfloat bfloat16_t;
 typedef half float16_t;
@@ -219,136 +216,6 @@ kernel void qs_reduce_axis_bool(
     }
 }
 
-// Deterministic ArgMax returning uint32 (tie-break: lowest index wins!)
-kernel void qs_argmax_axis_f32(
-    const device float* x      [[buffer(0)]],
-    device uint* out           [[buffer(1)]],
-    constant QsReduceParams& p [[buffer(2)]],
-    uint tgid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]]) {
-    const uint total_lanes = p.outer * p.inner;
-    if (tgid >= total_lanes) return;
-    const uint o = tgid / p.inner;
-    const uint inn = tgid - o * p.inner;
-    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
-    const size_t stride = size_t(p.inner);
-
-    threadgroup float tg_val[256];
-    threadgroup uint tg_idx[256];
-    float best_v = -INFINITY;
-    uint best_i = 0xFFFFFFFFu;
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        const float v = x[base + size_t(k) * stride];
-        if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && k < best_i)) {
-            best_v = v;
-            best_i = k;
-        }
-    }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = best_i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 128u; step > 0u; step >>= 1) {
-        if (tid < step) {
-            const float ov = tg_val[tid + step];
-            const uint oi = tg_idx[tid + step];
-            if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
-                    tg_val[tid] = ov;
-                    tg_idx[tid] = oi;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
-}
-
-kernel void qs_argmax_axis_bf16(
-    const device bfloat16_t* x [[buffer(0)]],
-    device uint* out           [[buffer(1)]],
-    constant QsReduceParams& p [[buffer(2)]],
-    uint tgid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]]) {
-    const uint total_lanes = p.outer * p.inner;
-    if (tgid >= total_lanes) return;
-    const uint o = tgid / p.inner;
-    const uint inn = tgid - o * p.inner;
-    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
-    const size_t stride = size_t(p.inner);
-
-    threadgroup float tg_val[256];
-    threadgroup uint tg_idx[256];
-    float best_v = -INFINITY;
-    uint best_i = 0xFFFFFFFFu;
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        const float v = float(x[base + size_t(k) * stride]);
-        if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && k < best_i)) {
-            best_v = v;
-            best_i = k;
-        }
-    }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = best_i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 128u; step > 0u; step >>= 1) {
-        if (tid < step) {
-            const float ov = tg_val[tid + step];
-            const uint oi = tg_idx[tid + step];
-            if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
-                    tg_val[tid] = ov;
-                    tg_idx[tid] = oi;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
-}
-
-kernel void qs_argmax_axis_i32(
-    const device int* x        [[buffer(0)]],
-    device uint* out           [[buffer(1)]],
-    constant QsReduceParams& p [[buffer(2)]],
-    uint tgid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]]) {
-    const uint total_lanes = p.outer * p.inner;
-    if (tgid >= total_lanes) return;
-    const uint o = tgid / p.inner;
-    const uint inn = tgid - o * p.inner;
-    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
-    const size_t stride = size_t(p.inner);
-
-    threadgroup int tg_val[256];
-    threadgroup uint tg_idx[256];
-    int best_v = metal::numeric_limits<int>::min();
-    uint best_i = 0xFFFFFFFFu;
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        const int v = x[base + size_t(k) * stride];
-        if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && k < best_i)) {
-            best_v = v;
-            best_i = k;
-        }
-    }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = best_i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 128u; step > 0u; step >>= 1) {
-        if (tid < step) {
-            const int ov = tg_val[tid + step];
-            const uint oi = tg_idx[tid + step];
-            if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
-                    tg_val[tid] = ov;
-                    tg_idx[tid] = oi;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
-}
-
 // Deterministic CumSum / CumMax / CumProd (1 TG per lane)
 struct QsCumParams {
     uint outer;
@@ -544,7 +411,7 @@ kernel void qs_cum_axis_f32(
             const float prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? metal::fmax(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = is_max ? qs_fmax_mlx_ge(scratch[tid], prev) : (scratch[tid] + prev);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -552,15 +419,15 @@ kernel void qs_cum_axis_f32(
         if (active) {
             float val;
             if (incl) {
-                val = is_max ? metal::fmax(carry, scratch[tid]) : (carry + scratch[tid]);
+                val = is_max ? qs_fmax_mlx_ge(scratch[tid], carry) : (carry + scratch[tid]);
             } else {
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? metal::fmax(carry, excl_local) : (carry + excl_local);
+                val = is_max ? qs_fmax_mlx_ge(excl_local, carry) : (carry + excl_local);
             }
             out[base + size_t(k) * stride] = val;
         }
         const float blk_tot = scratch[255];
-        carry = is_max ? metal::fmax(carry, blk_tot) : (carry + blk_tot);
+        carry = is_max ? qs_fmax_mlx_ge(blk_tot, carry) : (carry + blk_tot);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -608,7 +475,7 @@ kernel void qs_cum_axis_bf16(
             const float prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? metal::fmax(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = is_max ? qs_fmax_mlx_ge(scratch[tid], prev) : (scratch[tid] + prev);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -616,14 +483,16 @@ kernel void qs_cum_axis_bf16(
         if (active) {
             float val;
             if (incl) {
-                val = is_max ? metal::fmax(carry, scratch[tid]) : (carry + scratch[tid]);
+                val = is_max ? qs_fmax_mlx_ge(scratch[tid], carry) : (carry + scratch[tid]);
             } else {
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? metal::fmax(carry, excl_local) : (carry + excl_local);
+                val = is_max ? qs_fmax_mlx_ge(excl_local, carry) : (carry + excl_local);
             }
-            out[base + size_t(k) * stride] = bfloat16_t(val);
+            out[base + size_t(k) * stride] = is_max
+                ? as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(val))
+                : bfloat16_t(val);
         }
-        carry = is_max ? metal::fmax(carry, scratch[255]) : (carry + scratch[255]);
+        carry = is_max ? qs_fmax_mlx_ge(scratch[255], carry) : (carry + scratch[255]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

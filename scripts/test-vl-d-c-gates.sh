@@ -215,7 +215,7 @@ argv_log="$TMP/c06m.argv"
 printf '%s\n' "$argv_log" > "$mock_state/argv_log_path"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
-  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=1; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "u_prec.metal:precise:metal3.2:$4" --test-unit "u_mlx.metal:mlx_safe:metal3.2:$4" --test-unit "u_fast.metal:fast:metal4.0:$4"' _ \
+  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=1; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "u_prec.metal:precise:metal3.2:$4" --test-unit "u_mlx.metal:mlx_safe:metal3.2:$4" --test-unit "u_stock.metal:mlx_stock:metal3.2:$4" --test-unit "u_fast.metal:fast:metal4.0:$4"' _ \
   "$QS_AOT" "$TMP/c06m" "$FETCH_PINNED" "$TMP/src/good.metal" \
   >"$TMP/c06m.out" 2>"$TMP/c06m.err" || rc=$?
 rm -f "$mock_state/argv_log_path"
@@ -223,6 +223,7 @@ if [ "$rc" -eq 0 ] \
    && [ -s "$TMP/c06m/out/precompiled_metallibs.zig" ] \
    && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -c" "$argv_log" \
    && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
    && grep -Fq -- "-isysroot $mock_sdk -std=metal4.0 -O2 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1 -c" "$argv_log" \
    && grep -Fq -- ".lang_ver = 0x00030002," "$TMP/c06m/out/precompiled_metallibs.zig" \
    && grep -Fq -- ".lang_ver = 0x00040000," "$TMP/c06m/out/precompiled_metallibs.zig" \
@@ -314,7 +315,7 @@ fi
 
 for kind in fmath_mode legacy_fast_math; do
   sed "s/^math_flag_kind=.*/math_flag_kind=${kind}/" "$TMP/c06m/pr.txt" > "$TMP/c06ab/pr_${kind}.txt"
-  for mode in precise mlx_safe; do
+  for mode in precise mlx_safe mlx_stock; do
     mkdir -p "$TMP/c06ab/out_${kind}_${mode}"
     rc_leg=0
     env -u CI -u QS_REQUIRE_METAL_AOT PATH="$empty_bin:/usr/bin:/bin" \

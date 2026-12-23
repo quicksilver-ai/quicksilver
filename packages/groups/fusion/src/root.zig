@@ -1165,7 +1165,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
-    try std.testing.expectEqual(@as(usize, 17), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
     try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
@@ -1189,7 +1189,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
-    try std.testing.expectEqual(@as(usize, 38), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
     try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
@@ -1373,9 +1373,9 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
     }
 
     // Verify all new X1/X2/X5 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).
-    try std.testing.expect(graphs.graph_x1_fwht256_quant_i8.single.map.minimal_metal_attrs);
-    try std.testing.expect(graphs.graph_x2_row_prepass_rmsnorm.single.map.minimal_metal_attrs);
-    try std.testing.expect(graphs.graph_x5_grouped_combine.single.map.minimal_metal_attrs);
+    try std.testing.expectEqual(contract.MetalAttrProfile.minimal, graphs.graph_x1_fwht256_quant_i8.single.map.metal_attrs);
+    try std.testing.expectEqual(contract.MetalAttrProfile.minimal, graphs.graph_x2_row_prepass_rmsnorm.single.map.metal_attrs);
+    try std.testing.expectEqual(contract.MetalAttrProfile.minimal, graphs.graph_x5_grouped_combine.single.map.metal_attrs);
     inline for (.{
         graphs.graph_x1_fwht256_quant_i8.single,
         graphs.graph_x2_row_prepass_rmsnorm.single,
@@ -1389,7 +1389,7 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
     }
 }
 
-test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
+test "MapCore smem_bytes and smem_decls enforce alignment, uniqueness, naming, mutual exclusion, and 32KiB cap" {
     var bad_align = graphs.graph_smoke_map_identity;
     bad_align.single.map.smem_bytes = 10;
     switch (tree.validateGraph(bad_align, .fast_lossless, .metal)) {
@@ -1401,6 +1401,131 @@ test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
     switch (tree.validateGraph(bad_size, .fast_lossless, .metal)) {
         .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
         .ok => return error.ExpectedOversizedSmemRefusal,
+    }
+
+    // Valid typed smem_decls with minimal_tidx passes validation.
+    const valid_decls = [_]contract.SmemArrayDecl{
+        .{ .name = "sg_cnt", .elem_type = .atomic_u32, .count = 4096 },
+        .{ .name = "sort_cnt", .elem_type = .u32, .count = 256 },
+        .{ .name = "sort_ex", .elem_type = .u32, .count = 256 },
+        .{ .name = "warp_e", .elem_type = .u32, .count = 8 },
+        .{ .name = "warp_t", .elem_type = .u32, .count = 8 },
+    };
+    var ok_typed = graphs.graph_smoke_map_identity;
+    ok_typed.single.map.smem_decls = &valid_decls;
+    ok_typed.single.map.metal_attrs = .minimal_tidx;
+    switch (tree.validateGraph(ok_typed, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.ExpectedValidTypedSmem,
+    }
+
+    // Mutual exclusion: smem_bytes > 0 and smem_decls non-empty must fail.
+    var both_set = ok_typed;
+    both_set.single.map.smem_bytes = 64;
+    switch (tree.validateGraph(both_set, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedMutualExclusionRefusal,
+    }
+
+    // Zero count must fail.
+    const zero_cnt = [_]contract.SmemArrayDecl{.{ .name = "a", .elem_type = .u32, .count = 0 }};
+    var bad_zero = graphs.graph_smoke_map_identity;
+    bad_zero.single.map.smem_decls = &zero_cnt;
+    switch (tree.validateGraph(bad_zero, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedZeroCountRefusal,
+    }
+
+    // Invalid C++ identifiers (reserved prefix, keyword, double underscore, empty) must fail.
+    for ([_][]const u8{ "", "qs_reserved", "QS_MACRO", "int", "a__b", "1bad" }) |bad_name| {
+        const bad_id_arr = [_]contract.SmemArrayDecl{.{ .name = bad_name, .elem_type = .u32, .count = 4 }};
+        var g = graphs.graph_smoke_map_identity;
+        g.single.map.smem_decls = &bad_id_arr;
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+            .ok => return error.ExpectedInvalidIdentRefusal,
+        }
+    }
+
+    // Duplicate array name must fail.
+    const dup_decls = [_]contract.SmemArrayDecl{
+        .{ .name = "buf", .elem_type = .u32, .count = 8 },
+        .{ .name = "buf", .elem_type = .f32, .count = 8 },
+    };
+    var bad_dup = graphs.graph_smoke_map_identity;
+    bad_dup.single.map.smem_decls = &dup_decls;
+    switch (tree.validateGraph(bad_dup, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedDuplicateNameRefusal,
+    }
+
+    // Exact 32768-byte cap MUST pass (catches `>` -> `>=` cap mutant).
+    const exact_cap = [_]contract.SmemArrayDecl{
+        .{ .name = "full", .elem_type = .u32, .count = 8192 },
+    };
+    var ok_exact_cap = graphs.graph_smoke_map_identity;
+    ok_exact_cap.single.map.smem_decls = &exact_cap;
+    switch (tree.validateGraph(ok_exact_cap, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.ExpectedExactCapPass,
+    }
+
+    // Exact 32768-byte cap WITH 16-byte inter-array padding (`1 B -> 16 B + 32752 B = 32768 B`) MUST pass.
+    const exact_padded_cap = [_]contract.SmemArrayDecl{
+        .{ .name = "flag", .elem_type = .u8, .count = 1 },
+        .{ .name = "body", .elem_type = .u32, .count = 8188 },
+    };
+    var ok_exact_padded = graphs.graph_smoke_map_identity;
+    ok_exact_padded.single.map.smem_decls = &exact_padded_cap;
+    switch (tree.validateGraph(ok_exact_padded, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.ExpectedExactPaddedCapPass,
+    }
+
+    // Padding-only overflow (`u8 x1 + u32 x8191 + u8 x3` = 32768 B raw, > 32768 B with padding)
+    // MUST be refused (catches deleting the alignment round-up line).
+    const pad_only_overflow = [_]contract.SmemArrayDecl{
+        .{ .name = "lead", .elem_type = .u8, .count = 1 },
+        .{ .name = "mid", .elem_type = .u32, .count = 8191 },
+        .{ .name = "tail", .elem_type = .u8, .count = 3 },
+    };
+    var bad_pad_only = graphs.graph_smoke_map_identity;
+    bad_pad_only.single.map.smem_decls = &pad_only_overflow;
+    switch (tree.validateGraph(bad_pad_only, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedPaddingOverflowRefusal,
+    }
+
+    // 16-byte alignment overflow (`u8 x1 + u32 x8190` = 32761 B raw, 32764 B at 4-byte align,
+    // 32776 B at 16-byte align) MUST be refused (catches weakening 16-byte alignment to 4-byte).
+    const align16_overflow = [_]contract.SmemArrayDecl{
+        .{ .name = "flag", .elem_type = .u8, .count = 1 },
+        .{ .name = "big", .elem_type = .u32, .count = 8190 },
+    };
+    var bad_ovf = graphs.graph_smoke_map_identity;
+    bad_ovf.single.map.smem_decls = &align16_overflow;
+    switch (tree.validateGraph(bad_ovf, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedOversizedTypedSmemRefusal,
+    }
+
+    // Exceeding MAX_SMEM_DECLS (16) must fail.
+    const too_many = [_]contract.SmemArrayDecl{
+        .{ .name = "a0", .elem_type = .u32, .count = 1 },  .{ .name = "a1", .elem_type = .u32, .count = 1 },
+        .{ .name = "a2", .elem_type = .u32, .count = 1 },  .{ .name = "a3", .elem_type = .u32, .count = 1 },
+        .{ .name = "a4", .elem_type = .u32, .count = 1 },  .{ .name = "a5", .elem_type = .u32, .count = 1 },
+        .{ .name = "a6", .elem_type = .u32, .count = 1 },  .{ .name = "a7", .elem_type = .u32, .count = 1 },
+        .{ .name = "a8", .elem_type = .u32, .count = 1 },  .{ .name = "a9", .elem_type = .u32, .count = 1 },
+        .{ .name = "a10", .elem_type = .u32, .count = 1 }, .{ .name = "a11", .elem_type = .u32, .count = 1 },
+        .{ .name = "a12", .elem_type = .u32, .count = 1 }, .{ .name = "a13", .elem_type = .u32, .count = 1 },
+        .{ .name = "a14", .elem_type = .u32, .count = 1 }, .{ .name = "a15", .elem_type = .u32, .count = 1 },
+        .{ .name = "a16", .elem_type = .u32, .count = 1 },
+    };
+    var bad_many = graphs.graph_smoke_map_identity;
+    bad_many.single.map.smem_decls = &too_many;
+    switch (tree.validateGraph(bad_many, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedTooManyDeclsRefusal,
     }
 }
 
@@ -1559,7 +1684,7 @@ test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" 
         graphs.graph_x14_row_argmax.single,
         graphs.graph_x15_bounded_topk.single,
     }) |min_root| {
-        try std.testing.expect(min_root.map.minimal_metal_attrs);
+        try std.testing.expectEqual(contract.MetalAttrProfile.minimal, min_root.map.metal_attrs);
         const min_abi = comptime params.deriveRootAbiLayout(min_root, .metal);
         const min_body = try codegen.emitDeviceKernelBody(std.testing.allocator, min_root, min_abi, .fast_lossless, .metal);
         defer std.testing.allocator.free(min_body);
@@ -1866,5 +1991,28 @@ test "fusion Wave 2B: CPU reference oracle self-checks (MLA pack/unpack roundtri
     refb.ds41WeightedScatterAdd(&down_out, &si, &rw, &scattered_f32, 2, 2, 4);
     for (0..4) |idx| {
         try std.testing.expectEqual(qs.f32ToBf16(scattered_f32[idx]), gathered[idx]);
+    }
+}
+
+test "fusion #1335: granularity-gated CheckSig emits strict apply on .element and optional-checked apply on non-.element (Metal + CUDA)" {
+    const a = std.testing.allocator;
+    inline for ([_]contract.BackendKind{ .metal, .cuda }) |be| {
+        // .element graph (`smoke_map_scaled`) keeps strict scalar `HookT::apply` requirement.
+        const elem_root = graphs.graph_smoke_map_scaled.single;
+        const elem_abi = comptime params.deriveRootAbiLayout(elem_root, be);
+        const elem_hdr = try codegen.emitRootHeader(a, elem_root, elem_abi, .fast_lossless, be);
+        defer a.free(elem_hdr);
+        try std.testing.expect(std.mem.indexOf(u8, elem_hdr, "(granularity=.element)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, elem_hdr, "QS_STATIC_ASSERT(qs__sig_ok, \"bf16_elem_loader: HookT::apply signature mismatch vs matched TypePair\")") != null);
+        try std.testing.expect(std.mem.indexOf(u8, elem_hdr, "qs__has_apply") == null);
+
+        // .tile_2d graph (`map_hint8_to_bf16`) allows omitting `apply()` while checking signature if defined.
+        const tile_root = graphs.graph_map_hint8_to_bf16.single;
+        const tile_abi = comptime params.deriveRootAbiLayout(tile_root, be);
+        const tile_hdr = try codegen.emitRootHeader(a, tile_root, tile_abi, .fast_lossless, be);
+        defer a.free(tile_hdr);
+        try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "(granularity=.tile_2d)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "QS_STATIC_ASSERT(qs__complete, \"hint8_loader_16x16: non-element HookT must be a complete type\")") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "QS_STATIC_ASSERT(!qs__has_apply || qs__sig_ok, \"hint8_loader_16x16: non-element HookT::apply signature mismatch vs matched TypePair\")") != null);
     }
 }

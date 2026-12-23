@@ -13,6 +13,8 @@ const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
+const MathOrder = types.MathOrder;
+const MathCaller = types.MathCaller;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -165,6 +167,8 @@ pub const ReduceOp = enum(u32) {
     max = 2,
     min = 3,
     logsumexp = 4,
+    all = 5,
+    any = 6,
 };
 
 const QsReduceParams = extern struct {
@@ -260,77 +264,247 @@ fn unitPrimaryMathMode(id: metal_units.UnitId) types.MathMode {
     return metal_units.primaryMode(id);
 }
 
-fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupOpsCopyBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    const native = unitPrimaryMathMode(.kg_ops_copy);
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.COPY_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_copy),
+        .math_mode = types.resolveMode(caller, .fast_lossless, native, native),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsCopyBundle(fn_name_z, caller));
+}
+
+pub fn groupOpsLayoutBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    const native = unitPrimaryMathMode(.kg_ops_layout);
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.LAYOUT_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_layout),
+        .math_mode = types.resolveMode(caller, .fast_lossless, native, native),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsLayoutBundle(fn_name_z, caller));
+}
+
+pub fn groupOpsNormReduceBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    const native = unitPrimaryMathMode(.kg_ops_norm_reduce);
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.NORM_REDUCE_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_norm_reduce),
+        .math_mode = types.resolveMode(caller, .fast_lossless, native, native),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsNormReduceBundle(fn_name_z, caller));
+}
+
+pub fn groupOpsSoftmaxMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    _ = caller;
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_softmax_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getGroupOpsSoftmaxMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsSoftmaxMlxBundle(fn_name_z, caller));
+}
+
+pub fn groupOpsArgReduceMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    _ = caller;
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_arg_reduce_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getGroupOpsArgReduceMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsArgReduceMlxBundle(fn_name_z, caller));
+}
+
+pub fn groupOpsMatmulMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    const native = unitPrimaryMathMode(.kg_ops_matmul_mlx);
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MLX_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_matmul_mlx),
+        .math_mode = types.resolveMode(caller, .fast_lossless, native, native),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsMatmulMlxBundle(fn_name_z, caller));
+}
+
+/// Site 1 (#520 MM-2b): compiles `kg_ops_matmul` in its declared `primaryMode` (`.precise`,
+/// M5 Max ABBA: `bf16_base_m1` 0.999x, `bf16_bm8_m8` 1.004x) for native callers and `.mlx_stock` for `mlx_abi`.
+pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    _ = order;
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.kg_ops_matmul) else .fast,
+        .math_mode = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.kg_ops_matmul)),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsMatmulFastBundle(fn_name_z, order, caller));
+}
+
+pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getGroupOpsMatmulFastPsoForTest is test-only");
-    return getGroupOpsMatmulFastPso(dev, cache, fn_name_z);
+    return getGroupOpsMatmulFastPso(dev, cache, fn_name_z, order, .native);
 }
 
-fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupOpsSdpaBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    const native = unitPrimaryMathMode(.kg_ops_sdpa);
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.SDPA_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_sdpa),
+        .math_mode = types.resolveMode(caller, .fast_lossless, native, native),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupOpsSdpaBundleForTest(fn_name_z: [:0]const u8) KernelBundle {
+    if (comptime !@import("builtin").is_test) @compileError("groupOpsSdpaBundleForTest is test-only");
+    return groupOpsSdpaBundle(fn_name_z, .native);
+}
+
+fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsSdpaBundle(fn_name_z, caller));
+}
+
+fn getStockSdpaVectorBf16Pso(
+    dev: Device,
+    cache: *PipelineCache,
+    fn_name_z: [:0]const u8,
+    caller: MathCaller,
+    fc: *const device.FnConstants,
+) Error!Pipeline {
+    const mm = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.kg_ops_sdpa_vector_bf16));
+    return cache.getOrCompileStaticFc(dev, .msl, metal_units.get(.kg_ops_sdpa_vector_bf16).source, fn_name_z, mm, fc);
+}
+
+const STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS = [_][:0]const u8{
+    "sdpa_vector_bfloat16_t_64_64",
+    "sdpa_vector_bfloat16_t_96_96",
+    "sdpa_vector_bfloat16_t_128_128",
+    "sdpa_vector_bfloat16_t_256_256",
+};
+
+const STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS = [_][:0]const u8{
+    "sdpa_vector_2pass_1_bfloat16_t_64_64",
+    "sdpa_vector_2pass_1_bfloat16_t_96_96",
+    "sdpa_vector_2pass_1_bfloat16_t_128_128",
+    "sdpa_vector_2pass_1_bfloat16_t_256_256",
+    "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1",
+    "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
+    "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128",
+    "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128",
+    "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128",
+    "sdpa_vector_2pass_2_bfloat16_t_64",
+    "sdpa_vector_2pass_2_bfloat16_t_96",
+    "sdpa_vector_2pass_2_bfloat16_t_128",
+    "sdpa_vector_2pass_2_bfloat16_t_256",
+};
+
+fn stockSdpaVector1PassNameBf16(D: u32) ?[:0]const u8 {
+    return switch (D) {
+        64 => "sdpa_vector_bfloat16_t_64_64",
+        96 => "sdpa_vector_bfloat16_t_96_96",
+        128 => "sdpa_vector_bfloat16_t_128_128",
+        256 => "sdpa_vector_bfloat16_t_256_256",
+        else => null,
+    };
+}
+
+fn stockSdpaVector2Pass1NameBf16(D: u32) ?[:0]const u8 {
+    return switch (D) {
+        64 => "sdpa_vector_2pass_1_bfloat16_t_64_64",
+        96 => "sdpa_vector_2pass_1_bfloat16_t_96_96",
+        128 => "sdpa_vector_2pass_1_bfloat16_t_128_128",
+        256 => "sdpa_vector_2pass_1_bfloat16_t_256_256",
+        else => null,
+    };
+}
+
+fn stockSdpaVector2Pass1GqaNameBf16(gqa: u32, D: u32) ?[:0]const u8 {
+    return switch (gqa) {
+        8 => switch (D) {
+            64 => "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
+            128 => "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128",
+            else => null,
+        },
+        12 => if (D == 128) "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128" else null,
+        16 => if (D == 128) "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128" else null,
+        else => null,
+    };
+}
+
+fn stockSdpaVector2Pass2NameBf16(D: u32) ?[:0]const u8 {
+    return switch (D) {
+        64 => "sdpa_vector_2pass_2_bfloat16_t_64",
+        96 => "sdpa_vector_2pass_2_bfloat16_t_96",
+        128 => "sdpa_vector_2pass_2_bfloat16_t_128",
+        256 => "sdpa_vector_2pass_2_bfloat16_t_256",
+        else => null,
+    };
+}
+
+fn stockSdpaVectorKvStridesOk(d: op_contract.SdpaDims, dims: SdpaValidatedDims) bool {
+    if (d.B == 1) return true;
+    const hkv_u64: u64 = d.HKV;
+    const k_expected = std.math.mul(u64, hkv_u64, dims.k_sh) catch return false;
+    const v_expected = std.math.mul(u64, hkv_u64, dims.v_sh) catch return false;
+    return dims.k_sb == k_expected and dims.v_sb == v_expected;
+}
+
+/// 1:1 port of Stock MLX 0.33.0 vector attention shape gate (`scaled_dot_product_attention.cpp:1300-1312, 1950`):
+/// `sdpa_vector` / `sdpa_vector_2pass` only run when `SQ <= 8`, `SQ <= SK`, and `SQ * gqa <= 32`.
+pub fn stockSdpaVectorShapeOk(HQ: u32, HKV: u32, SQ: u32, SK: u32) bool {
+    if (HKV == 0 or (HQ % HKV) != 0) return false;
+    if (SQ == 0 or SQ > 8 or SQ > SK) return false;
+    return @as(u64, HQ / HKV) * @as(u64, SQ) <= 32;
+}
+
+fn canUseStockSdpaVectorUnmasked(
+    d: op_contract.SdpaDims,
+    dims: SdpaValidatedDims,
+    is_causal: bool,
+    causal_offset: u32,
+) bool {
+    if (!stockSdpaVectorShapeOk(d.HQ, d.HKV, d.SQ, d.SK)) return false;
+    if (stockSdpaVector1PassNameBf16(d.D) == null) return false;
+    if (!stockSdpaVectorKvStridesOk(d, dims)) return false;
+    if (is_causal and causal_offset != d.SK - d.SQ) return false;
+    if (d.SK > std.math.maxInt(i32) or d.HQ > std.math.maxInt(i32)) return false;
+    return true;
+}
+
+/// Site 2 (#520 MM-2b): compiles `qs_nax_ops` in its declared `primaryMode` (`.mlx_safe`,
+/// M5 Max ABBA: `ops_nax_bf16_m32_k8k` 0.996x) for native callers and `.mlx_stock` for `mlx_abi`.
+pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    _ = order;
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.qs_nax_ops) else .fast,
+        .math_mode = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.qs_nax_ops)),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, naxOpBundle(fn_name_z, order, caller));
+}
+
+pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getNaxOpPsoForTest is test-only");
-    return getNaxOpPso(dev, cache, fn_name_z);
+    return getNaxOpPso(dev, cache, fn_name_z, order, .native);
 }
 
 const ceilDiv = types.ceilDiv;
@@ -486,6 +660,7 @@ fn dispatchEmbedTakeTileVec16(
     ids: Tensor,
     out: Tensor,
     v: op_contract.Validated(EmbedTakeTileRoute, EmbedTakeTileDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.M == 0 or v.dims.H == 0) return;
     const inner_v16: u32 = v.dims.H >> 4;
@@ -495,7 +670,7 @@ fn dispatchEmbedTakeTileVec16(
         .V = v.dims.V,
         .idx_is_u32 = 0,
     };
-    const pso = try getGroupOpsCopyPso(dev, cache, "qs_take_axis_vec16_bf16");
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_take_axis_vec16_bf16", caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(table, 0);
@@ -515,6 +690,7 @@ fn dispatchEmbedTakeTileScalar(
     ids: Tensor,
     out: Tensor,
     v: op_contract.Validated(EmbedTakeTileRoute, EmbedTakeTileDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.M == 0 or v.dims.H == 0) return;
     const params: QsEmbedParams = .{
@@ -524,7 +700,7 @@ fn dispatchEmbedTakeTileScalar(
         .tile_copies = v.dims.tile_copies,
     };
     const fn_name = embed_take_tile_contract.kernels.get(v.route)[0];
-    const pso = try getGroupOpsCopyPso(dev, cache, fn_name);
+    const pso = try getGroupOpsCopyPso(dev, cache, fn_name, caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(table, 0);
@@ -549,6 +725,19 @@ pub fn embedTakeTile(
     out: Tensor,
     tile_copies: u32,
 ) Error!void {
+    return embedTakeTileWithCaller(dev, cache, enc, table, ids, out, tile_copies, .native);
+}
+
+fn embedTakeTileWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    table: Tensor,
+    ids: Tensor,
+    out: Tensor,
+    tile_copies: u32,
+    caller: MathCaller,
+) Error!void {
     const r = try embedTakeTileRoute(dev, table, out, tile_copies);
     const facts: op_contract.Facts(EmbedTakeTileArg) = .init(.{
         .table = table.facts(),
@@ -557,8 +746,8 @@ pub fn embedTakeTile(
     });
     const v = try op_contract.validate(&embed_take_tile_contract, r, &facts, tile_copies);
     switch (v.route) {
-        .vec16_bf16 => try dispatchEmbedTakeTileVec16(dev, cache, enc, table, ids, out, v),
-        .scalar_bf16, .scalar_f32 => try dispatchEmbedTakeTileScalar(dev, cache, enc, table, ids, out, v),
+        .vec16_bf16 => try dispatchEmbedTakeTileVec16(dev, cache, enc, table, ids, out, v, caller),
+        .scalar_bf16, .scalar_f32 => try dispatchEmbedTakeTileScalar(dev, cache, enc, table, ids, out, v, caller),
     }
 }
 
@@ -659,6 +848,7 @@ fn dispatchTakeAxisVec16Metal(
     ids: Tensor,
     out: Tensor,
     v: op_contract.Validated(OpsMetalRoute, TakeAxisVec16Dims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.M == 0) return;
     const params: QsTakeAxisVec16Params = .{
@@ -667,7 +857,7 @@ fn dispatchTakeAxisVec16Metal(
         .V = v.dims.V,
         .idx_is_u32 = v.dims.idx_is_u32,
     };
-    const pso = try getGroupOpsCopyPso(dev, cache, take_axis_vec16_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsCopyPso(dev, cache, take_axis_vec16_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(table, 0);
@@ -690,6 +880,18 @@ pub fn takeAxisVec16Bf16(
     ids: Tensor,
     out: Tensor,
 ) Error!void {
+    return takeAxisVec16Bf16WithCaller(dev, cache, enc, table, ids, out, .native);
+}
+
+fn takeAxisVec16Bf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    table: Tensor,
+    ids: Tensor,
+    out: Tensor,
+    caller: MathCaller,
+) Error!void {
     const r = try opsMetalRoute(dev);
     const facts: op_contract.Facts(TakeAxisVec16Arg) = .init(.{
         .table = table.facts(),
@@ -698,7 +900,7 @@ pub fn takeAxisVec16Bf16(
     });
     const v = try op_contract.validate(&take_axis_vec16_contract, r, &facts, {});
     switch (v.route) {
-        .metal => try dispatchTakeAxisVec16Metal(dev, cache, enc, table, ids, out, v),
+        .metal => try dispatchTakeAxisVec16Metal(dev, cache, enc, table, ids, out, v, caller),
     }
 }
 
@@ -710,7 +912,19 @@ pub fn embedTake(
     ids: Tensor,
     out: Tensor,
 ) Error!void {
-    return embedTakeTile(dev, cache, enc, table, ids, out, 1);
+    return embedTakeWithCaller(dev, cache, enc, table, ids, out, .native);
+}
+
+fn embedTakeWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    table: Tensor,
+    ids: Tensor,
+    out: Tensor,
+    caller: MathCaller,
+) Error!void {
+    return embedTakeTileWithCaller(dev, cache, enc, table, ids, out, 1, caller);
 }
 
 pub const RmsNormArg = enum(u8) {
@@ -817,12 +1031,70 @@ pub const rms_norm_contract: op_contract.OpContract(
     .dims = rmsNormDims,
 };
 
-fn rmsNormRoute(dev: Device, x: Tensor) Error!RmsNormRoute {
+fn rmsNormRoute(dev: Device, x: Tensor, order: MathOrder) Error!RmsNormRoute {
     return switch (dev.vt.kind) {
-        .metal => if (dev.isMlxMathOrder()) .metal_mlx else .metal_fast,
-        .cuda => if (dev.isMlxMathOrder()) Error.UnsupportedOperation else if (x.dtype == .float16) Error.InvalidDType else .cuda,
+        .metal => if (order == .mlx) .metal_mlx else .metal_fast,
+        .cuda => if (order == .mlx) Error.UnsupportedOperation else if (x.dtype == .float16) Error.InvalidDType else .cuda,
         .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
+}
+
+/// Fixed threadgroup shared-memory array capacity (`32` simdgroups × `32` lanes) for MLX-order
+/// block/looped reduction kernels (`local_sums[32]`, `local_max[32]`, `local_normalizer[32]`).
+pub const MLX_LOCAL_REDUCE_MAX_THREADS: u32 = 32 * 32;
+
+/// Fixed threadgroup size (`BN = 32` simdgroups × `32` lanes) required by MLX-order SDPA kernels.
+pub const SDPA_MLX_THREADS: u32 = 32 * 32;
+
+/// Single owner for fixed-threadgroup MLX-order launches (e.g. `BN = 32` SDPA kernels that cannot
+/// clamp below `required` without dropping K/V blocks): fails closed with `ThreadgroupSizeExceeded`
+/// if the pipeline's hardware limit is below `required`.
+pub fn mlxRequiredThreadgroupThreads(pso: Pipeline, required: u32) Error!u32 {
+    if (required == 0 or required > pso.maxTotalThreadsPerThreadgroup()) {
+        return Error.ThreadgroupSizeExceeded;
+    }
+    return required;
+}
+
+/// Single owner of MLX-order 1-D threadgroup sizing (`N_READS`-element-per-thread block vs looped
+/// kernels, matching Stock MLX `normalization.cpp`, `softmax.cpp`, and `logsumexp.cpp`).
+/// Rounds to SIMD groups, never exceeds `pso_max_threads`, and never exceeds
+/// `kernel_array_max_threads` so a larger PSO maximum cannot overrun fixed threadgroup arrays.
+pub fn mlxThreadgroupThreadsWithMax(
+    pso_max_threads: u32,
+    axis_len: u32,
+    n_reads: u32,
+    looped_limit: u32,
+    simd_width: u32,
+    kernel_array_max_threads: u32,
+) u32 {
+    const sw: u32 = @max(simd_width, 1);
+    const array_cap: u32 = @max((kernel_array_max_threads / sw) * sw, sw);
+    const pso_cap: u32 = @max((pso_max_threads / sw) * sw, sw);
+    const cap: u32 = @min(pso_cap, array_cap);
+    if (axis_len > looped_limit) return cap;
+    const needed = ceilDiv(axis_len, @max(n_reads, 1));
+    const simd_rounded = @max(ceilDiv(needed, sw) * sw, sw);
+    return @min(simd_rounded, cap);
+}
+
+/// Pipeline-bound convenience wrapper over `mlxThreadgroupThreadsWithMax`.
+pub fn mlxThreadgroupThreads(
+    pso: Pipeline,
+    axis_len: u32,
+    n_reads: u32,
+    looped_limit: u32,
+    simd_width: u32,
+    kernel_array_max_threads: u32,
+) u32 {
+    return mlxThreadgroupThreadsWithMax(
+        pso.maxTotalThreadsPerThreadgroup(),
+        axis_len,
+        n_reads,
+        looped_limit,
+        simd_width,
+        kernel_array_max_threads,
+    );
 }
 
 fn dispatchRmsNormMetal(
@@ -849,24 +1121,17 @@ fn dispatchRmsNormMetal(
         .float32 => if (is_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
         else => unreachable,
     };
-    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsRmsNormParams, &params, 3);
-    const tg_x: u32 = if (is_mlx) blk: {
-        // Match stock MLX normalization.cpp:74-81 (RMS_N_READS=4, RMS_LOOPED_LIMIT=4096):
-        // cap at pso.maxTotalThreadsPerThreadgroup() (never hardcoded 1024). For H > 4096,
-        // stock uses the pipeline max directly; we round down to a multiple of 32 and cap at
-        // 1024 to match local_sums[32], yielding the same value on current Apple GPUs.
-        const simd_cap: u32 = @min(@max((pso.maxTotalThreadsPerThreadgroup() / 32) * 32, 32), 1024);
-        if (v.dims.H > 4096) break :blk simd_cap;
-        const needed = ceilDiv(v.dims.H, 4);
-        const simd_rounded = @max(ceilDiv(needed, 32) * 32, 32);
-        break :blk @min(simd_rounded, simd_cap);
-    } else 256;
+    const tg_x: u32 = if (is_mlx)
+        mlxThreadgroupThreads(pso, v.dims.H, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS)
+    else
+        256;
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
@@ -925,8 +1190,9 @@ pub fn rmsNorm(
     weight: ?Tensor,
     out: Tensor,
     eps: f32,
+    order: MathOrder,
 ) Error!void {
-    const r = try rmsNormRoute(dev, x);
+    const r = try rmsNormRoute(dev, x, order);
     const facts: op_contract.Facts(RmsNormArg) = .init(.{
         .x = x.facts(),
         .weight = if (weight) |w| w.facts() else null,
@@ -951,6 +1217,14 @@ pub const BF16_GEMV_WIDE_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
     "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
     "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
+};
+
+const F32_GEMV_WIDE_KERNELS = [_][:0]const u8{
+    "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
+    "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
 };
 
 pub const BF16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
@@ -1110,9 +1384,10 @@ fn dispatchBf16DotProductMlxMetal(
     b: Tensor,
     out: Tensor,
     v: op_contract.Validated(Bf16DotRoute, Bf16DotDims),
+    caller: MathCaller,
 ) Error!void {
     const ticket = v.ticket();
-    const pso = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_dot_product_bf16");
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_dot_product_bf16", caller);
     const params: QsMlxDotParams = .{ .K = @intCast(v.dims.K) };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -1133,6 +1408,19 @@ pub fn bf16DotProductMlx(
     out: Tensor,
     K: u32,
 ) Error!void {
+    return bf16DotProductMlxWithCaller(dev, cache, enc, a, b, out, K, .native);
+}
+
+fn bf16DotProductMlxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    K: u32,
+    caller: MathCaller,
+) Error!void {
     const r = try bf16DotProductMlxRoute(dev);
     const facts: op_contract.Facts(Bf16DotArg) = .init(.{
         .a = a.facts(),
@@ -1141,12 +1429,19 @@ pub fn bf16DotProductMlx(
     });
     const v = try op_contract.validate(&bf16_dot_product_mlx_contract, r, &facts, K);
     switch (v.route) {
-        .metal => try dispatchBf16DotProductMlxMetal(dev, cache, enc, a, b, out, v),
+        .metal => try dispatchBf16DotProductMlxMetal(dev, cache, enc, a, b, out, v, caller),
     }
 }
 
-/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1413-1468`) eligibility predicate for BF16 NT matmuls.
-pub fn canUseBf16GemvWideMlx(
+/// Vectors one register tile holds in stock's `gemv_wide_config`: 5 for bf16, 4 for f32.
+fn gemvWideTileCap(dtype: types.DType) u32 {
+    return if (dtype == .float32) 4 else 5;
+}
+
+/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1472-1533`) eligibility predicate for bf16 and f32 NT matmuls,
+/// without its GPU generation check.
+pub fn canUseGemvWideMlx(
+    dtype: types.DType,
     M: u32,
     N: u32,
     K: u32,
@@ -1157,24 +1452,26 @@ pub fn canUseBf16GemvWideMlx(
     a_batch_stride: i64,
     b_batch_stride: i64,
 ) bool {
-    if (M < 2 or M > 15 or N <= 1 or K == 0 or (K % 4) != 0) return false;
-    if ((a_byte_offset & 7) != 0 or (b_byte_offset & 7) != 0) return false;
+    if (dtype != .bfloat16 and dtype != .float32) return false;
+    if (M < 2 or M > 3 * gemvWideTileCap(dtype) or N <= 1 or K == 0 or (K % 4) != 0) return false;
+    const vec4_bytes = 4 * dtype.byteSize();
+    if (a_byte_offset % vec4_bytes != 0 or b_byte_offset % vec4_bytes != 0) return false;
     if ((a_ld & 3) != 0 or (b_ld & 3) != 0) return false;
     if (@rem(a_batch_stride, 4) != 0 or @rem(b_batch_stride, 4) != 0) return false;
     return true;
 }
 
-pub const Bf16GemvWideArg = enum(u8) {
+pub const GemvWideArg = enum(u8) {
     a = 0,
     b = 1,
     out = 2,
 };
 
-pub const Bf16GemvWideRoute = enum(u8) {
+pub const GemvWideRoute = enum(u8) {
     metal = 0,
 };
 
-pub const Bf16GemvWideScalars = struct {
+pub const GemvWideScalars = struct {
     batch: u32,
     M: u32,
     N: u32,
@@ -1186,7 +1483,7 @@ pub const Bf16GemvWideScalars = struct {
     out_batch_stride: i64,
 };
 
-pub const Bf16GemvWideDims = struct {
+pub const GemvWideDims = struct {
     batch: u32,
     M: u32,
     N: u32,
@@ -1195,10 +1492,10 @@ pub const Bf16GemvWideDims = struct {
     b_ld: u32,
 };
 
-fn bf16GemvWideBatchedMlxDims(
-    facts: *const op_contract.Facts(Bf16GemvWideArg),
-    s: Bf16GemvWideScalars,
-) op_contract.Error!op_contract.Need(Bf16GemvWideArg, Bf16GemvWideDims) {
+fn gemvWideBatchedMlxDims(
+    facts: *const op_contract.Facts(GemvWideArg),
+    s: GemvWideScalars,
+) op_contract.Error!op_contract.Need(GemvWideArg, GemvWideDims) {
     const af = facts.get(.a) orelse return error.InvalidShape;
     const bf = facts.get(.b) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
@@ -1209,7 +1506,8 @@ fn bf16GemvWideBatchedMlxDims(
             .elems = .init(.{ .a = 0, .b = 0, .out = 0 }),
         };
     }
-    if (!canUseBf16GemvWideMlx(
+    if (!canUseGemvWideMlx(
+        af.dtype,
         s.M,
         s.N,
         s.K,
@@ -1246,18 +1544,18 @@ fn bf16GemvWideBatchedMlxDims(
     };
 }
 
-pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
-    Bf16GemvWideArg,
-    Bf16GemvWideRoute,
-    Bf16GemvWideScalars,
-    Bf16GemvWideDims,
+pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
+    GemvWideArg,
+    GemvWideRoute,
+    GemvWideScalars,
+    GemvWideDims,
 ) = .{
     .args = .init(.{
         .a = .{
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
             .dtype_as = null,
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
@@ -1267,8 +1565,8 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1277,27 +1575,27 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
         },
     }),
     .kernels = .init(.{
-        .metal = &BF16_GEMV_WIDE_KERNELS,
+        .metal = &(BF16_GEMV_WIDE_KERNELS ++ F32_GEMV_WIDE_KERNELS),
     }),
-    .dims = bf16GemvWideBatchedMlxDims,
+    .dims = gemvWideBatchedMlxDims,
 };
 
-fn bf16GemvWideBatchedMlxRoute(dev: Device) Error!Bf16GemvWideRoute {
+fn gemvWideBatchedMlxRoute(dev: Device) Error!GemvWideRoute {
     return switch (dev.vt.kind) {
         .metal => .metal,
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
 }
 
-fn dispatchBf16GemvWideBatchedMlxMetal(
+fn dispatchGemvWideBatchedMlxMetal(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1307,33 +1605,42 @@ fn dispatchBf16GemvWideBatchedMlxMetal(
     a_batch_stride: i64,
     b_batch_stride: i64,
     out_batch_stride: i64,
-    v: op_contract.Validated(Bf16GemvWideRoute, Bf16GemvWideDims),
+    v: op_contract.Validated(GemvWideRoute, GemvWideDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.batch == 0) return;
     const M = v.dims.M;
     const N = v.dims.N;
     const K = v.dims.K;
-    const passes: u32 = ceilDiv(M, 5);
+    const f32_in = a.dtype == .float32;
+    const passes: u32 = ceilDiv(M, gemvWideTileCap(a.dtype));
     const vecs_per_tg: u32 = ceilDiv(M, passes);
     const vocab_wide = N >= 65536;
     const full_simd = (passes == 1) or (N <= 64);
     const k_lanes: u32 = if (full_simd) 32 else 16;
     const grid_x: u32 = if (vocab_wide) 1 else passes;
 
-    const fn_name: [:0]const u8 = if (k_lanes == 32) switch (vecs_per_tg) {
+    // `k_lanes == 16` requires two passes or more, where `ceilDiv(M, passes) >= 3` always.
+    const fn_name: [:0]const u8 = if (f32_in) (if (k_lanes == 32) switch (vecs_per_tg) {
+        2 => "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
+        3 => "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
+        else => "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
+    } else switch (vecs_per_tg) {
+        3 => "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
+        else => "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
+    }) else if (k_lanes == 32) switch (vecs_per_tg) {
         2 => "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
     } else switch (vecs_per_tg) {
-        // `k_lanes == 16` requires `passes >= 2` (`M >= 6`), where `ceilDiv(M, passes) >= 3` always.
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
     };
 
     const ticket = v.ticket();
-    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name);
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name, caller);
     const params: QsMlxGemvWideParams = .{
         .M = @intCast(M),
         .N = @intCast(N),
@@ -1352,9 +1659,9 @@ fn dispatchBf16GemvWideBatchedMlxMetal(
     try enc.launchThreadgroups(ticket, .{ grid_x, ceilDiv(N, 4), v.dims.batch }, .{ 32, k_lanes / 8, 1 });
 }
 
-/// Exact Stock MLX 0.33.0 BF16 `gemv_wide` (`matmul.cpp:1470-1559`, `gemv.h:782-965`)
-/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15, N > 1, K % 4 == 0`).
-pub fn bf16GemvWideBatchedMlx(
+/// Exact Stock MLX 0.33.0 `gemv_wide` for bf16 and f32 (`matmul.cpp:1535-1625`, `gemv.h:782-965`)
+/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15` for bf16 and 12 for f32, `N > 1, K % 4 == 0`).
+pub fn gemvWideBatchedMlx(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1371,13 +1678,34 @@ pub fn bf16GemvWideBatchedMlx(
     b_batch_stride: i64,
     out_batch_stride: i64,
 ) Error!void {
-    const r = try bf16GemvWideBatchedMlxRoute(dev);
-    const facts: op_contract.Facts(Bf16GemvWideArg) = .init(.{
+    return gemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .native);
+}
+
+fn gemvWideBatchedMlxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    a_ld: u32,
+    b_ld: u32,
+    a_batch_stride: i64,
+    b_batch_stride: i64,
+    out_batch_stride: i64,
+    caller: MathCaller,
+) Error!void {
+    const r = try gemvWideBatchedMlxRoute(dev);
+    const facts: op_contract.Facts(GemvWideArg) = .init(.{
         .a = a.facts(),
         .b = b.facts(),
         .out = out.facts(),
     });
-    const scalars: Bf16GemvWideScalars = .{
+    const scalars: GemvWideScalars = .{
         .batch = batch,
         .M = M,
         .N = N,
@@ -1388,9 +1716,9 @@ pub fn bf16GemvWideBatchedMlx(
         .b_batch_stride = b_batch_stride,
         .out_batch_stride = out_batch_stride,
     };
-    const v = try op_contract.validate(&bf16_gemv_wide_batched_mlx_contract, r, &facts, scalars);
+    const v = try op_contract.validate(&gemv_wide_batched_mlx_contract, r, &facts, scalars);
     switch (v.route) {
-        .metal => try dispatchBf16GemvWideBatchedMlxMetal(
+        .metal => try dispatchGemvWideBatchedMlxMetal(
             dev,
             cache,
             enc,
@@ -1401,6 +1729,7 @@ pub fn bf16GemvWideBatchedMlx(
             b_batch_stride,
             out_batch_stride,
             v,
+            caller,
         ),
     }
 }
@@ -1544,6 +1873,7 @@ fn dispatchBf16GemvMlxMetal(
     mat_batch_stride: i64,
     out_batch_stride: i64,
     v: op_contract.Validated(Bf16GemvRoute, Bf16GemvDims),
+    caller: MathCaller,
 ) Error!void {
     const batch = v.dims.batch;
     const in_vec_size = v.dims.in_vec_size;
@@ -1631,7 +1961,7 @@ fn dispatchBf16GemvMlxMetal(
     }
 
     const ticket = v.ticket();
-    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name);
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name, caller);
     const params: QsMlxGemvParams = .{
         .in_vec_size = @intCast(in_vec_size),
         .out_vec_size = @intCast(out_vec_size),
@@ -1667,6 +1997,26 @@ pub fn bf16GemvMlx(
     out_batch_stride: i64,
     transpose_mat: bool,
 ) Error!void {
+    return bf16GemvMlxWithCaller(dev, cache, enc, mat, vec, out, batch, in_vec_size, out_vec_size, mat_ld, vec_batch_stride, mat_batch_stride, out_batch_stride, transpose_mat, .native);
+}
+
+fn bf16GemvMlxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    mat: Tensor,
+    vec: Tensor,
+    out: Tensor,
+    batch: u32,
+    in_vec_size: u32,
+    out_vec_size: u32,
+    mat_ld: u32,
+    vec_batch_stride: i64,
+    mat_batch_stride: i64,
+    out_batch_stride: i64,
+    transpose_mat: bool,
+    caller: MathCaller,
+) Error!void {
     const r = try bf16GemvMlxRoute(dev, transpose_mat);
     const facts: op_contract.Facts(Bf16GemvArg) = .init(.{
         .mat = mat.facts(),
@@ -1696,6 +2046,7 @@ pub fn bf16GemvMlx(
             mat_batch_stride,
             out_batch_stride,
             v,
+            caller,
         ),
     }
 }
@@ -1860,9 +2211,11 @@ fn bf16GemmNtRoute(
     x: Tensor,
     w_nk: Tensor,
     y: Tensor,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!Bf16GemmNtRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
-    const is_mlx = dev.isMlxMathOrder();
+    const is_mlx = order == .mlx;
     const d = tryExtractBf16GemmMnk(x, w_nk, true) orelse {
         return if (is_mlx) .mlx_fallback else .fast_base;
     };
@@ -1873,7 +2226,7 @@ fn bf16GemmNtRoute(
     if (is_mlx) {
         if (M == 1 and N == 1) return .mlx_dot;
         if (M >= 2 and M <= 15 and N > 1 and
-            canUseBf16GemvWideMlx(M, N, K, op_contract.byteOffset(x.facts()), op_contract.byteOffset(w_nk.facts()), K, K, 0, 0))
+            canUseGemvWideMlx(.bfloat16, M, N, K, op_contract.byteOffset(x.facts()), op_contract.byteOffset(w_nk.facts()), K, K, 0, 0))
         {
             return .mlx_gemv_wide;
         }
@@ -1893,7 +2246,7 @@ fn bf16GemmNtRoute(
     if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32 and
         areBf16GemmTensorsPrevalid(x, w_nk, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |_| {
+        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax", order, caller)) |_| {
             return .fast_nax;
         } else |_| {}
     }
@@ -1910,6 +2263,8 @@ fn dispatchBf16GemmNtDirect(
     w_nk: Tensor,
     y: Tensor,
     v: op_contract.Validated(Bf16GemmNtRoute, Bf16GemmDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1919,11 +2274,11 @@ fn dispatchBf16GemmNtDirect(
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
 
     const pso: Pipeline = switch (v.route) {
-        .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16"),
-        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax"),
-        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_small_n_bm8"),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_bm8"),
-        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt"),
+        .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16", caller),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax", order, caller),
+        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_small_n_bm8", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_bm8", order, caller),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt", order, caller),
         .mlx_dot, .mlx_gemv_wide, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -1956,8 +2311,22 @@ pub fn bf16GemmNt(
     x: Tensor,
     w_nk: Tensor,
     y: Tensor,
+    order: MathOrder,
 ) Error!void {
-    const r = try bf16GemmNtRoute(dev, cache, x, w_nk, y);
+    return bf16GemmNtWithCaller(dev, cache, enc, x, w_nk, y, order, .native);
+}
+
+fn bf16GemmNtWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_nk: Tensor,
+    y: Tensor,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try bf16GemmNtRoute(dev, cache, x, w_nk, y, order, caller);
     const facts: op_contract.Facts(Bf16GemmArg) = .init(.{
         .x = x.facts(),
         .w = w_nk.facts(),
@@ -1965,12 +2334,12 @@ pub fn bf16GemmNt(
     });
     const v = try op_contract.validate(&bf16_gemm_nt_contract, r, &facts, {});
     switch (v.route) {
-        .mlx_dot => try bf16DotProductMlx(dev, cache, enc, x, w_nk, y, v.dims.K),
-        .mlx_gemv_wide => try bf16GemvWideBatchedMlx(dev, cache, enc, x, w_nk, y, 1, v.dims.M, v.dims.N, v.dims.K, v.dims.K, v.dims.K, 0, 0, 0),
-        .mlx_gemv_n1 => try bf16GemvMlx(dev, cache, enc, x, w_nk, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false),
-        .mlx_gemv_m1 => try bf16GemvMlx(dev, cache, enc, w_nk, x, y, 1, v.dims.K, v.dims.N, v.dims.K, 0, 0, 0, false),
-        .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true),
-        .mlx_fallback, .fast_nax, .fast_small_n_bm8, .fast_bm8, .fast_base => try dispatchBf16GemmNtDirect(dev, cache, enc, x, w_nk, y, v),
+        .mlx_dot => try bf16DotProductMlxWithCaller(dev, cache, enc, x, w_nk, y, v.dims.K, caller),
+        .mlx_gemv_wide => try gemvWideBatchedMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.M, v.dims.N, v.dims.K, v.dims.K, v.dims.K, 0, 0, 0, caller),
+        .mlx_gemv_n1 => try bf16GemvMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false, caller),
+        .mlx_gemv_m1 => try bf16GemvMlxWithCaller(dev, cache, enc, w_nk, x, y, 1, v.dims.K, v.dims.N, v.dims.K, 0, 0, 0, false, caller),
+        .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNaxWithCaller(dev, cache, enc, x, w_nk, y, null, true, order, caller),
+        .mlx_fallback, .fast_nax, .fast_small_n_bm8, .fast_bm8, .fast_base => try dispatchBf16GemmNtDirect(dev, cache, enc, x, w_nk, y, v, order, caller),
     }
 }
 
@@ -2019,9 +2388,11 @@ fn bf16GemmNnRoute(
     x: Tensor,
     w_kn: Tensor,
     y: Tensor,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!Bf16GemmNnRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
-    const is_mlx = dev.isMlxMathOrder();
+    const is_mlx = order == .mlx;
     const d = tryExtractBf16GemmMnk(x, w_kn, false) orelse {
         return if (is_mlx) .mlx_fallback else .fast_base;
     };
@@ -2048,7 +2419,7 @@ fn bf16GemmNnRoute(
     if (dev.info.supportsNax() and M >= 16 and K >= 32 and
         areBf16GemmTensorsPrevalid(x, w_kn, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax")) |_| {
+        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax", order, caller)) |_| {
             return .fast_nax;
         } else |_| {}
     }
@@ -2066,6 +2437,8 @@ fn dispatchBf16GemmNnDirect(
     w_kn: Tensor,
     y: Tensor,
     v: op_contract.Validated(Bf16GemmNnRoute, Bf16GemmDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -2075,13 +2448,13 @@ fn dispatchBf16GemmNnDirect(
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
 
     const pso: Pipeline = switch (v.route) {
-        .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16"),
-        .fast_n1 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemv_n1"),
-        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax"),
-        .fast_tiled => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_tiled"),
-        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_small_n_bm8"),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_bm8"),
-        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn"),
+        .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16", caller),
+        .fast_n1 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemv_n1", order, caller),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax", order, caller),
+        .fast_tiled => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_tiled", order, caller),
+        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_small_n_bm8", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_bm8", order, caller),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn", order, caller),
         .mlx_dot, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -2116,8 +2489,22 @@ pub fn bf16GemmNn(
     x: Tensor,
     w_kn: Tensor,
     y: Tensor,
+    order: MathOrder,
 ) Error!void {
-    const r = try bf16GemmNnRoute(dev, cache, x, w_kn, y);
+    return bf16GemmNnWithCaller(dev, cache, enc, x, w_kn, y, order, .native);
+}
+
+fn bf16GemmNnWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_kn: Tensor,
+    y: Tensor,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try bf16GemmNnRoute(dev, cache, x, w_kn, y, order, caller);
     const facts: op_contract.Facts(Bf16GemmArg) = .init(.{
         .x = x.facts(),
         .w = w_kn.facts(),
@@ -2125,11 +2512,11 @@ pub fn bf16GemmNn(
     });
     const v = try op_contract.validate(&bf16_gemm_nn_contract, r, &facts, {});
     switch (v.route) {
-        .mlx_dot => try bf16DotProductMlx(dev, cache, enc, x, w_kn, y, v.dims.K),
-        .mlx_gemv_n1 => try bf16GemvMlx(dev, cache, enc, x, w_kn, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false),
-        .mlx_gemv_m1 => try bf16GemvMlx(dev, cache, enc, w_kn, x, y, 1, v.dims.K, v.dims.N, v.dims.N, 0, 0, 0, true),
-        .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_kn, y, null, false),
-        .mlx_fallback, .fast_n1, .fast_nax, .fast_tiled, .fast_small_n_bm8, .fast_bm8, .fast_base => try dispatchBf16GemmNnDirect(dev, cache, enc, x, w_kn, y, v),
+        .mlx_dot => try bf16DotProductMlxWithCaller(dev, cache, enc, x, w_kn, y, v.dims.K, caller),
+        .mlx_gemv_n1 => try bf16GemvMlxWithCaller(dev, cache, enc, x, w_kn, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false, caller),
+        .mlx_gemv_m1 => try bf16GemvMlxWithCaller(dev, cache, enc, w_kn, x, y, 1, v.dims.K, v.dims.N, v.dims.N, 0, 0, 0, true, caller),
+        .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNaxWithCaller(dev, cache, enc, x, w_kn, y, null, false, order, caller),
+        .mlx_fallback, .fast_n1, .fast_nax, .fast_tiled, .fast_small_n_bm8, .fast_bm8, .fast_base => try dispatchBf16GemmNnDirect(dev, cache, enc, x, w_kn, y, v, order, caller),
     }
 }
 
@@ -2141,8 +2528,9 @@ pub fn matmulBf16NN(
     x: Tensor,
     w_kn: Tensor,
     y: Tensor,
+    order: MathOrder,
 ) Error!void {
-    return bf16GemmNn(dev, cache, enc, x, w_kn, y);
+    return bf16GemmNn(dev, cache, enc, x, w_kn, y, order);
 }
 
 /// Alias for `bf16GemmNt` (`Y[M, N] = X[M, K] @ W[N, K]^T`, auto-dispatches NAX NT GEMM).
@@ -2153,8 +2541,9 @@ pub fn matmulBf16NT(
     x: Tensor,
     w_nk: Tensor,
     y: Tensor,
+    order: MathOrder,
 ) Error!void {
-    return bf16GemmNt(dev, cache, enc, x, w_nk, y);
+    return bf16GemmNt(dev, cache, enc, x, w_nk, y, order);
 }
 
 pub const MatmulRoute = enum(u8) {
@@ -2192,6 +2581,21 @@ pub fn matmul(
     b: Tensor,
     out: Tensor,
     transpose_b: bool,
+    order: MathOrder,
+) Error!void {
+    return matmulWithCaller(dev, cache, enc, a, b, out, transpose_b, order, .native);
+}
+
+fn matmulWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    transpose_b: bool,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const r = try matmulRoute(dev, transpose_b);
     const facts: op_contract.Facts(Bf16GemmArg) = .init(.{
@@ -2201,8 +2605,8 @@ pub fn matmul(
     });
     const v = try op_contract.validate(&matmul_contract, r, &facts, transpose_b);
     switch (v.route) {
-        .nt => try bf16GemmNt(dev, cache, enc, a, b, out),
-        .nn => try bf16GemmNn(dev, cache, enc, a, b, out),
+        .nt => try bf16GemmNtWithCaller(dev, cache, enc, a, b, out, order, caller),
+        .nn => try bf16GemmNnWithCaller(dev, cache, enc, a, b, out, order, caller),
     }
 }
 
@@ -2402,6 +2806,8 @@ fn q4G64GemmRoute(
     biases: Tensor,
     y: Tensor,
     scratch_opt: ?Tensor,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!Q4G64GemmRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     const d = tryExtractQuantGemmMnk(x, w_q, 8) orelse return .fast_base;
@@ -2409,7 +2815,7 @@ fn q4G64GemmRoute(
     const N = d.N;
     const K = d.K;
 
-    if (dev.isMlxMathOrder()) return .mlx_qmm;
+    if (order == .mlx) return .mlx_qmm;
     if (dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
         (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(
             dev,
@@ -2427,14 +2833,14 @@ fn q4G64GemmRoute(
     if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64 and
         areQuantGemmTensorsPrevalid(x, w_q, scales, biases, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |_| {
+        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16", order, caller)) |_| {
             return .fast_nax;
         } else |_| {}
     }
     if (dev.info.supportsNax() and M >= 2 and M <= 15 and N >= 8192 and K >= 64 and
         areQuantGemmTensorsPrevalid(x, w_q, scales, biases, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16")) |_| {
+        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16", order, caller)) |_| {
             return .fast_nax_smallm;
         } else |_| {}
     }
@@ -2453,6 +2859,8 @@ fn dispatchQ4G64GemmDirect(
     biases: Tensor,
     y: Tensor,
     v: op_contract.Validated(Q4G64GemmRoute, QuantGemmDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -2462,11 +2870,11 @@ fn dispatchQ4G64GemmDirect(
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
 
     const pso: Pipeline = switch (v.route) {
-        .fast_nax => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16"),
-        .fast_nax_smallm => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16"),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm8_bf16"),
-        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm4_bf16"),
-        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bf16"),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16", order, caller),
+        .fast_nax_smallm => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm8_bf16", order, caller),
+        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm4_bf16", order, caller),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bf16", order, caller),
         .mlx_qmm => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -2505,8 +2913,25 @@ pub fn q4G64GemmWithScratch(
     biases: Tensor,
     y: Tensor,
     scratch_opt: ?Tensor,
+    order: MathOrder,
 ) Error!void {
-    const r = try q4G64GemmRoute(dev, cache, x, w_q, scales, biases, y, scratch_opt);
+    return q4G64GemmWithScratchWithCaller(dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, order, .native);
+}
+
+fn q4G64GemmWithScratchWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    biases: Tensor,
+    y: Tensor,
+    scratch_opt: ?Tensor,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try q4G64GemmRoute(dev, cache, x, w_q, scales, biases, y, scratch_opt, order, caller);
     const facts: op_contract.Facts(QuantGemmArg) = .init(.{
         .x = x.facts(),
         .w_q = w_q.facts(),
@@ -2517,8 +2942,8 @@ pub fn q4G64GemmWithScratch(
     });
     const v = try op_contract.validate(&q4_g64_gemm_contract, r, &facts, {});
     switch (v.route) {
-        .mlx_qmm => try mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, v.dims.M, v.dims.N, v.dims.K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE),
-        .fast_nax, .fast_nax_smallm, .fast_bm8, .fast_bm4, .fast_base => try dispatchQ4G64GemmDirect(dev, cache, enc, x, w_q, scales, biases, y, v),
+        .mlx_qmm => try mlx_nax_qmm.q4G64MlxWithCaller(dev, cache, enc, x, w_q, scales, biases, y, v.dims.M, v.dims.N, v.dims.K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE, order, caller),
+        .fast_nax, .fast_nax_smallm, .fast_bm8, .fast_bm4, .fast_base => try dispatchQ4G64GemmDirect(dev, cache, enc, x, w_q, scales, biases, y, v, order, caller),
     }
 }
 
@@ -2533,8 +2958,9 @@ pub fn q4G64Gemm(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
+    order: MathOrder,
 ) Error!void {
-    return q4G64GemmWithScratch(dev, cache, enc, x, w_q, scales, biases, y, null);
+    return q4G64GemmWithScratch(dev, cache, enc, x, w_q, scales, biases, y, null, order);
 }
 
 pub const Q2G64GemmRoute = enum(u8) {
@@ -2564,6 +2990,7 @@ fn q2G64GemmRoute(
     w_q: Tensor,
     scales: Tensor,
     scratch_opt: ?Tensor,
+    order: MathOrder,
 ) Error!Q2G64GemmRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     const d = tryExtractQuantGemmMnk(x, w_q, 16) orelse return .fast_bm4;
@@ -2571,7 +2998,7 @@ fn q2G64GemmRoute(
     const N = d.N;
     const K = d.K;
 
-    if (dev.isMlxMathOrder()) return .mlx_qmm;
+    if (order == .mlx) return .mlx_qmm;
     if (dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
         (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(
             dev,
@@ -2600,6 +3027,8 @@ fn dispatchQ2G64GemmDirect(
     biases: Tensor,
     y: Tensor,
     v: op_contract.Validated(Q2G64GemmRoute, QuantGemmDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -2608,8 +3037,8 @@ fn dispatchQ2G64GemmDirect(
     const ticket = v.ticket();
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     const pso: Pipeline = switch (v.route) {
-        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm4_bf16"),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm8_bf16"),
+        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm4_bf16", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm8_bf16", order, caller),
         .mlx_qmm => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -2639,8 +3068,25 @@ pub fn q2G64GemmWithScratch(
     biases: Tensor,
     y: Tensor,
     scratch_opt: ?Tensor,
+    order: MathOrder,
 ) Error!void {
-    const r = try q2G64GemmRoute(dev, x, w_q, scales, scratch_opt);
+    return q2G64GemmWithScratchWithCaller(dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, order, .native);
+}
+
+fn q2G64GemmWithScratchWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    biases: Tensor,
+    y: Tensor,
+    scratch_opt: ?Tensor,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try q2G64GemmRoute(dev, x, w_q, scales, scratch_opt, order);
     const facts: op_contract.Facts(QuantGemmArg) = .init(.{
         .x = x.facts(),
         .w_q = w_q.facts(),
@@ -2651,8 +3097,8 @@ pub fn q2G64GemmWithScratch(
     });
     const v = try op_contract.validate(&q2_g64_gemm_contract, r, &facts, {});
     switch (v.route) {
-        .mlx_qmm => try mlx_nax_qmm.q2G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, v.dims.M, v.dims.N, v.dims.K, scratch_opt),
-        .fast_bm4, .fast_bm8 => try dispatchQ2G64GemmDirect(dev, cache, enc, x, w_q, scales, biases, y, v),
+        .mlx_qmm => try mlx_nax_qmm.q2G64MlxWithCaller(dev, cache, enc, x, w_q, scales, biases, y, v.dims.M, v.dims.N, v.dims.K, scratch_opt, order, caller),
+        .fast_bm4, .fast_bm8 => try dispatchQ2G64GemmDirect(dev, cache, enc, x, w_q, scales, biases, y, v, order, caller),
     }
 }
 
@@ -2667,8 +3113,9 @@ pub fn q2G64Gemm(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
+    order: MathOrder,
 ) Error!void {
-    return q2G64GemmWithScratch(dev, cache, enc, x, w_q, scales, biases, y, null);
+    return q2G64GemmWithScratch(dev, cache, enc, x, w_q, scales, biases, y, null, order);
 }
 
 /// Strided 3D slice copy `[B, Q, H]` -> `[B * E_d, H]` extracting `q_start .. q_start + E_d`.
@@ -2774,7 +3221,7 @@ fn dispatchStridedSliceCopyMetal(
         .E_d = v.dims.E_d,
         .H = v.dims.H,
     };
-    const pso = try getGroupOpsCopyPso(dev, cache, strided_slice_copy_bf16_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsCopyPso(dev, cache, strided_slice_copy_bf16_contract.kernels.get(v.route)[0], .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -2959,6 +3406,7 @@ fn dispatchConcatAxis2Vec16(
     b: Tensor,
     out: Tensor,
     v: op_contract.Validated(ConcatAxis2Route, ConcatAxis2Dims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.total == 0) return;
     const params_v: QsConcatParams = .{
@@ -2967,7 +3415,7 @@ fn dispatchConcatAxis2Vec16(
         .b_dim = v.dims.b_dim,
         .inner = v.dims.inner_v,
     };
-    const pso_v = try getGroupOpsCopyPso(dev, cache, "qs_concat2_vec16");
+    const pso_v = try getGroupOpsCopyPso(dev, cache, "qs_concat2_vec16", caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso_v);
     try enc.setTensorReadOnly(a, 0);
@@ -2987,6 +3435,7 @@ fn dispatchConcatAxis2Scalar(
     b: Tensor,
     out: Tensor,
     v: op_contract.Validated(ConcatAxis2Route, ConcatAxis2Dims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.total == 0) return;
     const params: QsConcatParams = .{
@@ -3001,7 +3450,7 @@ fn dispatchConcatAxis2Scalar(
         .float32, .int32, .uint32 => "qs_concat2_u32",
         else => unreachable,
     };
-    const pso = try getGroupOpsCopyPso(dev, cache, fn_name);
+    const pso = try getGroupOpsCopyPso(dev, cache, fn_name, caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -3026,6 +3475,22 @@ pub fn concatAxis2(
     b_dim: u32,
     inner: u32,
 ) Error!void {
+    return concatAxis2WithCaller(dev, cache, enc, a, b, out, outer, a_dim, b_dim, inner, .native);
+}
+
+fn concatAxis2WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    outer: u32,
+    a_dim: u32,
+    b_dim: u32,
+    inner: u32,
+    caller: MathCaller,
+) Error!void {
     const r = try concatAxis2Route(dev, a, b, out, inner);
     const facts: op_contract.Facts(ConcatAxis2Arg) = .init(.{
         .a = a.facts(),
@@ -3040,8 +3505,8 @@ pub fn concatAxis2(
     };
     const v = try op_contract.validate(&concat_axis2_contract, r, &facts, scalars);
     switch (v.route) {
-        .vec16 => try dispatchConcatAxis2Vec16(dev, cache, enc, a, b, out, v),
-        .scalar => try dispatchConcatAxis2Scalar(dev, cache, enc, a, b, out, v),
+        .vec16 => try dispatchConcatAxis2Vec16(dev, cache, enc, a, b, out, v, caller),
+        .scalar => try dispatchConcatAxis2Scalar(dev, cache, enc, a, b, out, v, caller),
     }
 }
 
@@ -3167,9 +3632,10 @@ fn dispatchConcatAxisPair(
     inputs: []const Tensor,
     out: Tensor,
     v: op_contract.Validated(ConcatAxisRoute, ConcatAxisDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.outer == 0 or v.dims.inner == 0 or v.dims.total_axis_dim == 0) return;
-    return concatAxis2(
+    return concatAxis2WithCaller(
         dev,
         cache,
         enc,
@@ -3180,6 +3646,7 @@ fn dispatchConcatAxisPair(
         v.dims.a_dim_if_pair,
         v.dims.b_dim_if_pair,
         v.dims.inner,
+        caller,
     );
 }
 
@@ -3191,6 +3658,7 @@ fn dispatchConcatAxisPlace(
     out: Tensor,
     axis: usize,
     v: op_contract.Validated(ConcatAxisRoute, ConcatAxisDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.outer == 0 or v.dims.inner == 0 or v.dims.total_axis_dim == 0) return;
     const out_al16 = out.mtlBuf() != null and op_contract.isByteOffsetAligned(out.facts(), 16) and
@@ -3216,7 +3684,7 @@ fn dispatchConcatAxisPlace(
                 .dst_off = dst_off,
                 .inner = inner_v,
             };
-            const pso_v = try getGroupOpsLayoutPso(dev, cache, "qs_concat_place_vec16");
+            const pso_v = try getGroupOpsLayoutPso(dev, cache, "qs_concat_place_vec16", caller);
             try enc.bindPipeline(ticket, pso_v);
             try enc.setTensorReadOnly(inp, 0);
             try enc.setTensor(out, 1);
@@ -3232,7 +3700,7 @@ fn dispatchConcatAxisPlace(
                 .dst_off = dst_off,
                 .inner = v.dims.inner,
             };
-            const pso = try getGroupOpsLayoutPso(dev, cache, scalar_fn);
+            const pso = try getGroupOpsLayoutPso(dev, cache, scalar_fn, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(inp, 0);
             try enc.setTensor(out, 1);
@@ -3256,6 +3724,18 @@ pub fn concatAxis(
     out: Tensor,
     axis: usize,
 ) Error!void {
+    return concatAxisWithCaller(dev, cache, enc, inputs, out, axis, .native);
+}
+
+fn concatAxisWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    inputs: []const Tensor,
+    out: Tensor,
+    axis: usize,
+    caller: MathCaller,
+) Error!void {
     const r = try concatAxisRoute(dev, inputs);
     const facts: op_contract.Facts(ConcatAxisArg) = .init(.{
         .out = out.facts(),
@@ -3266,8 +3746,8 @@ pub fn concatAxis(
     };
     const v = try op_contract.validate(&concat_axis_contract, r, &facts, scalars);
     switch (v.route) {
-        .pair => try dispatchConcatAxisPair(dev, cache, enc, inputs, out, v),
-        .place => try dispatchConcatAxisPlace(dev, cache, enc, inputs, out, axis, v),
+        .pair => try dispatchConcatAxisPair(dev, cache, enc, inputs, out, v, caller),
+        .place => try dispatchConcatAxisPlace(dev, cache, enc, inputs, out, axis, v, caller),
     }
 }
 
@@ -3355,8 +3835,8 @@ pub const elemwise_bf16_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_v8 = &.{"qs_elemwise_bf16_v8"},
-        .metal_scalar = &.{"qs_elemwise_bf16"},
+        .metal_v8 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_gate_mul_bf16_v8" },
+        .metal_scalar = &.{ "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16" },
     }),
     .dims = elemwiseBf16Dims,
 };
@@ -3388,10 +3868,13 @@ fn dispatchElemwiseBf16Metal(
     out: Tensor,
     op_code: u32,
     v: op_contract.Validated(ElemwiseBf16Route, ElemwiseBf16Dims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.count == 0) return;
     const params: QsElemParams = .{ .count = v.dims.count, .op = op_code, .val_f = 0, .val_u = 0 };
-    const pso = try getGroupOpsLayoutPso(dev, cache, elemwise_bf16_contract.kernels.get(v.route)[0]);
+    const ks = elemwise_bf16_contract.kernels.get(v.route);
+    const fn_name = if (op_code == 2) ks[1] else ks[0];
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name, caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -3406,6 +3889,8 @@ fn dispatchElemwiseBf16Metal(
     }
 }
 
+pub const ElemwiseBf16Op = enum(u32) { add = 0, mul = 1, silu_mul = 2 };
+
 pub fn elemwiseBf16(
     dev: Device,
     cache: *PipelineCache,
@@ -3413,7 +3898,20 @@ pub fn elemwiseBf16(
     a: Tensor,
     b: Tensor,
     out: Tensor,
-    op: enum(u32) { add = 0, mul = 1, silu_mul = 2 },
+    op: ElemwiseBf16Op,
+) Error!void {
+    return elemwiseBf16WithCaller(dev, cache, enc, a, b, out, op, .native);
+}
+
+fn elemwiseBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    op: ElemwiseBf16Op,
+    caller: MathCaller,
 ) Error!void {
     const r = try elemwiseBf16Route(dev, a, b, out);
     const facts: op_contract.Facts(ElemwiseBf16Arg) = .init(.{
@@ -3423,7 +3921,7 @@ pub fn elemwiseBf16(
     });
     const v = try op_contract.validate(&elemwise_bf16_contract, r, &facts, {});
     switch (v.route) {
-        .metal_v8, .metal_scalar => try dispatchElemwiseBf16Metal(dev, cache, enc, a, b, out, @intFromEnum(op), v),
+        .metal_v8, .metal_scalar => try dispatchElemwiseBf16Metal(dev, cache, enc, a, b, out, @intFromEnum(op), v, caller),
     }
 }
 
@@ -3551,8 +4049,8 @@ pub const elemwise_broadcast_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .fast_bf16 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_bf16" },
-        .bcast_bf16 = &.{"qs_elemwise_bcast_bf16"},
+        .fast_bf16 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16_v8", "qs_elemwise_gate_mul_bf16" },
+        .bcast_bf16 = &.{ "qs_elemwise_bcast_bf16", "qs_elemwise_bcast_gate_mul_bf16" },
         .bcast_f32 = &.{"qs_elemwise_bcast_f32"},
     }),
     .dims = elemwiseBroadcastDims,
@@ -3620,7 +4118,9 @@ fn dispatchElemwiseBroadcastMetal(
         .a_strides = v.dims.a_strides,
         .b_strides = v.dims.b_strides,
     };
-    const pso = try getGroupOpsLayoutPso(dev, cache, elemwise_broadcast_contract.kernels.get(v.route)[0]);
+    const ks = elemwise_broadcast_contract.kernels.get(v.route);
+    const fn_name = if (v.route == .bcast_bf16 and op == .silu_mul) ks[1] else ks[0];
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name, .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -3724,10 +4224,11 @@ fn dispatchFillBf16Metal(
     out: Tensor,
     value: f32,
     v: op_contract.Validated(FillBf16Route, FillDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.count == 0) return;
     const params: QsElemParams = .{ .count = v.dims.count, .op = 0, .val_f = value, .val_u = 0 };
-    const pso = try getGroupOpsCopyPso(dev, cache, fill_bf16_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsCopyPso(dev, cache, fill_bf16_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
@@ -3743,11 +4244,22 @@ pub fn fillBf16(
     out: Tensor,
     value: f32,
 ) Error!void {
+    return fillBf16WithCaller(dev, cache, enc, out, value, .native);
+}
+
+fn fillBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    out: Tensor,
+    value: f32,
+    caller: MathCaller,
+) Error!void {
     const r = try fillBf16Route(dev, out);
     const facts: op_contract.Facts(FillArg) = .init(.{ .out = out.facts() });
     const v = try op_contract.validate(&fill_bf16_contract, r, &facts, {});
     switch (v.route) {
-        .vec8, .scalar => try dispatchFillBf16Metal(dev, cache, enc, out, value, v),
+        .vec8, .scalar => try dispatchFillBf16Metal(dev, cache, enc, out, value, v, caller),
     }
 }
 
@@ -3805,10 +4317,11 @@ fn dispatchFillU32Metal(
     out: Tensor,
     value: u32,
     v: op_contract.Validated(Fill32Route, FillDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.count == 0) return;
     const params: QsElemParams = .{ .count = v.dims.count, .op = 0, .val_f = 0, .val_u = value };
-    const pso = try getGroupOpsCopyPso(dev, cache, fill_u32_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsCopyPso(dev, cache, fill_u32_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
@@ -3828,11 +4341,22 @@ pub fn fillU32(
     out: Tensor,
     value: u32,
 ) Error!void {
+    return fillU32WithCaller(dev, cache, enc, out, value, .native);
+}
+
+fn fillU32WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    out: Tensor,
+    value: u32,
+    caller: MathCaller,
+) Error!void {
     const r = try fill32Route(dev, out);
     const facts: op_contract.Facts(FillArg) = .init(.{ .out = out.facts() });
     const v = try op_contract.validate(&fill_u32_contract, r, &facts, {});
     switch (v.route) {
-        .vec16, .vec4, .scalar => try dispatchFillU32Metal(dev, cache, enc, out, value, v),
+        .vec16, .vec4, .scalar => try dispatchFillU32Metal(dev, cache, enc, out, value, v, caller),
     }
 }
 
@@ -3869,10 +4393,11 @@ fn dispatchFillF32Metal(
     out: Tensor,
     value: f32,
     v: op_contract.Validated(Fill32Route, FillDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.count == 0) return;
     const params: QsElemParams = .{ .count = v.dims.count, .op = 0, .val_f = value, .val_u = @bitCast(value) };
-    const pso = try getGroupOpsCopyPso(dev, cache, fill_f32_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsCopyPso(dev, cache, fill_f32_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
@@ -3892,11 +4417,22 @@ pub fn fillF32(
     out: Tensor,
     value: f32,
 ) Error!void {
+    return fillF32WithCaller(dev, cache, enc, out, value, .native);
+}
+
+fn fillF32WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    out: Tensor,
+    value: f32,
+    caller: MathCaller,
+) Error!void {
     const r = try fill32Route(dev, out);
     const facts: op_contract.Facts(FillArg) = .init(.{ .out = out.facts() });
     const v = try op_contract.validate(&fill_f32_contract, r, &facts, {});
     switch (v.route) {
-        .vec16, .vec4, .scalar => try dispatchFillF32Metal(dev, cache, enc, out, value, v),
+        .vec16, .vec4, .scalar => try dispatchFillF32Metal(dev, cache, enc, out, value, v, caller),
     }
 }
 
@@ -3988,11 +4524,12 @@ fn dispatchFillAny(
     out: Tensor,
     value: f32,
     v: op_contract.Validated(FillAnyRoute, FillAnyDims),
+    caller: MathCaller,
 ) Error!void {
     return switch (v.route) {
-        .bf16 => fillBf16(dev, cache, enc, out, value),
-        .f32 => fillF32(dev, cache, enc, out, value),
-        .i32, .u32 => fillU32(dev, cache, enc, out, v.dims.u32_bits),
+        .bf16 => fillBf16WithCaller(dev, cache, enc, out, value, caller),
+        .f32 => fillF32WithCaller(dev, cache, enc, out, value, caller),
+        .i32, .u32 => fillU32WithCaller(dev, cache, enc, out, v.dims.u32_bits, caller),
     };
 }
 
@@ -4003,11 +4540,22 @@ pub fn fillAny(
     out: Tensor,
     value: f32,
 ) Error!void {
+    return fillAnyWithCaller(dev, cache, enc, out, value, .native);
+}
+
+fn fillAnyWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    out: Tensor,
+    value: f32,
+    caller: MathCaller,
+) Error!void {
     const r = try fillAnyRoute(dev, out);
     const facts: op_contract.Facts(FillArg) = .init(.{ .out = out.facts() });
     const v = try op_contract.validate(&fill_any_contract, r, &facts, value);
     switch (v.route) {
-        .bf16, .f32, .i32, .u32 => try dispatchFillAny(dev, cache, enc, out, value, v),
+        .bf16, .f32, .i32, .u32 => try dispatchFillAny(dev, cache, enc, out, value, v, caller),
     }
 }
 
@@ -4115,10 +4663,11 @@ fn dispatchCastMetal(
     src: Tensor,
     dst: Tensor,
     v: op_contract.Validated(CastRoute, CastDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.count == 0) return;
     const params: QsElemParams = .{ .count = v.dims.count, .op = 0, .val_f = 0, .val_u = 0 };
-    const pso = try getGroupOpsCopyPso(dev, cache, cast_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsCopyPso(dev, cache, cast_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -4134,6 +4683,17 @@ pub fn cast(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
+    return castWithCaller(dev, cache, enc, src, dst, .native);
+}
+
+fn castWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    caller: MathCaller,
+) Error!void {
     const r = try castRoute(dev, src, dst);
     const facts: op_contract.Facts(CastArg) = .init(.{
         .src = src.facts(),
@@ -4141,7 +4701,7 @@ pub fn cast(
     });
     const v = try op_contract.validate(&cast_contract, r, &facts, {});
     switch (v.route) {
-        .bf16_to_f32, .f32_to_bf16, .u32_to_u32, .i32_to_f32, .f32_to_i32, .i32_to_bf16, .bf16_to_i32 => try dispatchCastMetal(dev, cache, enc, src, dst, v),
+        .bf16_to_f32, .f32_to_bf16, .u32_to_u32, .i32_to_f32, .f32_to_i32, .i32_to_bf16, .bf16_to_i32 => try dispatchCastMetal(dev, cache, enc, src, dst, v, caller),
     }
 }
 
@@ -4217,10 +4777,10 @@ pub const sigmoid_contract: op_contract.OpContract(
     .dims = sigmoidDims,
 };
 
-fn sigmoidRoute(dev: Device, src: Tensor) Error!SigmoidRoute {
+fn sigmoidRoute(dev: Device, src: Tensor, order: MathOrder) Error!SigmoidRoute {
     return switch (dev.vt.kind) {
         .metal => blk: {
-            const use_mlx = dev.isMlxMathOrder();
+            const use_mlx = order == .mlx;
             break :blk switch (src.dtype) {
                 .bfloat16 => if (use_mlx) .metal_mlx_bf16 else .metal_fast_bf16,
                 .float32 => if (use_mlx) .metal_mlx_f32 else .metal_fast_f32,
@@ -4238,10 +4798,11 @@ fn dispatchSigmoidMetal(
     src: Tensor,
     dst: Tensor,
     v: op_contract.Validated(SigmoidRoute, SigmoidDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.count == 0) return;
     const params: QsElemParams = .{ .count = v.dims.count, .op = 0, .val_f = 0, .val_u = 0 };
-    const pso = try getGroupOpsLayoutPso(dev, cache, sigmoid_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsLayoutPso(dev, cache, sigmoid_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -4256,15 +4817,28 @@ pub fn sigmoid(
     enc: *Encoder,
     src: Tensor,
     dst: Tensor,
+    order: MathOrder,
 ) Error!void {
-    const r = try sigmoidRoute(dev, src);
+    return sigmoidWithCaller(dev, cache, enc, src, dst, order, .native);
+}
+
+fn sigmoidWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try sigmoidRoute(dev, src, order);
     const facts: op_contract.Facts(SigmoidArg) = .init(.{
         .src = src.facts(),
         .dst = dst.facts(),
     });
     const v = try op_contract.validate(&sigmoid_contract, r, &facts, {});
     switch (v.route) {
-        .metal_fast_bf16, .metal_mlx_bf16, .metal_fast_f32, .metal_mlx_f32 => try dispatchSigmoidMetal(dev, cache, enc, src, dst, v),
+        .metal_fast_bf16, .metal_mlx_bf16, .metal_fast_f32, .metal_mlx_f32 => try dispatchSigmoidMetal(dev, cache, enc, src, dst, v, caller),
     }
 }
 
@@ -4350,7 +4924,7 @@ fn dispatchTileBf16Metal(
 ) Error!void {
     if (v.dims.total == 0) return;
     const params: QsTileParams = .{ .outer = v.dims.outer, .inner = v.dims.inner, .reps = v.dims.reps, ._pad = 0 };
-    const pso = try getGroupOpsCopyPso(dev, cache, tile_bf16_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsCopyPso(dev, cache, tile_bf16_contract.kernels.get(v.route)[0], .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -4739,6 +5313,7 @@ fn dispatchCopyStridedMetal(
     src: Tensor,
     dst: Tensor,
     v: op_contract.Validated(CopyStridedRoute, CopyStridedDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.total == 0) return;
     const ticket = v.ticket();
@@ -4749,7 +5324,7 @@ fn dispatchCopyStridedMetal(
                 .cols_v4 = v.dims.cols_vec,
                 .src_row_stride = v.dims.row_stride,
             };
-            const pso2d = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_vec16");
+            const pso2d = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_vec16", caller);
             try enc.bindPipeline(ticket, pso2d);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -4765,7 +5340,7 @@ fn dispatchCopyStridedMetal(
                 .shape = v.dims.shape_v16,
                 .strides = v.dims.byte_strides,
             };
-            const psond = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_nd_vec16");
+            const psond = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_nd_vec16", caller);
             try enc.bindPipeline(ticket, psond);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -4780,7 +5355,7 @@ fn dispatchCopyStridedMetal(
                 .cols_v4 = v.dims.cols_vec,
                 .src_row_stride = v.dims.row_stride,
             };
-            const pso2d = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_bf16x4");
+            const pso2d = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_bf16x4", caller);
             try enc.bindPipeline(ticket, pso2d);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -4796,7 +5371,7 @@ fn dispatchCopyStridedMetal(
                 .shape = v.dims.c_shape,
                 .strides = v.dims.c_strides,
             };
-            const psond = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_nd_bf16x4");
+            const psond = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_nd_bf16x4", caller);
             try enc.bindPipeline(ticket, psond);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -4813,7 +5388,7 @@ fn dispatchCopyStridedMetal(
                 .stride_b = v.dims.trans_sb,
                 .stride_c = v.dims.trans_sc,
             };
-            const pso_t = try getGroupOpsLayoutPso(dev, cache, "qs_transpose_tiled_u16");
+            const pso_t = try getGroupOpsLayoutPso(dev, cache, "qs_transpose_tiled_u16", caller);
             try enc.bindPipeline(ticket, pso_t);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -4833,7 +5408,7 @@ fn dispatchCopyStridedMetal(
                 .stride0 = v.dims.c_strides[0],
                 .stride1 = v.dims.c_strides[1],
             };
-            const pso2 = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_u16");
+            const pso2 = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_u16", caller);
             const tg_x: u32 = @min(cols, 256);
             const tg_y: u32 = @min(rows, @max(@as(u32, 1), 256 / tg_x));
             try enc.bindPipeline(ticket, pso2);
@@ -4854,7 +5429,7 @@ fn dispatchCopyStridedMetal(
                 .stride1 = v.dims.c_strides[1],
                 .stride2 = v.dims.c_strides[2],
             };
-            const pso3 = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_3d_u16");
+            const pso3 = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_3d_u16", caller);
             const tg_x: u32 = @min(d2, 256);
             const tg_y: u32 = @min(d1, @max(@as(u32, 1), 256 / tg_x));
             try enc.bindPipeline(ticket, pso3);
@@ -4876,7 +5451,7 @@ fn dispatchCopyStridedMetal(
                 .shape = v.dims.c_shape,
                 .strides = v.dims.c_strides,
             };
-            const pso = try getGroupOpsCopyPso(dev, cache, fn_name);
+            const pso = try getGroupOpsCopyPso(dev, cache, fn_name, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -4893,6 +5468,17 @@ pub fn copyStrided(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
+    return copyStridedWithCaller(dev, cache, enc, src, dst, .native);
+}
+
+fn copyStridedWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    caller: MathCaller,
+) Error!void {
     const r = try copyStridedRoute(dev, src);
     const facts: op_contract.Facts(CopyStridedArg) = .init(.{
         .src = src.facts(),
@@ -4900,7 +5486,7 @@ pub fn copyStrided(
     });
     const v = try op_contract.validate(&copy_strided_contract, r, &facts, {});
     switch (v.route) {
-        .vec16_2d, .vec16_nd, .bf16x4_2d, .bf16x4_nd, .transpose_tiled_u16, .gen_2d_u16, .gen_3d_u16, .generic_nd => try dispatchCopyStridedMetal(dev, cache, enc, src, dst, v),
+        .vec16_2d, .vec16_nd, .bf16x4_2d, .bf16x4_nd, .transpose_tiled_u16, .gen_2d_u16, .gen_3d_u16, .generic_nd => try dispatchCopyStridedMetal(dev, cache, enc, src, dst, v, caller),
     }
 }
 
@@ -5040,9 +5626,50 @@ fn dispatchDenseSdpaKernel(
     causal_offset: u32,
     dims: SdpaValidatedDims,
     ticket: anytype,
+    caller: MathCaller,
 ) Error!void {
     const d = dims.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
+
+    if (caller == .mlx_abi and canUseStockSdpaVectorUnmasked(d, dims, is_causal, causal_offset)) {
+        const fn_name_z = stockSdpaVector1PassNameBf16(d.D).?;
+        var fc: device.FnConstants = .{};
+        fc.putBool(20, false) catch unreachable; // has_mask
+        fc.putBool(21, false) catch unreachable; // query_transposed
+        // Stock MLX `scaled_dot_product_attention.cpp:2017`: `bool csl = do_causal_ && q.shape(2) > 1;`
+        // Single-token decode clears `do_causal` so the unrolled TK=4 loop drops per-key causal branches.
+        fc.putBool(22, is_causal and d.SQ > 1) catch unreachable; // do_causal
+        fc.putBool(23, false) catch unreachable; // bool_mask
+        fc.putBool(24, false) catch unreachable; // float_mask
+        fc.putBool(25, false) catch unreachable; // has_sinks
+        fc.putInt32(27, -1) catch unreachable; // window_size
+
+        const pso = try getStockSdpaVectorBf16Pso(dev, cache, fn_name_z, caller, &fc);
+        const tg_total = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
+        _ = tg_total;
+        const gqa_i32: i32 = @intCast(d.HQ / d.HKV);
+        const sk_i32: i32 = @intCast(d.SK);
+        const k_sh_u64: u64 = dims.k_sh;
+        const k_ss_u64: u64 = dims.k_ss;
+        const v_sh_u64: u64 = dims.v_sh;
+        const v_ss_u64: u64 = dims.v_ss;
+        const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
+
+        try enc.bindPipeline(ticket, pso);
+        try enc.setTensorReadOnly(q, 0);
+        try enc.setTensorReadOnly(k, 1);
+        try enc.setTensorReadOnly(v, 2);
+        try enc.setTensor(out, 3);
+        try enc.setValue(i32, &gqa_i32, 4);
+        try enc.setValue(i32, &sk_i32, 5);
+        try enc.setValue(u64, &k_sh_u64, 6);
+        try enc.setValue(u64, &k_ss_u64, 7);
+        try enc.setValue(u64, &v_sh_u64, 8);
+        try enc.setValue(u64, &v_ss_u64, 9);
+        try enc.setValue(f32, &scale, 10);
+        try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
+        return;
+    }
 
     const params: QsSdpaParams = .{
         .B = d.B,
@@ -5062,14 +5689,15 @@ fn dispatchDenseSdpaKernel(
         .v_sh = dims.v_sh,
         .v_ss = dims.v_ss,
     };
-    const pso = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_bf16");
+    const pso = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_bf16", caller);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x, 1, 1 });
 }
 
 fn dispatchDenseSdpaMetal(
@@ -5084,8 +5712,9 @@ fn dispatchDenseSdpaMetal(
     is_causal: bool,
     causal_offset: u32,
     val: op_contract.Validated(SdpaMetalOnlyRoute, SdpaValidatedDims),
+    caller: MathCaller,
 ) Error!void {
-    return dispatchDenseSdpaKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket());
+    return dispatchDenseSdpaKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket(), caller);
 }
 
 /// Deterministic dense GQA SDPA (`Q [B, HQ, SQ, D]`, `K/V [B, HKV, SK, D]`, `D <= 256`).
@@ -5101,6 +5730,22 @@ pub fn denseSdpaBf16(
     is_causal: bool,
     causal_offset: u32,
 ) Error!void {
+    return denseSdpaBf16WithCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, .native);
+}
+
+fn denseSdpaBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+    caller: MathCaller,
+) Error!void {
     const r = try sdpaMetalOnlyRoute(dev);
     const facts: op_contract.Facts(SdpaArg) = .init(.{
         .q = q.facts(),
@@ -5110,7 +5755,7 @@ pub fn denseSdpaBf16(
     });
     const val = try op_contract.validate(&dense_sdpa_bf16_contract, r, &facts, {});
     switch (val.route) {
-        .metal => try dispatchDenseSdpaMetal(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val),
+        .metal => try dispatchDenseSdpaMetal(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val, caller),
     }
 }
 
@@ -5256,10 +5901,10 @@ pub const dense_sdpa_mlx_2pass_bf16_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{
+        .metal = &(.{
             "qs_dense_sdpa_mlx_2pass_1_bf16",
             "qs_dense_sdpa_mlx_2pass_2_bf16",
-        },
+        } ++ STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS),
     }),
     .dims = denseSdpa2PassDims,
 };
@@ -5279,9 +5924,114 @@ fn dispatchDenseSdpa2PassMetal(
     is_causal: bool,
     causal_offset: u32,
     val: op_contract.Validated(SdpaMetalOnlyRoute, DenseSdpa2PassDims),
+    caller: MathCaller,
 ) Error!void {
     const d = val.dims.base.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
+
+    const ticket = val.ticket();
+    const gqa: u32 = d.HQ / d.HKV;
+    const blocks: u32 = val.dims.blocks;
+    const gqa_sq: u64 = @as(u64, gqa) * @as(u64, d.SQ);
+
+    if (caller == .mlx_abi and
+        canUseStockSdpaVectorUnmasked(d, val.dims.base, is_causal, causal_offset) and
+        (blocks % 32) == 0 and
+        blocks <= std.math.maxInt(i32) and
+        gqa_sq <= 32)
+    {
+        const sk_i32: i32 = @intCast(d.SK);
+        const blocks_i32: i32 = @intCast(blocks);
+        const k_sh_u64: u64 = val.dims.base.k_sh;
+        const k_ss_u64: u64 = val.dims.base.k_ss;
+        const v_sh_u64: u64 = val.dims.base.v_sh;
+        const v_ss_u64: u64 = val.dims.base.v_ss;
+        const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
+        const p2_name = stockSdpaVector2Pass2NameBf16(d.D).?;
+
+        // Stock MLX `sdpa_vector_2pass_1_gqa`: single-token unmasked/no-sinks/no-window decode
+        // with SK >= 8192 and (G == 8 && D in {64, 128}) || (G in {12, 16} && D == 128).
+        const use_gqa_p1 = (d.SQ == 1 and d.SK >= 8192 and stockSdpaVector2Pass1GqaNameBf16(gqa, d.D) != null);
+        if (use_gqa_p1) {
+            const gqa_name = stockSdpaVector2Pass1GqaNameBf16(gqa, d.D).?;
+            const pso1 = try getStockSdpaVectorBf16Pso(dev, cache, gqa_name, caller, &.none);
+            const pso2 = try getStockSdpaVectorBf16Pso(dev, cache, p2_name, caller, &.none);
+            _ = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+
+            try enc.bindPipeline(ticket, pso1);
+            try enc.setTensorReadOnly(q, 0);
+            try enc.setTensorReadOnly(k, 1);
+            try enc.setTensorReadOnly(v, 2);
+            try enc.setTensor(partial_o, 3);
+            try enc.setTensor(partial_l, 4); // sums
+            try enc.setTensor(partial_m, 5); // maxs
+            try enc.setValue(i32, &sk_i32, 7);
+            try enc.setValue(u64, &k_sh_u64, 8);
+            try enc.setValue(u64, &k_ss_u64, 9);
+            try enc.setValue(u64, &v_sh_u64, 10);
+            try enc.setValue(u64, &v_ss_u64, 11);
+            try enc.setValue(f32, &scale, 12);
+            try enc.launchThreadgroups(ticket, .{ d.HKV, d.B, blocks }, .{ 32, gqa, 1 });
+            if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+            try enc.bindPipeline(ticket, pso2);
+            try enc.setTensorReadOnly(partial_o, 0);
+            try enc.setTensorReadOnly(partial_l, 1); // sums
+            try enc.setTensorReadOnly(partial_m, 2); // maxs
+            try enc.setTensor(out, 3);
+            try enc.setValue(i32, &blocks_i32, 4);
+            try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
+            return;
+        }
+
+        var fc: device.FnConstants = .{};
+        fc.putBool(20, false) catch unreachable; // has_mask
+        fc.putBool(21, false) catch unreachable; // query_transposed
+        // Stock MLX `scaled_dot_product_attention.cpp:2017`: `bool csl = do_causal_ && q.shape(2) > 1;`
+        // Single-token decode clears `do_causal` so the unrolled TK=4 loop drops per-key causal branches.
+        fc.putBool(22, is_causal and d.SQ > 1) catch unreachable; // do_causal
+        fc.putBool(23, false) catch unreachable; // bool_mask
+        fc.putBool(24, false) catch unreachable; // float_mask
+        fc.putBool(25, false) catch unreachable; // has_sinks
+        fc.putInt32(26, blocks_i32) catch unreachable; // blocks
+        fc.putInt32(27, -1) catch unreachable; // window_size
+
+        const req_threads: u32 = @intCast(32 * gqa_sq);
+        const p1_name = stockSdpaVector2Pass1NameBf16(d.D).?;
+        var pso1 = try getStockSdpaVectorBf16Pso(dev, cache, p1_name, caller, &fc);
+        if (d.D == 256 and req_threads > pso1.max_tg_threads) {
+            pso1 = try getStockSdpaVectorBf16Pso(dev, cache, "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1", caller, &fc);
+        }
+        if (req_threads <= pso1.max_tg_threads) {
+            const pso2 = try getStockSdpaVectorBf16Pso(dev, cache, p2_name, caller, &.none);
+            _ = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+
+            try enc.bindPipeline(ticket, pso1);
+            try enc.setTensorReadOnly(q, 0);
+            try enc.setTensorReadOnly(k, 1);
+            try enc.setTensorReadOnly(v, 2);
+            try enc.setTensor(partial_o, 3);
+            try enc.setTensor(partial_l, 4); // sums
+            try enc.setTensor(partial_m, 5); // maxs
+            try enc.setValue(i32, &sk_i32, 7);
+            try enc.setValue(u64, &k_sh_u64, 8);
+            try enc.setValue(u64, &k_ss_u64, 9);
+            try enc.setValue(u64, &v_sh_u64, 10);
+            try enc.setValue(u64, &v_ss_u64, 11);
+            try enc.setValue(f32, &scale, 12);
+            try enc.launchThreadgroups(ticket, .{ d.HKV, d.B, blocks }, .{ 32, gqa, d.SQ });
+            if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+            try enc.bindPipeline(ticket, pso2);
+            try enc.setTensorReadOnly(partial_o, 0);
+            try enc.setTensorReadOnly(partial_l, 1); // sums
+            try enc.setTensorReadOnly(partial_m, 2); // maxs
+            try enc.setTensor(out, 3);
+            try enc.setValue(i32, &blocks_i32, 4);
+            try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
+            return;
+        }
+    }
 
     const params: QsSdpaParams = .{
         .B = d.B,
@@ -5302,8 +6052,7 @@ fn dispatchDenseSdpa2PassMetal(
         .v_ss = val.dims.base.v_ss,
     };
 
-    const ticket = val.ticket();
-    const pso1 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_2pass_1_bf16");
+    const pso1 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_2pass_1_bf16", caller);
     try enc.bindPipeline(ticket, pso1);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -5315,14 +6064,15 @@ fn dispatchDenseSdpa2PassMetal(
     try enc.launchThreadgroups(ticket, .{ val.dims.grid_x, val.dims.grid_y, val.dims.blocks }, .{ 32, val.dims.tg_y, val.dims.tg_z });
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
-    const pso2 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_2pass_2_bf16");
+    const pso2 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_2pass_2_bf16", caller);
     try enc.bindPipeline(ticket, pso2);
     try enc.setTensorReadOnly(partial_o, 0);
     try enc.setTensorReadOnly(partial_m, 1);
     try enc.setTensorReadOnly(partial_l, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 1024, 1, 1 });
+    const tg_x2 = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x2, 1, 1 });
 }
 
 /// Exact MathOrder.mlx 2-pass GQA SDPA (`qs_dense_sdpa_mlx_2pass_1_bf16` + `qs_dense_sdpa_mlx_2pass_2_bf16`),
@@ -5343,6 +6093,26 @@ pub fn denseSdpaMlx2PassBf16(
     causal_offset: u32,
     blocks: u32,
 ) Error!void {
+    return denseSdpaMlx2PassBf16WithCaller(dev, cache, enc, q, k, v, partial_o, partial_m, partial_l, out, scale, is_causal, causal_offset, blocks, .native);
+}
+
+fn denseSdpaMlx2PassBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    partial_o: Tensor, // bfloat16 [B * HQ, SQ, blocks, D]
+    partial_m: Tensor, // float32  [B * HQ, SQ, blocks]
+    partial_l: Tensor, // float32  [B * HQ, SQ, blocks]
+    out: Tensor, // bfloat16 [B, HQ, SQ, D]
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+    blocks: u32,
+    caller: MathCaller,
+) Error!void {
     const r = try sdpaMetalOnlyRoute(dev);
     const facts: op_contract.Facts(DenseSdpa2PassArg) = .init(.{
         .q = q.facts(),
@@ -5355,248 +6125,7 @@ pub fn denseSdpaMlx2PassBf16(
     });
     const val = try op_contract.validate(&dense_sdpa_mlx_2pass_bf16_contract, r, &facts, blocks);
     switch (val.route) {
-        .metal => try dispatchDenseSdpa2PassMetal(dev, cache, enc, q, k, v, partial_o, partial_m, partial_l, out, scale, is_causal, causal_offset, val),
-    }
-}
-
-pub const DenseSdpaSplitKArg = enum(u8) {
-    q = 0,
-    k = 1,
-    v = 2,
-    partial_m = 3,
-    partial_l = 4,
-    partial_o = 5,
-    out = 6,
-};
-
-pub const DenseSdpaSplitKDims = struct {
-    base: SdpaValidatedDims,
-    n_splits: u32,
-    bh: u32,
-};
-
-fn denseSdpaSplitKDims(
-    facts: *const op_contract.Facts(DenseSdpaSplitKArg),
-    n_splits: u32,
-) op_contract.Error!op_contract.Need(DenseSdpaSplitKArg, DenseSdpaSplitKDims) {
-    if (n_splits == 0) return error.InvalidShape;
-    const qf = facts.get(.q) orelse return error.InvalidShape;
-    const kf = facts.get(.k) orelse return error.InvalidShape;
-    const vf = facts.get(.v) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
-    const base = try sdpaCoreDims(qf, kf, vf, of);
-    const d = base.sdpa;
-
-    if (d.D == 256 and (((kf.strides[0] | kf.strides[1] | kf.strides[2] | vf.strides[0] | vf.strides[1] | vf.strides[2]) & 3) != 0)) {
-        return error.InvalidShape;
-    }
-
-    const bh = std.math.mul(u32, d.B, d.HQ) catch return error.InvalidShape;
-    const bh_sq = try op_contract.checkedMulU64(bh, d.SQ);
-    const ml_need = try op_contract.checkedMulU64(bh_sq, n_splits);
-    const po_need = try op_contract.checkedMulU64(ml_need, d.D);
-
-    return .{
-        .dims = .{
-            .base = base,
-            .n_splits = n_splits,
-            .bh = bh,
-        },
-        .elems = .init(.{
-            .q = d.q_elems,
-            .k = d.k_elems,
-            .v = d.k_elems,
-            .partial_m = ml_need,
-            .partial_l = ml_need,
-            .partial_o = po_need,
-            .out = d.q_elems,
-        }),
-    };
-}
-
-pub const dense_sdpa_splitk_bf16_contract: op_contract.OpContract(
-    DenseSdpaSplitKArg,
-    SdpaMetalOnlyRoute,
-    u32,
-    DenseSdpaSplitKDims,
-) = .{
-    .args = .init(.{
-        .q = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .k = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(DenseSdpaSplitKArg.q),
-            .layout = .init(.{ .metal = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .v = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(DenseSdpaSplitKArg.q),
-            .layout = .init(.{ .metal = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .partial_m = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .partial_l = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .partial_o = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(DenseSdpaSplitKArg.q),
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .metal = &.{
-            "qs_dense_sdpa_splitk_bf16",
-            "qs_dense_sdpa_merge_bf16",
-        },
-    }),
-    .dims = denseSdpaSplitKDims,
-};
-
-fn dispatchDenseSdpaSplitKMetal(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    partial_m: Tensor,
-    partial_l: Tensor,
-    partial_o: Tensor,
-    out: Tensor,
-    scale: f32,
-    is_causal: bool,
-    causal_offset: u32,
-    val: op_contract.Validated(SdpaMetalOnlyRoute, DenseSdpaSplitKDims),
-) Error!void {
-    const d = val.dims.base.sdpa;
-    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-
-    const params: QsSdpaParams = .{
-        .B = d.B,
-        .HQ = d.HQ,
-        .HKV = d.HKV,
-        .SQ = d.SQ,
-        .SK = d.SK,
-        .D = d.D,
-        .causal_offset = causal_offset,
-        .is_causal = if (is_causal) 1 else 0,
-        .scale = scale,
-        .n_splits = val.dims.n_splits,
-        .k_sb = val.dims.base.k_sb,
-        .k_sh = val.dims.base.k_sh,
-        .k_ss = val.dims.base.k_ss,
-        .v_sb = val.dims.base.v_sb,
-        .v_sh = val.dims.base.v_sh,
-        .v_ss = val.dims.base.v_ss,
-    };
-
-    const ticket = val.ticket();
-    const pso1 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_splitk_bf16");
-    try enc.bindPipeline(ticket, pso1);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(partial_m, 3);
-    try enc.setTensor(partial_l, 4);
-    try enc.setTensor(partial_o, 5);
-    try enc.setValue(QsSdpaParams, &params, 6);
-    try enc.launchThreadgroups(ticket, .{ val.dims.n_splits, d.SQ, val.dims.bh }, .{ 32, 1, 1 });
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-    const pso2 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_merge_bf16");
-    try enc.bindPipeline(ticket, pso2);
-    try enc.setTensorReadOnly(partial_m, 0);
-    try enc.setTensorReadOnly(partial_l, 1);
-    try enc.setTensorReadOnly(partial_o, 2);
-    try enc.setTensor(out, 3);
-    try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ 32, 1, 1 });
-}
-
-/// 2-stage deterministic Split-K GQA Flash SDPA (`qs_dense_sdpa_splitk_bf16` + `qs_dense_sdpa_merge_bf16`).
-/// Parallelizes across `n_splits` chunks of `SK` to saturate all 80 M5 Ultra GPU cores even at B=1, SQ=1.
-/// Supports strided K/V directly (as long as `stride[3] == 1`) with zero contiguous copy.
-pub fn denseSdpaSplitKBf16(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    partial_m: Tensor,
-    partial_l: Tensor,
-    partial_o: Tensor,
-    out: Tensor,
-    scale: f32,
-    is_causal: bool,
-    causal_offset: u32,
-    n_splits: u32,
-) Error!void {
-    if (n_splits <= 1) {
-        return denseSdpaBf16(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
-    }
-    const r = try sdpaMetalOnlyRoute(dev);
-    const facts: op_contract.Facts(DenseSdpaSplitKArg) = .init(.{
-        .q = q.facts(),
-        .k = k.facts(),
-        .v = v.facts(),
-        .partial_m = partial_m.facts(),
-        .partial_l = partial_l.facts(),
-        .partial_o = partial_o.facts(),
-        .out = out.facts(),
-    });
-    const val = try op_contract.validate(&dense_sdpa_splitk_bf16_contract, r, &facts, n_splits);
-    switch (val.route) {
-        .metal => try dispatchDenseSdpaSplitKMetal(dev, cache, enc, q, k, v, partial_m, partial_l, partial_o, out, scale, is_causal, causal_offset, val),
+        .metal => try dispatchDenseSdpa2PassMetal(dev, cache, enc, q, k, v, partial_o, partial_m, partial_l, out, scale, is_causal, causal_offset, val, caller),
     }
 }
 
@@ -5716,6 +6245,7 @@ fn dispatchFlashSdpaPortableKernel(
     causal_offset: u32,
     dims: SdpaValidatedDims,
     ticket: anytype,
+    caller: MathCaller,
 ) Error!void {
     const d = dims.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
@@ -5739,7 +6269,7 @@ fn dispatchFlashSdpaPortableKernel(
         .v_ss = dims.v_ss,
     };
 
-    const pso = try getGroupOpsSdpaPso(dev, cache, "qs_flash_sdpa_prefill_portable_bf16");
+    const pso = try getGroupOpsSdpaPso(dev, cache, "qs_flash_sdpa_prefill_portable_bf16", caller);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -5761,10 +6291,11 @@ fn dispatchFlashSdpaPrefillNax(
     is_causal: bool,
     causal_offset: u32,
     val: op_contract.Validated(FlashSdpaPrefillRoute, SdpaValidatedDims),
+    order: MathOrder,
 ) Error!void {
     const d = val.dims.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-    return mlx_nax_sdpa.fullSdpaMlxNaxWithOffset(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
+    return mlx_nax_sdpa.fullSdpaMlxNaxWithOffset(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order);
 }
 
 fn dispatchFlashSdpaPrefillPortable(
@@ -5780,7 +6311,7 @@ fn dispatchFlashSdpaPrefillPortable(
     causal_offset: u32,
     val: op_contract.Validated(FlashSdpaPrefillRoute, SdpaValidatedDims),
 ) Error!void {
-    return dispatchFlashSdpaPortableKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket());
+    return dispatchFlashSdpaPortableKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket(), .native);
 }
 
 /// Hardware-accelerated NAX Flash SDPA Prefill (routed through single-owner
@@ -5798,6 +6329,7 @@ pub fn flashSdpaPrefillBf16(
     scale: f32,
     is_causal: bool,
     causal_offset: u32,
+    order: MathOrder,
 ) Error!void {
     const r = try flashSdpaPrefillRoute(dev, q);
     const facts: op_contract.Facts(SdpaArg) = .init(.{
@@ -5808,7 +6340,7 @@ pub fn flashSdpaPrefillBf16(
     });
     const val = try op_contract.validate(&flash_sdpa_prefill_bf16_contract, r, &facts, .{ .route = r, .causal_offset = causal_offset });
     switch (val.route) {
-        .metal_nax => try dispatchFlashSdpaPrefillNax(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val),
+        .metal_nax => try dispatchFlashSdpaPrefillNax(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val, order),
         .metal_portable => try dispatchFlashSdpaPrefillPortable(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val),
     }
 }
@@ -5824,9 +6356,9 @@ pub const SdpaScalars = struct {
     causal_offset: u32,
 };
 
-fn sdpaRoute(dev: Device, q: Tensor) Error!SdpaRoute {
+fn sdpaRoute(dev: Device, q: Tensor, order: MathOrder) Error!SdpaRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
-    if (q.ndim == 4 and q.shape[2] >= 16 and !dev.isMlxMathOrder()) {
+    if (q.ndim == 4 and q.shape[2] >= 16 and order != .mlx) {
         if (q.shape[3] > 0) {
             const d: u32 = @intCast(q.shape[3]);
             if (dev.info.supportsNax() and mlx_nax_sdpa.supportsFullNax(d)) {
@@ -5910,7 +6442,7 @@ pub const sdpa_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_decode = &.{"qs_dense_sdpa_mlx_bf16"},
+        .metal_decode = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
         .metal_prefill_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
             "qs_mlx_attn_nax_bf16_d128",
@@ -5933,8 +6465,9 @@ fn dispatchSdpaDecode(
     is_causal: bool,
     causal_offset: u32,
     val: op_contract.Validated(SdpaRoute, SdpaValidatedDims),
+    caller: MathCaller,
 ) Error!void {
-    return dispatchDenseSdpaKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket());
+    return dispatchDenseSdpaKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket(), caller);
 }
 
 fn dispatchSdpaPrefillNax(
@@ -5949,10 +6482,12 @@ fn dispatchSdpaPrefillNax(
     is_causal: bool,
     causal_offset: u32,
     val: op_contract.Validated(SdpaRoute, SdpaValidatedDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const d = val.dims.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-    return mlx_nax_sdpa.fullSdpaMlxNaxWithOffset(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
+    return mlx_nax_sdpa.fullSdpaMlxNaxWithOffsetCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order, caller);
 }
 
 fn dispatchSdpaPrefillPortable(
@@ -5967,8 +6502,9 @@ fn dispatchSdpaPrefillPortable(
     is_causal: bool,
     causal_offset: u32,
     val: op_contract.Validated(SdpaRoute, SdpaValidatedDims),
+    caller: MathCaller,
 ) Error!void {
-    return dispatchFlashSdpaPortableKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket());
+    return dispatchFlashSdpaPortableKernel(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val.dims, val.ticket(), caller);
 }
 
 /// Unified deterministic GQA SDPA dispatcher:
@@ -5985,8 +6521,26 @@ pub fn sdpa(
     scale: f32,
     is_causal: bool,
     causal_offset: u32,
+    order: MathOrder,
 ) Error!void {
-    const r = try sdpaRoute(dev, q);
+    return sdpaWithCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order, .native);
+}
+
+fn sdpaWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try sdpaRoute(dev, q, order);
     const facts: op_contract.Facts(SdpaArg) = .init(.{
         .q = q.facts(),
         .k = k.facts(),
@@ -5995,9 +6549,739 @@ pub fn sdpa(
     });
     const val = try op_contract.validate(&sdpa_contract, r, &facts, .{ .route = r, .causal_offset = causal_offset });
     switch (val.route) {
-        .metal_decode => try dispatchSdpaDecode(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val),
-        .metal_prefill_nax => try dispatchSdpaPrefillNax(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val),
-        .metal_prefill_portable => try dispatchSdpaPrefillPortable(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val),
+        .metal_decode => try dispatchSdpaDecode(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val, caller),
+        .metal_prefill_nax => try dispatchSdpaPrefillNax(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val, order, caller),
+        .metal_prefill_portable => try dispatchSdpaPrefillPortable(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, val, caller),
+    }
+}
+
+/// The single choice `mlx_fast_scaled_dot_product_attention` (bf16, non-windowed, no sinks)
+/// and code standing in for it make (#562, #1302, #1358).
+pub const SdpaMlxBf16Kernel = union(enum) {
+    unfused,
+    split_nax: mlx_nax_sdpa.SplitNaxBlocks,
+    two_pass: u32,
+    vector,
+    full_nax,
+    full_nax_stock,
+    generic,
+};
+
+/// Pure Stock MLX v0.33.0 SDPA shape/dtype input for the 1-to-1 decision functions
+/// (`mlx/backend/metal/scaled_dot_product_attention.cpp`).
+pub const StockSdpaShape = struct {
+    B: u32,
+    H: u32,
+    kvH: u32,
+    qL: u32,
+    kL: u32,
+    D: u32,
+    V_D: u32,
+    dtype: types.DType,
+};
+
+/// Pure Stock MLX v0.33.0 kernel choice (independent of which kernels Quicksilver has vendored).
+pub const StockSdpaChoice = enum(u8) {
+    unfused = 0,
+    split_nax = 1,
+    split_metal = 2,
+    vector_2pass = 3,
+    vector = 4,
+    full_nax = 5,
+    full_steel = 6,
+    full_blocked_d512 = 7,
+    full_nax_pad96 = 8,
+
+    pub fn unavailableMessage(self: StockSdpaChoice) []const u8 {
+        return switch (self) {
+            .unfused => "MLX chose unfused, not available",
+            .split_nax => "MLX chose split_nax, not available",
+            .split_metal => "MLX chose split_metal, not available",
+            .vector_2pass => "MLX chose vector_2pass, not available",
+            .vector => "MLX chose vector, not available",
+            .full_nax => "MLX chose full_nax, not available",
+            .full_steel => "MLX chose full_steel, not available",
+            .full_blocked_d512 => "MLX chose full_blocked_d512, not available",
+            .full_nax_pad96 => "MLX chose full_nax_pad96, not available",
+        };
+    }
+};
+
+/// 1-to-1 port of Stock MLX v0.33.0 `use_blocked_d512`
+/// (`mlx/backend/metal/scaled_dot_product_attention.cpp:21-36`).
+pub fn use_blocked_d512(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    has_arr_mask: bool,
+    do_causal: bool,
+    has_sinks: bool,
+    window_size: i32,
+    output_logsumexp: bool,
+) bool {
+    return info.backend == .metal and !info.supportsNax() and
+        window_size <= 0 and (shape.dtype == .float16 or shape.dtype == .bfloat16) and
+        shape.D == 512 and shape.V_D == 512 and shape.qL >= 1024 and
+        shape.qL <= shape.kL and do_causal and !has_arr_mask and !has_sinks and
+        !output_logsumexp;
+}
+
+/// 1-to-1 port of Stock MLX v0.33.0 `use_nax_split`
+/// (`mlx/backend/metal/scaled_dot_product_attention.cpp:38-41`).
+pub fn use_nax_split(info: device.DeviceInfo, D: u32, dtype: types.DType, enable_tf32: bool) bool {
+    return info.supportsNax() and (D % 32 == 0) and (enable_tf32 or dtype != .float32);
+}
+
+/// 1-to-1 port of Stock MLX v0.33.0 `use_split`
+/// (`mlx/backend/metal/scaled_dot_product_attention.cpp:45-68`, verified against
+/// pinned `mlx-metal==0.33.0` binary `0xe3cb34..0xe3cd10` including the
+/// `max_vector_rows = (arch_gen < 15) ? 8 : 32` branch).
+/// Has zero knowledge of which split kernels Quicksilver has vendored.
+pub fn use_split(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    has_arr_mask: bool,
+    has_sinks: bool,
+    window_size: i32,
+    output_logsumexp: bool,
+    enable_tf32: bool,
+) bool {
+    if (info.backend != .metal) return false;
+    if (shape.kvH == 0 or (shape.H % shape.kvH) != 0) return false;
+    const D = shape.D;
+    const supported_head_dim = shape.V_D == D and
+        (D == 64 or D == 72 or D == 80 or D == 96 or D == 128 or D == 192 or D == 256);
+    const max_vector_rows: u64 = if (info.gpuArchGen() < 15) 8 else 32;
+    const rows: u64 = @as(u64, shape.qL) * @as(u64, shape.H / shape.kvH);
+    return supported_head_dim and shape.qL <= 8 and rows > max_vector_rows and rows <= 128 and
+        (use_nax_split(info, D, shape.dtype, enable_tf32) or shape.kvH > 1) and
+        shape.kL >= 128 and !has_arr_mask and !has_sinks and window_size <= 0 and !output_logsumexp;
+}
+
+/// 1-to-1 port of Stock MLX v0.33.0 `has_fused_kernel`
+/// (`mlx/backend/metal/scaled_dot_product_attention.cpp:1173-1305`).
+/// Has zero knowledge of which kernels Quicksilver has vendored.
+pub fn has_fused_kernel(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    has_mask: bool,
+    has_arr_mask: bool,
+    do_causal: bool,
+    has_sinks: bool,
+    window_size: i32,
+    output_logsumexp: bool,
+    enable_tf32: bool,
+) bool {
+    if (info.backend != .metal) return false;
+    if (shape.kvH == 0 or (shape.H % shape.kvH) != 0) return false;
+
+    if (window_size > 0 and shape.qL > 8 and shape.qL > shape.kL) return false;
+    if (output_logsumexp and window_size > 0) return false;
+    if (output_logsumexp and has_arr_mask) return false;
+
+    const value_head_dim = shape.V_D;
+    const query_head_dim = shape.D;
+    const query_sequence_length = shape.qL;
+    const key_sequence_length = shape.kL;
+    const gqa_factor: u64 = @as(u64, shape.H / shape.kvH);
+
+    if (query_sequence_length > 8) {
+        const supports_d512 = info.supportsNax() and (enable_tf32 or shape.dtype != .float32);
+        const asymmetric = query_head_dim == 96 and value_head_dim == 64;
+        const supported_head_dim = asymmetric or
+            (query_head_dim == value_head_dim and
+                (query_head_dim == 64 or query_head_dim == 72 or
+                    query_head_dim == 80 or query_head_dim == 96 or
+                    query_head_dim == 128 or query_head_dim == 192 or
+                    query_head_dim == 256 or (query_head_dim == 512 and supports_d512)));
+        if (!supported_head_dim) return false;
+        if (has_mask and !has_arr_mask and !(query_sequence_length <= key_sequence_length and do_causal)) {
+            return false;
+        }
+    } else {
+        const supported_head_dim =
+            (query_head_dim == value_head_dim and
+                (query_head_dim == 64 or query_head_dim == 96 or
+                    query_head_dim == 128 or query_head_dim == 192 or
+                    query_head_dim == 256 or query_head_dim == 512)) or
+            (query_head_dim == 192 and value_head_dim == 128) or
+            (query_head_dim == 96 and value_head_dim == 64);
+        if (!supported_head_dim) return false;
+        if (query_sequence_length > key_sequence_length) return false;
+        const has_split_kernel = use_split(
+            info,
+            shape,
+            has_arr_mask,
+            has_sinks,
+            window_size,
+            output_logsumexp,
+            enable_tf32,
+        );
+        if (!has_split_kernel and @as(u64, query_sequence_length) * gqa_factor > 32) {
+            return false;
+        }
+        if (query_head_dim == 512) {
+            const min_key_sequence_length: u32 = 1024;
+            if (query_sequence_length != 1) return false;
+            if (gqa_factor != 8) return false;
+            if (has_arr_mask) return false;
+            if (key_sequence_length < min_key_sequence_length) return false;
+        }
+    }
+    return true;
+}
+
+/// 1-to-1 port of Stock MLX v0.33.0 `ScaledDotProductAttention::use_fallback`
+/// (`mlx/backend/metal/scaled_dot_product_attention.cpp:1674-1776`).
+/// Has zero knowledge of which kernels Quicksilver has vendored.
+pub fn use_fallback(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    has_mask: bool,
+    has_arr_mask: bool,
+    do_causal: bool,
+    has_sinks: bool,
+    window_size: i32,
+    is_training: bool,
+    output_logsumexp: bool,
+    force_fused: bool,
+    enable_tf32: bool,
+) bool {
+    _ = is_training;
+    const has_fused = has_fused_kernel(
+        info,
+        shape,
+        has_mask,
+        has_arr_mask,
+        do_causal,
+        has_sinks,
+        window_size,
+        output_logsumexp,
+        enable_tf32,
+    );
+    if (force_fused) {
+        return false;
+    }
+    if (use_blocked_d512(info, shape, has_arr_mask, do_causal, has_sinks, window_size, output_logsumexp)) {
+        return false;
+    }
+    if (!has_fused) {
+        return true;
+    }
+    if (output_logsumexp) {
+        return false;
+    }
+
+    const nax = info.supportsNax();
+    const query_sequence_length = shape.qL;
+    const query_head_dim = shape.D;
+    const value_head_dim = shape.V_D;
+    const bh: u64 = @as(u64, shape.B) * @as(u64, shape.H);
+
+    // Use headdim-split kernel when NAX is enabled and there are enough query blocks.
+    if (nax and (enable_tf32 or shape.dtype != .float32) and
+        (query_head_dim == 256 or query_head_dim == 512) and
+        (do_causal or has_arr_mask))
+    {
+        if (query_head_dim == 256 and query_sequence_length >= 1024) {
+            return false;
+        }
+        if (query_head_dim == 256 and
+            (shape.dtype == .float16 or shape.dtype == .bfloat16) and
+            query_sequence_length >= 512 and bh >= 8)
+        {
+            return false;
+        }
+        const query_blocks: u64 = bh * @as(u64, ceilDiv(query_sequence_length, 32));
+        if (query_head_dim == 512 and query_sequence_length >= 1024 and query_blocks >= 1024) {
+            return false;
+        }
+    }
+
+    if (!nax and (shape.dtype == .float16 or shape.dtype == .bfloat16) and do_causal and
+        query_head_dim == 256 and query_sequence_length >= 2048 and
+        query_sequence_length == shape.kL)
+    {
+        return false;
+    }
+
+    // Full attention:
+    if (query_sequence_length > 8) {
+        return query_head_dim == 192 or query_head_dim == 256 or query_head_dim == 512;
+    }
+    // Split attention:
+    const rows: u64 = @as(u64, query_sequence_length) * @as(u64, shape.H / shape.kvH);
+    if (rows > 32 and rows <= 128) {
+        return false;
+    }
+    // Vector attention:
+    return query_head_dim == value_head_dim and query_head_dim == 192;
+}
+
+/// Pure Stock MLX v0.33.0 kernel choice (`scaled_dot_product_attention.cpp:1674-1975`).
+/// Never inspects Quicksilver's vendored kernel set.
+pub fn stockSdpaChoice(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    has_mask: bool,
+    has_arr_mask: bool,
+    do_causal: bool,
+    has_sinks: bool,
+    window_size: i32,
+    output_logsumexp: bool,
+    force_fused: bool,
+    enable_tf32: bool,
+) StockSdpaChoice {
+    const bh: u64 = @as(u64, shape.B) * @as(u64, shape.H);
+    const sq_sk: u64 = @as(u64, shape.qL) * @as(u64, shape.kL);
+    const scores_elems_fits = blk: {
+        const total = std.math.mul(u64, bh, sq_sk) catch break :blk false;
+        break :blk total <= std.math.maxInt(u32);
+    };
+    if (!force_fused and scores_elems_fits and use_fallback(
+        info,
+        shape,
+        has_mask,
+        has_arr_mask,
+        do_causal,
+        has_sinks,
+        window_size,
+        false,
+        output_logsumexp,
+        false,
+        enable_tf32,
+    )) {
+        return .unfused;
+    }
+    if (use_split(info, shape, has_arr_mask, has_sinks, window_size, output_logsumexp, enable_tf32)) {
+        return if (use_nax_split(info, shape.D, shape.dtype, enable_tf32)) .split_nax else .split_metal;
+    }
+    if (shape.qL <= 8) {
+        const devc = mlx_nax_sdpa.stockArchChar(info);
+        if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, shape.H, shape.kvH, shape.qL, shape.kL, window_size, do_causal)) {
+            return .vector_2pass;
+        }
+        return .vector;
+    }
+    if (use_blocked_d512(info, shape, has_arr_mask, do_causal, has_sinks, window_size, output_logsumexp)) {
+        return .full_blocked_d512;
+    }
+    if (info.supportsNax() and
+        (shape.D == 64 or shape.D == 96 or shape.D == 128 or shape.D == 256 or shape.D == 512) and
+        (enable_tf32 or shape.dtype != .float32))
+    {
+        return .full_nax;
+    }
+    // Stock MLX `sdpa_full_self_attention_metal` D=72/80 NAX pad-to-96 branch
+    // (`scaled_dot_product_attention.cpp:474-477`, default `MLX_SDPA_PAD_HEAD_DIM`).
+    const pad_default = shape.qL >= 512 and shape.kL >= 512 and !do_causal and !has_arr_mask and !has_sinks;
+    if ((shape.D == 72 or shape.D == 80) and !output_logsumexp and info.supportsNax() and
+        (shape.dtype == .float16 or shape.dtype == .bfloat16) and pad_default)
+    {
+        return .full_nax_pad96;
+    }
+    return .full_steel;
+}
+
+/// Outcome of mapping Stock MLX v0.33.0's pure `StockSdpaChoice` to Quicksilver's
+/// currently vendored/available BF16 SDPA kernels. When MLX chose a kernel that is not
+/// yet vendored, `.unavailable` preserves `mlx_choice` verbatim (never rewriting it to
+/// `.unfused`) and supplies the caller's fallback route (`fallback`).
+pub const SdpaMlxBf16MapResult = union(enum) {
+    available: SdpaMlxBf16Kernel,
+    unavailable: Unavailable,
+
+    pub const Unavailable = struct {
+        mlx_choice: StockSdpaChoice,
+        fallback: ?SdpaMlxBf16Kernel,
+
+        pub fn message(self: Unavailable) []const u8 {
+            return self.mlx_choice.unavailableMessage();
+        }
+    };
+};
+
+var g_sdpa_stock_unavailable_counts: [@typeInfo(StockSdpaChoice).@"enum".field_names.len]std.atomic.Value(u64) =
+    @splat(std.atomic.Value(u64).init(0));
+
+/// Number of times `sdpaMlxBf16Map` observed MLX choosing `choice` when that kernel was not available.
+pub fn sdpaStockUnavailableCount(choice: StockSdpaChoice) u64 {
+    return g_sdpa_stock_unavailable_counts[@intFromEnum(choice)].load(.monotonic);
+}
+
+/// Resets unavailable choice counters (intended for unit/contract tests).
+pub fn resetSdpaStockUnavailableCounts() void {
+    for (&g_sdpa_stock_unavailable_counts) |*c| c.store(0, .monotonic);
+}
+
+fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Kernel) SdpaMlxBf16MapResult {
+    _ = g_sdpa_stock_unavailable_counts[@intFromEnum(choice)].fetchAdd(1, .monotonic);
+    return .{ .unavailable = .{ .mlx_choice = choice, .fallback = fallback } };
+}
+
+/// Maps Stock MLX v0.33.0's pure decision (`stockSdpaChoice`) to Quicksilver's available
+/// BF16 SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358).
+pub fn sdpaMlxBf16Map(
+    info: device.DeviceInfo,
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    is_causal: bool,
+    has_mask_arr: bool,
+    force_fused: bool,
+) ?SdpaMlxBf16MapResult {
+    if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or (HQ % HKV) != 0) return null;
+
+    const shape: StockSdpaShape = .{
+        .B = B,
+        .H = HQ,
+        .kvH = HKV,
+        .qL = SQ,
+        .kL = SK,
+        .D = D,
+        .V_D = D,
+        .dtype = .bfloat16,
+    };
+    const has_mask = is_causal or has_mask_arr;
+    const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, false, -1, false, force_fused, false);
+    if (info.backend != .metal and choice != .unfused) return null;
+    const gqa_factor: u32 = HQ / HKV;
+    const devc = mlx_nax_sdpa.stockArchChar(info);
+    const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, -1, is_causal))
+        .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, -1, is_causal) }
+    else
+        .vector;
+    const split_fallback: SdpaMlxBf16Kernel = if (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32)
+        vector_fallback
+    else
+        .unfused;
+
+    return switch (choice) {
+        .unfused => .{ .available = .unfused },
+        .split_nax => if (mlx_nax_sdpa.supportsSplitNax(D))
+            .{ .available = .{ .split_nax = mlx_nax_sdpa.splitNaxBlocksForInfo(info, B, HQ, HKV, SQ, SK) } }
+        else
+            recordUnavailableSdpaChoice(.split_nax, split_fallback),
+        .split_metal => recordUnavailableSdpaChoice(.split_metal, split_fallback),
+        .vector_2pass => if (!has_mask_arr)
+            .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, -1, is_causal) } }
+        else
+            recordUnavailableSdpaChoice(.vector_2pass, null),
+        .vector => if (!has_mask_arr)
+            .{ .available = .vector }
+        else
+            recordUnavailableSdpaChoice(.vector, null),
+        .full_nax => blk_fn: {
+            if (is_causal and !has_mask_arr and SQ > SK) {
+                break :blk_fn recordUnavailableSdpaChoice(.full_nax, .generic);
+            }
+            if (mlx_nax_sdpa.supportsFullNaxMlx(D)) {
+                break :blk_fn .{ .available = .full_nax_stock };
+            }
+            break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_mask_arr) null else .generic);
+        },
+        .full_nax_pad96 => recordUnavailableSdpaChoice(.full_nax_pad96, if (has_mask_arr) null else .generic),
+        .full_steel => recordUnavailableSdpaChoice(.full_steel, if (has_mask_arr) null else .generic),
+        .full_blocked_d512 => recordUnavailableSdpaChoice(.full_blocked_d512, .unfused),
+    };
+}
+
+/// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (non-windowed, no sinks).
+/// Delegates to `sdpaMlxBf16Map` (which runs MLX v0.33.0's 1-to-1 `use_split` / `has_fused_kernel` /
+/// `use_fallback` decision first and maps to available kernels as a separate step).
+pub fn sdpaMlxBf16Kernel(
+    info: device.DeviceInfo,
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    is_causal: bool,
+    has_mask_arr: bool,
+    force_fused: bool,
+) ?SdpaMlxBf16Kernel {
+    const mapped = sdpaMlxBf16Map(info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, force_fused) orelse return null;
+    return switch (mapped) {
+        .available => |k| k,
+        .unavailable => |u| u.fallback,
+    };
+}
+
+/// A scratch tensor `sdpaMlxBf16` needs, row-contiguous.
+pub const SdpaMlxBf16ScratchSpec = struct {
+    dims: [5]i32 = @splat(0),
+    ndim: u8 = 0,
+    dtype: types.DType = .float32,
+
+    pub fn shape(self: *const SdpaMlxBf16ScratchSpec) []const i32 {
+        return self.dims[0..self.ndim];
+    }
+};
+
+/// Single owner of the scratch tensors `sdpaMlxBf16` needs for `kernel`, in `sdpaMlxBf16`'s
+/// argument order; `null` for `.vector`, `.full_nax`, `.generic`, and `.unfused`.
+pub fn sdpaMlxBf16Scratch(kernel: SdpaMlxBf16Kernel, B: u32, HQ: u32, SQ: u32, D: u32) Error!?[3]SdpaMlxBf16ScratchSpec {
+    const b = std.math.cast(i32, B) orelse return Error.InvalidShape;
+    const hq = std.math.cast(i32, HQ) orelse return Error.InvalidShape;
+    const sq = std.math.cast(i32, SQ) orelse return Error.InvalidShape;
+    const d = std.math.cast(i32, D) orelse return Error.InvalidShape;
+    return switch (kernel) {
+        .split_nax => |sb| blk: {
+            const n = std.math.cast(i32, sb.blocks) orelse return Error.InvalidShape;
+            const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ b, hq, sq, n, 0 }, .ndim = 4 };
+            break :blk .{ .{ .dims = .{ b, hq, sq, n, d }, .ndim = 5 }, stats, stats };
+        },
+        .two_pass => |blocks| blk: {
+            const bh = std.math.mul(i32, b, hq) catch return Error.InvalidShape;
+            const n = std.math.cast(i32, blocks) orelse return Error.InvalidShape;
+            const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ bh, sq, n, 0, 0 }, .ndim = 3 };
+            break :blk .{ .{ .dims = .{ bh, sq, n, d, 0 }, .ndim = 4, .dtype = .bfloat16 }, stats, stats };
+        },
+        .vector, .full_nax, .full_nax_stock, .generic, .unfused => null,
+    };
+}
+
+pub const SdpaMlxBf16Route = enum(u8) {
+    metal_split_nax = 0,
+    metal_two_pass = 1,
+    metal_vector = 2,
+    metal_full_nax = 3,
+    metal_full_nax_stock = 4,
+    metal_generic = 5,
+};
+
+fn sdpaMlxBf16Route(dev: Device, kernel: SdpaMlxBf16Kernel) Error!SdpaMlxBf16Route {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    return switch (kernel) {
+        .unfused => Error.UnsupportedOperation,
+        .split_nax => .metal_split_nax,
+        .two_pass => .metal_two_pass,
+        .vector => .metal_vector,
+        .full_nax => .metal_full_nax,
+        .full_nax_stock => .metal_full_nax_stock,
+        .generic => .metal_generic,
+    };
+}
+
+fn sdpaMlxBf16Dims(
+    facts: *const op_contract.Facts(SdpaArg),
+    _: void,
+) op_contract.Error!op_contract.Need(SdpaArg, SdpaValidatedDims) {
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    const dims = try sdpaCoreDims(qf, kf, vf, of);
+    return .{
+        .dims = dims,
+        .elems = .init(.{
+            .q = dims.sdpa.q_elems,
+            .k = dims.sdpa.k_elems,
+            .v = dims.sdpa.k_elems,
+            .out = dims.sdpa.q_elems,
+        }),
+    };
+}
+
+pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
+    SdpaArg,
+    SdpaMlxBf16Route,
+    void,
+    SdpaValidatedDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{
+                .metal_split_nax = .row_contiguous,
+                .metal_two_pass = .row_contiguous,
+                .metal_vector = .row_contiguous,
+                .metal_full_nax = .row_contiguous,
+                .metal_full_nax_stock = .row_contiguous,
+                .metal_generic = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaArg.q),
+            .layout = .init(.{
+                .metal_split_nax = .inner_unit,
+                .metal_two_pass = .inner_unit,
+                .metal_vector = .inner_unit,
+                .metal_full_nax = .inner_unit,
+                .metal_full_nax_stock = .inner_unit,
+                .metal_generic = .inner_unit,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaArg.q),
+            .layout = .init(.{
+                .metal_split_nax = .inner_unit,
+                .metal_two_pass = .inner_unit,
+                .metal_vector = .inner_unit,
+                .metal_full_nax = .inner_unit,
+                .metal_full_nax_stock = .inner_unit,
+                .metal_generic = .inner_unit,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SdpaArg.q),
+            .layout = .init(.{
+                .metal_split_nax = .row_contiguous,
+                .metal_two_pass = .row_contiguous,
+                .metal_vector = .row_contiguous,
+                .metal_full_nax = .row_contiguous,
+                .metal_full_nax_stock = .row_contiguous,
+                .metal_generic = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_split_nax = &.{
+            "qs_mlx_attn_split_nax_bf16_d256",
+            "qs_mlx_attn_split_nax_bf16_d128",
+            "qs_mlx_attn_split_nax_bf16_d64",
+            "qs_mlx_sdpa_split_reduce_bf16_d256",
+            "qs_mlx_sdpa_split_reduce_bf16_d128",
+            "qs_mlx_sdpa_split_reduce_bf16_d64",
+        },
+        .metal_two_pass = &(.{
+            "qs_dense_sdpa_mlx_2pass_1_bf16",
+            "qs_dense_sdpa_mlx_2pass_2_bf16",
+        } ++ STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS),
+        .metal_vector = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
+        .metal_full_nax = &.{
+            "qs_mlx_attn_nax_dsplit_bf16_d256",
+            "qs_mlx_attn_nax_bf16_d128",
+            "qs_mlx_attn_nax_bf16_d64",
+        },
+        .metal_full_nax_stock = &.{
+            "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbool",
+            "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16",
+            "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbool",
+            "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16",
+            "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbool",
+            "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
+        },
+        .metal_generic = &.{"qs_dense_sdpa_mlx_bf16"},
+    }),
+    .dims = sdpaMlxBf16Dims,
+};
+
+/// Runs a fused bf16 SDPA kernel in MLX's order using the kernel `sdpaMlxBf16Kernel` chose and
+/// the scratch `sdpaMlxBf16Scratch` sized for it (ignored for `.vector`, `.full_nax`, `.generic`).
+/// Refuses `.unfused` with `Error.UnsupportedOperation`; the single unfused implementation lives
+/// in `mlx.zig`. Both `mlx_fast_scaled_dot_product_attention` and stand-in hooks call here (#562, #1302).
+pub fn sdpaMlxBf16(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    kernel: SdpaMlxBf16Kernel,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    scratch: [3]?Tensor,
+    out: Tensor,
+    scale: f32,
+    is_causal: bool,
+    order: MathOrder,
+) Error!void {
+    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, scale, is_causal, order, .native);
+}
+
+pub fn sdpaMlxBf16Masked(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    kernel: SdpaMlxBf16Kernel,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    scratch: [3]?Tensor,
+    out: Tensor,
+    mask: Tensor,
+    mask_strides: [3]i64,
+    scale: f32,
+    is_causal: bool,
+    order: MathOrder,
+) Error!void {
+    return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, scale, is_causal, order, .native);
+}
+
+fn sdpaMlxBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    kernel: SdpaMlxBf16Kernel,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    scratch: [3]?Tensor,
+    out: Tensor,
+    mask_opt: ?Tensor,
+    mask_strides: [3]i64,
+    scale: f32,
+    is_causal: bool,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try sdpaMlxBf16Route(dev, kernel);
+    const facts: op_contract.Facts(SdpaArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .out = out.facts(),
+    });
+    const val = try op_contract.validate(&sdpa_mlx_bf16_contract, r, &facts, {});
+    const sd = val.dims.sdpa;
+    const causal_offset: u32 = if (is_causal and sd.SK >= sd.SQ) sd.SK - sd.SQ else 0;
+    if (mask_opt != null and val.route != .metal_full_nax_stock) return Error.UnsupportedOperation;
+    switch (val.route) {
+        .metal_split_nax => try mlx_nax_sdpa.splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, order, caller),
+        .metal_two_pass => try denseSdpaMlx2PassBf16WithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, causal_offset, kernel.two_pass, caller),
+        .metal_vector, .metal_generic => try sdpaWithCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order, caller),
+        .metal_full_nax => {
+            if (caller == .mlx_abi) {
+                try mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax(dev, cache, enc, q, k, v, out, scale, is_causal, order);
+            } else {
+                try mlx_nax_sdpa.fullSdpaMlxNax(dev, cache, enc, q, k, v, out, scale, is_causal, order);
+            }
+        },
+        .metal_full_nax_stock => {
+            if (caller == .mlx_abi) {
+                try mlx_nax_sdpa.mlx_abi.fullSdpaMlxNaxStock(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, scale, is_causal);
+            } else {
+                try mlx_nax_sdpa.fullSdpaMlxNaxStockCaller(dev, cache, enc, q, k, v, out, mask_opt, mask_strides, scale, is_causal, .native);
+            }
+        },
     }
 }
 
@@ -6233,12 +7517,11 @@ pub const rope_dynamic_contract: op_contract.OpContract(
     .dims = ropeDynamicDims,
 };
 
-fn ropeRoute(dev: Device, x: Tensor, force_mlx: bool) Error!RopeRoute {
-    const use_mlx = force_mlx or dev.isMlxMathOrder();
+fn ropeRoute(dev: Device, x: Tensor, order: MathOrder) Error!RopeRoute {
     return switch (dev.vt.kind) {
         .metal => switch (x.dtype) {
-            .bfloat16 => if (use_mlx) .metal_mlx_bf16 else .metal_fast_bf16,
-            .float32 => if (use_mlx) .metal_mlx_f32 else .metal_f32,
+            .bfloat16 => if (order == .mlx) .metal_mlx_bf16 else .metal_fast_bf16,
+            .float32 => if (order == .mlx) .metal_mlx_f32 else .metal_f32,
             else => Error.InvalidDType,
         },
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
@@ -6257,6 +7540,7 @@ fn dispatchRopeMetal(
     scale: f32,
     offset: i32,
     v: op_contract.Validated(RopeRoute, RopeDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.B == 0 or v.dims.H == 0 or v.dims.S == 0 or v.dims.D == 0) return;
     const inv_freq_scale_f64: f64 = if (dims > 0)
@@ -6283,7 +7567,7 @@ fn dispatchRopeMetal(
         .x_sh = v.dims.x_sh,
         .x_ss = v.dims.x_ss,
     };
-    const pso = try getGroupOpsNormReducePso(dev, cache, rope_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsNormReducePso(dev, cache, rope_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -6323,22 +7607,12 @@ pub fn rope(
     base: f32,
     scale: f32,
     offset: i32,
+    order: MathOrder,
 ) Error!void {
-    const r = try ropeRoute(dev, x, false);
-    const facts: op_contract.Facts(RopeArg) = .init(.{
-        .x = x.facts(),
-        .out = out.facts(),
-    });
-    const scalars: RopeScalars = .{ .dims = dims, .base = base };
-    const v = try op_contract.validate(&rope_contract, r, &facts, scalars);
-    switch (v.route) {
-        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeMetal(dev, cache, enc, x, out, dims, traditional, base, scale, offset, v),
-    }
+    return ropeWithCaller(dev, cache, enc, x, out, dims, traditional, base, scale, offset, order, .native);
 }
 
-/// Stock-MLX RoPE (`mlx_fast_rope` path): always runs stock MLX `exp2`/`fast::cos`/`fast::sin`
-/// bits independently of the deterministic `ops.rope` / `Step.rope` kernel.
-pub fn ropeMlx(
+fn ropeWithCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -6349,8 +7623,10 @@ pub fn ropeMlx(
     base: f32,
     scale: f32,
     offset: i32,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
-    const r = try ropeRoute(dev, x, true);
+    const r = try ropeRoute(dev, x, order);
     const facts: op_contract.Facts(RopeArg) = .init(.{
         .x = x.facts(),
         .out = out.facts(),
@@ -6358,7 +7634,7 @@ pub fn ropeMlx(
     const scalars: RopeScalars = .{ .dims = dims, .base = base };
     const v = try op_contract.validate(&rope_contract, r, &facts, scalars);
     switch (v.route) {
-        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeMetal(dev, cache, enc, x, out, dims, traditional, base, scale, offset, v),
+        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeMetal(dev, cache, enc, x, out, dims, traditional, base, scale, offset, v, caller),
     }
 }
 
@@ -6374,6 +7650,7 @@ fn dispatchRopeDynamicMetal(
     base: f32,
     scale: f32,
     v: op_contract.Validated(RopeRoute, RopeDynamicDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.B == 0 or v.dims.H == 0 or v.dims.S == 0 or v.dims.D == 0) return;
     const inv_freq_scale_f64: f64 = if (dims > 0)
@@ -6400,7 +7677,7 @@ fn dispatchRopeDynamicMetal(
         .x_sh = v.dims.x_sh,
         .x_ss = v.dims.x_ss,
     };
-    const pso = try getGroupOpsNormReducePso(dev, cache, rope_dynamic_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsNormReducePso(dev, cache, rope_dynamic_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -6438,23 +7715,12 @@ pub fn ropeDynamic(
     traditional: bool,
     base: f32,
     scale: f32,
+    order: MathOrder,
 ) Error!void {
-    const r = try ropeRoute(dev, x, false);
-    const facts: op_contract.Facts(RopeDynamicArg) = .init(.{
-        .x = x.facts(),
-        .offsets = offsets.facts(),
-        .out = out.facts(),
-    });
-    const scalars: RopeScalars = .{ .dims = dims, .base = base };
-    const v = try op_contract.validate(&rope_dynamic_contract, r, &facts, scalars);
-    switch (v.route) {
-        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeDynamicMetal(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, v),
-    }
+    return ropeDynamicWithCaller(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, order, .native);
 }
 
-/// Stock-MLX dynamic RoPE (`mlx_fast_rope_dynamic` path): always runs stock MLX bits
-/// independently of the deterministic `ops.ropeDynamic` kernel.
-pub fn ropeDynamicMlx(
+fn ropeDynamicWithCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -6465,8 +7731,10 @@ pub fn ropeDynamicMlx(
     traditional: bool,
     base: f32,
     scale: f32,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
-    const r = try ropeRoute(dev, x, true);
+    const r = try ropeRoute(dev, x, order);
     const facts: op_contract.Facts(RopeDynamicArg) = .init(.{
         .x = x.facts(),
         .offsets = offsets.facts(),
@@ -6475,7 +7743,7 @@ pub fn ropeDynamicMlx(
     const scalars: RopeScalars = .{ .dims = dims, .base = base };
     const v = try op_contract.validate(&rope_dynamic_contract, r, &facts, scalars);
     switch (v.route) {
-        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeDynamicMetal(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, v),
+        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeDynamicMetal(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, v, caller),
     }
 }
 
@@ -6494,12 +7762,14 @@ pub const ReduceAxisRoute = enum(u8) {
     mlx_small_f32 = 5,
     mlx_col_f32 = 6,
     mlx_row_f32 = 7,
+    bool_row = 8,
+    bool_col = 9,
 };
 
 pub const ReduceAxisScalars = struct {
     axis: usize,
     op: ReduceOp,
-    is_mlx_route: bool = false,
+    uses_stock_plan: bool = false,
 };
 
 pub const ReduceAxisDims = struct {
@@ -6510,11 +7780,20 @@ pub const ReduceAxisDims = struct {
 };
 
 fn isReduceDTypePairSupported(src_dt: types.DType, dst_dt: types.DType, op: ReduceOp) bool {
+    if (op == .all or op == .any) return src_dt == .bool_ and dst_dt == .bool_;
     if (src_dt == .bfloat16 and dst_dt == .bfloat16) return true;
     if (src_dt == .bfloat16 and dst_dt == .float32) return true;
     if (src_dt == .float32 and dst_dt == .float32) return true;
     if (src_dt == .int32 and dst_dt == .int32 and op != .logsumexp) return true;
     return false;
+}
+
+fn reduceElemBytes(dt: types.DType) u32 {
+    return switch (dt) {
+        .bool_ => 1,
+        .bfloat16 => 2,
+        else => 4,
+    };
 }
 
 fn reduceAxisDims(
@@ -6543,8 +7822,8 @@ fn reduceAxisDims(
         .inner = @intCast(inner_u),
         .all_reduce = sf.ndim == 1,
     };
-    const need_scratch: u32 = if (s.is_mlx_route)
-        stockMlxReducePlan(dims, if (sf.dtype == .bfloat16) 2 else 4).scratchElems()
+    const need_scratch: u32 = if (s.uses_stock_plan)
+        stockMlxReducePlan(dims, reduceElemBytes(sf.dtype)).scratchElems(dims)
     else
         0;
     if (need_scratch > 0 and facts.get(.scratch) == null) return error.InvalidShape;
@@ -6567,6 +7846,8 @@ const REDUCE_LAYOUT_RC = op_contract.LayoutCap(ReduceAxisRoute).init(.{
     .mlx_small_f32 = .row_contiguous,
     .mlx_col_f32 = .row_contiguous,
     .mlx_row_f32 = .row_contiguous,
+    .bool_row = .row_contiguous,
+    .bool_col = .row_contiguous,
 });
 
 pub const reduce_axis_contract: op_contract.OpContract(
@@ -6580,7 +7861,7 @@ pub const reduce_axis_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.at_least_1,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .int32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .int32, .bool_ }),
             .dtype_as = null,
             .layout = REDUCE_LAYOUT_RC,
             .extent = .exact,
@@ -6590,7 +7871,7 @@ pub const reduce_axis_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .int32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .int32, .bool_ }),
             .dtype_as = null,
             .layout = REDUCE_LAYOUT_RC,
             .extent = .at_least,
@@ -6600,7 +7881,7 @@ pub const reduce_axis_contract: op_contract.OpContract(
             .role = .buffer_rw,
             .required = false,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .bool_ }),
             .dtype_as = @intFromEnum(ReduceAxisArg.src),
             .layout = REDUCE_LAYOUT_RC,
             .extent = .at_least,
@@ -6610,12 +7891,14 @@ pub const reduce_axis_contract: op_contract.OpContract(
     .kernels = .init(.{
         .mlx_small_bf16 = &.{"qs_reduce_axis_mlx_small_bf16"},
         .mlx_row_bf16 = &.{"qs_reduce_axis_mlx_row_bf16"},
-        .small = &.{ "qs_reduce_axis_small_bf16", "qs_reduce_axis_small_bf16_to_f32", "qs_reduce_axis_small_f32", "qs_reduce_axis_small_i32" },
-        .tree = &.{ "qs_reduce_axis_bf16", "qs_reduce_axis_bf16_to_f32", "qs_reduce_axis_f32", "qs_reduce_axis_i32" },
+        .small = &.{ "qs_reduce_axis_small_bf16", "qs_reduce_axis_small_minmax_bf16", "qs_reduce_axis_small_bf16_to_f32", "qs_reduce_axis_small_f32", "qs_reduce_axis_small_i32" },
+        .tree = &.{ "qs_reduce_axis_bf16", "qs_reduce_axis_minmax_bf16", "qs_reduce_axis_bf16_to_f32", "qs_reduce_axis_f32", "qs_reduce_axis_i32" },
         .mlx_col_bf16 = &.{"qs_reduce_axis_mlx_col_bf16"},
         .mlx_small_f32 = &.{"qs_reduce_axis_mlx_small_f32"},
         .mlx_col_f32 = &.{"qs_reduce_axis_mlx_col_f32"},
         .mlx_row_f32 = &.{"qs_reduce_axis_mlx_row_f32"},
+        .bool_row = &.{"qs_reduce_axis_bool_row"},
+        .bool_col = &.{"qs_reduce_axis_bool_col"},
     }),
     .dims = reduceAxisDims,
 };
@@ -6630,6 +7913,7 @@ pub const StockMlxReduceKind = enum(u32) {
     row_chunk = 6,
     all_1pass = 7,
     all_2pass = 8,
+    row_looped_nr = 9,
 };
 
 pub const StockMlxReducePlan = struct {
@@ -6645,12 +7929,24 @@ pub const StockMlxReducePlan = struct {
         return switch (self.kind) {
             .identity_r1, .row_small, .col_small => if (is_bf16) .mlx_small_bf16 else .mlx_small_f32,
             .col_looped, .col_2pass, .col_longcolumn => if (is_bf16) .mlx_col_bf16 else .mlx_col_f32,
-            .row_chunk, .all_1pass, .all_2pass => if (is_bf16) .mlx_row_bf16 else .mlx_row_f32,
+            .row_chunk, .all_1pass, .all_2pass, .row_looped_nr => if (is_bf16) .mlx_row_bf16 else .mlx_row_f32,
         };
     }
 
-    pub fn scratchElems(self: StockMlxReducePlan) u32 {
-        return if (self.kind == .all_2pass) self.outer_blocks else 0;
+    pub fn boolRoute(self: StockMlxReducePlan, dims: ReduceAxisDims) ReduceAxisRoute {
+        return switch (self.kind) {
+            .identity_r1 => if (dims.inner > 1) .bool_col else .bool_row,
+            .col_small, .col_looped, .col_2pass, .col_longcolumn => .bool_col,
+            .row_small, .row_chunk, .all_1pass, .all_2pass, .row_looped_nr => .bool_row,
+        };
+    }
+
+    pub fn scratchElems(self: StockMlxReducePlan, dims: ReduceAxisDims) u32 {
+        return switch (self.kind) {
+            .all_2pass => self.outer_blocks,
+            .col_2pass => dims.outer * self.outer_blocks * dims.inner,
+            else => 0,
+        };
     }
 
     pub fn toParams(self: StockMlxReducePlan, dims: ReduceAxisDims, op: ReduceOp) QsMlxReduceParams {
@@ -6669,6 +7965,9 @@ pub const StockMlxReducePlan = struct {
     }
 
     pub fn pass2Params(self: StockMlxReducePlan, orig_reduce_len: u32, op: ReduceOp) QsMlxReduceParams {
+        const stride: u32 = self.tg2 * 4;
+        const p2_blocks: u32 = if (stride > 0) self.outer_blocks / stride else 0;
+        const p2_extra: u32 = self.outer_blocks - p2_blocks * stride;
         return .{
             .outer = 1,
             .reduce_len = self.outer_blocks,
@@ -6677,8 +7976,23 @@ pub const StockMlxReducePlan = struct {
             .plan_kind = @intFromEnum(StockMlxReduceKind.all_1pass),
             .outer_blocks = 1,
             .chunk_len = orig_reduce_len,
-            .blocks = 1,
-            .extra = 0,
+            .blocks = p2_blocks,
+            .extra = p2_extra,
+            .tg2 = 0,
+        };
+    }
+
+    pub fn colPass2Params(self: StockMlxReducePlan, dims: ReduceAxisDims, op: ReduceOp) QsMlxReduceParams {
+        return .{
+            .outer = dims.outer,
+            .reduce_len = self.outer_blocks,
+            .inner = dims.inner,
+            .op = @intFromEnum(op),
+            .plan_kind = @intFromEnum(StockMlxReduceKind.col_looped),
+            .outer_blocks = 1,
+            .chunk_len = dims.reduce_len,
+            .blocks = 0,
+            .extra = self.outer_blocks,
             .tg2 = 0,
         };
     }
@@ -6686,10 +8000,11 @@ pub const StockMlxReducePlan = struct {
 
 /// Single owner of Stock MLX 0.33.0 reduction dispatch (`mlx/backend/metal/reduce.cpp`):
 /// computes the exact reduction kernel kind, threadgroup width (`tg_x`), outer block split,
-/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans.
+/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans,
+/// bounded by `pso_max_threads` for scalable 1D/row plans.
 /// Both `reduceAxisRoute` and `dispatchReduceAxisMetal` query this owner; the Metal kernels
 /// consume the plan verbatim and never re-decide Stock MLX thresholds.
-pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+pub fn stockMlxReducePlanWithLimit(dims: ReduceAxisDims, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
     const r = dims.reduce_len;
     if (r == 1) {
         return .{
@@ -6729,7 +8044,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         if (r > 256 and (out_size / 32) < 1024) {
             return .{
                 .kind = .col_2pass,
-                .tg_x = 256,
+                .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
                 .outer_blocks = 32,
                 .chunk_len = r,
                 .blocks = 0,
@@ -6739,7 +8054,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         return .{
             .kind = .col_looped,
-            .tg_x = 32,
+            .tg_x = MLX_LOCAL_REDUCE_MAX_THREADS,
             .outer_blocks = 1,
             .chunk_len = r,
             .blocks = 0,
@@ -6750,8 +8065,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
 
     if (dims.all_reduce) {
         if (r <= 4096) {
-            const reads = ceilDiv(r, 4);
-            const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+            const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             const stride: u32 = tg_x * 4;
             const blocks: u32 = r / stride;
             return .{
@@ -6766,10 +8080,10 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
         }
         const n_rows: u32 = if (@as(u64, r) * @as(u64, elem_bytes) <= (@as(u64, 1) << 26)) 128 else 4096;
         const row_size = ceilDiv(r, n_rows);
-        const reads = ceilDiv(row_size, 4);
-        const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+        const tg_x: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, row_size, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         const stride: u32 = tg_x * 4;
         const blocks: u32 = row_size / stride;
+        const tg2: u32 = mlxThreadgroupThreadsWithMax(pso_max_threads, n_rows, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         return .{
             .kind = .all_2pass,
             .tg_x = tg_x,
@@ -6777,7 +8091,7 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
             .chunk_len = row_size,
             .blocks = blocks,
             .extra = row_size - blocks * stride,
-            .tg2 = if (n_rows == 128) 32 else 1024,
+            .tg2 = tg2,
         };
     }
 
@@ -6796,11 +8110,9 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
     const tg_x: u32 = if (r <= 512)
         32
     else if (r <= 1024)
-        128
-    else blk: {
-        const reads = ceilDiv(r, 4);
-        break :blk @min(@as(u32, 1024), ceilDiv(reads, 32) * 32);
-    };
+        mlxThreadgroupThreadsWithMax(pso_max_threads, 512, 4, std.math.maxInt(u32), 32, 128)
+    else
+        mlxThreadgroupThreadsWithMax(pso_max_threads, r, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
     const stride: u32 = tg_x * 4;
     const blocks: u32 = r / stride;
     return .{
@@ -6814,7 +8126,12 @@ pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReduceP
     };
 }
 
-fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: ReduceOp) Error!ReduceAxisRoute {
+/// Route-level and test wrapper for `stockMlxReducePlanWithLimit` at the default 1024-thread cap.
+pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+    return stockMlxReducePlanWithLimit(dims, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
+}
+
+fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: ReduceOp, order: MathOrder) Error!ReduceAxisRoute {
     return switch (dev.vt.kind) {
         .metal => blk: {
             if (!isReduceDTypePairSupported(src.dtype, dst.dtype, op)) return Error.InvalidDType;
@@ -6830,7 +8147,17 @@ fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: Reduc
                 const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
                 inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch break :blk .tree;
             }
-            if (dev.isMlxMathOrder() and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32) and (op == .sum or op == .mean)) {
+            if (src.dtype == .bool_ and dst.dtype == .bool_ and (op == .all or op == .any)) {
+                if (outer_u > op_contract.index_limit or inner_u > op_contract.index_limit) break :blk .bool_row;
+                const dims: ReduceAxisDims = .{
+                    .outer = @intCast(outer_u),
+                    .reduce_len = reduce_len,
+                    .inner = @intCast(inner_u),
+                    .all_reduce = src.ndim == 1,
+                };
+                break :blk stockMlxReducePlan(dims, 1).boolRoute(dims);
+            }
+            if (order == .mlx and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32) and (op == .sum or op == .mean)) {
                 if (outer_u > op_contract.index_limit or inner_u > op_contract.index_limit) break :blk .tree;
                 const is_bf16 = src.dtype == .bfloat16;
                 const plan = stockMlxReducePlan(.{
@@ -6857,6 +8184,7 @@ fn dispatchReduceAxisMetal(
     op: ReduceOp,
     scratch_opt: ?Tensor,
     v: op_contract.Validated(ReduceAxisRoute, ReduceAxisDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.outer == 0 or v.dims.inner == 0) return;
     const params: QsReduceParams = .{
@@ -6872,7 +8200,7 @@ fn dispatchReduceAxisMetal(
             const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const mlx_params = plan.toParams(v.dims, op);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_small_bf16" else "qs_reduce_axis_mlx_small_f32";
-            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -6883,21 +8211,50 @@ fn dispatchReduceAxisMetal(
         },
         .mlx_col_bf16, .mlx_col_f32 => {
             const is_bf16 = v.route == .mlx_col_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
-            const mlx_params = plan.toParams(v.dims, op);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_col_bf16" else "qs_reduce_axis_mlx_col_f32";
-            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
-            try enc.bindPipeline(ticket, pso);
-            try enc.setTensorReadOnly(src, 0);
-            try enc.setTensor(dst, 1);
-            try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
-            try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ plan.tg_x, 1, 1 });
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
+            if (plan.kind == .col_2pass) {
+                const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
+                const p1 = plan.toParams(v.dims, .sum);
+                const col_tiles = ceilDiv(v.dims.inner, 32);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(sc, 1);
+                try enc.setValue(QsMlxReduceParams, &p1, 2);
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
+                if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+                const p2 = plan.colPass2Params(v.dims, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(sc, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &p2, 2);
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
+            } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
+                const mlx_params = plan.toParams(v.dims, op);
+                const col_tiles = ceilDiv(v.dims.inner, 32);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
+            } else {
+                const mlx_params = plan.toParams(v.dims, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+                try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ plan.tg_x, 1, 1 });
+            }
         },
         .mlx_row_bf16, .mlx_row_f32 => {
             const is_bf16 = v.route == .mlx_row_bf16;
-            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
             const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
-            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
             if (plan.kind == .all_2pass) {
                 const sc = scratch_opt orelse return Error.InvalidShape;
                 const p1 = plan.toParams(v.dims, .sum);
@@ -6923,17 +8280,98 @@ fn dispatchReduceAxisMetal(
                 try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ plan.tg_x, 1, 1 });
             }
         },
+        .bool_row => {
+            const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_row", caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
+            if (plan.kind == .all_2pass) {
+                const sc = scratch_opt orelse return Error.InvalidShape;
+                const p1 = plan.toParams(v.dims, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(sc, 1);
+                try enc.setValue(QsMlxReduceParams, &p1, 2);
+                try enc.launchThreadgroups(ticket, .{ 1, plan.outer_blocks, 1 }, .{ plan.tg_x, 1, 1 });
+                if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+                const p2 = plan.pass2Params(v.dims.reduce_len, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(sc, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &p2, 2);
+                try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ plan.tg2, 1, 1 });
+            } else {
+                const mlx_params = plan.toParams(v.dims, op);
+                const tg_x: u32 = if (plan.kind == .identity_r1 or plan.kind == .row_small) 1 else plan.tg_x;
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+                try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ tg_x, 1, 1 });
+            }
+        },
+        .bool_col => {
+            const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_bool_col", caller);
+            const plan = stockMlxReducePlanWithLimit(v.dims, 1, pso.maxTotalThreadsPerThreadgroup());
+            if (plan.kind == .col_2pass) {
+                const sc = scratch_opt orelse return Error.InvalidShape;
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
+                const p1 = plan.toParams(v.dims, op);
+                const col_tiles = ceilDiv(v.dims.inner, 32);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(sc, 1);
+                try enc.setValue(QsMlxReduceParams, &p1, 2);
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, plan.outer_blocks }, .{ col_tg, 1, 1 });
+                if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+                const p2 = plan.colPass2Params(v.dims, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(sc, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &p2, 2);
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
+            } else if (plan.kind == .col_looped) {
+                const col_tg = try mlxRequiredThreadgroupThreads(pso, plan.tg_x);
+                const mlx_params = plan.toParams(v.dims, op);
+                const col_tiles = ceilDiv(v.dims.inner, 32);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+                try enc.launchThreadgroups(ticket, .{ col_tiles, v.dims.outer, 1 }, .{ col_tg, 1, 1 });
+            } else if (plan.kind == .col_longcolumn) {
+                const mlx_params = plan.toParams(v.dims, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+                try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ 256, 1, 1 });
+            } else {
+                const mlx_params = plan.toParams(v.dims, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+                const tg_x = plan.tg_x;
+                const tg_y = @min(v.dims.outer, 256 / tg_x);
+                try enc.launchThreads(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ tg_x, tg_y, 1 });
+            }
+        },
         .small, .tree => {
             const small = v.route == .small;
+            const is_minmax = (op == .max or op == .min);
             const fn_name: [:0]const u8 = if (src.dtype == .bfloat16 and dst.dtype == .bfloat16)
-                (if (small) "qs_reduce_axis_small_bf16" else "qs_reduce_axis_bf16")
+                (if (is_minmax)
+                    (if (small) "qs_reduce_axis_small_minmax_bf16" else "qs_reduce_axis_minmax_bf16")
+                else
+                    (if (small) "qs_reduce_axis_small_bf16" else "qs_reduce_axis_bf16"))
             else if (src.dtype == .bfloat16 and dst.dtype == .float32)
                 (if (small) "qs_reduce_axis_small_bf16_to_f32" else "qs_reduce_axis_bf16_to_f32")
             else if (src.dtype == .float32 and dst.dtype == .float32)
                 (if (small) "qs_reduce_axis_small_f32" else "qs_reduce_axis_f32")
             else
                 (if (small) "qs_reduce_axis_small_i32" else "qs_reduce_axis_i32");
-            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -6950,30 +8388,46 @@ fn dispatchReduceAxisMetal(
 }
 
 /// Single owner for the scratch element count (in `src.dtype` elements) required by
-/// `reduceAxisWithScratch`: returns `128` (`<= 64 MiB`) or `4096` (`> 64 MiB`) for
-/// `MathOrder.mlx` 1D `all_2pass` reductions, and `0` for all single-pass routes.
+/// `reduceAxisWithScratch`: returns `128`/`4096` for 1D `all_2pass`, `outer * 32 * inner` for
+/// `col_2pass`, and `0` for all single-pass routes.
 pub fn reduceAxisScratchElems(
     dev: Device,
     src: Tensor,
     dst: Tensor,
     axis: usize,
     op: ReduceOp,
+    order: MathOrder,
 ) Error!u32 {
-    const r = try reduceAxisRoute(dev, src, dst, axis, op);
-    if (r != .mlx_row_bf16 and r != .mlx_row_f32) return 0;
-    if (src.ndim != 1 or axis != 0) return 0;
-    const reduce_len = op_contract.checkedPosDimU32(src.shape[0]) catch return 0;
-    const plan = stockMlxReducePlan(.{
-        .outer = 1,
+    const r = try reduceAxisRoute(dev, src, dst, axis, op, order);
+    const uses_stock_plan = switch (r) {
+        .mlx_small_bf16, .mlx_col_bf16, .mlx_row_bf16, .mlx_small_f32, .mlx_col_f32, .mlx_row_f32, .bool_row, .bool_col => true,
+        .small, .tree => false,
+    };
+    if (!uses_stock_plan) return 0;
+    if (src.ndim == 0 or src.ndim > op_contract.MAX_DIMS or axis >= src.ndim) return 0;
+    const reduce_len = op_contract.checkedPosDimU32(src.shape[axis]) catch return 0;
+    var outer_u: u64 = 1;
+    for (0..axis) |d| {
+        const dim_u = op_contract.checkedDimU32(src.shape[d]) catch return 0;
+        outer_u = op_contract.checkedMulU64(outer_u, dim_u) catch return 0;
+    }
+    var inner_u: u64 = 1;
+    for (axis + 1..src.ndim) |d| {
+        const dim_u = op_contract.checkedDimU32(src.shape[d]) catch return 0;
+        inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch return 0;
+    }
+    if (outer_u > op_contract.index_limit or inner_u > op_contract.index_limit) return 0;
+    const dims: ReduceAxisDims = .{
+        .outer = @intCast(outer_u),
         .reduce_len = reduce_len,
-        .inner = 1,
-        .all_reduce = true,
-    }, if (src.dtype == .bfloat16) 2 else 4);
-    return plan.scratchElems();
+        .inner = @intCast(inner_u),
+        .all_reduce = src.ndim == 1,
+    };
+    return stockMlxReducePlan(dims, reduceElemBytes(src.dtype)).scratchElems(dims);
 }
 
-/// Deterministic reduction (`sum`, `mean`, `max`, `min`, `logsumexp`) along arbitrary `axis`
-/// with optional scratch tensor for 2-pass multi-threadgroup `MathOrder.mlx` `all_2pass`
+/// Deterministic reduction (`sum`, `mean`, `max`, `min`, `logsumexp`, `all`, `any`) along arbitrary
+/// `axis` with optional scratch tensor for multi-threadgroup 2-pass (`all_2pass` / `col_2pass`)
 /// reductions (`reduceAxisScratchElems` gives the required element count in `src.dtype`).
 pub fn reduceAxisWithScratch(
     dev: Device,
@@ -6984,10 +8438,26 @@ pub fn reduceAxisWithScratch(
     axis: usize,
     op: ReduceOp,
     scratch_opt: ?Tensor,
+    order: MathOrder,
 ) Error!void {
-    const r = try reduceAxisRoute(dev, src, dst, axis, op);
-    const is_mlx_route = switch (r) {
-        .mlx_small_bf16, .mlx_col_bf16, .mlx_row_bf16, .mlx_small_f32, .mlx_col_f32, .mlx_row_f32 => true,
+    return reduceAxisWithScratchWithCaller(dev, cache, enc, src, dst, axis, op, scratch_opt, order, .native);
+}
+
+fn reduceAxisWithScratchWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+    op: ReduceOp,
+    scratch_opt: ?Tensor,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try reduceAxisRoute(dev, src, dst, axis, op, order);
+    const uses_stock_plan = switch (r) {
+        .mlx_small_bf16, .mlx_col_bf16, .mlx_row_bf16, .mlx_small_f32, .mlx_col_f32, .mlx_row_f32, .bool_row, .bool_col => true,
         .small, .tree => false,
     };
     const facts: op_contract.Facts(ReduceAxisArg) = .init(.{
@@ -6995,17 +8465,16 @@ pub fn reduceAxisWithScratch(
         .dst = dst.facts(),
         .scratch = if (scratch_opt) |sc| sc.facts() else null,
     });
-    const scalars: ReduceAxisScalars = .{ .axis = axis, .op = op, .is_mlx_route = is_mlx_route };
+    const scalars: ReduceAxisScalars = .{ .axis = axis, .op = op, .uses_stock_plan = uses_stock_plan };
     const v = try op_contract.validate(&reduce_axis_contract, r, &facts, scalars);
     switch (v.route) {
-        .mlx_small_bf16, .mlx_col_bf16, .mlx_row_bf16, .mlx_small_f32, .mlx_col_f32, .mlx_row_f32, .small, .tree => try dispatchReduceAxisMetal(dev, cache, enc, src, dst, op, scratch_opt, v),
+        .mlx_small_bf16, .mlx_col_bf16, .mlx_row_bf16, .mlx_small_f32, .mlx_col_f32, .mlx_row_f32, .bool_row, .bool_col, .small, .tree => try dispatchReduceAxisMetal(dev, cache, enc, src, dst, op, scratch_opt, v, caller),
     }
 }
 
-/// Deterministic reduction (`sum`, `mean`, `max`, `min`, `logsumexp`) along arbitrary `axis`.
-/// Compatibility wrapper for single-pass reductions (`scratch_opt = null`). Callers whose shape
-/// can select `MathOrder.mlx` `all_2pass` (`ndim == 1`, `R > 4096`) must pass scratch via
-/// `reduceAxisWithScratch`.
+/// Deterministic reduction (`sum`, `mean`, `max`, `min`, `logsumexp`, `all`, `any`) along arbitrary
+/// `axis`. Compatibility wrapper for single-pass reductions (`scratch_opt = null`). Callers whose
+/// shape can select `all_2pass` or `col_2pass` must pass scratch via `reduceAxisWithScratch`.
 pub fn reduceAxis(
     dev: Device,
     cache: *PipelineCache,
@@ -7014,8 +8483,630 @@ pub fn reduceAxis(
     dst: Tensor,
     axis: usize,
     op: ReduceOp,
+    order: MathOrder,
 ) Error!void {
-    return reduceAxisWithScratch(dev, cache, enc, src, dst, axis, op, null);
+    return reduceAxisWithScratch(dev, cache, enc, src, dst, axis, op, null, order);
+}
+
+pub const ArgmaxAxisArg = enum(u8) {
+    src = 0,
+    dst = 1,
+};
+
+pub const ArgmaxAxisRoute = enum(u8) {
+    mlx_stock = 0,
+};
+
+pub const ArgmaxAxisScalars = struct {
+    axis: usize,
+};
+
+pub const ArgmaxAxisDims = struct {
+    outer: u32,
+    reduce_len: u32,
+    inner: u32,
+    total_out: u32,
+};
+
+const ARG_REDUCE_DTYPES = op_contract.DTypeSet.fromSlice(&.{
+    .bool_,
+    .uint8,
+    .uint16,
+    .uint32,
+    .uint64,
+    .int8,
+    .int16,
+    .int32,
+    .int64,
+    .float16,
+    .float32,
+    .bfloat16,
+});
+
+fn isArgReduceDTypeSupported(dt: types.DType) bool {
+    return switch (dt) {
+        .bool_,
+        .uint8,
+        .uint16,
+        .uint32,
+        .uint64,
+        .int8,
+        .int16,
+        .int32,
+        .int64,
+        .float16,
+        .float32,
+        .bfloat16,
+        => true,
+    };
+}
+
+fn stockArgReduceKernelName(dt: types.DType, is_max: bool) [:0]const u8 {
+    return if (is_max) switch (dt) {
+        .bool_ => "argmax_bool_",
+        .uint8 => "argmax_uint8",
+        .uint16 => "argmax_uint16",
+        .uint32 => "argmax_uint32",
+        .uint64 => "argmax_uint64",
+        .int8 => "argmax_int8",
+        .int16 => "argmax_int16",
+        .int32 => "argmax_int32",
+        .int64 => "argmax_int64",
+        .float16 => "argmax_float16",
+        .float32 => "argmax_float32",
+        .bfloat16 => "argmax_bfloat16",
+    } else switch (dt) {
+        .bool_ => "argmin_bool_",
+        .uint8 => "argmin_uint8",
+        .uint16 => "argmin_uint16",
+        .uint32 => "argmin_uint32",
+        .uint64 => "argmin_uint64",
+        .int8 => "argmin_int8",
+        .int16 => "argmin_int16",
+        .int32 => "argmin_int32",
+        .int64 => "argmin_int64",
+        .float16 => "argmin_float16",
+        .float32 => "argmin_float32",
+        .bfloat16 => "argmin_bfloat16",
+    };
+}
+
+fn argmaxAxisDims(
+    facts: *const op_contract.Facts(ArgmaxAxisArg),
+    s: ArgmaxAxisScalars,
+) op_contract.Error!op_contract.Need(ArgmaxAxisArg, ArgmaxAxisDims) {
+    const sf = facts.get(.src) orelse return error.InvalidShape;
+    if (sf.ndim == 0 or s.axis >= sf.ndim) return error.InvalidShape;
+    var outer_u: u64 = 1;
+    for (0..s.axis) |d| {
+        outer_u = try op_contract.checkedMulU64(outer_u, try op_contract.checkedDimU32(sf.shape[d]));
+    }
+    const reduce_len = try op_contract.checkedPosDimU32(sf.shape[s.axis]);
+    var inner_u: u64 = 1;
+    for (s.axis + 1..sf.ndim) |d| {
+        inner_u = try op_contract.checkedMulU64(inner_u, try op_contract.checkedDimU32(sf.shape[d]));
+    }
+    if (outer_u > op_contract.index_limit or inner_u > op_contract.index_limit) return error.InvalidShape;
+    const expected_dst = try op_contract.checkedMulU64(outer_u, inner_u);
+    if (expected_dst > op_contract.index_limit) return error.InvalidShape;
+    return .{
+        .dims = .{
+            .outer = @intCast(outer_u),
+            .reduce_len = reduce_len,
+            .inner = @intCast(inner_u),
+            .total_out = @intCast(expected_dst),
+        },
+        .elems = .init(.{
+            .src = try op_contract.checkedElemCount(sf),
+            .dst = expected_dst,
+        }),
+    };
+}
+
+pub const argmax_axis_contract: op_contract.OpContract(
+    ArgmaxAxisArg,
+    ArgmaxAxisRoute,
+    ArgmaxAxisScalars,
+    ArgmaxAxisDims,
+) = .{
+    .args = .init(.{
+        .src = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.at_least_1,
+            .dtypes = ARG_REDUCE_DTYPES,
+            .dtype_as = null,
+            .layout = op_contract.LayoutCap(ArgmaxAxisRoute).init(.{ .mlx_stock = .strided }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .dst = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{.uint32}),
+            .dtype_as = null,
+            .layout = op_contract.LayoutCap(ArgmaxAxisRoute).init(.{ .mlx_stock = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .mlx_stock = &.{
+            "argmax_bool_",
+            "argmax_uint8",
+            "argmax_uint16",
+            "argmax_uint32",
+            "argmax_uint64",
+            "argmax_int8",
+            "argmax_int16",
+            "argmax_int32",
+            "argmax_int64",
+            "argmax_float16",
+            "argmax_float32",
+            "argmax_bfloat16",
+            "argmin_bool_",
+            "argmin_uint8",
+            "argmin_uint16",
+            "argmin_uint32",
+            "argmin_uint64",
+            "argmin_int8",
+            "argmin_int16",
+            "argmin_int32",
+            "argmin_int64",
+            "argmin_float16",
+            "argmin_float32",
+            "argmin_bfloat16",
+        },
+    }),
+    .dims = argmaxAxisDims,
+};
+
+fn argmaxAxisRoute(dev: Device, src: Tensor, axis: usize) Error!ArgmaxAxisRoute {
+    _ = axis;
+    return switch (dev.vt.kind) {
+        .metal => if (isArgReduceDTypeSupported(src.dtype)) .mlx_stock else Error.InvalidDType,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+/// Stock MLX `arg_reduce.metal` is a single-pass strided kernel requiring zero scratch.
+pub fn argmaxAxisScratchElems(dev: Device, src: Tensor, axis: usize) Error!u32 {
+    _ = try argmaxAxisRoute(dev, src, axis);
+    return 0;
+}
+
+/// Deterministic lowest-index-wins ArgMax along arbitrary `axis` (all 12 Stock MLX dtypes
+/// -> `uint32`, verbatim `arg_reduce.metal`, zero scratch).
+pub fn argmaxAxisWithScratch(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+    scratch_opt: ?Tensor,
+) Error!void {
+    _ = scratch_opt;
+    return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .native);
+}
+
+fn argReduceAxisWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+    is_max: bool,
+    caller: MathCaller,
+) Error!void {
+    const r = try argmaxAxisRoute(dev, src, axis);
+    const facts: op_contract.Facts(ArgmaxAxisArg) = .init(.{
+        .src = src.facts(),
+        .dst = dst.facts(),
+    });
+    const scalars: ArgmaxAxisScalars = .{ .axis = axis };
+    const v = try op_contract.validate(&argmax_axis_contract, r, &facts, scalars);
+    if (v.dims.total_out == 0) return;
+
+    const pso = try getGroupOpsArgReduceMlxPso(dev, cache, stockArgReduceKernelName(src.dtype, is_max), caller);
+    const tg_x: u32 = mlxThreadgroupThreads(
+        pso,
+        v.dims.reduce_len,
+        4,
+        std.math.maxInt(u32),
+        32,
+        MLX_LOCAL_REDUCE_MAX_THREADS,
+    );
+
+    const out_ndim: usize = src.ndim - 1;
+    var shape_no_ax: [op_contract.MAX_DIMS]i32 = @splat(0);
+    var in_strides_no_ax: [op_contract.MAX_DIMS]i64 = @splat(0);
+    var out_strides_no_ax: [op_contract.MAX_DIMS]i64 = @splat(0);
+    var pos: usize = 0;
+    for (0..src.ndim) |d| {
+        if (d == axis) continue;
+        shape_no_ax[pos] = src.shape[d];
+        in_strides_no_ax[pos] = src.strides[d];
+        pos += 1;
+    }
+    if (out_ndim > 0) {
+        var st_acc: i64 = 1;
+        var k: usize = out_ndim;
+        while (k > 0) {
+            k -= 1;
+            out_strides_no_ax[k] = st_acc;
+            st_acc *= shape_no_ax[k];
+        }
+    }
+    const axis_stride: i64 = src.strides[axis];
+    const axis_size: usize = @intCast(v.dims.reduce_len);
+    const zero_i32: i32 = 0;
+    const zero_i64: i64 = 0;
+
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    if (out_ndim == 0) {
+        try enc.setValue(i32, &zero_i32, 2);
+        try enc.setValue(i64, &zero_i64, 3);
+        try enc.setValue(i64, &zero_i64, 4);
+    } else {
+        try enc.setBytes(std.mem.sliceAsBytes(shape_no_ax[0..out_ndim]).ptr, out_ndim * @sizeOf(i32), 2);
+        try enc.setBytes(std.mem.sliceAsBytes(in_strides_no_ax[0..out_ndim]).ptr, out_ndim * @sizeOf(i64), 3);
+        try enc.setBytes(std.mem.sliceAsBytes(out_strides_no_ax[0..out_ndim]).ptr, out_ndim * @sizeOf(i64), 4);
+    }
+    try enc.setValue(usize, &out_ndim, 5);
+    try enc.setValue(i64, &axis_stride, 6);
+    try enc.setValue(usize, &axis_size, 7);
+    try enc.launchThreads(ticket, .{ tg_x, v.dims.total_out, 1 }, .{ tg_x, 1, 1 });
+}
+
+/// Deterministic single-pass ArgMax along arbitrary `axis` (`arg_reduce.metal`, all 12 dtypes).
+pub fn argmaxAxis(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+) Error!void {
+    return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .native);
+}
+
+/// Deterministic single-pass ArgMin along arbitrary `axis` (`arg_reduce.metal`, all 12 dtypes).
+pub fn argminAxis(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+) Error!void {
+    return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, false, .native);
+}
+
+pub const ReduceRowLooped3dArg = enum(u8) {
+    src = 0,
+    dst = 1,
+};
+
+pub const ReduceRowLooped3dRoute = enum(u8) {
+    bf16 = 0,
+    f32 = 1,
+};
+
+pub const ReduceRowLooped3dDims = struct {
+    non_row: u32,
+    kept: u32,
+    row_len: u32,
+    row_stride: u32,
+};
+
+fn reduceRowLooped3dDims(
+    facts: *const op_contract.Facts(ReduceRowLooped3dArg),
+    _: void,
+) op_contract.Error!op_contract.Need(ReduceRowLooped3dArg, ReduceRowLooped3dDims) {
+    const sf = facts.get(.src) orelse return error.InvalidShape;
+    if (sf.ndim != 3) return error.InvalidShape;
+    const non_row = try op_contract.checkedPosDimU32(sf.shape[0]);
+    const kept = try op_contract.checkedPosDimU32(sf.shape[1]);
+    const row_len = try op_contract.checkedPosDimU32(sf.shape[2]);
+    if (row_len <= 64) return error.InvalidShape;
+    const row_stride_u = try op_contract.checkedMulU64(kept, row_len);
+    if (row_stride_u > op_contract.index_limit) return error.InvalidShape;
+    return .{
+        .dims = .{
+            .non_row = non_row,
+            .kept = kept,
+            .row_len = row_len,
+            .row_stride = @intCast(row_stride_u),
+        },
+        .elems = .init(.{
+            .src = try op_contract.checkedElemCount(sf),
+            .dst = kept,
+        }),
+    };
+}
+
+const REDUCE_ROW_LOOPED_3D_LAYOUT = op_contract.LayoutCap(ReduceRowLooped3dRoute).init(.{
+    .bf16 = .row_contiguous,
+    .f32 = .row_contiguous,
+});
+
+pub const reduce_row_looped_3d_contract: op_contract.OpContract(
+    ReduceRowLooped3dArg,
+    ReduceRowLooped3dRoute,
+    void,
+    ReduceRowLooped3dDims,
+) = .{
+    .args = .init(.{
+        .src = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = null,
+            .layout = REDUCE_ROW_LOOPED_3D_LAYOUT,
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .dst = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(ReduceRowLooped3dArg.src),
+            .layout = REDUCE_ROW_LOOPED_3D_LAYOUT,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .bf16 = &.{"qs_reduce_axis_mlx_row_bf16"},
+        .f32 = &.{"qs_reduce_axis_mlx_row_f32"},
+    }),
+    .dims = reduceRowLooped3dDims,
+};
+
+/// Exact Stock MLX 0.33.0 `row_reduce_looped` sum over axes `{0, 2}` of a row-contiguous 3D tensor
+/// `[non_row, kept, row_len]` with `row_len > 64` (no transpose, single dispatch, 0-ULP bit-exact).
+pub fn reduceRowLooped3d(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    return reduceRowLooped3dWithCaller(dev, cache, enc, src, dst, .native);
+}
+
+fn reduceRowLooped3dWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    caller: MathCaller,
+) Error!void {
+    const r: ReduceRowLooped3dRoute = switch (dev.vt.kind) {
+        .metal => switch (src.dtype) {
+            .bfloat16 => .bf16,
+            .float32 => .f32,
+            else => return Error.InvalidDType,
+        },
+        .cuda, .hip, .rdna4_hsa => return Error.UnsupportedOperation,
+    };
+    const facts: op_contract.Facts(ReduceRowLooped3dArg) = .init(.{
+        .src = src.facts(),
+        .dst = dst.facts(),
+    });
+    const v = try op_contract.validate(&reduce_row_looped_3d_contract, r, &facts, {});
+    const is_bf16 = v.route == .bf16;
+    const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    const plan = stockMlxReducePlanWithLimit(.{
+        .outer = v.dims.kept,
+        .reduce_len = v.dims.row_len,
+        .inner = 1,
+        .all_reduce = false,
+    }, if (is_bf16) 2 else 4, pso.maxTotalThreadsPerThreadgroup());
+    const mlx_params: QsMlxReduceParams = .{
+        .outer = v.dims.kept,
+        .reduce_len = v.dims.row_len,
+        .inner = 1,
+        .op = 0,
+        .plan_kind = @intFromEnum(StockMlxReduceKind.row_looped_nr),
+        .outer_blocks = v.dims.non_row,
+        .chunk_len = v.dims.row_stride,
+        .blocks = plan.blocks,
+        .extra = plan.extra,
+        .tg2 = 0,
+    };
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+    try enc.launchThreadgroups(ticket, .{ 1, v.dims.kept, 1 }, .{ plan.tg_x, 1, 1 });
+}
+
+pub const LOGSUMEXP_LOOPED_LIMIT: u32 = 4096;
+
+pub const LogsumexpLastDimArg = enum(u8) {
+    src = 0,
+    dst = 1,
+};
+
+pub const LogsumexpLastDimRoute = enum(u8) {
+    block_f32 = 0,
+    block_bf16 = 1,
+    block_f16 = 2,
+    looped_f32 = 3,
+    looped_bf16 = 4,
+    looped_f16 = 5,
+};
+
+pub const LogsumexpLastDimDims = struct {
+    n_rows: u32,
+    axis_size: u32,
+};
+
+fn logsumexpLastDimDims(
+    facts: *const op_contract.Facts(LogsumexpLastDimArg),
+    _: void,
+) op_contract.Error!op_contract.Need(LogsumexpLastDimArg, LogsumexpLastDimDims) {
+    const sf = facts.get(.src) orelse return error.InvalidShape;
+    const df = facts.get(.dst) orelse return error.InvalidShape;
+    if (sf.dtype != df.dtype) return error.InvalidDType;
+    if (sf.ndim == 0) return error.InvalidShape;
+    const axis_size = try op_contract.checkedPosDimU32(sf.shape[sf.ndim - 1]);
+    var n_rows_u64: u64 = 1;
+    for (0..sf.ndim - 1) |d| {
+        n_rows_u64 = try op_contract.checkedMulU64(n_rows_u64, try op_contract.checkedDimU32(sf.shape[d]));
+    }
+    if (n_rows_u64 > op_contract.index_limit) return error.InvalidShape;
+    const total = try op_contract.checkedElemCount(sf);
+    return .{
+        .dims = .{ .n_rows = @intCast(n_rows_u64), .axis_size = axis_size },
+        .elems = .init(.{ .src = total, .dst = n_rows_u64 }),
+    };
+}
+
+pub const logsumexp_last_dim_contract: op_contract.OpContract(LogsumexpLastDimArg, LogsumexpLastDimRoute, void, LogsumexpLastDimDims) = .{
+    .args = .init(.{
+        .src = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.at_least_1,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 }),
+            .dtype_as = null,
+            .layout = .init(.{
+                .block_f32 = .row_contiguous,
+                .block_bf16 = .row_contiguous,
+                .block_f16 = .row_contiguous,
+                .looped_f32 = .row_contiguous,
+                .looped_bf16 = .row_contiguous,
+                .looped_f16 = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .dst = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 }),
+            .dtype_as = @intFromEnum(LogsumexpLastDimArg.src),
+            .layout = .init(.{
+                .block_f32 = .row_contiguous,
+                .block_bf16 = .row_contiguous,
+                .block_f16 = .row_contiguous,
+                .looped_f32 = .row_contiguous,
+                .looped_bf16 = .row_contiguous,
+                .looped_f16 = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .block_f32 = &.{"qs_logsumexp_block_f32"},
+        .block_bf16 = &.{"qs_logsumexp_block_bf16"},
+        .block_f16 = &.{"qs_logsumexp_block_f16"},
+        .looped_f32 = &.{"qs_logsumexp_looped_f32"},
+        .looped_bf16 = &.{"qs_logsumexp_looped_bf16"},
+        .looped_f16 = &.{"qs_logsumexp_looped_f16"},
+    }),
+    .dims = logsumexpLastDimDims,
+};
+
+fn logsumexpLastDimRoute(dev: Device, src: Tensor, dst: Tensor) Error!LogsumexpLastDimRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    if (src.ndim == 0) return Error.InvalidShape;
+    const axis_i = src.shape[src.ndim - 1];
+    if (axis_i <= 0) return Error.InvalidShape;
+    if (dst.dtype != src.dtype) return Error.InvalidDType;
+    const looped = @as(u32, @intCast(axis_i)) > LOGSUMEXP_LOOPED_LIMIT;
+    return switch (src.dtype) {
+        .float32 => if (looped) .looped_f32 else .block_f32,
+        .bfloat16 => if (looped) .looped_bf16 else .block_bf16,
+        .float16 => if (looped) .looped_f16 else .block_f16,
+        else => Error.InvalidDType,
+    };
+}
+
+/// Stock-MLX-matched last-dimension `logsumexp` (`block_logsumexp` for `axis_size <= 4096`,
+/// single-pass online `looped_logsumexp` with `N_READS = 4` for `axis_size > 4096` or when a lower
+/// PSO maximum cannot cover `axis_size` in one block pass).
+pub fn logsumexpLastDim(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    return logsumexpLastDimWithCaller(dev, cache, enc, src, dst, .native);
+}
+
+fn logsumexpLastDimWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    caller: MathCaller,
+) Error!void {
+    const r = try logsumexpLastDimRoute(dev, src, dst);
+    const facts: op_contract.Facts(LogsumexpLastDimArg) = .init(.{
+        .src = src.facts(),
+        .dst = dst.facts(),
+    });
+    var active_v = try op_contract.validate(&logsumexp_last_dim_contract, r, &facts, {});
+    if (active_v.dims.n_rows == 0) return;
+
+    const fn_name: [:0]const u8 = switch (active_v.route) {
+        .block_f32 => "qs_logsumexp_block_f32",
+        .block_bf16 => "qs_logsumexp_block_bf16",
+        .block_f16 => "qs_logsumexp_block_f16",
+        .looped_f32 => "qs_logsumexp_looped_f32",
+        .looped_bf16 => "qs_logsumexp_looped_bf16",
+        .looped_f16 => "qs_logsumexp_looped_f16",
+    };
+    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    var tg_x: u32 = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, LOGSUMEXP_LOOPED_LIMIT, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+    if (active_v.dims.axis_size > tg_x * 4) {
+        const looped_route: LogsumexpLastDimRoute = switch (active_v.route) {
+            .block_f32, .looped_f32 => .looped_f32,
+            .block_bf16, .looped_bf16 => .looped_bf16,
+            .block_f16, .looped_f16 => .looped_f16,
+        };
+        if (looped_route != active_v.route) {
+            active_v = try op_contract.validate(&logsumexp_last_dim_contract, looped_route, &facts, {});
+            const looped_fn: [:0]const u8 = switch (looped_route) {
+                .looped_f32 => "qs_logsumexp_looped_f32",
+                .looped_bf16 => "qs_logsumexp_looped_bf16",
+                .looped_f16 => "qs_logsumexp_looped_f16",
+                else => unreachable,
+            };
+            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn, caller);
+            tg_x = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, 0, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+        }
+    }
+    const params: QsReduceParams = .{
+        .outer = active_v.dims.n_rows,
+        .reduce_len = active_v.dims.axis_size,
+        .inner = 1,
+        .op = 4,
+    };
+    const ticket = active_v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsReduceParams, &params, 2);
+    try enc.launchThreadgroups(ticket, .{ active_v.dims.n_rows, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
 pub const SoftmaxAxisArg = enum(u8) {
@@ -7037,6 +9128,7 @@ pub const SoftmaxAxisDims = struct {
 
 fn isSoftmaxDTypePairSupported(src_dt: types.DType, dst_dt: types.DType) bool {
     if (src_dt == .bfloat16 and (dst_dt == .bfloat16 or dst_dt == .float32)) return true;
+    if (src_dt == .float16 and dst_dt == .float16) return true;
     if (src_dt == .float32 and dst_dt == .float32) return true;
     return false;
 }
@@ -7087,7 +9179,7 @@ pub const softmax_axis_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.at_least_1,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = SOFTMAX_LAYOUT_RC,
             .extent = .exact,
@@ -7097,7 +9189,7 @@ pub const softmax_axis_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = SOFTMAX_LAYOUT_RC,
             .extent = .exact,
@@ -7105,14 +9197,40 @@ pub const softmax_axis_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .mlx_row = &.{ "qs_softmax_mlx_precise_f32", "qs_softmax_mlx_precise_bf16", "qs_softmax_mlx_bf16" },
+        .mlx_row = &.{
+            "block_softmax_float32",
+            "looped_softmax_float32",
+            "block_softmax_float16",
+            "looped_softmax_float16",
+            "block_softmax_bfloat16",
+            "looped_softmax_bfloat16",
+            "block_softmax_precise_float16",
+            "looped_softmax_precise_float16",
+            "block_softmax_precise_bfloat16",
+            "looped_softmax_precise_bfloat16",
+        },
         .small = &.{ "qs_softmax_axis_small_bf16", "qs_softmax_axis_small_bf16_to_f32", "qs_softmax_axis_small_f32" },
         .tree = &.{ "qs_softmax_axis_bf16", "qs_softmax_axis_bf16_to_f32", "qs_softmax_axis_f32" },
     }),
     .dims = softmaxAxisDims,
 };
 
-fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize) Error!SoftmaxAxisRoute {
+fn stockSoftmaxKernelName(dt: types.DType, precise: bool, looped: bool) [:0]const u8 {
+    return switch (dt) {
+        .float32 => if (looped) "looped_softmax_float32" else "block_softmax_float32",
+        .float16 => if (precise)
+            (if (looped) "looped_softmax_precise_float16" else "block_softmax_precise_float16")
+        else
+            (if (looped) "looped_softmax_float16" else "block_softmax_float16"),
+        .bfloat16 => if (precise)
+            (if (looped) "looped_softmax_precise_bfloat16" else "block_softmax_precise_bfloat16")
+        else
+            (if (looped) "looped_softmax_bfloat16" else "block_softmax_bfloat16"),
+        else => unreachable,
+    };
+}
+
+fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, order: MathOrder) Error!SoftmaxAxisRoute {
     return switch (dev.vt.kind) {
         .metal => blk: {
             if (!isSoftmaxDTypePairSupported(src.dtype, dst.dtype)) return Error.InvalidDType;
@@ -7123,9 +9241,12 @@ fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize) Error!So
                 const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
                 inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch break :blk .tree;
             }
-            if (dev.isMlxMathOrder() and inner_u == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
+            if (order == .mlx and inner_u == 1 and src.dtype == dst.dtype and
+                (src.dtype == .bfloat16 or src.dtype == .float16 or src.dtype == .float32))
+            {
                 break :blk .mlx_row;
             }
+            if (src.dtype == .float16 or dst.dtype == .float16) return Error.InvalidDType;
             if (reduce_len <= 32) break :blk .small;
             break :blk .tree;
         },
@@ -7141,6 +9262,7 @@ fn dispatchSoftmaxAxisMetal(
     dst: Tensor,
     precise: bool,
     v: op_contract.Validated(SoftmaxAxisRoute, SoftmaxAxisDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.outer == 0 or v.dims.inner == 0) return;
     const params: QsReduceParams = .{
@@ -7152,20 +9274,55 @@ fn dispatchSoftmaxAxisMetal(
     const ticket = v.ticket();
     switch (v.route) {
         .mlx_row => {
-            const pso_mlx = try getGroupOpsNormReducePso(
+            // Verbatim Stock MLX 0.33.0 softmax dispatch (`mlx/backend/metal/softmax.cpp`):
+            // `axis_size <= 4096` -> `block_softmax_*` (fallback to `looped_softmax_*` if a
+            // device caps `max_tg_threads` so `4 * tg_x < axis_size`); `axis_size > 4096` ->
+            // `looped_softmax_*` with `tg_x = min(pso.max_tg_threads, 1024)`.
+            const SOFTMAX_LOOPED_LIMIT: u32 = 4096;
+            const axis_size_i32: i32 = @intCast(v.dims.reduce_len);
+            var looped: bool = v.dims.reduce_len > SOFTMAX_LOOPED_LIMIT;
+            var pso = try getGroupOpsSoftmaxMlxPso(
                 dev,
                 cache,
-                if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
+                stockSoftmaxKernelName(src.dtype, precise, looped),
+                caller,
             );
-            try enc.bindPipeline(ticket, pso_mlx);
+            var tg_x: u32 = mlxThreadgroupThreads(
+                pso,
+                v.dims.reduce_len,
+                4,
+                if (looped) 0 else SOFTMAX_LOOPED_LIMIT,
+                32,
+                MLX_LOCAL_REDUCE_MAX_THREADS,
+            );
+            if (!looped and v.dims.reduce_len > tg_x * 4) {
+                looped = true;
+                pso = try getGroupOpsSoftmaxMlxPso(
+                    dev,
+                    cache,
+                    stockSoftmaxKernelName(src.dtype, precise, true),
+                    caller,
+                );
+                tg_x = mlxThreadgroupThreads(
+                    pso,
+                    v.dims.reduce_len,
+                    4,
+                    0,
+                    32,
+                    MLX_LOCAL_REDUCE_MAX_THREADS,
+                );
+            }
+            // Stock MLX `softmax_looped` (`softmax.h:113-163`) writes `local_max[simd_group_id]`
+            // and reduces across all 32 simd lanes without pre-zeroing `local_max[0..31]`, so it
+            // requires a full 32-simdgroup (1024-thread) threadgroup. Fail closed if a device caps
+            // `max_tg_threads < 1024` rather than reading uninitialized threadgroup memory.
+            if (looped and tg_x < MLX_LOCAL_REDUCE_MAX_THREADS) {
+                return Error.ThreadgroupSizeExceeded;
+            }
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
-            const tg_x: u32 = if (v.dims.reduce_len <= 4096) blk: {
-                const needed = ceilDiv(v.dims.reduce_len, 4);
-                const simd_rounded = ceilDiv(needed, 32) * 32;
-                break :blk @min(@max(simd_rounded, 32), 1024);
-            } else 1024;
+            try enc.setValue(i32, &axis_size_i32, 2);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {
@@ -7176,7 +9333,7 @@ fn dispatchSoftmaxAxisMetal(
                 (if (small) "qs_softmax_axis_small_bf16_to_f32" else "qs_softmax_axis_bf16_to_f32")
             else
                 (if (small) "qs_softmax_axis_small_f32" else "qs_softmax_axis_f32");
-            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -7194,7 +9351,7 @@ fn dispatchSoftmaxAxisMetal(
 
 /// Deterministic numerically stable softmax along arbitrary `axis` (`bf16 -> bf16`, `bf16 -> f32`, `f32 -> f32`),
 /// with explicit `precise` flag matching Stock MLX (`precise = true` accumulates in f32; `precise = false` accumulates
-/// in `bfloat16_t` when `dev.isMlxMathOrder()` and `inner == 1`).
+/// in `bfloat16_t` when `order == .mlx` and `inner == 1`).
 pub fn softmaxAxisPrecise(
     dev: Device,
     cache: *PipelineCache,
@@ -7203,15 +9360,30 @@ pub fn softmaxAxisPrecise(
     dst: Tensor,
     axis: usize,
     precise: bool,
+    order: MathOrder,
 ) Error!void {
-    const r = try softmaxAxisRoute(dev, src, dst, axis);
+    return softmaxAxisPreciseWithCaller(dev, cache, enc, src, dst, axis, precise, order, .native);
+}
+
+fn softmaxAxisPreciseWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+    precise: bool,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
+    const r = try softmaxAxisRoute(dev, src, dst, axis, order);
     const facts: op_contract.Facts(SoftmaxAxisArg) = .init(.{
         .src = src.facts(),
         .dst = dst.facts(),
     });
     const v = try op_contract.validate(&softmax_axis_contract, r, &facts, axis);
     switch (v.route) {
-        .mlx_row, .small, .tree => try dispatchSoftmaxAxisMetal(dev, cache, enc, src, dst, precise, v),
+        .mlx_row, .small, .tree => try dispatchSoftmaxAxisMetal(dev, cache, enc, src, dst, precise, v, caller),
     }
 }
 
@@ -7223,8 +9395,9 @@ pub fn softmaxAxis(
     src: Tensor,
     dst: Tensor,
     axis: usize,
+    order: MathOrder,
 ) Error!void {
-    return softmaxAxisPrecise(dev, cache, enc, src, dst, axis, true);
+    return softmaxAxisPrecise(dev, cache, enc, src, dst, axis, true, order);
 }
 
 pub const SliceUpdateArg = enum(u8) {
@@ -7394,6 +9567,7 @@ fn dispatchSliceUpdateMetal(
     dst: Tensor,
     update: Tensor,
     v: op_contract.Validated(SliceUpdateRoute, SliceUpdateDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.total == 0) return;
     const ticket = v.ticket();
@@ -7409,7 +9583,7 @@ fn dispatchSliceUpdateMetal(
                 .upd_strides = v.dims.upd_st_v,
                 .dst_strides = v.dims.dst_st_v,
             };
-            const pso_v = try getGroupOpsLayoutPso(dev, cache, "qs_slice_update_vec16");
+            const pso_v = try getGroupOpsLayoutPso(dev, cache, "qs_slice_update_vec16", caller);
             try enc.bindPipeline(ticket, pso_v);
             try enc.setTensorReadOnly(update, 0);
             try enc.setTensor(dst, 1);
@@ -7435,7 +9609,7 @@ fn dispatchSliceUpdateMetal(
                 .upd_strides = update.strides,
                 .dst_strides = dst.strides,
             };
-            const pso = try getGroupOpsLayoutPso(dev, cache, fn_name);
+            const pso = try getGroupOpsLayoutPso(dev, cache, fn_name, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(update, 0);
             try enc.setTensor(dst, 1);
@@ -7455,6 +9629,18 @@ pub fn sliceUpdate(
     update: Tensor,
     starts: []const i32,
 ) Error!void {
+    return sliceUpdateWithCaller(dev, cache, enc, dst, update, starts, .native);
+}
+
+fn sliceUpdateWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    dst: Tensor,
+    update: Tensor,
+    starts: []const i32,
+    caller: MathCaller,
+) Error!void {
     const r = try sliceUpdateRoute(dev, dst, update, starts);
     const facts: op_contract.Facts(SliceUpdateArg) = .init(.{
         .dst = dst.facts(),
@@ -7463,7 +9649,7 @@ pub fn sliceUpdate(
     const scalars: SliceUpdateScalars = .{ .starts = starts, .route = r };
     const v = try op_contract.validate(&slice_update_contract, r, &facts, scalars);
     switch (v.route) {
-        .vec16, .scalar => try dispatchSliceUpdateMetal(dev, cache, enc, dst, update, v),
+        .vec16, .scalar => try dispatchSliceUpdateMetal(dev, cache, enc, dst, update, v, caller),
     }
 }
 
@@ -7562,8 +9748,9 @@ fn dispatchSliceUpdateInplaceKv(
     dst: Tensor,
     update: Tensor,
     v: op_contract.Validated(SliceUpdateInplaceRoute, SliceUpdateInplaceDims),
+    caller: MathCaller,
 ) Error!void {
-    return kvAppendBf16(dev, cache, enc, update, dst, v.dims.step);
+    return kvAppendBf16WithCaller(dev, cache, enc, update, dst, v.dims.step, caller);
 }
 
 fn dispatchSliceUpdateInplaceGeneric(
@@ -7574,8 +9761,9 @@ fn dispatchSliceUpdateInplaceGeneric(
     update: Tensor,
     starts: []const i32,
     _: op_contract.Validated(SliceUpdateInplaceRoute, SliceUpdateInplaceDims),
+    caller: MathCaller,
 ) Error!void {
-    return sliceUpdate(dev, cache, enc, dst, update, starts);
+    return sliceUpdateWithCaller(dev, cache, enc, dst, update, starts, caller);
 }
 
 /// Fast in-place slice update writing ONLY `update.elemCount()` elements into `dst` at `starts[0..ndim]`.
@@ -7589,6 +9777,18 @@ pub fn sliceUpdateInplace(
     update: Tensor,
     starts: []const i32,
 ) Error!void {
+    return sliceUpdateInplaceWithCaller(dev, cache, enc, dst, update, starts, .native);
+}
+
+fn sliceUpdateInplaceWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    dst: Tensor,
+    update: Tensor,
+    starts: []const i32,
+    caller: MathCaller,
+) Error!void {
     const r = try sliceUpdateInplaceRoute(dev, dst, update, starts);
     const facts: op_contract.Facts(SliceUpdateArg) = .init(.{
         .dst = dst.facts(),
@@ -7596,8 +9796,8 @@ pub fn sliceUpdateInplace(
     });
     const v = try op_contract.validate(&slice_update_inplace_contract, r, &facts, starts);
     switch (v.route) {
-        .kv_append => try dispatchSliceUpdateInplaceKv(dev, cache, enc, dst, update, v),
-        .generic => try dispatchSliceUpdateInplaceGeneric(dev, cache, enc, dst, update, starts, v),
+        .kv_append => try dispatchSliceUpdateInplaceKv(dev, cache, enc, dst, update, v, caller),
+        .generic => try dispatchSliceUpdateInplaceGeneric(dev, cache, enc, dst, update, starts, v, caller),
     }
 }
 
@@ -7710,6 +9910,7 @@ fn dispatchKvAppendMetal(
     src: Tensor,
     dst: Tensor,
     v: op_contract.Validated(OpsMetalRoute, KvAppendDims),
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.B == 0 or v.dims.HKV == 0 or v.dims.S_new == 0 or v.dims.D == 0) return;
     const params: QsKvAppendParams = .{
@@ -7725,7 +9926,7 @@ fn dispatchKvAppendMetal(
         .dst_sh = v.dims.dst_sh,
         .dst_ss = v.dims.dst_ss,
     };
-    const pso = try getGroupOpsLayoutPso(dev, cache, kv_append_bf16_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupOpsLayoutPso(dev, cache, kv_append_bf16_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
@@ -7748,6 +9949,18 @@ pub fn kvAppendBf16(
     dst: Tensor,
     step: u32,
 ) Error!void {
+    return kvAppendBf16WithCaller(dev, cache, enc, src, dst, step, .native);
+}
+
+fn kvAppendBf16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    step: u32,
+    caller: MathCaller,
+) Error!void {
     const r = try opsMetalRoute(dev);
     const facts: op_contract.Facts(KvAppendArg) = .init(.{
         .src = src.facts(),
@@ -7755,7 +9968,7 @@ pub fn kvAppendBf16(
     });
     const v = try op_contract.validate(&kv_append_bf16_contract, r, &facts, step);
     switch (v.route) {
-        .metal => try dispatchKvAppendMetal(dev, cache, enc, src, dst, v),
+        .metal => try dispatchKvAppendMetal(dev, cache, enc, src, dst, v, caller),
     }
 }
 
@@ -7899,7 +10112,7 @@ fn dispatchKvAppendPairFused(
         .dst_sh = kd.dst_sh,
         .dst_ss = kd.dst_ss,
     };
-    const pso = try getGroupOpsLayoutPso(dev, cache, "qs_kv_append_pair_bf16");
+    const pso = try getGroupOpsLayoutPso(dev, cache, "qs_kv_append_pair_bf16", .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(k_src, 0);
@@ -7947,7 +10160,7 @@ fn dispatchKvAppendPairSplit(
                 .dst_sh = d.dst_sh,
                 .dst_ss = d.dst_ss,
             };
-            const pso = try getGroupOpsLayoutPso(dev, cache, "qs_kv_append_bf16");
+            const pso = try getGroupOpsLayoutPso(dev, cache, "qs_kv_append_bf16", .native);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src_t, 0);
             try enc.setTensor(dst_t, 1);
@@ -8031,3 +10244,335 @@ test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-
         }
     }
 }
+
+/// `mlx_*` ABI entrypoints (#919): identical validation and routing to the native `ops.*`
+/// functions above, binding Metal pipelines with `caller = .mlx_abi` (`.mlx_stock` via
+/// `types.resolveMode`). Native `ops.*` callers stay on `.native`.
+pub const mlx_abi = struct {
+    pub fn embedTakeTile(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        table: Tensor,
+        ids: Tensor,
+        out: Tensor,
+        tile_copies: u32,
+    ) Error!void {
+        return embedTakeTileWithCaller(dev, cache, enc, table, ids, out, tile_copies, .mlx_abi);
+    }
+    pub fn takeAxisVec16Bf16(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        table: Tensor,
+        ids: Tensor,
+        out: Tensor,
+    ) Error!void {
+        return takeAxisVec16Bf16WithCaller(dev, cache, enc, table, ids, out, .mlx_abi);
+    }
+    pub fn embedTake(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        table: Tensor,
+        ids: Tensor,
+        out: Tensor,
+    ) Error!void {
+        return embedTakeWithCaller(dev, cache, enc, table, ids, out, .mlx_abi);
+    }
+    pub fn bf16DotProductMlx(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        a: Tensor,
+        b: Tensor,
+        out: Tensor,
+        K: u32,
+    ) Error!void {
+        return bf16DotProductMlxWithCaller(dev, cache, enc, a, b, out, K, .mlx_abi);
+    }
+    pub fn gemvWideBatchedMlx(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        a: Tensor,
+        b: Tensor,
+        out: Tensor,
+        batch: u32,
+        M: u32,
+        N: u32,
+        K: u32,
+        a_ld: u32,
+        b_ld: u32,
+        a_batch_stride: i64,
+        b_batch_stride: i64,
+        out_batch_stride: i64,
+    ) Error!void {
+        return gemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .mlx_abi);
+    }
+    pub fn bf16GemvMlx(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        mat: Tensor,
+        vec: Tensor,
+        out: Tensor,
+        batch: u32,
+        in_vec_size: u32,
+        out_vec_size: u32,
+        mat_ld: u32,
+        vec_batch_stride: i64,
+        mat_batch_stride: i64,
+        out_batch_stride: i64,
+        transpose_mat: bool,
+    ) Error!void {
+        return bf16GemvMlxWithCaller(dev, cache, enc, mat, vec, out, batch, in_vec_size, out_vec_size, mat_ld, vec_batch_stride, mat_batch_stride, out_batch_stride, transpose_mat, .mlx_abi);
+    }
+    pub fn matmul(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        a: Tensor,
+        b: Tensor,
+        out: Tensor,
+        transpose_b: bool,
+        order: MathOrder,
+    ) Error!void {
+        return matmulWithCaller(dev, cache, enc, a, b, out, transpose_b, order, .mlx_abi);
+    }
+    pub fn concatAxis(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        inputs: []const Tensor,
+        out: Tensor,
+        axis: usize,
+    ) Error!void {
+        return concatAxisWithCaller(dev, cache, enc, inputs, out, axis, .mlx_abi);
+    }
+    pub fn elemwiseBf16(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        a: Tensor,
+        b: Tensor,
+        out: Tensor,
+        op: ElemwiseBf16Op,
+    ) Error!void {
+        return elemwiseBf16WithCaller(dev, cache, enc, a, b, out, op, .mlx_abi);
+    }
+    pub fn fillU32(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        out: Tensor,
+        value: u32,
+    ) Error!void {
+        return fillU32WithCaller(dev, cache, enc, out, value, .mlx_abi);
+    }
+    pub fn fillAny(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        out: Tensor,
+        value: f32,
+    ) Error!void {
+        return fillAnyWithCaller(dev, cache, enc, out, value, .mlx_abi);
+    }
+    pub fn cast(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+    ) Error!void {
+        return castWithCaller(dev, cache, enc, src, dst, .mlx_abi);
+    }
+    pub fn copyStrided(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+    ) Error!void {
+        return copyStridedWithCaller(dev, cache, enc, src, dst, .mlx_abi);
+    }
+    pub fn sdpa(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        out: Tensor,
+        scale: f32,
+        is_causal: bool,
+        causal_offset: u32,
+        order: MathOrder,
+    ) Error!void {
+        return sdpaWithCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order, .mlx_abi);
+    }
+    pub fn sdpaMlxBf16(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        kernel: SdpaMlxBf16Kernel,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        scratch: [3]?Tensor,
+        out: Tensor,
+        scale: f32,
+        is_causal: bool,
+        order: MathOrder,
+    ) Error!void {
+        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, null, .{ 0, 0, 0 }, scale, is_causal, order, .mlx_abi);
+    }
+    pub fn sdpaMlxBf16Masked(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        kernel: SdpaMlxBf16Kernel,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        scratch: [3]?Tensor,
+        out: Tensor,
+        mask: Tensor,
+        mask_strides: [3]i64,
+        scale: f32,
+        is_causal: bool,
+        order: MathOrder,
+    ) Error!void {
+        return sdpaMlxBf16WithCaller(dev, cache, enc, kernel, q, k, v, scratch, out, mask, mask_strides, scale, is_causal, order, .mlx_abi);
+    }
+    pub fn rope(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        x: Tensor,
+        out: Tensor,
+        dims: u32,
+        traditional: bool,
+        base: f32,
+        scale: f32,
+        offset: i32,
+        order: MathOrder,
+    ) Error!void {
+        return ropeWithCaller(dev, cache, enc, x, out, dims, traditional, base, scale, offset, order, .mlx_abi);
+    }
+    pub fn ropeDynamic(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        x: Tensor,
+        offsets: Tensor,
+        out: Tensor,
+        dims: u32,
+        traditional: bool,
+        base: f32,
+        scale: f32,
+        order: MathOrder,
+    ) Error!void {
+        return ropeDynamicWithCaller(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, order, .mlx_abi);
+    }
+    pub fn reduceAxisWithScratch(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+        axis: usize,
+        op: ReduceOp,
+        scratch_opt: ?Tensor,
+        order: MathOrder,
+    ) Error!void {
+        return reduceAxisWithScratchWithCaller(dev, cache, enc, src, dst, axis, op, scratch_opt, order, .mlx_abi);
+    }
+    pub fn logsumexpLastDim(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+    ) Error!void {
+        return logsumexpLastDimWithCaller(dev, cache, enc, src, dst, .mlx_abi);
+    }
+    pub fn reduceRowLooped3d(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+    ) Error!void {
+        return reduceRowLooped3dWithCaller(dev, cache, enc, src, dst, .mlx_abi);
+    }
+    pub fn argmaxAxisWithScratch(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+        axis: usize,
+        scratch_opt: ?Tensor,
+    ) Error!void {
+        _ = scratch_opt;
+        return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .mlx_abi);
+    }
+    pub fn argmaxAxis(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+        axis: usize,
+    ) Error!void {
+        return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .mlx_abi);
+    }
+    pub fn argminAxis(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+        axis: usize,
+    ) Error!void {
+        return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, false, .mlx_abi);
+    }
+    pub fn softmaxAxisPrecise(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+        axis: usize,
+        precise: bool,
+        order: MathOrder,
+    ) Error!void {
+        return softmaxAxisPreciseWithCaller(dev, cache, enc, src, dst, axis, precise, order, .mlx_abi);
+    }
+    pub fn sliceUpdate(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        dst: Tensor,
+        update: Tensor,
+        starts: []const i32,
+    ) Error!void {
+        return sliceUpdateWithCaller(dev, cache, enc, dst, update, starts, .mlx_abi);
+    }
+    pub fn sliceUpdateInplace(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        dst: Tensor,
+        update: Tensor,
+        starts: []const i32,
+    ) Error!void {
+        return sliceUpdateInplaceWithCaller(dev, cache, enc, dst, update, starts, .mlx_abi);
+    }
+    pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
+        if (comptime !@import("builtin").is_test) @compileError("getNaxOpPsoForTest is test-only");
+        return getNaxOpPso(dev, cache, fn_name_z, order, .mlx_abi);
+    }
+};

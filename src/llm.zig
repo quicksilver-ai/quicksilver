@@ -179,38 +179,64 @@ pub const RmsNormResidualOut = struct {
 };
 
 const StepKvLease = struct {
+    pool: *kv.KvPool,
     ledger: *kv.Ledger,
-    token: kv.LeaseToken,
+    /// `null` only for capture-mode dummy table bindings (no live ledger lease to complete).
+    token: ?kv.LeaseToken,
+    tables: kv.pool.LeaseGpuTables,
 };
 
 pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: ?qs.ArenaMark,
-    cmd: qs.CommandBuffer,
+    /// Owned command buffer (private to `src/llm.zig`, enforced by `zigcheck` `KV-1`).
+    step_cmd: qs.CommandBuffer,
     enc: qs.Encoder,
+    /// The process default order (`QUICKSILVER_MATH_ORDER` / `qs_ext_set_math_order`), read once
+    /// here; every op of the step uses it.
+    order: qs.MathOrder,
     fusion_enabled: bool,
     pending: PendingOp,
     stats: FusionStats,
-    kv_lease: ?StepKvLease = null,
+    /// Owned KV lease (private to `src/llm.zig`, enforced by `zigcheck` `KV-1`).
+    step_kv_lease: ?StepKvLease = null,
+    /// Attached capture graph for `Step.beginCapture` (`null` for live steps; private via `KV-1`).
+    capture_graph: ?*qs.ReplayGraph = null,
+    capture_active: bool = false,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
+        return beginWithWait(ctx, scratch, null, 0);
+    }
+
+    /// Begin a step that waits on `wait_ev` at `wait_val` on the GPU timeline before its compute
+    /// pass (e.g. `DoubleBufferedScheduler` round overlap when `ticket.wait_value > 0`).
+    pub fn beginWithWait(
+        ctx: *qs.Context,
+        scratch: *qs.Arena,
+        wait_ev: ?qs.Event,
+        wait_val: u64,
+    ) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
         if (scratch.ownerHold()) |h| {
             if (h.openCount() > 0) return error.Busy;
         }
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
+        if (wait_ev) |ev| {
+            if (wait_val > 0) try cmd.waitSharedEvent(ev, wait_val);
+        }
         return .{
             .ctx = ctx,
             .scratch = scratch,
             .mark = scratch.mark(),
-            .cmd = cmd,
+            .step_cmd = cmd,
             .enc = try cmd.beginCompute(),
+            .order = ctx.dev.defaultOrder(),
             .fusion_enabled = false,
             .pending = .none,
             .stats = FusionStats.empty,
-            .kv_lease = null,
+            .step_kv_lease = null,
         };
     }
 
@@ -226,54 +252,274 @@ pub const Step = struct {
         return self.stats;
     }
 
-    /// Bind a KV ledger execution lease to this `Step` (`#225` Phase 2 Part 3).
-    /// A `Step` holds at most one lease `{ledger, token}` and is its sole owner: the lease
-    /// completes on the ledger's owner thread in `wait()`, `finish()`, or `abortRecording()`.
-    pub fn bindKv(
+    /// Begin a recorder-only capture `Step` writing dispatches into `graph` (`#225` Lane B).
+    /// Capture steps do not submit to the GPU; call `Step.bindKvForCapture` to reserve KV table
+    /// patch slots, record ops normally, and finish with `step.finish()` (leaving `scratch`
+    /// allocations intact for `ReplayGraph.compactGraphArena`).
+    pub fn beginCapture(ctx: *qs.Context, scratch: *qs.Arena, graph: *qs.ReplayGraph) Error!Step {
+        if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
+        if (scratch.ownerHold()) |h| {
+            if (h.openCount() > 0) return error.Busy;
+        }
+        var enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try enc.attachRecorder(graph);
+        return .{
+            .ctx = ctx,
+            .scratch = scratch,
+            .mark = null,
+            .step_cmd = .{ .vt = ctx.dev.vt, .raw = null },
+            .enc = enc,
+            .order = ctx.dev.defaultOrder(),
+            .fusion_enabled = false,
+            .pending = .none,
+            .stats = FusionStats.empty,
+            .step_kv_lease = null,
+            .capture_graph = graph,
+            .capture_active = true,
+        };
+    }
+
+    /// True if this step was created by `Step.beginCapture`.
+    pub fn isCapture(self: *const Step) bool {
+        return self.capture_graph != null;
+    }
+
+    fn isEncoding(self: *const Step) bool {
+        return if (self.capture_graph != null) self.capture_active else (self.step_cmd.phase() == .encoding);
+    }
+
+    /// Read-only lifecycle phase of this step's underlying command buffer (or capture encoder).
+    pub fn phase(self: *const Step) ?qs.encoder.Phase {
+        if (self.capture_graph != null) {
+            return if (self.capture_active) .encoding else null;
+        }
+        return self.step_cmd.phase();
+    }
+
+    /// Bind dummy KV table tensors tagged with reserved patch IDs `[base, base + 3)` for a
+    /// capture step (`#225` Lane B). Records `KvCaptureMeta` on the target `ReplayGraph` without
+    /// mutating `pool.ledger`.
+    pub fn bindKvForCapture(
         self: *Step,
-        ledger: *kv.Ledger,
+        pool: *kv.KvPool,
+        shape: kv.CaptureShape,
+    ) (Error || kv.Error)!kv.KvLease {
+        const graph = self.capture_graph orelse return error.UnsupportedOperation;
+        if (!self.capture_active) return error.EncoderBeginFailed;
+        if (self.step_kv_lease != null) return kv.Error.ActiveLease;
+        if (graph.kv_capture != null) return error.UnsupportedOperation;
+        if (pool.closed) return kv.Error.InvalidState;
+        if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
+        try pool.ledger.checkOwnerThread();
+        try self.flushPending();
+        if (graph.hasPatchIdAtOrAbove(shape.reserved_patch_base)) return error.InvalidShape;
+
+        const tables = try kv.pool.KvPool.prepareCaptureTables(self.ctx, shape);
+        self.step_kv_lease = .{
+            .pool = pool,
+            .ledger = pool.ledger,
+            .token = null,
+            .tables = tables,
+        };
+        graph.kv_capture = .{
+            .pool_id = pool.id,
+            .batch_size = shape.batch_size,
+            .slot_mapping_len = shape.slot_mapping_len,
+            .max_pages = shape.max_pages,
+            .block_tables_patch_id = shape.reserved_patch_base,
+            .slot_mapping_patch_id = shape.reserved_patch_base + 1,
+            .seq_lens_patch_id = shape.reserved_patch_base + 2,
+        };
+        return .{
+            .id = 0,
+            .pool = pool,
+            .view = .{
+                .id = 0,
+                .entries = &.{},
+                .block_tables = &.{},
+                .slot_mapping = &.{},
+                .seq_lens = &.{},
+                .cow_copies = &.{},
+                .max_pages = shape.max_pages,
+                .pinned_pages = &.{},
+            },
+        };
+    }
+
+    const PaddedReplayTarget = struct {
+        target_batch_size: u32,
+        target_slot_mapping_len: u32,
+    };
+
+    fn bindKvInternal(
+        self: *Step,
+        pool: *kv.KvPool,
         items: []const kv.BindItem,
         opts: kv.BindOptions,
-    ) (Error || kv.Error)!kv.LeaseView {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
-        if (self.kv_lease != null) return kv.Error.ActiveLease;
-        const token = try ledger.bind(self.ctx.queueId(), items, opts);
-        self.kv_lease = .{ .ledger = ledger, .token = token };
-        return ledger.leaseView(token.id).?;
+        padded: ?PaddedReplayTarget,
+    ) (Error || kv.Error)!kv.KvLease {
+        if (self.capture_graph != null) return error.UnsupportedOperation;
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (self.step_kv_lease != null) return kv.Error.ActiveLease;
+        if (pool.closed) return kv.Error.InvalidState;
+        if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
+
+        const p1 = blk: {
+            const token = try pool.ledger.bind(self.ctx.queueId(), items, opts);
+            errdefer pool.ledger.complete(token, .cancelled) catch |err| {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("llm.Step.bindKv: Phase 1 KV lease cancel rollback failed ({s})", .{@errorName(err)});
+                }
+            };
+            const lv = pool.ledger.leaseView(token.id).?;
+            var tables = if (padded) |p|
+                try kv.pool.KvPool.preparePaddedLeaseTables(
+                    self.ctx,
+                    pool.allocator,
+                    lv,
+                    p.target_batch_size,
+                    p.target_slot_mapping_len,
+                    opts.pad_max_pages,
+                )
+            else
+                try kv.pool.KvPool.prepareLeaseTables(self.ctx, lv);
+            errdefer tables.deinit();
+            break :blk .{ .token = token, .view = lv, .tables = tables };
+        };
+
+        self.step_kv_lease = .{
+            .pool = pool,
+            .ledger = pool.ledger,
+            .token = p1.token,
+            .tables = p1.tables,
+        };
+        errdefer self.abortRecording();
+        if (p1.view.cow_copies.len > 0) {
+            try self.flushPending();
+            try pool.encodeCowCopies(self.ctx, &self.enc, p1.view);
+        }
+        return .{ .id = p1.token.id, .pool = pool, .view = p1.view };
+    }
+
+    /// Bind a KV execution lease to this `Step` through `pool` (`#225` Lane A).
+    ///
+    /// Phase 1 (zero encoding, full rollback on error): validates queue affinity and pool state,
+    /// calls `pool.ledger.bind(...)`, and allocates/uploads lease-owned GPU table buffers
+    /// (`block_tables`, `slot_mapping`, `seq_lens`, never in `self.scratch`).
+    /// Phase 2: encodes GPU copy-on-write page prefix copies across all layers; any error aborts
+    /// this `Step`, cancels the lease, and frees the lease-owned table buffers.
+    pub fn bindKv(
+        self: *Step,
+        pool: *kv.KvPool,
+        items: []const kv.BindItem,
+        opts: kv.BindOptions,
+    ) (Error || kv.Error)!kv.KvLease {
+        return self.bindKvInternal(pool, items, opts, null);
+    }
+
+    /// `KvPool.replay`-only Phase 1/2 bind helper allocating padded replay tables (`#225` Lane B).
+    /// Confined to `src/llm.zig` and `src/kv/pool.zig` by `zigcheck` `KV-2`.
+    pub fn bindKvPaddedForReplay(
+        self: *Step,
+        pool: *kv.KvPool,
+        items: []const kv.BindItem,
+        opts: kv.BindOptions,
+        target_batch_size: u32,
+        target_slot_mapping_len: u32,
+    ) (Error || kv.Error)!*const kv.pool.LeaseGpuTables {
+        _ = try self.bindKvInternal(pool, items, opts, .{
+            .target_batch_size = target_batch_size,
+            .target_slot_mapping_len = target_slot_mapping_len,
+        });
+        return &self.step_kv_lease.?.tables;
+    }
+
+    /// `KvPool.replay`-only replay execution helper (`#225` Lane B).
+    /// Confined to `src/llm.zig` and `src/kv/pool.zig` by `zigcheck` `KV-2`.
+    pub fn replayEncodedKvGraph(
+        self: *Step,
+        pool: *const kv.KvPool,
+        graph: *const qs.ReplayGraph,
+        all_patches: []const Tensor,
+        barrier_mode: qs.ReplayGraph.BarrierMode,
+    ) Error!void {
+        if (self.capture_graph != null) return error.UnsupportedOperation;
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        errdefer self.abortRecording();
+        try self.flushPending();
+        for (pool.k_layers) |*b| {
+            if (b.ownerHold()) |own| try self.enc.addHoldForBuf(own, b.raw);
+        }
+        for (pool.v_layers) |*b| {
+            if (b.ownerHold()) |own| try self.enc.addHoldForBuf(own, b.raw);
+        }
+        try graph.replayWithModeForKvPool(&self.enc, all_patches, barrier_mode);
     }
 
     /// Borrow read-only dispatch tables for this step's currently active KV lease, if any.
     pub fn kvLeaseView(self: *const Step) ?kv.LeaseView {
-        const kl = self.kv_lease orelse return null;
-        return kl.ledger.leaseView(kl.token.id);
+        const kl = self.step_kv_lease orelse return null;
+        const tok = kl.token orelse return null;
+        return kl.ledger.leaseView(tok.id);
     }
 
-    /// True while this step holds an uncompleted KV lease token.
+    /// True while this step holds an uncompleted live KV lease token.
     pub fn hasKvLease(self: *const Step) bool {
-        return self.kv_lease != null;
+        const kl = self.step_kv_lease orelse return false;
+        return kl.token != null;
+    }
+
+    fn activeKvLease(self: *const Step, lease: kv.KvLease) Error!*const StepKvLease {
+        if (!self.isEncoding()) return error.EncoderBeginFailed;
+        const kl = &(self.step_kv_lease orelse return error.InvalidShape);
+        if (kl.pool != lease.pool) return error.InvalidShape;
+        if (kl.token) |tok| {
+            if (tok.id != lease.id) return error.InvalidShape;
+        } else {
+            if (lease.id != 0) return error.InvalidShape;
+        }
+        return kl;
     }
 
     fn completeKvLease(self: *Step, wait_res: ?(Error!qs.GpuTiming)) kv.Error!void {
-        const kl = self.kv_lease orelse return;
-        const res: kv.Error!void = if (wait_res) |wr| blk: {
-            if (wr) |_| {
-                break :blk kl.ledger.complete(kl.token, .ok);
-            } else |_| {
-                self.ctx.holdContext().waitForInflightHandlers();
-                if (self.ctx.holdContext().isFaulted()) {
-                    break :blk kl.ledger.abandonFaulted();
+        const kl = self.step_kv_lease orelse return;
+        if (kl.token) |tok| {
+            const res: kv.Error!void = if (wait_res) |wr| blk: {
+                if (wr) |_| {
+                    break :blk kl.ledger.complete(tok, .ok);
+                } else |_| {
+                    self.ctx.holdContext().waitForInflightHandlers();
+                    if (self.ctx.holdContext().isFaulted()) {
+                        break :blk kl.ledger.abandonFaulted();
+                    }
+                    break :blk kl.ledger.complete(tok, .failed);
                 }
-                break :blk kl.ledger.complete(kl.token, .failed);
-            }
-        } else kl.ledger.complete(kl.token, .cancelled);
-        try res;
-        self.kv_lease = null;
+            } else kl.ledger.complete(tok, .cancelled);
+            try res;
+        }
+        self.step_kv_lease.?.tables.deinit();
+        self.step_kv_lease = null;
+    }
+
+    fn releaseCaptureKvTables(self: *Step) void {
+        if (self.step_kv_lease) |*kl| {
+            std.debug.assert(kl.token == null);
+            kl.tables.deinit();
+            self.step_kv_lease = null;
+        }
     }
 
     fn abortRecording(self: *Step) void {
         self.pending = .none;
+        if (self.capture_graph) |g| {
+            self.capture_active = false;
+            self.enc.attachRecorder(null) catch unreachable;
+            g.clear();
+            self.releaseCaptureKvTables();
+            return;
+        }
         self.enc.end();
-        self.cmd.release();
+        self.step_cmd.release();
         self.completeKvLease(null) catch |err| {
             if (std.debug.runtime_safety) {
                 std.debug.panic("llm.Step.abortRecording: KV lease cancel failed ({s})", .{@errorName(err)});
@@ -296,18 +542,85 @@ pub const Step = struct {
 
     /// Submit once. This step remains the owner of the completion handle.
     pub fn submit(self: *Step) Error!void {
-        if (self.cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
+        if (self.capture_graph != null) return error.UnsupportedOperation;
+        if (self.step_cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
         try self.flushPending();
         self.enc.end();
-        try self.cmd.commitAsync();
+        try self.step_cmd.commitAsync();
+    }
+
+    /// True if this step's underlying command buffer currently holds `h` (used by
+    /// `DoubleBufferedScheduler` K20 cross-slot arena guard without exposing `Step.cmd`).
+    pub fn hasHold(self: *const Step, h: *qs.Hold) bool {
+        if (self.capture_graph != null) return false;
+        return self.step_cmd.hasHold(h);
+    }
+
+    /// Attach a graph-level `Hold` covering static `.buffer` bindings (e.g. a compacted
+    /// replay `exec_arena` or model weights) before invoking `KvPool.replay` on this live step.
+    pub fn addGraphHold(self: *Step, h: *qs.Hold) Error!void {
+        if (self.capture_graph != null) return error.UnsupportedOperation;
+        if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        try self.enc.addGraphHold(h);
+    }
+
+    /// Pre-check owner-thread affinity for any bound KV lease before `DoubleBufferedScheduler`
+    /// pops an in-flight slot to wait on it.
+    pub fn checkWaitOwner(self: *const Step) Error!void {
+        if (self.step_kv_lease) |kl| {
+            if (kl.token != null) {
+                kl.ledger.checkOwnerThread() catch return error.Busy;
+            }
+        }
+    }
+
+    /// Submit this step for `DoubleBufferedScheduler`, optionally signaling `signal_ev` at
+    /// `signal_val`, and transfer ownership into the returned `Step` (`#225` D01).
+    /// Leaves `self` in an empty moved-from state so caller `defer step.deinit()` is a no-op;
+    /// clears `mark = null` on the returned in-flight `Step` because `DoubleBufferedScheduler`
+    /// owns its ping-pong arena's reset cadence on the next `beginRound()`.
+    pub fn submitAndTakeForScheduler(self: *Step, signal_ev: ?qs.Event, signal_val: u64) Error!Step {
+        if (self.capture_graph != null) return error.UnsupportedOperation;
+        if (self.step_cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
+        try self.flushPending();
+        self.enc.end();
+        if (signal_ev) |ev| {
+            self.step_cmd.signalSharedEvent(ev, signal_val) catch |e| {
+                self.abortRecording();
+                return e;
+            };
+        }
+        self.step_cmd.commitAsync() catch |e| {
+            self.abortRecording();
+            return e;
+        };
+        const moved: Step = .{
+            .ctx = self.ctx,
+            .scratch = self.scratch,
+            .mark = null,
+            .step_cmd = self.step_cmd.take(),
+            .enc = self.enc,
+            .order = self.order,
+            .fusion_enabled = self.fusion_enabled,
+            .pending = .none,
+            .stats = self.stats,
+            .step_kv_lease = self.step_kv_lease,
+        };
+        self.mark = null;
+        self.pending = .none;
+        self.step_kv_lease = null;
+        return moved;
     }
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {
-        if (self.cmd.phase() != .committed) return error.CommandBufferExecutionFailed;
-        if (self.kv_lease) |kl| {
-            kl.ledger.checkOwnerThread() catch return error.Busy;
+        if (self.capture_graph != null) return error.UnsupportedOperation;
+        if (self.step_cmd.phase() != .committed) return error.CommandBufferExecutionFailed;
+        if (self.step_kv_lease) |kl| {
+            if (kl.token != null) {
+                kl.ledger.checkOwnerThread() catch return error.Busy;
+            }
         }
-        const wait_res = self.cmd.wait();
+        const wait_res = self.step_cmd.wait();
         self.completeKvLease(wait_res) catch |err| switch (err) {
             error.WrongThread => return error.Busy,
             else => {
@@ -322,17 +635,38 @@ pub const Step = struct {
     /// Checked teardown: drains any submitted command buffer, ends/releases the step's
     /// encoder and command buffer, completes any held KV lease on the owner thread, and
     /// restores the scratch arena mark. Returns `Error.Busy` (preserving `self.mark` and
-    /// `self.kv_lease`) if called off the ledger's owner thread or if another uncommitted
+    /// `self.step_kv_lease`) if called off the ledger's owner thread or if another uncommitted
     /// command buffer still holds `scratch`.
     pub fn finish(self: *Step) Error!void {
-        if (self.kv_lease) |kl| {
-            kl.ledger.checkOwnerThread() catch return error.Busy;
+        if (self.capture_graph) |g| {
+            if (self.capture_active) {
+                self.flushPending() catch |err| {
+                    self.abortRecording();
+                    return err;
+                };
+                self.capture_active = false;
+                self.enc.attachRecorder(null) catch unreachable;
+                if (g.kv_capture != null) {
+                    g.checkKvReservedPatches() catch |err| {
+                        g.clear();
+                        self.releaseCaptureKvTables();
+                        return err;
+                    };
+                }
+            }
+            self.releaseCaptureKvTables();
+            return;
+        }
+        if (self.step_kv_lease) |kl| {
+            if (kl.token != null) {
+                kl.ledger.checkOwnerThread() catch return error.Busy;
+            }
         }
         self.pending = .none;
-        const was_committed = (self.cmd.phase() == .committed);
-        const wait_res: ?(Error!qs.GpuTiming) = if (was_committed) self.cmd.wait() else null;
+        const was_committed = (self.step_cmd.phase() == .committed);
+        const wait_res: ?(Error!qs.GpuTiming) = if (was_committed) self.step_cmd.wait() else null;
         self.enc.end();
-        self.cmd.release();
+        self.step_cmd.release();
         self.completeKvLease(wait_res) catch |err| switch (err) {
             error.WrongThread => return error.Busy,
             else => {
@@ -364,21 +698,21 @@ pub const Step = struct {
     }
 
     fn check(self: *Step, op: Op, x: Tensor) Error!void {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (!self.isEncoding()) return error.EncoderBeginFailed;
         try dense(x);
-        if (firstUnsupported(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
+        if (firstUnsupported(self.ctx.dev.vt.kind, self.order, &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
     }
 
     /// Zero-copy strided view of a tensor recorded in this step (no device work).
     pub fn view(self: *Step, t: Tensor, dims: []const i32) Error!Tensor {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (!self.isEncoding()) return error.EncoderBeginFailed;
         try self.flushPending();
         return viewTensor(t, dims);
     }
 
     /// Zero-copy leading-dimension slice recorded in this step (no device work).
     pub fn slice(self: *Step, t: Tensor, start: usize, count: usize) Error!Tensor {
-        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (!self.isEncoding()) return error.EncoderBeginFailed;
         try self.flushPending();
         return sliceTensor(t, start, count);
     }
@@ -396,7 +730,7 @@ pub const Step = struct {
         try self.check(.rms_norm, x);
         const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
+        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.order, x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
             .matched => |m| {
                 errdefer self.abortRecording();
                 try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, residual, weight, sum_out, normed_out, eps);
@@ -431,7 +765,7 @@ pub const Step = struct {
         // bit-exact with unfused `add` + `rmsNorm`.
         if (self.fusion_enabled and self.pending == .add and fusion.isSameView(self.pending.add.out, x)) {
             const p = self.pending.add;
-            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
+            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.order, p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
                 .matched => |m| {
                     self.pending = .none;
                     errdefer self.abortRecording();
@@ -446,7 +780,7 @@ pub const Step = struct {
         }
         try self.flushPending();
         errdefer self.abortRecording();
-        try ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weight, y, eps);
+        try ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weight, y, eps, self.order);
         self.stats.recordUnfused(1);
         return y;
     }
@@ -458,7 +792,7 @@ pub const Step = struct {
         const input = if (x.ndim == 1) try x.reshape(&.{ 1, x.shape[0] }) else x;
         const y = try self.resized(x, width);
         errdefer self.abortRecording();
-        try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y);
+        try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y, self.order);
         self.stats.recordUnfused(1);
         return y;
     }
@@ -520,7 +854,7 @@ pub const Step = struct {
         try self.check(.add, a);
         try same(a, b);
         const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
-        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), a, b)) {
+        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, self.order, a, b)) {
             self.pending = .{ .add = .{ .a = a, .b = b, .out = y } };
             return y;
         }
@@ -563,7 +897,7 @@ pub const Step = struct {
         if (!std.math.isFinite(config.base) or config.base <= 0 or !std.math.isFinite(config.scale)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         errdefer self.abortRecording();
-        try ops.rope(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out, config.dims, config.traditional, config.base, config.scale, config.offset);
+        try ops.rope(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out, config.dims, config.traditional, config.base, config.scale, config.offset, self.order);
         self.stats.recordUnfused(1);
         return out;
     }
@@ -609,7 +943,7 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
         errdefer self.abortRecording();
         if (config.window_size == 0 and config.softcap == 0.0) {
-            try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset);
+            try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset, self.order);
         } else {
             try fused.denseGqaAttention(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, .{
                 .scale = config.scale,
@@ -619,6 +953,71 @@ pub const Step = struct {
                 .softcap = config.softcap,
             });
         }
+        self.stats.recordUnfused(1);
+        return out;
+    }
+
+    /// Direct paged KV append into `layer` using `lease`'s ledger-owned slot mapping (`#225` Lane A).
+    /// `k` and `v` are `[M, HKV, D]` row-contiguous BF16 tensors where `M == lease.view.slot_mapping.len`.
+    pub fn pagedAppend(self: *Step, lease: kv.KvLease, layer: u32, k: Tensor, v: Tensor) Error!void {
+        const kl = try self.activeKvLease(lease);
+        try self.flushPending();
+        try self.check(.append_kv, k);
+        if (v.dtype != k.dtype) return error.InvalidDType;
+        if (k.ndim != 3 or v.ndim != 3 or !std.mem.eql(i32, k.shape[0..3], v.shape[0..3])) return error.InvalidShape;
+        if (@as(u32, @intCast(k.shape[0])) != kl.tables.slot_mapping_len) return error.InvalidShape;
+        if (layer >= kl.pool.num_layers) return error.InvalidShape;
+        errdefer self.abortRecording();
+        try kl.pool.encodePagedAppend(self.ctx, &self.enc, &kl.tables, layer, k, v);
+        self.stats.recordUnfused(1);
+    }
+
+    /// Fused QK-RMSNorm + RoPE + paged KV append into `layer` using `lease`'s slot mapping (`#225` Lane A).
+    /// Returns `[M, cfg.hq, pool.head_dim]` BF16 rotated query tensor allocated from `self.scratch`.
+    pub fn ropePagedAppend(
+        self: *Step,
+        lease: kv.KvLease,
+        layer: u32,
+        qkv: Tensor,
+        q_norm_w: ?Tensor,
+        k_norm_w: ?Tensor,
+        positions: Tensor,
+        cfg: kv.RopeAppendConfig,
+    ) Error!Tensor {
+        const kl = try self.activeKvLease(lease);
+        try self.flushPending();
+        try self.check(.append_kv, qkv);
+        if (positions.dtype != .int32) return error.InvalidDType;
+        const m_u64 = positions.elemCount();
+        if (m_u64 != kl.tables.slot_mapping_len) return error.InvalidShape;
+        if (cfg.hq == 0 or layer >= kl.pool.num_layers) return error.InvalidShape;
+        const m_i32 = std.math.cast(i32, m_u64) orelse return error.InvalidShape;
+        const hq_i32 = std.math.cast(i32, cfg.hq) orelse return error.InvalidShape;
+        const d_i32 = std.math.cast(i32, kl.pool.head_dim) orelse return error.InvalidShape;
+        const out = try self.scratch.allocTensor(&.{ m_i32, hq_i32, d_i32 }, .bfloat16);
+        errdefer self.abortRecording();
+        try kl.pool.encodeRopePagedAppend(self.ctx, &self.enc, &kl.tables, layer, qkv, q_norm_w, k_norm_w, positions, out, cfg);
+        self.stats.recordUnfused(1);
+        return out;
+    }
+
+    /// Paged GQA FlashAttention against `layer` using `lease`'s block tables and `seq_lens` (`#225` Lane A).
+    /// `q` is `[B, SQ, HQ, D]` row-contiguous BF16 where `B == lease.view.entries.len`.
+    pub fn pagedAttention(
+        self: *Step,
+        lease: kv.KvLease,
+        layer: u32,
+        q: Tensor,
+        cfg: kv.PagedAttentionConfig,
+    ) Error!Tensor {
+        const kl = try self.activeKvLease(lease);
+        try self.flushPending();
+        try self.check(.attention, q);
+        if (q.ndim != 4 or q.shape[0] != @as(i32, @intCast(kl.tables.batch_size))) return error.InvalidShape;
+        if (layer >= kl.pool.num_layers) return error.InvalidShape;
+        const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
+        errdefer self.abortRecording();
+        try kl.pool.encodePagedAttention(self.ctx, &self.enc, &kl.tables, layer, q, out, cfg);
         self.stats.recordUnfused(1);
         return out;
     }

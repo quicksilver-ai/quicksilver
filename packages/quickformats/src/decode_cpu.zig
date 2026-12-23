@@ -36,13 +36,13 @@ pub const WeightPlan = struct {
     }
 
     /// Single-owner dense `DTypeTag -> WeightPlan.Layout` mapping.
-    /// Rejects FP8/F64 with `error.UnsupportedDType` and packed integer/bool tags with `error.AmbiguousFormat`.
+    /// Rejects FP8/E8M0/F64 with `error.UnsupportedDType` and packed integer/bool tags with `error.AmbiguousFormat`.
     pub fn layoutForDTypeTag(tag: safetensors_meta.DTypeTag) !Layout {
         return switch (tag) {
             .float32 => .f32_le,
             .float16 => .{ .blocks = .fp16 },
             .bfloat16 => .{ .blocks = .bf16 },
-            .f8_e4m3, .f8_e5m2, .float64 => error.UnsupportedDType,
+            .f8_e4m3, .f8_e5m2, .f8_e8m0, .float64 => error.UnsupportedDType,
             .bool_, .uint8, .int8, .uint16, .int16, .uint32, .int32, .uint64, .int64 => error.AmbiguousFormat,
         };
     }

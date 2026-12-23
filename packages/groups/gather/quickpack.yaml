@@ -1,0 +1,22 @@
+package:
+  name: quickgroup-gather
+  version: 0.1.0
+  publish: false
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "MLX 0.33.0 gather matmul kernels: instantiation wrappers over packages/mlx_stock_metal (MIT, see NOTICE)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+
+dependencies:
+  mlx-stock-metal:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/mlx_stock_metal
+    version: "^0.1.0"

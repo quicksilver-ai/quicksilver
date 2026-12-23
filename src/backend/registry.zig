@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 4`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 6`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -31,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 4;
+pub const QS_BACKEND_ABI_VERSION: u32 = 6;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -139,7 +139,6 @@ pub const QsBackendVTable = extern struct {
     buffer_alloc: ?*const fn (?*anyopaque, usize, u8, ?*QsBackendRawBuffer) callconv(.c) c_int,
     buffer_wrap_host_nocopy: ?*const fn (?*anyopaque, ?*anyopaque, usize, ?*?*anyopaque) callconv(.c) c_int,
     buffer_retain: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque,
-    buffer_purge: ?*const fn (?*anyopaque) callconv(.c) void,
     buffer_release: ?*const fn (?*anyopaque) callconv(.c) void,
     copy_h2d: ?*const fn (?*anyopaque, ?*anyopaque, ?[*]u8, usize, usize, ?[*]const u8, usize) callconv(.c) c_int,
     copy_d2h: ?*const fn (?*anyopaque, ?[*]u8, usize, ?*anyopaque, ?[*]const u8, usize, usize) callconv(.c) c_int,
@@ -181,8 +180,8 @@ pub const QsBackendVTable = extern struct {
     enc_end: ?*const fn (?*anyopaque) callconv(.c) void,
     cmd_add_completed_handler: ?*const fn (?*anyopaque, ?CmdCompletedFn, ?*anyopaque) callconv(.c) c_int,
     cmd_commit_async: ?*const fn (?*anyopaque) callconv(.c) c_int,
-    cmd_wait: ?*const fn (?*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
-    cmd_commit_and_wait: ?*const fn (?*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
+    cmd_wait: ?*const fn (?*anyopaque, u64, ?*QsBackendTiming) callconv(.c) c_int,
+    cmd_commit_and_wait: ?*const fn (?*anyopaque, u64, ?*QsBackendTiming) callconv(.c) c_int,
     cmd_release: ?*const fn (?*anyopaque) callconv(.c) void,
 
     last_error: ?*const fn (?[*]u8, usize) callconv(.c) usize,
@@ -240,7 +239,6 @@ pub const SLOT_MAP = [_]SlotMapping{
     .{ .hal_name = "bufferAlloc", .c_name = "buffer_alloc", .shape = .buffer_alloc },
     .{ .hal_name = "bufferWrapHostNoCopy", .c_name = "buffer_wrap_host_nocopy", .shape = .buffer_wrap },
     .{ .hal_name = "bufferRetain", .c_name = "buffer_retain", .shape = .buffer_retain },
-    .{ .hal_name = "bufferPurge", .c_name = "buffer_purge", .shape = .void_1 },
     .{ .hal_name = "bufferRelease", .c_name = "buffer_release", .shape = .void_1 },
     .{ .hal_name = "copyH2D", .c_name = "copy_h2d", .shape = .copy_h2d },
     .{ .hal_name = "copyD2H", .c_name = "copy_d2h", .shape = .copy_d2h },
@@ -1046,11 +1044,11 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             const f = slotFn(c) orelse return missing_err;
             if (f(cmd) != 0) return Error.CommandBufferCommitFailed;
         }
-        fn callCmdTiming(cmd: *anyopaque) Error!Timing {
+        fn callCmdTiming(cmd: *anyopaque, spin_ns: u64) Error!Timing {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
             var t: QsBackendTiming = .{};
-            if (f(cmd, &t) != 0) return Error.CommandBufferExecutionFailed;
+            if (f(cmd, spin_ns, &t) != 0) return Error.CommandBufferExecutionFailed;
             return .{ .start_s = t.start_s, .end_s = t.end_s };
         }
         fn callLastError() []const u8 {
@@ -1386,9 +1384,9 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             hal_fn(c) catch return -1;
             return 0;
         }
-        fn callCmdTiming(c_opt: ?*anyopaque, out_t_opt: ?*QsBackendTiming) callconv(.c) c_int {
+        fn callCmdTiming(c_opt: ?*anyopaque, spin_ns: u64, out_t_opt: ?*QsBackendTiming) callconv(.c) c_int {
             const c = c_opt orelse return -1;
-            const t = hal_fn(c) catch return -1;
+            const t = hal_fn(c, spin_ns) catch return -1;
             if (out_t_opt) |out_t| {
                 out_t.* = .{ .start_s = t.start_s, .end_s = t.end_s };
             }
@@ -1600,7 +1598,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             return failBackendLoad(
                 declared,
                 &local_diag,
-                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 4 (PluginAbiMismatch): ",
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 6 (PluginAbiMismatch): ",
                 path_z,
                 Error.PluginAbiMismatch,
             );
@@ -1775,7 +1773,8 @@ fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
 }
 
 fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
-    const suffix = builtin.target.dynamicLibSuffix();
+    const lib_target = hal.catalog.sharedLibTargetForOs(hal.catalog.osNameFromTag(builtin.os.tag)) orelse return 0;
+    const suffix = lib_target.suffix;
     const allocator = std.heap.c_allocator;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (dir_path.len >= path_buf.len) return 0;

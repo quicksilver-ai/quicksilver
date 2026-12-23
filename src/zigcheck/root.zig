@@ -13,6 +13,7 @@ pub const walk = @import("walk.zig");
 pub const ast = @import("ast.zig");
 pub const rules = @import("rules.zig");
 pub const ep1 = @import("ep1.zig");
+pub const twin_ns = @import("twin_ns.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
 
@@ -248,6 +249,26 @@ pub const NoMethodOnCallResult = struct {
     forbidden_methods: []const []const u8,
 };
 
+/// Forbids a hardcoded integer literal (e.g. `1024`) as a threadgroup launch size in
+/// `launchThreadgroups`/`launchThreads`/`dispatchThreadgroups`/`dispatchThreads` or `tg_x`/`tg2`
+/// launch-size bindings outside declared owners (#1293 follow-up).
+pub const NoLiteralLaunchSize = struct {
+    forbidden_value: u64 = 1024,
+};
+
+/// One module declaring a `pub const <twin_namespace> = struct { pub fn ... }` wrapper table.
+pub const TwinModule = struct {
+    path: []const u8,
+    receivers: []const []const u8,
+};
+
+/// Refuses direct references in scoped files to `<receiver>.<fn>` (or `@field(<receiver>, "<fn>")`)
+/// when `<receiver>.<twin_namespace>.<fn>` exists in the corresponding module's AST (`MO-3`, #919).
+pub const RequireTwinNamespace = struct {
+    twin_namespace: []const u8 = "mlx_abi",
+    modules: []const TwinModule,
+};
+
 /// Enforces Rule EP-1 (error-path test coverage, test-root listing, and shrink-only uncovered
 /// ratchet) across one package scope.
 pub const ErrorPathCoverage = struct {
@@ -280,6 +301,8 @@ pub const Rule = union(enum) {
     /// Forbids raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (a..b)` range bounds
     /// outside owners so shape-product guards go through a checked helper (#1140).
     no_raw_mul_in_len_guard: void,
+    no_literal_launch_size: NoLiteralLaunchSize,
+    require_twin_namespace: RequireTwinNamespace,
     error_path_coverage: ErrorPathCoverage,
 };
 

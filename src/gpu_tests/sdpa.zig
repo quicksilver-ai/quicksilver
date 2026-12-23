@@ -1,4 +1,4 @@
-//! Scaled dot-product attention parity and determinism (denseSdpaBf16, split-K, ops.sdpa fast_lossless).
+//! Scaled dot-product attention parity and determinism (denseSdpaBf16, ops.sdpa fast_lossless, the MLX-order decode owner).
 //! New tests go in the matching src/gpu_tests/<area>.zig file.
 
 const std = @import("std");
@@ -152,406 +152,6 @@ test "gpu: denseSdpaBf16 (GQA HQ=16, HKV=2, D=256 causal) parity" {
     defer ref.deinit(std.testing.allocator);
 
     try o.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
-    try case.finish();
-}
-
-test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repeat determinism" {
-    var ctx = try qs.Context.init(std.testing.allocator);
-    defer ctx.deinit();
-
-    for ([_]struct { causal: bool, seed: u64 }{
-        .{ .causal = true, .seed = 0x5d9a_0201 },
-        .{ .causal = false, .seed = 0x5d9a_0202 },
-    }) |cfg| {
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = cfg.seed });
-        defer case.deinit();
-
-        const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 5, .SK = 257, .D = 256, .S = 8 });
-        const n_splits: u32 = @intCast(d.S);
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
-        const causal_off: u32 = if (cfg.causal)
-            @intCast(try case.offset("causal_off", 17, d.SK - d.SQ + 1))
-        else
-            0;
-
-        const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .q, .metal),
-        });
-        // `denseSdpaSplitKBf16` at D=256 requires 4-element-aligned outer strides (`bfloat4`),
-        // so `stride_align = 4` keeps k_ss > D, k_sh > SK*k_ss, and k_sb > HKV*k_sh while honoring alignment.
-        const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
-            .stride_align = 4,
-        });
-        const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
-            .stride_align = 4,
-        });
-        const pm = try case.scratch("pm", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
-        });
-        const pl = try case.scratch("pl", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
-        });
-        const po = try case.scratch("po", .float32, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
-        });
-        const out_ref = try case.output("out_ref", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
-        });
-        const out_sk1 = try case.output("out_sk1", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-        });
-        const out_sk2 = try case.output("out_sk2", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-        });
-
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out_ref.tensor, scale, cfg.causal, causal_off);
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out_sk1.tensor, scale, cfg.causal, causal_off, n_splits);
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out_sk2.tensor, scale, cfg.causal, causal_off, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        // 1. Strict 0-ULP bit-for-bit repeat determinism between split-K runs.
-        try out_sk1.expectSameAs(u16, out_sk2);
-
-        // 2. Tight per-element analytical floor check against independent CPU f64 reference.
-        const ref = try computeSdpaRefBf16(
-            std.testing.allocator,
-            try q.logical(u16),
-            try k.logical(u16),
-            try v.logical(u16),
-            @intCast(d.B),
-            @intCast(d.HQ),
-            @intCast(d.HKV),
-            @intCast(d.SQ),
-            @intCast(d.SK),
-            @intCast(d.D),
-            scale,
-            cfg.causal,
-            causal_off,
-            false,
-        );
-        defer ref.deinit(std.testing.allocator);
-
-        try out_ref.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
-        try out_sk1.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
-        try out_sk2.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
-        try case.finish();
-    }
-}
-
-test "gpu: denseSdpaSplitKBf16 contract rejects single-clause k/v/out mismatches" {
-    var ctx = try qs.Context.init(std.testing.allocator);
-    defer ctx.deinit();
-
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0301 });
-    defer case.deinit();
-
-    const d = try case.dims(.{ .B = 3, .HQ = 8, .HKV = 2, .SQ = 5, .SK = 67, .D = 64, .S = 4 });
-    const n_splits: u32 = @intCast(d.S);
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
-
-    const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .q, .metal),
-    });
-    const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
-    });
-    const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
-    });
-    const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-    });
-    const pm = try case.scratch("pm", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
-    });
-    const pl = try case.scratch("pl", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
-    });
-    const po = try case.scratch("po", .float32, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
-    });
-    const po_bf16 = try case.scratch("po_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_mlx_2pass_bf16_contract, .partial_o, .metal),
-    });
-
-    // Ten single-clause k/v/out shape mismatches on denseSdpaSplitKBf16.
-    const k_bad_b = try case.input("k_bad_b", .bfloat16, &.{ d.B + 1, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
-    });
-    const k_bad_d = try case.input("k_bad_d", .bfloat16, &.{ d.B, d.HKV, d.SK, @divExact(d.D, 2) }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
-    });
-    const v_bad_b = try case.input("v_bad_b", .bfloat16, &.{ d.B + 1, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
-    });
-    const v_bad_hkv = try case.input("v_bad_hkv", .bfloat16, &.{ d.B, d.HKV + 2, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
-    });
-    const v_bad_sk = try case.input("v_bad_sk", .bfloat16, &.{ d.B, d.HKV, d.SK - 3, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
-    });
-    const v_bad_d = try case.input("v_bad_d", .bfloat16, &.{ d.B, d.HKV, d.SK, @divExact(d.D, 2) }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
-    });
-    const o_bad_b = try case.scratch("o_bad_b", .bfloat16, &.{ d.B + 1, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-    });
-    const o_bad_hq = try case.scratch("o_bad_hq", .bfloat16, &.{ d.B, @divExact(d.HQ, 2), d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-    });
-    const o_bad_sq = try case.scratch("o_bad_sq", .bfloat16, &.{ d.B, d.HQ, d.SQ + 2, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-    });
-    const o_bad_d = try case.scratch("o_bad_d", .bfloat16, &.{ d.B, d.HQ, d.SQ, @divExact(d.D, 2) }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-    });
-
-    const shape_cases = [_]struct { kt: qs.Tensor, vt: qs.Tensor, ot: qs.Tensor }{
-        .{ .kt = k_bad_b.tensor, .vt = v.tensor, .ot = out.tensor },
-        .{ .kt = k_bad_d.tensor, .vt = v.tensor, .ot = out.tensor },
-        .{ .kt = k.tensor, .vt = v_bad_b.tensor, .ot = out.tensor },
-        .{ .kt = k.tensor, .vt = v_bad_hkv.tensor, .ot = out.tensor },
-        .{ .kt = k.tensor, .vt = v_bad_sk.tensor, .ot = out.tensor },
-        .{ .kt = k.tensor, .vt = v_bad_d.tensor, .ot = out.tensor },
-        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_b.tensor },
-        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_hq.tensor },
-        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_sq.tensor },
-        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_d.tensor },
-    };
-
-    for (shape_cases) |sc| {
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, sc.kt, sc.vt, pm.tensor, pl.tensor, po.tensor, sc.ot, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expectError(qs.Error.InvalidShape, res);
-    }
-
-    // Sibling SDPA entry points must refuse single-clause k/v/out mismatches as well.
-    {
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const r_dense = qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v_bad_sk.tensor, out.tensor, scale, false, 0);
-        const r_2pass = qs.ops.denseSdpaMlx2PassBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, po_bf16.tensor, pm.tensor, pl.tensor, o_bad_sq.tensor, scale, false, 0, n_splits);
-        const r_prefill = qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_bad_d.tensor, v.tensor, out.tensor, scale, false, 0);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expectError(qs.Error.InvalidShape, r_dense);
-        try std.testing.expectError(qs.Error.InvalidShape, r_2pass);
-        try std.testing.expectError(qs.Error.InvalidShape, r_prefill);
-    }
-
-    // Single-clause dtype and layout mismatches on k/v/out.
-    const k_f32 = try case.input("k_f32", .float32, &.{ d.B, d.HKV, d.SK, d.D }, .{});
-    const v_f32 = try case.input("v_f32", .float32, &.{ d.B, d.HKV, d.SK, d.D }, .{});
-    const o_f32 = try case.scratch("o_f32", .float32, &.{ d.B, d.HQ, d.SQ, d.D }, .{});
-    var k_bad_stride = k.tensor;
-    k_bad_stride.strides[3] = 2;
-    const o_strided = try case.scratch("o_strided", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = .default_inner_unit,
-    });
-    {
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const r_kd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_f32.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
-        const r_vd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v_f32.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
-        const r_od = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, o_f32.tensor, scale, false, 0, n_splits);
-        const r_ks = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_bad_stride, v.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
-        const r_os = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, o_strided.tensor, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expectError(qs.Error.InvalidDType, r_kd);
-        try std.testing.expectError(qs.Error.InvalidDType, r_vd);
-        try std.testing.expectError(qs.Error.InvalidDType, r_od);
-        try std.testing.expectError(qs.Error.InvalidShape, r_ks);
-        try std.testing.expectError(qs.Error.InvalidShape, r_os);
-    }
-
-    // Valid control succeeds cleanly and matches CPU f64 reference within analytical BF16 floor.
-    {
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
-    const ref = try computeSdpaRefBf16(
-        std.testing.allocator,
-        try q.logical(u16),
-        try k.logical(u16),
-        try v.logical(u16),
-        @intCast(d.B),
-        @intCast(d.HQ),
-        @intCast(d.HKV),
-        @intCast(d.SQ),
-        @intCast(d.SK),
-        @intCast(d.D),
-        scale,
-        false,
-        0,
-        false,
-    );
-    defer ref.deinit(std.testing.allocator);
-    try out.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
-    try case.finish();
-}
-
-test "gpu: denseSdpaSplitKBf16 contract rejects undersized/wrong-dtype/strided partials without sentinel overwrite" {
-    var ctx = try qs.Context.init(std.testing.allocator);
-    defer ctx.deinit();
-
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0401 });
-    defer case.deinit();
-
-    const d = try case.dims(.{ .B = 3, .HQ = 6, .HKV = 2, .SQ = 5, .SK = 67, .D = 64, .S = 4 });
-    const n_splits: u32 = @intCast(d.S);
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
-    const PAD = test_operands.OUTPUT_PAD_BYTE;
-
-    const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .q, .metal),
-    });
-    const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
-    });
-    const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
-    });
-    const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
-    });
-
-    const ml_full_elems: usize = @intCast(d.B * d.HQ * d.SQ * d.S);
-    const pm_valid = try case.scratch("pm", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
-    });
-    const pl_valid = try case.scratch("pl", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
-    });
-    const po_valid = try case.scratch("po", .float32, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
-    });
-
-    // 1. partial_o one split short: must be refused and leave every sentinel byte untouched.
-    {
-        var po_short = po_valid.tensor;
-        const short_s: i64 = @intCast(d.S - 1);
-        po_short.shape[3] = d.S - 1;
-        po_short.strides[4] = 1;
-        po_short.strides[3] = d.D;
-        po_short.strides[2] = short_s * d.D;
-        po_short.strides[1] = @as(i64, d.SQ) * po_short.strides[2];
-        po_short.strides[0] = @as(i64, d.HQ) * po_short.strides[1];
-
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_short, out.tensor, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expectError(qs.Error.InvalidShape, res);
-        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
-    }
-
-    // 2. partial_m and partial_l undersized by one element: refused, sentinel bytes untouched.
-    {
-        var ml_short = pm_valid.tensor;
-        ml_short.ndim = 1;
-        ml_short.shape = @splat(0);
-        ml_short.strides = @splat(0);
-        ml_short.shape[0] = @intCast(ml_full_elems - 1);
-        ml_short.strides[0] = 1;
-
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, ml_short, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
-        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, ml_short, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expectError(qs.Error.InvalidShape, r_pm);
-        try std.testing.expectError(qs.Error.InvalidShape, r_pl);
-        for (pm_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
-        for (pl_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
-        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
-    }
-
-    // 3. Wrong dtype on partial_o / partial_m / partial_l -> InvalidDType, sentinel untouched.
-    const po_bf16 = try case.scratch("po_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
-    });
-    const pm_bf16 = try case.scratch("pm_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
-    });
-    const pl_bf16 = try case.scratch("pl_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
-    });
-    {
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_bf16.tensor, out.tensor, scale, false, 0, n_splits);
-        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_bf16.tensor, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
-        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_bf16.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expectError(qs.Error.InvalidDType, r_po);
-        try std.testing.expectError(qs.Error.InvalidDType, r_pm);
-        try std.testing.expectError(qs.Error.InvalidDType, r_pl);
-        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
-    }
-
-    // 4. Non-contiguous partial_o / partial_m / partial_l -> InvalidShape, sentinel untouched.
-    var po_strided = po_valid.tensor;
-    po_strided.strides[3] = d.D * 2;
-    var pm_strided = pm_valid.tensor;
-    pm_strided.strides[3] = 2;
-    var pl_strided = pl_valid.tensor;
-    pl_strided.strides[3] = 2;
-    {
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_strided, out.tensor, scale, false, 0, n_splits);
-        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_strided, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
-        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_strided, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expectError(qs.Error.InvalidShape, r_po);
-        try std.testing.expectError(qs.Error.InvalidShape, r_pm);
-        try std.testing.expectError(qs.Error.InvalidShape, r_pl);
-        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
-    }
-
-    // 5. Valid control: full-sized partials leave leading/trailing sentinel pads intact (checked by `case.finish()`)
-    //    and `out` matches the independent f64 CPU reference over padded non-uniform GQA Q/K/V.
-    {
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
-    const ref = try computeSdpaRefBf16(
-        std.testing.allocator,
-        try q.logical(u16),
-        try k.logical(u16),
-        try v.logical(u16),
-        @intCast(d.B),
-        @intCast(d.HQ),
-        @intCast(d.HKV),
-        @intCast(d.SQ),
-        @intCast(d.SK),
-        @intCast(d.D),
-        scale,
-        false,
-        0,
-        false,
-    );
-    defer ref.deinit(std.testing.allocator);
-    try out.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
     try case.finish();
 }
 
@@ -1089,9 +689,6 @@ test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) 
 
     // N=2, L_in=7, C_in=6, C_out=4, K_w=3, stride=2, padding=1, dilation=2, groups=2
     // L_out = (7 + 2*1 - 2*(3 - 1) - 1) / 2 + 1 = 3.
-    const x_sh = [_]c_int{ 2, 7, 6 };
-    const w_sh = [_]c_int{ 4, 3, 3 };
-
     var x_f32: [2 * 7 * 6]f32 = undefined;
     var w_f32: [4 * 3 * 3]f32 = undefined;
     var x_bf: [2 * 7 * 6]u16 = undefined;
@@ -1105,32 +702,45 @@ test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) 
         w_bf[i] = qs.f32ToBf16(w_f32[i]);
     }
 
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
     // 1. qs_conv1d_f32
     {
-        const xa = m.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 3, .float32);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_f32), &w_sh, 3, .float32);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B01_0001 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_f32", .float32, &.{ 2, 7, 6 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &x_f32 },
+        });
+        const w_op = try case.mlxInput("w_f32", .float32, &.{ 4, 3, 3 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &w_f32 },
+        });
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, xa, wa, 2, 1, 2, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, x_op.mlx_arr.?, w_op.mlx_arr.?, 2, 1, 2, 2, s));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_conv1d_f32, try elemSlice5bReadF32(out, 24));
+        try case.finish();
     }
 
     // 2. qs_conv1d_bf16
     {
-        const xa = m.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 3, .bfloat16);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_bf), &w_sh, 3, .bfloat16);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B01_0002 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_bf16", .bfloat16, &.{ 2, 7, 6 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &x_bf },
+        });
+        const w_op = try case.mlxInput("w_bf16", .bfloat16, &.{ 4, 3, 3 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &w_bf },
+        });
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, xa, wa, 2, 1, 2, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, x_op.mlx_arr.?, w_op.mlx_arr.?, 2, 1, 2, 2, s));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_conv1d_bf16, try elemSlice5bReadBf16(out, 24));
+        try case.finish();
     }
 }
 
@@ -1178,14 +788,20 @@ test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, ma
         0x7f, 0xff,
     };
     comptime std.debug.assert(inputs.len == expected.len);
-    const sh = [_]c_int{inputs.len};
-    const in_arr = m.mlx_array_new_data(@ptrCast(&inputs), &sh, 1, .float32);
-    defer _ = m.mlx_array_free(in_arr);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B02_0001 });
+    defer case.deinit();
+    const in_op = try case.mlxInput("in_f32", .float32, &.{@intCast(inputs.len)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &inputs },
+    });
     var out = m.mlx_array_new();
     defer _ = m.mlx_array_free(out);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_to_fp8(&out, in_arr, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_to_fp8(&out, in_op.mlx_arr.?, s));
     const got = try elemSlice5bReadU8(out, inputs.len);
     try std.testing.expectEqualSlices(u8, &expected, got);
+    try case.finish();
 }
 
 test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask skip, GQA hv>hk) bit-exact vs Stock MLX 0.33.0" {
@@ -1194,13 +810,6 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
     defer _ = m.mlx_stream_free(s);
 
     // B=2, T=4, HK=2, HV=4 (GQA factor 2), DK=8, DV=6.
-    const q_sh = [_]c_int{ 2, 4, 2, 8 };
-    const v_sh = [_]c_int{ 2, 4, 4, 6 };
-    const g3_sh = [_]c_int{ 2, 4, 4 };
-    const g4_sh = [_]c_int{ 2, 4, 4, 8 };
-    const init_sh = [_]c_int{ 2, 4, 6, 8 };
-    const mask_sh = [_]c_int{ 2, 4 };
-
     var q_h: [128]f32 = undefined;
     var k_h: [128]f32 = undefined;
     var v_h: [192]f32 = undefined;
@@ -1220,28 +829,31 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
     for (0..g4_h.len) |i| g4_h[i] = @as(f32, 0.5) + @as(f32, 0.4) * elemSlice5bNdF32(0x6D0005, i);
     for (0..init_h.len) |i| init_h[i] = elemSlice5bNdF32(0x6D0007, i);
     // Mask skips (b=0,t=1), (b=1,t=0), (b=1,t=3): output y=0, state preserved unchanged.
-    const mask_h = [_]bool{ true, false, true, true, false, true, true, false };
+    const mask_h = [_]u8{ 1, 0, 1, 1, 0, 1, 1, 0 };
 
-    const q_arr = m.mlx_array_new_data(@ptrCast(&q_h), &q_sh, 4, .float32);
-    const k_arr = m.mlx_array_new_data(@ptrCast(&k_h), &q_sh, 4, .float32);
-    const v_arr = m.mlx_array_new_data(@ptrCast(&v_h), &v_sh, 4, .float32);
-    const g3_arr = m.mlx_array_new_data(@ptrCast(&g3_h), &g3_sh, 3, .float32);
-    const g4_arr = m.mlx_array_new_data(@ptrCast(&g4_h), &g4_sh, 4, .float32);
-    const beta_arr = m.mlx_array_new_data(@ptrCast(&beta_h), &g3_sh, 3, .float32);
-    const init_arr = m.mlx_array_new_data(@ptrCast(&init_h), &init_sh, 4, .float32);
-    const mask_arr = m.mlx_array_new_data(@ptrCast(&mask_h), &mask_sh, 2, .bool_);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B03_0001 });
+    defer case.deinit();
+
+    const q_op = try case.mlxInput("q", .float32, &.{ 2, 4, 2, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &q_h } });
+    const k_op = try case.mlxInput("k", .float32, &.{ 2, 4, 2, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &k_h } });
+    const v_op = try case.mlxInput("v", .float32, &.{ 2, 4, 4, 6 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &v_h } });
+    const g3_op = try case.mlxInput("g3", .float32, &.{ 2, 4, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &g3_h } });
+    const g4_op = try case.mlxInput("g4", .float32, &.{ 2, 4, 4, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &g4_h } });
+    const beta_op = try case.mlxInput("beta", .float32, &.{ 2, 4, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &beta_h } });
+    const init_op = try case.mlxInput("init", .float32, &.{ 2, 4, 6, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &init_h } });
+    const mask_op = try case.mlxInput("mask", .bool_, &.{ 2, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &mask_h } });
+    const q_arr = q_op.mlx_arr.?;
+    const k_arr = k_op.mlx_arr.?;
+    const v_arr = v_op.mlx_arr.?;
+    const g3_arr = g3_op.mlx_arr.?;
+    const g4_arr = g4_op.mlx_arr.?;
+    const beta_arr = beta_op.mlx_arr.?;
+    const init_arr = init_op.mlx_arr.?;
+    const mask_arr = mask_op.mlx_arr.?;
     const null_arr = m.mlx_array_new();
-    defer {
-        _ = m.mlx_array_free(q_arr);
-        _ = m.mlx_array_free(k_arr);
-        _ = m.mlx_array_free(v_arr);
-        _ = m.mlx_array_free(g3_arr);
-        _ = m.mlx_array_free(g4_arr);
-        _ = m.mlx_array_free(beta_arr);
-        _ = m.mlx_array_free(init_arr);
-        _ = m.mlx_array_free(mask_arr);
-        _ = m.mlx_array_free(null_arr);
-    }
+    defer _ = m.mlx_array_free(null_arr);
 
     // Case A: 3D gates, null initial state, null mask (p[5]=0, p[6]=0, p[7]=0).
     {
@@ -1276,6 +888,7 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_b_y, try elemSlice5bReadF32(y_a, 192));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_b_st, try elemSlice5bReadF32(st_a, 384));
     }
+    try case.finish();
 }
 
 test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0" {
@@ -1294,11 +907,12 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
     // Rows=3, width=37 (non-multiple-of-32 exercises inactive simd lanes; row 2 is constant 3.3 to exercise eps floor).
     const ROWS: usize = 3;
     const W: usize = 37;
-    const x_sh = [_]c_int{ ROWS, W };
-    const w_sh = [_]c_int{W};
     const eps: f32 = 1e-5;
     const null_arr = m.mlx_array_new();
     defer _ = m.mlx_array_free(null_arr);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
 
     var x_f32: [ROWS * W]f32 = undefined;
     var wt_f32: [W]f32 = undefined;
@@ -1313,54 +927,50 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
 
     // 1. qs_ln_f32 (with weight+bias AND without weight/bias)
     {
-        const xa = m.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 2, .float32);
-        const wa = m.mlx_array_new_data(@ptrCast(&wt_f32), &w_sh, 1, .float32);
-        const ba = m.mlx_array_new_data(@ptrCast(&bi_f32), &w_sh, 1, .float32);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-            _ = m.mlx_array_free(ba);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B04_0001 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_f32", .float32, &.{ ROWS, W }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &x_f32 } });
+        const w_op = try case.mlxInput("w_f32", .float32, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &wt_f32 } });
+        const b_op = try case.mlxInput("b_f32", .float32, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &bi_f32 } });
         var o1 = m.mlx_array_new();
         var o2 = m.mlx_array_new();
         defer {
             _ = m.mlx_array_free(o1);
             _ = m.mlx_array_free(o2);
         }
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, x_op.mlx_arr.?, w_op.mlx_arr.?, b_op.mlx_arr.?, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, x_op.mlx_arr.?, null_arr, null_arr, eps, s));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_ln_f32_aff, try elemSlice5bReadF32(o1, ROWS * W));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_ln_f32_bare, try elemSlice5bReadF32(o2, ROWS * W));
+        try case.finish();
     }
 
     // 2. qs_ln_f16 (with weight+bias AND without weight/bias)
     {
-        var x_h: [ROWS * W]f16 = undefined;
-        var w_h: [W]f16 = undefined;
-        var b_h: [W]f16 = undefined;
-        for (0..ROWS * W) |i| x_h[i] = @floatCast(x_f32[i]);
+        var x_h: [ROWS * W]u16 = undefined;
+        var w_h: [W]u16 = undefined;
+        var b_h: [W]u16 = undefined;
+        for (0..ROWS * W) |i| x_h[i] = @bitCast(@as(f16, @floatCast(x_f32[i])));
         for (0..W) |j| {
-            w_h[j] = @floatCast(wt_f32[j]);
-            b_h[j] = @floatCast(bi_f32[j]);
+            w_h[j] = @bitCast(@as(f16, @floatCast(wt_f32[j])));
+            b_h[j] = @bitCast(@as(f16, @floatCast(bi_f32[j])));
         }
-        const xa = m.mlx_array_new_data(@ptrCast(&x_h), &x_sh, 2, .float16);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_h), &w_sh, 1, .float16);
-        const ba = m.mlx_array_new_data(@ptrCast(&b_h), &w_sh, 1, .float16);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-            _ = m.mlx_array_free(ba);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B04_0002 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_f16", .float16, &.{ ROWS, W }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &x_h } });
+        const w_op = try case.mlxInput("w_f16", .float16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_h } });
+        const b_op = try case.mlxInput("b_f16", .float16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &b_h } });
         var o1 = m.mlx_array_new();
         var o2 = m.mlx_array_new();
         defer {
             _ = m.mlx_array_free(o1);
             _ = m.mlx_array_free(o2);
         }
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, x_op.mlx_arr.?, w_op.mlx_arr.?, b_op.mlx_arr.?, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, x_op.mlx_arr.?, null_arr, null_arr, eps, s));
         try elemSlice5bExpectExactF16Bits(&elem_slice5b_mlx_ln_f16_aff, try elemSlice5bReadF16(o1, ROWS * W));
         try elemSlice5bExpectExactF16Bits(&elem_slice5b_mlx_ln_f16_bare, try elemSlice5bReadF16(o2, ROWS * W));
+        try case.finish();
     }
 
     // 3. qs_ln_bf16 (with weight+bias AND without weight/bias)
@@ -1373,24 +983,22 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
             w_bf[j] = qs.f32ToBf16(wt_f32[j]);
             b_bf[j] = qs.f32ToBf16(bi_f32[j]);
         }
-        const xa = m.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 2, .bfloat16);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_bf), &w_sh, 1, .bfloat16);
-        const ba = m.mlx_array_new_data(@ptrCast(&b_bf), &w_sh, 1, .bfloat16);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-            _ = m.mlx_array_free(ba);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B04_0003 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_bf16", .bfloat16, &.{ ROWS, W }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &x_bf } });
+        const w_op = try case.mlxInput("w_bf16", .bfloat16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_bf } });
+        const b_op = try case.mlxInput("b_bf16", .bfloat16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &b_bf } });
         var o1 = m.mlx_array_new();
         var o2 = m.mlx_array_new();
         defer {
             _ = m.mlx_array_free(o1);
             _ = m.mlx_array_free(o2);
         }
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, x_op.mlx_arr.?, w_op.mlx_arr.?, b_op.mlx_arr.?, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, x_op.mlx_arr.?, null_arr, null_arr, eps, s));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_ln_bf16_aff, try elemSlice5bReadBf16(o1, ROWS * W));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_ln_bf16_bare, try elemSlice5bReadBf16(o2, ROWS * W));
+        try case.finish();
     }
 }
 
@@ -1411,11 +1019,9 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
 
     // Part 1: SK = 16, B=1, HQ=4, HKV=2, SQ=3, D=64 with explicit additive array mask + sinks.
     // Dispatches qs_sdpa_masked_bf16 (fast_lossless), qs_sdpa_masked_mlx_bf16 (mlx), and qs_sdpa_masked_mlx_f32 (mlx).
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
     {
-        const q_sh = [_]c_int{ 1, 4, 3, 64 };
-        const kv_sh = [_]c_int{ 1, 2, 16, 64 };
-        const m_sh = [_]c_int{ 1, 4, 3, 16 };
-        const sk_sh = [_]c_int{4};
         const scale: f32 = 0.125;
 
         var q_f: [768]f32 = undefined;
@@ -1456,22 +1062,19 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             qs.types.setMathOrder(.fast_lossless);
             const s = m.mlx_default_gpu_stream_new();
             defer _ = m.mlx_stream_free(s);
-            const qa = m.mlx_array_new_data(@ptrCast(&q_bf), &q_sh, 4, .bfloat16);
-            const ka = m.mlx_array_new_data(@ptrCast(&k_bf), &kv_sh, 4, .bfloat16);
-            const va = m.mlx_array_new_data(@ptrCast(&v_bf), &kv_sh, 4, .bfloat16);
-            const ma = m.mlx_array_new_data(@ptrCast(&mask_bf), &m_sh, 4, .bfloat16);
-            const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
-            defer {
-                _ = m.mlx_array_free(qa);
-                _ = m.mlx_array_free(ka);
-                _ = m.mlx_array_free(va);
-                _ = m.mlx_array_free(ma);
-                _ = m.mlx_array_free(sa);
-            }
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0001 });
+            defer case.deinit();
+            _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+            const q_op = try case.mlxInput("q_bf", .bfloat16, &.{ 1, 4, 3, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &q_bf } });
+            const k_op = try case.mlxInput("k_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &k_bf } });
+            const v_op = try case.mlxInput("v_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &v_bf } });
+            const m_op = try case.mlxInput("m_bf", .bfloat16, &.{ 1, 4, 3, 16 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &mask_bf } });
+            const s_op = try case.mlxInput("s_bf", .bfloat16, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &sinks_bf } });
             var out = m.mlx_array_new();
             defer _ = m.mlx_array_free(out);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "array", m_op.mlx_arr.?, s_op.mlx_arr.?, false, s));
             try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, try elemSlice5bReadBf16(out, 768));
+            try case.finish();
         }
 
         // 1b. mlx order -> qs_sdpa_masked_mlx_bf16 and qs_sdpa_masked_mlx_f32
@@ -1483,42 +1086,36 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
 
             // qs_sdpa_masked_mlx_bf16
             {
-                const qa = m.mlx_array_new_data(@ptrCast(&q_bf), &q_sh, 4, .bfloat16);
-                const ka = m.mlx_array_new_data(@ptrCast(&k_bf), &kv_sh, 4, .bfloat16);
-                const va = m.mlx_array_new_data(@ptrCast(&v_bf), &kv_sh, 4, .bfloat16);
-                const ma = m.mlx_array_new_data(@ptrCast(&mask_bf), &m_sh, 4, .bfloat16);
-                const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
-                defer {
-                    _ = m.mlx_array_free(qa);
-                    _ = m.mlx_array_free(ka);
-                    _ = m.mlx_array_free(va);
-                    _ = m.mlx_array_free(ma);
-                    _ = m.mlx_array_free(sa);
-                }
+                var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0002 });
+                defer case.deinit();
+                _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+                const q_op = try case.mlxInput("q_bf", .bfloat16, &.{ 1, 4, 3, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &q_bf } });
+                const k_op = try case.mlxInput("k_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &k_bf } });
+                const v_op = try case.mlxInput("v_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &v_bf } });
+                const m_op = try case.mlxInput("m_bf", .bfloat16, &.{ 1, 4, 3, 16 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &mask_bf } });
+                const s_op = try case.mlxInput("s_bf", .bfloat16, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &sinks_bf } });
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "array", m_op.mlx_arr.?, s_op.mlx_arr.?, false, s));
                 try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, try elemSlice5bReadBf16(out, 768));
+                try case.finish();
             }
 
             // qs_sdpa_masked_mlx_f32
             {
-                const qa = m.mlx_array_new_data(@ptrCast(&q_f), &q_sh, 4, .float32);
-                const ka = m.mlx_array_new_data(@ptrCast(&k_f), &kv_sh, 4, .float32);
-                const va = m.mlx_array_new_data(@ptrCast(&v_f), &kv_sh, 4, .float32);
-                const ma = m.mlx_array_new_data(@ptrCast(&mask_f), &m_sh, 4, .float32);
-                const sa = m.mlx_array_new_data(@ptrCast(&sinks_f), &sk_sh, 1, .float32);
-                defer {
-                    _ = m.mlx_array_free(qa);
-                    _ = m.mlx_array_free(ka);
-                    _ = m.mlx_array_free(va);
-                    _ = m.mlx_array_free(ma);
-                    _ = m.mlx_array_free(sa);
-                }
+                var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0003 });
+                defer case.deinit();
+                _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+                const q_op = try case.mlxInput("q_f", .float32, &.{ 1, 4, 3, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &q_f } });
+                const k_op = try case.mlxInput("k_f", .float32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &k_f } });
+                const v_op = try case.mlxInput("v_f", .float32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &v_f } });
+                const m_op = try case.mlxInput("m_f", .float32, &.{ 1, 4, 3, 16 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &mask_f } });
+                const s_op = try case.mlxInput("s_f", .float32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &sinks_f } });
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "array", m_op.mlx_arr.?, s_op.mlx_arr.?, false, s));
                 try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_sdpa1_f32, try elemSlice5bReadF32(out, 768));
+                try case.finish();
             }
         }
     }
@@ -1529,9 +1126,6 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
     // High-signal inputs: non-zero block-varying V (1.1..2.75), dominant high-score key at sk=4095
     // with V ≈ -5.5 (causally excluded on sq=0, attended on sq=1), and sinks ~ln(4096) in [7.5, 9.4].
     {
-        const q_sh = [_]c_int{ 1, 4, 2, 64 };
-        const kv_sh = [_]c_int{ 1, 2, 4096, 64 };
-        const sk_sh = [_]c_int{4};
         const scale: f32 = 0.125;
         const sinks_bf = [_]u16{ qs.f32ToBf16(7.5), qs.f32ToBf16(8.2), qs.f32ToBf16(8.8), qs.f32ToBf16(9.4) };
 
@@ -1561,22 +1155,20 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
         qs.types.setMathOrder(.mlx);
         const s = m.mlx_default_gpu_stream_new();
         defer _ = m.mlx_stream_free(s);
-        const qa = m.mlx_array_new_data(@ptrCast(q_bf.ptr), &q_sh, 4, .bfloat16);
-        const ka = m.mlx_array_new_data(@ptrCast(k_bf.ptr), &kv_sh, 4, .bfloat16);
-        const va = m.mlx_array_new_data(@ptrCast(v_bf.ptr), &kv_sh, 4, .bfloat16);
-        const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0004 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+        const q_op = try case.mlxInput("q_2p", .bfloat16, &.{ 1, 4, 2, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = q_bf } });
+        const k_op = try case.mlxInput("k_2p", .bfloat16, &.{ 1, 2, 4096, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = k_bf } });
+        const v_op = try case.mlxInput("v_2p", .bfloat16, &.{ 1, 2, 4096, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_bf } });
+        const s_op = try case.mlxInput("s_2p", .bfloat16, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &sinks_bf } });
         const null_arr = m.mlx_array_new();
-        defer {
-            _ = m.mlx_array_free(qa);
-            _ = m.mlx_array_free(ka);
-            _ = m.mlx_array_free(va);
-            _ = m.mlx_array_free(sa);
-            _ = m.mlx_array_free(null_arr);
-        }
+        defer _ = m.mlx_array_free(null_arr);
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "causal", null_arr, sa, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "causal", null_arr, s_op.mlx_arr.?, false, s));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa2_bf16, try elemSlice5bReadBf16(out, 512));
+        try case.finish();
     }
 }
 
@@ -1742,8 +1334,6 @@ test "gpu: #667 qs_elem_slice5b masked SDPA fast_lossless (qs_sdpa_masked_bf16) 
 }
 
 test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
-    defer qs.types.setMathOrder(null);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1788,28 +1378,22 @@ test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) 
     );
     defer ref.deinit(std.testing.allocator);
 
-    for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
-        qs.types.setMathOrder(ord);
-        try std.testing.expectEqual(ord, try qs.types.getMathOrder());
-
-        inline for (.{ o1, o2 }) |dst| {
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, dst.tensor, scale, true, causal_off);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        try o1.expectSameAs(u16, o2);
-        try o1.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
-        try o2.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+    // `denseSdpaBf16` takes no order: it always dispatches the MLX-order kernel (#568).
+    inline for (.{ o1, o2 }) |dst| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, dst.tensor, scale, true, causal_off);
+        enc.end();
+        _ = try cb.commitAndWait();
     }
+
+    try o1.expectSameAs(u16, o2);
+    try o1.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+    try o2.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
     try case.finish();
 }
 
 test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.mlx" {
-    defer qs.types.setMathOrder(null);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1846,19 +1430,17 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             .{ .causal = false, .off = 0 },
             .{ .causal = true, .off = causal_off },
         }) |cs| {
-            qs.types.setMathOrder(.fast_lossless);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_fast.tensor, scale, cs.causal, cs.off);
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_fast.tensor, scale, cs.causal, cs.off, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            qs.types.setMathOrder(.mlx);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_mlx.tensor, scale, cs.causal, cs.off);
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_mlx.tensor, scale, cs.causal, cs.off, .mlx);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -1940,18 +1522,17 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             defer ref.deinit(std.testing.allocator);
 
             for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
-                qs.types.setMathOrder(ord);
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off);
+                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true);
+                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -1961,18 +1542,17 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             }
 
             // Also verify `ops.sdpa` routes `SQ >= 16` under `.fast_lossless` identically to `fullSdpaMlxNax`.
-            qs.types.setMathOrder(.fast_lossless);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off);
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true);
+                try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2065,18 +1645,17 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             defer ref40.deinit(std.testing.allocator);
 
             for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
-                qs.types.setMathOrder(ord);
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off40.tensor, scale, true, off);
+                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off40.tensor, scale, true, off, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_72.tensor, v_72.tensor, o_ref72.tensor, scale, true);
+                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_72.tensor, v_72.tensor, o_ref72.tensor, scale, true, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -2087,11 +1666,10 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
 
             // Negative sensitivity check: using SK - SQ = 104 must differ from offset = 40 and match its own CPU ref.
             const right_off: u32 = @intCast(d.SK - d.SQ);
-            qs.types.setMathOrder(.fast_lossless);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off104.tensor, scale, true, right_off);
+                try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off104.tensor, scale, true, right_off, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2140,10 +1718,9 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_portable),
         });
 
-        qs.types.setMathOrder(.fast_lossless);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off);
+        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2165,6 +1742,555 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
         );
         defer ref.deinit(std.testing.allocator);
         try o.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+}
+
+/// Runs `ops.sdpaMlxBf16` and `mlx_fast_scaled_dot_product_attention` on the same seeded
+/// q, k, v for a fused branch (`kernel != .unfused`), and requires identical bits.
+/// Stock MLX 0.33.0 parity for every branch (including `.unfused`) lives in `scripts/abi/parity-cases.tsv`.
+fn expectSdpaOwnerMatchesMlx(
+    ctx: *qs.Context,
+    s: qs.mlx.mlx_stream,
+    case: *test_operands.Case,
+    B: i32,
+    HQ: i32,
+    HKV: i32,
+    SQ: i32,
+    SK: i32,
+    D: i32,
+    causal_modes: []const bool,
+    expected_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel),
+) !void {
+    const m = qs.mlx;
+    const LS = test_operands.LayoutSpec;
+    const C = qs.ops.sdpa_mlx_bf16_contract;
+    const b: u32 = @intCast(B);
+    const hq: u32 = @intCast(HQ);
+    const hkv: u32 = @intCast(HKV);
+    const sq: u32 = @intCast(SQ);
+    const sk: u32 = @intCast(SK);
+    const d: u32 = @intCast(D);
+    const k0 = qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, b, hq, hkv, sq, sk, d, causal_modes[0], false, false).?;
+    try std.testing.expectEqual(expected_tag, std.meta.activeTag(k0));
+    const route0: qs.ops.SdpaMlxBf16Route = switch (k0) {
+        .unfused => unreachable,
+        .split_nax => .metal_split_nax,
+        .two_pass => .metal_two_pass,
+        .vector => .metal_vector,
+        .full_nax => .metal_full_nax,
+        .full_nax_stock => .metal_full_nax_stock,
+        .generic => .metal_generic,
+    };
+    const q = try case.input("q", .bfloat16, &.{ B, HQ, SQ, D }, .{ .layout = LS.fromContract(C, .q, route0) });
+    const k = try case.input("k", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = LS.fromContract(C, .k, route0) });
+    const v = try case.input("v", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = LS.fromContract(C, .v, route0) });
+    const qa = (try case.mlxInput("qa", .bfloat16, &.{ B, HQ, SQ, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try q.logical(u16) } })).mlx_arr.?;
+    const ka = (try case.mlxInput("ka", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try k.logical(u16) } })).mlx_arr.?;
+    const va = (try case.mlxInput("va", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try v.logical(u16) } })).mlx_arr.?;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    for (causal_modes, 0..) |causal, ci| {
+        const kernel = qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, b, hq, hkv, sq, sk, d, causal, false, false).?;
+        try std.testing.expectEqual(expected_tag, std.meta.activeTag(kernel));
+        const route: qs.ops.SdpaMlxBf16Route = switch (kernel) {
+            .unfused => unreachable,
+            .split_nax => .metal_split_nax,
+            .two_pass => .metal_two_pass,
+            .vector => .metal_vector,
+            .full_nax => .metal_full_nax,
+            .full_nax_stock => .metal_full_nax_stock,
+            .generic => .metal_generic,
+        };
+        var scratch: [3]?qs.Tensor = .{ null, null, null };
+        if (try qs.ops.sdpaMlxBf16Scratch(kernel, b, hq, sq, d)) |specs| {
+            var name_buf: [24]u8 = undefined;
+            for (specs, 0..) |spec, si| {
+                const nm = std.fmt.bufPrint(&name_buf, "scr_{d}_{d}", .{ ci, si }) catch unreachable;
+                const op = try case.scratch(nm, spec.dtype, spec.shape(), .{ .layout = .packed_no_contract });
+                scratch[si] = op.tensor;
+            }
+        }
+        const out_name = if (causal) "out_causal" else "out";
+        const out = try case.output(out_name, .bfloat16, &.{ B, HQ, SQ, D }, .{ .layout = LS.fromContract(C, .out, route) });
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.mlx_abi.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, kernel, q.tensor, k.tensor, v.tensor, scratch, out.tensor, scale, causal, qs.mlx.abi_order);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        var res = m.mlx_array_new();
+        defer _ = m.mlx_array_free(res);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&res, qa, ka, va, scale, @as([*:0]const u8, if (causal) "causal" else ""), m.mlx_array_new(), m.mlx_array_new(), false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(res));
+        const n: usize = @as(usize, b) * hq * sq * d;
+        try out.expectEqual(u16, m.mlx_array_data_bfloat16(res).?[0..n]);
+    }
+}
+
+test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX routing" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const s = qs.mlx.mlx_default_gpu_stream_new();
+    defer _ = qs.mlx.mlx_stream_free(s);
+    const both = [_]bool{ false, true };
+    const causal_only = [_]bool{true};
+
+    // 1. Decode vector (SQ=1, SK=512, D=256, GQA 8).
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0001 });
+        defer case.deinit();
+        const d = try case.dimsAllow(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 1, .SK = 512 }, .{ .one = &.{.SQ} });
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 256, &both, .vector);
+        try case.finish();
+    }
+
+    // 2. Decode 2-pass (SQ=1, SK=4096, D=256, GQA 8 — 2-pass on every GPU).
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0002 });
+        defer case.deinit();
+        const d = try case.dimsAllow(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 1, .SK = 4096 }, .{ .one = &.{.SQ} });
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 256, &both, .two_pass);
+        try case.finish();
+    }
+
+    // 3. SQ 5..8 with SK >= 128: split NAX on Apple10; unfused on non-NAX (refused by ops.sdpaMlxBf16).
+    if (ctx.dev.info.supportsNax()) {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0003 });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 6, .SK = 256 });
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 256, &both, .split_nax);
+        try case.finish();
+    } else {
+        try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, 3, 16, 2, 6, 256, 256, true, false, false));
+    }
+
+    // 4. Full NAX on Apple10 / generic on non-NAX (SQ=12, SK=64, D=128).
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0006 });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 2, .HQ = 16, .HKV = 4, .SQ = 12, .SK = 64 });
+        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax_stock else .generic;
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 128, &both, want_tag);
+        try case.finish();
+    }
+
+    // 5. Full NAX D=256 causal threshold (SQ=512, SK=520, B*HQ >= 8) on Apple10.
+    if (ctx.dev.info.supportsNax()) {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0007 });
+        defer case.deinit();
+        const d = try case.dimsAllow(.{ .B = 1, .HQ = 8, .HKV = 2, .SQ = 512, .SK = 520 }, .{ .one = &.{.B} });
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 256, &causal_only, .full_nax_stock);
+        try case.finish();
+    }
+
+    // 6. Stock NAX on Apple10 / generic on non-NAX (D=96), and generic on every GPU (D=80).
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0008 });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 2, .HQ = 8, .HKV = 4, .SQ = 12, .SK = 64 });
+        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax_stock else .generic;
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 96, &both, want_tag);
+        try case.finish();
+    }
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_000B });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 2, .HQ = 8, .HKV = 4, .SQ = 12, .SK = 64 });
+        try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 80, &both, .generic);
+        try case.finish();
+    }
+
+    // 7. Forced non-NAX DeviceInfo on NAX hardware (#1302):
+    //    - SQ=6, SK=256, D=256 (GQA 8) routes to .unfused (and ops.sdpaMlxBf16 refuses .unfused);
+    //    - SQ=12, SK=64, D=128 routes to .generic and matches CPU reference.
+    {
+        var non_nax_dev = ctx.dev;
+        non_nax_dev.info.matrix_accel = .apple_simdgroup;
+        try std.testing.expect(!non_nax_dev.info.supportsNax());
+
+        const k_unfused = qs.ops.sdpaMlxBf16Kernel(non_nax_dev.info, 3, 16, 2, 6, 256, 256, true, false, false).?;
+        try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).unfused, std.meta.activeTag(k_unfused));
+
+        {
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0009 });
+            defer case.deinit();
+            const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 6, .SK = 256 });
+            const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, 256 }, .{ .layout = .packed_no_contract });
+            const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, 256 }, .{ .layout = .packed_no_contract });
+            const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, 256 }, .{ .layout = .packed_no_contract });
+            const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, 256 }, .{ .layout = .packed_no_contract });
+            const before = try std.testing.allocator.dupe(u16, try out.logical(u16));
+            defer std.testing.allocator.free(before);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.UnsupportedOperation,
+                qs.ops.sdpaMlxBf16(non_nax_dev, &ctx.pipelines, &enc, k_unfused, q.tensor, k.tensor, v.tensor, .{ null, null, null }, out.tensor, 1.0 / 16.0, true, qs.mlx.abi_order),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            try out.expectEqual(u16, before);
+            try case.finish();
+        }
+
+        {
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_000A });
+            defer case.deinit();
+            const d = try case.dims(.{ .B = 3, .HQ = 8, .HKV = 2, .SQ = 12, .SK = 64 });
+            const b: u32 = @intCast(d.B);
+            const hq: u32 = @intCast(d.HQ);
+            const hkv: u32 = @intCast(d.HKV);
+            const sq: u32 = @intCast(d.SQ);
+            const sk: u32 = @intCast(d.SK);
+            const kernel = qs.ops.sdpaMlxBf16Kernel(non_nax_dev.info, b, hq, hkv, sq, sk, 128, true, false, false).?;
+            try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).generic, std.meta.activeTag(kernel));
+
+            const LS = test_operands.LayoutSpec;
+            const C = qs.ops.sdpa_mlx_bf16_contract;
+            const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, 128 }, .{ .layout = LS.fromContract(C, .q, .metal_generic) });
+            const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, 128 }, .{ .layout = LS.fromContract(C, .k, .metal_generic) });
+            const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, 128 }, .{ .layout = LS.fromContract(C, .v, .metal_generic) });
+            const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, 128 }, .{ .layout = LS.fromContract(C, .out, .metal_generic) });
+            const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.sdpaMlxBf16(non_nax_dev, &ctx.pipelines, &enc, kernel, q.tensor, k.tensor, v.tensor, .{ null, null, null }, out.tensor, scale, true, qs.mlx.abi_order);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const ref = try computeSdpaRefBf16(
+                std.testing.allocator,
+                try q.logical(u16),
+                try k.logical(u16),
+                try v.logical(u16),
+                b,
+                hq,
+                hkv,
+                sq,
+                sk,
+                128,
+                scale,
+                true,
+                sk - sq,
+                true,
+            );
+            defer ref.deinit(std.testing.allocator);
+            try out.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+            try case.finish();
+        }
+    }
+}
+
+test "gpu: #1345 vendored bf16 sdpa_vector (D=64,96,128,256; 1-pass, 2-pass, gqa) repeatability" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+    const m = qs.mlx;
+    defer m.shutdown();
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. Single-pass + 2-pass (SK=4099 non-multiple-of-TK tail, HKV<HQ triggers 2-pass on every GPU)
+    //    across all 4 specialized head sizes (64, 96, 128, 256).
+    const cases = [_]struct { b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, d: i32, causal: bool, seed: u64 }{
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 3, .sk = 67, .d = 64, .causal = true, .seed = 0x1345_0001 },
+        .{ .b = 2, .hq = 4, .hkv = 2, .sq = 2, .sk = 67, .d = 96, .causal = false, .seed = 0x1345_0002 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 1, .sk = 67, .d = 128, .causal = true, .seed = 0x1345_0003 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 2, .sk = 67, .d = 256, .causal = true, .seed = 0x1345_0004 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 64, .causal = true, .seed = 0x1345_0011 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 96, .causal = true, .seed = 0x1345_0012 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 1, .sk = 4099, .d = 128, .causal = true, .seed = 0x1345_0013 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 256, .causal = true, .seed = 0x1345_0014 },
+        // Duplication-free high-GQA 2-pass (G=8, D=128, SQ=1, SK=8195).
+        .{ .b = 2, .hq = 16, .hkv = 2, .sq = 1, .sk = 8195, .d = 128, .causal = true, .seed = 0x1345_0021 },
+    };
+    for (cases) |cs| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = cs.seed });
+        defer case.deinit();
+        if (cs.sq == 1) {
+            _ = try case.dimsAllow(.{ .SQ = cs.sq }, .{ .one = &.{.SQ} });
+        }
+        const q = try case.input("q", .bfloat16, &.{ cs.b, cs.hq, cs.sq, cs.d }, .{ .layout = .packed_no_contract });
+        const k = try case.input("k", .bfloat16, &.{ cs.b, cs.hkv, cs.sk, cs.d }, .{ .layout = .packed_no_contract });
+        const v = try case.input("v", .bfloat16, &.{ cs.b, cs.hkv, cs.sk, cs.d }, .{ .layout = .packed_no_contract });
+        const qa = (try case.mlxInput("qa", .bfloat16, &.{ cs.b, cs.hq, cs.sq, cs.d }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try q.logical(u16) } })).mlx_arr.?;
+        const ka = (try case.mlxInput("ka", .bfloat16, &.{ cs.b, cs.hkv, cs.sk, cs.d }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try k.logical(u16) } })).mlx_arr.?;
+        const va = (try case.mlxInput("va", .bfloat16, &.{ cs.b, cs.hkv, cs.sk, cs.d }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try v.logical(u16) } })).mlx_arr.?;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cs.d)));
+
+        var out = m.mlx_array_new();
+        var out2 = m.mlx_array_new();
+        defer {
+            _ = m.mlx_array_free(out);
+            _ = m.mlx_array_free(out2);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(
+            &out,
+            qa,
+            ka,
+            va,
+            scale,
+            @as([*:0]const u8, if (cs.causal) "causal" else ""),
+            m.mlx_array_new(),
+            m.mlx_array_new(),
+            false,
+            s,
+        ));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(
+            &out2,
+            qa,
+            ka,
+            va,
+            scale,
+            @as([*:0]const u8, if (cs.causal) "causal" else ""),
+            m.mlx_array_new(),
+            m.mlx_array_new(),
+            false,
+            s,
+        ));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out2));
+        const n: usize = @intCast(cs.b * cs.hq * cs.sq * cs.d);
+        const got = m.mlx_array_data_bfloat16(out).?[0..n];
+        const got2 = m.mlx_array_data_bfloat16(out2).?[0..n];
+        try std.testing.expectEqualSlices(u16, got, got2);
+        try case.finish();
+    }
+}
+
+test "gpu: #1345 vendored steel_attention_nax bf16 d64, d128, and d256 aligned and unaligned vs f64 ref" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "#1345 steel_attention_nax d64/d128/d256")) return;
+
+    const shapes = [_]struct { b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, d: i32, causal: bool, seed: u64 }{
+        // Aligned (align_Q=true, align_K=true): multiples of BQ=64, BK=32.
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 128, .sk = 128, .d = 128, .causal = true, .seed = 0x1345_1001 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 128, .sk = 128, .d = 128, .causal = false, .seed = 0x1345_1002 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 128, .sk = 128, .d = 64, .causal = true, .seed = 0x1345_1003 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 128, .sk = 128, .d = 256, .causal = true, .seed = 0x1345_1006 },
+        // Unaligned (align_Q=false, align_K=false): exercises load_rows/store_rows & kL_rem masking.
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 73, .sk = 141, .d = 128, .causal = true, .seed = 0x1345_1004 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 73, .sk = 141, .d = 64, .causal = true, .seed = 0x1345_1005 },
+        .{ .b = 2, .hq = 8, .hkv = 2, .sq = 73, .sk = 141, .d = 256, .causal = false, .seed = 0x1345_1007 },
+    };
+    for (shapes) |sh| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = sh.seed });
+        defer case.deinit();
+        const C = qs.mlx_nax_sdpa.full_sdpa_nax_right_aligned_contract;
+        const LS = test_operands.LayoutSpec;
+        const q = try case.input("q", .bfloat16, &.{ sh.b, sh.hq, sh.sq, sh.d }, .{ .layout = LS.fromContract(C, .q, .metal_nax) });
+        const k = try case.input("k", .bfloat16, &.{ sh.b, sh.hkv, sh.sk, sh.d }, .{ .layout = LS.fromContract(C, .k, .metal_nax) });
+        const v = try case.input("v", .bfloat16, &.{ sh.b, sh.hkv, sh.sk, sh.d }, .{ .layout = LS.fromContract(C, .v, .metal_nax) });
+        const o1 = try case.output("o1", .bfloat16, &.{ sh.b, sh.hq, sh.sq, sh.d }, .{ .layout = LS.fromContract(C, .o, .metal_nax) });
+        const o2 = try case.output("o2", .bfloat16, &.{ sh.b, sh.hq, sh.sq, sh.d }, .{ .layout = LS.fromContract(C, .o, .metal_nax) });
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(sh.d)));
+
+        for ([_]*test_operands.Operand{ o1, o2 }) |out_op| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNaxStock(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out_op.tensor, null, .{ 0, 0, 0 }, scale, sh.causal);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try o2.expectEqual(u16, try o1.logical(u16));
+
+        const ref = try computeSdpaRefBf16(
+            std.testing.allocator,
+            try q.logical(u16),
+            try k.logical(u16),
+            try v.logical(u16),
+            @intCast(sh.b),
+            @intCast(sh.hq),
+            @intCast(sh.hkv),
+            @intCast(sh.sq),
+            @intCast(sh.sk),
+            @intCast(sh.d),
+            scale,
+            sh.causal,
+            if (sh.causal) @intCast(sh.sk - sh.sq) else 0,
+            true,
+        );
+        defer ref.deinit(std.testing.allocator);
+        try o1.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+}
+
+fn sdpa1358SignedVal(i: usize, seed: u32) f32 {
+    var x: u64 = @as(u64, i) *% 6364136223846793005 +% (@as(u64, seed) *% 2654435761 | 1);
+    x ^= x >> 33;
+    x *%= 0xff51afd7ed558ccd;
+    x ^= x >> 33;
+    return @as(f32, @floatFromInt(@as(u32, @truncate(x >> 40)))) * (1.0 / 8388608.0) - 1.0;
+}
+
+fn sdpa1358Bf16Bits(f: f32) u16 {
+    var u: u32 = @bitCast(f);
+    if ((u & 0x7fffffff) > 0x7f800000) return @truncate((u >> 16) | 0x0040);
+    u +%= 0x7fff + ((u >> 16) & 1);
+    return @truncate(u >> 16);
+}
+
+test "gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact vs Stock MLX 0.33.0" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try common.requireRecordedHostFamily(
+        ctx.dev.info,
+        "gpu_tests.sdpa.test.gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact vs Stock MLX 0.33.0",
+    );
+    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    const MaskKind = enum { none, causal, bool_4d, bf16_4d, bool_2d, bool_bcast_sk };
+    const Case1358 = struct {
+        name: []const u8,
+        hkv: u32,
+        sq: u32,
+        sk: u32,
+        d: u32,
+        mask_kind: MaskKind,
+        want_sha: []const u8,
+    };
+
+    // Expected SHA-256 digests recorded from Stock MLX 0.33.0 on Apple M5 Max (0-ULP bit-exact).
+    const cases = [_]Case1358{
+        .{ .name = "sq512_sk640_d256_bool", .hkv = 4, .sq = 512, .sk = 640, .d = 256, .mask_kind = .bool_4d, .want_sha = "be59b6e6ebf2f83bcf6775fcc127eec104de5da5fa3bd470e74651569d56d8e1" },
+        .{ .name = "sq700_sk1723_d256_bool", .hkv = 4, .sq = 700, .sk = 1723, .d = 256, .mask_kind = .bool_4d, .want_sha = "b053ce2d237407d94ced2c35a7644be4154c1072ab7b3872132c28e67769c563" },
+        .{ .name = "sq512_sk640_d256_bf16", .hkv = 4, .sq = 512, .sk = 640, .d = 256, .mask_kind = .bf16_4d, .want_sha = "50a4027da6139c3648410a58f278b2da1ab380a6f80d0110cef0be6fa9babdfb" },
+        .{ .name = "sq700_sk1723_d256_bf16", .hkv = 4, .sq = 700, .sk = 1723, .d = 256, .mask_kind = .bf16_4d, .want_sha = "5da2518ef0de6ff536386a4118e1a976ab2a4563e0598cd9a91ed3ef38cf695c" },
+        .{ .name = "sq1024_h4_sk1024_d256_bool", .hkv = 2, .sq = 1024, .sk = 1024, .d = 256, .mask_kind = .bool_4d, .want_sha = "df9460247d1cda9c1d8bf6bccc4cdf75936a84d93f4548edacab303102d79fbc" },
+        .{ .name = "sq70_sk100_d128_bool", .hkv = 4, .sq = 70, .sk = 100, .d = 128, .mask_kind = .bool_4d, .want_sha = "04c7b8adbaba1ed17f07c614593f749eb5820190215804550a9900f357fb1951" },
+        .{ .name = "sq70_sk100_d128_bf16", .hkv = 4, .sq = 70, .sk = 100, .d = 128, .mask_kind = .bf16_4d, .want_sha = "58cd19e6e06a3192b7888b65be9e0e0540ca8c566d3ec8a406eb1d9f3e6aec73" },
+        .{ .name = "sq70_sk100_d96_bool", .hkv = 4, .sq = 70, .sk = 100, .d = 96, .mask_kind = .bool_4d, .want_sha = "e97a69b0f517bacf90551046f239238b79689a663b34a8fecd0a92dad9185f54" },
+        .{ .name = "sq70_sk100_d96_unmasked", .hkv = 4, .sq = 70, .sk = 100, .d = 96, .mask_kind = .none, .want_sha = "1d65f7915f06a851f2e126803df5bdf8f6feda531c0ab70880924e084e2645d1" },
+        .{ .name = "sq70_sk100_d96_causal", .hkv = 4, .sq = 70, .sk = 100, .d = 96, .mask_kind = .causal, .want_sha = "e97a69b0f517bacf90551046f239238b79689a663b34a8fecd0a92dad9185f54" },
+        .{ .name = "sq70_sk100_d64_bool", .hkv = 4, .sq = 70, .sk = 100, .d = 64, .mask_kind = .bool_4d, .want_sha = "49dcfdaefc6dc808aff72904631e4761d630bdf58ced512618b3fd4a30d9cf7c" },
+        .{ .name = "gemma3_2048x2048_d256_bool2d", .hkv = 4, .sq = 2048, .sk = 2048, .d = 256, .mask_kind = .bool_2d, .want_sha = "847478fc103eec1549c20c77ba8968baf70d5ac440880bbc04f4c7391637b617" },
+        .{ .name = "gemma3_2048x3071_d256_bool", .hkv = 4, .sq = 2048, .sk = 3071, .d = 256, .mask_kind = .bool_4d, .want_sha = "c15f6ed73bdcdbf59d281d910b3f3618bb494fb7b12a5e8d11f440619369be3b" },
+        .{ .name = "sq512_sk640_d256_bcastSK", .hkv = 4, .sq = 512, .sk = 640, .d = 256, .mask_kind = .bool_bcast_sk, .want_sha = "c8b4cc2d0bcdb305d08cd9c70df2cf3bd0f45c8438ae75f827019ddaa9a342be" },
+    };
+
+    const alloc = std.testing.allocator;
+    for (cases, 0..) |c, ci| {
+        const hq: u32 = c.hkv * 2;
+        const is_causal = (c.mask_kind == .causal);
+        const has_mask = (c.mask_kind != .none and c.mask_kind != .causal);
+        try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, 1, hq, c.hkv, c.sq, c.sk, c.d, is_causal, has_mask, false));
+
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1358_0001 + @as(u64, @intCast(ci)) });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1, .MH = 1, .MK = 1 }, .{ .one = &.{ .B, .MH, .MK }, .equal = &.{ .{ .B, .MH }, .{ .B, .MK }, .{ .MH, .MK } } });
+
+        const q_n: usize = @as(usize, hq) * c.sq * c.d;
+        const k_n: usize = @as(usize, c.hkv) * c.sk * c.d;
+        const q_h = try alloc.alloc(u16, q_n);
+        defer alloc.free(q_h);
+        const k_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(k_h);
+        const v_h = try alloc.alloc(u16, k_n);
+        defer alloc.free(v_h);
+        for (0..k_n) |i| {
+            k_h[i] = sdpa1358Bf16Bits(sdpa1358SignedVal(i, 11));
+            v_h[i] = sdpa1358Bf16Bits(sdpa1358SignedVal(i, 31));
+        }
+        for (0..q_n) |i| q_h[i] = sdpa1358Bf16Bits(sdpa1358SignedVal(i, 19));
+
+        const qd = [_]i32{ 1, @intCast(hq), @intCast(c.sq), @intCast(c.d) };
+        const kd = [_]i32{ 1, @intCast(c.hkv), @intCast(c.sk), @intCast(c.d) };
+        const qa = (try case.mlxInput("qa", .bfloat16, &qd, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = q_h } })).mlx_arr.?;
+        const ka = (try case.mlxInput("ka", .bfloat16, &kd, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = k_h } })).mlx_arr.?;
+        const va = (try case.mlxInput("va", .bfloat16, &kd, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_h } })).mlx_arr.?;
+
+        const off: i32 = if (c.sk >= c.sq) @intCast(c.sk - c.sq) else 0;
+        const mn: usize = @as(usize, c.sq) * c.sk;
+        const mode: [*:0]const u8 = switch (c.mask_kind) {
+            .none => "",
+            .causal => "causal",
+            .bool_4d, .bf16_4d, .bool_2d, .bool_bcast_sk => "array",
+        };
+        const ma: m.mlx_array = switch (c.mask_kind) {
+            .none, .causal => none,
+            .bool_4d, .bool_2d => blk_mb: {
+                const md = try alloc.alloc(u8, mn);
+                defer alloc.free(md);
+                for (0..mn) |i| {
+                    const sq_i: i32 = @intCast(i / c.sk);
+                    const sk_i: i32 = @intCast(i % c.sk);
+                    const qpos = off + sq_i;
+                    md[i] = if ((sk_i <= qpos) and ((qpos - sk_i) < 256 or sk_i == 0)) 1 else 0;
+                }
+                if (c.mask_kind == .bool_4d) {
+                    const md4 = [_]i32{ 1, 1, @intCast(c.sq), @intCast(c.sk) };
+                    break :blk_mb (try case.mlxInput("ma", .bool_, &md4, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = md } })).mlx_arr.?;
+                } else {
+                    const md2 = [_]i32{ @intCast(c.sq), @intCast(c.sk) };
+                    break :blk_mb (try case.mlxInput("ma", .bool_, &md2, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = md } })).mlx_arr.?;
+                }
+            },
+            .bf16_4d => blk_mf: {
+                const md = try alloc.alloc(u16, mn);
+                defer alloc.free(md);
+                for (0..mn) |i| {
+                    const sq_i: i32 = @intCast(i / c.sk);
+                    const sk_i: i32 = @intCast(i % c.sk);
+                    const mv: f32 = if (sk_i > off + sq_i) -std.math.inf(f32) else 0.5 * sdpa1358SignedVal(i, 37);
+                    md[i] = sdpa1358Bf16Bits(mv);
+                }
+                const md4 = [_]i32{ 1, 1, @intCast(c.sq), @intCast(c.sk) };
+                break :blk_mf (try case.mlxInput("ma", .bfloat16, &md4, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = md } })).mlx_arr.?;
+            },
+            .bool_bcast_sk => blk_bs: {
+                const md = try alloc.alloc(u8, c.sq);
+                defer alloc.free(md);
+                @memset(md, 1);
+                const md4 = [_]i32{ 1, 1, @intCast(c.sq), 1 };
+                break :blk_bs (try case.mlxInput("ma", .bool_, &md4, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = md } })).mlx_arr.?;
+            },
+        };
+
+        var res = m.mlx_array_new();
+        defer _ = m.mlx_array_free(res);
+        const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(c.d))));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&res, qa, ka, va, scale, mode, ma, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(res));
+        const got_u16 = m.mlx_array_data_bfloat16(res).?[0..q_n];
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(got_u16), &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &hex, c.want_sha)) {
+            std.debug.print("[#1358] FAIL {s}: want={s} got={s}\n", .{ c.name, c.want_sha, &hex });
+            return error.TestExpectedEqual;
+        }
+        try case.finish();
+    }
+
+    // Stock MLX fast.cpp:942-946: float32 and float16 array masks do not promote to bfloat16 and must be rejected.
+    {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1358_00F0 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1, .MH = 1 }, .{ .one = &.{ .B, .MH }, .equal = &.{.{ .B, .MH }} });
+        const qd = [_]i32{ 1, 4, 16, 64 };
+        const kd = [_]i32{ 1, 2, 32, 64 };
+        const md = [_]i32{ 1, 1, 16, 32 };
+        const qa = (try case.mlxInput("qa", .bfloat16, &qd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const ka = (try case.mlxInput("ka", .bfloat16, &kd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const va = (try case.mlxInput("va", .bfloat16, &kd, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const mf32 = (try case.mlxInput("mf32", .float32, &md, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const mf16 = (try case.mlxInput("mf16", .float16, &md, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        var r_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f32);
+        var r_f16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f16);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&r_f32, qa, ka, va, 0.125, "array", mf32, none, false, s) != 0);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&r_f16, qa, ka, va, 0.125, "array", mf16, none, false, s) != 0);
         try case.finish();
     }
 }

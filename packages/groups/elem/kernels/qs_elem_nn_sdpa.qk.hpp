@@ -11,120 +11,6 @@ typedef bfloat bfloat16_t;
 typedef half float16_t;
 
 // ---------------------------------------------------------------------------
-// 11. General RoPE (static & dynamic offset, traditional & NeoX, partial dims, custom freqs)
-// ---------------------------------------------------------------------------
-struct QsRopeParams {
-    uint B;
-    uint H;
-    uint S;
-    uint D;
-    uint dims;
-    uint traditional;
-    uint has_freqs;
-    uint is_dynamic;
-    int offset;
-    float base;
-    float scale;
-    uint offset_stride_b;
-    int64_t sb;
-    int64_t sh;
-    int64_t ss;
-    int64_t sd;
-};
-
-kernel void qs_elem_rope_bf16(
-    const device bfloat16_t* x [[buffer(0)]],
-    const device float* freqs  [[buffer(1)]],
-    const device int* dyn_off  [[buffer(2)]],
-    device bfloat16_t* out     [[buffer(3)]],
-    constant QsRopeParams& p   [[buffer(4)]],
-    uint3 gid                  [[thread_position_in_grid]]) {
-    const uint d_idx = gid.x;
-    const uint s = gid.y;
-    const uint bh = gid.z;
-    if (bh >= p.B * p.H || s >= p.S) return;
-    const uint b = bh / p.H;
-    const uint h = bh - b * p.H;
-    const uint half_dims = p.dims >> 1;
-    const size_t out_row = (size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D);
-    const int64_t in_row = int64_t(b) * p.sb + int64_t(h) * p.sh + int64_t(s) * p.ss;
-
-    if (d_idx < half_dims) {
-        const int off = (p.is_dynamic != 0u) ? dyn_off[b * p.offset_stride_b] : p.offset;
-        const float pos = p.scale * float(int(s) + off);
-        float inv_freq;
-        if (p.has_freqs != 0u) {
-            inv_freq = 1.0f / freqs[d_idx];
-        } else {
-            const float log2_base = metal::log2(p.base);
-            const float d = float(d_idx) / float(half_dims);
-            inv_freq = metal::exp2(-d * log2_base);
-        }
-        const float theta = pos * inv_freq;
-        const float cs = metal::fast::cos(theta);
-        const float sn = metal::fast::sin(theta);
-
-        const uint i0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
-        const uint i1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_dims);
-        const float x0 = float(x[in_row + int64_t(i0) * p.sd]);
-        const float x1 = float(x[in_row + int64_t(i1) * p.sd]);
-        out[out_row + i0] = bfloat16_t(x0 * cs - x1 * sn);
-        out[out_row + i1] = bfloat16_t(x0 * sn + x1 * cs);
-    } else if (d_idx < p.D - half_dims) {
-        const uint k = d_idx + half_dims;
-        if (k < p.D) {
-            out[out_row + k] = x[in_row + int64_t(k) * p.sd];
-        }
-    }
-}
-
-kernel void qs_elem_rope_f32(
-    const device float* x     [[buffer(0)]],
-    const device float* freqs [[buffer(1)]],
-    const device int* dyn_off [[buffer(2)]],
-    device float* out         [[buffer(3)]],
-    constant QsRopeParams& p  [[buffer(4)]],
-    uint3 gid                 [[thread_position_in_grid]]) {
-    const uint d_idx = gid.x;
-    const uint s = gid.y;
-    const uint bh = gid.z;
-    if (bh >= p.B * p.H || s >= p.S) return;
-    const uint b = bh / p.H;
-    const uint h = bh - b * p.H;
-    const uint half_dims = p.dims >> 1;
-    const size_t out_row = (size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D);
-    const int64_t in_row = int64_t(b) * p.sb + int64_t(h) * p.sh + int64_t(s) * p.ss;
-
-    if (d_idx < half_dims) {
-        const int off = (p.is_dynamic != 0u) ? dyn_off[b * p.offset_stride_b] : p.offset;
-        const float pos = p.scale * float(int(s) + off);
-        float inv_freq;
-        if (p.has_freqs != 0u) {
-            inv_freq = 1.0f / freqs[d_idx];
-        } else {
-            const float log2_base = metal::log2(p.base);
-            const float d = float(d_idx) / float(half_dims);
-            inv_freq = metal::exp2(-d * log2_base);
-        }
-        const float theta = pos * inv_freq;
-        const float cs = metal::fast::cos(theta);
-        const float sn = metal::fast::sin(theta);
-
-        const uint i0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
-        const uint i1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_dims);
-        const float x0 = x[in_row + int64_t(i0) * p.sd];
-        const float x1 = x[in_row + int64_t(i1) * p.sd];
-        out[out_row + i0] = x0 * cs - x1 * sn;
-        out[out_row + i1] = x0 * sn + x1 * cs;
-    } else if (d_idx < p.D - half_dims) {
-        const uint k = d_idx + half_dims;
-        if (k < p.D) {
-            out[out_row + k] = x[in_row + int64_t(k) * p.sd];
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 12. Grouped & Depthwise Conv1D (MLX NLC layout, weight [C_out, K_w, C_in/groups])
 // ---------------------------------------------------------------------------
 struct QsConv1dParams {
@@ -194,125 +80,6 @@ kernel void qs_conv1d_f32(
         }
     }
     out[(size_t(n) * size_t(p.L_out) + size_t(lo)) * size_t(p.C_out) + size_t(co)] = acc;
-}
-
-// ---------------------------------------------------------------------------
-// 13. General Batched Strided Matmul & AddMM (bf16, f32, f16)
-// ---------------------------------------------------------------------------
-struct QsMatmulGenParams {
-    uint batch;
-    uint M;
-    uint N;
-    uint K;
-    int64_t a_sb;
-    int64_t a_sm;
-    int64_t a_sk;
-    int64_t b_sb;
-    int64_t b_sk;
-    int64_t b_sn;
-    float alpha;
-    float beta;
-    uint has_c;
-    uint _pad;
-};
-
-kernel void qs_matmul_gen_bf16(
-    const device bfloat16_t* a [[buffer(0)]],
-    const device bfloat16_t* b [[buffer(1)]],
-    const device bfloat16_t* c [[buffer(2)]],
-    device bfloat16_t* out     [[buffer(3)]],
-    constant QsMatmulGenParams& p [[buffer(4)]],
-    uint3 tgid                 [[threadgroup_position_in_grid]],
-    uint sgi                   [[simdgroup_index_in_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]]) {
-    const uint m = tgid.x;
-    const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
-    const uint b_idx = tgid.z;
-    const uint lk = lane & 7u;
-    if (b_idx >= p.batch || m >= p.M || n >= p.N) return;
-
-    const int64_t a_base = int64_t(b_idx) * p.a_sb + int64_t(m) * p.a_sm;
-    const int64_t b_base = int64_t(b_idx) * p.b_sb + int64_t(n) * p.b_sn;
-    float acc = 0.0f;
-    for (uint k = lk; k < p.K; k += 8u) {
-        acc = float(a[a_base + int64_t(k) * p.a_sk]) *
-              float(b[b_base + int64_t(k) * p.b_sk]) + acc;
-    }
-    acc += simd_shuffle_xor(acc, 4);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 1);
-    if (lk == 0u) {
-        const size_t o_idx = (size_t(b_idx) * size_t(p.M) + size_t(m)) * size_t(p.N) + size_t(n);
-        float res = acc * p.alpha;
-        if (p.has_c != 0u) res += p.beta * float(c[o_idx]);
-        out[o_idx] = bfloat16_t(res);
-    }
-}
-
-kernel void qs_matmul_gen_f32(
-    const device float* a      [[buffer(0)]],
-    const device float* b      [[buffer(1)]],
-    const device float* c      [[buffer(2)]],
-    device float* out          [[buffer(3)]],
-    constant QsMatmulGenParams& p [[buffer(4)]],
-    uint3 tgid                 [[threadgroup_position_in_grid]],
-    uint sgi                   [[simdgroup_index_in_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]]) {
-    const uint m = tgid.x;
-    const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
-    const uint b_idx = tgid.z;
-    const uint lk = lane & 7u;
-    if (b_idx >= p.batch || m >= p.M || n >= p.N) return;
-
-    const int64_t a_base = int64_t(b_idx) * p.a_sb + int64_t(m) * p.a_sm;
-    const int64_t b_base = int64_t(b_idx) * p.b_sb + int64_t(n) * p.b_sn;
-    float acc = 0.0f;
-    for (uint k = lk; k < p.K; k += 8u) {
-        acc = a[a_base + int64_t(k) * p.a_sk] *
-              b[b_base + int64_t(k) * p.b_sk] + acc;
-    }
-    acc += simd_shuffle_xor(acc, 4);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 1);
-    if (lk == 0u) {
-        const size_t o_idx = (size_t(b_idx) * size_t(p.M) + size_t(m)) * size_t(p.N) + size_t(n);
-        float res = acc * p.alpha;
-        if (p.has_c != 0u) res += p.beta * c[o_idx];
-        out[o_idx] = res;
-    }
-}
-
-kernel void qs_matmul_gen_f16(
-    const device half* a       [[buffer(0)]],
-    const device half* b       [[buffer(1)]],
-    const device half* c       [[buffer(2)]],
-    device half* out           [[buffer(3)]],
-    constant QsMatmulGenParams& p [[buffer(4)]],
-    uint3 tgid                 [[threadgroup_position_in_grid]],
-    uint sgi                   [[simdgroup_index_in_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]]) {
-    const uint m = tgid.x;
-    const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
-    const uint b_idx = tgid.z;
-    const uint lk = lane & 7u;
-    if (b_idx >= p.batch || m >= p.M || n >= p.N) return;
-
-    const int64_t a_base = int64_t(b_idx) * p.a_sb + int64_t(m) * p.a_sm;
-    const int64_t b_base = int64_t(b_idx) * p.b_sb + int64_t(n) * p.b_sn;
-    float acc = 0.0f;
-    for (uint k = lk; k < p.K; k += 8u) {
-        acc = float(a[a_base + int64_t(k) * p.a_sk]) *
-              float(b[b_base + int64_t(k) * p.b_sk]) + acc;
-    }
-    acc += simd_shuffle_xor(acc, 4);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 1);
-    if (lk == 0u) {
-        const size_t o_idx = (size_t(b_idx) * size_t(p.M) + size_t(m)) * size_t(p.N) + size_t(n);
-        float res = acc * p.alpha;
-        if (p.has_c != 0u) res += p.beta * float(c[o_idx]);
-        out[o_idx] = half(res);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,30 +816,13 @@ kernel void qs_sdpa_masked_mlx_2pass_2_bf16(
     }
 }
 
-// E4M3FN. Keep the sign bit for zero, use nearest-even, saturate infinities.
-inline uchar qs_pack_e4(float x) {
-    uint magnitude = as_type<uint>(x) & 0x7fffffffu;
-    uint sign = (as_type<uint>(x) >> 24) & 128u;
-    if (magnitude > 0x7f800000u) return uchar(sign | 127u);
-    if (magnitude >= 0x43e00000u) return uchar(sign | 126u);
-    if (magnitude < 0x3c800000u) return uchar(sign | uint(rint(abs(x) * 512.f)));
-    uint rounded = (magnitude + 0x7ffffu + ((magnitude >> 20) & 1u)) >> 20;
-    return uchar(sign | (rounded - 960u));
-}
-inline float qs_unpack_e4(uchar byte) {
-    uint sign = uint(byte & 128u) << 24;
-    uint mag = byte & 127u;
-    if (mag == 127u) return as_type<float>(sign | 0x7fc00000u);
-    uint bits = mag < 8u ? as_type<uint>(float(mag) / 512.f) : ((mag + 960u) << 20);
-    return as_type<float>(sign | bits);
-}
 kernel void qs_encode_fp8(device const float* x [[buffer(0)]], device uchar* y [[buffer(1)]],
                          constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    y[i] = qs_pack_e4(x[i]);
+    y[i] = qs_fmt_f32_to_fp8_e4m3(x[i]);
 }
 kernel void qs_decode_fp8(device const uchar* x [[buffer(0)]], device float* y [[buffer(1)]],
                          constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    y[i] = qs_unpack_e4(x[i]);
+    y[i] = qs_fmt_fp8_e4m3_to_f32(x[i]);
 }
 
 // Each thread owns one state row across the entire sequence.
@@ -1105,65 +855,6 @@ kernel void qs_gated_delta(device const float* q [[buffer(0)]], device const flo
     }
 }
 
-// MLX math order. Keep the two simd reductions separate and zero inactive lanes.
-inline float qs_ln_sum(float v, threadgroup float* partial, uint lane, uint group, uint threads) {
-    float local = simd_sum(v);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) partial[group] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return simd_sum(lane < threads / 32 ? partial[lane] : 0.f);
-}
-
-template<typename T>
-inline void qs_ln_row(device const T* x, device const T* w, device const T* b, device T* out,
-    constant uint* p, threadgroup float* sums, uint row, uint tid, uint threads, uint lane, uint group) {
-    const uint width = p[0];
-    const uint reads = width <= 6656u ? 8u : 4u;
-    const uint stride = threads * reads;
-    const size_t base = size_t(row) * width;
-    float sum = 0.f;
-    for (uint r = 0; r < width; r += stride) {
-        for (uint i = 0; i < reads; ++i) {
-            uint j = r + tid * reads + i;
-            if (j < width) sum += float(x[base + j]);
-            else if (reads == 8) sum += 0.f;
-        }
-    }
-    float mean = qs_ln_sum(sum, sums, lane, group, threads) / float(width);
-    float ss = 0.f;
-    for (uint r = 0; r < width; r += stride) {
-        for (uint i = 0; i < reads; ++i) {
-            uint j = r + tid * reads + i;
-            if (j >= width && reads == 4) continue;
-            float d = (j < width ? float(x[base + j]) : mean) - mean;
-            ss += d * d;
-        }
-    }
-    float inv = metal::precise::rsqrt(qs_ln_sum(ss, sums, lane, group, threads) / float(width) + as_type<float>(p[1]));
-    for (uint r = 0; r < width; r += stride) {
-        for (uint i = 0; i < reads; ++i) {
-            uint j = r + tid * reads + i;
-            if (j >= width) continue;
-            T scale = p[2] ? w[j] : T(1);
-            T bias = p[3] ? b[j] : T(0);
-            out[base+j] = scale * T((float(x[base+j]) - mean) * inv) + bias;
-        }
-    }
-}
-#define QS_LN(NAME, T) \
-kernel void NAME(device const T* x [[buffer(0)]], device const T* w [[buffer(1)]], \
-    device const T* b [[buffer(2)]], device T* y [[buffer(3)]], constant uint* p [[buffer(4)]], \
-    uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]], \
-    uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
-    uint group [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup float sums[32]; \
-    qs_ln_row(x,w,b,y,p,sums,row,tid,threads,lane,group); \
-}
-QS_LN(qs_ln_f32, float)
-QS_LN(qs_ln_f16, half)
-QS_LN(qs_ln_bf16, bfloat16_t)
-#undef QS_LN
-
 // One output per lane. K is traversed in increasing order in all three paths.
 kernel void qs_interval_mm(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]],
     device const uint* ranges [[buffer(2)]], device float* y [[buffer(3)]],
@@ -1193,15 +884,6 @@ kernel void qs_mask_mm(device const float* a [[buffer(0)]], device const float* 
     y[id]=acc*om;
 }
 
-constant float qs_levels[8]={0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
-inline float qs_round4(float x) {
-    float a=abs(x);
-    for (uint i=0; i<7; ++i) {
-        float mid=(qs_levels[i]+qs_levels[i+1])*.5f;
-        if (a<mid || (a==mid && !(i&1))) return copysign(qs_levels[i],x);
-    }
-    return copysign(6.f,x);
-}
 kernel void qs_qq_groups(device const uint* data [[buffer(0)]], device const uchar* scales [[buffer(1)]],
     device const float* global [[buffer(2)]], device float* dst [[buffer(3)]],
     constant uint* p [[buffer(4)]], uint id [[thread_position_in_grid]]) {
@@ -1210,12 +892,12 @@ kernel void qs_qq_groups(device const uint* data [[buffer(0)]], device const uch
     bool nv=size==16;
     float scale=0.f;
     if (p[2]) {
-        scale=nv?qs_unpack_e4(scales[id]):(scales[id]==255?NAN:exp2(float(scales[id])-127.f));
+        scale=nv?qs_fmt_fp8_e4m3_to_f32(scales[id]):qs_fmt_e8m0_to_f32(scales[id]);
     } else {
         float mx=0.f;
         for (uint i=0;i<size;++i) mx=max(mx,abs(as_type<float>(data[base+i])));
         float raw=(mx/(bits==4?6.f:448.f))*enc;
-        scale=nv?qs_unpack_e4(qs_pack_e4(raw)):exp2(clamp(ceil(log2(raw)),-127.f,127.f));
+        scale=nv?qs_fmt_fp8_e4m3_to_f32(qs_fmt_f32_to_fp8_e4m3(raw)):qs_fmt_e8m0_to_f32(qs_fmt_choose_e8m0(raw));
     }
     float decoded=scale/enc;
     if (p[2]) decoded=p[3]?scale*(global[0]/2688.f):scale;
@@ -1224,10 +906,10 @@ kernel void qs_qq_groups(device const uint* data [[buffer(0)]], device const uch
         float val;
         if (p[2]) {
             uint code=(data[pos/(32/bits)] >> ((pos%(32/bits))*bits)) & ((1u<<bits)-1);
-            val=bits==4?qs_levels[code&7]*(code&8?-1.f:1.f):qs_unpack_e4(uchar(code));
+            val=bits==4?qs_fmt_e2m1_to_f32(qs_u8(code)):qs_fmt_fp8_e4m3_to_f32(qs_u8(code));
         } else {
             float x=scale==0.f?0.f:as_type<float>(data[pos])*(enc/scale);
-            val=bits==4?qs_round4(x):qs_unpack_e4(qs_pack_e4(x));
+            val=bits==4?qs_fmt_e2m1_to_f32(qs_fmt_f32_to_e2m1(x)):qs_fmt_fp8_e4m3_to_f32(qs_fmt_f32_to_fp8_e4m3(x));
         }
         float v=decoded*val;
         dst[pos]=p[4]==9?float(half(v)):p[4]==11?float(bfloat16_t(v)):v;

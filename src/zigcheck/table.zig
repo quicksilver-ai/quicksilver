@@ -24,9 +24,11 @@ pub const families = [_]Family{
     .{ .name = "ep1", .mod = @import("rows/ep1.zig") },
     .{ .name = "fs", .mod = @import("rows/fs.zig") },
     .{ .name = "fus", .mod = @import("rows/fus.zig") },
+    .{ .name = "kv", .mod = @import("rows/kv.zig") },
     .{ .name = "lg", .mod = @import("rows/lg.zig") },
     .{ .name = "llm_ref", .mod = @import("rows/llm_ref.zig") },
     .{ .name = "mem", .mod = @import("rows/mem.zig") },
+    .{ .name = "mo", .mod = @import("rows/mo.zig") },
     .{ .name = "mp", .mod = @import("rows/mp.zig") },
     .{ .name = "mu", .mod = @import("rows/mu.zig") },
     .{ .name = "oa", .mod = @import("rows/oa.zig") },
@@ -39,9 +41,11 @@ pub const families = [_]Family{
     .{ .name = "qp_or", .mod = @import("rows/qp_or.zig") },
     .{ .name = "qpk", .mod = @import("rows/qpk.zig") },
     .{ .name = "rep", .mod = @import("rows/rep.zig") },
+    .{ .name = "rt", .mod = @import("rows/rt.zig") },
     .{ .name = "stdio", .mod = @import("rows/stdio.zig") },
     .{ .name = "tl", .mod = @import("rows/tl.zig") },
     .{ .name = "tns", .mod = @import("rows/tns.zig") },
+    .{ .name = "to", .mod = @import("rows/to.zig") },
     .{ .name = "tp", .mod = @import("rows/tp.zig") },
     .{ .name = "ver", .mod = @import("rows/ver.zig") },
 };
@@ -425,13 +429,6 @@ pub const computed_allow = [_]Allow{
         .remover = "ZC2 / c_abi_symbols",
     },
     .{
-        .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runReduceAxis" },
-        .name = "@enumFromInt",
-        .count = 1,
-        .reason = "maps bounded reduce op code (op <= 4) to ext.ops.ReduceOp",
-        .remover = "KA-3 launch-contract op enum",
-    },
-    .{
         .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
         .name = "@field",
         .count = 1,
@@ -486,9 +483,11 @@ test {
     _ = @import("rows/ep1.zig");
     _ = @import("rows/fs.zig");
     _ = @import("rows/fus.zig");
+    _ = @import("rows/kv.zig");
     _ = @import("rows/lg.zig");
     _ = @import("rows/llm_ref.zig");
     _ = @import("rows/mem.zig");
+    _ = @import("rows/mo.zig");
     _ = @import("rows/mp.zig");
     _ = @import("rows/mu.zig");
     _ = @import("rows/oa.zig");
@@ -501,9 +500,11 @@ test {
     _ = @import("rows/qp_or.zig");
     _ = @import("rows/qpk.zig");
     _ = @import("rows/rep.zig");
+    _ = @import("rows/rt.zig");
     _ = @import("rows/stdio.zig");
     _ = @import("rows/tl.zig");
     _ = @import("rows/tns.zig");
+    _ = @import("rows/to.zig");
     _ = @import("rows/tp.zig");
     _ = @import("rows/ver.zig");
 }

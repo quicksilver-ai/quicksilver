@@ -13,6 +13,7 @@ const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const custom_kernel = @import("custom_kernel.zig");
 const arena_mod = @import("arena.zig");
+const kv_kernels = @import("kv/kernels.zig");
 const Error = types.Error;
 const Pipeline = device.Pipeline;
 const Tensor = types.Tensor;
@@ -331,6 +332,21 @@ pub const DispatchCmd = struct {
     tgmem_idx: u32 = 0,
 };
 
+pub const KvCaptureMeta = struct {
+    /// Unique `KvPool` identity that owns the captured per-layer K/V buffers.
+    pool_id: u64,
+    /// Captured batch size `B` (rows in `block_tables` and `seq_lens`).
+    batch_size: u32,
+    /// Captured `slot_mapping` length `S` (tokens appended per step).
+    slot_mapping_len: u32,
+    /// Captured `max_pages` column width of `block_tables` (`[B, max_pages]`).
+    max_pages: u32,
+    /// Reserved patch slot IDs filled by `KvPool.replay` (`[base, base + 3)`).
+    block_tables_patch_id: u16,
+    slot_mapping_patch_id: u16,
+    seq_lens_patch_id: u16,
+};
+
 pub const ReplayGraph = struct {
     allocator: std.mem.Allocator,
     cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,
@@ -339,8 +355,9 @@ pub const ReplayGraph = struct {
     baked_cmds: std.ArrayListUnmanaged(hal.ReplayCmd) = .empty,
     baked_binds: std.ArrayListUnmanaged(hal.ReplayBind) = .empty,
     baked_vt: ?*const hal.VTable = null,
-    baked_last_max_tg: u32 = 1024,
     baked_valid: bool = false,
+    /// Captured KV shape and reserved patch IDs set by `Step.bindKvForCapture` (`#225` Lane B).
+    kv_capture: ?KvCaptureMeta = null,
     /// Single-owner alias contract recorded by `scheduleConcurrentGraph*` so `checkLive` /
     /// `replayWithMode` fails closed if live `patch_tensors` (including post-schedule direct or
     /// pooled output slots) introduce unmodeled handle/host-range aliasing or Metal dual-handle
@@ -382,6 +399,7 @@ pub const ReplayGraph = struct {
         self.baked_binds.clearRetainingCapacity();
         self.baked_vt = null;
         self.baked_valid = false;
+        self.kv_capture = null;
         self.sched_alias_active = false;
         self.sched_any_patch_written = false;
         self.sched_any_ext_written = false;
@@ -449,12 +467,70 @@ pub const ReplayGraph = struct {
             });
         }
         self.baked_vt = vt;
-        self.baked_last_max_tg = self.cmds.items[self.cmds.items.len - 1].pso.max_tg_threads;
         self.baked_valid = true;
     }
 
     pub fn cmdCount(self: ReplayGraph) usize {
         return self.cmds.items.len;
+    }
+
+    /// Read-only view of captured KV replay metadata (`kv_capture` itself is confined to
+    /// `src/replay.zig` and `src/llm.zig` by `zigcheck` `KV-3`).
+    pub fn kvCaptureMeta(self: *const ReplayGraph) ?KvCaptureMeta {
+        return self.kv_capture;
+    }
+
+    /// Returns `true` if any recorded `.patch_tensor` binding already uses a patch ID `>= min_patch_id`.
+    pub fn hasPatchIdAtOrAbove(self: *const ReplayGraph, min_patch_id: u16) bool {
+        for (self.bindings.items) |b| {
+            if (b.kind == .patch_tensor and b.patch_id >= min_patch_id) return true;
+        }
+        return false;
+    }
+
+    /// Validates that every reserved KV table patch ID (`>= meta.block_tables_patch_id`) appears
+    /// exclusively at the exact matching table slot of a KV kernel (with offset 0), and that every
+    /// KV kernel table slot uses its matching reserved patch ID (`#225` Lane B).
+    /// Prevents caller input patches or post-capture output patches from silently aliasing live KV
+    /// tables at `KvPool.replay`.
+    pub fn checkKvReservedPatches(self: *const ReplayGraph) Error!void {
+        const meta = self.kv_capture orelse return Error.UnsupportedOperation;
+        if (meta.slot_mapping_patch_id != meta.block_tables_patch_id + 1 or
+            meta.seq_lens_patch_id != meta.block_tables_patch_id + 2 or
+            @as(usize, meta.seq_lens_patch_id) >= 512)
+        {
+            return Error.InvalidShape;
+        }
+        for (self.cmds.items) |cmd| {
+            const start: usize = cmd.binding_start;
+            const end: usize = start + cmd.binding_count;
+            if (end > self.bindings.items.len) return Error.InvalidShape;
+            for (self.bindings.items[start..end]) |b| {
+                if (kv_kernels.kvTableRoleForBinding(cmd.pso.kernel_id, b.slot)) |role| {
+                    const expected_id: u16 = switch (role) {
+                        .block_tables => meta.block_tables_patch_id,
+                        .slot_mapping => meta.slot_mapping_patch_id,
+                        .seq_lens => meta.seq_lens_patch_id,
+                    };
+                    if (b.kind != .patch_tensor or b.patch_id != expected_id or b.offset_or_len != 0) {
+                        return Error.InvalidShape;
+                    }
+                } else if (b.kind == .patch_tensor and b.patch_id >= meta.block_tables_patch_id) {
+                    return Error.InvalidShape;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when this graph contains any ledger-governed KV kernel dispatch
+    /// (`src/kv/kernels.zig`). KV graphs are refused by `ReplayGraph.replay` and `replayWithMode`
+    /// so callers cannot replay stale KV tables without a fresh ledger lease (`#225` Lane B).
+    pub fn isKvGraph(self: *const ReplayGraph) bool {
+        if (self.kv_capture != null) return true;
+        for (self.cmds.items) |cmd| {
+            if (kv_kernels.isKvKernelId(cmd.pso.kernel_id)) return true;
+        }
+        return false;
     }
 
     pub const CmdBuilder = struct {
@@ -731,7 +807,22 @@ pub const ReplayGraph = struct {
     }
 
     /// Replay every recorded dispatch onto `enc` using the requested barrier emission policy.
+    /// Refuses KV graphs (`Error.UnsupportedOperation`, zero dispatches) because KV dispatches
+    /// must bind a fresh ledger lease via `KvPool.replay` rather than replaying stale page tables (`#225` Lane B).
     pub fn replayWithMode(
+        self: *const ReplayGraph,
+        enc: *Encoder,
+        patch_tensors: []const Tensor,
+        barrier_mode: BarrierMode,
+    ) Error!void {
+        if (self.isKvGraph()) return Error.UnsupportedOperation;
+        return self.replayWithModeForKvPool(enc, patch_tensors, barrier_mode);
+    }
+
+    /// Internal replay path invoked by `replayWithMode` (non-KV graphs) and `KvPool.replay`
+    /// (after binding a fresh KV lease and filling reserved KV table patch slots).
+    /// Confined to `src/replay.zig` and `src/llm.zig` by `zigcheck` `KV-3`.
+    pub fn replayWithModeForKvPool(
         self: *const ReplayGraph,
         enc: *Encoder,
         patch_tensors: []const Tensor,
@@ -795,7 +886,6 @@ pub const ReplayGraph = struct {
                         @intCast(patch_tensors.len),
                         mode_u8,
                     );
-                    enc.current_max_tg = self.baked_last_max_tg;
                     enc.dispatch_count += @intCast(self.baked_cmds.items.len);
                     return;
                 }
@@ -1704,7 +1794,7 @@ pub const ReplayGraph = struct {
             }
         }
         for (out_specs) |os| {
-            if (os.mtlBuf() == cap_raw) {
+            if (os.patchId() == null and os.mtlBuf() == cap_raw) {
                 const ai = findArenaAlloc(allocs, os.byteOffset()) orelse return Error.InvalidShape;
                 allocs[ai].used = true;
                 if (allocs[ai].first_cmd == std.math.maxInt(u32)) allocs[ai].first_cmd = 0;
@@ -1791,7 +1881,7 @@ pub const ReplayGraph = struct {
             }
         }
         for (out_specs) |*os| {
-            if (os.mtlBuf() == cap_raw) {
+            if (os.patchId() == null and os.mtlBuf() == cap_raw) {
                 const ai = findArenaAlloc(allocs, os.byteOffset()) orelse return Error.InvalidShape;
                 const delta = os.byteOffset() - allocs[ai].old_off;
                 const new_off = std.math.add(usize, allocs[ai].new_off, delta) catch return Error.InvalidShape;

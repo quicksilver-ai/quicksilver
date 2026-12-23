@@ -5,7 +5,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo_root/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
 pkg() {
   mkdir -p "$1"
@@ -57,6 +57,12 @@ for program in git curl wget; do
 done
 PATH="$PWD/trap-bin:$PATH" "$qpk" install --offline
 mv .quickpack/libs/chain70 hidden
+# #1398: while the per-user shared store holds chain70, --offline restores with zero network access.
+PATH="$PWD/trap-bin:$PATH" "$qpk" install --offline
+test ! -f network-attempt
+test -d .quickpack/libs/chain70
+rm -rf .quickpack/libs/chain70
+"$qpk" store gc --all
 if PATH="$PWD/trap-bin:$PATH" "$qpk" install --offline >miss 2>&1; then exit 1; fi
 test ! -f network-attempt
 grep -Eq 'sha256=[0-9a-f]{64} for app -> chain0 -> chain1 .* -> chain69 -> chain70$' miss

@@ -93,8 +93,14 @@ def main() -> int:
     # 4. E2 hash tampering fails.
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
-        make_fixture(root, "src/metal/qs_prelude.h", "// tampered\n")
-        errs = mod.check_repo(root, enabled_families=(), e2_hashes={"src/metal/qs_prelude.h": "0" * 64}, check_e2=True, require_ctrl_tsv=False)
+        make_fixture(root, "packages/groups/nax/kernels/qs_mlx_nax_qmm.metal", "// tampered\n")
+        errs = mod.check_repo(
+            root,
+            enabled_families=(),
+            e2_hashes={"packages/groups/nax/kernels/qs_mlx_nax_qmm.metal": "0" * 64},
+            check_e2=True,
+            require_ctrl_tsv=False,
+        )
         assert any("E2-HASH" in e for e in errs), f"E2 tamper not caught: {errs}"
 
     # 5. `_turbonax` policy parses CTRL_FIDELITY.tsv: missing TSV fails closed, unreferenced

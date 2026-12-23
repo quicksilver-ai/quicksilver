@@ -55,6 +55,7 @@ NON_TABLE_EXACT = {
     "QS_MATH_FAST",
     "QS_MATH_PRECISE",
     "QS_MATH_MLX_SAFE",
+    "QS_MATH_MLX_STOCK",
     # Standalone installer & release-qpk.yml packaging variables
     "QPK_ARCHIVE",
     "QPK_INSTALL_DIR",

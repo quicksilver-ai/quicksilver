@@ -7,7 +7,10 @@ const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
+const global_store = @import("global_store.zig");
+const runtime_mod = @import("runtime.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const receipt_mod = @import("receipt.zig");
 const Allocator = std.mem.Allocator;
 
 /// Parse the project lock bytes already recovered and read by `Generation.open` or `Generation.openScanView`.
@@ -66,6 +69,7 @@ pub const FingerprintMatch = struct {
     expected: [64]u8,
     inputs: [32]u8,
     sort_lists: bool,
+    builds: bool,
     section: *const manifest.LockSection,
 };
 
@@ -104,6 +108,7 @@ pub fn checkFingerprint(
             .expected = hit.expected,
             .inputs = hit.inputs,
             .sort_lists = hit.sort_lists,
+            .builds = hit.builds,
             .section = sec,
         };
     }
@@ -156,6 +161,7 @@ pub fn preflight(
     triple: manifest.TargetTriple,
     expected: [64]u8,
     offline: bool,
+    shared_store_home_opt: ?runtime_mod.HomeEnv,
 ) !Replay {
     const a = lf.allocator;
     try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE);
@@ -189,6 +195,7 @@ pub fn preflight(
     }
 
     var replay: Replay = .warm;
+    var first_missing_idx: ?usize = null;
     var opened_st = try store.Store.openOptional(a, ".", .live);
     defer opened_st.deinit(a);
     const st_opt: ?*const store.Store = switch (opened_st) {
@@ -203,8 +210,13 @@ pub fn preflight(
             return error.IoFailed;
         },
     };
-    for (sec.entries.items) |*e| {
-        const expected_hex = try manifest.validateLockedPin(e);
+    var rec_opt: ?receipt_mod.Receipt = if (st_opt) |st|
+        try receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd)
+    else
+        null;
+    defer if (rec_opt) |*r| r.deinit();
+    for (sec.entries.items, 0..) |*e, entry_idx| {
+        _ = try manifest.validateLockedPin(e);
         for (e.patches.items) |patch| {
             const outcome = try patchsrc.verifyLockedPatch(a, fsopen.CWD, patch.path, patch.sha256);
             if (outcome != .ok) {
@@ -216,12 +228,7 @@ pub fn preflight(
             }
         }
         const st = st_opt orelse {
-            if (offline) {
-                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
-                try reportSection(a, sec, e, m.name);
-                std.debug.print("\n", .{});
-                return error.StoreMiss;
-            }
+            if (first_missing_idx == null) first_missing_idx = entry_idx;
             replay = .stage;
             continue;
         };
@@ -230,12 +237,7 @@ pub fn preflight(
         const pkg = switch (opened_pkg) {
             .ok => |*d| d,
             .missing => {
-                if (offline) {
-                    std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
-                    try reportSection(a, sec, e, m.name);
-                    std.debug.print("\n", .{});
-                    return error.StoreMiss;
-                }
+                if (first_missing_idx == null) first_missing_idx = entry_idx;
                 replay = .stage;
                 continue;
             },
@@ -248,7 +250,7 @@ pub fn preflight(
                 return error.IoFailed;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key);
+        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
@@ -261,6 +263,38 @@ pub fn preflight(
                 std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                 return error.IoFailed;
             },
+        }
+    }
+
+    // Offline cold materialization stages every entry in the section from the per-user
+    // shared store (`$QUICKPACK_HOME/store/src/`). Open the shared store lazily ONLY when
+    // `.quickpack/` had a local miss so warm `--offline` never touches `$QUICKPACK_HOME`
+    // (preserving warm `--offline` with read-only or unavailable `$QUICKPACK_HOME`).
+    // Confirm every entry is available there once before allowing `.stage` (starting at
+    // the first entry absent from `.quickpack` so diagnostics report the missing package first).
+    if (offline and replay == .stage) {
+        var gs_opt: ?global_store.GlobalStore = if (shared_store_home_opt) |home_env|
+            try global_store.GlobalStore.open(a, home_env, .shared)
+        else
+            null;
+        defer if (gs_opt) |*gs| gs.close();
+
+        const n = sec.entries.items.len;
+        const start = first_missing_idx orelse 0;
+        var offset: usize = 0;
+        while (offset < n) : (offset += 1) {
+            const e = &sec.entries.items[(start + offset) % n];
+            const expected_hex = try manifest.validateLockedPin(e);
+            const in_shared = if (gs_opt) |*gs|
+                try gs.hasValidSrc(expected_hex[0..64])
+            else
+                false;
+            if (!in_shared) {
+                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
+                try reportSection(a, sec, e, m.name);
+                std.debug.print("\n", .{});
+                return error.StoreMiss;
+            }
         }
     }
 

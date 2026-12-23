@@ -293,11 +293,11 @@ struct QsMlxGemvWideParams {
 };
 
 // Exact port of Stock MLX `gemv_wide` (`kernels/gemv.h:782-965`) with full batching support.
-template <int VECS_PER_TG, int K_LANES>
-[[kernel, max_total_threads_per_threadgroup((K_LANES / 8) * 32)]] void qs_bf16_mlx_gemv_wide_impl(
-    const device bfloat16_t* mat    [[buffer(0)]], // [..., N, K]
-    const device bfloat16_t* in_vec [[buffer(1)]], // [..., M, K]
-    device bfloat16_t* out_vec      [[buffer(2)]], // [..., M, N]
+template <typename T, int VECS_PER_TG, int K_LANES>
+[[kernel, max_total_threads_per_threadgroup((K_LANES / 8) * 32)]] void qs_mlx_gemv_wide_impl(
+    const device T* mat    [[buffer(0)]], // [..., N, K]
+    const device T* in_vec [[buffer(1)]], // [..., M, K]
+    device T* out_vec      [[buffer(2)]], // [..., M, N]
     constant QsMlxGemvWideParams& p [[buffer(3)]],
     uint3 tid                       [[threadgroup_position_in_grid]],
     uint3 tgpg                      [[threadgroups_per_grid]],
@@ -317,12 +317,12 @@ template <int VECS_PER_TG, int K_LANES>
     const int out_row = int(tid.y) * ROWS_PER_TG + ROWS_PER_SG * int(simd_gid) + int(sg_row);
 
     const int row = min(out_row, p.N - 1);
-    const device bfloat16_t* wrow = mat + int64_t(row) * int64_t(p.mat_ld);
-    const device vec<bfloat16_t, 4>* w4 = reinterpret_cast<const device vec<bfloat16_t, 4>*>(wrow);
+    const device T* wrow = mat + int64_t(row) * int64_t(p.mat_ld);
+    const device vec<T, 4>* w4 = reinterpret_cast<const device vec<T, 4>*>(wrow);
     const int n_v4 = p.K / 4;
     const int n_main = n_v4 - n_v4 % (K_LANES * UNROLL);
 
-    const device vec<bfloat16_t, 4>* x4 = reinterpret_cast<const device vec<bfloat16_t, 4>*>(in_vec);
+    const device vec<T, 4>* x4 = reinterpret_cast<const device vec<T, 4>*>(in_vec);
     const int64_t x_ld4 = int64_t(p.vec_ld / 4);
     const int n_chunks = (p.M + VECS_PER_TG - 1) / VECS_PER_TG;
 
@@ -342,17 +342,17 @@ template <int VECS_PER_TG, int K_LANES>
         }
 
         for (int base = 0; base < n_main; base += K_LANES * UNROLL) {
-            // Stage weights in BF16 (64 B = 16 regs vs 128 B float4) to eliminate 64 B private stack spill
+            // Stage bf16 weights as bf16 (64 B = 16 regs vs 128 B float4) to eliminate 64 B private stack spill
             // while executing the exact 0-ULP identical bf16->fp32 dot & accumulation order.
-            vec<bfloat16_t, 4> wb[UNROLL];
-            const device vec<bfloat16_t, 4>* wbase = w4 + base + int(k_lane);
+            vec<T, 4> wb[UNROLL];
+            const device vec<T, 4>* wbase = w4 + base + int(k_lane);
             #pragma clang loop unroll(full)
             for (int i = 0; i < UNROLL; ++i) {
                 wb[i] = wbase[i * K_LANES];
             }
             #pragma clang loop unroll(full)
             for (int v = 0; v < VECS_PER_TG; ++v) {
-                const device vec<bfloat16_t, 4>* xv = x4 + x_off4[v] + int64_t(base + int(k_lane));
+                const device vec<T, 4>* xv = x4 + x_off4[v] + int64_t(base + int(k_lane));
                 float acc = 0.0f;
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < UNROLL; ++i) {
@@ -382,20 +382,25 @@ template <int VECS_PER_TG, int K_LANES>
             for (int v = 0; v < VECS_PER_TG; ++v) {
                 if (vec0 + v < p.M) {
                     const int64_t out_idx = int64_t(vec0 + v) * int64_t(p.N) + int64_t(out_row);
-                    out_vec[out_idx] = static_cast<bfloat16_t>(result[v]);
+                    out_vec[out_idx] = static_cast<T>(result[v]);
                 }
             }
         }
     }
 }
 
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv3_kl16_bf16", qs_bf16_mlx_gemv_wide_impl, 3, 16)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv4_kl16_bf16", qs_bf16_mlx_gemv_wide_impl, 4, 16)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv5_kl16_bf16", qs_bf16_mlx_gemv_wide_impl, 5, 16)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv2_kl32_bf16", qs_bf16_mlx_gemv_wide_impl, 2, 32)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv3_kl32_bf16", qs_bf16_mlx_gemv_wide_impl, 3, 32)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv4_kl32_bf16", qs_bf16_mlx_gemv_wide_impl, 4, 32)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv5_kl32_bf16", qs_bf16_mlx_gemv_wide_impl, 5, 32)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv3_kl16_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 3, 16)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv4_kl16_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 4, 16)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv5_kl16_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 5, 16)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv2_kl32_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 2, 32)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv3_kl32_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 3, 32)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv4_kl32_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 4, 32)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv5_kl32_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 5, 32)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv3_kl16_f32", qs_mlx_gemv_wide_impl, float, 3, 16)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv4_kl16_f32", qs_mlx_gemv_wide_impl, float, 4, 16)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv2_kl32_f32", qs_mlx_gemv_wide_impl, float, 2, 32)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv3_kl32_f32", qs_mlx_gemv_wide_impl, float, 3, 32)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv4_kl32_f32", qs_mlx_gemv_wide_impl, float, 4, 32)
 
 struct QsMlxGemvParams {
     int in_vec_size;

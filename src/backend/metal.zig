@@ -64,7 +64,6 @@ const c_raw = struct {
     pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, length: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_wrap_nocopy(dev: ?*anyopaque, page_aligned_ptr: ?*anyopaque, page_aligned_len: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_retain(buf: ?*anyopaque) ?*anyopaque;
-    pub extern "c" fn qs_buffer_purge(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_release(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_contents(buf: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_buffer_length(buf: ?*anyopaque) usize;
@@ -173,8 +172,8 @@ const c_raw = struct {
     pub extern "c" fn qs_metal_map_cmdbuf_status(mtl_status: c_int) c_int;
     pub extern "c" fn qs_cmdbuf_add_completed_handler(cb: ?*anyopaque, fn_ptr: QsCmdBufCompletedFn, ctx: ?*anyopaque) c_int;
     pub extern "c" fn qs_cmdbuf_commit(cb: ?*anyopaque) c_int;
-    pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
-    pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
+    pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, spin_ns: u64, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
+    pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, spin_ns: u64, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
 };
 
@@ -243,7 +242,9 @@ const verify_c_impl = struct {
     pub fn copyBufferToHostForVerify(queue: *anyopaque, buf: *anyopaque, dst: []u8) Error!void {
         if (comptime !is_macos) return Error.UnsupportedOperation;
         if (dst.len == 0) return;
-        if (C.call(.qs_buffer_copy_to_host, .{ queue, buf, dst.ptr, dst.len }) != 0) {
+        const rc = C.call(.qs_buffer_copy_to_host, .{ queue, buf, dst.ptr, dst.len });
+        if (rc != 0) {
+            if (rc == -2) logCmdBufFailure("metal.copyBufferToHostForVerify");
             return Error.CommandBufferExecutionFailed;
         }
     }
@@ -374,12 +375,6 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
 fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         C.call(.qs_queue_make_resident, .{ stream_raw, buf_raw });
-    }
-}
-
-fn purgeBuffer(buf_raw: *anyopaque) void {
-    if (comptime is_macos) {
-        C.call(.qs_buffer_purge, .{ buf_raw });
     }
 }
 
@@ -739,7 +734,7 @@ fn compileWithConstants(
             break :blk compiled;
         },
         .metallib => blk: {
-            if (math_mode == .precise or math_mode == .mlx_safe) return Error.PipelineCompileFailed;
+            if (math_mode.forbidsPrebuilt()) return Error.PipelineCompileFailed;
             break :blk C.call(.qs_pipeline_compile_metallib, .{
                 dev,
                 source.ptr,
@@ -892,9 +887,11 @@ comptime {
     if (qs_metal_c.QS_MATH_FAST != @intFromEnum(types.MathMode.fast) or
         qs_metal_c.QS_MATH_PRECISE != @intFromEnum(types.MathMode.precise) or
         qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(types.MathMode.mlx_safe) or
+        qs_metal_c.QS_MATH_MLX_STOCK != @intFromEnum(types.MathMode.mlx_stock) or
         qs_metal_c.QS_MATH_FAST != @intFromEnum(math_mode_mod.MathMode.fast) or
         qs_metal_c.QS_MATH_PRECISE != @intFromEnum(math_mode_mod.MathMode.precise) or
-        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(math_mode_mod.MathMode.mlx_safe))
+        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(math_mode_mod.MathMode.mlx_safe) or
+        qs_metal_c.QS_MATH_MLX_STOCK != @intFromEnum(math_mode_mod.MathMode.mlx_stock))
     {
         @compileError("QS_MATH_* mismatch with types.MathMode / math_mode.MathMode");
     }
@@ -935,7 +932,8 @@ comptime {
         if (std.mem.startsWith(u8, dname, "QS_MATH_")) {
             const known = std.mem.eql(u8, dname, "QS_MATH_FAST") or
                 std.mem.eql(u8, dname, "QS_MATH_PRECISE") or
-                std.mem.eql(u8, dname, "QS_MATH_MLX_SAFE");
+                std.mem.eql(u8, dname, "QS_MATH_MLX_SAFE") or
+                std.mem.eql(u8, dname, "QS_MATH_MLX_STOCK");
             if (!known) @compileError("unmapped QS_MATH_* enumerator in qs_metal.h: " ++ dname);
         }
         if (std.mem.startsWith(u8, dname, "QS_METAL_RC_")) {
@@ -1027,15 +1025,30 @@ fn cmdCommitAsync(cmd: *anyopaque) Error!void {
     if (C.call(.qs_cmdbuf_commit, .{ cmd }) != 0) return Error.CommandBufferCommitFailed;
 }
 
-fn cmdWait(cmd: *anyopaque) Error!hal.Timing {
+fn logCmdBufFailure(site: []const u8) void {
+    const detail = lastError();
+    if (detail.len > 0) {
+        std.log.warn("quicksilver: {s}: {s}", .{ site, detail });
+    } else {
+        std.log.warn("quicksilver: {s}: CommandBufferExecutionFailed", .{site});
+    }
+}
+
+fn cmdWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) {
+        logCmdBufFailure("metal.cmdWait");
+        return Error.CommandBufferExecutionFailed;
+    }
     return t;
 }
 
-fn cmdCommitAndWait(cmd: *anyopaque) Error!hal.Timing {
+fn cmdCommitAndWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) {
+        logCmdBufFailure("metal.cmdCommitAndWait");
+        return Error.CommandBufferExecutionFailed;
+    }
     return t;
 }
 
@@ -1061,7 +1074,6 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .bufferAlloc = bufferAlloc,
     .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
     .bufferRetain = bufferRetain,
-    .bufferPurge = purgeBuffer,
     .bufferRelease = bufferRelease,
     .copyH2D = copyH2D,
     .copyD2H = copyD2H,
@@ -1146,7 +1158,7 @@ fn stubLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
 fn stubCommit(_: *anyopaque) Error!void {
     return Error.UnsupportedOperation;
 }
-fn stubWait(_: *anyopaque) Error!hal.Timing {
+fn stubWait(_: *anyopaque, _: u64) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
 fn stubAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
@@ -1169,7 +1181,6 @@ const stub_vtable: hal.VTable = .{
     .bufferAlloc = stubBufAlloc,
     .bufferWrapHostNoCopy = stubWrap,
     .bufferRetain = stubRetain,
-    .bufferPurge = null,
     .bufferRelease = stubRelease,
     .copyH2D = stubCopyH2D,
     .copyD2H = stubCopyD2H,
@@ -1399,6 +1410,25 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
     try std.testing.expectEqual(@as(u32, 0x00030002), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.fast)), Spy.captured_mtl_fp_fn);
+    try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
+
+    // `.mlx_stock` forwards safe math + precise fp32 functions + FP_CONTRACT_ON.
+    _ = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        metal_units.get(.kg_ops_copy).source,
+        "qs_embed_take_bf16",
+        .mlx_stock,
+        &.{},
+        &max_tg,
+        &simd_w,
+        &written,
+        &has_written,
+    );
+    try std.testing.expectEqual(@as(u32, 0x00030002), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.mlx_stock)), Spy.captured_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.precise)), Spy.captured_mtl_fp_fn);
     try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
 
     // Cataloged Metal 4.0 unit pins to declared 0x00040000 even when device reports 4.1.

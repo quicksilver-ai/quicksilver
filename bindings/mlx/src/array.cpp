@@ -178,6 +178,32 @@ void* array::ctx() const {
   return h_->a.ctx;
 }
 
+void slice_update_into(
+    array& src,
+    const array& update,
+    const Shape& start,
+    const Shape& stop,
+    const Shape& strides) {
+  if (src.h_.use_count() != 1) {
+    src = slice_update(src, update, start, stop, strides);
+    return;
+  }
+  // The result has src's shape and dtype; only the cached host view goes stale.
+  MLXC_CALL(
+      mlx_slice_update,
+      &src.h_->a,
+      bridge::H(src),
+      bridge::H(update),
+      start.data(),
+      start.size(),
+      stop.data(),
+      stop.size(),
+      strides.data(),
+      strides.size(),
+      bridge::S(StreamOrDevice{}));
+  src.h_->evaluated = false;
+}
+
 array::ArrayIterator::ArrayIterator(const array& arr, int idx)
     : arr(arr), idx(idx) {
   if (arr.ndim() == 0) {

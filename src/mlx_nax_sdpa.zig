@@ -3,8 +3,7 @@
 //!
 //! Ported from Apple MLX `scaled_dot_product_attention.cpp` + `steel_attention_nax.h` +
 //! `sdpa_vector.h` (`sdpa_split_reduce`), MIT License.
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
+//! Pipeline math mode is owned by `math_mode.resolveFromOrder`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -14,6 +13,8 @@ const encoder = @import("encoder.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
+const MathOrder = types.MathOrder;
+const MathCaller = types.MathCaller;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -21,6 +22,7 @@ const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_sdpa).source;
+pub const STOCK_NAX_SOURCE: []const u8 = metal_units.get(.kg_ops_steel_attention_nax_bf16).source;
 
 pub const SplitNaxBlocks = struct {
     blocks: u32,
@@ -65,55 +67,205 @@ const QsMlxSplitReduceParams = extern struct {
     out_strides: [3]i64,
 };
 
+/// Exact binary layout of Stock MLX `mlx::steel::AttnParams` (`steel/attn/params.h`).
+const StockAttnParams = extern struct {
+    B: i32,
+    H: i32,
+    D: i32,
+    qL: i32,
+    kL: i32,
+    gqa_factor: i32,
+    scale: f32,
+    NQ: i32,
+    NK: i32,
+    NQ_aligned: i32,
+    NK_aligned: i32,
+    qL_rem: i32,
+    kL_rem: i32,
+    qL_off: i32,
+    Q_strides: [3]i64,
+    K_strides: [3]i64,
+    V_strides: [3]i64,
+    O_strides: [3]i64,
+};
+
+/// Exact binary layout of Stock MLX `mlx::steel::AttnMaskParams` (`steel/attn/params.h`).
+const StockAttnMaskParams = extern struct {
+    M_strides: [3]i64,
+};
+
 comptime {
     std.debug.assert(@sizeOf(QsMlxAttnParams) == 168);
     std.debug.assert(@offsetOf(QsMlxAttnParams, "Q_strides") == 72);
     std.debug.assert(@offsetOf(QsMlxAttnParams, "O_strides") == 144);
     std.debug.assert(@sizeOf(QsMlxSplitReduceParams) == 32);
     std.debug.assert(@offsetOf(QsMlxSplitReduceParams, "out_strides") == 8);
+    std.debug.assert(@sizeOf(StockAttnParams) == 152);
+    std.debug.assert(@offsetOf(StockAttnParams, "Q_strides") == 56);
+    std.debug.assert(@offsetOf(StockAttnParams, "O_strides") == 128);
+    std.debug.assert(@sizeOf(StockAttnMaskParams) == 24);
 }
 
 const ceilDiv = types.ceilDiv;
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+/// Site 7 (#520 D5 exception): native `fast_lossless` stays `.fast` because D=256 full NAX
+/// (`qs_mlx_attn_nax_dsplit_bf16_d256`) regresses across all three safe modes on Apple M5 Max
+/// (8-round interleaved ABBA: S=1024 `437.0us -> 466.2us` +6.69% `.mlx_safe` / `465.0us` +6.42%
+/// `.mlx_stock` / `459.9us` +5.24% `.precise`; S=2048 `1475.9us -> 1550.2us` +5.03% `.mlx_safe` /
+/// `1558.8us` +5.61% `.mlx_stock` / `1519.5us` +2.95% `.precise`; `safe_vs_stock=0` diffs).
+/// `mlx_abi` (`mlx_fast_scaled_dot_product_attention`) compiles `.mlx_stock` per `#562` D1 / `#919`.
+pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = types.resolveFromOrder(caller, order),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, bundle(fn_name_z, order, caller));
+}
+
+pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getPsoForTest is test-only");
-    return getPso(dev, cache, fn_name_z);
+    return getPso(dev, cache, fn_name_z, order, .native);
 }
 
-/// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:
-/// NAX target threadgroups = 320 on Pro/Max/Ultra (`devc == 'c' || 's' || 'd'`),
-/// halved to 160 only on base GPUs (`devc == 'g' || devc == 'p'`).
-pub fn targetTgsForInfo(info: device.DeviceInfo) u32 {
+/// Single-owner Stock MLX 0.33.0 architecture suffix letter (`d.get_architecture().back()`):
+/// reads `MTLDevice.architecture.name` suffix via `DeviceInfo.archSuffix()` when observed,
+/// falling back to `skuTier()` only when no architecture string is populated (synthetic unit tests).
+pub fn stockArchChar(info: device.DeviceInfo) u8 {
+    const obs_suffix = info.archSuffix();
+    if (obs_suffix != 0) return obs_suffix;
     return switch (info.skuTier()) {
-        .pro, .max, .ultra => 320,
-        .base => 160,
+        .ultra => 'd',
+        .max => 's',
+        .pro => 'c',
+        .base => 'g',
     };
 }
 
-/// Returns true for head dimensions implemented by the exact MLX NAX full/split kernels.
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:712-718`
+/// (`visible_keys`): upper bound on the number of keys one query reads.
+pub fn stockVisibleKeys(n: u32, q_len: u32, window_size: i32, do_causal: bool) u32 {
+    if (window_size <= 0) return n;
+    const ws: u64 = @intCast(window_size);
+    const span: u64 = if (do_causal) ws else 2 * ws;
+    const bounded: u64 = span + @as(u64, q_len) - 1;
+    return @intCast(@min(@as(u64, n), bounded));
+}
+
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:1066,1081-1083`:
+/// NAX target threadgroups = 320 on Pro/Max/Ultra (`devc == 'c' || 's' || 'd'`),
+/// halved to 160 only on base/phone GPUs (`devc == 'g' || devc == 'p'`).
+pub fn targetTgsForInfo(info: device.DeviceInfo) u32 {
+    const devc = stockArchChar(info);
+    return if (devc == 'g' or devc == 'p') 160 else 320;
+}
+
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:2017-2023`:
+/// routes vector SDPA to the 2-pass kernel when `(devc == 'd' || devc == 's') && n_keys >= 1024`
+/// or `hkv < hq && n_keys >= 4096`, with `csl = do_causal && q_len > 1`.
+pub fn stockShouldUseSdpa2Pass(
+    devc: u8,
+    hq: u32,
+    hkv: u32,
+    q_len: u32,
+    k_len: u32,
+    window_size: i32,
+    do_causal: bool,
+) bool {
+    const csl = do_causal and q_len > 1;
+    const n_keys = stockVisibleKeys(k_len, q_len, window_size, csl);
+    return ((devc == 'd' or devc == 's') and n_keys >= 1024) or (hkv < hq and n_keys >= 4096);
+}
+
+/// Non-windowed convenience wrapper over `stockShouldUseSdpa2Pass`.
+pub fn shouldUseMlxSdpa2Pass(info: device.DeviceInfo, hq: u32, hkv: u32, sk: u32) bool {
+    return stockShouldUseSdpa2Pass(stockArchChar(info), hq, hkv, 1, sk, -1, false);
+}
+
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:862-897`:
+/// 2-pass block count selected from `devc = d.get_architecture().back()`, `n_simds = gqa * qL`,
+/// and `n_keys = visible_keys(N, qL, window_size, do_causal && qL > 1)`.
+pub fn stockSdpa2PassBlocks(
+    devc: u8,
+    gqa_factor: u32,
+    q_len: u32,
+    k_len: u32,
+    window_size: i32,
+    do_causal: bool,
+) u32 {
+    const csl = do_causal and q_len > 1;
+    const n_simds: u32 = gqa_factor * q_len;
+    const n_keys: u32 = stockVisibleKeys(k_len, q_len, window_size, csl);
+    if (devc == 's') {
+        var b_cnt: u32 = 64;
+        if (n_keys > 1024 and n_simds > 4) {
+            if (n_keys <= 8192) {
+                b_cnt = 128;
+            } else if (n_keys <= 32768) {
+                b_cnt = 256;
+            } else if (n_keys <= 65536) {
+                b_cnt = 512;
+            } else {
+                b_cnt = 1024;
+            }
+        }
+        return b_cnt;
+    } else if (devc == 'd') {
+        var b_cnt: u32 = 128;
+        if (n_simds <= 2 and n_keys > 8192) {
+            b_cnt = 256;
+        } else if (n_simds >= 6) {
+            if (n_keys >= 16384 and n_keys < 65536) {
+                b_cnt = 512;
+            } else if (n_keys >= 65536) {
+                b_cnt = 1024;
+            }
+        }
+        return b_cnt;
+    } else {
+        return if (n_simds >= 4) 64 else 32;
+    }
+}
+
+/// Non-windowed convenience wrapper over `stockSdpa2PassBlocks`.
+pub fn mlxSdpa2PassBlocks(info: device.DeviceInfo, gqa_factor: u32, sq: u32, sk: u32) u32 {
+    return stockSdpa2PassBlocks(stockArchChar(info), gqa_factor, sq, sk, -1, false);
+}
+
+/// Returns true for head dimensions implemented by the exact MLX NAX split kernels.
+pub fn supportsSplitNax(D: u32) bool {
+    return D == 64 or D == 128 or D == 256;
+}
+
+/// Returns true for head dimensions implemented by the native NAX full kernels (`64, 128, 256`).
 pub fn supportsFullNax(D: u32) bool {
     return D == 64 or D == 128 or D == 256;
 }
 
+/// Returns true for head dimensions implemented by the Stock MLX 0.33.0 BF16 NAX full kernels
+/// (`64, 96, 128, 256`, matching `scaled_dot_product_attention.cpp`). Scoped to the `mlx_*` owner.
+pub fn supportsFullNaxMlx(D: u32) bool {
+    return D == 64 or D == 96 or D == 128 or D == 256;
+}
+
 /// Exact match to Stock MLX `scaled_dot_product_attention.cpp:38-65` (`use_split` + `use_nax_split`)
 /// for BF16 unmasked, no-sinks, non-windowed attention on NAX-capable Apple Silicon.
-pub fn shouldUseSplitNax(dev: Device, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u32) bool {
-    if (!dev.info.supportsNax()) return false;
-    if (!supportsFullNax(D)) return false;
+pub fn shouldUseSplitNaxForInfo(info: device.DeviceInfo, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u32) bool {
+    if (!info.supportsNax()) return false;
+    if (!supportsSplitNax(D)) return false;
     if (HKV == 0 or (HQ % HKV) != 0) return false;
     if (SQ == 0 or SQ > 8) return false;
     const gqa_factor: u64 = @as(u64, HQ / HKV);
     const rows: u64 = @as(u64, SQ) * gqa_factor;
     return rows > 32 and rows <= 128 and SK >= 128;
+}
+
+/// Device convenience wrapper over `shouldUseSplitNaxForInfo`.
+pub fn shouldUseSplitNax(dev: Device, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u32) bool {
+    return shouldUseSplitNaxForInfo(dev.info, HQ, HKV, SQ, SK, D);
 }
 
 fn splitNaxBlocksForTarget(target_tgs: u32, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
@@ -135,8 +287,13 @@ fn splitNaxBlocksForTarget(target_tgs: u32, B: u32, HQ: u32, HKV: u32, SQ: u32, 
 
 /// Exact match to Stock MLX `scaled_dot_product_attention.cpp:1017-1054` block partitioning
 /// for `attention_split_nax` (`bq = 16`, `bk = 32`).
+pub fn splitNaxBlocksForInfo(info: device.DeviceInfo, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
+    return splitNaxBlocksForTarget(targetTgsForInfo(info), B, HQ, HKV, SQ, SK);
+}
+
+/// Device convenience wrapper over `splitNaxBlocksForInfo`.
 pub fn splitNaxBlocks(dev: Device, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
-    return splitNaxBlocksForTarget(targetTgsForInfo(dev.info), B, HQ, HKV, SQ, SK);
+    return splitNaxBlocksForInfo(dev.info, B, HQ, HKV, SQ, SK);
 }
 
 fn fullSdpaMlxNaxImpl(
@@ -152,6 +309,8 @@ fn fullSdpaMlxNaxImpl(
     scale: f32,
     is_causal: bool,
     ql_off: i32,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const bq: u32 = 64;
     const bk: u32 = 32;
@@ -164,14 +323,17 @@ fn fullSdpaMlxNaxImpl(
 
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
+    const b_i32 = std.math.cast(i32, dims.B) orelse return Error.InvalidShape;
+    const h_i32 = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape;
+    const gqa_i32: i32 = @intCast(dims.HQ / dims.HKV);
 
     const params: QsMlxAttnParams = .{
-        .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
-        .H = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape,
+        .B = b_i32,
+        .H = h_i32,
         .D = @intCast(dims.D),
         .qL = sq_i32,
         .kL = sk_i32,
-        .gqa_factor = @intCast(dims.HQ / dims.HKV),
+        .gqa_factor = gqa_i32,
         .scale = scale,
         .NQ = @intCast(nq),
         .NK = @intCast(nk),
@@ -199,7 +361,7 @@ fn fullSdpaMlxNaxImpl(
     const wm: u32 = 4;
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
-    const pso = try getPso(dev, cache, fn_name_z);
+    const pso = try getPso(dev, cache, fn_name_z, order, caller);
     try enc.bindPipeline(t, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -326,6 +488,14 @@ const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]c
         "qs_mlx_attn_nax_dsplit_bf16_d256",
         "qs_mlx_attn_nax_bf16_d128",
         "qs_mlx_attn_nax_bf16_d64",
+        "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbool",
+        "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16",
+        "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbool",
+        "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16",
+        "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbool",
+        "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
+        "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
+        "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
     },
 });
 
@@ -360,6 +530,119 @@ fn mlxNaxSdpaRoute(dev: Device) Error!FullSdpaNaxRoute {
     return .metal_nax;
 }
 
+fn stockFullSdpaNaxKernelName(D: u32, mask_dt: types.DType) Error![:0]const u8 {
+    return switch (D) {
+        64 => switch (mask_dt) {
+            .bool_ => "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbool",
+            .bfloat16 => "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16",
+            else => Error.UnsupportedDType,
+        },
+        96 => switch (mask_dt) {
+            .bool_ => "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbool",
+            .bfloat16 => "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16",
+            else => Error.UnsupportedDType,
+        },
+        128 => switch (mask_dt) {
+            .bool_ => "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbool",
+            .bfloat16 => "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
+            else => Error.UnsupportedDType,
+        },
+        256 => switch (mask_dt) {
+            .bool_ => "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
+            .bfloat16 => "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
+            else => Error.UnsupportedDType,
+        },
+        else => Error.UnsupportedOperation,
+    };
+}
+
+fn fullSdpaMlxNaxStockImpl(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    t: anytype,
+    dims: op_contract.SdpaDims,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    mask_opt: ?Tensor,
+    mask_strides: [3]i64,
+    scale: f32,
+    is_causal: bool,
+    ql_off: i32,
+    caller: MathCaller,
+) Error!void {
+    if (is_causal and mask_opt != null) return Error.InvalidShape;
+    const bq: u32 = 64;
+    const bk: u32 = 32;
+    const nq: u32 = ceilDiv(dims.SQ, bq);
+    const nk: u32 = ceilDiv(dims.SK, bk);
+    const nq_aligned: u32 = dims.SQ / bq;
+    const nk_aligned: u32 = dims.SK / bk;
+    const ql_rem: u32 = dims.SQ - nq_aligned * bq;
+    const kl_rem: u32 = dims.SK - nk_aligned * bk;
+
+    const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
+    const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
+
+    const params: StockAttnParams = .{
+        .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
+        .H = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape,
+        .D = @intCast(dims.D),
+        .qL = sq_i32,
+        .kL = sk_i32,
+        .gqa_factor = @intCast(dims.HQ / dims.HKV),
+        .scale = scale,
+        .NQ = @intCast(nq),
+        .NK = @intCast(nk),
+        .NQ_aligned = @intCast(nq_aligned),
+        .NK_aligned = @intCast(nk_aligned),
+        .qL_rem = @intCast(ql_rem),
+        .kL_rem = @intCast(kl_rem),
+        .qL_off = if (is_causal) ql_off else 0,
+        .Q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
+        .K_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
+        .V_strides = .{ v.strides[0], v.strides[1], v.strides[2] },
+        .O_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
+    };
+
+    const mask_dt: types.DType = if (mask_opt) |m| m.dtype else .bfloat16;
+    const fn_name_z = try stockFullSdpaNaxKernelName(dims.D, mask_dt);
+    const wm: u32 = 4;
+    const wn: u32 = if (dims.D == 256) 2 else 1;
+
+    var fc: device.FnConstants = .none;
+    try fc.putBool(200, ql_rem == 0);
+    try fc.putBool(201, kl_rem == 0);
+    try fc.putBool(300, mask_opt != null);
+    try fc.putBool(301, is_causal);
+    try fc.putBool(302, false);
+    try fc.putBool(303, false);
+    try fc.putInt32(304, -1);
+
+    const pso = try cache.getOrCompileStaticFc(
+        dev,
+        .msl,
+        STOCK_NAX_SOURCE,
+        fn_name_z,
+        types.resolvePrimaryMode(caller, .mlx_safe),
+        &fc,
+    );
+    try enc.bindPipeline(t, pso);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(o, 3);
+    try enc.setValue(StockAttnParams, &params, 4);
+    if (mask_opt) |m| {
+        const mparams: StockAttnMaskParams = .{ .M_strides = mask_strides };
+        try enc.setValue(StockAttnMaskParams, &mparams, 5);
+        try enc.setTensorReadOnly(m, 6);
+    }
+    try enc.launchThreadgroups(t, .{ nq, dims.HQ, dims.B }, .{ 32, wm, wn });
+}
+
 fn dispatchFullSdpaNaxMetal(
     dev: Device,
     cache: *PipelineCache,
@@ -371,11 +654,49 @@ fn dispatchFullSdpaNaxMetal(
     scale: f32,
     is_causal: bool,
     val: op_contract.Validated(FullSdpaNaxRoute, FullSdpaNaxDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const d = val.dims.sdpa;
     if (!supportsFullNax(d.D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off);
+    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off, order, caller);
+}
+
+/// Stock MLX 0.33.0 NAX full self-attention (`steel_attention_nax` for `D in {64, 96, 128}`,
+/// `steel_attention_dsplit` for `D == 256`), with optional bool/bfloat16 array mask.
+/// Always dispatches the vendored Stock MLX kernel (no D=96 special case).
+pub fn fullSdpaMlxNaxStockCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    mask_opt: ?Tensor,
+    mask_strides: [3]i64,
+    scale: f32,
+    is_causal: bool,
+    caller: MathCaller,
+) Error!void {
+    if (mask_opt) |m| {
+        if (m.ndim == 0 or m.strides[m.ndim - 1] != 1) return Error.InvalidShape;
+    }
+    const r = try mlxNaxSdpaRoute(dev);
+    const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .o = o.facts(),
+    });
+    const val = try op_contract.validate(&full_sdpa_nax_right_aligned_contract, r, &facts, {});
+    const d = val.dims.sdpa;
+    if (!supportsFullNaxMlx(d.D)) return Error.UnsupportedOperation;
+    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
+    switch (val.route) {
+        .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, mask_opt, mask_strides, scale, is_causal, val.dims.ql_off, caller),
+    }
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -392,6 +713,24 @@ pub fn fullSdpaMlxNaxWithOffset(
     scale: f32,
     is_causal: bool,
     causal_offset: u32,
+    order: MathOrder,
+) Error!void {
+    return fullSdpaMlxNaxWithOffsetCaller(dev, cache, enc, q, k, v, o, scale, is_causal, causal_offset, order, .native);
+}
+
+pub fn fullSdpaMlxNaxWithOffsetCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
@@ -402,7 +741,7 @@ pub fn fullSdpaMlxNaxWithOffset(
     });
     const val = try op_contract.validate(&full_sdpa_nax_contract, r, &facts, causal_offset);
     switch (val.route) {
-        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val),
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order, caller),
     }
 }
 
@@ -419,6 +758,23 @@ pub fn fullSdpaMlxNax(
     o: Tensor,
     scale: f32,
     is_causal: bool,
+    order: MathOrder,
+) Error!void {
+    return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, .native);
+}
+
+fn fullSdpaMlxNaxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
@@ -429,7 +785,7 @@ pub fn fullSdpaMlxNax(
     });
     const val = try op_contract.validate(&full_sdpa_nax_right_aligned_contract, r, &facts, {});
     switch (val.route) {
-        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val),
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order, caller),
     }
 }
 
@@ -612,9 +968,11 @@ fn dispatchSplitSdpaNaxMetal(
     scale: f32,
     is_causal: bool,
     val: op_contract.Validated(SplitSdpaNaxRoute, SplitSdpaNaxDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const dims = val.dims.sdpa;
-    if (!supportsFullNax(dims.D)) return Error.UnsupportedOperation;
+    if (!supportsSplitNax(dims.D)) return Error.UnsupportedOperation;
     if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
 
     const bk: u32 = 32;
@@ -666,7 +1024,7 @@ fn dispatchSplitSdpaNaxMetal(
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
     const ticket = val.ticket();
-    const pso1 = try getPso(dev, cache, split_fn_z);
+    const pso1 = try getPso(dev, cache, split_fn_z, order, caller);
     try enc.bindPipeline(ticket, pso1);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -686,7 +1044,7 @@ fn dispatchSplitSdpaNaxMetal(
         .blocks = @intCast(val.dims.blocks),
         .out_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
     };
-    const pso2 = try getPso(dev, cache, reduce_fn_z);
+    const pso2 = try getPso(dev, cache, reduce_fn_z, order, caller);
     try enc.bindPipeline(ticket, pso2);
     try enc.setTensorReadOnly(partials, 0);
     try enc.setTensorReadOnly(sums, 1);
@@ -715,6 +1073,26 @@ pub fn splitSdpaMlxNax(
     o: Tensor,
     scale: f32,
     is_causal: bool,
+    order: MathOrder,
+) Error!void {
+    return splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, order, .native);
+}
+
+pub fn splitSdpaMlxNaxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    partials: Tensor,
+    sums: Tensor,
+    maxs: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const r = try splitSdpaNaxRoute(dev);
     const facts: op_contract.Facts(SplitSdpaNaxArg) = .init(.{
@@ -728,6 +1106,19 @@ pub fn splitSdpaMlxNax(
     });
     const val = try op_contract.validate(&split_sdpa_nax_contract, r, &facts, dev.info);
     switch (val.route) {
-        .metal_nax => try dispatchSplitSdpaNaxMetal(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, val),
+        .metal_nax => try dispatchSplitSdpaNaxMetal(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, val, order, caller),
     }
 }
+
+/// `mlx_*` C-ABI entrypoints selecting `.mlx_stock` via `MathCaller.mlx_abi` (`#562` D1 / `#919`).
+pub const mlx_abi = struct {
+    pub fn fullSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
+        return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, .mlx_abi);
+    }
+    pub fn fullSdpaMlxNaxStock(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, scale: f32, is_causal: bool) Error!void {
+        return fullSdpaMlxNaxStockCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, scale, is_causal, .mlx_abi);
+    }
+    pub fn splitSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, partials: Tensor, sums: Tensor, maxs: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
+        return splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, order, .mlx_abi);
+    }
+};

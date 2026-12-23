@@ -4,12 +4,12 @@
 //! Covers the exact fused operations every modern LLM engine needs (and MLX lacks):
 //!   - `rmsNormResidual`: fused `x += residual; normed = rms_norm(x, w, eps)`
 //!   - `fusedSwiglu` / `fusedGeglu`: fused split-projection activation
-//!   - `ropePagedKvAppendForTest`: test-only fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (fenced from public API until backed by `kv.Ledger`)
-//!   - `pagedGqaAttentionForTest`: test-only deterministic Paged GQA FlashAttention (fenced from public API until backed by `kv.Ledger`)
 //!   - `moeRouteTopK`: deterministic Softmax / Sigmoid+Bias MoE Top-K router
 //!   - `greedyArgmax`: deterministic parallel `[B, V]` argmax (lowest-index tie breaking)
 //!   - `gdnStep`: fused DeltaNet / GDN in-place recurrent state step
 //!   - `QuantWeight` + `quantLinear`: unified multi-format quantized linear dispatch
+//!
+//! Paged KV append and attention live behind `qs.kv.KvPool` + `qs.llm.Step` (`src/kv/kernels.zig`).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -134,7 +134,7 @@ pub const rms_norm_residual_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .dtype_as = @backingInt(RmsNormResidualArg.x),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -144,7 +144,7 @@ pub const rms_norm_residual_contract: op_contract.OpContract(
             .required = false,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .dtype_as = @backingInt(RmsNormResidualArg.x),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -154,17 +154,17 @@ pub const rms_norm_residual_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .dtype_as = @backingInt(RmsNormResidualArg.x),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .exact,
-            .in_place_with = @intFromEnum(RmsNormResidualArg.x),
+            .in_place_with = @backingInt(RmsNormResidualArg.x),
         },
         .normed = .{
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .dtype_as = @backingInt(RmsNormResidualArg.x),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
@@ -327,7 +327,7 @@ pub const fused_gate_up_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.at_least_1,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(FusedGateUpArg.gate_up),
+            .dtype_as = @backingInt(FusedGateUpArg.gate_up),
             .layout = .init(.{ .metal = .row_contiguous, .cuda = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -400,494 +400,6 @@ pub fn fusedSwiglu(dev: Device, cache: *PipelineCache, enc: *Encoder, gate_up: T
 
 pub fn fusedGeglu(dev: Device, cache: *PipelineCache, enc: *Encoder, gate_up: Tensor, out: Tensor) Error!void {
     return fusedGateUp(dev, cache, enc, gate_up, out, .geglu);
-}
-
-pub const RopeConfig = struct {
-    hq: u32,
-    hkv: u32,
-    head_dim: u32,
-    rope_dims: u32,
-    rope_theta: f64 = 10000.0,
-    pos_scale: f32 = 1.0,
-    traditional: bool = false,
-    eps: f32 = 1e-6,
-};
-
-pub const RopePagedKvArg = enum(u8) {
-    qkv = 0,
-    q_norm_w = 1,
-    k_norm_w = 2,
-    positions = 3,
-    slot_mapping = 4,
-    q_out = 5,
-    k_cache = 6,
-    v_cache = 7,
-};
-
-pub const RopePagedKvDims = struct {
-    M: u32,
-    total_qk_heads: u32,
-    total_slots: u32,
-    has_norm: bool,
-};
-
-fn ropePagedKvDims(
-    facts: *const op_contract.Facts(RopePagedKvArg),
-    cfg: RopeConfig,
-) op_contract.Error!op_contract.Need(RopePagedKvArg, RopePagedKvDims) {
-    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > kg_llm.MAX_HEAD_DIM or
-        cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0 or
-        !std.math.isFinite(cfg.rope_theta) or cfg.rope_theta <= 0.0 or
-        !std.math.isFinite(cfg.pos_scale) or !std.math.isFinite(cfg.eps))
-    {
-        return error.InvalidShape;
-    }
-    const total_qk_heads = std.math.add(u32, cfg.hq, cfg.hkv) catch return error.InvalidShape;
-    const qnw = facts.get(.q_norm_w);
-    const knw = facts.get(.k_norm_w);
-    if ((qnw == null) != (knw == null)) return error.InvalidShape;
-    const has_norm = (qnw != null);
-
-    const pos_f = facts.get(.positions) orelse return error.InvalidShape;
-    const kc_f = facts.get(.k_cache) orelse return error.InvalidShape;
-    const vc_f = facts.get(.v_cache) orelse return error.InvalidShape;
-    const M_u64 = try op_contract.checkedElemCount(pos_f);
-
-    const two_hkv = try op_contract.checkedMulU64(2, cfg.hkv);
-    const total_heads = try op_contract.checkedAddU64(cfg.hq, two_hkv);
-    const qkv_row = try op_contract.checkedMulU64(total_heads, cfg.head_dim);
-    const need_qkv = try op_contract.checkedMulU64(M_u64, qkv_row);
-    const q_row = try op_contract.checkedMulU64(cfg.hq, cfg.head_dim);
-    const need_q = try op_contract.checkedMulU64(M_u64, q_row);
-
-    const slot_stride = try op_contract.checkedMulU64(cfg.hkv, cfg.head_dim);
-    const k_slots = (try op_contract.checkedElemCount(kc_f)) / slot_stride;
-    const v_slots = (try op_contract.checkedElemCount(vc_f)) / slot_stride;
-    const total_slots_u64 = @min(k_slots, v_slots);
-    if (total_slots_u64 > op_contract.index_limit) return error.InvalidShape;
-
-    return .{
-        .dims = .{
-            .M = @intCast(M_u64),
-            .total_qk_heads = total_qk_heads,
-            .total_slots = @intCast(total_slots_u64),
-            .has_norm = has_norm,
-        },
-        .elems = .init(.{
-            .qkv = need_qkv,
-            .q_norm_w = cfg.head_dim,
-            .k_norm_w = cfg.head_dim,
-            .positions = M_u64,
-            .slot_mapping = M_u64,
-            .q_out = need_q,
-            .k_cache = 0,
-            .v_cache = 0,
-        }),
-    };
-}
-
-pub const rope_paged_kv_contract: op_contract.OpContract(
-    RopePagedKvArg,
-    MetalOnlyRoute,
-    RopeConfig,
-    RopePagedKvDims,
-) = .{
-    .args = .init(.{
-        .qkv = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .q_norm_w = .{
-            .role = .buffer_ro,
-            .required = false,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .k_norm_w = .{
-            .role = .buffer_ro,
-            .required = false,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .positions = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.int32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .slot_mapping = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.int32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .q_out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .k_cache = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.range(3, op_contract.MAX_DIMS),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .v_cache = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.range(3, op_contract.MAX_DIMS),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .metal = &.{"qs_llm_rope_paged_kv_bf16"},
-    }),
-    .dims = ropePagedKvDims,
-};
-
-fn dispatchRopePagedKvMetal(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    qkv: Tensor,
-    q_norm_w: ?Tensor,
-    k_norm_w: ?Tensor,
-    positions: Tensor,
-    slot_mapping: Tensor,
-    q_out: Tensor,
-    k_cache: Tensor,
-    v_cache: Tensor,
-    cfg: RopeConfig,
-    v: op_contract.Validated(MetalOnlyRoute, RopePagedKvDims),
-) Error!void {
-    if (v.dims.M == 0) return;
-    const inv_freq_scale_f64: f64 = if (cfg.rope_dims > 0)
-        -2.0 * std.math.log2(cfg.rope_theta) / @as(f64, @floatFromInt(cfg.rope_dims))
-    else
-        0.0;
-    const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
-    const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
-    const params: kg_llm.RopeKvParams = .{
-        .M = v.dims.M,
-        .HQ = cfg.hq,
-        .HKV = cfg.hkv,
-        .D = cfg.head_dim,
-        .rope_dims = cfg.rope_dims,
-        .traditional = if (cfg.traditional) 1 else 0,
-        .has_qk_norm = if (v.dims.has_norm) 1 else 0,
-        .total_slots = v.dims.total_slots,
-        .eps = cfg.eps,
-        .inv_freq_scale = inv_freq_scale,
-        .pos_scale = cfg.pos_scale,
-        .inv_freq_scale_lo = inv_freq_scale_lo,
-    };
-    const pso = try getGroupLlmTranscendentalPso(dev, cache, rope_paged_kv_contract.kernels.get(v.route)[0]);
-    const ticket = v.ticket();
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensor(qkv, 0);
-    try enc.setTensor(q_norm_w orelse qkv, 1);
-    try enc.setTensor(k_norm_w orelse qkv, 2);
-    try enc.setTensor(positions, 3);
-    try enc.setTensor(slot_mapping, 4);
-    try enc.setTensor(q_out, 5);
-    try enc.setTensor(k_cache, 6);
-    try enc.setTensor(v_cache, 7);
-    try enc.setValue(kg_llm.RopeKvParams, &params, 8);
-    try enc.launchThreadgroups(ticket, .{ v.dims.total_qk_heads, v.dims.M, 1 }, .{ 32, 1, 1 });
-}
-
-/// Test-only fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (`qkv [M, (HQ+2*HKV)*D]` -> `q_out [M, HQ, D]`, updates `k_cache`, `v_cache`).
-/// Fenced from the public API (`#409` step 1) until a single `kv.Ledger`-backed GPU pool supplies lease-derived slot mappings.
-pub fn ropePagedKvAppendForTest(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    qkv: Tensor,
-    q_norm_w: ?Tensor,
-    k_norm_w: ?Tensor,
-    positions: Tensor,
-    slot_mapping: Tensor,
-    q_out: Tensor,
-    k_cache: Tensor,
-    v_cache: Tensor,
-    cfg: RopeConfig,
-) Error!void {
-    if (comptime !@import("builtin").is_test) @compileError("ropePagedKvAppendForTest is test-only; wait for single kv.Ledger-backed GPU pool");
-    const r = try metalOnlyRoute(dev);
-    const facts: op_contract.Facts(RopePagedKvArg) = .init(.{
-        .qkv = qkv.facts(),
-        .q_norm_w = if (q_norm_w) |t| t.facts() else null,
-        .k_norm_w = if (k_norm_w) |t| t.facts() else null,
-        .positions = positions.facts(),
-        .slot_mapping = slot_mapping.facts(),
-        .q_out = q_out.facts(),
-        .k_cache = k_cache.facts(),
-        .v_cache = v_cache.facts(),
-    });
-    const v = try op_contract.validate(&rope_paged_kv_contract, r, &facts, cfg);
-    switch (v.route) {
-        .metal => try dispatchRopePagedKvMetal(dev, cache, enc, qkv, q_norm_w, k_norm_w, positions, slot_mapping, q_out, k_cache, v_cache, cfg, v),
-    }
-}
-
-pub const PagedAttnConfig = struct {
-    page_size: u32,
-    scale: f32,
-    is_causal: bool = true,
-    window_size: u32 = 0,
-    softcap: f32 = 0.0,
-};
-
-pub const PagedGqaAttnArg = enum(u8) {
-    q = 0,
-    k_cache = 1,
-    v_cache = 2,
-    block_tables = 3,
-    seq_lens = 4,
-    out = 5,
-};
-
-pub const PagedGqaAttnDims = struct {
-    B: u32,
-    SQ: u32,
-    HQ: u32,
-    HKV: u32,
-    D: u32,
-    num_pages: u32,
-    max_pages: u32,
-};
-
-fn pagedGqaAttnDims(
-    facts: *const op_contract.Facts(PagedGqaAttnArg),
-    cfg: PagedAttnConfig,
-) op_contract.Error!op_contract.Need(PagedGqaAttnArg, PagedGqaAttnDims) {
-    if (cfg.page_size == 0 or !std.math.isFinite(cfg.scale) or !std.math.isFinite(cfg.softcap) or cfg.softcap < 0.0) {
-        return error.InvalidShape;
-    }
-    const qf = facts.get(.q) orelse return error.InvalidShape;
-    const kcf = facts.get(.k_cache) orelse return error.InvalidShape;
-    const vcf = facts.get(.v_cache) orelse return error.InvalidShape;
-    const btf = facts.get(.block_tables) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
-
-    const B = try op_contract.checkedDimU32(qf.shape[0]);
-    const SQ = try op_contract.checkedDimU32(qf.shape[1]);
-    const HQ = try op_contract.checkedPosDimU32(qf.shape[2]);
-    const D = try op_contract.checkedPosDimU32(qf.shape[3]);
-    const num_pages = try op_contract.checkedDimU32(kcf.shape[0]);
-    const HKV = try op_contract.checkedPosDimU32(kcf.shape[2]);
-    const max_pages = try op_contract.checkedDimU32(btf.shape[1]);
-
-    const page_size_i32 = std.math.cast(i32, cfg.page_size) orelse return error.InvalidShape;
-    if (D > kg_llm.MAX_HEAD_DIM or (HQ % HKV) != 0) return error.InvalidShape;
-    if (kcf.shape[1] != page_size_i32 or kcf.shape[3] != qf.shape[3]) return error.InvalidShape;
-    if (!std.mem.eql(i32, kcf.shape[0..4], vcf.shape[0..4])) return error.InvalidShape;
-    if (!std.mem.eql(i32, qf.shape[0..4], of.shape[0..4])) return error.InvalidShape;
-    if (btf.shape[0] < qf.shape[0]) return error.InvalidShape;
-
-    const q_elems = try op_contract.checkedElemCount(qf);
-    const kc_elems = try op_contract.checkedElemCount(kcf);
-    const bt_elems = try op_contract.checkedMulU64(B, max_pages);
-
-    return .{
-        .dims = .{
-            .B = B,
-            .SQ = SQ,
-            .HQ = HQ,
-            .HKV = HKV,
-            .D = D,
-            .num_pages = num_pages,
-            .max_pages = max_pages,
-        },
-        .elems = .init(.{
-            .q = q_elems,
-            .k_cache = kc_elems,
-            .v_cache = kc_elems,
-            .block_tables = bt_elems,
-            .seq_lens = B,
-            .out = q_elems,
-        }),
-    };
-}
-
-pub const paged_gqa_attn_contract: op_contract.OpContract(
-    PagedGqaAttnArg,
-    MetalOnlyRoute,
-    PagedAttnConfig,
-    PagedGqaAttnDims,
-) = .{
-    .args = .init(.{
-        .q = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .k_cache = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .v_cache = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .block_tables = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(2),
-            .dtypes = op_contract.DTypeSet.only(.int32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .seq_lens = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.int32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .metal = &.{"qs_llm_paged_gqa_attn_bf16"},
-    }),
-    .dims = pagedGqaAttnDims,
-};
-
-fn dispatchPagedGqaAttnMetal(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k_cache: Tensor,
-    v_cache: Tensor,
-    block_tables: Tensor,
-    seq_lens: Tensor,
-    out: Tensor,
-    cfg: PagedAttnConfig,
-    v: op_contract.Validated(MetalOnlyRoute, PagedGqaAttnDims),
-) Error!void {
-    if (v.dims.B == 0 or v.dims.SQ == 0) return;
-    const params: kg_llm.PagedAttnParams = .{
-        .B = v.dims.B,
-        .SQ = v.dims.SQ,
-        .HQ = v.dims.HQ,
-        .HKV = v.dims.HKV,
-        .D = v.dims.D,
-        .page_size = cfg.page_size,
-        .max_pages = v.dims.max_pages,
-        .is_causal = if (cfg.is_causal) 1 else 0,
-        .window_size = cfg.window_size,
-        .scale = cfg.scale,
-        .softcap = cfg.softcap,
-        .num_pages = v.dims.num_pages,
-    };
-    const pso = try getGroupLlmTranscendentalPso(dev, cache, paged_gqa_attn_contract.kernels.get(v.route)[0]);
-    const ticket = v.ticket();
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensor(q, 0);
-    try enc.setTensor(k_cache, 1);
-    try enc.setTensor(v_cache, 2);
-    try enc.setTensor(block_tables, 3);
-    try enc.setTensor(seq_lens, 4);
-    try enc.setTensor(out, 5);
-    try enc.setValue(kg_llm.PagedAttnParams, &params, 6);
-    try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
-}
-
-/// Test-only deterministic Paged GQA FlashAttention (`Q [B, SQ, HQ, D]`, paged `k_cache`/`v_cache` -> `O [B, SQ, HQ, D]`).
-/// Fenced from the public API (`#409` step 1) until a single `kv.Ledger`-backed GPU pool supplies lease-derived block tables.
-pub fn pagedGqaAttentionForTest(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k_cache: Tensor,
-    v_cache: Tensor,
-    block_tables: Tensor,
-    seq_lens: Tensor,
-    out: Tensor,
-    cfg: PagedAttnConfig,
-) Error!void {
-    if (comptime !@import("builtin").is_test) @compileError("pagedGqaAttentionForTest is test-only; wait for single kv.Ledger-backed GPU pool");
-    const r = try metalOnlyRoute(dev);
-    const facts: op_contract.Facts(PagedGqaAttnArg) = .init(.{
-        .q = q.facts(),
-        .k_cache = k_cache.facts(),
-        .v_cache = v_cache.facts(),
-        .block_tables = block_tables.facts(),
-        .seq_lens = seq_lens.facts(),
-        .out = out.facts(),
-    });
-    const v = try op_contract.validate(&paged_gqa_attn_contract, r, &facts, cfg);
-    switch (v.route) {
-        .metal => try dispatchPagedGqaAttnMetal(dev, cache, enc, q, k_cache, v_cache, block_tables, seq_lens, out, cfg, v),
-    }
 }
 
 pub const MoeRouteConfig = struct {
@@ -1517,7 +1029,7 @@ pub const quant_linear_contract: op_contract.OpContract(
             .required = false,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(QuantLinearArg.x),
+            .dtype_as = @backingInt(QuantLinearArg.x),
             .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
             .extent = .at_least,
             .in_place_with = null,
@@ -1527,7 +1039,7 @@ pub const quant_linear_contract: op_contract.OpContract(
             .required = false,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(QuantLinearArg.x),
+            .dtype_as = @backingInt(QuantLinearArg.x),
             .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
             .extent = .at_least,
             .in_place_with = null,
@@ -1537,7 +1049,7 @@ pub const quant_linear_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(QuantLinearArg.x),
+            .dtype_as = @backingInt(QuantLinearArg.x),
             .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
             .extent = .at_least,
             .in_place_with = null,
@@ -1569,6 +1081,7 @@ pub fn quantLinear(
     x: Tensor,
     w: QuantWeight,
     y: Tensor,
+    order: types.MathOrder,
 ) Error!void {
     const r = try quantLinearRoute(dev, w);
     const facts: op_contract.Facts(QuantLinearArg) = .init(.{
@@ -1580,9 +1093,9 @@ pub fn quantLinear(
     });
     const v = try op_contract.validate(&quant_linear_contract, r, &facts, w.format);
     switch (v.route) {
-        .bf16_nt => try ops.bf16GemmNt(dev, cache, enc, x, w.weight, y),
-        .bf16_nn => try ops.bf16GemmNn(dev, cache, enc, x, w.weight, y),
-        .q4_g64_affine => try ops.q4G64Gemm(dev, cache, enc, x, w.weight, w.scales.?, w.biases.?, y),
+        .bf16_nt => try ops.bf16GemmNt(dev, cache, enc, x, w.weight, y, order),
+        .bf16_nn => try ops.bf16GemmNn(dev, cache, enc, x, w.weight, y, order),
+        .q4_g64_affine => try ops.q4G64Gemm(dev, cache, enc, x, w.weight, w.scales.?, w.biases.?, y, order),
     }
 }
 
@@ -2151,10 +1664,10 @@ pub const rope_positions_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.range(2, 4),
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
-            .dtype_as = @intFromEnum(RopePositionsArg.x),
+            .dtype_as = @backingInt(RopePositionsArg.x),
             .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f32 = .row_contiguous }),
             .extent = .exact,
-            .in_place_with = @intFromEnum(RopePositionsArg.x),
+            .in_place_with = @backingInt(RopePositionsArg.x),
         },
     }),
     .kernels = .init(.{
@@ -2450,7 +1963,10 @@ test "ext.llm: resolveGroupMathMode delegates to metal_units.llmUnitMathMode" {
 }
 
 test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgroup-elem entries" {
-    const src: [:0]const u8 = @embedFile("llm.zig");
+    const sources = [_]struct { label: []const u8, src: [:0]const u8 }{
+        .{ .label = "ext/llm.zig", .src = @embedFile("llm.zig") },
+        .{ .label = "kv/kernels.zig", .src = @embedFile("../kv/kernels.zig") },
+    };
     var known = std.StringHashMap(void).init(std.testing.allocator);
     defer known.deinit();
     for (kg_llm.CORE_ENTRIES) |e| try known.put(e, {});
@@ -2460,30 +1976,32 @@ test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgr
     var dispatched = std.StringHashMap(void).init(std.testing.allocator);
     defer dispatched.deinit();
     const prefix = "qs" ++ "_";
-    var tok = std.zig.Tokenizer.init(src);
-    while (true) {
-        const t = tok.next();
-        if (t.tag == .eof) break;
-        if (t.tag != .string_literal) continue;
-        const raw = src[t.loc.start..t.loc.end];
-        if (raw.len < 2 + prefix.len) continue;
-        const inner = raw[1 .. raw.len - 1];
-        if (!std.mem.startsWith(u8, inner, prefix)) continue;
-        if (!known.contains(inner)) {
-            std.debug.print("ext/llm.zig: unknown kernel literal '{s}'\n", .{inner});
-            return error.UnknownKernelLiteral;
+    for (sources) |item| {
+        var tok = std.zig.Tokenizer.init(item.src);
+        while (true) {
+            const t = tok.next();
+            if (t.tag == .eof) break;
+            if (t.tag != .string_literal) continue;
+            const raw = item.src[t.loc.start..t.loc.end];
+            if (raw.len < 2 + prefix.len) continue;
+            const inner = raw[1 .. raw.len - 1];
+            if (!std.mem.startsWith(u8, inner, prefix)) continue;
+            if (!known.contains(inner)) {
+                std.debug.print("{s}: unknown kernel literal '{s}'\n", .{ item.label, inner });
+                return error.UnknownKernelLiteral;
+            }
+            try dispatched.put(inner, {});
         }
-        try dispatched.put(inner, {});
     }
     for (kg_llm.CORE_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
+            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
+            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }

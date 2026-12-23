@@ -284,6 +284,7 @@ fn runScriptImpl(
             d,
             pkg_opt,
             active_endpoint,
+            triple.os,
             adapter_kind,
         ) catch |err| {
             if (pkg_opt) |pkg| {

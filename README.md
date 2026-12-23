@@ -30,7 +30,7 @@ Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocat
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status](docs/ARCHITECTURE.md#backend-status) table marks Yes. Builds are denied by default. Approve each build with `qpk approve`, then run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
+Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status](docs/ARCHITECTURE.md#backend-status) table marks Yes. `qpk install` runs declared builds by default after prompting once per version on an interactive TTY (and saves a user-global permit; `--no-build` skips builds), caching verified sources and built outputs in the per-user read-only store (`~/.quickpack/store/`, materialized via copy-on-write clone; `--local` opts out, `--rebuild` forces a fresh build, and `qpk store gc|path` manages the cache). Pass `-g`/`--global` on project commands (`add`, `install`, `list`, `verify`, `path`, `remove`) to operate on the user-global project at `~/.quickpack/global/`. In headless CI, pre-approve each package with `qpk approve` and run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
 
 ## Companion Packages (`packages/`)
 
@@ -43,10 +43,9 @@ quickdevice init                           # Probe this machine -> ~/.quickdevic
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
 qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc
-qpk install                                # Stage all inputs; builds stay denied
-qpk approve quickmetal --endpoint metal
-qpk approve turbonax --endpoint metal
-qpk install --allow-builds
+qpk install                                # Prompts once per version on a TTY, saves a user-global permit, and runs builds (--no-build skips)
+# In headless CI (non-TTY), pre-approve each package first:
+# qpk approve quickmetal --endpoint metal && qpk approve turbonax --endpoint metal && qpk install --allow-builds
 qpk run info
 qsrv recipe show                           # Show the serving recipe selected for this host (e.g. metal/apple10)
 ```

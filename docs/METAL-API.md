@@ -1,6 +1,6 @@
 # Metal API scope after the Qwen4 port
 
-**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21 (the ABI check link checked against b1cdfb51; the Qwen4 receipt paragraph written against b1cdfb51).
+**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21 (the ABI check link checked against b1cdfb51). We checked the symbol tables, the CI job sentence and the first-use links against cbcb65dc on 2026-12-22. We checked the native verification paragraph against the same commit, except its sentence on earlier local logs.
 
 **Release decision:** protect the Qwen4 path and keep the current native API stable. Add new inference operations when a model or application needs them. Inference needs no additional package or runtime dependency. The [Metal backend policy](QWEN4-PORT.md#metal-backend-policy) owns the fallback rule.
 
@@ -8,14 +8,14 @@
 
 ## Symbol tables
 
-[exports.zig](../src/mlx_compat/exports.zig), which `scripts/abi/generate.py` writes, owns the list of names that Quicksilver exports. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) owns the scope, signatures, tests and parity kind of each upstream name. Both tables are checked in CI:
+[exports.zig](../src/mlx_compat/exports.zig), which `scripts/abi/generate.py` writes, owns the list of names that Quicksilver exports. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) owns the scope, signatures, tests and parity kind of each upstream name. CI checks MLX-COVERAGE.tsv and the computed per-symbol test map:
 
 | Table | What it holds | CI check |
 |---|---|---|
-| [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) (owner) | Scope, signatures, tests and parity kind for each upstream name, plus a copy of the export status | [check-mlx-abi.sh](../scripts/check-mlx-abi.sh) fails when its export column differs from the exports. |
-| [METAL-TESTS.tsv](METAL-TESTS.tsv) | The test sources and parity cases for each export | `parity.py --check` fails on a stale test map or an export with no test call. |
+| [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) (owner) | Scope, signatures, tests and parity kind for each upstream name, plus a copy of the export status | [check-mlx-abi.sh](../scripts/check-mlx-abi.sh) fails when its export column differs from the exports, and [check-coverage-tsv.py](../scripts/abi/check-coverage-tsv.py) checks `parity_kind` against `parity.py`'s in-memory inventory. |
+| On-demand per-symbol test map (`python3 scripts/abi/parity.py --print`) | The test sources and parity cases for each export, computed from `exports.zig`, `parity-cases.tsv`, and the C test sources (not committed) | `parity.py --check` checks the map in memory and fails on any export with no test call or coverage drop. |
 
-CI runs both checks in the macOS CI job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
+CI runs these checks in the `macos-gpu` job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
 
 ## Scope actions
 
@@ -25,7 +25,7 @@ TurboNAX is the external library of Metal kernels that the Qwen4 plugin uses. It
 
 | Action | What to do |
 |---|---|
-| protect-qwen | The Qwen4 plugin calls the name, Quicksilver exports it natively and the SDK wrapper delegates it to Quicksilver. Require wrapper coverage and regression evidence. |
+| protect-qwen | The Qwen4 plugin calls the name, Quicksilver exports it natively and the [SDK wrapper](QWEN4-PORT.md#summary) (`sdk_mlx_wrap.zig` in the Qwen4 plugin) delegates it to Quicksilver. Require wrapper coverage and regression evidence. |
 | review-qwen | The Qwen4 plugin calls the name, but Quicksilver does not export it or the SDK wrapper does not delegate it. Review it before the model ships. |
 | retain-native | Keep the existing exports. In `scope.py` output, the `turbonax_files` and `sdk_direct` columns show which rows have TurboNAX references, SDK references or neither. Check external C callers before you consider a removal. |
 | inference-extension | Native entry points with targeted Metal tests. |
@@ -46,7 +46,7 @@ python3 scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dyli
 
 [check-model.py](../scripts/abi/check-model.py) prints `missing native <name>` for each link-time `mlx_*` reference that the library does not export. The checker fails closed on missing tools, source files as input, binaries with no `mlx_*` symbols and dynamic-loader symbols. It does not see runtime name lookups inside other libraries. You must review aliases, wrapper branches, inline tests and indirect dispatch separately. Run the native checks below before you approve a new use. Keep the Qwen4 plugin and its existing optimized paths independent of these additions.
 
-The plugin SDK wrapper (`sdk_mlx_wrap.zig` in the Qwen4 plugin) returns an explicit error for some names in zero-MLX mode. An on-demand `scope.py` scan reports those names in its `sdk_rejects_zero_mode` column; this repository does not check in or assert a scan result. Keep explicit failures visible. A rejected `mlx_load_safetensors` call agrees with the port's native weight source.
+The SDK wrapper returns an explicit error for some names in [zero-MLX mode](QWEN4-PORT.md#where-the-switch-lives). An on-demand `scope.py` scan reports those names in its `sdk_rejects_zero_mode` column; this repository does not check in or assert a scan result. Keep explicit failures visible. A rejected `mlx_load_safetensors` call agrees with the port's native weight source.
 
 ## Fallback rules for this API
 
@@ -57,7 +57,7 @@ The [Metal backend policy](QWEN4-PORT.md#metal-backend-policy) owns the fallback
 - If a future LLM needs a name from the `mlx-non-llm` candidate list, promote that use to native review.
 - Do not send Quicksilver-owned handles into upstream functions, and do not switch providers inside a captured graph.
 
-Inside Quicksilver, the `mlx_*` exports and the native operations call the same backend vtable. [ARCHITECTURE.md](ARCHITECTURE.md#one-image-one-set-of-c-globals) explains why a handle stays with the backend that created it.
+Inside Quicksilver, the `mlx_*` exports and the native operations call the same [backend vtable](ARCHITECTURE.md#layer-1-multi-backend-hardware-abstraction-layer-srcbackend). [ARCHITECTURE.md](ARCHITECTURE.md#one-image-one-set-of-c-globals) explains why a handle stays with the backend that created it.
 
 ## Evidence and limits
 
@@ -71,4 +71,4 @@ The scan counts direct Zig calls through `mlx.` and `qs_mlx.` in the plugin sour
 
 ## Native verification
 
-Use the [per-symbol test map](METAL-TESTS.tsv) to find the test sources for each export. No end-to-end Qwen4 receipt is in this repository. The logs of the [2026-12-15 local run](QWEN4-PORT.md#2026-12-15-local-run) are not in this repository. Earlier local logs from the Qwen4 port showed one build that diverged with the precompiled graph and matched with it disabled. Record the build and flags with each parity claim. Equal text hashes do not show logit equivalence. A change to the model or the dispatch settings needs a new comparison run.
+Run `python3 scripts/abi/parity.py --print` to print the per-symbol test map and find the test sources and parity cases for each export. No end-to-end Qwen4 receipt is in this repository. The logs of the [2026-12-15 local run](QWEN4-PORT.md#2026-12-15-local-run) are not in this repository. Earlier local logs from the Qwen4 port showed one build that diverged with the precompiled graph and matched with it disabled. Record the build and flags with each parity claim. Equal text hashes do not show logit equivalence. A change to the model or the dispatch settings needs a new comparison run.

@@ -7,7 +7,7 @@
 # - Earlier-v4 per-device locks refused by readers / --frozen and rewritten by writers with R1 notice
 # - Selection without .quickpack/ and fail-closed NoSectionForBackend on missing triple
 # - Legacy v1/v2/v3 lockfiles fail closed with LegacyLockfile
-# - Build permit qpk-build-v3 binds (backend, os, arch) section_key + identity
+# - Build permit qpk-build-v4 binds (backend, os, arch) section_key + identity
 # - Concise one-line device/backend/target summary on stderr
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,7 +22,7 @@ fi
 qpk=$(cd "$(dirname "$qpk")" && pwd)/$(basename "$qpk")
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 export QUICKPACK_HOME="$work/qpk-home"
 export HOME="$work/home"
 mkdir -p "$QUICKPACK_HOME" "$HOME"
@@ -183,7 +183,7 @@ YAML
   cd "$work/t2-one-section"
   "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t2-a9.log" 2>&1
   cp quickpack.lock a9.lock
-  grep -Eq '^version: 4$' quickpack.lock
+  grep -Eq '^version: 5$' quickpack.lock
   grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
   if grep -Eq '^\s*(gpu_family|chip|matched_targets|attested_features|device_id|device_origin):' quickpack.lock; then
     echo "FAIL T2: Lock v4 emitted forbidden per-device fields" >&2
@@ -242,7 +242,7 @@ YAML
   cd "$work/t3-multi"
   # Step 3a: Lock on Device A (Apple M4 / metal/macos/arm64).
   "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t3a.log" 2>&1
-  grep -Eq '^version: 4$' quickpack.lock
+  grep -Eq '^version: 5$' quickpack.lock
   grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
   grep -Fq "metal_kernel" quickpack.lock
   grep -Fq "trans_metal" quickpack.lock
@@ -448,12 +448,12 @@ YAML
   done
   # Migrating v3 -> v4 via qpk lock succeeds cleanly!
   "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t5-mig.log" 2>&1
-  grep -Eq '^version: 4$' quickpack.lock
+  grep -Eq '^version: 5$' quickpack.lock
   "$qpk" verify --device "$work/profiles/apple9.yaml" >"$work/t5-ver.log" 2>&1
 )
 echo "PASS T5: legacy v1/v2/v3 locks fail closed with LegacyLockfile and qpk lock migrates to v4"
 
-# ── Test 6 (#953 §7.9): Build permit qpk-build-v3 survives same-triple write, revokes across triple/cmd ──
+# ── Test 6 (#953 §7.9): Build permit qpk-build-v4 survives same-triple write, revokes across triple/cmd ──
 mkdir -p "$work/t6-permit"
 make_pkg "$work/pkgs/buildable" "buildable" ""
 cat > "$work/t6-permit/quickpack.yaml" <<YAML
@@ -496,7 +496,7 @@ PY
   expect_fail "$qpk" install --allow-builds --device "$work/profiles/apple10.yaml"
   grep -Fq "BuildApprovalRequired" "$work/cmd.log"
 )
-echo "PASS T6: build permit qpk-build-v3 survives same-triple lock write and revokes across triple or build-cmd change"
+echo "PASS T6: build permit qpk-build-v4 survives same-triple lock write and revokes across triple or build-cmd change"
 
 # ── Test 7 (F4): Changing device_id/hostname does NOT alter section fingerprint ──
 cat > "$work/profiles/apple9-host-b.yaml" <<'YAML'
@@ -791,8 +791,8 @@ txt = p.read_text()
 idx = txt.index("cuda/linux/x86_64:")
 head, tail = txt[:idx], txt[idx:]
 tail2, n = re.subn(
-    r"sha256: sha256-tree-v2:[0-9a-f]{64}",
-    "sha256: sha256-tree-v2:" + "9" * 64,
+    r"prepared_sha256: sha256-tree-v2:[0-9a-f]{64}",
+    "prepared_sha256: sha256-tree-v2:" + "9" * 64,
     tail,
     count=1,
 )
@@ -877,12 +877,13 @@ kernels:
     endpoints: [cuda]
 YAML
   cat > quickpack.lock <<YAML
-version: 4
+version: 5
 sections:
   metal/macos/arm64:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "${RES_SHA}"
     packages:
       common_lib:
@@ -892,7 +893,7 @@ sections:
         base_identity_sha256: "${COMMON_BASE_ID}"
         commit: ${PIN_SHA}
         install_path: .quickpack/libs/common_lib
-        sha256: ${COMMON_TREE_SHA}
+        prepared_sha256: ${COMMON_TREE_SHA}
         edges:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"
@@ -903,7 +904,7 @@ sections:
         base_identity_sha256: "${METAL_BASE_ID}"
         commit: ${PIN_SHA}
         install_path: .quickpack/kernels/metal_kernel
-        sha256: ${METAL_TREE_SHA}
+        prepared_sha256: ${METAL_TREE_SHA}
         edges:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"
@@ -911,6 +912,7 @@ sections:
     backend: cuda
     os: linux
     arch: x86_64
+    build_mode: no-build
     resolution: "${RES_SHA}"
     packages:
       common_lib:
@@ -920,7 +922,7 @@ sections:
         base_identity_sha256: "${COMMON_BASE_ID}"
         commit: ${PIN_SHA}
         install_path: .quickpack/libs/common_lib
-        sha256: ${OTHER_TREE_SHA}
+        prepared_sha256: ${OTHER_TREE_SHA}
         edges:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"
@@ -931,7 +933,7 @@ sections:
         base_identity_sha256: "${CUDA_BASE_ID}"
         commit: ${PIN_SHA}
         install_path: .quickpack/kernels/cuda_kernel
-        sha256: ${OTHER_TREE_SHA}
+        prepared_sha256: ${OTHER_TREE_SHA}
         edges:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"

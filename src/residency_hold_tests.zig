@@ -46,12 +46,11 @@ const FakeBackend = struct {
     var g_residency_order_seq: std.atomic.Value(u32) = .init(0);
     var g_last_evict_seq: std.atomic.Value(u32) = .init(0);
     var g_last_commit_seq: std.atomic.Value(u32) = .init(0);
-    var g_last_purge_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_release_seq: std.atomic.Value(u32) = .init(0);
     var g_wait_delay_us: std.atomic.Value(u32) = .init(0);
     var g_handler_status: std.atomic.Value(c_int) = .init(0);
     var g_hook_calls: std.atomic.Value(u32) = .init(0);
     var g_buf_releases: std.atomic.Value(u32) = .init(0);
-    var g_buf_purges: std.atomic.Value(u32) = .init(0);
     var g_residency_adds: std.atomic.Value(u32) = .init(0);
     var g_residency_removes: std.atomic.Value(u32) = .init(0);
     var g_residency_commits: std.atomic.Value(u32) = .init(0);
@@ -80,12 +79,11 @@ const FakeBackend = struct {
         g_residency_order_seq.store(0, .release);
         g_last_evict_seq.store(0, .release);
         g_last_commit_seq.store(0, .release);
-        g_last_purge_seq.store(0, .release);
+        g_last_release_seq.store(0, .release);
         g_wait_delay_us.store(0, .release);
         g_handler_status.store(0, .release);
         g_hook_calls.store(0, .release);
         g_buf_releases.store(0, .release);
-        g_buf_purges.store(0, .release);
         g_residency_adds.store(0, .release);
         g_residency_removes.store(0, .release);
         g_residency_commits.store(0, .release);
@@ -237,11 +235,8 @@ const FakeBackend = struct {
     }
     fn bufferRelease(raw: *anyopaque) void {
         _ = g_buf_releases.fetchAdd(1, .acq_rel);
+        g_last_release_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
         _ = raw;
-    }
-    fn bufferPurge(_: *anyopaque) void {
-        _ = g_buf_purges.fetchAdd(1, .acq_rel);
-        g_last_purge_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
     }
     fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {}
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {}
@@ -298,7 +293,7 @@ const FakeBackend = struct {
             _ = std.c.pthread_mutex_unlock(&w_mu);
         }
     }
-    fn cmdWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdWait(raw: *anyopaque, _: u64) Error!hal.Timing {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
         if (g_worker_active.load(.acquire)) {
             _ = std.c.pthread_mutex_lock(&w_mu);
@@ -317,9 +312,9 @@ const FakeBackend = struct {
         }
         return .{ .start_s = 1.0, .end_s = 1.00125 };
     }
-    fn cmdCommitAndWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdCommitAndWait(raw: *anyopaque, spin_ns: u64) Error!hal.Timing {
         try cmdCommitAsync(raw);
-        return cmdWait(raw);
+        return cmdWait(raw, spin_ns);
     }
     fn cmdRelease(raw: *anyopaque) void {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
@@ -351,7 +346,6 @@ const FakeBackend = struct {
         .bufferWrapHostNoCopy = bufferWrap,
         .bufferRetain = bufferRetain,
         .bufferRelease = bufferRelease,
-        .bufferPurge = bufferPurge,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .kernelCompile = kernelCompile,
@@ -2109,7 +2103,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
             _ = std.c.pthread_cond_signal(&cv);
             _ = std.c.pthread_mutex_unlock(&mu);
         }
-        fn cmdWait(_: *anyopaque) Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) Error!hal.Timing {
             return .{};
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -2717,20 +2711,16 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
 
         _ = pool.setCacheLimit(0);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(cap, hc.inflightDeadBytes());
         try std.testing.expectEqual(cap, pool.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 
@@ -2754,19 +2744,15 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
 
         pool.clearCache();
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(cap, hc.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 
@@ -2793,15 +2779,12 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb_big);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(big_len, hc.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 }
@@ -3092,16 +3075,13 @@ test "residency rev3.0 T8 (G037): host OOM on bucket append with busy slab defer
     }
 
     const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before = FakeBackend.g_buf_purges.load(.acquire);
-    // Bucket append OOMs -> MUST defer free to `cb` completion, never purge, and count dead bytes!
+    // Bucket append OOMs -> MUST defer free to `cb` completion and count dead bytes!
     pool.release(pb);
     try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(cap, hc.inflightDeadBytes());
 
     FakeBackend.fireCb(raw_cb, 0);
     try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
 }
 
@@ -3141,23 +3121,18 @@ test "residency rev3.0 T9 (G038): faulted context refuses timeline reuse and dei
     // Drop `pb_fresh` cleanly via `setCacheLimit(0)` so ONLY busy `pb_x` remains for `deinit()`.
     _ = pool.setCacheLimit(4096); // keep `pb_x` (4096) in bucket
     const rel_before_fresh = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before_fresh = FakeBackend.g_buf_purges.load(.acquire);
     const dead_before_deinit = hc.inflightDeadBytes();
     try std.testing.expectEqual(@as(usize, 0), dead_before_deinit);
-    // Releasing `pb_fresh` evicts `pb_x` (busy -> 0 releases, 0 purges, +4096 dead bytes) and pools `pb_fresh`.
+    // Releasing `pb_fresh` evicts `pb_x` (busy -> 0 releases, +4096 dead bytes) and pools `pb_fresh`.
     pool.release(pb_fresh);
     try std.testing.expectEqual(rel_before_fresh, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before_fresh, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(@as(usize, 4096), hc.inflightDeadBytes());
 
-    // Now re-acquire and leave a second busy slab `pb_y` in-flight under NOT_TERMINAL, then
-    // verify `pool.deinit()` frees the idle slab (`pb_fresh`) and purges ZERO busy slabs!
+    // Now verify `pool.deinit()` frees the idle slab (`pb_fresh`) and leaves busy `pb_x` unreleased.
     const rel_before_deinit = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before_deinit = FakeBackend.g_buf_purges.load(.acquire);
     pool.deinit();
-    // `pb_fresh` was idle (+1 release, +1 purge); busy `pb_x` was NEVER released or purged.
+    // `pb_fresh` was idle (+1 release); busy `pb_x` was NEVER released.
     try std.testing.expectEqual(rel_before_deinit + 1, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before_deinit + 1, FakeBackend.g_buf_purges.load(.acquire));
     cb.release();
 }
 
@@ -4484,21 +4459,21 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         hc.closeOwner();
         FakeBackend.g_residency_removes.store(0, .release);
         FakeBackend.g_residency_commits.store(0, .release);
-        FakeBackend.g_buf_purges.store(0, .release);
+        FakeBackend.g_buf_releases.store(0, .release);
         FakeBackend.g_residency_order_seq.store(0, .release);
         FakeBackend.g_last_evict_seq.store(0, .release);
         FakeBackend.g_last_commit_seq.store(0, .release);
-        FakeBackend.g_last_purge_seq.store(0, .release);
+        FakeBackend.g_last_release_seq.store(0, .release);
 
         pool.deinit();
         try std.testing.expect(pool.isPoisonedForTest());
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
-        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_releases.load(.acquire));
         const ev_seq = FakeBackend.g_last_evict_seq.load(.acquire);
         const cm_seq = FakeBackend.g_last_commit_seq.load(.acquire);
-        const pg_seq = FakeBackend.g_last_purge_seq.load(.acquire);
-        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and pg_seq > cm_seq);
+        const rel_seq = FakeBackend.g_last_release_seq.load(.acquire);
+        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and rel_seq > cm_seq);
     }
 
     // 3. Kills mutant a6 (`CmdState` release/wait drops its `hc.unref()`).
@@ -4534,7 +4509,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
     }
 
     // 4. Item 5: when `closeOwner()` has already refused eviction (`evictResident() == false`),
-    //    `Buffer.deinitSoleIdlePurge()` skips `bufferPurge` while still releasing the buffer.
+    //    `Buffer.deinit()` still releases the buffer cleanly without touching the dead queue.
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4547,10 +4522,8 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
-        buf.deinitSoleIdlePurge();
+        buf.deinit();
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     }
 }
 
@@ -5195,7 +5168,7 @@ test "encoder: commitAsync post-promotion failure retires CmdState so phase is n
         defer std.heap.c_allocator.destroy(raw_cb);
 
         try std.testing.expectError(Error.CommandBufferCommitFailed, step.submit());
-        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.cmd.phase());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.phase());
         try step.finish();
         try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
     }
@@ -5314,11 +5287,26 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer ledger.deinit();
 
-    const seq = try ledger.open();
+    var pool = try qs.kv.KvPool.init(alloc, &env1.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    // A second KvPool on a different Context/queue MUST fail closed at init with WrongQueue.
+    try std.testing.expectError(qs.kv.Error.WrongQueue, qs.kv.KvPool.init(alloc, &env2.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    }));
+
+    const seq = try pool.open();
     const toks_a = [_]i32{ 10, 11, 12 };
     const toks_b = [_]i32{ 13, 14 };
 
@@ -5329,23 +5317,23 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
 
-        const view = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 3, .tokens = &toks_a }}, .{});
+        const lease = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 3, .tokens = &toks_a }}, .{});
         try std.testing.expect(step.hasKvLease());
         try std.testing.expect(step.kvLeaseView() != null);
-        try std.testing.expectEqual(@as(i32, 3), view.seq_lens[0]);
+        try std.testing.expectEqual(@as(i32, 3), lease.view.seq_lens[0]);
         try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 1), ledger.stats().pinned_pages);
 
         // Duplicate bind on same Step refuses with ActiveLease.
-        try std.testing.expectError(qs.kv.Error.ActiveLease, step.bindKv(&ledger, &.{.{ .seq = seq, .append = 1 }}, .{}));
+        try std.testing.expectError(qs.kv.Error.ActiveLease, step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
 
-        // Second Context with a distinct queueId refuses with QueueMismatch.
+        // Second Context with a distinct queueId refuses with WrongQueue.
         {
             var other_step = try qs.llm.Step.begin(&env2.ctx, &arena2);
             const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
             defer std.heap.c_allocator.destroy(raw_cb2);
             defer other_step.deinit();
-            try std.testing.expectError(qs.kv.Error.WrongQueue, other_step.bindKv(&ledger, &.{.{ .seq = seq, .append = 1 }}, .{}));
+            try std.testing.expectError(qs.kv.Error.WrongQueue, other_step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
         }
 
         try step.submit();
@@ -5369,7 +5357,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 2, .tokens = &toks_b }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks_b }}, .{});
         try step.submit();
         FakeBackend.fireCb(raw_cb, 0);
         try step.finish();
@@ -5380,7 +5368,8 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         try std.testing.expectEqual(@as(u32, 5), try ledger.seqLen(seq));
     }
 
-    _ = try ledger.end(seq, 0, null);
+    _ = try pool.end(seq, 0, null);
+    try pool.close();
     try ledger.close();
 }
 
@@ -5399,12 +5388,20 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer ledger.deinit();
 
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
     // Seed a shared partial prefix page via radix donation + attachPrefix + rewind so COW is exercised on cancel.
-    const seq_a = try ledger.open();
+    const seq_a = try pool.open();
     const pfx = [_]i32{ 1, 2, 3, 4 };
     const t4 = [_]i32{ 21, 22, 23, 24 };
     const t3 = [_]i32{ 31, 32, 33 };
@@ -5415,19 +5412,19 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         const raw_cb0 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb0);
         defer s0.deinit();
-        _ = try s0.bindKv(&ledger, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
+        _ = try s0.bindKv(&pool, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
         try s0.submit();
         FakeBackend.fireCb(raw_cb0, 0);
         _ = try s0.wait();
     }
     var donated: [1]u32 = undefined;
-    const end_a = try ledger.end(seq_a, 4, &donated);
+    const end_a = try pool.end(seq_a, 4, &donated);
     try std.testing.expectEqual(@as(u32, 1), end_a.donated_pages);
     const pfx_pid = donated[0];
 
-    const seq_b = try ledger.open();
-    try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(seq_b, &.{pfx_pid}, &pfx));
-    _ = try ledger.rewind(seq_b, 2);
+    const seq_b = try pool.open();
+    try std.testing.expectEqual(@as(u32, 4), try pool.attachPrefix(seq_b, &.{pfx_pid}, &pfx));
+    _ = try pool.rewind(seq_b, 2);
     const free_before = ledger.stats().free_pages;
 
     // Row 3a: Unsubmitted finish rolls back COW + tail pages and keeps seq_b live at len=2.
@@ -5436,8 +5433,8 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
-        const view = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
-        try std.testing.expectEqual(@as(usize, 1), view.cow_copies.len);
+        const lease = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
+        try std.testing.expectEqual(@as(usize, 1), lease.view.cow_copies.len);
         try std.testing.expect(ledger.stats().free_pages < free_before);
 
         try step.finish();
@@ -5457,9 +5454,9 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
         try std.testing.expectError(Error.CommandBufferCommitFailed, step.submit());
-        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.cmd.phase());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.phase());
 
         try step.finish();
         try std.testing.expect(!step.hasKvLease());
@@ -5475,7 +5472,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         defer std.heap.c_allocator.destroy(raw_cb1);
         defer step1.deinit();
 
-        _ = try step1.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 3, .tokens = &t3 }}, .{});
+        _ = try step1.bindKv(&pool, &.{.{ .seq = seq_b, .append = 3, .tokens = &t3 }}, .{});
         try std.testing.expect(step1.hasKvLease());
 
         // Trigger an op failure inside Step AFTER validation so `errdefer self.abortRecording()` runs:
@@ -5505,8 +5502,8 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         defer std.heap.c_allocator.destroy(raw_cb2);
         defer step2.deinit();
 
-        const view2 = try step2.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 1, .tokens = &t1 }}, .{});
-        try std.testing.expectEqual(@as(u32, 2), view2.entries[0].start_pos);
+        const lease2 = try step2.bindKv(&pool, &.{.{ .seq = seq_b, .append = 1, .tokens = &t1 }}, .{});
+        try std.testing.expectEqual(@as(u32, 2), lease2.view.entries[0].start_pos);
         try step2.submit();
         FakeBackend.fireCb(raw_cb2, 0);
         _ = try step2.wait();
@@ -5520,7 +5517,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
 
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 2, .tokens = &t2 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 2, .tokens = &t2 }}, .{});
         try std.testing.expectError(Error.CommandBufferExecutionFailed, step.wait());
         try std.testing.expect(step.hasKvLease());
         try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
@@ -5534,8 +5531,9 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         try std.testing.expectEqual(@as(u32, 5), try ledger.seqLen(seq_b));
     }
 
-    _ = try ledger.end(seq_b, 0, null);
+    _ = try pool.end(seq_b, 0, null);
     try ledger.releaseRadixPage(pfx_pid);
+    try pool.close();
     try ledger.close();
 }
 
@@ -5556,18 +5554,26 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
             .num_pages = 8,
             .page_size = 4,
             .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
 
-        const seq = try ledger.open();
+        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        });
+        defer pool.deinit();
+
+        const seq = try pool.open();
         var step = try qs.llm.Step.begin(&env.ctx, &arena);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
 
         const t3 = [_]i32{ 1, 2, 3 };
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 3, .tokens = &t3 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 3, .tokens = &t3 }}, .{});
         try step.submit();
         FakeBackend.g_fail_wait.store(true, .release);
         FakeBackend.fireCb(raw_cb, 1); // Terminal GPU error (status != -2), HoldContext is NOT faulted.
@@ -5580,8 +5586,9 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().pinned_pages);
         try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq));
 
-        _ = try ledger.end(seq, 0, null);
+        _ = try pool.end(seq, 0, null);
         try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
+        try pool.close();
         try ledger.close();
     }
 
@@ -5603,12 +5610,20 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
             .num_pages = 8,
             .page_size = 4,
             .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
 
-        const seq1 = try ledger.open();
-        const seq2 = try ledger.open();
+        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        });
+        defer pool.deinit();
+
+        const seq1 = try pool.open();
+        const seq2 = try pool.open();
 
         const t4a = [_]i32{ 1, 2, 3, 4 };
         const t4b = [_]i32{ 5, 6, 7, 8 };
@@ -5616,14 +5631,14 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         const cb1 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb1);
         defer step1.deinit();
-        _ = try step1.bindKv(&ledger, &.{.{ .seq = seq1, .append = 4, .tokens = &t4a }}, .{});
+        _ = try step1.bindKv(&pool, &.{.{ .seq = seq1, .append = 4, .tokens = &t4a }}, .{});
         try step1.submit();
 
         var step2 = try qs.llm.Step.begin(&env.ctx, &arena2);
         const cb2 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb2);
         defer step2.deinit();
-        _ = try step2.bindKv(&ledger, &.{.{ .seq = seq2, .append = 4, .tokens = &t4b }}, .{});
+        _ = try step2.bindKv(&pool, &.{.{ .seq = seq2, .append = 4, .tokens = &t4b }}, .{});
         try step2.submit();
 
         const free_while_pinned = ledger.stats().free_pages;
@@ -5658,6 +5673,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expect(!step2.hasKvLease());
 
         // Close & deinit succeed cleanly without tripping active_leases assertion.
+        try pool.close();
         try ledger.close();
     }
 
@@ -5675,17 +5691,25 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
             .num_pages = 8,
             .page_size = 4,
             .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
 
-        const seq = try ledger.open();
+        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        });
+        defer pool.deinit();
+
+        const seq = try pool.open();
         var step = try qs.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
 
         const t4 = [_]i32{ 1, 2, 3, 4 };
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 4, .tokens = &t4 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 4, .tokens = &t4 }}, .{});
         try step.submit();
         FakeBackend.g_fail_wait.store(true, .release);
         FakeBackend.fireCb(cb, -2);
@@ -5695,6 +5719,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expect(ledger.isFaulted());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 7), ledger.stats().free_pages); // Quarantined!
+        try pool.close();
         try ledger.close();
     }
 }
@@ -5714,18 +5739,26 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer ledger.deinit();
 
-    const seq = try ledger.open();
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    const seq = try pool.open();
     var step = try qs.llm.Step.begin(&env.ctx, &arena);
     const cb = FakeBackend.g_last_cb.load(.acquire).?;
     defer std.heap.c_allocator.destroy(cb);
     defer step.deinit();
 
     const t2 = [_]i32{ 1, 2 };
-    _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 2, .tokens = &t2 }}, .{});
+    _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &t2 }}, .{});
     try step.submit();
 
     const WrongThreadState = struct {
@@ -5750,7 +5783,7 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     try std.testing.expect(wt.finish_was_busy);
     // Neither call cleared kv_lease or retired the command buffer!
     try std.testing.expect(step.hasKvLease());
-    try std.testing.expectEqual(@as(?qs.encoder.Phase, .committed), step.cmd.phase());
+    try std.testing.expectEqual(@as(?qs.encoder.Phase, .committed), step.phase());
     try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
 
     // Owner thread completes cleanly afterward.
@@ -5760,6 +5793,1863 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq));
     try step.finish();
 
-    _ = try ledger.end(seq, 0, null);
+    _ = try pool.end(seq, 0, null);
+    try pool.close();
     try ledger.close();
+}
+
+test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW failure abort, and lease validation" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+    var arena = try env.ctx.createArena(65536);
+    defer arena.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        }, 4),
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    // Seed shared page for CoW testing.
+    const seq_a = try pool.open();
+    const pfx = [_]i32{ 10, 20, 30, 40 };
+    {
+        var s0 = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb0 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb0);
+        defer s0.deinit();
+        const l0 = try s0.bindKv(&pool, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
+        // P08: pool.close() MUST refuse while a lease is active.
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
+        // Out-of-range layer, mismatched lease id, and mismatched pool pointer MUST fail closed.
+        const k_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
+        const v_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
+        try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(l0, 2, k_in, v_in));
+        var bad_lease = l0;
+        bad_lease.id = l0.id + 99;
+        try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(bad_lease, 0, k_in, v_in));
+        {
+            var other_ledger = try qs.kv.Ledger.init(alloc, .{
+                .max_slots = 2,
+                .num_pages = 4,
+                .page_size = 4,
+                .bytes_per_page = 1024,
+                .state_kinds = .attention_only,
+                .enforce_owner_thread = true,
+            });
+            defer other_ledger.deinit();
+            var other_pool = try qs.kv.KvPool.init(alloc, &env.ctx, &other_ledger, .{
+                .num_layers = 2,
+                .num_kv_heads = 2,
+                .head_dim = 16,
+            });
+            defer other_pool.deinit();
+            var wrong_pool_lease = l0;
+            wrong_pool_lease.pool = &other_pool;
+            try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(wrong_pool_lease, 0, k_in, v_in));
+            try other_pool.close();
+            try other_ledger.close();
+        }
+        // Valid layer append + attention encode cleanly through KvPool.
+        try s0.pagedAppend(l0, 0, k_in, v_in);
+        const q_in = try arena.allocTensor(&.{ 1, 1, 4, 16 }, .bfloat16);
+        _ = try s0.pagedAttention(l0, 0, q_in, .{ .scale = 0.25 });
+        try s0.submit();
+        FakeBackend.fireCb(cb0, 0);
+        _ = try s0.wait();
+    }
+    var donated: [1]u32 = undefined;
+    _ = try pool.end(seq_a, 4, &donated);
+    const pfx_pid = donated[0];
+
+    const seq_b = try pool.open();
+    try std.testing.expectEqual(@as(u32, 4), try pool.attachPrefix(seq_b, &.{pfx_pid}, &pfx));
+    _ = try pool.rewind(seq_b, 2);
+    const free_before = ledger.stats().free_pages;
+
+    // Phase 1 rollback: table buffer allocation failure rolls back ledger lease cleanly & leaves Step .encoding.
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+
+        FakeBackend.g_fail_alloc.store(true, .release);
+        defer FakeBackend.g_fail_alloc.store(false, .release);
+
+        const t2 = [_]i32{ 50, 60 };
+        try std.testing.expectError(Error.OutOfMemory, step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 2, .tokens = &t2 }}, .{}));
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step.phase());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(free_before, ledger.stats().free_pages);
+    }
+
+    // Phase 2 failure: CoW kernel compile failure aborts Step (phase == null) & rolls back COW + tail pages.
+    {
+        const FailCompile = struct {
+            fn compile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) Error!hal.CompiledKernel {
+                return Error.PipelineCompileFailed;
+            }
+        };
+        const saved_compile = env.vt.kernelCompile;
+        env.vt.kernelCompile = FailCompile.compile;
+        defer env.vt.kernelCompile = saved_compile;
+
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+
+        const t3 = [_]i32{ 70, 80, 90 };
+        try std.testing.expectError(Error.PipelineCompileFailed, step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 3, .tokens = &t3 }}, .{}));
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.phase());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(free_before, ledger.stats().free_pages);
+        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq_b));
+    }
+
+    // Read-only lease refuses pagedAppend with M > 0.
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+
+        const ro_lease = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 0 }}, .{});
+        const k_one = try arena.allocTensor(&.{ 1, 2, 16 }, .bfloat16);
+        const v_one = try arena.allocTensor(&.{ 1, 2, 16 }, .bfloat16);
+        try std.testing.expectError(Error.InvalidShape, step.pagedAppend(ro_lease, 0, k_one, v_one));
+        try step.finish();
+    }
+
+    // Closed KvPool refuses open() and bindKv().
+    _ = try pool.end(seq_b, 0, null);
+    try ledger.releaseRadixPage(pfx_pid);
+    try pool.close();
+    try std.testing.expectError(qs.kv.Error.InvalidState, pool.open());
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+        try std.testing.expectError(qs.kv.Error.InvalidState, step.bindKv(&pool, &.{}, .{}));
+    }
+    try ledger.close();
+}
+
+test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV leases on waitSlot (ok, failed, off-thread Busy)" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+
+    var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&env.ctx, 32768);
+    defer sched.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    const seq0 = try pool.open();
+    const seq1 = try pool.open();
+
+    // 1. Overlapped ping-pong submitAsync(*Step) on two sequences; caller defer step.deinit() is a no-op;
+    //    waitSlot completes each Step's KV lease cleanly.
+    const t0 = try sched.beginRound();
+    var step0 = try qs.llm.Step.begin(&env.ctx, t0.arena);
+    const cb0 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(cb0);
+    defer step0.deinit();
+    const toks0 = [_]i32{ 1, 2, 3 };
+    _ = try step0.bindKv(&pool, &.{.{ .seq = seq0, .append = 3, .tokens = &toks0 }}, .{});
+    try sched.submitAsync(t0, &step0);
+    try std.testing.expect(!step0.hasKvLease());
+    try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step0.phase());
+    try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+
+    const t1 = try sched.beginRound();
+    var step1 = try qs.llm.Step.beginWithWait(&env.ctx, t1.arena, t1.event, t1.wait_value);
+    const cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(cb1);
+    defer step1.deinit();
+    const toks1 = [_]i32{ 10, 11 };
+    _ = try step1.bindKv(&pool, &.{.{ .seq = seq1, .append = 2, .tokens = &toks1 }}, .{});
+    try sched.submitAsync(t1, &step1);
+    try std.testing.expectEqual(@as(u32, 2), ledger.stats().active_leases);
+
+    // Off-owner-thread waitSlot(0) AND finish() MUST return Busy without popping inflight[0]
+    // or freeing arenas/event under a live command buffer.
+    const OffThread = struct {
+        sched: *qs.ext.DoubleBufferedScheduler,
+        wait_busy: bool = false,
+        finish_busy: bool = false,
+        fn run(st: *@This()) void {
+            if (st.sched.waitSlot(0)) |_| {} else |err| {
+                st.wait_busy = (err == Error.Busy);
+            }
+            if (st.sched.finish()) |_| {} else |err| {
+                st.finish_busy = (err == Error.Busy);
+            }
+        }
+    };
+    var ot: OffThread = .{ .sched = &sched };
+    var th = try std.Thread.spawn(.{}, OffThread.run, .{&ot});
+    th.join();
+    try std.testing.expect(ot.wait_busy);
+    try std.testing.expect(ot.finish_busy);
+    try std.testing.expect(!sched.deinited);
+    try std.testing.expect(sched.inflight[0] != null);
+    try std.testing.expect(sched.inflight[1] != null);
+    try std.testing.expectEqual(@as(u32, 2), ledger.stats().active_leases);
+
+    // Owner thread completes slot 0 (.ok) and slot 1 (.failed), then finish() drains & frees cleanly.
+    FakeBackend.fireCb(cb0, 0);
+    _ = try sched.waitSlot(0);
+    try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq0));
+    try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+
+    FakeBackend.g_fail_wait.store(true, .release);
+    defer FakeBackend.g_fail_wait.store(false, .release);
+    FakeBackend.fireCb(cb1, 1);
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched.waitSlot(1));
+    try std.testing.expect(sched.poisoned);
+    try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+    try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq1));
+    try sched.finish();
+    try std.testing.expect(sched.deinited);
+
+    _ = try pool.end(seq0, 0, null);
+    _ = try pool.end(seq1, 0, null);
+
+    // KvPool.readLayerKv: refuses ActiveLease while a Step holds a lease, WrongThread off-owner,
+    // InvalidShape on bad layer/size, succeeds when idle, and refuses InvalidState after close.
+    {
+        const layer_bytes: usize = 8 * 4 * 2 * 16 * @sizeOf(u16);
+        const kd = try alloc.alloc(u8, layer_bytes);
+        defer alloc.free(kd);
+        const vd = try alloc.alloc(u8, layer_bytes);
+        defer alloc.free(vd);
+
+        try pool.readLayerKv(0, kd, vd);
+        try std.testing.expectError(Error.InvalidShape, pool.readLayerKv(1, kd, vd));
+        try std.testing.expectError(Error.InvalidShape, pool.readLayerKv(0, kd[0 .. layer_bytes - 1], vd));
+
+        var rb_arena = try env.ctx.createArena(4096);
+        defer rb_arena.deinit();
+        const s_rb = try pool.open();
+        var st_rb = try qs.llm.Step.begin(&env.ctx, &rb_arena);
+        defer st_rb.deinit();
+        _ = try st_rb.bindKv(&pool, &.{.{ .seq = s_rb, .append = 1, .tokens = &.{9} }}, .{});
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.readLayerKv(0, kd, vd));
+        try st_rb.finish();
+
+        const OffRead = struct {
+            p: *const qs.kv.KvPool,
+            kd: []u8,
+            vd: []u8,
+            wrong_thread: bool = false,
+            fn run(self: *@This()) void {
+                if (self.p.readLayerKv(0, self.kd, self.vd)) |_| {} else |err| {
+                    self.wrong_thread = (err == qs.kv.Error.WrongThread);
+                }
+            }
+        };
+        var or_st: OffRead = .{ .p = &pool, .kd = kd, .vd = vd };
+        var or_th = try std.Thread.spawn(.{}, OffRead.run, .{&or_st});
+        or_th.join();
+        try std.testing.expect(or_st.wrong_thread);
+
+        _ = try pool.end(s_rb, 0, null);
+        try pool.close();
+        try std.testing.expectError(qs.kv.Error.InvalidState, pool.readLayerKv(0, kd, vd));
+    }
+    try ledger.close();
+}
+
+test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/refusals, and compactGraphArena patch preservation" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    var ledger_other = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 2,
+        .num_pages = 4,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger_other.deinit();
+
+    var pool_other = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger_other, .{
+        .num_layers = 1,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool_other.deinit();
+
+    const HQ: u32 = 4;
+    const HKV: u32 = 2;
+    const D: u32 = 16;
+    const CAP_B: u32 = 2;
+    const CAP_S: u32 = 2;
+    const CAP_MAX_PAGES: u32 = 2;
+    const rcfg: qs.kv.RopeAppendConfig = .{ .hq = HQ, .rope_dims = 8 };
+    const acfg: qs.kv.PagedAttentionConfig = .{ .scale = 0.25, .is_causal = true };
+
+    var cap_arena = try env.ctx.createArena(65536);
+    defer cap_arena.deinit();
+    var exec_arena = try env.ctx.createArena(65536);
+    defer exec_arena.deinit();
+    var live_arena = try env.ctx.createArena(65536);
+    defer live_arena.deinit();
+
+    // Allocate caller patch inputs in cap_arena so we also prove compactGraphArena skips patch tensors.
+    const qkv_cap_raw = try cap_arena.allocTensor(&.{ CAP_S, (HQ + 2 * HKV) * D }, .bfloat16);
+    const pos_cap_raw = try cap_arena.allocTensor(&.{CAP_S}, .int32);
+    const qkv_patch = try qkv_cap_raw.withPatch(0);
+    const pos_patch = try pos_cap_raw.withPatch(1);
+
+    var graph = qs.ReplayGraph.init(alloc);
+    defer graph.deinit();
+
+    var o_cap: qs.Tensor = undefined;
+    var q_rot_off: usize = 0;
+    var q_rot_size: usize = 0;
+    var o_cap_off: usize = 0;
+    var o_cap_size: usize = 0;
+    {
+        var cap_step = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &graph);
+        defer cap_step.deinit();
+        try std.testing.expect(cap_step.isCapture());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), cap_step.phase());
+        try std.testing.expectError(Error.UnsupportedOperation, cap_step.submit());
+        try std.testing.expectError(Error.UnsupportedOperation, cap_step.wait());
+        try std.testing.expectError(Error.UnsupportedOperation, cap_step.bindKv(&pool, &.{}, .{}));
+
+        const cap_lease = try cap_step.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 2,
+        });
+        try std.testing.expect(!cap_step.hasKvLease());
+        try std.testing.expectEqual(@as(?qs.kv.LeaseView, null), cap_step.kvLeaseView());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+        const q_rot = try cap_step.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        q_rot_off = q_rot.byteOffset();
+        q_rot_size = cap_arena.used() - q_rot_off;
+
+        const q_4d = try cap_step.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        o_cap = try cap_step.pagedAttention(cap_lease, 0, q_4d, acfg);
+        o_cap_off = o_cap.byteOffset();
+        o_cap_size = cap_arena.used() - o_cap_off;
+
+        try cap_step.finish();
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), cap_step.phase());
+    }
+
+    // Capture recorded exact KvCaptureMeta and did NOT mutate the ledger.
+    try std.testing.expect(graph.isKvGraph());
+    try std.testing.expectEqual(@as(usize, 2), graph.cmdCount());
+    const meta = graph.kvCaptureMeta() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(pool.id, meta.pool_id);
+    try std.testing.expectEqual(CAP_B, meta.batch_size);
+    try std.testing.expectEqual(CAP_S, meta.slot_mapping_len);
+    try std.testing.expectEqual(CAP_MAX_PAGES, meta.max_pages);
+    try std.testing.expectEqual(@as(u16, 2), meta.block_tables_patch_id);
+    try std.testing.expectEqual(@as(u16, 3), meta.slot_mapping_patch_id);
+    try std.testing.expectEqual(@as(u16, 4), meta.seq_lens_patch_id);
+    try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+    // R04: compactGraphArena MUST NOT move or allocate target_arena space for patch tensors
+    // in `out_specs` (fails on main when a `.buffer_patch` tensor backed by `cap_arena` is passed).
+    {
+        var allocs = [_]qs.replay.ArenaAlloc{
+            .{ .old_off = qkv_cap_raw.byteOffset(), .size = pos_cap_raw.byteOffset() - qkv_cap_raw.byteOffset() },
+            .{ .old_off = pos_cap_raw.byteOffset(), .size = q_rot_off - pos_cap_raw.byteOffset() },
+            .{ .old_off = q_rot_off, .size = q_rot_size },
+            .{ .old_off = o_cap_off, .size = o_cap_size },
+        };
+        const waves = [_]u32{ 0, 1 };
+        var out_specs = [_]qs.Tensor{ qkv_patch, o_cap };
+        const hw = try graph.compactGraphArena(&out_specs, &allocs, &waves, cap_arena.buf.raw, &exec_arena);
+        // Patch tensor `out_specs[0]` MUST stay untouched (still patch_id=0 on cap_arena, NOT marked used).
+        try std.testing.expect(!allocs[0].used);
+        try std.testing.expect(!allocs[1].used);
+        try std.testing.expectEqual(@as(?u16, 0), out_specs[0].patchId());
+        try std.testing.expectEqual(cap_arena.buf.raw, out_specs[0].mtlBuf().?);
+        // Real output `out_specs[1]` was relocated into `exec_arena` and compacted_hw covers only real intermediates.
+        try std.testing.expect(allocs[2].used);
+        try std.testing.expect(allocs[3].used);
+        try std.testing.expectEqual(exec_arena.buf.raw, out_specs[1].mtlBuf().?);
+        try std.testing.expect(hw <= q_rot_size + o_cap_size);
+    }
+
+    // Live inputs for replay calls.
+    var live_qkv_buf = try env.ctx.allocBuffer(CAP_S * (HQ + 2 * HKV) * D * 2);
+    defer live_qkv_buf.deinit();
+    var live_pos_buf = try env.ctx.allocBuffer(CAP_S * 4);
+    defer live_pos_buf.deinit();
+    const live_qkv = try live_qkv_buf.asTensor(&.{ CAP_S, (HQ + 2 * HKV) * D }, .bfloat16);
+    const live_pos = try live_pos_buf.asTensor(&.{CAP_S}, .int32);
+    const live_patches = [_]qs.Tensor{ live_qkv, live_pos };
+
+    const seq0 = try pool.open();
+    const seq1 = try pool.open();
+    const seq2 = try pool.open();
+    const seq_other = try pool_other.open();
+
+    // Direct ReplayGraph.replay MUST still refuse the captured KV graph.
+    {
+        var cb = try env.ctx.beginCommandBuffer(true);
+        const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_rec);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &live_patches));
+    }
+
+    // Refusal matrix on KvPool.replay (zero leaked leases on every refusal).
+    {
+        var empty_graph = qs.ReplayGraph.init(alloc);
+        defer empty_graph.deinit();
+
+        var st = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_rec);
+        defer st.deinit();
+
+        // Uncaptured graph refused.
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            pool.replay(&st, &empty_graph, &.{.{ .seq = seq0, .append = 1, .tokens = &.{1} }}, &live_patches),
+        );
+        // Wrong pool refused (pool_other cannot replay pool's captured graph).
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            pool_other.replay(&st, &graph, &.{.{ .seq = seq_other, .append = 1, .tokens = &.{1} }}, &live_patches),
+        );
+        // Wrong caller patch count refused.
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st, &graph, &.{.{ .seq = seq0, .append = 1, .tokens = &.{1} }}, live_patches[0..1]),
+        );
+        // Batch overflow (`items.len > CAP_B`) refused.
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st, &graph, &.{
+                .{ .seq = seq0, .append = 0 },
+                .{ .seq = seq1, .append = 0 },
+                .{ .seq = seq2, .append = 0 },
+            }, &live_patches),
+        );
+        // Total appends overflow (`total_appends > CAP_S`) refused.
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st, &graph, &.{.{ .seq = seq0, .append = 3, .tokens = &.{ 1, 2, 3 } }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expect(!st.hasKvLease());
+        try st.finish();
+    }
+
+    // Sequence exceeding captured `max_pages` (2 pages * 4 = 8 tokens -> 9th token refused with SequenceTooLong).
+    {
+        // Pre-populate seq0 with 8 tokens (2 pages) via normal eager bindKv.
+        var st_fill = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_fill = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_fill);
+        defer st_fill.deinit();
+        const toks8 = [_]i32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+        _ = try st_fill.bindKv(&pool, &.{.{ .seq = seq0, .append = 8, .tokens = &toks8 }}, .{});
+        try st_fill.submit();
+        FakeBackend.fireCb(cb_fill, 0);
+        _ = try st_fill.wait();
+        try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(seq0));
+
+        var st_ovf = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_ovf = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_ovf);
+        defer st_ovf.deinit();
+        try std.testing.expectError(
+            qs.kv.Error.SequenceTooLong,
+            pool.replay(&st_ovf, &graph, &.{.{ .seq = seq0, .append = 1, .tokens = &.{18} }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st_ovf.finish();
+    }
+
+    // Underfilled batch (`actual_B = 1 < CAP_B = 2`, `actual_S = 1 < CAP_S = 2`) succeeds via KvPool.replay,
+    // binds a fresh lease, and completes cleanly on `step.wait()`.
+    {
+        var st = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_rec);
+        defer st.deinit();
+        if (exec_arena.ownerHold()) |own| try st.addGraphHold(own);
+        try pool.replay(&st, &graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{42} }}, &live_patches);
+        try std.testing.expect(st.hasKvLease());
+        try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+        try st.submit();
+        FakeBackend.fireCb(cb_rec, 0);
+        _ = try st.wait();
+        try std.testing.expectEqual(@as(u32, 1), try ledger.seqLen(seq1));
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st.finish();
+    }
+
+    // Live CoW during KvPool.replay: donate seq0's page 0 (`keep_len = 4` -> radix ref),
+    // attach onto seq2 (`refs == 2`), rewind seq2 to 2 (mid-page boundary), and replay an append -> CoW copy!
+    {
+        var donated: [2]u32 = undefined;
+        const er = try pool.end(seq0, 4, &donated);
+        try std.testing.expectEqual(@as(u32, 1), er.donated_pages);
+        const p0 = donated[0];
+        defer ledger.releaseRadixPage(p0) catch {};
+
+        const pref = [_]i32{ 10, 11, 12, 13 };
+        const attached = try pool.attachPrefix(seq2, &.{p0}, &pref);
+        try std.testing.expectEqual(@as(u32, 4), attached);
+        _ = try pool.rewind(seq2, 2);
+        try std.testing.expectEqual(@as(u32, 2), (try ledger.pageRefs(p0)));
+
+        var st_cow = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_cow = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_cow);
+        defer st_cow.deinit();
+        if (exec_arena.ownerHold()) |own| try st_cow.addGraphHold(own);
+        try pool.replay(&st_cow, &graph, &.{.{ .seq = seq2, .append = 1, .tokens = &.{99} }}, &live_patches);
+        const lv = st_cow.kvLeaseView().?;
+        try std.testing.expectEqual(@as(usize, 1), lv.cow_copies.len);
+        try std.testing.expectEqual(p0, lv.cow_copies[0].src_page);
+        try std.testing.expectEqual(@as(u32, 2), lv.cow_copies[0].copy_tokens);
+        try st_cow.submit();
+        FakeBackend.fireCb(cb_cow, 0);
+        _ = try st_cow.wait();
+        try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq2));
+        try std.testing.expect((try ledger.seqPages(seq2))[0] != p0);
+        try st_cow.finish();
+    }
+
+    // Reserved KV patch-ID collision enforcement (blocking review finding on #1388):
+    // 1. Capture with `reserved_patch_base = 1` while caller `pos_patch` uses ID 1 MUST fail,
+    //    wipe `kv_capture` so the graph cannot be replayed, and leave 0 active leases.
+    {
+        var bad_graph = qs.ReplayGraph.init(alloc);
+        defer bad_graph.deinit();
+        var cap_bad = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &bad_graph);
+        defer cap_bad.deinit();
+        const cap_lease = try cap_bad.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 1,
+        });
+        const q_rot = try cap_bad.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        const q_4d = try cap_bad.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        _ = try cap_bad.pagedAttention(cap_lease, 0, q_4d, acfg);
+        try std.testing.expectError(Error.InvalidShape, cap_bad.finish());
+        try std.testing.expectEqual(@as(?qs.replay.KvCaptureMeta, null), bad_graph.kvCaptureMeta());
+        try std.testing.expectEqual(@as(usize, 0), bad_graph.cmdCount());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+        var st_bad = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_bad = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_bad);
+        defer st_bad.deinit();
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            pool.replay(&st_bad, &bad_graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{7} }}, live_patches[0..1]),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st_bad.finish();
+    }
+
+    // 2. Pre-bind collision: a caller op using patch ID 1 recorded BEFORE `bindKvForCapture`
+    //    with `reserved_patch_base = 1` is refused immediately at `bindKvForCapture`.
+    {
+        var pre_graph = qs.ReplayGraph.init(alloc);
+        defer pre_graph.deinit();
+        var cap_pre = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &pre_graph);
+        defer cap_pre.deinit();
+        const a_patch = try (try cap_arena.allocTensor(&.{4}, .bfloat16)).withPatch(1);
+        const b_raw = try cap_arena.allocTensor(&.{4}, .bfloat16);
+        _ = try cap_pre.add(a_patch, b_raw);
+        try std.testing.expectError(Error.InvalidShape, cap_pre.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 1,
+        }));
+        try std.testing.expectEqual(@as(?qs.replay.KvCaptureMeta, null), pre_graph.kvCaptureMeta());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+    }
+
+    // 3. Post-capture collision (e.g. converting an output/caller slot via `toPatch` into a
+    //    reserved patch ID `[base, base+3)` or `>= base+3`): `KvPool.replay` refuses BEFORE
+    //    binding any lease (0 active leases).
+    {
+        var post_graph = qs.ReplayGraph.init(alloc);
+        defer post_graph.deinit();
+        var cap_post = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &post_graph);
+        defer cap_post.deinit();
+        const cap_lease = try cap_post.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 2,
+        });
+        const q_rot = try cap_post.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        const q_4d = try cap_post.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        _ = try cap_post.pagedAttention(cap_lease, 0, q_4d, acfg);
+        try cap_post.finish();
+
+        // Find the caller `positions` patch binding (ID 1) and retarget it into reserved ID 2,
+        // then above-reserved ID 5; both MUST be refused by `KvPool.replay` with 0 active leases.
+        var pos_bind: ?*qs.replay.SlotBinding = null;
+        for (post_graph.bindings.items) |*b| {
+            if (b.kind == .patch_tensor and b.patch_id == 1) {
+                pos_bind = b;
+                break;
+            }
+        }
+        const pb = pos_bind orelse return error.TestUnexpectedResult;
+
+        var st_post = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_post = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_post);
+        defer st_post.deinit();
+
+        pb.patch_id = 2; // collides with reserved block_tables slot
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st_post, &post_graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{8} }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+        pb.patch_id = 5; // sits above reserved [2, 5)
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st_post, &post_graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{8} }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st_post.finish();
+    }
+
+    // 4. Aborted capture (`abortRecording` on failed dispatch) clears `kv_capture` and commands
+    //    so a partially recorded graph can never be replayed.
+    {
+        var abort_graph = qs.ReplayGraph.init(alloc);
+        defer abort_graph.deinit();
+        var cap_ab = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &abort_graph);
+        defer cap_ab.deinit();
+        const cap_lease = try cap_ab.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 2,
+        });
+        const q_rot = try cap_ab.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        const q_4d = try cap_ab.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        // Invalid negative softcap fails inside `encodePagedAttention` and triggers `abortRecording`.
+        try std.testing.expectError(Error.InvalidShape, cap_ab.pagedAttention(cap_lease, 0, q_4d, .{
+            .scale = 0.25,
+            .is_causal = true,
+            .softcap = -1.0,
+        }));
+        try std.testing.expectEqual(@as(?qs.replay.KvCaptureMeta, null), abort_graph.kvCaptureMeta());
+        try std.testing.expectEqual(@as(usize, 0), abort_graph.cmdCount());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+    }
+
+    _ = try pool.end(seq1, 0, null);
+    _ = try pool.end(seq2, 0, null);
+    _ = try pool_other.end(seq_other, 0, null);
+    try pool.close();
+    try pool_other.close();
+    try ledger.close();
+    try ledger_other.close();
+}
+
+test "runtime lifetime #777 (D2): Context.id is strictly monotonic and non-zero" {
+    const id1 = qs.Context.nextId();
+    const id2 = qs.Context.nextId();
+    const id3 = qs.Context.nextId();
+    try std.testing.expect(id1 != 0);
+    try std.testing.expect(id2 > id1);
+    try std.testing.expect(id3 > id2);
+
+    var dev_vt = FakeBackend.vt_with_handler;
+    const DevMock = struct {
+        fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+            out_info.* = .{
+                .max_buffer_bytes = 64 * 1024 * 1024,
+                .has_unified_memory = true,
+            };
+            return @ptrFromInt(0x3000);
+        }
+        fn devRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+    };
+    dev_vt.deviceInitDefault = DevMock.devInit;
+    dev_vt.deviceRelease = DevMock.devRelease;
+    dev_vt.streamCreate = DevMock.streamCreate;
+    dev_vt.streamRelease = DevMock.streamRelease;
+
+    const facts = try sharedFakeFacts();
+    var c1 = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+    defer c1.deinit();
+    var c2 = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+    defer c2.deinit();
+    try std.testing.expect(c1.id > id3);
+    try std.testing.expect(c2.id > c1.id);
+}
+
+test "runtime lifetime #777 (D2/T4): SlabPool.acquireImpl pins heap core and HoldContext across flush unlock" {
+    FakeBackend.reset();
+    const dev: qs.Device = .{
+        .vt = &FakeBackend.vt_with_handler,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal },
+        .env = try qs.config.snapshot(),
+        .facts = try sharedFakeFacts(),
+    };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    const hc = try createQueueHc(stream);
+    defer hc.destroy();
+
+    const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+
+    var active_bytes: std.atomic.Value(usize) = .init(32 * 1024 * 1024);
+    var mem_limit: std.atomic.Value(usize) = .init(16 * 1024 * 1024);
+    const FlushCtx = struct {
+        pool: *qs.pool.SlabPool,
+        flush_called: bool = false,
+        poisoned_in_flush: bool = true,
+        fn onFlush(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.flush_called = true;
+            // Trigger teardown while acquireImpl has unlocked `self.mu`.
+            // With #777 D2 (`checked_out += 1` held across unlock), deinit marks `closed`
+            // without freeing/poisoning `pool`; without it, `pool` is destroyed mid-call!
+            self.pool.deinit();
+            self.poisoned_in_flush = self.pool.isPoisonedForTest();
+        }
+    };
+    var fctx: FlushCtx = .{ .pool = pool };
+    pool.setBackpressure(&active_bytes, &mem_limit, @ptrCast(&fctx), FlushCtx.onFlush);
+
+    // 16 MiB miss triggers backpressure -> flush_fn -> pool.deinit() while unlocked.
+    try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(16 * 1024 * 1024));
+    try std.testing.expect(fctx.flush_called);
+    try std.testing.expect(!fctx.poisoned_in_flush);
+    // After acquireImpl unwinds, decrements checked_out to 0, unlocks, and destroys core:
+    try std.testing.expect(pool.isPoisonedForTest());
+}
+
+test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown, B1 dtor deadlock-free, re-entrancy & ns bench" {
+    FakeBackend.reset();
+    // Ensure no stale global runtime exists at entry.
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+
+    const makeHeadlessCtx = struct {
+        fn build() !qs.Context {
+            var dev_vt = FakeBackend.vt_with_handler;
+            const DevMock = struct {
+                fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+                    out_info.* = .{
+                        .max_buffer_bytes = 64 * 1024 * 1024,
+                        .recommended_working_set_bytes = 64 * 1024 * 1024,
+                        .has_unified_memory = true,
+                    };
+                    return @ptrFromInt(0x3000);
+                }
+                fn devRelease(_: *anyopaque) void {}
+                fn streamCreate(_: *anyopaque) Error!*anyopaque {
+                    return @ptrFromInt(0x3100);
+                }
+                fn streamRelease(_: *anyopaque) void {}
+            };
+            dev_vt.deviceInitDefault = DevMock.devInit;
+            dev_vt.deviceRelease = DevMock.devRelease;
+            dev_vt.streamCreate = DevMock.streamCreate;
+            dev_vt.streamRelease = DevMock.streamRelease;
+            // Leak-free static vtable copy so Context.dev.vt stays valid across the Runtime's life.
+            const S = struct {
+                var vt: hal.VTable = undefined;
+                var inited: bool = false;
+            };
+            if (!S.inited) {
+                S.vt = dev_vt;
+                S.inited = true;
+            }
+            const facts = try sharedFakeFacts();
+            return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
+        }
+    }.build;
+
+    // 1. Self-reentrancy guard: initBackend & shutdownWithGlobalRegistry refuse Busy while holding a RuntimeLease.
+    {
+        const rt = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        try std.testing.expect(rt.ctx.id != 0);
+        {
+            const lease = qs.mlx.acquireRuntimeLeaseNoWaitForTest() orelse return error.TestUnexpectedResult;
+            defer lease.release();
+            // Nested re-entrant lease succeeds with 0 atomics and returns same Runtime.
+            const nested = qs.mlx.acquireRuntimeLeaseExistingForTest() orelse return error.TestUnexpectedResult;
+            defer nested.release();
+            try std.testing.expectEqual(lease.rt, nested.rt);
+            try std.testing.expectError(Error.Busy, qs.mlx.initBackend(.metal));
+            try std.testing.expectError(Error.Busy, qs.mlx.shutdownWithGlobalRegistry());
+        }
+        qs.mlx.shutdown();
+        try std.testing.expect(qs.mlx.acquireRuntimeLeaseNoWaitForTest() == null);
+    }
+
+    // 2. B1 deadlock proof: user `.managed_payload` dtor calling mlx_clear_cache, mlx_get_cache_memory,
+    //    and mlx_synchronize during teardown completes cleanly with zero deadlock.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        var backing: [16]f32 = @splat(1.0);
+        const DtorState = struct {
+            called: std.atomic.Value(u32) = .init(0),
+            fn run(raw: ?*anyopaque) callconv(.c) void {
+                const st: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = qs.mlx.mlx_clear_cache();
+                var cache_b: usize = 0;
+                _ = qs.mlx.mlx_get_cache_memory(&cache_b);
+                _ = qs.mlx.mlx_synchronize(.{});
+                _ = st.called.fetchAdd(1, .acq_rel);
+            }
+        };
+        var ds: DtorState = .{};
+        const shape = [_]c_int{16};
+        const arr = qs.mlx.qsArrayFromHostMmap(&backing, &shape, 1, .float32, @ptrCast(&ds), DtorState.run);
+        try std.testing.expect(arr.ctx != null);
+        // Drop array: runs invokeManagedDtor inside enterNoBlockSection(); must not deadlock.
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(@as(u32, 1), ds.called.load(.acquire));
+        qs.mlx.shutdown();
+    }
+
+    // 3. T1 concurrent stress: 4 reader threads hammer RuntimeOwner APIs while main cycles install/shutdown 30x.
+    //    Destroyed Runtimes are poisoned with 0xDD in test builds, so any UAF traps immediately.
+    {
+        var stop: std.atomic.Value(bool) = .init(false);
+        var reads: std.atomic.Value(u64) = .init(0);
+        const Worker = struct {
+            fn run(stop_f: *std.atomic.Value(bool), count: *std.atomic.Value(u64)) void {
+                while (!stop_f.load(.acquire)) {
+                    _ = qs.mlx.mlx_clear_cache();
+                    var cb: usize = 0;
+                    _ = qs.mlx.mlx_get_cache_memory(&cb);
+                    _ = qs.mlx.mlx_synchronize(.{});
+                    if (qs.mlx.acquireRuntimeLeaseNoWaitForTest()) |l| {
+                        _ = l.rt.ctx.id;
+                        l.release();
+                    }
+                    if (qs.mlx.acquireRuntimeLeaseExistingForTest()) |l| {
+                        _ = l.rt.ctx.id;
+                        l.release();
+                    }
+                    _ = count.fetchAdd(1, .monotonic);
+                }
+            }
+        };
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*th| {
+            th.* = try std.Thread.spawn(.{}, Worker.run, .{ &stop, &reads });
+        }
+        for (0..30) |_| {
+            _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+            std.Thread.yield() catch {};
+            qs.mlx.shutdown();
+        }
+        stop.store(true, .release);
+        for (&threads) |*th| th.join();
+        try std.testing.expect(reads.load(.monotonic) > 0);
+    }
+
+    // 4. D6 RuntimeLease host microbenchmark (uncontended root vs nested TLS re-entrancy).
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        defer qs.mlx.shutdown();
+        const N: u64 = 1_000_000;
+        const io = std.testing.io;
+        const t0 = std.Io.Clock.awake.now(io);
+        var sink: u64 = 0;
+        for (0..N) |_| {
+            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+            sink +%= l.rt.ctx.id;
+            l.release();
+        }
+        const t1 = std.Io.Clock.awake.now(io);
+        const root_ns = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / @as(f64, @floatFromInt(N));
+
+        const outer = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+        defer outer.release();
+        const t2 = std.Io.Clock.awake.now(io);
+        for (0..N) |_| {
+            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+            sink +%= l.rt.ctx.id;
+            l.release();
+        }
+        const t3 = std.Io.Clock.awake.now(io);
+        const nested_ns = @as(f64, @floatFromInt(t2.durationTo(t3).nanoseconds)) / @as(f64, @floatFromInt(N));
+        try std.testing.expect(sink != 0);
+        std.debug.print("[#777 D6 bench] RuntimeLease root={d:.2} ns/op, nested={d:.2} ns/op ({d} iters)\n", .{ root_ns, nested_ns, N });
+    }
+}
+
+fn makeHeadlessCtx777() !qs.Context {
+    var dev_vt = FakeBackend.vt_with_handler;
+    const DevMock = struct {
+        fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+            out_info.* = .{
+                .max_buffer_bytes = 64 * 1024 * 1024,
+                .has_unified_memory = true,
+            };
+            return @ptrFromInt(0x3000);
+        }
+        fn devRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+    };
+    dev_vt.deviceInitDefault = DevMock.devInit;
+    dev_vt.deviceRelease = DevMock.devRelease;
+    dev_vt.streamCreate = DevMock.streamCreate;
+    dev_vt.streamRelease = DevMock.streamRelease;
+    const S = struct {
+        var vt: hal.VTable = undefined;
+        var inited: bool = false;
+    };
+    if (!S.inited) {
+        S.vt = dev_vt;
+        S.inited = true;
+    }
+    const facts = try sharedFakeFacts();
+    return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
+}
+
+test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph survive shutdown with open_cv wake and zero UAF" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+
+    // 1. T4a: Same-thread NativeDirectSession open across shutdown -> commitAsync fails closed
+    //    with UnsupportedOperation, tls_session is unwound, and deinit() is safe with zero UAF.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+        try std.testing.expect(qs.mlx.currentSession() != null);
+
+        qs.mlx.shutdown();
+
+        // While stale session is still on TLS, queries return safe defaults and ops fail closed.
+        try std.testing.expect(!ds.isConcurrent());
+        const vals = [_]f32{ 1.0, 2.0 };
+        const shape = [_]c_int{2};
+        const stale_arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+        try std.testing.expect(stale_arr.ctx == null);
+        try std.testing.expectError(Error.UnsupportedOperation, ds.commitAsync());
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+
+    // 2. T4b: Cross-thread open_cv wake during shutdown (B3 deadlock proof):
+    //    Main opens NativeDirectSession; Thread B blocks in NativeDirectSession.begin() on open_cv;
+    //    Main calls shutdown() -> Thread B wakes with UnsupportedOperation, shutdown completes cleanly!
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+
+        const Waiter = struct {
+            entered: std.atomic.Value(bool) = .init(false),
+            err_got: ?Error = null,
+            fn run(self: *@This()) void {
+                self.entered.store(true, .release);
+                var ds2 = qs.mlx.NativeDirectSession.init();
+                defer ds2.deinit();
+                ds2.begin(null) catch |e| {
+                    self.err_got = e;
+                    return;
+                };
+                _ = ds2.commitAsync() catch {};
+            }
+        };
+        var w: Waiter = .{};
+        var th = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+        while (!w.entered.load(.acquire)) std.Thread.yield() catch {};
+        // Give Thread B a brief moment to enter `openExternalLocked` -> `open_cv`.
+        var k: usize = 0;
+        while (k < 200) : (k += 1) std.Thread.yield() catch {};
+
+        qs.mlx.shutdown();
+        th.join();
+        // Either Thread B observed `shutting_down` inside `open_cv` (UnsupportedOperation) or
+        // raced `acquireOrInit` after teardown (which legitimately re-initializes the global
+        // runtime on Metal hosts). Tear down any recreated global runtime before Part 3.
+        if (w.err_got) |e| {
+            try std.testing.expect(e == Error.UnsupportedOperation or e == Error.BackendUnavailable or e == Error.NoMetalDevice);
+        }
+        ds.deinit();
+        qs.mlx.shutdown();
+        try std.testing.expect(qs.mlx.currentSession() == null);
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+    }
+
+    // 2b. Deterministic losing-order regression: main completes shutdown() before Thread B
+    //     calls NativeDirectSession.begin(), so on Metal hosts Thread B lazily creates a fresh
+    //     global runtime via acquireOrInit(). Post-join shutdown() must leave g_rt_owner.rt == null
+    //     so Part 3's installGlobalHeadlessRuntimeForTest never hits the non-null assert.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+
+        const LosingWaiter = struct {
+            ready: std.atomic.Value(bool) = .init(false),
+            go: std.atomic.Value(bool) = .init(false),
+            err_got: ?Error = null,
+            fn run(self: *@This()) void {
+                self.ready.store(true, .release);
+                while (!self.go.load(.acquire)) std.Thread.yield() catch {};
+                var ds2 = qs.mlx.NativeDirectSession.init();
+                defer ds2.deinit();
+                ds2.begin(null) catch |e| {
+                    self.err_got = e;
+                    return;
+                };
+                _ = ds2.commitAsync() catch {};
+            }
+        };
+        var lw: LosingWaiter = .{};
+        var th = try std.Thread.spawn(.{}, LosingWaiter.run, .{&lw});
+        while (!lw.ready.load(.acquire)) std.Thread.yield() catch {};
+
+        qs.mlx.shutdown();
+        lw.go.store(true, .release);
+        th.join();
+        if (lw.err_got) |e| {
+            try std.testing.expect(e == Error.BackendUnavailable or e == Error.NoMetalDevice);
+        }
+        ds.deinit();
+        qs.mlx.shutdown();
+        try std.testing.expect(qs.mlx.currentSession() == null);
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+    }
+
+    // 3. T3: NativeGraph open capture across shutdown -> finalizeCapture pops tls_session,
+    //    cleans up CaptureState with zero leak, and returns UnsupportedOperation cleanly.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(64 * 1024, 16 * 1024);
+        try std.testing.expect(qs.mlx.currentSession() != null);
+
+        qs.mlx.shutdown();
+
+        try std.testing.expectError(Error.UnsupportedOperation, ng.finalizeCapture(&.{}));
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+}
+
+test "residency #777 D3: wrapBorrowedTensor, fromArenaTensor, and const_arena retain owner holds and enforce immutability" {
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    var ctx = try makeHeadlessCtx777();
+    defer ctx.deinit();
+
+    // 1. wrapBorrowedTensor fails closed when t.owner == null.
+    {
+        const raw_t = try qs.Tensor.initContiguous(@ptrFromInt(0x9000), 0, null, &.{4}, .float32);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx.wrapBorrowedTensor(raw_t));
+    }
+
+    // 2. wrapBorrowedTensor retains owner hold across source Arena.deinit() and refuses custom writes.
+    {
+        var arena = try ctx.createArena(4096);
+        const t = try arena.allocTensor(&.{8}, .float32);
+        const owner = t.owner.?;
+        const base_refs = owner.refCount();
+        const arr = try qs.mlx.wrapBorrowedTensor(t);
+        try std.testing.expectEqual(base_refs + 1, owner.refCount());
+
+        // Read-only borrowed tensor must be refused for custom writes (`ImmutableBuffer`).
+        try std.testing.expectError(Error.ImmutableBuffer, qs.mlx.validateCustomWriteInputsForTest(&.{arr}, 0b0001, false));
+
+        // Dropping the source Arena while `arr` lives must keep `ArenaCore` alive until `mlx_array_free`.
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        arena.deinit();
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    }
+
+    // 3. fromArenaTensor retains owner hold across Arena.deinit() and permits custom writes (read_only = false).
+    {
+        var arena = try ctx.createArena(4096);
+        const t = try arena.allocTensor(&.{8}, .float32);
+        const owner = t.owner.?;
+        const arr = try qs.mlx.fromArenaTensor(t);
+        try std.testing.expectEqual(@as(u32, 2), owner.refCount());
+
+        // Mutable borrowed arena tensor is allowed for custom writes.
+        try qs.mlx.validateCustomWriteInputsForTest(&.{arr}, 0b0001, false);
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        arena.deinit();
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    }
+
+    // 4. Capture `const_arena` constant retains `const_arena.ownerHold()` across `abortCapture()`.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(64 * 1024, 16 * 1024);
+
+        const vals = [_]f32{ 1.5, 2.5, 3.5, 4.5 };
+        const shape = [_]c_int{4};
+        const c_arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+        try std.testing.expect(c_arr.ctx != null);
+        const ct = qs.mlx.arrayTensorForTest(c_arr).?;
+        const c_owner = ct.owner.?;
+        try std.testing.expectEqual(@as(u32, 2), c_owner.refCount());
+        // `const_arena` constants are immutable (`read_only = true`).
+        try std.testing.expectError(Error.ImmutableBuffer, qs.mlx.validateCustomWriteInputsForTest(&.{c_arr}, 0b0001, false));
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        ng.abortCapture();
+        // `cap_arena` (1 buf) released by `abortCapture`, while `const_arena` stays alive for `c_arr`!
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), c_owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(c_arr);
+        try std.testing.expectEqual(rel_before + 2, FakeBackend.g_buf_releases.load(.acquire));
+    }
+}
+
+test "residency #777 D4/T6: custom ActiveSession isolation without RuntimeOwner init and 0-byte managed_payload safety" {
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    // Ensure global RuntimeOwner is strictly uninitialized before entering the custom session.
+    try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+
+    var ctx = try makeHeadlessCtx777();
+    defer ctx.deinit();
+    var dummy_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+    var sess: qs.mlx.ActiveSession = .{
+        .ctx = &ctx,
+        .arena = null,
+        .enc = &dummy_enc,
+        .record_only = false,
+        .owner_rt_id = 0,
+    };
+    const prev = qs.mlx.beginSession(&sess);
+    defer qs.mlx.endSession(prev);
+
+    // 1. Custom ActiveSession (sess.arena == null) allocates standalone buffers across all 3 size
+    //    tiers (<= 256B, <= 4KiB, >= 64KiB) WITHOUT ever initializing RuntimeOwner!
+    {
+        const tiny_vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+        const tiny_sh = [_]c_int{4};
+        const a_tiny = qs.mlx.mlx_array_new_data(&tiny_vals, &tiny_sh, 1, .float32);
+        try std.testing.expect(a_tiny.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_tiny);
+
+        const med_vals = try std.testing.allocator.alloc(f32, 256);
+        defer std.testing.allocator.free(med_vals);
+        @memset(med_vals, 2.0);
+        const med_sh = [_]c_int{256};
+        const a_med = qs.mlx.mlx_array_new_data(med_vals.ptr, &med_sh, 1, .float32);
+        try std.testing.expect(a_med.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_med);
+
+        const big_vals = try std.testing.allocator.alloc(f32, 20000);
+        defer std.testing.allocator.free(big_vals);
+        @memset(big_vals, 3.0);
+        const big_sh = [_]c_int{20000};
+        const a_big = qs.mlx.mlx_array_new_data(big_vals.ptr, &big_sh, 1, .float32);
+        try std.testing.expect(a_big.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_big);
+
+        // Device queries and array_eval stay isolated on `sess.ctx`.
+        try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), qs.mlx.maxBufferLength());
+        try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_array_eval(a_tiny));
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+    }
+
+    // 2. 0-byte mlx_array_new_data_managed_payload: succeeds with data == null and non-null sentinel,
+    //    skips wrapHostRange (mtlBuf == null, 0 buffer releases), calls dtor(payload) once on free,
+    //    and rejects negative shape dims.
+    {
+        const Dtor = struct {
+            var calls: std.atomic.Value(u32) = .init(0);
+            fn run(p: ?*anyopaque) callconv(.c) void {
+                if (p != null) _ = calls.fetchAdd(1, .acq_rel);
+            }
+        };
+        Dtor.calls.store(0, .release);
+        var sentinel_payload: u8 = 0x5A;
+
+        // Negative dim must be refused.
+        const bad_sh = [_]c_int{ -1, 4 };
+        const bad_arr = qs.mlx.mlx_array_new_data_managed_payload(null, &bad_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(bad_arr.ctx == null);
+
+        // 0-byte with data == null.
+        const zero_sh = [_]c_int{ 0, 4 };
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const z_null = qs.mlx.mlx_array_new_data_managed_payload(null, &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_null.ctx != null);
+        try std.testing.expectEqual(@as(usize, 0), qs.mlx.mlx_array_nbytes(z_null));
+        try std.testing.expect(qs.mlx.arrayTensorForTest(z_null).?.mtlBuf() == null);
+        _ = qs.mlx.mlx_array_free(z_null);
+        try std.testing.expectEqual(@as(u32, 1), Dtor.calls.load(.acquire));
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+        // 0-byte with non-null sentinel pointer (must NOT call wrapHostRange on unmapped address!).
+        const z_sent = qs.mlx.mlx_array_new_data_managed_payload(@ptrFromInt(0x100), &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_sent.ctx != null);
+        try std.testing.expect(qs.mlx.arrayTensorForTest(z_sent).?.mtlBuf() == null);
+        _ = qs.mlx.mlx_array_free(z_sent);
+        try std.testing.expectEqual(@as(u32, 2), Dtor.calls.load(.acquire));
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+        // 0-byte qsArrayFromHostMmap with data == null also succeeds and runs dtor.
+        const z_mmap = qs.mlx.qsArrayFromHostMmap(null, &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_mmap.ctx != null);
+        _ = qs.mlx.mlx_array_free(z_mmap);
+        try std.testing.expectEqual(@as(u32, 3), Dtor.calls.load(.acquire));
+    }
+
+    // Confirm global RuntimeOwner was NEVER touched during the entire custom session!
+    try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+}
+
+/// Limit of the hang detectors below. It only turns a deadlock into a failure, so it is far above
+/// the slowest run (ThreadSanitizer on a shared CI machine) and says nothing about speed.
+const HANG_LIMIT_S = 30;
+
+fn runBounded(comptime func: anytype, args: anytype) !void {
+    const State = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        ok: bool = false,
+        args: @TypeOf(args),
+        fn entry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ok = @call(.auto, func, self.args);
+            self.done.store(true, .release);
+            return null;
+        }
+    };
+    var st: State = .{ .args = args };
+    var th: std.c.pthread_t = undefined;
+    if (pthread_create(&th, null, State.entry, &st) != 0) return error.OutOfMemory;
+    var i: usize = 0;
+    while (i < HANG_LIMIT_S * 100 and !st.done.load(.acquire)) : (i += 1) {
+        _ = usleep(10_000);
+    }
+    if (!st.done.load(.acquire)) {
+        // Unblock any thread stalled in ActiveStream.open_cv so it joins cleanly without leaking.
+        qs.mlx.shutdown();
+        _ = pthread_join(th, null);
+        return error.TestTimedOut;
+    }
+    _ = pthread_join(th, null);
+    if (!st.ok) return error.TestUnexpectedResult;
+}
+
+test "residency #1317 D1: runtime-1 array write epochs return at once in eval/host-read on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const shape = [_]c_int{4};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    // Run 3 epochs on runtime 1, mark arr written at epoch 3, and drain.
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    // Control on runtime 1: eval and host read return immediately.
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_array_eval(arr));
+    try std.testing.expect(qs.mlx.mlx_array_data_float32(arr) != null);
+
+    // Shutdown runtime 1 and install runtime 2 (starts at epoch 0).
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+
+    const Ops = struct {
+        fn evalOne(a: qs.mlx.mlx_array) bool {
+            return qs.mlx.mlx_array_eval(a) == 0;
+        }
+        fn evalVec(a: qs.mlx.mlx_array) bool {
+            const v = qs.mlx.mlx_vector_array_new_value(a);
+            defer _ = qs.mlx.mlx_vector_array_free(v);
+            return qs.mlx.mlx_eval(v) == 0;
+        }
+        fn hostRead(a: qs.mlx.mlx_array) bool {
+            const p = qs.mlx.mlx_array_data_float32(a) orelse return false;
+            return p[0] == 1.0 and p[3] == 4.0;
+        }
+        fn evalMixedVec(a1: qs.mlx.mlx_array, a2: qs.mlx.mlx_array) bool {
+            const arrs = [_]qs.mlx.mlx_array{ a1, a2 };
+            const v = qs.mlx.mlx_vector_array_new_data(&arrs, 2);
+            defer _ = qs.mlx.mlx_vector_array_free(v);
+            return qs.mlx.mlx_eval(v) == 0;
+        }
+    };
+
+    try runBounded(Ops.evalOne, .{arr});
+    try runBounded(Ops.evalVec, .{arr});
+    try runBounded(Ops.hostRead, .{arr});
+
+    // Mixed vector: runtime-1 array (epoch 3) + runtime-2 array (open epoch 1) must flush & wait for rt2 epoch 1.
+    const arr2 = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr2.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr2);
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try sa.runtimeMarkWrittenOpenStream0(rt2, arr2);
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+    try runBounded(Ops.evalMixedVec, .{ arr, arr2 });
+    try std.testing.expectEqual(@as(u64, 1), qs.mlx.streamSubmittedEpochForTest());
+
+    // Advance runtime 2 to epoch 2, then abort epoch 3 (same seq=3 as runtime 1's healthy `arr`):
+    // runtime 2's faulted epoch 3 must NOT fail eval/read of runtime 1's healthy `(rt1, 3)` array.
+    _ = try sa.runtimeOpenAndFlushStream0(rt2);
+    try sa.runtimeSyncAll(rt2);
+    {
+        var ds_abort = qs.mlx.NativeDirectSession.init();
+        defer ds_abort.deinit();
+        try ds_abort.begin(null);
+        // Scope exits without commit -> aborts runtime 2 epoch 3 (marked failed on rt2).
+    }
+    try runBounded(Ops.evalOne, .{arr});
+    try runBounded(Ops.hostRead, .{arr});
+}
+
+test "residency #1317 D2: mlx_async_eval on runtime-1 array does not spuriously flush runtime-2 open CB (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 5.0, 6.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    // Open an eager CB on runtime 2 (epoch 1) without flushing it.
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+
+    const Op = struct {
+        fn run(a: qs.mlx.mlx_array) bool {
+            const v = qs.mlx.mlx_vector_array_new_value(a);
+            defer _ = qs.mlx.mlx_vector_array_free(v);
+            return qs.mlx.mlx_async_eval(v) == 0;
+        }
+    };
+    try runBounded(Op.run, .{arr});
+    // Dead runtime-1 epoch 3 must NOT flush runtime 2's open epoch 1!
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+}
+
+test "residency #1317 D3: runtime-1 array is available after shutdown and on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 7.0, 8.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+    try std.testing.expect(qs.mlx.arrayIsAvailable(arr));
+    try std.testing.expect(qs.mlx.arrayWritesTerminalForTest(arr));
+
+    // After shutdown (no runtime): shutdown drained runtime 1, so array is already available.
+    qs.mlx.shutdown();
+    try std.testing.expect(qs.mlx.arrayIsAvailable(arr));
+
+    // On runtime 2 (at epoch 0): dead runtime-1 epoch counts as finished.
+    _ = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    try std.testing.expect(qs.mlx.arrayIsAvailable(arr));
+    try std.testing.expect(qs.mlx.arrayWritesTerminalForTest(arr));
+}
+
+test "residency #1317 D4: drained runtime-1 array does not poison record_only capture on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 9.0, 10.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    // Prepare a second array with an unflushed pending write in the LIVE runtime 2 BEFORE
+    // entering the record_only session (so allocation itself does not flip `non_recordable`).
+    const arr2 = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr2.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr2);
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try sa.runtimeMarkWrittenOpenStream0(rt2, arr2);
+
+    const ctx2 = try qs.mlx.getContext();
+    var rec_graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer rec_graph.deinit();
+    var rec_enc: qs.Encoder = .{ .vt = ctx2.dev.vt, .raw = null };
+    try rec_enc.attachRecorder(&rec_graph);
+    var sess: qs.mlx.ActiveSession = .{
+        .ctx = ctx2,
+        .enc = &rec_enc,
+        .record_only = true,
+        .owner_rt_id = sa.runtimeContextId(rt2),
+    };
+    const prev = qs.mlx.beginSession(&sess);
+    defer qs.mlx.endSession(prev);
+
+    // Host read of a drained runtime-1 array during capture on runtime 2 must stay recordable.
+    const p = qs.mlx.mlx_array_data_float32(arr);
+    try std.testing.expect(p != null);
+    try std.testing.expect(!sess.non_recordable);
+
+    // Conservative direction (#1332 review): a pending write in the LIVE runtime 2 MUST mark
+    // the record_only capture non_recordable so capture never bakes an unwritten GPU buffer.
+    const p2 = qs.mlx.mlx_array_data_float32(arr2);
+    try std.testing.expect(p2 != null);
+    try std.testing.expect(sess.non_recordable);
+}
+
+test "residency #1317 D5: in-place write on runtime 2 epoch 1 overrides runtime 1 epoch 5 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 11.0, 12.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..5) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    // Runtime 2 opens epoch 1 and writes to the surviving runtime-1 array.
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try sa.runtimeMarkWrittenOpenStream0(rt2, arr);
+    try std.testing.expectEqual(@as(u64, 0), qs.mlx.streamSubmittedEpochForTest());
+
+    const Op = struct {
+        fn evalOne(a: qs.mlx.mlx_array) bool {
+            return qs.mlx.mlx_array_eval(a) == 0;
+        }
+    };
+    // Must flush & wait for runtime 2's epoch 1 (NOT hang waiting for epoch 5, and NOT skip epoch 1!).
+    try runBounded(Op.evalOne, .{arr});
+    try std.testing.expectEqual(@as(u64, 1), qs.mlx.streamSubmittedEpochForTest());
+}
+
+test "residency #1317 D6: noteBindLocked counts runtime-1 array at matching epoch number on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    sa.runtimeSetMlxFlushRuleForTest(rt1);
+    const vals: [16]f32 = @splat(1.0);
+    const shape = [_]c_int{16};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    // Runtime 1 epoch 1 binds arr -> stamps use_epochs[0] = (rt1, 1).
+    _ = try sa.runtimeOpenStream0Unflushed(rt1);
+    const elems1 = try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt1, arr);
+    try std.testing.expectEqual(@as(u64, 16), elems1);
+    try sa.runtimeFlushStream0(rt1);
+    try sa.runtimeSyncAll(rt1);
+
+    qs.mlx.shutdown();
+    const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    sa.runtimeSetMlxFlushRuleForTest(rt2);
+    // Runtime 2 epoch 1 binds the same arr -> must NOT collide with runtime 1's epoch 1!
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    const elems2 = try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt2, arr);
+    try std.testing.expectEqual(@as(u64, 16), elems2);
+    // Binding a second time in the SAME runtime 2 epoch 1 deduplicates (stays 16).
+    const elems2_dup = try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt2, arr);
+    try std.testing.expectEqual(@as(u64, 16), elems2_dup);
+}
+
+test "residency #1317 D7: waitForEpoch on saved runtime-1 tokens returns at once on runtime 2 (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const sa = qs.mlx.slice_a_test;
+    const rt1 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 13.0, 14.0 };
+    const shape = [_]c_int{2};
+    const arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr);
+
+    for (0..3) |_| {
+        _ = try sa.runtimeOpenStream0Unflushed(rt1);
+        try sa.runtimeMarkWrittenOpenStream0(rt1, arr);
+        try sa.runtimeFlushStream0(rt1);
+    }
+    try sa.runtimeSyncAll(rt1);
+    const ep_arr = qs.mlx.arrayWriteEpoch(arr);
+
+    // Also capture an epoch token from NativeDirectSession.commitAsync (epoch 4).
+    var ds = qs.mlx.NativeDirectSession.init();
+    defer ds.deinit();
+    try ds.begin(null);
+    const ep_ds = try ds.commitAsync();
+    try sa.runtimeSyncAll(rt1);
+
+    // Control on runtime 1: both return immediately.
+    try qs.mlx.waitForEpoch(ep_arr);
+    try qs.mlx.waitForEpoch(ep_ds);
+
+    qs.mlx.shutdown();
+    _ = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+
+    const Op = struct {
+        fn waitOne(ep: @TypeOf(ep_arr)) bool {
+            qs.mlx.waitForEpoch(ep) catch return false;
+            return true;
+        }
+    };
+    try runBounded(Op.waitOne, .{ep_arr});
+    try runBounded(Op.waitOne, .{ep_ds});
+}
+
+fn runTimedCond(comptime func: anytype, args: anytype) !void {
+    const State = struct {
+        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+        cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+        done: bool = false,
+        ok: bool = false,
+        args: @TypeOf(args),
+        fn entry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const res = @call(.auto, func, self.args);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.ok = res;
+            self.done = true;
+            _ = std.c.pthread_cond_signal(&self.cv);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return null;
+        }
+    };
+    var st: State = .{ .args = args };
+    var th: std.c.pthread_t = undefined;
+    if (pthread_create(&th, null, State.entry, &st) != 0) return error.OutOfMemory;
+
+    var deadline: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &deadline) != 0) return error.TestUnexpectedResult;
+    deadline.sec += HANG_LIMIT_S;
+
+    _ = std.c.pthread_mutex_lock(&st.mu);
+    while (!st.done) {
+        const rc = std.c.pthread_cond_timedwait(&st.cv, &st.mu, &deadline);
+        if (rc == .TIMEDOUT) break;
+    }
+    const finished = st.done;
+    const ok = st.ok;
+    _ = std.c.pthread_mutex_unlock(&st.mu);
+
+    if (!finished) {
+        qs.mlx.shutdown();
+        _ = pthread_join(th, null);
+        return error.TestTimedOut;
+    }
+    _ = pthread_join(th, null);
+    if (!ok) return error.TestUnexpectedResult;
+}
+
+test "runtime lifetime #777: NativeGraph.bindDynamic fails closed after shutdown and runtime swap (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const Op = struct {
+        fn run() bool {
+            const sa = qs.mlx.slice_a_test;
+            const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+            const shape = [_]c_int{4};
+
+            // (a) Open capture across shutdown() -> bindDynamic fails closed with UnsupportedOperation.
+            {
+                _ = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+                const tmpl = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+                if (tmpl.ctx == null) return false;
+                defer _ = qs.mlx.mlx_array_free(tmpl);
+
+                var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+                defer ng.deinit();
+                ng.beginCapture(64 * 1024, 16 * 1024) catch return false;
+
+                qs.mlx.shutdown();
+
+                const r = ng.bindDynamic(tmpl);
+                if (r) |proxy| {
+                    _ = qs.mlx.mlx_array_free(proxy);
+                    return false;
+                } else |err| {
+                    if (err != Error.UnsupportedOperation) return false;
+                }
+                if (ng.in_count != 0) return false;
+                ng.abortCapture();
+                if (qs.mlx.currentSession() != null) return false;
+            }
+
+            // (b) Open capture across shutdown() + new Runtime install (initBackend swap) ->
+            //     bindDynamic fails closed on rt_id mismatch with UnsupportedOperation.
+            {
+                const rt1 = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+                const rt1_id = rt1.ctx.id;
+
+                var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+                defer ng.deinit();
+                ng.beginCapture(64 * 1024, 16 * 1024) catch return false;
+
+                qs.mlx.shutdown();
+                const rt2 = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+                if (rt2.ctx.id == rt1_id) return false;
+
+                var a2 = rt2.ctx.createArena(4096) catch return false;
+                defer a2.deinit();
+                const t2 = a2.allocTensor(&.{4}, .float32) catch return false;
+                const tmpl2 = qs.mlx.wrapBorrowedTensor(t2) catch return false;
+                defer _ = qs.mlx.mlx_array_free(tmpl2);
+
+                const r = ng.bindDynamic(tmpl2);
+                if (r) |proxy| {
+                    _ = qs.mlx.mlx_array_free(proxy);
+                    return false;
+                } else |err| {
+                    if (err != Error.UnsupportedOperation) return false;
+                }
+                if (ng.in_count != 0) return false;
+                ng.abortCapture();
+                if (qs.mlx.currentSession() != null) return false;
+                qs.mlx.shutdown();
+            }
+            return true;
+        }
+    };
+    try runTimedCond(Op.run, .{});
+}
+
+test "runtime lifetime #777: RuntimeOwner.shutdown from managed_payload dtor returns cleanly without Debug assert (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const Op = struct {
+        fn run() bool {
+            const sa = qs.mlx.slice_a_test;
+            _ = sa.installGlobalHeadlessRuntimeForTest(makeHeadlessCtx777() catch return false) catch return false;
+
+            // (a) managed_payload dtor invokes qs.mlx.shutdown() inside invokeManagedDtor (tls_no_runtime_block > 0):
+            //     must return cleanly with zero Debug assert and zero deadlock, leaving Runtime alive for outer teardown.
+            var backing: [16]f32 = @splat(2.0);
+            const DtorState = struct {
+                called: std.atomic.Value(u32) = .init(0),
+                fn runDtor(raw: ?*anyopaque) callconv(.c) void {
+                    const st: *@This() = @ptrCast(@alignCast(raw.?));
+                    qs.mlx.shutdown();
+                    _ = qs.mlx.mlx_clear_cache();
+                    _ = st.called.fetchAdd(1, .acq_rel);
+                }
+            };
+            var ds: DtorState = .{};
+            const shape = [_]c_int{16};
+            const arr = qs.mlx.qsArrayFromHostMmap(&backing, &shape, 1, .float32, @ptrCast(&ds), DtorState.runDtor);
+            if (arr.ctx == null) return false;
+
+            _ = qs.mlx.mlx_array_free(arr);
+            if (ds.called.load(.acquire) != 1) return false;
+            // Re-entrant shutdown from dtor was a clean no-op, so Runtime is still live until outer shutdown.
+            if (qs.mlx.acquireRuntimeLeaseNoWaitForTest()) |l| {
+                l.release();
+            } else return false;
+
+            // (b) Same-thread qs.mlx.shutdown() while holding an active RuntimeLease (tls_rt_lease_depth > 0):
+            //     must also return cleanly without Debug assert or deadlock.
+            {
+                const lease = qs.mlx.acquireRuntimeLeaseNoWaitForTest() orelse return false;
+                defer lease.release();
+                qs.mlx.shutdown();
+            }
+            // Still live until outer shutdown outside any lease/no-block section.
+            if (qs.mlx.acquireRuntimeLeaseNoWaitForTest()) |l| {
+                l.release();
+            } else return false;
+
+            qs.mlx.shutdown();
+            return qs.mlx.acquireRuntimeLeaseNoWaitForTest() == null;
+        }
+    };
+    try runTimedCond(Op.run, .{});
 }

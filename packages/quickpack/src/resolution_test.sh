@@ -6,7 +6,7 @@ repo_root=$(cd "$(dirname "$0")/../../.." && pwd)
 source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 unset QPK_RECIPES
 reject() {
     if "$@" >log 2>&1; then
@@ -133,6 +133,12 @@ YAML
     mv project quickpack.yaml
     cmp original quickpack.lock
     mv .quickpack/libs/fixture missing
+    # #1398: with the per-user shared store populated, --offline restores from it.
+    "$qpk" install --offline --frozen
+    test -d .quickpack/libs/fixture
+    rm -rf .quickpack/libs/fixture
+    # Once the shared store is cleared (or bypassed via --local), --offline fails with StoreMiss.
+    "$qpk" store gc --all
     reject "$qpk" install --offline --frozen
     test ! -e .quickpack/libs/fixture
     reject "$qpk" install --offline
@@ -377,7 +383,7 @@ sec_key = sec_m.group(1).strip().strip('"').encode()
 def fingerprint(project, packages):
     h = hashlib.sha256()
     recipes = hashlib.sha256(b"").digest()
-    for field in (b"qpk-resolution-v4", project, sec_key, b"no-build", recipes, packages):
+    for field in (b"qpk-resolution-v5", project, sec_key, b"no-build", recipes, packages):
         h.update(struct.pack("<Q", len(field)))
         h.update(field)
     return h.hexdigest()
@@ -441,7 +447,7 @@ cmp legacy.lock quickpack.lock
 mkdir "$work/verify_gates"
 cd "$work/verify_gates"
 reject "$qpk" verify
-printf 'version: 4\nsections: {}\n' > quickpack.lock
+printf 'version: 5\nsections: {}\n' > quickpack.lock
 reject "$qpk" verify
 if grep -Fq "all 0 package(s) verified" log; then
     echo "empty lockfile reported 0 packages verified" >&2
@@ -653,7 +659,8 @@ text = pathlib.Path("good.lock").read_text("ascii")
 m = re.search(r"^    packages:\n((?:      .*\n)+)", text, flags=re.M)
 assert m, text
 pkgs = "\n".join(line[4:] for line in m.group(1).splitlines()) + "\n"
-pkgs = re.sub(r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\n", "", pkgs, flags=re.M)
+pkgs = re.sub(r"^    (?:base_identity_sha256|source_sha256): .*\n", "", pkgs, flags=re.M)
+pkgs = re.sub(r"^    prepared_sha256: ", "    sha256: ", pkgs, flags=re.M)
 pkgs = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - lrmatrix\n", pkgs, flags=re.M)
 pathlib.Path("v1_v2entries.lock").write_text("version: 1\npackages:\n" + pkgs, "ascii")
 PY
@@ -871,10 +878,10 @@ grep -Fq ".quickpack/libs/fixture" log
 # Migration pin: `qpk update` and `qpk lock` still read and migrate a v1 lock.
 cp v1_v2entries.lock quickpack.lock
 "$qpk" update --endpoint cpu --device apple-m4 >log 2>&1
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 cp v1_v2entries.lock quickpack.lock
 "$qpk" lock --endpoint cpu --device apple-m4 >log 2>&1
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 
 # R18: interrupted publish + quickpack.lock replaced by a directory -> every command prints
 # the SAME recovery error and leaves quickpack.lock/ and .qpk-history/pending untouched.

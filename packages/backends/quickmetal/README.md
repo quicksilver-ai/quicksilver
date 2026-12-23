@@ -3,7 +3,7 @@
 QuickMetal is the Apple Metal backend of Quicksilver. The same Metal code ships in two forms:
 
 - `libquicksilver` contains it as the built-in Metal backend.
-- `libquickmetal.dylib` contains it as a backend plugin. `src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the built-in Metal vtable into the host-owned `QsBackendVTable` buffer.
+- `libquickmetal.dylib` contains it as a backend plugin. `packages/backends/quickmetal/src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the built-in Metal vtable into the host-owned `QsBackendVTable` buffer.
 
 When the runtime finds `libquickmetal.dylib` in a directory that it scans, it uses the plugin instead of the built-in backend. [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#backend-plugins) describes the C ABI, how the runtime finds and checks plugins, and when the runtime uses a plugin instead of the built-in backend.
 
@@ -27,17 +27,17 @@ QUICKSILVER_BACKEND_PATH="$PWD/zig-out/lib" <your program>
 
 ## Install with qpk
 
-`qpk add backend:metal` adds this package from `quicksilver-ai/quicksilver`. Use Apple Silicon, Zig 0.17.1, and the pinned Metal toolchain. Start in an empty directory with `qpk` on `PATH`. Builds are denied by default, so approve the build before you install:
+`qpk add backend:metal` adds this package from `quicksilver-ai/quicksilver` without running its build. Use Apple Silicon, Zig 0.17.1, and the pinned Metal toolchain. Start in an empty directory with `qpk` on `PATH`. On an interactive terminal, `qpk install` prompts once `[y/N]` per version, saves a user-global permit, and runs the build directly (pass `--no-build` to skip builds; in headless CI, pre-approve with `qpk approve quickmetal --endpoint metal`):
 
 ```sh
 qpk init consumer
 qpk add backend:metal
 qpk resolve quickmetal --endpoint metal
-# Review the selected source and build command before granting permission.
-qpk approve quickmetal --endpoint metal
-qpk install --endpoint metal --allow-builds
+# Interactive terminal: prompts once [y/N], saves a user-global permit, and builds.
+# Headless CI (non-TTY): run `qpk approve quickmetal --endpoint metal` first.
+qpk install --endpoint metal
 qpk verify
-qpk install --endpoint metal --allow-builds --offline
+qpk install --endpoint metal --offline
 ```
 
 ### Which revision qpk installs

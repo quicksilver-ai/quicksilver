@@ -6,9 +6,9 @@
 //!   - Case 3 (`splitk`): `gemm_splitk_nax` (`64x64x256_2x2`) + `gemm_splitk_accum` (`f32 -> bf16`)
 //!   - Case 4 (`fused`):  `gemm_fused_nax` (M5 Ultra `128x64x512` / `64x128x512`; Max/Pro `64x128x256`)
 //!
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`, and
-//! require `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
+//! Pipeline math mode is owned by `math_mode.resolvePrimaryMode` (`.native` uses the units'
+//! declared `.precise` primary mode under both `.fast_lossless` and `.mlx`, `#520` MM-2b;
+//! `.mlx_abi` compiles `.mlx_stock`), and kernels require `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -19,6 +19,8 @@ const encoder = @import("encoder.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
+const MathOrder = types.MathOrder;
+const MathCaller = types.MathCaller;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -344,18 +346,33 @@ pub fn splitKScratchElemsFor(M: u32, N: u32, K: u32, transpose_b: bool) usize {
     return splitKScratchElems(M, N, K);
 }
 
-fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+const PRIMARY_MODE = blk: {
+    const m = metal_units.primaryMode(.qs_mlx_nax_gemm_thin);
+    std.debug.assert(m == metal_units.primaryMode(.qs_mlx_nax_gemm_splitk));
+    std.debug.assert(m == metal_units.primaryMode(.qs_mlx_nax_gemm_fused));
+    std.debug.assert(m == metal_units.primaryMode(.qs_mlx_nax_splitk_accum));
+    break :blk m;
+};
+
+/// Site 4 (#520 MM-2b): compiles all 4 `qs_mlx_nax_gemm_*` / `splitk_accum` units in their
+/// declared `primaryMode` (`.precise`, M5 Max ABBA: thin 1.010x, splitk 1.009x, fused 0.988x,
+/// 0 diffs) for native callers and `.mlx_stock` for `mlx_abi`.
+pub fn bundle(src: []const u8, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    _ = order;
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = src,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = types.resolvePrimaryMode(caller, PRIMARY_MODE),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getThinPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, bundle(src, fn_name_z, order, caller));
+}
+
+pub fn getThinPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getThinPsoForTest is test-only");
-    return getPsoFrom(dev, cache, THIN_SOURCE, fn_name_z);
+    return getPsoFrom(dev, cache, THIN_SOURCE, fn_name_z, order, .native);
 }
 
 /// Port of MLX `get_block_dims_common(dim0, dim1, 1, 10)` clamped to `max_threads`.
@@ -612,6 +629,8 @@ fn dispatchBf16GemmMlxNaxThin(
     y: Tensor,
     transpose_b: bool,
     v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -631,7 +650,7 @@ fn dispatchBf16GemmMlxNaxThin(
     else
         (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_bf16");
 
-    const pso = try getPsoFrom(dev, cache, THIN_SOURCE, fn_name);
+    const pso = try getPsoFrom(dev, cache, THIN_SOURCE, fn_name, order, caller);
     const tm = ceilDiv(M, 32);
     const tn = ceilDiv(N, 32 * sn);
     const k_iters = ceilDiv(ceilDiv(K, 64), ks);
@@ -669,6 +688,8 @@ fn dispatchBf16GemmMlxNaxSplitK(
     scratch: Tensor,
     transpose_b: bool,
     v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -717,7 +738,7 @@ fn dispatchBf16GemmMlxNaxSplitK(
     };
 
     const split_spec = selectSplitkSpec(tile_info.cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
-    const split_pso = try getPsoFrom(dev, cache, split_spec.source, split_spec.fn_name_z);
+    const split_pso = try getPsoFrom(dev, cache, split_spec.source, split_spec.fn_name_z, order, caller);
     const t = v.ticket();
 
     try enc.bindPipeline(t, split_pso);
@@ -732,7 +753,7 @@ fn dispatchBf16GemmMlxNaxSplitK(
     // (pass 1 writes `scratch`, pass 2 reads `scratch`) without injecting a global fence.
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
-    const accum_pso = try getPsoFrom(dev, cache, SPLITK_ACCUM_SOURCE, "qs_mlx_gemm_splitk_accum_bf16_f32");
+    const accum_pso = try getPsoFrom(dev, cache, SPLITK_ACCUM_SOURCE, "qs_mlx_gemm_splitk_accum_bf16_f32", order, caller);
     const accum_params: QsMlxSplitKAccumParams = .{
         .k_partitions = @intCast(partitions),
         .partition_stride = @intCast(expected_y),
@@ -757,6 +778,8 @@ fn dispatchBf16GemmMlxNaxFused(
     y: Tensor,
     transpose_b: bool,
     v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.M == 0 or v.dims.N == 0) return;
     try dispatchFusedCore(
@@ -780,6 +803,8 @@ fn dispatchBf16GemmMlxNaxFused(
         0,
         transpose_b,
         v,
+        order,
+        caller,
     );
 }
 
@@ -798,6 +823,22 @@ pub fn bf16GemmMlxNax(
     y: Tensor,
     scratch_opt: ?Tensor,
     transpose_b: bool,
+    order: MathOrder,
+) Error!void {
+    return bf16GemmMlxNaxWithCaller(dev, cache, enc, x, w, y, scratch_opt, transpose_b, order, .native);
+}
+
+pub fn bf16GemmMlxNaxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w: Tensor,
+    y: Tensor,
+    scratch_opt: ?Tensor,
+    transpose_b: bool,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const r = try bf16GemmMlxNaxRoute(dev, x, w, transpose_b);
     const facts: op_contract.Facts(Bf16GemmMlxNaxArg) = .init(.{
@@ -813,9 +854,9 @@ pub fn bf16GemmMlxNax(
     };
     const v = try op_contract.validate(&bf16_gemm_mlx_nax_contract, r, &facts, scalars);
     switch (v.route) {
-        .thin => try dispatchBf16GemmMlxNaxThin(dev, cache, enc, x, w, y, transpose_b, v),
-        .splitk => try dispatchBf16GemmMlxNaxSplitK(dev, cache, enc, x, w, y, scratch_opt.?, transpose_b, v),
-        .fused => try dispatchBf16GemmMlxNaxFused(dev, cache, enc, x, w, y, transpose_b, v),
+        .thin => try dispatchBf16GemmMlxNaxThin(dev, cache, enc, x, w, y, transpose_b, v, order, caller),
+        .splitk => try dispatchBf16GemmMlxNaxSplitK(dev, cache, enc, x, w, y, scratch_opt.?, transpose_b, v, order, caller),
+        .fused => try dispatchBf16GemmMlxNaxFused(dev, cache, enc, x, w, y, transpose_b, v, order, caller),
     }
 }
 
@@ -840,6 +881,8 @@ fn dispatchFusedCore(
     d_batch_stride: i64,
     transpose_b: bool,
     v: op_contract.Validated(Route, Dims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const dev_class = detectDeviceClass(dev);
     const tile_info = selectFusedTile(dev_class, M, N, K);
@@ -880,7 +923,7 @@ fn dispatchFusedCore(
     };
 
     const spec = selectFusedSpec(cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
-    const pso = try getPsoFrom(dev, cache, spec.source, spec.fn_name_z);
+    const pso = try getPsoFrom(dev, cache, spec.source, spec.fn_name_z, order, caller);
     const t = v.ticket();
     try enc.bindPipeline(t, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -1036,6 +1079,8 @@ fn dispatchMatmulFusedBatched(
     d_batch_stride: i64,
     transpose_b: bool,
     v: op_contract.Validated(MatmulFusedBatchedRoute, MatmulFusedBatchedDims),
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     if (v.dims.batch == 0 or v.dims.M == 0 or v.dims.N == 0) return;
     try dispatchFusedCore(
@@ -1059,6 +1104,8 @@ fn dispatchMatmulFusedBatched(
         d_batch_stride,
         transpose_b,
         v,
+        order,
+        caller,
     );
 }
 
@@ -1083,6 +1130,31 @@ pub fn matmulFusedBatched(
     b_batch_stride: i64,
     d_batch_stride: i64,
     transpose_b: bool,
+    order: MathOrder,
+) Error!void {
+    return matmulFusedBatchedWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, lda, ldb, ldd, a_batch_stride, b_batch_stride, d_batch_stride, transpose_b, order, .native);
+}
+
+fn matmulFusedBatchedWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    a_batch_stride: i64,
+    b_batch_stride: i64,
+    d_batch_stride: i64,
+    transpose_b: bool,
+    order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const r = try matmulFusedBatchedRoute(dev);
     const facts: op_contract.Facts(MatmulFusedBatchedArg) = .init(.{
@@ -1117,9 +1189,21 @@ pub fn matmulFusedBatched(
             d_batch_stride,
             transpose_b,
             v,
+            order,
+            caller,
         ),
     }
 }
+
+/// `mlx_*` C-ABI entrypoints selecting `.mlx_stock` via `MathCaller.mlx_abi` (`#562` D1 / `#919`).
+pub const mlx_abi = struct {
+    pub fn bf16GemmMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, w: Tensor, y: Tensor, scratch_opt: ?Tensor, transpose_b: bool, order: MathOrder) Error!void {
+        return bf16GemmMlxNaxWithCaller(dev, cache, enc, x, w, y, scratch_opt, transpose_b, order, .mlx_abi);
+    }
+    pub fn matmulFusedBatched(dev: Device, cache: *PipelineCache, enc: *Encoder, a: Tensor, b: Tensor, out: Tensor, batch: u32, M: u32, N: u32, K: u32, lda: i32, ldb: i32, ldd: i32, a_batch_stride: i64, b_batch_stride: i64, d_batch_stride: i64, transpose_b: bool, order: MathOrder) Error!void {
+        return matmulFusedBatchedWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, lda, ldb, ldd, a_batch_stride, b_batch_stride, d_batch_stride, transpose_b, order, .mlx_abi);
+    }
+};
 
 test "selectKind matches MLX matmul.cpp NAX dispatch thresholds" {
     // GDN in_proj_a/b: [M, 2048] @ [2048, 32] -> thin (both NN and NT)

@@ -198,7 +198,20 @@ test "objc-observe-grep-check: all repo .m files outside qd_observe.m are clean"
 // ── fc-specialize single-owner scan over all .m / .mm / .swift files ──────────
 
 const FC_SPECIALIZE_OWNER = "src/c/qs_metal.m";
-const FC_SPECIALIZE_PROBE_EXCEPTION = "scripts/qpk-metal-probe.m";
+/// Developer tools outside the library, by exact path.
+const FC_SPECIALIZE_EXCEPTIONS = [_][]const u8{
+    "scripts/qpk-metal-probe.m",
+    // Records the kernels that MLX or Quicksilver bind: it names these methods only to hook them, and
+    // forwards every call.
+    "scripts/abi/kernel-trace.m",
+};
+
+fn isFcSpecializeException(rel: []const u8) bool {
+    for (FC_SPECIALIZE_EXCEPTIONS) |path| {
+        if (std.mem.eql(u8, rel, path)) return true;
+    }
+    return false;
+}
 const FC_SPECIALIZE_POISON_PRAGMA =
     "#pragma GCC poison newFunctionWithName newFunctionWithDescriptor newComputePipelineStateWithDescriptor newComputePipelineStateWithFunction";
 
@@ -278,7 +291,7 @@ fn walkRepoForFcSpecialize(
                 }
                 continue;
             }
-            if (std.mem.eql(u8, rel, FC_SPECIALIZE_PROBE_EXCEPTION)) {
+            if (isFcSpecializeException(rel)) {
                 continue;
             }
             if (scanFcSpecializeSource(bytes)) |v| {
@@ -303,7 +316,19 @@ test "fc-specialize scan: refuses Metal function lookup and pipeline creation fi
     try std.testing.expect(scanFcSpecializeSource("id<MTLDevice> dev = MTLCreateSystemDefaultDevice();") == null);
 }
 
-test "fc-specialize scan: no .m, .mm, or .swift file outside qs_metal.m and qpk-metal-probe.m creates functions or pipelines" {
+test "fc-specialize scan: exceptions are exact paths, not directories or patterns" {
+    try std.testing.expect(isFcSpecializeException("scripts/abi/kernel-trace.m"));
+    for ([_][]const u8{
+        "scripts/abi/other.m",
+        "scripts/abi/kernel-trace.mm",
+        "scripts/abi/sub/kernel-trace.m",
+        "scripts/abi/",
+        "src/scripts/abi/kernel-trace.m",
+        "kernel-trace.m",
+    }) |rel| try std.testing.expect(!isFcSpecializeException(rel));
+}
+
+test "fc-specialize scan: no .m, .mm, or .swift file outside qs_metal.m and the listed tools creates functions or pipelines" {
     const a = std.testing.allocator;
     var root_dir = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .project, .max_bytes = 0 });
     defer root_dir.close();

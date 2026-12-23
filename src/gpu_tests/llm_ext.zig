@@ -57,9 +57,9 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const arg_ids = try case.output("arg_ids", .int32, &.{d_arg.B}, .{ .layout = LS.fromContract(ext.llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
     const arg_vals = try case.output("arg_vals", .float32, &.{d_arg.B}, .{ .layout = LS.fromContract(ext.llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
 
-    // 5. Paged KV cache buffers + ropePagedKvAppendForTest + pagedGqaAttentionForTest:
-    //    B=2, SQ=3, HQ=8, HKV=4, D=64, page_size=5, num_pages=7, max_pages=6, non-identity slots & block table.
-    const kv_d = try case.dims(.{ .B = 2, .SQ = 3, .HQ = 8, .HKV = 4, .D = 64, .PS = 5, .NP = 7, .MP = 6 });
+    // 5. Ledger-backed KvPool + Step.ropePagedAppend + Step.pagedAttention via DoubleBufferedScheduler:
+    //    B=2, SQ=3, HQ=8, HKV=4, D=64, page_size=5, num_pages=7.
+    const kv_d = try case.dims(.{ .B = 2, .SQ = 3, .HQ = 8, .HKV = 4, .D = 64, .PS = 5, .NP = 7 });
     const kv_B: usize = @intCast(kv_d.B);
     const kv_SQ: usize = @intCast(kv_d.SQ);
     const kv_HQ: usize = @intCast(kv_d.HQ);
@@ -67,62 +67,44 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const kv_D: usize = @intCast(kv_d.D);
     const kv_PS: usize = @intCast(kv_d.PS);
     const kv_NP: usize = @intCast(kv_d.NP);
-    const kv_MP: usize = @intCast(kv_d.MP);
     const kv_M: usize = kv_B * kv_SQ;
     const total_slots: usize = kv_NP * kv_PS;
-    const kv_cache_bytes: usize = total_slots * kv_HKV * kv_D * @sizeOf(u16);
 
-    var k_pool_buf = try ctx.allocBufferWithPolicy(kv_cache_bytes, .never, null);
-    defer k_pool_buf.deinit();
-    var v_pool_buf = try ctx.allocBufferWithPolicy(kv_cache_bytes, .never, null);
-    defer v_pool_buf.deinit();
+    var kv_ledger = try qs.kv.Ledger.init(std.testing.allocator, .{
+        .max_slots = 4,
+        .num_pages = @intCast(kv_NP),
+        .page_size = @intCast(kv_PS),
+        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(kv_HKV), .head_dim = @intCast(kv_D) }, @intCast(kv_PS)),
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer kv_ledger.deinit();
+    var kv_pool = try qs.kv.KvPool.init(std.testing.allocator, &ctx, &kv_ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = @intCast(kv_HKV),
+        .head_dim = @intCast(kv_D),
+    });
+    defer kv_pool.deinit();
 
-    // Pre-fill KV cache buffers with deterministic non-zero sentinel values so unread pages are distinct.
-    const k_flat_t = try k_pool_buf.asTensor(&.{ @intCast(total_slots), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
-    const v_flat_t = try v_pool_buf.asTensor(&.{ @intCast(total_slots), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
-    const k_paged_t = try k_pool_buf.asTensor(&.{ @intCast(kv_NP), @intCast(kv_PS), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
-    const v_paged_t = try v_pool_buf.asTensor(&.{ @intCast(kv_NP), @intCast(kv_PS), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
-    var pool_rng = test_operands.Rng.init(0x5d9a_2105);
-    for (k_flat_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(pool_rng.nextSeededF32());
-    for (v_flat_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(pool_rng.nextSeededF32());
-    const k_pool_ref = try std.testing.allocator.dupe(u16, k_flat_t.hostSlice(u16).?);
-    defer std.testing.allocator.free(k_pool_ref);
-    const v_pool_ref = try std.testing.allocator.dupe(u16, v_flat_t.hostSlice(u16).?);
-    defer std.testing.allocator.free(v_pool_ref);
+    // Open a dummy sequence holding page 0 so batch 0/1 receive non-zero physical pages.
+    const dummy_seq = try kv_pool.open();
+    {
+        var prep = try qs.llm.Step.begin(&ctx, ticket.arena);
+        defer prep.deinit();
+        const dt = [_]i32{ 901, 902, 903 };
+        _ = try prep.bindKv(&kv_pool, &.{.{ .seq = dummy_seq, .append = 3, .tokens = &dt }}, .{});
+        try prep.submit();
+        _ = try prep.wait();
+    }
+    const seq0 = try kv_pool.open();
+    const seq1 = try kv_pool.open();
 
-    const qkv = try case.input("kv_qkv", .bfloat16, &.{ @intCast(kv_M), @intCast((kv_HQ + 2 * kv_HKV) * kv_D) }, .{ .layout = LS.fromContract(ext.llm.rope_paged_kv_contract, .qkv, .metal) });
+    const qkv = try case.input("kv_qkv", .bfloat16, &.{ @intCast(kv_M), @intCast((kv_HQ + 2 * kv_HKV) * kv_D) }, .{ .layout = .packed_no_contract });
     const pos = try case.indices("kv_pos", &.{@intCast(kv_M)}, .{
         .lo = 1,
         .hi = 31,
-        .layout = LS.fromContract(ext.llm.rope_paged_kv_contract, .positions, .metal),
+        .layout = .packed_no_contract,
     });
-    // Non-identity block table: batch 0 uses physical page 4; batch 1 uses physical page 2.
-    const bt_vals = [_]i32{ 4, 1, 5, -1, -1, -1, 2, 6, 0, -1, -1, -1 };
-    const slot_vals = [_]i32{
-        @intCast(4 * kv_PS + 0), @intCast(4 * kv_PS + 1), @intCast(4 * kv_PS + 2),
-        @intCast(2 * kv_PS + 0), @intCast(2 * kv_PS + 1), @intCast(2 * kv_PS + 2),
-    };
-    const slots = try case.indices("kv_slots", &.{@intCast(kv_M)}, .{
-        .lo = 0,
-        .hi = @intCast(total_slots),
-        .layout = LS.fromContract(ext.llm.rope_paged_kv_contract, .slot_mapping, .metal),
-        .map = .{ .literal = &slot_vals },
-    });
-    const bt = try case.indices("kv_bt", &.{ kv_d.B, kv_d.MP }, .{
-        .lo = 0,
-        .hi = @intCast(kv_NP),
-        .layout = LS.fromContract(ext.llm.paged_gqa_attn_contract, .block_tables, .metal),
-        .map = .{ .literal = &bt_vals },
-    });
-    const sl_vals = [_]i32{ @intCast(kv_SQ), @intCast(kv_SQ) };
-    const seq_lens = try case.indices("kv_sl", &.{kv_d.B}, .{
-        .lo = 1,
-        .hi = @intCast(kv_PS),
-        .layout = LS.fromContract(ext.llm.paged_gqa_attn_contract, .seq_lens, .metal),
-        .map = .{ .literal = &sl_vals },
-    });
-    const q_rot = try case.output("kv_qrot", .bfloat16, &.{ kv_d.B, kv_d.SQ, kv_d.HQ, kv_d.D }, .{ .layout = LS.fromContract(ext.llm.rope_paged_kv_contract, .q_out, .metal) });
-    const attn_out = try case.output("kv_attn", .bfloat16, &.{ kv_d.B, kv_d.SQ, kv_d.HQ, kv_d.D }, .{ .layout = LS.fromContract(ext.llm.paged_gqa_attn_contract, .out, .metal) });
 
     // 6. gdnStep (B=2, H=3, DK=32, DV=36): seeded non-uniform q, k, v, decay, beta, and initial state.
     const d_gdn = try case.dims(.{ .B = 2, .H = 3, .DK = 32, .DV = 36 });
@@ -149,44 +131,49 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     defer std.testing.allocator.free(gstate_ref);
     const gout = try case.output("gdn_out", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DV }, .{ .layout = LS.fromContract(ext.llm.gdn_step_contract, .out, .metal) });
 
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    try ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, res.tensor, nw.tensor, x_out.tensor, normed.tensor, 1e-6);
-    try ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
-    try ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, moe_logits.tensor, null, moe_ids.tensor, moe_w.tensor, .{ .top_k = @intCast(d_moe.K) });
-    try ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, lm_logits.tensor, arg_ids.tensor, arg_vals.tensor);
-    try ext.llm.ropePagedKvAppendForTest(
-        ctx.dev,
-        &ctx.pipelines,
-        &enc,
-        qkv.tensor,
-        null,
-        null,
-        pos.tensor,
-        slots.tensor,
-        q_rot.tensor,
-        k_flat_t,
-        v_flat_t,
-        .{ .hq = @intCast(kv_HQ), .hkv = @intCast(kv_HKV), .head_dim = @intCast(kv_D), .rope_dims = @intCast(kv_D) },
-    );
-    enc.memoryBarrierBuffers();
-    try ext.llm.pagedGqaAttentionForTest(
-        ctx.dev,
-        &ctx.pipelines,
-        &enc,
-        q_rot.tensor,
-        k_paged_t,
-        v_paged_t,
-        bt.tensor,
-        seq_lens.tensor,
-        attn_out.tensor,
-        .{ .page_size = @intCast(kv_PS), .scale = 1.0 / 8.0, .is_causal = true },
-    );
-    try ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, gq.tensor, gk.tensor, gv.tensor, gdec.tensor, gbeta.tensor, gstate.tensor, gout.tensor);
-    enc.end();
-    try cb.signalSharedEvent(ticket.event, ticket.signal_value);
-    try sched.submitAsync(ticket, &cb);
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, res.tensor, nw.tensor, x_out.tensor, normed.tensor, 1e-6);
+        try ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
+        try ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, moe_logits.tensor, null, moe_ids.tensor, moe_w.tensor, .{ .top_k = @intCast(d_moe.K) });
+        try ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, lm_logits.tensor, arg_ids.tensor, arg_vals.tensor);
+        try ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, gq.tensor, gk.tensor, gv.tensor, gdec.tensor, gbeta.tensor, gstate.tensor, gout.tensor);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // Submit KvPool Step through DoubleBufferedScheduler.submitAsync(*Step) + waitSlot(ticket.slot).
+    var step = try qs.llm.Step.begin(&ctx, ticket.arena);
+    defer step.deinit();
+    const toks0 = [_]i32{ 1, 2, 3 };
+    const toks1 = [_]i32{ 11, 12, 13 };
+    const lease = try step.bindKv(&kv_pool, &.{
+        .{ .seq = seq0, .append = @intCast(kv_SQ), .tokens = &toks0 },
+        .{ .seq = seq1, .append = @intCast(kv_SQ), .tokens = &toks1 },
+    }, .{});
+    const kv_MP: usize = lease.view.max_pages;
+    const slots_saved = try std.testing.allocator.dupe(i32, lease.view.slot_mapping);
+    defer std.testing.allocator.free(slots_saved);
+    const bt_saved = try std.testing.allocator.dupe(i32, lease.view.block_tables);
+    defer std.testing.allocator.free(bt_saved);
+    const sl_saved = try std.testing.allocator.dupe(i32, lease.view.seq_lens);
+    defer std.testing.allocator.free(sl_saved);
+
+    const q_rot_t = try step.ropePagedAppend(lease, 0, qkv.tensor, null, null, pos.tensor, .{
+        .hq = @intCast(kv_HQ),
+        .rope_dims = @intCast(kv_D),
+    });
+    const q_rot_4d = try step.view(q_rot_t, &.{ kv_d.B, kv_d.SQ, kv_d.HQ, kv_d.D });
+    const attn_out_t = try step.pagedAttention(lease, 0, q_rot_4d, .{
+        .scale = 1.0 / 8.0,
+        .is_causal = true,
+    });
+    try sched.submitAsync(ticket, &step);
     _ = try sched.waitSlot(ticket.slot);
+    try std.testing.expectEqual(@as(u32, 0), kv_ledger.stats().active_leases);
+    try std.testing.expectEqual(@as(u32, @intCast(kv_SQ)), try kv_ledger.seqLen(seq0));
+    try std.testing.expectEqual(@as(u32, @intCast(kv_SQ)), try kv_ledger.seqLen(seq1));
 
     // Verify EVERY element of EVERY output against independent `qs.llm_ref` CPU references
     // using analytical Higham floors (no hand-picked constant tolerances).
@@ -225,12 +212,15 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     try arg_ids.expectEqual(i32, ref_aids);
     try arg_vals.expectEqual(f32, ref_avals);
 
-    // 5. ropePagedKvAppend + pagedGqaAttention (analytical RoPE and attention floors)
+    // 5. ropePagedAppend + pagedAttention via KvPool (analytical RoPE and attention floors)
     const qkv_s = try qkv.logical(u16);
     const pos_s = try pos.logical(i32);
-    const slots_s = try slots.logical(i32);
-    const bt_s = try bt.logical(i32);
-    const sl_s = try seq_lens.logical(i32);
+    const k_pool_ref = try std.testing.allocator.alloc(u16, total_slots * kv_HKV * kv_D);
+    defer std.testing.allocator.free(k_pool_ref);
+    @memset(k_pool_ref, 0);
+    const v_pool_ref = try std.testing.allocator.alloc(u16, total_slots * kv_HKV * kv_D);
+    defer std.testing.allocator.free(v_pool_ref);
+    @memset(v_pool_ref, 0);
     const ref_qrot = try std.testing.allocator.alloc(u16, kv_M * kv_HQ * kv_D);
     defer std.testing.allocator.free(ref_qrot);
     try ref.ropePagedKvAppend(
@@ -238,7 +228,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         null,
         null,
         pos_s,
-        slots_s,
+        slots_saved,
         ref_qrot,
         k_pool_ref,
         v_pool_ref,
@@ -261,28 +251,8 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
             }
         }
     }
-    try q_rot.expectBf16Floors(ref_qrot, qrot_floors, BF16_2ULP_REL);
-    try std.testing.expectEqualSlices(u16, v_pool_ref, v_flat_t.hostSlice(u16).?);
-    {
-        const k_got = k_flat_t.hostSlice(u16).?;
-        const log_theta: f64 = @log(@as(f64, 10000.0));
-        const k_floors = try std.testing.allocator.alloc(f32, total_slots * kv_HKV * kv_D);
-        defer std.testing.allocator.free(k_floors);
-        @memset(k_floors, 0.0);
-        for (0..kv_M) |mi| {
-            const slot = slots_s[mi];
-            if (slot < 0 or slot >= total_slots) continue;
-            const pos_f: f64 = @floatFromInt(pos_s[mi]);
-            for (0..kv_HKV) |hi| {
-                const src = qkv_s[mi * (kv_HQ + 2 * kv_HKV) * kv_D + (kv_HQ + hi) * kv_D ..][0..kv_D];
-                for (0..kv_D) |dd| {
-                    k_floors[(@as(usize, @intCast(slot)) * kv_HKV + hi) * kv_D + dd] = ropeDimsFloor(src, null, dd, kv_D, false, pos_f, log_theta);
-                }
-            }
-        }
-        for (k_pool_ref, k_got, k_floors) |want_k, got_k, fl| {
-            try expectBf16Near(want_k, got_k, fl, BF16_2ULP_REL);
-        }
+    for (ref_qrot, q_rot_t.hostSlice(u16).?, qrot_floors) |want_q, got_q, fl| {
+        try expectBf16Near(want_q, got_q, fl, BF16_2ULP_REL);
     }
     const ref_attn = try std.testing.allocator.alloc(u16, kv_B * kv_SQ * kv_HQ * kv_D);
     defer std.testing.allocator.free(ref_attn);
@@ -290,8 +260,8 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         ref_qrot,
         k_pool_ref,
         v_pool_ref,
-        bt_s,
-        sl_s,
+        bt_saved,
+        sl_saved,
         ref_attn,
         kv_B,
         kv_SQ,
@@ -305,8 +275,8 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const attn_floors = try std.testing.allocator.alloc(f32, kv_B * kv_SQ * kv_HQ * kv_D);
     defer std.testing.allocator.free(attn_floors);
     for (0..kv_B) |bi| {
-        const seq_len: usize = @intCast(sl_s[bi]);
-        const bt_row = bt_s[bi * kv_MP ..][0..kv_MP];
+        const seq_len: usize = @intCast(sl_saved[bi]);
+        const bt_row = bt_saved[bi * kv_MP ..][0..kv_MP];
         for (0..kv_SQ) |si| {
             const q_pos: usize = if (seq_len >= kv_SQ) seq_len - kv_SQ + si else si;
             const max_k: usize = @min(seq_len, q_pos + 1);
@@ -332,7 +302,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
                     if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
                     nk += 1;
                 }
-                // GPU `q_rot` and `k_pool` come from GPU `ropePagedKvAppend` (up to 2 BF16 ULP from host `ref_qrot`/`k_pool_ref`),
+                // GPU `q_rot` and `k_pool` come from GPU `ropePagedAppend` (up to 2 BF16 ULP from host `ref_qrot`/`k_pool_ref`),
                 // contributing at most `2 * BF16_2ULP_REL * scale * dot_sum_max` to score before softmax.
                 for (0..kv_D) |dd| {
                     const base_fl = attentionWeightsFloor(nk, kv_D, 1.0 / 8.0, dot_sum_max, sum_abs_v[dd], 0.0, max_abs_v[dd], false);
@@ -342,7 +312,14 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
             }
         }
     }
-    try attn_out.expectBf16Floors(ref_attn, attn_floors, BF16_1ULP_REL);
+    for (ref_attn, attn_out_t.hostSlice(u16).?, attn_floors) |want_a, got_a, fl| {
+        try expectBf16Near(want_a, got_a, fl, BF16_1ULP_REL);
+    }
+    _ = try kv_pool.end(dummy_seq, 0, null);
+    _ = try kv_pool.end(seq0, 0, null);
+    _ = try kv_pool.end(seq1, 0, null);
+    try kv_pool.close();
+    try kv_ledger.close();
 
     // 6. gdnStep (exact Higham forward-error floors on both gout and gstate)
     const gdn_B: usize = @intCast(d_gdn.B);
@@ -743,15 +720,18 @@ test "gpu: L1.3 moeRouteTopK parity vs llm_ref (sigmoid+bias, renorm=false, tie-
 
 test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     const ref = qs.llm_ref;
-    var ctx = try qs.Context.init(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
 
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2201 });
+    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x5d9a_2201 });
     defer case.deinit();
-    const LS = test_operands.LayoutSpec;
+    var arena = try case.stepScratch(8 * 1024 * 1024);
+    defer arena.deinit();
 
-    // D=72 is not a multiple of 32 (tail path), rope_dims=32 is partial and even, HKV=3 > 1.
-    const d = try case.dims(.{ .M = 5, .HQ = 6, .HKV = 3, .D = 72, .PS = 4, .NP = 7, .B = 2, .MP = 8 });
+    // 1. ropePagedAppend (D=72 tail, rope_dims=32 partial, traditional=true, HKV=3 > 1) via KvPool + Step:
+    //    verifies rotated Q directly vs llm_ref and verifies written K/V via Step.pagedAttention.
+    const d = try case.dims(.{ .M = 5, .HQ = 6, .HKV = 3, .D = 72, .PS = 4, .NP = 7 });
     const M: usize = @intCast(d.M);
     const HQ: usize = @intCast(d.HQ);
     const HKV: usize = @intCast(d.HKV);
@@ -761,54 +741,108 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     const total_slots: usize = num_pages * page_size;
     const rope_dims: u32 = 32;
 
-    const qkv = try case.input("qkv", .bfloat16, &.{ d.M, @intCast((HQ + 2 * HKV) * D) }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .qkv, .metal) });
-    const qnw = try case.input("qnw", .bfloat16, &.{d.D}, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_norm_w, .metal) });
-    const knw = try case.input("knw", .bfloat16, &.{d.D}, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_norm_w, .metal) });
+    const qkv = try case.input("qkv", .bfloat16, &.{ d.M, @intCast((HQ + 2 * HKV) * D) }, .{ .layout = .packed_no_contract });
+    const qnw = try case.input("qnw", .bfloat16, &.{d.D}, .{ .layout = .packed_no_contract });
+    const knw = try case.input("knw", .bfloat16, &.{d.D}, .{ .layout = .packed_no_contract });
     const pos = try case.indices("pos", &.{d.M}, .{
         .lo = 0,
         .hi = 25,
-        .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .positions, .metal),
+        .layout = .packed_no_contract,
         .map = .{ .literal = &[_]i32{ 0, 3, 7, 11, 15 } },
     });
-    const slots = try case.indices("slots", &.{d.M}, .{
-        .lo = 0,
-        .hi = @intCast(total_slots),
-        .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .slot_mapping, .metal),
-        .map = .{ .literal = &[_]i32{ 2, 5, -1, @intCast(total_slots + 5), 11 } },
-    });
-    const q_out = try case.output("q_out", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_out, .metal) });
-    const k_cache = try case.inout("k_cache", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_cache, .metal) });
-    const v_cache = try case.inout("v_cache", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .v_cache, .metal) });
-    const k_orig = try std.testing.allocator.dupe(u16, try k_cache.logical(u16));
-    defer std.testing.allocator.free(k_orig);
-    const v_orig = try std.testing.allocator.dupe(u16, try v_cache.logical(u16));
-    defer std.testing.allocator.free(v_orig);
 
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qnw.tensor, knw.tensor, pos.tensor, slots.tensor, q_out.tensor, k_cache.tensor, v_cache.tensor, .{
-        .hq = @intCast(HQ),
-        .hkv = @intCast(HKV),
+    var led1 = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = @intCast(num_pages),
+        .page_size = @intCast(page_size),
+        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer led1.deinit();
+    var pool1 = try qs.kv.KvPool.init(alloc, &ctx, &led1, .{
+        .num_layers = 1,
+        .num_kv_heads = @intCast(HKV),
         .head_dim = @intCast(D),
-        .rope_dims = rope_dims,
-        .traditional = true,
-        .eps = 1e-5,
     });
-    enc.end();
-    _ = try cb.commitAndWait();
+    defer pool1.deinit();
 
-    const k_ref = try std.testing.allocator.dupe(u16, k_orig);
-    defer std.testing.allocator.free(k_ref);
-    const v_ref = try std.testing.allocator.dupe(u16, v_orig);
-    defer std.testing.allocator.free(v_ref);
-    const q_ref = try std.testing.allocator.alloc(u16, M * HQ * D);
-    defer std.testing.allocator.free(q_ref);
+    const seq_r = try pool1.open();
+    const toks_r = [_]i32{ 10, 20, 30, 40, 50 };
+    var slots_r: [5]i32 = undefined;
+    var bt_r: [2]i32 = undefined;
+    const q_got = try alloc.alloc(u16, M * HQ * D);
+    defer alloc.free(q_got);
+    const o_got = try alloc.alloc(u16, M * HQ * D);
+    defer alloc.free(o_got);
+
+    // Pre-seed every physical slot with a distinct sentinel (0x3c00 = 1.0 in f16 / ~0.0078 in bf16 -> use 7.0 bf16)
+    // via a temporary sequence, then end it so untouched slots outside `slot_mapping` retain the sentinel.
+    const sentinel: u16 = qs.f32ToBf16(7.0);
+    const k_init_vals = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(k_init_vals);
+    const v_init_vals = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(v_init_vals);
+    @memset(k_init_vals, sentinel);
+    @memset(v_init_vals, sentinel);
+    const k_seed_op = try case.input("l13_k_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = k_init_vals },
+    });
+    const v_seed_op = try case.input("l13_v_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = v_init_vals },
+    });
+    {
+        const seq_seed = try pool1.open();
+        var seed_toks: [28]i32 = undefined;
+        for (&seed_toks, 0..) |*t, i| t.* = @intCast(1000 + i);
+        var st = try qs.llm.Step.begin(&ctx, &arena);
+        defer st.deinit();
+        const l = try st.bindKv(&pool1, &.{.{ .seq = seq_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
+        try st.pagedAppend(l, 0, k_seed_op.tensor, v_seed_op.tensor);
+        try st.submit();
+        _ = try st.wait();
+        _ = try pool1.end(seq_seed, 0, null);
+    }
+
+    {
+        var st = try qs.llm.Step.begin(&ctx, &arena);
+        defer st.deinit();
+        const l = try st.bindKv(&pool1, &.{.{ .seq = seq_r, .append = @intCast(M), .tokens = &toks_r }}, .{});
+        @memcpy(&slots_r, l.view.slot_mapping);
+        @memcpy(&bt_r, l.view.block_tables);
+        const qt = try st.ropePagedAppend(l, 0, qkv.tensor, qnw.tensor, knw.tensor, pos.tensor, .{
+            .hq = @intCast(HQ),
+            .rope_dims = rope_dims,
+            .traditional = true,
+            .eps = 1e-5,
+        });
+        const q4 = try st.view(qt, &.{ 1, d.M, d.HQ, d.D });
+        const ot = try st.pagedAttention(l, 0, q4, .{ .scale = 1.0 / 8.0, .is_causal = true });
+        try st.submit();
+        _ = try st.wait();
+        @memcpy(q_got, qt.hostSlice(u16).?);
+        @memcpy(o_got, ot.hostSlice(u16).?);
+    }
+
+    const k_got = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(k_got);
+    const v_got = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(v_got);
+    try pool1.readLayerKv(0, std.mem.sliceAsBytes(k_got), std.mem.sliceAsBytes(v_got));
+
+    const k_ref = try alloc.dupe(u16, k_init_vals);
+    defer alloc.free(k_ref);
+    const v_ref = try alloc.dupe(u16, v_init_vals);
+    defer alloc.free(v_ref);
+    const q_ref = try alloc.alloc(u16, M * HQ * D);
+    defer alloc.free(q_ref);
     const qkv_s = try qkv.logical(u16);
     const qnw_s = try qnw.logical(u16);
     const knw_s = try knw.logical(u16);
     const pos_s = try pos.logical(i32);
-    const slots_s = try slots.logical(i32);
-    try ref.ropePagedKvAppend(qkv_s, qnw_s, knw_s, pos_s, slots_s, q_ref, k_ref, v_ref, M, total_slots, .{
+    try ref.ropePagedKvAppend(qkv_s, qnw_s, knw_s, pos_s, &slots_r, q_ref, k_ref, v_ref, M, total_slots, .{
         .hq = @intCast(HQ),
         .hkv = @intCast(HKV),
         .head_dim = @intCast(D),
@@ -816,9 +850,11 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         .traditional = true,
         .eps = 1e-5,
     });
-
-    const q_floors = try std.testing.allocator.alloc(f32, M * HQ * D);
-    defer std.testing.allocator.free(q_floors);
+    const q_floors = try alloc.alloc(f32, M * HQ * D);
+    defer alloc.free(q_floors);
+    const k_floors = try alloc.alloc(f32, total_slots * HKV * D);
+    defer alloc.free(k_floors);
+    @memset(k_floors, 0.0);
     {
         const log_theta: f64 = @log(@as(f64, 10000.0));
         for (0..M) |mi| {
@@ -830,90 +866,164 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
                     q_floors[(mi * HQ + hi) * D + dd] = ropeDimsFloor(src, qnw_s, dd, rope_dims, true, pos_f, log_theta);
                 }
             }
-        }
-    }
-    try q_out.expectBf16Floors(q_ref, q_floors, BF16_2ULP_REL);
-
-    const k_got = try k_cache.logical(u16);
-    // Unwritten slots stay untouched (negative slot and out-of-range slot are skipped).
-    try std.testing.expectEqualSlices(u16, k_orig[0 .. HKV * D], k_got[0 .. HKV * D]);
-    try std.testing.expectEqualSlices(u16, k_orig[(total_slots - 1) * HKV * D ..][0 .. HKV * D], k_got[(total_slots - 1) * HKV * D ..][0 .. HKV * D]);
-    const k_floors = try std.testing.allocator.alloc(f32, total_slots * HKV * D);
-    defer std.testing.allocator.free(k_floors);
-    @memset(k_floors, 0.0);
-    {
-        const log_theta: f64 = @log(@as(f64, 10000.0));
-        for (0..M) |mi| {
-            const slot = slots_s[mi];
-            if (slot < 0 or slot >= total_slots) continue;
-            const pos_f: f64 = @floatFromInt(pos_s[mi]);
+            const slot: usize = @intCast(slots_r[mi]);
             for (0..HKV) |hi| {
-                const src = qkv_s[mi * (HQ + 2 * HKV) * D + (HQ + hi) * D ..][0..D];
+                const src = row[(HQ + hi) * D ..][0..D];
                 for (0..D) |dd| {
-                    const idx = (@as(usize, @intCast(slot)) * HKV + hi) * D + dd;
-                    k_floors[idx] = ropeDimsFloor(src, knw_s, dd, rope_dims, true, pos_f, log_theta);
+                    k_floors[(slot * HKV + hi) * D + dd] = ropeDimsFloor(src, knw_s, dd, rope_dims, true, pos_f, log_theta);
                 }
             }
         }
     }
-    try k_cache.expectBf16Floors(k_ref, k_floors, BF16_2ULP_REL);
-    try v_cache.expectEqual(u16, v_ref);
+    for (q_ref, q_got, q_floors) |want, got, fl| try expectBf16Near(want, got, fl, BF16_2ULP_REL);
+    // Exact V + untouched-slot preservation, plus K 2-ULP floors (0-ULP on every untouched slot).
+    try std.testing.expectEqualSlices(u16, v_ref, v_got);
+    for (k_ref, k_got, k_floors) |want, got, fl| try expectBf16Near(want, got, fl, BF16_2ULP_REL);
+    // Explicitly confirm untouched slots (including the last slot) kept their sentinel value.
+    for (0..total_slots) |sl_idx| {
+        var written = false;
+        for (slots_r) |ws| {
+            if (@as(usize, @intCast(ws)) == sl_idx) {
+                written = true;
+                break;
+            }
+        }
+        if (!written) {
+            const base = sl_idx * HKV * D;
+            for (0..HKV * D) |e| {
+                try std.testing.expectEqual(sentinel, k_got[base + e]);
+                try std.testing.expectEqual(sentinel, v_got[base + e]);
+            }
+        }
+    }
 
-    // Paged GQA attention: B=2, SQ=5, HQ=6, HKV=3, D=72 (tail), NON-IDENTITY multi-page tables,
-    // causal, window, and active softcap.
-    const pd = try case.dims(.{ .B = 2, .SQ = 5, .HQ = 6, .HKV = 3, .D = 72, .PS = 4, .NP = 9, .MP = 7 });
+    const o_ref = try alloc.alloc(u16, M * HQ * D);
+    defer alloc.free(o_ref);
+    const sl_r = [_]i32{@intCast(M)};
+    try ref.pagedGqaAttention(q_ref, k_ref, v_ref, &bt_r, &sl_r, o_ref, 1, M, HQ, HKV, D, num_pages, 2, .{
+        .page_size = @intCast(page_size),
+        .scale = 1.0 / 8.0,
+        .is_causal = true,
+    });
+    for (o_ref, o_got) |want, got| try expectBf16Near(want, got, 3e-2, BF16_2ULP_REL);
+    _ = try pool1.end(seq_r, 0, null);
+    try pool1.close();
+    try led1.close();
+
+    // 2. Paged GQA attention via KvPool + Step: B=2, SQ=5, HQ=6, HKV=3, D=72 (tail), interleaved
+    //    multi-page tables (seq_lens={9, 7}), causal, window, and active softcap.
+    const pd = try case.dims(.{ .B = 2, .SQ = 5, .HQ = 6, .HKV = 3, .D = 72, .PS = 4, .NP = 9 });
     const B: usize = @intCast(pd.B);
     const SQ: usize = @intCast(pd.SQ);
-    const max_pages: usize = @intCast(pd.MP);
     const pa_num_pages: usize = @intCast(pd.NP);
-    const q = try case.input("pa_q", .bfloat16, &.{ pd.B, pd.SQ, pd.HQ, pd.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .q, .metal) });
-    const kc = try case.input("pa_kc", .bfloat16, &.{ pd.NP, pd.PS, pd.HKV, pd.D }, .{
-        .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .k_cache, .metal),
-        .set = .{ .dist = .wide },
-    });
-    const vc = try case.input("pa_vc", .bfloat16, &.{ pd.NP, pd.PS, pd.HKV, pd.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .v_cache, .metal) });
-    // Non-identity block table across batches so dropping `bt[page_idx]` is immediately caught.
-    const bt_vals = [_]i32{ 5, 2, 8, 1, 6, 4, 0, 3, 0, 7, 4, 2, 8, 1 };
-    const bt = try case.indices("pa_bt", &.{ pd.B, pd.MP }, .{
-        .lo = 0,
-        .hi = pd.NP,
-        .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .block_tables, .metal),
-        .map = .{ .literal = &bt_vals },
-    });
-    const sl = try case.indices("pa_sl", &.{pd.B}, .{
-        .lo = 5,
-        .hi = 12,
-        .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .seq_lens, .metal),
-        .map = .{ .literal = &[_]i32{ 9, 7 } },
-    });
-    const out = try case.output("pa_out", .bfloat16, &.{ pd.B, pd.SQ, pd.HQ, pd.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .out, .metal) });
-    const out_uncapped = try case.output("pa_out_uncapped", .bfloat16, &.{ pd.B, pd.SQ, pd.HQ, pd.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .out, .metal) });
-    const out_exact = try case.output("pa_out_exact", .bfloat16, &.{ pd.B, pd.SQ, pd.HQ, pd.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .out, .metal) });
+    const q = try case.input("pa_q", .bfloat16, &.{ pd.B, pd.SQ, pd.HQ, pd.D }, .{ .layout = .packed_no_contract });
+    const k_s0 = try case.input("pa_ks0", .bfloat16, &.{ 9, pd.HKV, pd.D }, .{ .layout = .packed_no_contract, .set = .{ .dist = .wide } });
+    const v_s0 = try case.input("pa_vs0", .bfloat16, &.{ 9, pd.HKV, pd.D }, .{ .layout = .packed_no_contract });
+    const k_s1 = try case.input("pa_ks1", .bfloat16, &.{ 7, pd.HKV, pd.D }, .{ .layout = .packed_no_contract, .set = .{ .dist = .wide } });
+    const v_s1 = try case.input("pa_vs1", .bfloat16, &.{ 7, pd.HKV, pd.D }, .{ .layout = .packed_no_contract });
 
-    const configs = [3]qs.ext.llm.PagedAttnConfig{
-        .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 1.0 },
-        .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 0.0 },
-        .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = false },
+    var led2 = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = @intCast(pa_num_pages),
+        .page_size = @intCast(page_size),
+        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer led2.deinit();
+    var pool2 = try qs.kv.KvPool.init(alloc, &ctx, &led2, .{
+        .num_layers = 1,
+        .num_kv_heads = @intCast(HKV),
+        .head_dim = @intCast(D),
+    });
+    defer pool2.deinit();
+
+    // Interleave allocations across seq0, dummy, and seq1 so block_tables are genuinely non-contiguous.
+    const pa_s0 = try pool2.open();
+    const pa_s1 = try pool2.open();
+    const pa_pad = try pool2.open();
+    const k_ref2 = try alloc.alloc(u16, pa_num_pages * page_size * HKV * D);
+    defer alloc.free(k_ref2);
+    @memset(k_ref2, 0);
+    const v_ref2 = try alloc.alloc(u16, pa_num_pages * page_size * HKV * D);
+    defer alloc.free(v_ref2);
+    @memset(v_ref2, 0);
+
+    const k0_l = try k_s0.logical(u16);
+    const v0_l = try v_s0.logical(u16);
+    const k1_l = try k_s1.logical(u16);
+    const v1_l = try v_s1.logical(u16);
+    const row_e = HKV * D;
+
+    // Append seq0[0..4], then pad[0..4], then seq1[0..4], then seq0[4..9], then seq1[4..7].
+    const chunks = [_]struct {
+        seq: qs.kv.SeqHandle,
+        k_t: ?qs.Tensor,
+        v_t: ?qs.Tensor,
+        k_src: ?[]const u16,
+        v_src: ?[]const u16,
+        start: usize,
+        len: u32,
+    }{
+        .{ .seq = pa_s0, .k_t = try qs.llm.slice(k_s0.tensor, 0, 4), .v_t = try qs.llm.slice(v_s0.tensor, 0, 4), .k_src = k0_l, .v_src = v0_l, .start = 0, .len = 4 },
+        .{ .seq = pa_pad, .k_t = null, .v_t = null, .k_src = null, .v_src = null, .start = 0, .len = 4 },
+        .{ .seq = pa_s1, .k_t = try qs.llm.slice(k_s1.tensor, 0, 4), .v_t = try qs.llm.slice(v_s1.tensor, 0, 4), .k_src = k1_l, .v_src = v1_l, .start = 0, .len = 4 },
+        .{ .seq = pa_s0, .k_t = try qs.llm.slice(k_s0.tensor, 4, 5), .v_t = try qs.llm.slice(v_s0.tensor, 4, 5), .k_src = k0_l, .v_src = v0_l, .start = 4, .len = 5 },
+        .{ .seq = pa_s1, .k_t = try qs.llm.slice(k_s1.tensor, 4, 3), .v_t = try qs.llm.slice(v_s1.tensor, 4, 3), .k_src = k1_l, .v_src = v1_l, .start = 4, .len = 3 },
     };
-    const outs = [3]*test_operands.Operand{ out, out_uncapped, out_exact };
-    const qs_s = try q.logical(u16);
-    const ks_s = try kc.logical(u16);
-    const vs_s = try vc.logical(u16);
-    const bt_s = try bt.logical(i32);
-    const sl_s = try sl.logical(i32);
-    const pa_floors = try std.testing.allocator.alloc(f32, B * SQ * HQ * D);
-    defer std.testing.allocator.free(pa_floors);
-    for (configs, outs) |cfg, gpu_op| {
-        var cb_i = try ctx.beginCommandBuffer(true);
-        var enc_i = try cb_i.beginCompute();
-        try qs.ext.llm.pagedGqaAttentionForTest(ctx.dev, &ctx.pipelines, &enc_i, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, gpu_op.tensor, cfg);
-        enc_i.end();
-        _ = try cb_i.commitAndWait();
+    const dummy_toks = [_]i32{ 1, 2, 3, 4, 5 };
+    for (chunks) |ch| {
+        var st = try qs.llm.Step.begin(&ctx, &arena);
+        defer st.deinit();
+        const l = try st.bindKv(&pool2, &.{.{ .seq = ch.seq, .append = ch.len, .tokens = dummy_toks[0..ch.len] }}, .{});
+        if (ch.k_t) |kt| {
+            try st.pagedAppend(l, 0, kt, ch.v_t.?);
+            for (l.view.slot_mapping, 0..) |sl_i, ti| {
+                const dst_off = @as(usize, @intCast(sl_i)) * row_e;
+                const src_off = (ch.start + ti) * row_e;
+                @memcpy(k_ref2[dst_off .. dst_off + row_e], ch.k_src.?[src_off .. src_off + row_e]);
+                @memcpy(v_ref2[dst_off .. dst_off + row_e], ch.v_src.?[src_off .. src_off + row_e]);
+            }
+        }
+        try st.submit();
+        _ = try st.wait();
+    }
 
-        const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
-        defer std.testing.allocator.free(ref_out);
-        try ref.pagedGqaAttention(qs_s, ks_s, vs_s, bt_s, sl_s, ref_out, B, SQ, HQ, HKV, D, pa_num_pages, max_pages, .{
-            .page_size = cfg.page_size,
+    const configs = [3]qs.kv.PagedAttentionConfig{
+        .{ .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 1.0 },
+        .{ .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 0.0 },
+        .{ .scale = 1.0 / 8.0, .is_causal = false },
+    };
+    var gpu_outs: [3][]u16 = undefined;
+    for (0..3) |ci| gpu_outs[ci] = try alloc.alloc(u16, B * SQ * HQ * D);
+    defer for (0..3) |ci| alloc.free(gpu_outs[ci]);
+
+    const qs_s = try q.logical(u16);
+    const pa_floors = try alloc.alloc(f32, B * SQ * HQ * D);
+    defer alloc.free(pa_floors);
+
+    for (configs, 0..) |cfg, ci| {
+        var st = try qs.llm.Step.begin(&ctx, &arena);
+        defer st.deinit();
+        const l = try st.bindKv(&pool2, &.{
+            .{ .seq = pa_s0, .append = 0 },
+            .{ .seq = pa_s1, .append = 0 },
+        }, .{});
+        const max_pages: usize = l.view.max_pages;
+        const bt_s = try alloc.dupe(i32, l.view.block_tables);
+        defer alloc.free(bt_s);
+        const sl_s = try alloc.dupe(i32, l.view.seq_lens);
+        defer alloc.free(sl_s);
+
+        const out_t = try st.pagedAttention(l, 0, q.tensor, cfg);
+        try st.submit();
+        _ = try st.wait();
+        @memcpy(gpu_outs[ci], out_t.hostSlice(u16).?);
+
+        const ref_out = try alloc.alloc(u16, B * SQ * HQ * D);
+        defer alloc.free(ref_out);
+        try ref.pagedGqaAttention(qs_s, k_ref2, v_ref2, bt_s, sl_s, ref_out, B, SQ, HQ, HKV, D, pa_num_pages, max_pages, .{
+            .page_size = @intCast(page_size),
             .scale = cfg.scale,
             .is_causal = cfg.is_causal,
             .window_size = cfg.window_size,
@@ -942,8 +1052,8 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
                         const kv_off = (slot_kv * HKV + hkv) * D;
                         var dot_abs: f64 = 0;
                         for (0..D) |dd| {
-                            dot_abs += @abs(@as(f64, qs.bf16ToF32(qs_s[q_off + dd])) * qs.bf16ToF32(ks_s[kv_off + dd]));
-                            const av = @abs(@as(f64, qs.bf16ToF32(vs_s[kv_off + dd])));
+                            dot_abs += @abs(@as(f64, qs.bf16ToF32(qs_s[q_off + dd])) * qs.bf16ToF32(k_ref2[kv_off + dd]));
+                            const av = @abs(@as(f64, qs.bf16ToF32(v_ref2[kv_off + dd])));
                             sum_abs_v[dd] += av;
                             if (av > max_abs_v[dd]) max_abs_v[dd] = av;
                         }
@@ -956,9 +1066,14 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
                 }
             }
         }
-        try gpu_op.expectBf16Floors(ref_out, pa_floors, BF16_1ULP_REL);
+        for (ref_out, gpu_outs[ci], pa_floors) |want, got, fl| try expectBf16Near(want, got, fl, BF16_1ULP_REL);
     }
-    try std.testing.expect(!std.mem.eql(u16, try out.logical(u16), try out_uncapped.logical(u16)));
+    try std.testing.expect(!std.mem.eql(u16, gpu_outs[0], gpu_outs[1]));
+    _ = try pool2.end(pa_s0, 0, null);
+    _ = try pool2.end(pa_s1, 0, null);
+    _ = try pool2.end(pa_pad, 0, null);
+    try pool2.close();
+    try led2.close();
     try case.finish();
 }
 
@@ -1352,9 +1467,9 @@ test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_nt.tensor);
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_nn.tensor);
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .q4_g64_affine, .weight = codes.tensor, .scales = scales.tensor, .biases = biases.tensor }, y_q4.tensor);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_nt.tensor, .fast_lossless);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_nn.tensor, .fast_lossless);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .q4_g64_affine, .weight = codes.tensor, .scales = scales.tensor, .biases = biases.tensor }, y_q4.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1672,7 +1787,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
             });
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_pad.tensor, y_pad.tensor, dims, traditional, 10000.0, 1.0, 5);
+            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_pad.tensor, y_pad.tensor, dims, traditional, 10000.0, 1.0, 5, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1698,7 +1813,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
         });
         var cbp = try ctx.beginCommandBuffer(true);
         var encp = try cbp.beginCompute();
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &encp, xp.tensor, yp.tensor, 64, false, 10000.0, 1.0, 13);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &encp, xp.tensor, yp.tensor, 64, false, 10000.0, 1.0, 13, .fast_lossless);
         encp.end();
         _ = try cbp.commitAndWait();
 
@@ -1724,7 +1839,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
     });
     var cbf = try ctx.beginCommandBuffer(true);
     var encf = try cbf.beginCompute();
-    try qs.ops.rope(ctx.dev, &ctx.pipelines, &encf, xf_pad.tensor, yf_pad.tensor, 32, false, 10000.0, 1.0, 7);
+    try qs.ops.rope(ctx.dev, &ctx.pipelines, &encf, xf_pad.tensor, yf_pad.tensor, 32, false, 10000.0, 1.0, 7, .fast_lossless);
     encf.end();
     _ = try cbf.commitAndWait();
 

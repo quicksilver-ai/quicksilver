@@ -791,3 +791,14 @@ test "quickgroup-attn (#962): auditMslUnit checkAllAllocationFailures has no lea
     };
     try std.testing.checkAllAllocationFailures(a, Scenario.run, .{msl});
 }
+
+test "quickgroup-attn (#922 PR 1a): attn getPso forwards each unit's declared math mode" {
+    const b_merge = bf16.attnBundleForTest(.kg_attn_merge, "qs_attn_test_fn");
+    const b_dense = bf16.attnBundleForTest(.kg_attn_dense_nax_bf16, "qs_attn_test_fn");
+    const b_lane = bf16.attnBundleForTest(.kg_attn_lane_bf16, "qs_attn_test_fn");
+    const b_qkv = bf16.attnBundleForTest(.kg_attn_qkv_packed_bf16, "qs_attn_test_fn");
+    try std.testing.expect(b_merge.math_mode == .mlx_safe);
+    try std.testing.expect(b_dense.math_mode == .precise);
+    try std.testing.expect(b_lane.math_mode == .mlx_safe);
+    try std.testing.expect(b_qkv.math_mode == .mlx_safe);
+}

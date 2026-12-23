@@ -12,17 +12,22 @@
 script	runners	when	owner	reason
 scripts/abi/check-coverage-tsv.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/check-model.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/abi/test-callscan.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-check-model.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-mlx-abi-gates.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/abi/test-opdiff.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/abi/test-sweep.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/check-bf16-fptrunc-air.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/check-env-names.py	ci:ci.yml:macos-cpu	always	ci	-
 scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-kernel-groups-aot.sh	ci:ci.yml:macos-gpu,ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir	always	kernel-groups	-
 scripts/check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-license.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
-scripts/check-llm-air-equiv.py	manual	-	air-equiv	Pending CI wiring in AIR equivalence Step B (waiting on #919 and PR A1)
+scripts/check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	pull_request	air-equiv	-
 scripts/check-math-order.sh	ci:ci.yml:macos-gpu	always	metal	-
 scripts/check-metal-backend-files.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:quickpack-linux	always	quickpack	-
 scripts/check-mlx-abi.sh	ci:ci.yml:macos-gpu	always	metal	-
+scripts/check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-package-graph.sh	ci:ci.yml:package-graph	always	ci	-
 scripts/check-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/check-workflow-pipefail.rb	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
@@ -34,10 +39,12 @@ scripts/ci/test-package-graph-trigger.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static
 scripts/ci/test-run-gpu-tests.py	ci:ci.yml:macos-gpu	always	ci	-
 scripts/ci/test-run-test.sh	ci:ci.yml:macos-gpu,ci:ci.yml:fsopen-core-linux	always	ci	-
 scripts/quicktok/test-local-template.py	manual	-	quicktok	Optional local chat-template harness requiring QUICKTOK_LOCAL_TEMPLATE
+scripts/sync-mlx-stock-metal.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/test-adapters.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
-scripts/test-check-llm-air-equiv.py	manual	-	air-equiv	Unit test for scripts/check-llm-air-equiv.py; wired in AIR equivalence Step B
+scripts/test-check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	pull_request	air-equiv	-
+scripts/test-check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-consumer-fixture.sh	ci:ci.yml:package-graph	always	ci	-
 scripts/test-cuda-recipe.sh	manual	-	cuda-rdna	Parked with CUDA/RDNA scope deferral (requires CUDA hardware / recipe target)
 scripts/test-mg1-core-graph.sh	ci:ci.yml:mg1-selftests	always	ci	-
@@ -46,7 +53,10 @@ scripts/test-package-qpk.sh	ci:ci.yml:macos-cpu,ci:ci.yml:quickpack-projects-lin
 scripts/test-qpk-acceptance.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-argv.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-boundary.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-build-mode.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-build-prompt.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-device-profile.sh	ci:ci.yml:macos-cpu,ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-global-store.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-graph.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-license-gate.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

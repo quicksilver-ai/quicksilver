@@ -163,12 +163,6 @@ pub fn handleMissingDevice(err: anyerror) anyerror {
     return handleMissingDeviceWithMode(err, mode);
 }
 
-// Single remaining caller is src/gpu_tests/mlx_compat.zig; deleted once mlx_compat.zig migrates (#856 PR 8).
-pub fn lcgNext(state: *u64) u32 {
-    state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
-    return @intCast(state.* >> 32);
-}
-
 pub fn fusionBufSlot(comptime root: anytype, comptime name: []const u8) u32 {
     return comptime blk: {
         const kg_fusion = @import("quickgroup_fusion");

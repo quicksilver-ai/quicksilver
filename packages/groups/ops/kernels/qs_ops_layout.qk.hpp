@@ -26,6 +26,7 @@ inline float qs_ops_safe_sigmoid(float x) {
     return ex / (1.0f + ex);
 }
 
+// Native bfloat contiguous add/mul (0 runtime float->bfloat fptrunc, matching Stock MLX vv_Add/vv_Multiply).
 kernel void qs_elemwise_bf16(
     const device bfloat16_t* a [[buffer(0)]],
     const device bfloat16_t* b [[buffer(1)]],
@@ -33,22 +34,25 @@ kernel void qs_elemwise_bf16(
     constant QsElemParams& p   [[buffer(3)]],
     uint tid                   [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
-    const float fa = float(a[tid]);
-    const float fb = float(b[tid]);
-    float r = 0.0f;
-    if (p.op == 0u) {
-        r = fa + fb;
-    } else if (p.op == 1u) {
-        r = fa * fb;
-    } else {
-        const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
-        r = s * fb;
-    }
-    out[tid] = bfloat16_t(r);
+    const bfloat16_t va = a[tid];
+    const bfloat16_t vb = b[tid];
+    out[tid] = (p.op == 0u) ? (va + vb) : (va * vb);
 }
 
-// 128-bit coalesced (8 bfloat16/thread) contiguous elementwise add/mul/silu_mul.
-// Runs the exact same per-lane float math as qs_elemwise_bf16 -> 0-ULP bit-exact.
+// Native-only fused silu_mul (scalar fallback; matches main's fa * qs_ops_safe_sigmoid(fa)).
+kernel void qs_elemwise_gate_mul_bf16(
+    const device bfloat16_t* a [[buffer(0)]],
+    const device bfloat16_t* b [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsElemParams& p   [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    const float fa = float(a[tid]);
+    const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
+    out[tid] = bfloat16_t(s * float(b[tid]));
+}
+
+// 128-bit coalesced (8 bfloat16/thread) contiguous elementwise add/mul in native bfloat (0 fptrunc).
 kernel void qs_elemwise_bf16_v8(
     const device bfloat16_t* a [[buffer(0)]],
     const device bfloat16_t* b [[buffer(1)]],
@@ -62,44 +66,50 @@ kernel void qs_elemwise_bf16_v8(
         const vec<bfloat16_t, 4> a1 = *(const device vec<bfloat16_t, 4>*)(a + base + 4u);
         const vec<bfloat16_t, 4> b0 = *(const device vec<bfloat16_t, 4>*)(b + base);
         const vec<bfloat16_t, 4> b1 = *(const device vec<bfloat16_t, 4>*)(b + base + 4u);
+        const vec<bfloat16_t, 4> r0 = (p.op == 0u) ? (a0 + b0) : (a0 * b0);
+        const vec<bfloat16_t, 4> r1 = (p.op == 0u) ? (a1 + b1) : (a1 * b1);
+        *(device vec<bfloat16_t, 4>*)(out + base) = r0;
+        *(device vec<bfloat16_t, 4>*)(out + base + 4u) = r1;
+    } else {
+        for (uint idx = base; idx < p.count; ++idx) {
+            const bfloat16_t va = a[idx];
+            const bfloat16_t vb = b[idx];
+            out[idx] = (p.op == 0u) ? (va + vb) : (va * vb);
+        }
+    }
+}
+
+// 128-bit coalesced (8 bfloat16/thread) native-only fused silu_mul (matches main's fa * qs_ops_safe_sigmoid(fa)).
+kernel void qs_elemwise_gate_mul_bf16_v8(
+    const device bfloat16_t* a [[buffer(0)]],
+    const device bfloat16_t* b [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsElemParams& p   [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    const uint base = tid * 8u;
+    if (base >= p.count) return;
+    if (p.count - base >= 8u) {
+        const vec<bfloat16_t, 4> a0 = *(const device vec<bfloat16_t, 4>*)(a + base);
+        const vec<bfloat16_t, 4> a1 = *(const device vec<bfloat16_t, 4>*)(a + base + 4u);
+        const vec<bfloat16_t, 4> b0 = *(const device vec<bfloat16_t, 4>*)(b + base);
+        const vec<bfloat16_t, 4> b1 = *(const device vec<bfloat16_t, 4>*)(b + base + 4u);
         vec<bfloat16_t, 4> r0, r1;
-        if (p.op == 0u) {
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                r0[i] = bfloat16_t(float(a0[i]) + float(b0[i]));
-                r1[i] = bfloat16_t(float(a1[i]) + float(b1[i]));
-            }
-        } else if (p.op == 1u) {
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                r0[i] = bfloat16_t(float(a0[i]) * float(b0[i]));
-                r1[i] = bfloat16_t(float(a1[i]) * float(b1[i]));
-            }
-        } else {
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                const float fa0 = float(a0[i]);
-                const float s0 = (fa0 < -80.0f) ? 0.0f : (fa0 * qs_ops_safe_sigmoid(fa0));
-                r0[i] = bfloat16_t(s0 * float(b0[i]));
-                const float fa1 = float(a1[i]);
-                const float s1 = (fa1 < -80.0f) ? 0.0f : (fa1 * qs_ops_safe_sigmoid(fa1));
-                r1[i] = bfloat16_t(s1 * float(b1[i]));
-            }
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            const float fa0 = float(a0[i]);
+            const float s0 = (fa0 < -80.0f) ? 0.0f : (fa0 * qs_ops_safe_sigmoid(fa0));
+            r0[i] = bfloat16_t(s0 * float(b0[i]));
+            const float fa1 = float(a1[i]);
+            const float s1 = (fa1 < -80.0f) ? 0.0f : (fa1 * qs_ops_safe_sigmoid(fa1));
+            r1[i] = bfloat16_t(s1 * float(b1[i]));
         }
         *(device vec<bfloat16_t, 4>*)(out + base) = r0;
         *(device vec<bfloat16_t, 4>*)(out + base + 4u) = r1;
     } else {
         for (uint idx = base; idx < p.count; ++idx) {
             const float fa = float(a[idx]);
-            const float fb = float(b[idx]);
-            float r = 0.0f;
-            if (p.op == 0u) r = fa + fb;
-            else if (p.op == 1u) r = fa * fb;
-            else {
-                const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
-                r = s * fb;
-            }
-            out[idx] = bfloat16_t(r);
+            const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
+            out[idx] = bfloat16_t(s * float(b[idx]));
         }
     }
 }
@@ -174,6 +184,7 @@ inline float qs_apply_elem(float fa, float fb, uint op) {
     return fa / fb;
 }
 
+// Native bfloat broadcast add/mul/sub/div (0 runtime float->bfloat fptrunc).
 kernel void qs_elemwise_bcast_bf16(
     const device bfloat16_t* a       [[buffer(0)]],
     const device bfloat16_t* b       [[buffer(1)]],
@@ -191,7 +202,35 @@ kernel void qs_elemwise_bcast_bf16(
         oa += int64_t(idx) * p.a_strides[d];
         ob += int64_t(idx) * p.b_strides[d];
     }
-    out[tid] = bfloat16_t(qs_apply_elem(float(a[oa]), float(b[ob]), p.op));
+    const bfloat16_t va = a[oa];
+    const bfloat16_t vb = b[ob];
+    if (p.op == 0u) out[tid] = va + vb;
+    else if (p.op == 1u) out[tid] = va * vb;
+    else if (p.op == 3u) out[tid] = va - vb;
+    else out[tid] = va / vb;
+}
+
+// Native-only broadcast fused silu_mul (matches main's fa * qs_ops_safe_sigmoid(fa)).
+kernel void qs_elemwise_bcast_gate_mul_bf16(
+    const device bfloat16_t* a       [[buffer(0)]],
+    const device bfloat16_t* b       [[buffer(1)]],
+    device bfloat16_t* out           [[buffer(2)]],
+    constant QsBcastElemParams& p    [[buffer(3)]],
+    uint tid                         [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t oa = 0;
+    int64_t ob = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        oa += int64_t(idx) * p.a_strides[d];
+        ob += int64_t(idx) * p.b_strides[d];
+    }
+    const float fa = float(a[oa]);
+    const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
+    out[tid] = bfloat16_t(s * float(b[ob]));
 }
 
 kernel void qs_elemwise_bcast_f32(

@@ -35,11 +35,18 @@ pub const CORE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.Q
 pub const ARGMAX_PARTIALS_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, ARGMAX_PARTIALS_SOURCE);
 pub const TRANSCENDENTAL_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, TRANSCENDENTAL_SOURCE);
 
+pub const HeaderInput = common_header.HeaderInput;
+pub const CORE_HEADERS: []const HeaderInput = common_header.staticMslHeaders(CORE_SOURCE);
+pub const ARGMAX_PARTIALS_HEADERS: []const HeaderInput = common_header.staticMslHeaders(ARGMAX_PARTIALS_SOURCE);
+pub const TRANSCENDENTAL_HEADERS: []const HeaderInput = common_header.staticMslHeaders(TRANSCENDENTAL_SOURCE);
+
 pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_greedy_argmax_bf16",
     "qs_llm_greedy_argmax_f32",
     "qs_llm_gdn_step_bf16",
     "qs_llm_combine_bf16",
+    "qs_llm_paged_kv_append_bf16",
+    "qs_llm_kv_cow_copy_bf16",
 };
 
 pub const ARGMAX_PARTIALS_ENTRIES = [_][:0]const u8{
@@ -79,6 +86,24 @@ pub const GdnStepParams = extern struct {
     H: u32,
     DK: u32,
     DV: u32,
+};
+
+pub const PagedAppendParams = extern struct {
+    M: u32,
+    HKV: u32,
+    D: u32,
+    total_slots: u32,
+};
+
+pub const KvCowCopyParams = extern struct {
+    src_page: u32,
+    dst_page: u32,
+    copy_tokens: u32,
+    page_size: u32,
+    HKV: u32,
+    D: u32,
+    num_pages: u32,
+    _pad: u32,
 };
 
 pub const RmsResParams = extern struct {
@@ -190,6 +215,22 @@ comptime {
     if (@offsetOf(GdnStepParams, "H") != 4) @compileError("GdnStepParams.H offset mismatch");
     if (@offsetOf(GdnStepParams, "DK") != 8) @compileError("GdnStepParams.DK offset mismatch");
     if (@offsetOf(GdnStepParams, "DV") != 12) @compileError("GdnStepParams.DV offset mismatch");
+
+    if (@sizeOf(PagedAppendParams) != 16) @compileError("PagedAppendParams ABI size mismatch");
+    if (@offsetOf(PagedAppendParams, "M") != 0) @compileError("PagedAppendParams.M offset mismatch");
+    if (@offsetOf(PagedAppendParams, "HKV") != 4) @compileError("PagedAppendParams.HKV offset mismatch");
+    if (@offsetOf(PagedAppendParams, "D") != 8) @compileError("PagedAppendParams.D offset mismatch");
+    if (@offsetOf(PagedAppendParams, "total_slots") != 12) @compileError("PagedAppendParams.total_slots offset mismatch");
+
+    if (@sizeOf(KvCowCopyParams) != 32) @compileError("KvCowCopyParams ABI size mismatch");
+    if (@offsetOf(KvCowCopyParams, "src_page") != 0) @compileError("KvCowCopyParams.src_page offset mismatch");
+    if (@offsetOf(KvCowCopyParams, "dst_page") != 4) @compileError("KvCowCopyParams.dst_page offset mismatch");
+    if (@offsetOf(KvCowCopyParams, "copy_tokens") != 8) @compileError("KvCowCopyParams.copy_tokens offset mismatch");
+    if (@offsetOf(KvCowCopyParams, "page_size") != 12) @compileError("KvCowCopyParams.page_size offset mismatch");
+    if (@offsetOf(KvCowCopyParams, "HKV") != 16) @compileError("KvCowCopyParams.HKV offset mismatch");
+    if (@offsetOf(KvCowCopyParams, "D") != 20) @compileError("KvCowCopyParams.D offset mismatch");
+    if (@offsetOf(KvCowCopyParams, "num_pages") != 24) @compileError("KvCowCopyParams.num_pages offset mismatch");
+    if (@offsetOf(KvCowCopyParams, "_pad") != 28) @compileError("KvCowCopyParams._pad offset mismatch");
 
     if (@sizeOf(RmsResParams) != 16) @compileError("RmsResParams ABI size mismatch");
     if (@offsetOf(RmsResParams, "M") != 0) @compileError("RmsResParams.M offset mismatch");

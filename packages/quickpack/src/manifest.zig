@@ -2,7 +2,6 @@
 //! entrypoint resolution, shorthand spec parser, and deterministic YAML serializer.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
@@ -20,7 +19,7 @@ const Allocator = std.mem.Allocator;
 pub const manifest_max_bytes: usize = 4 * 1024 * 1024;
 pub const lock_max_bytes: usize = 4 * 1024 * 1024;
 pub const MANIFEST_SCHEMA_VERSION: i64 = 1;
-pub const LOCK_MAX_VERSION: i64 = 4;
+pub const LOCK_MAX_VERSION: i64 = 5;
 
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "schema",    "package",     "name",     "version",        "description",
@@ -48,6 +47,9 @@ pub const LOCK_V4_ROOT_KEYS = [_][]const u8{ "version", "sections" };
 pub const LOCK_V4_SECTION_KEYS = [_][]const u8{
     "backend", "os", "arch", "provided_backends", "resolution", "packages",
 };
+pub const LOCK_V5_SECTION_KEYS = [_][]const u8{
+    "backend", "os", "arch", "provided_backends", "build_mode", "resolution", "packages",
+};
 pub const EARLIER_V4_SECTION_KEYS = [_][]const u8{
     "gpu_family", "chip", "attested_features", "matched_targets",
 };
@@ -70,6 +72,15 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
     "base_identity_sha256", "commit",       "adapter",  "patches",
     "limits",               "install_path", "sha256",   "source_sha256",
     "prepared_sha256",      "edges",
+};
+/// Lock v5 (#1272, #1355) keeps `quickpack.lock` portable across machines/OSes by removing
+/// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`),
+/// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
+pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
+    "kind",                 "source",       "resolved",      "subdir",
+    "base_identity_sha256", "commit",       "adapter",       "patches",
+    "limits",               "install_path", "source_sha256", "prepared_sha256",
+    "built",                "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
 pub const LOCK_PATCH_KEYS = [_][]const u8{ "path", "sha256" };
@@ -114,6 +125,9 @@ pub const SourceKind = enum {
     }
 };
 
+/// Human-readable summary of the `isSafeName` character and structure rules.
+pub const PACKAGE_NAME_RULES = "allowed: 1..128 ASCII [A-Za-z0-9._-], no leading '-', not '.' or '..', no '..', and not a .git metadata name";
+
 /// Validates safe single-component names (dep names, runtime versions, filenames):
 /// non-empty, ASCII `[A-Za-z0-9._-]`, not `.`/`..`, no `..`, not starting with `-`,
 /// and not matching `isGitMetadataSegment`.
@@ -126,6 +140,15 @@ pub fn isSafeName(s: []const u8) bool {
         if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
     }
     return true;
+}
+
+/// Single owner for validating root `package.name` values (#1300).
+/// Called by `Manifest.initDefault` (`qpk init`) and `Manifest.parseFromYaml`.
+pub fn validatePackageName(name: []const u8) error{InvalidName}!void {
+    if (!isSafeName(name)) {
+        std.debug.print("qpk: invalid package.name '{s}' ({s})\n", .{ name, PACKAGE_NAME_RULES });
+        return error.InvalidName;
+    }
 }
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
@@ -315,19 +338,28 @@ pub fn isSafeGitUrl(u: []const u8) bool {
         std.mem.startsWith(u8, u, "git@");
 }
 
-/// Returns the dynamic library suffix for `os_name` (via `backend_catalog.dynamicLibSuffixForOsName`)
-/// or the host OS (`builtin.target.dynamicLibSuffix()`) when `os_name` is `null` (#787).
-pub fn dynamicLibSuffixForOs(os_name: ?[]const u8) []const u8 {
-    if (os_name) |os| {
-        if (backend_catalog.dynamicLibSuffixForOsName(os)) |ext| return ext;
-    }
-    return builtin.target.dynamicLibSuffix();
+pub const SharedLibFormat = backend_catalog.SharedLibFormat;
+pub const SharedLibTarget = backend_catalog.SharedLibTarget;
+pub const sharedLibTargetForOs = backend_catalog.sharedLibTargetForOs;
+pub const LIB_EXT_PLACEHOLDER = backend_catalog.LIB_EXT_PLACEHOLDER;
+
+/// Returns the dynamic library suffix for required target `os_name` via the single owner
+/// `backend_catalog.sharedLibTargetForOs` (#787, #1315). Never falls back to the host OS;
+/// empty or unknown OS names fail closed with `error.UnsupportedTargetOs`.
+pub fn dynamicLibSuffixForOs(os_name: []const u8) error{UnsupportedTargetOs}![]const u8 {
+    const info = backend_catalog.sharedLibTargetForOs(os_name) orelse return error.UnsupportedTargetOs;
+    return info.suffix;
 }
 
-/// Expands the single `{ext}` host-suffix placeholder (`backend_catalog.LIB_EXT_PLACEHOLDER`)
-/// in an entrypoint `library:` path using `dynamicLibSuffixForOs(os_name)` (#787).
-pub fn resolveLibraryPathAlloc(a: Allocator, raw: []const u8, os_name: ?[]const u8) Allocator.Error![]u8 {
-    return std.mem.replaceOwned(u8, a, raw, backend_catalog.LIB_EXT_PLACEHOLDER, dynamicLibSuffixForOs(os_name));
+/// Expands the single `{ext}` suffix placeholder (`backend_catalog.LIB_EXT_PLACEHOLDER`)
+/// in an entrypoint `library:` path using required target `os_name` (#787, #1315).
+pub fn resolveLibraryPathAlloc(
+    a: Allocator,
+    raw: []const u8,
+    os_name: []const u8,
+) (Allocator.Error || error{UnsupportedTargetOs})![]u8 {
+    const suffix = try dynamicLibSuffixForOs(os_name);
+    return std.mem.replaceOwned(u8, a, raw, backend_catalog.LIB_EXT_PLACEHOLDER, suffix);
 }
 
 // ── Per-Endpoint Module Entrypoints ──────────────────────────────────────────
@@ -361,8 +393,12 @@ pub const EntrypointSpec = struct {
         };
     }
 
-    /// Clones the entrypoint and expands `{ext}` in `library` for `os_name` (or host OS when `null`).
-    pub fn cloneResolved(self: *const EntrypointSpec, a: Allocator, os_name: ?[]const u8) !EntrypointSpec {
+    /// Clones the entrypoint and expands `{ext}` in `library` for required target `os_name`.
+    pub fn cloneResolved(
+        self: *const EntrypointSpec,
+        a: Allocator,
+        os_name: []const u8,
+    ) (Allocator.Error || error{UnsupportedTargetOs})!EntrypointSpec {
         const lib_d = try resolveLibraryPathAlloc(a, self.library, os_name);
         errdefer a.free(lib_d);
         const sym_d = if (self.symbol) |s| try a.dupe(u8, s) else null;
@@ -857,6 +893,7 @@ pub const Manifest = struct {
     has_package_section: bool = false,
     has_explicit_name: bool = false,
     has_explicit_version: bool = false,
+    package_kind: ?DepKind = null,
     publishable: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
@@ -868,6 +905,7 @@ pub const Manifest = struct {
     deps: std.ArrayListUnmanaged(DepSpec) = .empty,
 
     pub fn initDefault(allocator: Allocator, pkg_name: []const u8) !Manifest {
+        try validatePackageName(pkg_name);
         const name_dup = try allocator.dupe(u8, pkg_name);
         return .{
             .allocator = allocator,
@@ -1014,7 +1052,12 @@ pub const Manifest = struct {
         m.has_package_section = explicit_pkg_map != null;
         const pkg_map: *const qsyaml.Map = if (explicit_pkg_map) |pm| blk_pm: {
             pm.expectOnly(&PACKAGE_KEYS, null) catch return error.InvalidManifest;
-            _ = pm.getOptionalString("kind", null) catch return error.InvalidManifest;
+            if (pm.getOptionalString("kind", null) catch return error.InvalidManifest) |pk| {
+                m.package_kind = if (std.mem.eql(u8, pk, "library") or std.mem.eql(u8, pk, "libraries"))
+                    .lib
+                else
+                    DepKind.fromString(pk);
+            }
             _ = pm.getOptionalString("header", null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("language", null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("cli", null) catch return error.InvalidManifest;
@@ -1022,6 +1065,7 @@ pub const Manifest = struct {
         } else root_map;
 
         if (pkg_map.getOptionalString("name", null) catch return error.InvalidManifest) |n| {
+            try validatePackageName(n);
             const dup_n = try allocator.dupe(u8, n);
             allocator.free(m.name);
             m.name = dup_n;
@@ -1634,11 +1678,11 @@ pub fn validateQpkPathsSection(raw: []const u8, section: []const u8) error{Inval
 
 fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []const u8) [
     blk: {
-        @setEvalBranchQuota(200_000);
+        @setEvalBranchQuota(1_000_000);
         break :blk validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
     }
 ][]const u8 {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(1_000_000);
     const n = validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
     var out: [n][]const u8 = undefined;
     var idx: usize = 0;
@@ -1975,6 +2019,9 @@ pub const LockEntry = struct {
     /// Independently owned hex digests.
     source_sha256: ?[]u8 = null,
     prepared_sha256: ?[]u8 = null,
+    /// True in Lock v5 only when this entry's installed artifact was produced by executing
+    /// its `build:` step (so verification uses `.quickpack/.qpk-receipt` rather than `prepared_sha256`).
+    built: bool = false,
     /// Incoming dependency edges targeting this slot. Replaces `required_by`, `transitive`,
     /// `request_sha256`, `git_ref`, and `version`.
     edges: std.ArrayListUnmanaged(LockEdge) = .empty,
@@ -2049,6 +2096,7 @@ pub const LockEntry = struct {
             .sha256 = sha_d,
             .source_sha256 = src_sha_d,
             .prepared_sha256 = prep_sha_d,
+            .built = self.built,
             .edges = edges_d,
         };
     }
@@ -2219,6 +2267,8 @@ pub fn validateLockedCommit(entry: *const LockEntry) error{UnpinnedLockEntry}!vo
 /// Single owner for validating an immutable locked dependency pin:
 /// requires a `sha256-tree-v2` content digest for every entry AND a full commit SHA for
 /// remote sources (`.github`, `.git`, `.hf`). Returns the 64-hex tree digest slice.
+/// On Lock v5 `entry.sha256` mirrors `prepared_sha256`; on legacy Lock v4 it holds the v4
+/// on-disk `sha256` so read-only `qpk licenses` and `qpk notices` verify v4 built trees cleanly.
 pub fn validateLockedPin(entry: *const LockEntry) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile, UnpinnedLockEntry }![]const u8 {
     const hex = try requireTreeDigestV2(entry.sha256, entry.name);
     try validateLockedCommit(entry);
@@ -2681,7 +2731,7 @@ pub fn validateLockEntries(a: Allocator, entries: []const LockEntry, strict: boo
     }
 }
 
-const LockEntrySchema = enum { v1_v2, v3, v4 };
+const LockEntrySchema = enum { v1_v2, v3, v4, v5 };
 
 fn parsePackagesMap(
     allocator: Allocator,
@@ -2697,6 +2747,7 @@ fn parsePackagesMap(
         if (!isSafeName(name)) return error.InvalidName;
         const tbl = kv.value_ptr.asMap(name, null) catch return error.InvalidLockfile;
         switch (schema) {
+            .v5 => tbl.expectOnly(&LOCK_V5_ENTRY_KEYS, null) catch return error.InvalidLockfile,
             .v4 => tbl.expectOnly(&LOCK_V4_ENTRY_KEYS, null) catch return error.InvalidLockfile,
             .v3 => tbl.expectOnly(&LOCK_V3_ENTRY_KEYS, null) catch return error.InvalidLockfile,
             .v1_v2 => tbl.expectOnly(&LOCK_V1_V2_ENTRY_KEYS, null) catch return error.InvalidLockfile,
@@ -2745,8 +2796,8 @@ fn parsePackagesMap(
         }
 
         // Legacy v1/v2/v3 locks may still contain `license:` or `recipe:`; validate scalar type and ignore.
-        // Lock v4 refuses both via `LOCK_V4_ENTRY_KEYS` above.
-        if (schema != .v4) {
+        // Lock v4/v5 refuse both via `LOCK_V4_ENTRY_KEYS` / `LOCK_V5_ENTRY_KEYS` above.
+        if (schema != .v4 and schema != .v5) {
             _ = tbl.getOptionalString("license", null) catch return error.InvalidLockfile;
             _ = tbl.getOptionalString("recipe", null) catch return error.InvalidLockfile;
         }
@@ -2761,7 +2812,7 @@ fn parsePackagesMap(
                 const pm = item.asMap("patches", null) catch return error.InvalidLockfile;
                 pm.expectOnly(&LOCK_PATCH_KEYS, null) catch return error.InvalidLockfile;
                 const pp = pm.getString("path", null) catch return error.InvalidLockfile;
-                if (schema == .v4) {
+                if (schema == .v4 or schema == .v5) {
                     if (!isSafeRelPath(pp)) return error.InvalidPatch;
                 } else {
                     if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
@@ -2785,14 +2836,29 @@ fn parsePackagesMap(
         const ip_want = try store.lockInstallPath(allocator, kind, name);
         defer allocator.free(ip_want);
         if (!std.mem.eql(u8, ip_want, ip_given)) return error.InvalidLockfile;
-        const s_d = try allocator.dupe(u8, tbl.getString("sha256", null) catch return error.InvalidLockfile);
-        errdefer allocator.free(s_d);
 
-        _ = try parseTreeDigest(s_d);
         const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256");
         errdefer if (source_digest) |digest| allocator.free(digest);
-        const prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256");
+        var prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256");
         errdefer if (prepared_digest) |digest| allocator.free(digest);
+
+        const s_d: []u8 = if (schema == .v5) blk_v5: {
+            const pd = prepared_digest orelse return error.InvalidLockfile;
+            break :blk_v5 try allocator.dupe(u8, pd);
+        } else blk_old: {
+            const raw_s = tbl.getString("sha256", null) catch return error.InvalidLockfile;
+            _ = try parseTreeDigest(raw_s);
+            if (schema == .v4 and prepared_digest == null) {
+                prepared_digest = try allocator.dupe(u8, raw_s);
+            }
+            break :blk_old try allocator.dupe(u8, raw_s);
+        };
+        errdefer allocator.free(s_d);
+
+        const entry_built: bool = if (schema == .v5)
+            (tbl.getOptionalBool("built", null) catch return error.InvalidLockfile) orelse false
+        else
+            false;
 
         var edges: std.ArrayListUnmanaged(LockEdge) = .empty;
         errdefer {
@@ -2860,6 +2926,7 @@ fn parsePackagesMap(
             .sha256 = s_d,
             .source_sha256 = source_digest,
             .prepared_sha256 = prepared_digest,
+            .built = entry_built,
             .edges = edges,
         });
     }
@@ -2930,15 +2997,15 @@ fn writePackagesMap(
         defer allocator.free(derived_path);
         try w.print("\n{s}    install_path: ", .{base_indent});
         try qsyaml.writeScalar(w, derived_path);
-        try w.print("\n{s}    sha256: ", .{base_indent});
-        try qsyaml.writeScalar(w, e.sha256);
         if (e.source_sha256) |digest| {
             try w.print("\n{s}    source_sha256: ", .{base_indent});
             try qsyaml.writeScalar(w, digest);
         }
-        if (e.prepared_sha256) |digest| {
-            try w.print("\n{s}    prepared_sha256: ", .{base_indent});
-            try qsyaml.writeScalar(w, digest);
+        const portable_prepared = e.prepared_sha256 orelse e.sha256;
+        try w.print("\n{s}    prepared_sha256: ", .{base_indent});
+        try qsyaml.writeScalar(w, portable_prepared);
+        if (e.built) {
+            try w.print("\n{s}    built: true", .{base_indent});
         }
         if (e.edges.items.len > 0) {
             const edge_order = try allocator.alloc(usize, e.edges.items.len);
@@ -3016,14 +3083,43 @@ pub fn generateNoticesForEntries(
     return license.generateNotices(allocator, io, st, project_name, project_version, inputs);
 }
 
+pub const BuildMode = enum {
+    no_build,
+    build,
+
+    pub fn asString(self: BuildMode) []const u8 {
+        return switch (self) {
+            .no_build => "no-build",
+            .build => "build",
+        };
+    }
+
+    pub fn fromString(s: []const u8) ?BuildMode {
+        if (std.mem.eql(u8, s, "no-build")) return .no_build;
+        if (std.mem.eql(u8, s, "build")) return .build;
+        return null;
+    }
+
+    pub fn allowsBuilds(self: BuildMode) bool {
+        return self == .build;
+    }
+};
+
 pub const LockSection = struct {
     key: []u8,
     backend: []u8,
     os: []u8,
     arch: []u8,
     provided_backends: std.ArrayListUnmanaged([]u8) = .empty,
+    build_mode: BuildMode = .no_build,
     resolution: ?[64]u8 = null,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
+
+    /// Single owner for reading a lock section's build mode (#1355).
+    /// Every writer and verifier calls this instead of guessing from flags or digests.
+    pub fn buildMode(self: *const LockSection) BuildMode {
+        return self.build_mode;
+    }
 
     pub fn deinit(self: *LockSection, a: Allocator) void {
         a.free(self.key);
@@ -3060,6 +3156,7 @@ pub const LockSection = struct {
 
     pub fn clone(self: *const LockSection, a: Allocator) Allocator.Error!LockSection {
         var out = try initCopy(a, self.key, self.backend, self.os, self.arch);
+        out.build_mode = self.build_mode;
         out.resolution = self.resolution;
         errdefer out.deinit(a);
         try out.provided_backends.ensureTotalCapacity(a, self.provided_backends.items.len);
@@ -3104,7 +3201,7 @@ pub const LockSection = struct {
         defer a.free(packages);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         for ([_][]const u8{
-            "qpk-resolution-v4",
+            "qpk-resolution-v5",
             project,
             self.key,
             if (builds) "build" else "no-build",
@@ -3156,10 +3253,12 @@ pub const LockSection = struct {
         expected: [64]u8,
         inputs: [32]u8,
         sort_lists: bool,
+        builds: bool,
     };
 
-    /// Pure read-only `"qpk-resolution-v4"` fingerprint check for `self` relative to `project_dir_fd`
+    /// Pure read-only `"qpk-resolution-v5"` fingerprint check for `self` relative to `project_dir_fd`
     /// (zero `fetcher.zig` / CWD dependencies; shared by `resolution.zig` and `quickpack_lookup`).
+    /// Always reads `self.buildMode()` rather than guessing `{false, true}` (#1355).
     pub fn checkFingerprintInDir(
         self: *const LockSection,
         a: Allocator,
@@ -3168,22 +3267,21 @@ pub const LockSection = struct {
         fixed_builds: ?bool,
     ) !?SectionFingerprintMatch {
         const locked = self.resolution orelse return error.IncompleteResolution;
-        const build_modes: []const bool = if (fixed_builds) |b|
-            (if (b) &.{true} else &.{false})
-        else
-            &.{ false, true };
+        const sec_builds = self.buildMode().allowsBuilds();
+        if (fixed_builds) |fb| {
+            if (fb != sec_builds) return null;
+        }
 
         const inputs = try prepareInputsInDir(m, project_dir_fd);
         for ([_]bool{ true, false }) |sort_lists| {
-            for (build_modes) |builds| {
-                const candidate = try self.fingerprintOrder(a, m, builds, inputs, sort_lists);
-                if (std.mem.eql(u8, &locked, &candidate)) {
-                    return .{
-                        .expected = candidate,
-                        .inputs = inputs,
-                        .sort_lists = sort_lists,
-                    };
-                }
+            const candidate = try self.fingerprintOrder(a, m, sec_builds, inputs, sort_lists);
+            if (std.mem.eql(u8, &locked, &candidate)) {
+                return .{
+                    .expected = candidate,
+                    .inputs = inputs,
+                    .sort_lists = sort_lists,
+                    .builds = sec_builds,
+                };
             }
         }
         return null;
@@ -3202,6 +3300,11 @@ pub const LockSection = struct {
         defer a.free(expected_key);
         if (!std.mem.eql(u8, self.key, expected_key)) return error.InvalidLockfile;
         try validateLockEntries(a, self.entries.items, true);
+        if (self.build_mode == .no_build) {
+            for (self.entries.items) |*e| {
+                if (e.built) return error.InvalidLockfile;
+            }
+        }
     }
 
     pub fn generateNotices(
@@ -3236,8 +3339,10 @@ pub const Lockfile = struct {
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
     /// Legacy v2/v3 resolution digest (and single-section working buffer).
     resolution: ?[64]u8 = null,
-    /// Set to `1`, `2`, or `3` when parsed from a legacy lockfile; `null` for v4.
+    /// Set to `1`, `2`, or `3` when parsed from a legacy lockfile; `null` for v4/v5.
     legacy_version: ?u8 = null,
+    /// True when parsed from a triple-keyed v4 lockfile (subject to `lock_reader.Policy.v4`).
+    v4_lock: bool = false,
     /// Set by `lock_reader` `.rewrite` when dropping sections from an earlier per-device v4 lock.
     earlier_v4_dropped_sections: usize = 0,
     earlier_v4_dropped_triples: std.ArrayListUnmanaged([]u8) = .empty,
@@ -3264,6 +3369,7 @@ pub const Lockfile = struct {
         errdefer out.deinit();
         out.resolution = self.resolution;
         out.legacy_version = self.legacy_version;
+        out.v4_lock = self.v4_lock;
         out.earlier_v4_dropped_sections = self.earlier_v4_dropped_sections;
         try out.earlier_v4_dropped_triples.ensureTotalCapacity(a, self.earlier_v4_dropped_triples.items.len);
         for (self.earlier_v4_dropped_triples.items) |t| {
@@ -3404,53 +3510,58 @@ pub const Lockfile = struct {
         const root_map = doc.asMap(null) catch return error.InvalidLockfile;
         const version = root_map.getInt(i64, "version", null) catch return error.InvalidLockfile;
 
-        if (version == 4) {
+        if (version == 5 or version == 4) {
             root_map.expectOnly(&LOCK_V4_ROOT_KEYS, null) catch return error.InvalidLockfile;
             const secs_map = root_map.getMap("sections", null) catch return error.InvalidLockfile;
 
             // Detect earlier per-device v4 locks before `expectOnly` so callers receive
             // `LockFromEarlierQpk` instead of `LockfileMalformed` (#953 §2 / R1).
-            var is_earlier_v4 = false;
-            var pre_it = secs_map.entries.iterator();
-            while (pre_it.next()) |skv| {
-                const sec_key = skv.key_ptr.*;
-                if (std.mem.indexOfScalar(u8, sec_key, '+') != null) {
-                    is_earlier_v4 = true;
-                    break;
-                }
-                const stbl = skv.value_ptr.asMap(sec_key, null) catch return error.InvalidLockfile;
-                for (EARLIER_V4_SECTION_KEYS) |old_key| {
-                    if (stbl.get(old_key) != null) {
+            if (version == 4) {
+                var is_earlier_v4 = false;
+                var pre_it = secs_map.entries.iterator();
+                while (pre_it.next()) |skv| {
+                    const sec_key = skv.key_ptr.*;
+                    if (std.mem.indexOfScalar(u8, sec_key, '+') != null) {
                         is_earlier_v4 = true;
                         break;
                     }
-                }
-                if (is_earlier_v4) break;
-            }
-            if (is_earlier_v4) {
-                if (!rewrite_earlier_v4) return error.LockFromEarlierQpk;
-                var count_it = secs_map.entries.iterator();
-                while (count_it.next()) |skv| {
-                    lf.earlier_v4_dropped_sections += 1;
-                    const sec_key = skv.key_ptr.*;
-                    const triple_slice = if (std.mem.indexOfScalar(u8, sec_key, '+')) |plus|
-                        sec_key[0..plus]
-                    else
-                        sec_key;
-                    if (triple_slice.len > 0) {
-                        try appendUniqueOwnedStr(allocator, &lf.earlier_v4_dropped_triples, triple_slice);
+                    const stbl = skv.value_ptr.asMap(sec_key, null) catch return error.InvalidLockfile;
+                    for (EARLIER_V4_SECTION_KEYS) |old_key| {
+                        if (stbl.get(old_key) != null) {
+                            is_earlier_v4 = true;
+                            break;
+                        }
                     }
+                    if (is_earlier_v4) break;
                 }
-                sortOwnedStrings(lf.earlier_v4_dropped_triples.items);
-                return lf;
+                if (is_earlier_v4) {
+                    if (!rewrite_earlier_v4) return error.LockFromEarlierQpk;
+                    var count_it = secs_map.entries.iterator();
+                    while (count_it.next()) |skv| {
+                        lf.earlier_v4_dropped_sections += 1;
+                        const sec_key = skv.key_ptr.*;
+                        const triple_slice = if (std.mem.indexOfScalar(u8, sec_key, '+')) |plus|
+                            sec_key[0..plus]
+                        else
+                            sec_key;
+                        if (triple_slice.len > 0) {
+                            try appendUniqueOwnedStr(allocator, &lf.earlier_v4_dropped_triples, triple_slice);
+                        }
+                    }
+                    sortOwnedStrings(lf.earlier_v4_dropped_triples.items);
+                    return lf;
+                }
+                lf.v4_lock = true;
             }
 
+            const entry_schema: LockEntrySchema = if (version == 5) .v5 else .v4;
+            const section_keys: []const []const u8 = if (version == 5) &LOCK_V5_SECTION_KEYS else &LOCK_V4_SECTION_KEYS;
             var sit = secs_map.entries.iterator();
             while (sit.next()) |skv| {
                 const sec_key = skv.key_ptr.*;
                 if (sec_key.len == 0) return error.InvalidLockfile;
                 const stbl = skv.value_ptr.asMap(sec_key, null) catch return error.InvalidLockfile;
-                stbl.expectOnly(&LOCK_V4_SECTION_KEYS, null) catch return error.InvalidLockfile;
+                stbl.expectOnly(section_keys, null) catch return error.InvalidLockfile;
 
                 const backend_s = stbl.getString("backend", null) catch return error.InvalidLockfile;
                 const os_s = stbl.getString("os", null) catch return error.InvalidLockfile;
@@ -3458,6 +3569,11 @@ pub const Lockfile = struct {
 
                 var sec = try LockSection.initCopy(allocator, sec_key, backend_s, os_s, arch_s);
                 errdefer sec.deinit(allocator);
+
+                if (version == 5) {
+                    const bm_s = stbl.getString("build_mode", null) catch return error.InvalidLockfile;
+                    sec.build_mode = BuildMode.fromString(bm_s) orelse return error.InvalidLockfile;
+                }
 
                 if (stbl.getOptionalList("provided_backends", null) catch return error.InvalidLockfile) |arr| {
                     for (arr) |item| {
@@ -3471,7 +3587,7 @@ pub const Lockfile = struct {
                     sec.resolution = digest[0..64].*;
                 }
                 const pkgs = stbl.getMap("packages", null) catch return error.InvalidLockfile;
-                try parsePackagesMap(allocator, pkgs, .v4, &sec.entries);
+                try parsePackagesMap(allocator, pkgs, entry_schema, &sec.entries);
                 try sec.validate(allocator);
                 if (lf.findSection(sec.key) != null) return error.InvalidLockfile;
                 try lf.sections.append(allocator, sec);
@@ -3509,13 +3625,13 @@ pub const Lockfile = struct {
         return lf;
     }
 
-    /// Serializes a Lock v4 multi-section YAML document with sections sorted by `key`.
+    /// Serializes a Lock v5 multi-section portable YAML document with sections sorted by `key`.
     pub fn serialize(self: *const Lockfile, allocator: Allocator) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 4\n");
+        try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 5\n");
         if (self.sections.items.len == 0) {
             try w.writeAll("sections: {}\n");
             return aw.toOwnedSlice();
@@ -3547,6 +3663,7 @@ pub const Lockfile = struct {
                 try w.writeAll("    provided_backends:\n");
                 try writeStringList(w, allocator, sec.provided_backends.items, true);
             }
+            try w.print("    build_mode: {s}\n", .{sec.buildMode().asString()});
             if (sec.resolution) |res| {
                 try w.print("    resolution: \"{s}\"\n", .{&res});
             } else {
@@ -3641,16 +3758,17 @@ test "Q1 distinguishes v4 locks from legacy v1, v2, and v3" {
     try std.testing.expectEqual(@as(?u8, 3), v3.legacy_version);
     try std.testing.expect(v3.isLegacy());
 
-    const empty_v4_bytes = try v1.serialize(a);
-    defer a.free(empty_v4_bytes);
+    const empty_v5_bytes = try v1.serialize(a);
+    defer a.free(empty_v5_bytes);
     try std.testing.expectEqualStrings(
-        "# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 4\nsections: {}\n",
-        empty_v4_bytes,
+        "# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 5\nsections: {}\n",
+        empty_v5_bytes,
     );
-    var parsed_v4 = try Lockfile.decodeForReader(a, empty_v4_bytes);
-    defer parsed_v4.deinit();
-    try std.testing.expect(!parsed_v4.isLegacy());
-    try std.testing.expectEqual(@as(usize, 0), parsed_v4.sections.items.len);
+    var parsed_v5 = try Lockfile.decodeForReader(a, empty_v5_bytes);
+    defer parsed_v5.deinit();
+    try std.testing.expect(!parsed_v5.isLegacy());
+    try std.testing.expect(!parsed_v5.v4_lock);
+    try std.testing.expectEqual(@as(usize, 0), parsed_v5.sections.items.len);
 }
 
 test "Q1 v4 lock binds section_key, target predicates, and build mode with canonical round trip" {
@@ -3674,19 +3792,48 @@ test "Q1 v4 lock binds section_key, target predicates, and build mode with canon
     var m = try Manifest.parseFromYaml(a, "package:\n  name: demo\n");
     defer m.deinit();
     const recipes: [32]u8 = @splat(0);
+    sec.build_mode = .build;
     sec.resolution = try sec.fingerprint(a, &m, true, recipes);
     const bytes = try lf.serialize(a);
     defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\n    build_mode: build\n") != null);
     var parsed = try Lockfile.decodeForReader(a, bytes);
     defer parsed.deinit();
     const again = try parsed.serialize(a);
     defer a.free(again);
     try std.testing.expectEqualStrings(bytes, again);
     const psec = parsed.findSection("metal/macos/arm64").?;
+    try std.testing.expectEqual(BuildMode.build, psec.buildMode());
     const same = try psec.fingerprint(a, &m, true, recipes);
     const skipped = try psec.fingerprint(a, &m, false, recipes);
     try std.testing.expectEqualStrings(&psec.resolution.?, &same);
     try std.testing.expect(!std.mem.eql(u8, &same, &skipped));
+    // Lock v5 requires valid `build_mode: build | no-build` on every section (#1355).
+    const v5_missing_bm =
+        \\version: 5
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    resolution: null
+        \\    packages: {}
+        \\
+    ;
+    try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, v5_missing_bm));
+    const v5_bad_bm =
+        \\version: 5
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    build_mode: maybe
+        \\    resolution: null
+        \\    packages: {}
+        \\
+    ;
+    try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, v5_bad_bm));
 }
 
 test "Q1 optional source and prepared digests round trip and reject malformed values" {
@@ -3701,16 +3848,20 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     const prepared_only = base ++ "        prepared_sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n";
     const want_src = TREE_DIGEST_PREFIX ++ source;
     const want_prep = TREE_DIGEST_PREFIX ++ prepared;
+    // All four v4 fixtures normalize to v5 (`prepared_sha256` always populated, `sha256:` omitted).
     for ([_][]const u8{ base, with_source, prepared_only, with_both }, 0..) |fixture, i| {
         var lf = try Lockfile.decodeForReader(a, fixture);
         defer lf.deinit();
+        try std.testing.expect(lf.v4_lock);
         const bytes = try lf.serialize(a);
         defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "\n        sha256:") == null);
         var parsed = try Lockfile.decodeForReader(a, bytes);
         defer parsed.deinit();
+        try std.testing.expect(!parsed.v4_lock);
         const entry = parsed.sections.items[0].findEntry("demo").?;
         try std.testing.expectEqualStrings(if (i == 1 or i == 3) want_src else "", entry.source_sha256 orelse "");
-        try std.testing.expectEqualStrings(if (i > 1) want_prep else "", entry.prepared_sha256 orelse "");
+        try std.testing.expectEqualStrings(want_prep, entry.prepared_sha256 orelse "");
         const again = try parsed.serialize(a);
         defer a.free(again);
         try std.testing.expectEqualStrings(bytes, again);
@@ -3719,6 +3870,10 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
             try std.testing.expectError(error.InvalidLockfile, parsed.serialize(a));
         }
     }
+    // Lock v5 explicitly rejects legacy post-build `sha256:` key and missing `prepared_sha256:`.
+    const v5_with_sha =
+        "version: 5\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n    build_mode: no-build\n    resolution: null\n    packages:\n      demo:\n        kind: libs\n        source: path\n        resolved: path:upstream\n        base_identity_sha256: \"" ++ base_id ++ "\"\n        install_path: .quickpack/libs/demo\n        sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n        prepared_sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n        edges:\n          - from: \"root:app\"\n            want: head\n";
+    try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, v5_with_sha));
     for ([_][]const u8{
         base ++ "        source_sha256: null\n",
         base ++ "        source_sha256: short\n",
@@ -3955,5 +4110,40 @@ test "error-path: Manifest.providedBackendsAlloc" {
             }
         }
     }.providedBackends, .{&m});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: validatePackageName" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    try validatePackageName("control-app");
+    try validatePackageName("pkg_1.2");
+
+    for ([_][]const u8{ "", "a b", "a/b", "a..b", "root:x", ".git", ".GIT", "-x", ".", ".." }) |bad| {
+        try std.testing.expectError(error.InvalidName, validatePackageName(bad));
+        try std.testing.expectError(error.InvalidName, Manifest.initDefault(gpa, bad));
+    }
+
+    // Both `package.name` and root-level `name:` go through `validatePackageName` (#1300).
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "package:\n  name: \"\"\n"));
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "package:\n  name: \"a b\"\n"));
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "name: \"\"\n"));
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "name: \"a b\"\n"));
+
+    var ok_init = try Manifest.initDefault(gpa, "control-app");
+    defer ok_init.deinit();
+    try std.testing.expectEqualStrings("control-app", ok_init.name);
+
+    var ok_parse = try Manifest.parseFromYaml(gpa, "package:\n  name: control-app\n");
+    defer ok_parse.deinit();
+    try std.testing.expectEqualStrings("control-app", ok_parse.name);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator) !void {
+            try validatePackageName("control-app");
+            var m = try Manifest.initDefault(a, "control-app");
+            defer m.deinit();
+        }
+    }.runCheck, .{});
     try std.testing.expect(runs >= 2);
 }

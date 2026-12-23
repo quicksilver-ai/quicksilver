@@ -75,7 +75,7 @@ qpk=$(command -v "${QPK:-qpk}") || { echo "Set QPK to the qpk binary" >&2; exit 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/qpk-adapters.XXXXXXXX")
 tmp=$(cd "$tmp" && pwd)
 if [[ -z ${QPK_KEEP_EVIDENCE:-} ]]; then
-  trap 'rm -rf "$tmp"' EXIT
+  trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 else
   echo "Evidence directory $tmp"
 fi

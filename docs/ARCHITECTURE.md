@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22. We checked the backend plugins diagram against cbcb65dc on 2026-12-22, and the runtime object list against 74cfb143 on 2026-12-22. We checked the quickcache paragraph against aab72e36 on 2026-12-22. We checked the CUDA math modes against f721f4ed on 2026-12-22. We checked Precision Rules, Math Order Selection and the `mlx_*` kernel subsection against 57ce688c on 2026-12-23. The maintainers set the `mlx_*` kernel rule on 2026-12-22.
 
 ## Summary
 
@@ -34,7 +34,7 @@ This table owns the "Status on main" column. The [project scope](EPIC.md#scope) 
 | Kind | Package | Status on main | qpk shorthand |
 | --- | --- | --- | --- |
 | `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | `backend:metal`: Yes |
-| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the `mlx_safe` math mode return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | `backend:cuda`: Yes |
+| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the Metal-only math modes (`mlx_safe`, `mlx_stock`; see [Precision Rules](#precision-rules)) return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | `backend:cuda`: Yes |
 | `rdna4_hsa` | `quickrdna4` | Stub for direct AMD RDNA 4 HSA queues (`src/backend/rdna4_hsa.zig`). Device creation returns `UnsupportedOperation`. | `backend:rdna4`: No |
 | `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | `backend:hip`: No |
 
@@ -75,7 +75,7 @@ The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init_v3` h
 
 An image is one loaded binary, such as a host program that links `libquicksilver`, or `libquickmetal.dylib`. Each image keeps its own copy of the Metal backend's C globals. Code in one image does not know the handles that another image created. So every operation on a backend handle must go through the vtable of the backend that created it. A native object, such as an external `MTLSharedEvent`, may cross images only when a caller passes it explicitly.
 
-Each runtime object that wraps a backend handle (`Device`, `Stream`, `Event`, `Pipeline`, `Buffer`, `Encoder`) stores the vtable that created it, and calls only that vtable. This holds for the native API and for `src/mlx_compat/mlx.zig`, which the `mlx_*` C exports use.
+Each runtime object that wraps a backend handle stores the vtable that created it, and calls only that vtable. These objects include `Device`, `Stream`, `Event`, `Pipeline`, `Buffer`, `CommandBuffer` and `Encoder`. `GpuHold` and `WrapCache` in `src/buffer.zig` also store the vtable. This holds for the native API and for `src/mlx_compat/mlx.zig`, which the `mlx_*` C exports use.
 
 <details>
 <summary>How zigcheck keeps this rule</summary>
@@ -129,7 +129,9 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
-`src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call. Host KV-cache state ownership lives in `src/kv/ledger.zig` (`quicksilver.kv.Ledger`).
+`src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
+
+`packages/quickcache` owns the validity of the KV cache and the recurrent state through a ledger with no GPU dependency (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`). The KV data itself stays in GPU buffers. The [KV ownership spec](specs/kv-ownership.md) gives the rules.
 
 ---
 
@@ -142,6 +144,14 @@ zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
 ```
 
 This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/libquicksilver.so` on Linux.
+
+### Which kernels the `mlx_*` layer runs
+
+The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`, chosen by MLX's own selection rules. Today only some operations run on the stock kernels. `src/mlx_compat/stock_route.zig` routes the matmul family, and `src/mlx_compat/mlx.zig` and `src/mlx_compat/stock_binary.zig` call other stock kernels directly. The checklist in [issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) records which operations have moved and which still use Quicksilver kernels.
+
+- A Quicksilver kernel may stay on this path only when it is measured faster and bit-identical, with a speed table and bit proof for each kernel.
+- A PR that routes an operation to the stock kernel must also delete the Quicksilver kernel it replaces from the `mlx_*` path.
+- Native Quicksilver callers, such as the Qwen4 plugin with its TurboNAX kernel library, keep their own kernels.
 
 ### Exported Symbols
 
@@ -169,9 +179,13 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Precision Rules
 
-- `src/backend/math_mode.zig` owns `MathMode` (`fast`, `precise`, `mlx_safe`) and its per-target compiler flag tables (`spec`, `metalCompileOptions`). `src/metal_units.zig` declares the math modes of each Metal kernel unit; for each unit in `static_units`, the first mode in its `modes` list is its safe mode, `precise` (`MTLMathModeSafe` with precise FP32 functions and contraction off) or `mlx_safe` (`MTLMathModeSafe` with fast FP32 functions and contraction on), read through `metal_units.primaryMode` (and `metal_units.elemUnitFor` in `src/mlx_compat/mlx.zig`). The `get*Pso` functions in `src/ops.zig` read that safe mode directly from `src/metal_units.zig`; the `src/mlx_nax_*.zig` and `src/mlx_mxfp.zig` files still set their own mode, which today matches their unit. Some units also declare `fast`, such as the GEMM, NAX and microscaling floating-point (MXFP) units. Their pipelines compile with `fast` under the default `fast_lossless` order, and with the safe mode under `MathOrder.mlx`.
+- `src/backend/math_mode.zig` owns `MathMode` (`fast`, `precise`, `mlx_safe`, `mlx_stock`) and its per-target compiler flag tables (`spec`, `metalCompileOptions`). `src/metal_units.zig` declares the math modes of each Metal kernel unit.
+- For each unit in `static_units`, the first mode in its `modes` list is its safe mode. That mode is `precise` (`MTLMathModeSafe` with precise FP32 functions and contraction off) or `mlx_safe` (`MTLMathModeSafe` with fast FP32 functions and contraction on). Code reads it through `metal_units.primaryMode` (and `metal_units.elemUnitFor` in `src/mlx_compat/mlx.zig`).
+- The `get*Pso` functions in `src/ops.zig`, `src/mlx_nax_gemm.zig`, `src/mlx_nax_qmm.zig` and `src/mlx_mxfp.zig` read the unit's declared mode from `src/metal_units.zig`. For native callers, most pipelines compile in that mode in both orders (`math_mode.resolvePrimaryMode`). The next item names the exceptions.
+- Among `static_units`, the NAX SDPA unit and the microscaling floating-point (MXFP) unit still declare `fast` as recorded speed exceptions. For native callers, their pipelines compile with `fast` under the default `fast_lossless` order and with the safe mode under `MathOrder.mlx`. The comments on those `static_units` entries give the measured reason.
+- A unit that the `mlx_*` ABI reaches can declare `mlx_stock` as its last mode. `mlx_stock` is `MTLMathModeSafe` with precise FP32 functions and contraction on. It matches stock MLX's `-fno-fast-math` metallib build. `math_mode.resolveMode` picks the mode: `mlx_stock` for the `MathCaller.mlx_abi` caller in every order, and the unit's native modes otherwise.
 - Some operations promote `bfloat16` inputs to `float32` inside the kernel. They include `rmsNorm`, `softmaxAxis` (its default precise path), `sdpa` and `sigmoid`. They also include `q4G64Gemm`, `q2G64Gemm`, `bf16GemmNn` and `bf16GemmNt`. These kernels cast back to `bfloat16` on output.
-- `src/metal/qs_prelude.h` defines `bfloat16_t` overloads of common math functions for custom Metal kernels. Each overload computes in `float` and casts back.
+- `packages/mlx_stock_metal/jit/utils_preamble.metal` provides verbatim Stock MLX 0.33.0 `metal::utils()` (`bfloat16_t` math overloads, `precise`/`fast` helpers, `complex64_t`) for custom Metal kernels.
 
 ### Determinism Rules
 
@@ -181,7 +195,13 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Math Order Selection
 
-`MathOrder` (`quicksilver.MathOrder`, `QsMathOrder`) selects one of two fixed reduction orders. The default, `fast_lossless`, uses Quicksilver's own order. The `mlx` order matches MLX, for parity checks against MLX. `QUICKSILVER_MATH_ORDER` sets the default ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it.
+`MathOrder` (`quicksilver.MathOrder`, `QsMathOrder`) selects one of two fixed reduction orders. The default, `fast_lossless` (`0`), uses Quicksilver's own order. The `mlx` order (`1`) matches stock MLX.
+
+Every op takes the order as a parameter (`order: MathOrder`); no op reads a process setting.
+
+- The `mlx_*` ABI always passes `.mlx` (`abi_order` in `src/mlx_compat/mlx.zig`). Calls through the `mlx_abi` entry points pass `MathCaller.mlx_abi` and so compile in `mlx_stock`. Row MO-3 in `src/zigcheck/rows/mo.zig` lists the modules that have them. Two `mlx_*` paths compile in `mlx_safe` instead: the stock MLX kernels routed through `src/mlx_compat/stock_route.zig`, and `mlx_fast_metal_kernel_apply`. So the `mlx_*` ABI gives stock MLX 0.33.0's bits whatever the process default is (#562, #919).
+- The native API has a process default: `fast_lossless` unless `QUICKSILVER_MATH_ORDER=mlx` is set ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it. `llm.Step` reads the default once in `Step.begin` and passes it to every op of the step.
+- `zigcheck` rows MO-1 and MO-2 hold this: only the owners read the default, and `mlx.zig` cannot name `fast_lossless` or the `fast` compile mode. Row MO-3 (`src/zigcheck/rows/mo.zig`) requires `mlx.zig` to call the `mlx_abi` entry point when one exists.
 
 ---
 
@@ -191,7 +211,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 
 | Package | Role |
 | :--- | :--- |
-| `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies and backend plugins, adapts external repositories, applies patches and checks licenses. |
+| `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies, backend plugins and vendored packages from external repositories, applies patches and checks licenses. |
 | `quickdevice` | Probes the hardware, writes the device profile `~/.quickdevice/device.yaml`, loads and selects serving recipes, and exposes a C ABI (`packages/quickdevice/include/quickdevice.h`). |
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
 | `quickengine` | A C ABI engine (`qs_engine_v1`, `mlx_serve_engine_v1`) with no `libmlx` dependency. |
