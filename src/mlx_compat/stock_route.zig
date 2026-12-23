@@ -2665,12 +2665,12 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
 /// Availability table for bf16 vendored kernels instantiated under `packages/groups/gather/`:
 /// - gs in {64, 128}, bits == 8: transposed vectors and matrices (`#579`).
 /// - gs in {64, 128}, bits == 6: transposed vectors (`#579`).
-/// - gs == 64, bits in {2, 4}: `affine_qmv_fast` and `affine_qmv` single-row decode (`#1360`).
+/// - gs == 64, bits in {2, 4}: all transposed vectors and matrices (`#1358`, `#1360`).
 /// Never alters MLX's choice; uninstantiated choices decline to `.legacy_fallback`.
 fn isBf16StockAvailable(call: QmmCall, choice: MlxQmmChoice) bool {
     if (call.group_size == 64 and (call.bits == 4 or call.bits == 2)) {
         return switch (choice) {
-            .qmv_fast, .qmv => true,
+            .qmv_quad, .qmv_wide, .qmv_fast, .qmv, .qmv_nax, .qmv_mma, .qmm_t_nax_splitk, .qmm_t_nax, .qmm_t_splitk, .qmm_t => true,
             else => false,
         };
     }
@@ -2980,58 +2980,63 @@ const QmmDims = struct {
     transpose: bool,
 };
 
-const QMM_NAX_KERNELS: [16][:0]const u8 = blk: {
-    var out: [16][:0]const u8 = undefined;
-    for ([_]u32{ 64, 128 }, 0..) |gs, g| {
-        for ([_][]const u8{
-            "_gs_{d}_b_8_hgs_0_alN_0_batch_0_bm_32_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_32_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
-            "_splitk",
-        }, 0..) |fmt, i| out[g * 6 + i] = if (i == 5)
-            std.fmt.comptimePrint("affine_qmm_t_nax_splitk_bfloat16_t_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{gs})
-        else
-            std.fmt.comptimePrint("affine_qmm_t_nax_bfloat16_t" ++ fmt, .{gs});
+const QMM_NAX_KERNELS: [29][:0]const u8 = blk: {
+    @setEvalBranchQuota(50_000);
+    var out: [29][:0]const u8 = undefined;
+    var i: usize = 0;
+    for ([_][2]u32{ .{ 64, 2 }, .{ 64, 4 }, .{ 64, 8 }, .{ 128, 8 } }) |gb| {
+        const gs = gb[0];
+        const b = gb[1];
+        for ([_]u32{ 32, 64 }) |bm| {
+            for ([_]u32{ 0, 1 }) |al| {
+                out[i] = std.fmt.comptimePrint("affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_{d}_bn_64_wm_2_wn_2", .{ gs, b, al, bm });
+                i += 1;
+            }
+        }
+        out[i] = std.fmt.comptimePrint("affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ gs, b });
+        out[i + 1] = std.fmt.comptimePrint("affine_qmm_t_nax_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ gs, b });
+        i += 2;
     }
-    for ([_][2]u32{ .{ 64, 6 }, .{ 64, 8 }, .{ 128, 6 }, .{ 128, 8 } }, 12..) |k, i|
+    for ([_][2]u32{ .{ 64, 4 }, .{ 64, 6 }, .{ 64, 8 }, .{ 128, 6 }, .{ 128, 8 } }) |k| {
         out[i] = std.fmt.comptimePrint("affine_qmv_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_8_bn_32", .{ k[0], k[1] });
+        i += 1;
+    }
+    std.debug.assert(i == out.len);
     break :blk out;
 };
 
-const QMM_PLAIN_KERNELS: [66][:0]const u8 = blk: {
-    @setEvalBranchQuota(50_000);
-    var out: [66][:0]const u8 = undefined;
+const QMM_PLAIN_KERNELS: [98][:0]const u8 = blk: {
+    @setEvalBranchQuota(80_000);
+    var out: [98][:0]const u8 = undefined;
     var i: usize = 0;
-    for ([_]u32{ 64, 128 }) |gs| {
+    for ([_][2]u32{ .{ 64, 2 }, .{ 64, 4 }, .{ 64, 8 }, .{ 128, 8 } }) |gb| {
         for ([_]u32{ 0, 1 }) |al| {
-            out[i] = std.fmt.comptimePrint("affine_qmm_t_splitk_bfloat16_t_gs_{d}_b_8_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ gs, al });
-            out[i + 1] = std.fmt.comptimePrint("affine_qmm_t_bfloat16_t_gs_{d}_b_8_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ gs, al });
+            out[i] = std.fmt.comptimePrint("affine_qmm_t_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ gb[0], gb[1], al });
+            out[i + 1] = std.fmt.comptimePrint("affine_qmm_t_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ gb[0], gb[1], al });
             i += 2;
         }
-        for ([_]u32{ 6, 8 }) |b| {
-            for ([_][]const u8{ "16_tm_1", "16_tm_2", "32_tm_1" }) |bn_tm| {
-                out[i] = std.fmt.comptimePrint("affine_qmv_mma_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_4_bn_{s}", .{ gs, b, bn_tm });
-                i += 1;
-            }
-            out[i] = std.fmt.comptimePrint("affine_qmv_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_0_r_4", .{ gs, b });
+    }
+    for ([_][2]u32{ .{ 64, 2 }, .{ 64, 4 }, .{ 64, 6 }, .{ 64, 8 }, .{ 128, 6 }, .{ 128, 8 } }) |gb| {
+        const gs = gb[0];
+        const b = gb[1];
+        for ([_][]const u8{ "16_tm_1", "16_tm_2", "32_tm_1" }) |bn_tm| {
+            out[i] = std.fmt.comptimePrint("affine_qmv_mma_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_4_bn_{s}", .{ gs, b, bn_tm });
             i += 1;
-            for ([_]u32{ 0, 1 }) |pr| {
-                out[i] = std.fmt.comptimePrint("affine_qmv_fast_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{ gs, b, pr });
-                i += 1;
-            }
-            for (2..9) |nv| {
-                out[i] = std.fmt.comptimePrint("affine_qmv_wide_bfloat16_t_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0", .{ gs, b, nv });
-                i += 1;
-            }
+        }
+        out[i] = std.fmt.comptimePrint("affine_qmv_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_0_r_4", .{ gs, b });
+        i += 1;
+        for ([_]u32{ 0, 1 }) |pr| {
+            out[i] = std.fmt.comptimePrint("affine_qmv_fast_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{ gs, b, pr });
+            i += 1;
+        }
+        for (2..9) |nv| {
+            out[i] = std.fmt.comptimePrint("affine_qmv_wide_bfloat16_t_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0", .{ gs, b, nv });
+            i += 1;
         }
     }
     for ([_]u32{ 2, 4 }) |b| {
-        out[i] = std.fmt.comptimePrint("affine_qmv_bfloat16_t_gs_64_b_{d}_hgs_0_batch_0_pr_0_r_4", .{b});
-        i += 1;
-        for ([_]u32{ 0, 1 }) |pr| {
-            out[i] = std.fmt.comptimePrint("affine_qmv_fast_bfloat16_t_gs_64_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{ b, pr });
+        for ([_]u32{ 64, 128 }) |d| {
+            out[i] = std.fmt.comptimePrint("affine_qmv_quad_bfloat16_t_gs_64_b_{d}_d_{d}_batch_0", .{ b, d });
             i += 1;
         }
     }

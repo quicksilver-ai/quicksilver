@@ -13117,10 +13117,10 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
     // Every other route of dispatch_qmm_t stays on the existing path.
     var calls: [6]sr.QmmCall = @splat(base);
     calls[0].m = 0;
-    calls[1].bits = 4; // many-row b4 matrices stay on legacy cascade until PR B
+    calls[1].bits = 3; // 3-bit stays on legacy until next commit
     calls[2].group_size = 32;
     calls[3].transpose = false;
-    calls[4].m = 1; // qmv_quad (bf16 stays legacy_fallback)
+    calls[4].m = 1; // b8 qmv_quad (stays legacy until next commit)
     calls[4].k = 128;
     calls[5].bits = 6; // 6-bit matrices
     for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
@@ -13192,41 +13192,51 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         try std.testing.expectEqual([3]u32{ 32, 2, 1 }, p.group_dims);
     }
 
-    // 2. Layer-1 / Layer-2 separation: chooseQmm returns MLX's exact choice even when PR A leaves
-    //    that choice uninstantiated for bf16 b4/b2; mapQmmChoice declines without altering the choice.
+    // 2. Layer-1 / Layer-2 mapping for #1358 part 1: all bf16 gs=64 b={4,2} transposed routes
+    //    (including width 32/96 qmm_t_splitk, qmv_quad, qmv_wide, qmv_nax) now map to .stock.
     {
-        // K=64 and K=128 choose qmv_quad, declined for bf16 in PR A.
+        // K=64 and K=128 choose qmv_quad -> .stock for bf16 gs=64 b={2,4}.
         var c_quad = base;
         c_quad.k = 128;
         try std.testing.expectEqual(sr.MlxQmmChoice.qmv_quad, sr.chooseQmm(c_quad));
-        try std.testing.expect(sr.mapQmmChoice(c_quad, .qmv_quad) == .legacy_fallback);
+        try std.testing.expectEqualStrings("affine_qmv_quad_bfloat16_t_gs_64_b_4_d_128_batch_0", sr.routeQmm(c_quad).stock.kernel_name.slice());
 
-        // #1358 width 32 and width 96: use_qmm_nax_splitk refuses N % 64 != 0, so MLX picks non-NAX qmm_t_splitk.
-        var c_n32 = base;
-        c_n32.m = 2048;
-        c_n32.n = 32;
-        c_n32.k = 2560;
-        const ch32 = sr.chooseQmm(c_n32);
-        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 8, .aligned_n = true } }, ch32);
-        try std.testing.expect(sr.mapQmmChoice(c_n32, ch32) == .legacy_fallback);
+        // #1358 width 32 and width 96 (4-bit and 2-bit): use_qmm_nax_splitk refuses N % 64 != 0,
+        // so MLX picks non-NAX qmm_t_splitk (Metal 3.2) with f32 partial sums.
+        for ([_]u32{ 4, 2 }) |bits| {
+            var c_n32 = base;
+            c_n32.bits = bits;
+            c_n32.m = 2048;
+            c_n32.n = 32;
+            c_n32.k = 2560;
+            const ch32 = sr.chooseQmm(c_n32);
+            try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 8, .aligned_n = true } }, ch32);
+            const p32 = sr.mapQmmChoice(c_n32, ch32).stock;
+            try std.testing.expectEqual(@as(u32, 8), p32.split_k);
+            try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p32.unit).metal_std);
 
-        var c_n96 = base;
-        c_n96.m = 64;
-        c_n96.n = 96;
-        c_n96.k = 2048;
-        const ch96 = sr.chooseQmm(c_n96);
-        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 32, .aligned_n = true } }, ch96);
-        try std.testing.expect(sr.mapQmmChoice(c_n96, ch96) == .legacy_fallback);
+            var c_n96 = base;
+            c_n96.bits = bits;
+            c_n96.m = 64;
+            c_n96.n = 96;
+            c_n96.k = 2048;
+            const ch96 = sr.chooseQmm(c_n96);
+            try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 32, .aligned_n = true } }, ch96);
+            const p96 = sr.mapQmmChoice(c_n96, ch96).stock;
+            try std.testing.expectEqual(@as(u32, 32), p96.split_k);
+            try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p96.unit).metal_std);
+        }
 
-        // Unaligned w_offset refuses qmv_nax (M=6, N=1024, K=2048) -> falls to qmv_wide on gen >= 15.
+        // Unaligned w_offset refuses qmv_nax (M=6, N=1024, K=2048) -> falls to qmv_wide on gen >= 15 -> .stock.
         var c_mma = base;
         c_mma.m = 6;
         c_mma.n = 1024;
         c_mma.k = 2048;
         try std.testing.expectEqual(sr.MlxQmmChoice.qmv_nax, sr.chooseQmm(c_mma));
+        try std.testing.expectEqualStrings("affine_qmv_nax_bfloat16_t_gs_64_b_4_hgs_0_wk_8_bn_32", sr.routeQmm(c_mma).stock.kernel_name.slice());
         c_mma.w_offset = 4;
         try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_wide = .{ .vecs_per_tg = 6 } }, sr.chooseQmm(c_mma));
-        try std.testing.expect(sr.routeQmm(c_mma) == .legacy_fallback);
+        try std.testing.expectEqualStrings("affine_qmv_wide_bfloat16_t_gs_64_b_4_hgs_0_nv_6_kl_8_batch_0", sr.routeQmm(c_mma).stock.kernel_name.slice());
 
         // Opt-in MLX_ENABLE_INT8_QMM: Layer 1 chooses qmm_int_nax, Layer 2 declines (not instantiated).
         var c_int8 = base;
@@ -13238,7 +13248,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         try std.testing.expect(ch_int == .qmm_int_nax);
         try std.testing.expect(sr.mapQmmChoice(c_int8, ch_int) == .legacy_fallback);
 
-        // Other group sizes (gs=32, gs=128) for bf16 b4 stay on legacy_fallback in PR A.
+        // Other group sizes (gs=32, gs=128) for bf16 b4 stay on legacy_fallback until next commit.
         var c_gs32 = base;
         c_gs32.group_size = 32;
         try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_fast = .{ .partial_rows = false } }, sr.chooseQmm(c_gs32));

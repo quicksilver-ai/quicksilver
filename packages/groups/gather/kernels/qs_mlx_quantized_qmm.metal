@@ -2,7 +2,7 @@
 // Instantiation macros from MLX v0.33.0 kernels/quantized.metal and gemm_splitk_accum from
 // kernels/steel/gemm/kernels/steel_gemm_splitk.h (MIT), verbatim; the qmm and qmv kernel bodies come from
 // the vendored wheel headers. bf16 affine quantized_matmul, transpose=true, without the tensor
-// units: 8-bit matrices, few rows at 6 and 8 bits (#579), and single-row 4-bit/2-bit decode (#1360).
+// units: 8-bit matrices, few rows at 6 and 8 bits (#579), and 4-bit/2-bit gs=64 (#1358, #1360).
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"
@@ -110,22 +110,34 @@ template <
   instantiate_qmv_mma(affine_qmv_mma, type, group_size, bits, 4, 16, 2) \
   instantiate_qmv_mma(affine_qmv_mma, type, group_size, bits, 4, 32, 1)
 
+#define instantiate_qmv_quad(name, type, group_size, bits, d, batched) \
+  instantiate_kernel( \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_d_" #d "_batch_" #batched, \
+      name,           \
+      type,           \
+      group_size,     \
+      bits,           \
+      d,              \
+      batched)
+
+qs_qmv(bfloat16_t, 64, 2)
+qs_qmv(bfloat16_t, 64, 4)
 qs_qmv(bfloat16_t, 64, 6)
 qs_qmv(bfloat16_t, 64, 8)
 qs_qmv(bfloat16_t, 128, 6)
 qs_qmv(bfloat16_t, 128, 8)
 
-// Single-row decode at group size 64 for 4-bit and 2-bit weights (#1360).
-#define qs_qmv_single(type, group_size, bits)                    \
-  instantiate_qmv(affine_qmv, type, group_size, bits, 0, 0)      \
-  instantiate_qmv(affine_qmv_fast, type, group_size, bits, 0, 0) \
-  instantiate_qmv(affine_qmv_fast, type, group_size, bits, 0, 1)
+instantiate_qmv_quad(affine_qmv_quad, bfloat16_t, 64, 2, 64, 0)
+instantiate_qmv_quad(affine_qmv_quad, bfloat16_t, 64, 2, 128, 0)
+instantiate_qmv_quad(affine_qmv_quad, bfloat16_t, 64, 4, 64, 0)
+instantiate_qmv_quad(affine_qmv_quad, bfloat16_t, 64, 4, 128, 0)
 
-qs_qmv_single(bfloat16_t, 64, 4)
-qs_qmv_single(bfloat16_t, 64, 2)
-
+instantiate_qmm_aligned(affine_qmm_t, bfloat16_t, 64, 2)
+instantiate_qmm_aligned(affine_qmm_t, bfloat16_t, 64, 4)
 instantiate_qmm_aligned(affine_qmm_t, bfloat16_t, 64, 8)
 instantiate_qmm_aligned(affine_qmm_t, bfloat16_t, 128, 8)
+instantiate_qmm_aligned(affine_qmm_t_splitk, bfloat16_t, 64, 2)
+instantiate_qmm_aligned(affine_qmm_t_splitk, bfloat16_t, 64, 4)
 instantiate_qmm_aligned(affine_qmm_t_splitk, bfloat16_t, 64, 8)
 instantiate_qmm_aligned(affine_qmm_t_splitk, bfloat16_t, 128, 8)
 // Adds up the partial sums of every split-K route, with and without the tensor units.

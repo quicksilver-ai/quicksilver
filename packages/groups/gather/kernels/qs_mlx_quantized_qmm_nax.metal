@@ -37,6 +37,7 @@
       8,                                                                            \
       32)
 
+instantiate_qmv_nax(bfloat16_t, 64, 4)
 instantiate_qmv_nax(bfloat16_t, 64, 6)
 instantiate_qmv_nax(bfloat16_t, 64, 8)
 instantiate_qmv_nax(bfloat16_t, 128, 6)
@@ -51,5 +52,7 @@ instantiate_qmv_nax(bfloat16_t, 128, 8)
   instantiate_qmm(affine_qmm_t_nax, type, group_size, bits, 1, 0, 64, 64, 4, 1)         \
   instantiate_qmm(affine_qmm_t_nax_splitk, type, group_size, bits, 1, 0, 64, 64, 4, 1)
 
+qs_qmm_nax(bfloat16_t, 64, 2)
+qs_qmm_nax(bfloat16_t, 64, 4)
 qs_qmm_nax(bfloat16_t, 64, 8)
 qs_qmm_nax(bfloat16_t, 128, 8) // clang-format on
