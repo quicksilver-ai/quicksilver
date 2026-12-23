@@ -14791,6 +14791,11 @@ pub fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: ml
     const ax = normAxis(axis, nd) orelse return -1;
     const dim: c_int = @intCast(src.meta().shape[ax]);
     if (k > dim) return -1;
+    // Stock MLX `ops.cpp:3052`: return input early (unsorted) when k == dim.
+    if (k == dim) {
+        assignRetained(res, src);
+        return 0;
+    }
     var sorted = mlx_array_new();
     defer _ = mlx_array_free(sorted);
     if (mlx_sort_axis(&sorted, a, axis, s) != 0) return -1;

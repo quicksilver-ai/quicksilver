@@ -232,6 +232,12 @@ static void f_layer_norm_ext(const row *r) {
 }
 X_FORM(f_topk,mlx_topk(&y,x,1,s))
 X_FORM(f_topk_axis,mlx_topk_axis(&y,x,1,1,s))
+static void f_topk_full(const row *r) {
+    mlx_array x=in(r,0);
+    if(r->param==0) RUN(mlx_topk_axis(&y,x,r->dims[1],1,s));
+    else RUN(mlx_topk(&y,x,r->dims[0]*r->dims[1],s));
+    release(x);
+}
 X_FORM(f_view,mlx_view(&y,x,MLX_FLOAT32,s))
 X_FORM(f_argpartition_axis,mlx_argpartition_axis(&y,x,0,1,s))
 XB_FORM(f_array_equal,mlx_array_equal(&y,x,b,false,s))

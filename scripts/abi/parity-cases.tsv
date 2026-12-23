@@ -239,6 +239,9 @@ layer_norm.transposed_x.bf16	mlx_transpose+mlx_fast_layer_norm	layer_norm_ext	4	
 layer_norm.mixed_w32.f16	mlx_fast_layer_norm	layer_norm_ext	5	float16	2x197	19,23,29
 mlx_topk	mlx_topk	topk	-	float32	2x17	23
 mlx_topk_axis	mlx_topk_axis	topk_axis	-	float32	2x17	23
+topk.full_k.f32	mlx_topk_axis	topk_full	0	float32	2x17	23
+topk.full_k.bf16	mlx_topk_axis	topk_full	0	bfloat16	2x17	23
+topk.full_k_flat.f16	mlx_topk	topk_full	1	float16	2x17	23
 split.concat	mlx_vector_array_new+mlx_split+mlx_concatenate_axis+mlx_vector_array_free	split_concat	-	float32	2x17	23
 promote.int64.uint64	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	uint64	int64	17	23,13
 promote.uint8.int8	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	int8	uint8	17	23,13
