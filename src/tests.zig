@@ -8933,7 +8933,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_where_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_conv1d_f32").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_encode_fp8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
@@ -12157,7 +12157,7 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_obs));
         try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_obs));
         try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info_obs, 8, 8, 1024));
-        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.mlxSdpa2PassBlocks(info_obs, 8, 1, 16384));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.stockSdpa2PassBlocks(qs.mlx_nax_sdpa.stockArchChar(info_obs), 8, 1, 16384, -1, false));
 
         // 2. Name-only DeviceInfo fallback (headless mock path) agrees identically.
         var info_nm: qs.DeviceInfo = .{ .backend = .metal };
@@ -12168,7 +12168,7 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_nm));
         try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_nm));
         try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
-        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.stockSdpa2PassBlocks(qs.mlx_nax_sdpa.stockArchChar(info_nm), 8, 1, 16384, -1, false));
     }
 }
 
@@ -14190,6 +14190,173 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
     }
 }
 
+fn sdpaTestDeviceInfo(name: []const u8, arch: []const u8, nax: bool) qs.backend.DeviceInfo {
+    var info: qs.backend.DeviceInfo = .{
+        .backend = .metal,
+        .matrix_accel = if (nax) .apple_nax else .apple_simdgroup,
+    };
+    const nlen = @min(name.len, info.name_buf.len);
+    @memcpy(info.name_buf[0..nlen], name[0..nlen]);
+    info.name_len = nlen;
+    const alen = @min(arch.len, info.arch_name_buf.len);
+    @memcpy(info.arch_name_buf[0..alen], arch[0..alen]);
+    info.arch_name_len = alen;
+    info.observation.setName(name);
+    info.observation.setArchName(arch);
+    return info;
+}
+
+test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockSdpaF16F32" {
+    const stock = qs.mlx_sdpa_stock;
+    const Plan = stock.StockSdpaF16F32Plan;
+
+    // 1. visible_keys (`scaled_dot_product_attention.cpp:712-718`, owned by `mlx_nax_sdpa.stockVisibleKeys`)
+    try std.testing.expectEqual(@as(u32, 4096), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 1, -1, false));
+    try std.testing.expectEqual(@as(u32, 512), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 1, 256, false));
+    try std.testing.expectEqual(@as(u32, 259), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 4, 256, true));
+    try std.testing.expectEqual(@as(u32, 515), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 4, 256, false));
+
+    const m5_max = sdpaTestDeviceInfo("Apple M5 Max", "applegpu_g17s", true);
+    const m4_max = sdpaTestDeviceInfo("Apple M4 Max", "applegpu_g16s", false);
+    const pv_gpu = sdpaTestDeviceInfo("Apple Paravirtual device", "", false);
+
+    // 2. 2-pass blocks (single owner `mlx_nax_sdpa.stockSdpa2PassBlocks`)
+    try std.testing.expectEqual(@as(u32, 64), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('s', 4, 1, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 128), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('s', 5, 1, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 64), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('g', 4, 3, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 32), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('g', 2, 1, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 128), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 3, 1, 4096, -1, true));
+    try std.testing.expectEqual(@as(u32, 128), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 7, 1, 4096, -1, true));
+    try std.testing.expectEqual(@as(u32, 512), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 7, 1, 16384, -1, true));
+    try std.testing.expectEqual(@as(u32, 512), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 8, 1, 16384, -1, true));
+
+    const base_shape: qs.ops.StockSdpaShape = .{
+        .B = 1,
+        .H = 24,
+        .kvH = 8,
+        .qL = 1,
+        .kL = 512,
+        .D = 128,
+        .V_D = 128,
+        .dtype = .float16,
+    };
+
+    // 3. Llama 3.2 1-pass & 2-pass
+    {
+        const p = stock.planStockSdpaF16F32(m5_max, base_shape, true, false, false, -1, false, true);
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_1pass, std.meta.activeTag(p));
+        try std.testing.expect(!p.vector_1pass.csl);
+    }
+    {
+        var sh = base_shape;
+        sh.kL = 4099;
+        const p = stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true);
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_2pass, std.meta.activeTag(p));
+        try std.testing.expectEqual(@as(u32, 64), p.vector_2pass.blocks);
+    }
+    // 4. Windowed SK=4096, w=256 -> visibleKeys=512 < 1024 -> 1-pass!
+    {
+        var sh = base_shape;
+        sh.H = 2;
+        sh.kvH = 2;
+        sh.kL = 4096;
+        const p = stock.planStockSdpaF16F32(m5_max, sh, false, false, false, 256, false, true);
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_1pass, std.meta.activeTag(p));
+    }
+    // 5. Paravirtual (arch_gen=0 < 15 -> max_vector_rows=8) SQ=3, gqa=4 -> rows=12 > 8 -> split_steel!
+    //    Whereas SQ=2, gqa=4 -> rows=8 <= 8 -> vector_2pass with blocks=64 and csl=true!
+    {
+        var sh = base_shape;
+        sh.H = 8;
+        sh.kvH = 2;
+        sh.qL = 3;
+        sh.kL = 4099;
+        const p_split = stock.planStockSdpaF16F32(pv_gpu, sh, true, false, false, -1, false, true);
+        try std.testing.expectEqual(std.meta.Tag(Plan).split_steel, std.meta.activeTag(p_split));
+
+        sh.qL = 2;
+        const p_vec2 = stock.planStockSdpaF16F32(pv_gpu, sh, true, false, false, -1, false, true);
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_2pass, std.meta.activeTag(p_vec2));
+        try std.testing.expectEqual(@as(u32, 64), p_vec2.vector_2pass.blocks);
+        try std.testing.expect(p_vec2.vector_2pass.csl);
+    }
+    // 6. Split NAX on M5, split Steel on non-NAX M4 HKV>1, unfused on non-NAX HKV==1
+    {
+        var sh = base_shape;
+        sh.H = 16;
+        sh.kvH = 2;
+        sh.qL = 6;
+        sh.kL = 256;
+        try std.testing.expectEqual(std.meta.Tag(Plan).split_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).split_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, true, false, false, -1, false, true)));
+        sh.H = 8;
+        sh.kvH = 1;
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, true, false, false, -1, false, true)));
+    }
+    // 7. Sinks with SQ*gqa > 32 -> unfused (never vector!)
+    {
+        var sh = base_shape;
+        sh.H = 16;
+        sh.kvH = 2;
+        sh.qL = 6;
+        sh.kL = 64;
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, true, -1, false, true)));
+    }
+    // 8. Masked prefill SQ=16 -> full_nax on M5, full_steel on non-NAX
+    {
+        var sh = base_shape;
+        sh.qL = 16;
+        sh.kL = 64;
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, true, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, false, true, false, -1, false, true)));
+    }
+    // 9. D=72 prefill -> full_steel even on NAX; D=192 -> unfused; D=256 f16 SQ=512 BH=8 -> full_nax, f32 SQ=512 -> unfused, f32 SQ=1024 -> full_nax
+    {
+        var sh = base_shape;
+        sh.qL = 41;
+        sh.kL = 67;
+        sh.D = 72;
+        sh.V_D = 72;
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        sh.D = 192;
+        sh.V_D = 192;
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        sh.D = 256;
+        sh.V_D = 256;
+        sh.H = 8;
+        sh.kvH = 2;
+        sh.qL = 512;
+        sh.kL = 512;
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        sh.dtype = .float32;
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        sh.qL = 1024;
+        sh.kL = 1024;
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+    }
+    // 10. force_fused with SQ > SK causal -> refuse_force_fused
+    {
+        var sh = base_shape;
+        sh.qL = 32;
+        sh.kL = 16;
+        try std.testing.expectEqual(std.meta.Tag(Plan).refuse_force_fused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, true, true)));
+    }
+    // 11. pad96 (f16 D=80 qL=kL=512 non-causal on NAX) -> .unfused and counted in sdpaStockUnavailableCount.
+    {
+        qs.ops.resetSdpaStockUnavailableCounts();
+        var sh = base_shape;
+        sh.H = 8;
+        sh.kvH = 8;
+        sh.qL = 512;
+        sh.kL = 512;
+        sh.D = 80;
+        sh.V_D = 80;
+        sh.dtype = .float16;
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax_pad96));
+    }
+}
+
 test "stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mapping contract" {
     const sr = qs.mlx.stock_reduce;
 
@@ -14434,47 +14601,47 @@ test "stock_binary (#1362): routing contract matches Stock MLX v0.33.0" {
     try std.testing.expectEqual([3]u32{ 16, 8, 8 }, sb.get_block_dims_common(16, 16, 16, 10));
 
     // 4. planBinary exact Stock kernel names across all dispatch classes
-    const p_ss = sb.planBinary(.add, .bfloat16, 0, &.{}, &.{}, &.{}, 1).?;
+    const p_ss = sb.planBinary(.add, .bfloat16, 0, &.{}, &.{}, &.{}, .{ .data_size = 1, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, .{ .data_size = 1, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, 1).?;
     try std.testing.expectEqualStrings("ss_Addbfloat16", p_ss.fnNameZ());
 
-    const p_vs = sb.planBinary(.add, .bfloat16, 1, &.{2560}, &.{1}, &.{0}, 2560).?;
+    const p_vs = sb.planBinary(.add, .bfloat16, 1, &.{2560}, &.{1}, &.{0}, .{ .data_size = 2560, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false }, 2560).?;
     try std.testing.expectEqualStrings("vs_Addbfloat16", p_vs.fnNameZ());
 
-    const p_vsn = sb.planBinary(.multiply, .bfloat16, 1, &.{131072}, &.{1}, &.{0}, 131072).?;
+    const p_vsn = sb.planBinary(.multiply, .bfloat16, 1, &.{131072}, &.{1}, &.{0}, .{ .data_size = 131072, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false }, 131072).?;
     try std.testing.expectEqualStrings("vsn_Multiplybfloat16", p_vsn.fnNameZ());
 
-    const p_sv = sb.planBinary(.add, .bfloat16, 1, &.{2560}, &.{0}, &.{1}, 2560).?;
+    const p_sv = sb.planBinary(.add, .bfloat16, 1, &.{2560}, &.{0}, &.{1}, .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false }, .{ .data_size = 2560, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, 2560).?;
     try std.testing.expectEqualStrings("sv_Addbfloat16", p_sv.fnNameZ());
 
-    const p_svn = sb.planBinary(.add, .bfloat16, 1, &.{131072}, &.{0}, &.{1}, 131072).?;
+    const p_svn = sb.planBinary(.add, .bfloat16, 1, &.{131072}, &.{0}, &.{1}, .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false }, .{ .data_size = 131072, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, 131072).?;
     try std.testing.expectEqualStrings("svn_Addbfloat16", p_svn.fnNameZ());
 
-    const p_vv = sb.planBinary(.power, .bfloat16, 1, &.{10240}, &.{1}, &.{1}, 10240).?;
+    const p_vv = sb.planBinary(.power, .bfloat16, 1, &.{10240}, &.{1}, &.{1}, .{ .data_size = 10240, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, .{ .data_size = 10240, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, 10240).?;
     try std.testing.expectEqualStrings("vv_Powerbfloat16", p_vv.fnNameZ());
 
-    const p_vvn = sb.planBinary(.add, .bfloat16, 2, &.{ 8192, 4096 }, &.{ 4096, 1 }, &.{ 4096, 1 }, 8192 * 4096).?;
+    const p_vvn = sb.planBinary(.add, .bfloat16, 2, &.{ 8192, 4096 }, &.{ 4096, 1 }, &.{ 4096, 1 }, .{ .data_size = 33554432, .contiguous = true, .row_contiguous = true, .col_contiguous = false }, .{ .data_size = 33554432, .contiguous = true, .row_contiguous = true, .col_contiguous = false }, 8192 * 4096).?;
     try std.testing.expectEqualStrings("vvn_Addbfloat16", p_vvn.fnNameZ());
 
     // Odd-width 2D broadcast: [8192, 4095] + [1, 4095] -> g2_Addbfloat16
-    const p_g2 = sb.planBinary(.add, .bfloat16, 2, &.{ 8192, 4095 }, &.{ 4095, 1 }, &.{ 0, 1 }, 8192 * 4095).?;
+    const p_g2 = sb.planBinary(.add, .bfloat16, 2, &.{ 8192, 4095 }, &.{ 4095, 1 }, &.{ 0, 1 }, .{ .data_size = 33546240, .contiguous = true, .row_contiguous = true, .col_contiguous = false }, .{ .data_size = 33546240, .contiguous = false, .row_contiguous = false, .col_contiguous = false }, 8192 * 4095).?;
     try std.testing.expectEqualStrings("g2_Addbfloat16", p_g2.fnNameZ());
     try std.testing.expectEqual(@as(usize, 2), p_g2.collapsed.ndim);
 
     // 1D strided -> g1_Addbfloat16
-    const p_g1 = sb.planBinary(.add, .bfloat16, 1, &.{16}, &.{2}, &.{1}, 16).?;
+    const p_g1 = sb.planBinary(.add, .bfloat16, 1, &.{16}, &.{2}, &.{1}, .{ .data_size = 16, .contiguous = false, .row_contiguous = false, .col_contiguous = false }, .{ .data_size = 16, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, 16).?;
     try std.testing.expectEqualStrings("g1_Addbfloat16", p_g1.fnNameZ());
 
     // 3D non-collapsible broadcast -> g3_Multiplyfloat16
-    const p_g3 = sb.planBinary(.multiply, .float16, 3, &.{ 2, 3, 4 }, &.{ 12, 0, 1 }, &.{ 0, 4, 1 }, 24).?;
+    const p_g3 = sb.planBinary(.multiply, .float16, 3, &.{ 2, 3, 4 }, &.{ 12, 0, 1 }, &.{ 0, 4, 1 }, .{ .data_size = 24, .contiguous = false, .row_contiguous = false, .col_contiguous = false }, .{ .data_size = 24, .contiguous = false, .row_contiguous = false, .col_contiguous = false }, 24).?;
     try std.testing.expectEqualStrings("g3_Multiplyfloat16", p_g3.fnNameZ());
 
     // 4D non-collapsible broadcast -> gn2_Addfloat32
-    const p_gn2 = sb.planBinary(.add, .float32, 4, &.{ 2, 3, 4, 5 }, &.{ 60, 0, 5, 1 }, &.{ 0, 20, 5, 0 }, 120).?;
+    const p_gn2 = sb.planBinary(.add, .float32, 4, &.{ 2, 3, 4, 5 }, &.{ 60, 0, 5, 1 }, &.{ 0, 20, 5, 0 }, .{ .data_size = 120, .contiguous = false, .row_contiguous = false, .col_contiguous = false }, .{ .data_size = 120, .contiguous = false, .row_contiguous = false, .col_contiguous = false }, 120).?;
     try std.testing.expectEqualStrings("gn2_Addfloat32", p_gn2.fnNameZ());
     try std.testing.expectEqual(@as(usize, 4), p_gn2.collapsed.ndim);
 
     // int64 >= 65536 stays vv_ (wpt == 1, no vvn_ instantiation)
-    const p_i64 = sb.planBinary(.add, .int64, 1, &.{100000}, &.{1}, &.{1}, 100000).?;
+    const p_i64 = sb.planBinary(.add, .int64, 1, &.{100000}, &.{1}, &.{1}, .{ .data_size = 100000, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, .{ .data_size = 100000, .contiguous = true, .row_contiguous = true, .col_contiguous = true }, 100000).?;
     try std.testing.expectEqualStrings("vv_Addint64", p_i64.fnNameZ());
 
     // Stage 2 rejects unvendored op/dtype cleanly
@@ -14717,6 +14884,119 @@ test "stock_quantize (#1369): stockQuantizeDims and stockFpQuantKernelName match
     try std.testing.expectEqualStrings("nvfp4_quantize_half_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float16, true));
     try std.testing.expectEqualStrings("nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .bfloat16, true));
     try std.testing.expectError(qs.Error.InvalidDType, qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .int32, false));
+}
+
+test "stock_conv1d.routeConv1d matches stock MLX 0.33.0 conv_1D_gpu dispatch rules (#1369)" {
+    const sc = qs.mlx.stock_conv1d;
+    const mk = struct {
+        fn call(
+            dt: sc.FloatDType,
+            n: i32,
+            l_in: i32,
+            c_in: i32,
+            c_out: i32,
+            k_w: i32,
+            stride: i32,
+            pad: i32,
+            dil: i32,
+            groups: i32,
+        ) sc.Conv1dCall {
+            const l_out: i32 = @divFloor(l_in + 2 * pad - dil * (k_w - 1) - 1, stride) + 1;
+            const cpg: i64 = @divExact(c_in, groups);
+            return .{
+                .dtype = dt,
+                .n = n,
+                .l_in = l_in,
+                .c_in = c_in,
+                .c_out = c_out,
+                .k_w = k_w,
+                .l_out = l_out,
+                .stride = stride,
+                .padding = pad,
+                .dilation = dil,
+                .groups = groups,
+                .in_strides = .{ @as(i64, l_in) * c_in, c_in, 1 },
+                .wt_strides = .{ @as(i64, k_w) * cpg, cpg, 1 },
+                .out_strides = .{ @as(i64, l_out) * c_out, c_out, 1 },
+                .in_elem_count = @as(i64, n) * l_in * c_in,
+                .out_elem_count = @as(i64, n) * l_out * c_out,
+            };
+        }
+    }.call;
+
+    // 1. Qwen3.5 hot depthwise bf16 [1, 2051, 8192], w [8192, 4, 1], groups=8192 -> depthwise_conv_1d_bfloat16
+    {
+        const r = sc.routeConv1d(mk(.bfloat16, 1, 2051, 8192, 8192, 4, 1, 0, 1, 8192));
+        try std.testing.expect(r == .depthwise_1d);
+        try std.testing.expectEqualStrings("depthwise_conv_1d_bfloat16", r.depthwise_1d.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 8192, 2048, 1 }, r.depthwise_1d.grid);
+    }
+
+    // 2. Depthwise stride=2, K<=7, C%8==0 -> depthwise_conv_2d_float16
+    {
+        const r = sc.routeConv1d(mk(.float16, 2, 16, 16, 16, 5, 2, 1, 1, 16));
+        try std.testing.expect(r == .depthwise_2d);
+        try std.testing.expectEqualStrings("depthwise_conv_2d_float16", r.depthwise_2d.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 2, 1, 4 }, r.depthwise_2d.grid);
+    }
+
+    // 3. Implicit GEMM 2D (aligned C=16, O=32, small filter K=4) -> channel_l_filter_s
+    {
+        const r = sc.routeConv1d(mk(.bfloat16, 2, 20, 16, 32, 4, 1, 1, 1, 1));
+        try std.testing.expect(r == .implicit_2d);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_bfloat16_bm32_bn32_bk16_wm2_wn2_channel_l_filter_s", r.implicit_2d.kernel_name.slice());
+    }
+
+    // 4. Implicit GEMM 2D grouped small channel (C=6, O=4, groups=2 => C_per_group=3, O_per_group=2) -> channel_3_filter_l
+    {
+        const r = sc.routeConv1d(mk(.float32, 2, 7, 6, 4, 3, 2, 1, 2, 2));
+        try std.testing.expect(r == .implicit_2d);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_float32_bm32_bn8_bk16_wm4_wn1_channel_3_filter_l", r.implicit_2d.kernel_name.slice());
+    }
+
+    // 5. pad_in_channels_2d: groups=1, C=8, O=16, stride=1, N*L_out>=256, K>=9
+    {
+        const r = sc.routeConv1d(mk(.float16, 2, 140, 8, 16, 9, 1, 4, 1, 1));
+        try std.testing.expect(r == .pad_in_channels_2d);
+        try std.testing.expectEqual(@as(i32, 8), r.pad_in_channels_2d.extra_c);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_float16_bm32_bn8_bk16_wm4_wn1_channel_l_filter_s", r.pad_in_channels_2d.inner.kernel_name.slice());
+    }
+
+    // 6. implicit_2d_general: groups=1, C=8, O=16, N*L_out>=256, K<9 (so not padded)
+    {
+        const r = sc.routeConv1d(mk(.float32, 2, 140, 8, 16, 5, 1, 2, 1, 1));
+        try std.testing.expect(r == .implicit_2d_general);
+        try std.testing.expectEqual(false, r.implicit_2d_general.align_c);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_general_float32_bm32_bn32_bk16_wm2_wn2", r.implicit_2d_general.kernel_name.slice());
+    }
+
+    // 7. explicit_nd2: groups=1, C=8, O=16, N*L_out<256
+    {
+        const r = sc.routeConv1d(mk(.bfloat16, 2, 10, 8, 16, 3, 1, 0, 1, 1));
+        try std.testing.expect(r == .explicit_nd2);
+        try std.testing.expectEqualStrings("naive_unfold_nd_bfloat16_2", r.explicit_nd2.unfold_kernel.slice());
+    }
+
+    // 8. explicit_nd1: groups=1, unaligned C=5, O=7
+    {
+        const r = sc.routeConv1d(mk(.float16, 2, 11, 5, 7, 3, 1, 1, 1, 1));
+        try std.testing.expect(r == .explicit_nd1);
+        try std.testing.expectEqualStrings("naive_unfold_nd_float16_1", r.explicit_nd1.unfold_kernel.slice());
+    }
+
+    // 9. explicit_group_nd1: groups=3, unaligned C_per_group=5, O_per_group=7
+    {
+        const r = sc.routeConv1d(mk(.bfloat16, 2, 11, 15, 21, 3, 1, 1, 1, 3));
+        try std.testing.expect(r == .explicit_group_nd1);
+        try std.testing.expectEqualStrings("naive_unfold_transpose_nd_bfloat16_1", r.explicit_group_nd1.unfold_kernel.slice());
+        try std.testing.expectEqual(@as(i32, 3), r.explicit_group_nd1.groups);
+    }
+
+    // 10. Depthwise with padding > 0 and K > L_out falls through to dispatch_conv_2D_gpu (not depthwise_1d)
+    {
+        const r = sc.routeConv1d(mk(.float32, 1, 3, 8, 8, 5, 1, 2, 1, 8));
+        try std.testing.expect(r == .depthwise_2d);
+    }
 }
 
 test {

@@ -2570,7 +2570,7 @@ static void f_sdpa_gqa8_masked(const row *r) {
 // More queries than keys under the causal mask: the layout sdpa256_attention.py:264-268 keeps
 // away from the fused kernel. The row compares whether each provider refuses it.
 static void f_sdpa_gqa8_fused_refusal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,true,true); }
-// General GQA vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// General GQA vector/2-pass/split SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
 // param = gqa * 100 + sq * 10 + causal_bit (0 or 1). q is (B, gqa*HKV, sq, D) (seeds[1]).
 static void f_sdpa_gqa(const row *r) {
     const int *d=r->dims;
@@ -2582,12 +2582,145 @@ static void f_sdpa_gqa(const row *r) {
     RUN(sdpa_call(q,k,v,scale,mask,none,none,false));
     release(q); release(k); release(v);
 }
+// General GQA prefill SDPA (SQ > 8): k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// param = gqa * 100000 + sq * 10 + causal_bit (0 or 1). q is (B, gqa*HKV, sq, D) (seeds[1]).
+static void f_sdpa_prefill(const row *r) {
+    const int *d=r->dims;
+    int causal=r->param%10, sq=(r->param/10)%10000, gqa=r->param/100000;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],gqa*d[1],sq,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mask=causal ? "causal" : "";
+    RUN(sdpa_call(q,k,v,scale,mask,none,none,false));
+    release(q); release(k); release(v);
+}
+// Windowed SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// param = window_size * 1000 + gqa * 100 + sq * 10 + causal_bit.
+static void f_sdpa_window(const row *r) {
+    const int *d=r->dims;
+    int causal=r->param%10, sq=(r->param/10)%10, gqa=(r->param/100)%10, win=r->param/1000;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],gqa*d[1],sq,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mask=causal ? "causal" : "";
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mask,none,none,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,win,mask,none,none,false,s));
+#endif
+    release(q); release(k); release(v);
+}
+// Masked/sinks vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// gqa=2, sq = (SK>=1024 ? 2 : 3); param bit 0: 0=bool mask, 1=float mask; bit 1: sinks.
+static void f_sdpa_masked_vec(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2, sk=d[2], sq=(sk>=1024 ? 2 : 3);
+    bool is_fmask=(r->param&1)!=0, use_sinks=(r->param&2)!=0;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    int mdims[4]={d[0],hq,sq,sk};
+    size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+    mlx_array mask;
+    if(!is_fmask) {
+        unsigned char *bdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            bool keep=(s_k <= sk - sq + s_q) && (((s_k + s_q*3 + (int)r->seeds[3]) % 17) != 0);
+            bdata[i]=keep ? 1 : 0;
+        }
+        mask=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+        free(bdata);
+    } else {
+        unsigned char *mdata=malloc(mn*4);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            bool masked=(s_k > sk - sq + s_q) || (((s_k + s_q*5 + (int)r->seeds[3]) % 19) == 0);
+            float mv=masked ? -INFINITY : (0.5f*signed_value(i,r->seeds[3]));
+            if(r->dt==MLX_FLOAT32) ((float*)mdata)[i]=mv;
+            else if(r->dt==MLX_FLOAT16) ((_Float16*)mdata)[i]=(_Float16)mv;
+            else ((uint16_t*)mdata)[i]=bf16_bits(mv);
+        }
+        mask=mlx_array_new_data(mdata,mdims,4,r->dt);
+        free(mdata);
+    }
+    mlx_array sinks=use_sinks ? make_with(r->dt,&hq,1,r->seeds[3]+17,sk>=1024 ? sdpa_sink_value : signed_value) : none;
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,"array",mask,sinks,false));
+    release(q); release(k); release(v); release(mask);
+    if(use_sinks) release(sinks);
+}
+// Masked/sinks prefill (SQ > 8) or high-GQA sinks unfused SDPA:
+// param = sq * 10 + flags (bit 0: float mask vs bool mask; bit 1: sinks; bit 2: gqa=8 vs gqa=2).
+static void f_sdpa_prefill_masked(const row *r) {
+    const int *d=r->dims;
+    int flags=r->param%10, sq=r->param/10;
+    int gqa=(flags&4)!=0 ? 8 : 2;
+    int hq=d[1]*gqa, sk=d[2];
+    bool is_fmask=(flags&1)!=0, use_sinks=(flags&2)!=0;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    int mdims[4]={d[0],hq,sq,sk};
+    size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+    mlx_array mask;
+    if(!is_fmask) {
+        unsigned char *bdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            bool keep=(s_k <= sk - sq + s_q) && (((s_k + s_q*3 + (int)r->seeds[3]) % 17) != 0);
+            bdata[i]=keep ? 1 : 0;
+        }
+        mask=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+        free(bdata);
+    } else {
+        unsigned char *mdata=malloc(mn*4);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            bool masked=(s_k > sk - sq + s_q) || (((s_k + s_q*5 + (int)r->seeds[3]) % 19) == 0);
+            float mv=masked ? -INFINITY : (0.5f*signed_value(i,r->seeds[3]));
+            if(r->dt==MLX_FLOAT32) ((float*)mdata)[i]=mv;
+            else if(r->dt==MLX_FLOAT16) ((_Float16*)mdata)[i]=(_Float16)mv;
+            else ((uint16_t*)mdata)[i]=bf16_bits(mv);
+        }
+        mask=mlx_array_new_data(mdata,mdims,4,r->dt);
+        free(mdata);
+    }
+    mlx_array sinks=use_sinks ? make_with(r->dt,&hq,1,r->seeds[3]+17,signed_value) : none;
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,"array",mask,sinks,false));
+    release(q); release(k); release(v); release(mask);
+    if(use_sinks) release(sinks);
+}
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {
     int c=r->dims[2];
     mlx_array x=signed_in(r,0),w=make_with(r->dt,(int[]){c,4,1},3,r->seeds[1],signed_value);
     RUN(mlx_conv1d(&y,x,w,1,0,r->param,c,s));
+    release(x); release(w);
+}
+// Stock MLX 0.33.0 conv_1D_gpu branch matrix (`conv.cpp:1395-1597`): param selects one route/shape config.
+static void f_conv1d_spec(const row *r) {
+    int c=r->dims[2];
+    int o=c, kw=4, st=1, pad=0, dil=1, g=c;
+    switch (r->param) {
+        case 0: o=c;  kw=4;  st=1; pad=0;  dil=1; g=c; break; // depthwise_1d (unpadded)
+        case 1: o=c;  kw=5;  st=1; pad=2;  dil=1; g=c; break; // depthwise_1d (padded, K <= L_out)
+        case 2: o=c;  kw=5;  st=2; pad=1;  dil=1; g=c; break; // depthwise_2d (stride=2, K<=7, C%8==0)
+        case 3: o=c;  kw=5;  st=1; pad=2;  dil=1; g=c; break; // depthwise_2d (K > L_out boundary)
+        case 4: o=32; kw=4;  st=1; pad=1;  dil=1; g=1; break; // implicit_2d aligned small filter
+        case 5: o=32; kw=17; st=1; pad=0;  dil=1; g=1; break; // implicit_2d aligned large filter (wS[0]>16)
+        case 6: o=4;  kw=3;  st=2; pad=1;  dil=2; g=2; break; // implicit_2d grouped small channel (C_per_g=3)
+        case 7: o=16; kw=9;  st=1; pad=4;  dil=1; g=1; break; // pad_in_channels_2d (C=8, N*L_out>=256, K>=9)
+        case 8: o=16; kw=5;  st=1; pad=2;  dil=1; g=1; break; // implicit_2d_general (C=8, N*L_out>=256, K<9)
+        case 9: o=16; kw=3;  st=1; pad=0;  dil=1; g=1; break; // explicit_nd2 (C=8, N*L_out<256)
+        case 10: o=7; kw=3;  st=1; pad=1;  dil=1; g=1; break; // explicit_nd1 (unaligned C=5, O=7)
+        case 11: o=21; kw=3; st=1; pad=1;  dil=1; g=3; break; // explicit_group_nd1 (groups=3, C=15, O=21)
+        case 12: o=c; kw=3;  st=1; pad=-2; dil=1; g=c; break; // negative padding (slices input)
+        case 13: o=1; kw=3;  st=1; pad=0;  dil=1; g=1; break; // explicit_nd1 unit M=1, N=1
+        default: exit(2);
+    }
+    mlx_array x=signed_in(r,0),w=make_with(r->dt,(int[]){o,kw,c/g},3,r->seeds[1],signed_value);
+    RUN(mlx_conv1d(&y,x,w,st,pad,dil,g,s));
     release(x); release(w);
 }
 // argpartition on the last axis with kth = -param (the top param entries end the row).

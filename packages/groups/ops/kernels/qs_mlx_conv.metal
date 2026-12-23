@@ -1,4 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
-// All of MLX v0.33.0 kernels/conv.metal (MIT), verbatim from packages/mlx_stock_metal (#1369).
+// Wrapper for MLX v0.33.0 Convolution Metal kernels (depthwise_conv_1d_*, depthwise_conv_2d_*,
+// naive_unfold_nd_*, naive_unfold_transpose_nd_*, winograd_conv_2d_*; MIT).
+// Kernel bodies come verbatim from packages/mlx_stock_metal/.
 
 #include "mlx/backend/metal/kernels/conv.metal"

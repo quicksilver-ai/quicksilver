@@ -84,3 +84,9 @@ kernels/qs_mlx_all_steel_gemm_splitk_nax.metal	metal	mlx_stock
 kernels/qs_mlx_all_steel_gemm_thin_nax.metal	metal	mlx_stock
 kernels/qs_mlx_all_unary.metal	metal	mlx_stock
 kernels/qs_mlx_all_fence.metal	metal	mlx_stock
+kernels/qs_mlx_sdpa_vector_f16.metal	metal	mlx_safe
+kernels/qs_mlx_sdpa_vector_f32.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_f16.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_f32.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_nax_f16.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attn_nax_f32.metal	metal	mlx_safe
