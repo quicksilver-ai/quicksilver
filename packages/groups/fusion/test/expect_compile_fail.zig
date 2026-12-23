@@ -560,14 +560,39 @@ pub fn main(init: std.process.Init) !void {
             );
         }
 
-        // 6c: Negative C++14 compile — .element hook omitting `apply()` STILL fails CheckSig.
+        // 6c: Positive control + negative C++14 compile — `.element` hook (`Bf16ElemLoader`)
+        // compiles cleanly when all `.element` hooks define matching `apply()`, and STILL fails
+        // CheckSig specifically on `bf16_elem_loader` when `Bf16ElemLoader` omits `apply()`.
+        const elem_ok_cpp =
+            \\#define QS_HOST_ABI_CHECK 1
+            \\#include "smoke_map_scaled_metal.hpp"
+            \\namespace qs_hooks {
+            \\struct Bf16ElemLoader { static float apply(const Bf16ElemLoader__Ctx&) { return 0.0f; } };
+            \\struct ScaleF32Hook { static float apply(float x, const ScaleF32Hook__Ctx&) { return x; } };
+            \\struct StoreBf16Elem { static qs_bf16 apply(float x, const StoreBf16Elem__Ctx&) { return qs_f32_to_bf16(x); } };
+            \\}
+            \\QS_STATIC_ASSERT(qs_gen__smoke_map_scaled__metal::Binding::VerifyHooks<void>::ok, "element hooks with matching apply() must pass");
+            \\
+        ;
+        try compileSyntheticCppExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            gen_dir,
+            work_dir,
+            "ok_1335_elem_with_apply",
+            elem_ok_cpp,
+            &.{},
+        );
+
         const elem_missing_cpp =
             \\#define QS_HOST_ABI_CHECK 1
             \\#include "smoke_map_scaled_metal.hpp"
             \\namespace qs_hooks {
             \\struct Bf16ElemLoader { static void load_tile() {} };
             \\struct ScaleF32Hook { static float apply(float x, const ScaleF32Hook__Ctx&) { return x; } };
-            \\struct Bf16ElemStore { static qs_bf16 apply(float x, const Bf16ElemStore__Ctx&) { return qs_f32_to_bf16(x); } };
+            \\struct StoreBf16Elem { static qs_bf16 apply(float x, const StoreBf16Elem__Ctx&) { return qs_f32_to_bf16(x); } };
             \\}
             \\bool check_elem_missing() { return qs_gen__smoke_map_scaled__metal::Binding::VerifyHooks<void>::ok; }
             \\
@@ -581,7 +606,7 @@ pub fn main(init: std.process.Init) !void {
             work_dir,
             "neg_1335_elem_missing_apply",
             elem_missing_cpp,
-            &.{"HookT::apply signature mismatch"},
+            &.{"bf16_elem_loader: HookT::apply signature mismatch"},
         );
     }
 
