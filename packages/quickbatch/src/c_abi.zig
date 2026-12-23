@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v3 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
+//! Pinned C ABI v4 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
 //!
 //! Exports:
 //! - `qb_last_error`, `qb_version`, `qb_version_string`
+//! - `qb_ledger_*`    (shared single-owner KV page ledger handle passed to `qb_slot_pool_create_with_ledger` / `qb_scheduler_create_with_ledger`)
 //! - `qb_radix_*`     (compressed-edge radix prefix cache with generation-tagged node & pin handles)
 //! - `qb_slot_*`      (KV/SSM slot pool & page manager with generation-tagged slot handles)
 //! - `qb_scheduler_*` (continuous batching, admission control & handle-checked B=1..64 step planner)
@@ -23,6 +24,7 @@ const radix_mod = quickcache.radix_cache;
 const slot_mod = @import("slot_pool.zig");
 const sched_mod = @import("scheduler.zig");
 
+const Ledger = quickcache.Ledger;
 const Handle = lifecycle.Handle;
 const StateKinds = restore_point.StateKinds;
 const RadixPrefixCache = radix_mod.RadixPrefixCache;
@@ -35,14 +37,14 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 
 // ── ABI Version, Constants & Status Codes ────────────────────────────────────
 
-pub const QB_ABI_VERSION: u32 = 3;
+pub const QB_ABI_VERSION: u32 = 4;
 pub const QB_VERSION_MAJOR: u32 = 0;
-pub const QB_VERSION_MINOR: u32 = 3;
+pub const QB_VERSION_MINOR: u32 = 4;
 pub const QB_VERSION_PATCH: u32 = 0;
-pub const QB_VERSION_STRING: [:0]const u8 = "0.3.0";
+pub const QB_VERSION_STRING: [:0]const u8 = "0.4.0";
 
-pub const QB_STATE_ATTENTION_ONLY: u32 = @intFromEnum(StateKinds.attention_only);
-pub const QB_STATE_HYBRID: u32 = @intFromEnum(StateKinds.hybrid);
+pub const QB_STATE_ATTENTION_ONLY: u32 = @backingInt(StateKinds.attention_only);
+pub const QB_STATE_HYBRID: u32 = @backingInt(StateKinds.hybrid);
 
 pub const QB_HANDLE_INVALID: u64 = Handle.invalid.toU64();
 
@@ -60,6 +62,8 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_last_error",
     "qb_version",
     "qb_version_string",
+    "qb_ledger_create",
+    "qb_ledger_destroy",
     "qb_radix_create",
     "qb_radix_destroy",
     "qb_radix_insert",
@@ -71,6 +75,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_radix_reclaimable_for",
     "qb_radix_stats",
     "qb_slot_pool_create",
+    "qb_slot_pool_create_with_ledger",
     "qb_slot_pool_destroy",
     "qb_slot_acquire",
     "qb_slot_transition",
@@ -85,6 +90,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_slot_pool_stats",
     "qb_scheduler_config_default",
     "qb_scheduler_create",
+    "qb_scheduler_create_with_ledger",
     "qb_scheduler_destroy",
     "qb_scheduler_check_admission",
     "qb_scheduler_submit",
@@ -101,6 +107,7 @@ pub const exported_symbols: []const []const u8 = &.{
 pub const infallible_symbols: []const []const u8 = &.{
     "qb_version",
     "qb_version_string",
+    "qb_ledger_destroy",
     "qb_radix_destroy",
     "qb_slot_pool_destroy",
     "qb_scheduler_config_default",
@@ -109,6 +116,7 @@ pub const infallible_symbols: []const []const u8 = &.{
 
 // ── Opaque C Handles ─────────────────────────────────────────────────────────
 
+pub const QbLedger = opaque {};
 pub const QbRadixCache = opaque {};
 pub const QbSlotPool = opaque {};
 pub const QbScheduler = opaque {};
@@ -127,7 +135,7 @@ pub const QbSubmitRequest = extern struct {
     prompt_tokens: ?[*]const i32 = null,
     prompt_len: u32 = 0,
     max_new_tokens: u32 = 0,
-    priority: u8 = @intFromEnum(sched_mod.Priority.normal),
+    priority: u8 = @backingInt(sched_mod.Priority.normal),
     flags: u8 = 0,
     _pad0: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
     transient_extra_bytes: u64 = 0,
@@ -268,6 +276,22 @@ fn fromSchedErr(err: sched_mod.Error) ApiError {
     };
 }
 
+fn fromLedgerErr(err: quickcache.Error) ApiError {
+    return switch (err) {
+        error.InvalidConfig, error.InvalidArgument, error.InvalidRewind, error.SequenceTooLong, error.TokenMismatch, error.InvalidPage => error.InvalidArg,
+        error.StaleHandle => error.StaleHandle,
+        error.DuplicateSequence => error.DuplicateId,
+        error.InvalidState, error.ActiveLease, error.InvalidLease, error.WrongQueue, error.WrongThread => error.InvalidState,
+        error.PoolExhausted, error.OutOfPages => error.CapacityFull,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+fn asLedger(raw: ?*QbLedger) ApiError!*Ledger {
+    const p = raw orelse return error.InvalidArg;
+    return @ptrCast(@alignCast(p));
+}
+
 fn asRadix(raw: ?*QbRadixCache) ApiError!*RadixPrefixCache {
     const p = raw orelse return error.InvalidArg;
     return @ptrCast(@alignCast(p));
@@ -335,6 +359,41 @@ fn versionImpl(out_ver: ?*QbVersion) u32 {
 
 fn versionStringImpl() [*:0]const u8 {
     return QB_VERSION_STRING.ptr;
+}
+
+fn ledgerCreateImpl(
+    max_slots: u16,
+    num_pages: u32,
+    page_size: u32,
+    bytes_per_page: u64,
+    raw_state_kinds: u32,
+) ApiError!*QbLedger {
+    const state_kinds = StateKinds.fromRaw(raw_state_kinds) orelse {
+        Err.setFmt(
+            "qb_ledger_create: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
+            .{ raw_state_kinds, QB_STATE_ATTENTION_ONLY, QB_STATE_HYBRID },
+        );
+        return error.InvalidArg;
+    };
+    const ptr = std.heap.c_allocator.create(Ledger) catch return error.OutOfMemory;
+    ptr.* = Ledger.init(std.heap.c_allocator, .{
+        .max_slots = max_slots,
+        .num_pages = num_pages,
+        .page_size = page_size,
+        .bytes_per_page = bytes_per_page,
+        .state_kinds = state_kinds,
+        .enforce_owner_thread = true,
+    }) catch |err| {
+        std.heap.c_allocator.destroy(ptr);
+        return fromLedgerErr(err);
+    };
+    return @ptrCast(ptr);
+}
+
+fn ledgerDestroyImpl(handle: ?*QbLedger) void {
+    const ledger = asLedger(handle) catch return;
+    ledger.deinit();
+    std.heap.c_allocator.destroy(ledger);
 }
 
 fn radixCreateImpl(page_size: u32, bytes_per_page: u64, max_bytes: u64, raw_state_kinds: u32) ApiError!*QbRadixCache {
@@ -422,16 +481,10 @@ fn radixUnpinChainImpl(handle: ?*QbRadixCache, pin_handle: u64) ApiError!c_int {
 fn radixTrimImpl(
     handle: ?*QbRadixCache,
     want_bytes: u64,
-    out_freed_pages: ?[*]u32,
-    max_freed_pages: u32,
     out_trim: ?*QbTrimResult,
 ) ApiError!c_int {
     const cache = try asRadix(handle);
-    if (out_freed_pages == null and max_freed_pages > 0) return error.InvalidArg;
-    const res: QbTrimResult = if (out_freed_pages) |buf|
-        cache.trimCollect(want_bytes, buf[0..max_freed_pages])
-    else
-        cache.trimSummary(want_bytes);
+    const res: QbTrimResult = cache.trimSummary(want_bytes);
     if (out_trim) |o| o.* = res;
     return QB_OK;
 }
@@ -475,6 +528,26 @@ fn slotPoolCreateImpl(
         .bytes_per_page = bytes_per_page,
         .state_kinds = state_kinds,
     }) catch |err| {
+        std.heap.c_allocator.destroy(ptr);
+        return fromSlotErr(err);
+    };
+    return @ptrCast(ptr);
+}
+
+fn slotPoolCreateWithLedgerImpl(
+    ledger_ptr: ?*QbLedger,
+    max_slots: u16,
+) ApiError!*QbSlotPool {
+    const ledger = try asLedger(ledger_ptr);
+    const lcfg = ledger.config();
+    const ptr = std.heap.c_allocator.create(SlotPool) catch return error.OutOfMemory;
+    ptr.* = SlotPool.initWithLedger(std.heap.c_allocator, .{
+        .max_slots = max_slots,
+        .total_pages = lcfg.num_pages,
+        .page_size = lcfg.page_size,
+        .bytes_per_page = lcfg.bytes_per_page,
+        .state_kinds = lcfg.state_kinds,
+    }, ledger) catch |err| {
         std.heap.c_allocator.destroy(ptr);
         return fromSlotErr(err);
     };
@@ -625,12 +698,41 @@ fn schedulerCreateImpl(cfg_ptr: ?*const QbSchedulerConfig) ApiError!*QbScheduler
     if (!cfg.state_kinds.isValid()) {
         Err.setFmt(
             "qb_scheduler_create: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
-            .{ @intFromEnum(cfg.state_kinds), QB_STATE_ATTENTION_ONLY, QB_STATE_HYBRID },
+            .{ @backingInt(cfg.state_kinds), QB_STATE_ATTENTION_ONLY, QB_STATE_HYBRID },
         );
         return error.InvalidArg;
     }
     const ptr = std.heap.c_allocator.create(Scheduler) catch return error.OutOfMemory;
     ptr.* = Scheduler.init(std.heap.c_allocator, cfg) catch |err| {
+        std.heap.c_allocator.destroy(ptr);
+        return fromSchedErr(err);
+    };
+    return @ptrCast(ptr);
+}
+
+fn schedulerCreateWithLedgerImpl(
+    cfg_ptr: ?*const QbSchedulerConfig,
+    ledger_ptr: ?*QbLedger,
+) ApiError!*QbScheduler {
+    const p = cfg_ptr orelse return error.InvalidArg;
+    const ledger = try asLedger(ledger_ptr);
+    const cfg: QbSchedulerConfig = p.*;
+    if (cfg.abi_version != QB_ABI_VERSION) {
+        Err.setFmt(
+            "qb_scheduler_create_with_ledger: ABI version mismatch (got {d}, expected QB_ABI_VERSION={d}; rebuild caller against quickbatch.h v{d})",
+            .{ cfg.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
+        );
+        return error.InvalidArg;
+    }
+    if (!cfg.state_kinds.isValid()) {
+        Err.setFmt(
+            "qb_scheduler_create_with_ledger: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
+            .{ @backingInt(cfg.state_kinds), QB_STATE_ATTENTION_ONLY, QB_STATE_HYBRID },
+        );
+        return error.InvalidArg;
+    }
+    const ptr = std.heap.c_allocator.create(Scheduler) catch return error.OutOfMemory;
+    ptr.* = Scheduler.initWithLedger(std.heap.c_allocator, cfg, ledger) catch |err| {
         std.heap.c_allocator.destroy(ptr);
         return fromSchedErr(err);
     };
@@ -657,7 +759,7 @@ fn schedulerCheckAdmissionImpl(
     const toks = (prompt_tokens orelse return error.InvalidArg)[0..prompt_len];
     const skip_cache = (flags & sched_mod.SUBMIT_FLAG_SKIP_PREFIX_CACHE) != 0;
     const verdict = sched.checkAdmission(toks, max_new_tokens, skip_cache, transient_extra_bytes, out_bill);
-    return @intFromEnum(verdict);
+    return @backingInt(verdict);
 }
 
 fn schedulerSubmitImpl(handle: ?*QbScheduler, req_ptr: ?*const QbSubmitRequest) ApiError!c_int {
@@ -771,6 +873,28 @@ pub export fn qb_version_string() callconv(.c) [*:0]const u8 {
     return Err.callValue([*:0]const u8, versionStringImpl, .{});
 }
 
+// ── Shared Ledger Exports (`qb_ledger_*`) ────────────────────────────────────
+
+pub export fn qb_ledger_create(
+    max_slots: u16,
+    num_pages: u32,
+    page_size: u32,
+    bytes_per_page: u64,
+    state_kinds: u32,
+) callconv(.c) ?*QbLedger {
+    return Err.callPtr(*QbLedger, "qb_ledger_create", ledgerCreateImpl, .{
+        max_slots,
+        num_pages,
+        page_size,
+        bytes_per_page,
+        state_kinds,
+    });
+}
+
+pub export fn qb_ledger_destroy(handle: ?*QbLedger) callconv(.c) void {
+    Err.callValue(void, ledgerDestroyImpl, .{handle});
+}
+
 // ── Radix Prefix Cache Exports (`qb_radix_*`) ────────────────────────────────
 
 pub export fn qb_radix_create(page_size: u32, bytes_per_page: u64, max_bytes: u64, state_kinds: u32) callconv(.c) ?*QbRadixCache {
@@ -850,15 +974,11 @@ pub export fn qb_radix_unpin_chain(handle: ?*QbRadixCache, pin_handle: u64) call
 pub export fn qb_radix_trim(
     handle: ?*QbRadixCache,
     want_bytes: u64,
-    out_freed_pages: ?[*]u32,
-    max_freed_pages: u32,
     out_trim: ?*QbTrimResult,
 ) callconv(.c) c_int {
     return Err.callStatus("qb_radix_trim", mapApiErr, radixTrimImpl, .{
         handle,
         want_bytes,
-        out_freed_pages,
-        max_freed_pages,
         out_trim,
     });
 }
@@ -894,6 +1014,16 @@ pub export fn qb_slot_pool_create(
         page_size,
         bytes_per_page,
         state_kinds,
+    });
+}
+
+pub export fn qb_slot_pool_create_with_ledger(
+    ledger: ?*QbLedger,
+    max_slots: u16,
+) callconv(.c) ?*QbSlotPool {
+    return Err.callPtr(*QbSlotPool, "qb_slot_pool_create_with_ledger", slotPoolCreateWithLedgerImpl, .{
+        ledger,
+        max_slots,
     });
 }
 
@@ -1025,6 +1155,16 @@ pub export fn qb_scheduler_config_default(out_cfg: ?*QbSchedulerConfig) callconv
 
 pub export fn qb_scheduler_create(cfg_ptr: ?*const QbSchedulerConfig) callconv(.c) ?*QbScheduler {
     return Err.callPtr(*QbScheduler, "qb_scheduler_create", schedulerCreateImpl, .{cfg_ptr});
+}
+
+pub export fn qb_scheduler_create_with_ledger(
+    cfg_ptr: ?*const QbSchedulerConfig,
+    ledger: ?*QbLedger,
+) callconv(.c) ?*QbScheduler {
+    return Err.callPtr(*QbScheduler, "qb_scheduler_create_with_ledger", schedulerCreateWithLedgerImpl, .{
+        cfg_ptr,
+        ledger,
+    });
 }
 
 pub export fn qb_scheduler_destroy(handle: ?*QbScheduler) callconv(.c) void {

@@ -13,11 +13,11 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 
 ## 2. Single Owner: `quickcache.Ledger` (`packages/quickcache`)
 
-`packages/quickcache/src/ledger.zig` is pure host code with zero GPU dependencies (re-exported in core as `quicksilver.kv.Ledger`). A model or runtime creates **one** `Ledger` instance declaring `state_kinds` (`.attention_only` or `.hybrid`, with no default). `Scheduler` and `SlotPool` (in `packages/quickbatch`), `KvPool`, and the planned C-ABI handles all borrow that same `*Ledger`. `quickcache.RadixPrefixCache` holds page IDs and makes no ledger calls. [Section 5](#5-integration-architecture-lanes-a-b-c) says what has landed.
+`packages/quickcache/src/ledger.zig` is pure host code with zero GPU dependencies (re-exported in core as `quicksilver.kv.Ledger`). A model or runtime creates **one** `Ledger` instance declaring `state_kinds` (`.attention_only` or `.hybrid`, with no default). `Scheduler` and `SlotPool` (in `packages/quickbatch`), `KvPool`, and the `quickbatch` C-ABI handles (`qb_ledger_*`, `qb_*_create_with_ledger`) all borrow that same `*Ledger`. `quickcache.RadixPrefixCache` holds page IDs and makes no ledger calls. [Section 5](#5-integration-architecture-lanes-a-b-c) says what has landed.
 
 | Fact | Owner Rule |
 |---|---|
-| `SeqHandle` (`packed struct(u64) { slot: u32, generation: u32 }`) | One 64-bit identity across ledger, engine, scheduler, and C ABIs. The scheduler and quickbatch C ABI part is planned for Lane C ([section 5](#5-integration-architecture-lanes-a-b-c)). `generation == 0` is invalid; once a slot ends at `generation == maxInt(u32)`, it transitions to `.retired` and is never wrapped or reused. |
+| `SeqHandle` (`packed struct(u64) { slot: u32, generation: u32 }`) | One 64-bit identity across ledger, engine, scheduler, and C ABIs (`#225` Lane C wires shared `QbLedger*` into `quickbatch` C-ABI `SlotPool`/`Scheduler`; [section 5](#5-integration-architecture-lanes-a-b-c)). `generation == 0` is invalid; once a slot ends at `generation == maxInt(u32)`, it transitions to `.retired` and is never wrapped or reused. |
 | Per-sequence `len`, `pending_len`, `open_leases`, `pages`, `tokens` | Committed `len` advances only over a contiguous prefix of `.ok` lease completions in strict bind order. `tokens.len == len` always holds. `rewind` is shrink-only. |
 | Per-page `state`, `refs`, `radix_refs`, `pins`, `committed_tokens` | One ref-counted allocator for the entire pool. Sequence page lists and radix cache entries each hold refs; execution leases hold pins. |
 | Copy-on-write (`CowCopy`) | Any append starting mid-page on a page with `refs > 1` allocates a private destination page, pins both `src_page` and `dst_page`, emits `CowCopy{ src_page, dst_page, copy_tokens }`, and swaps the sequence's page slot atomically. |
@@ -95,7 +95,8 @@ Planned: Lane B, and the Lane C C-ABI items marked Planned below.
 - **Lane C (`quickbatch` C ABI, `quickengine` model vtable)**:
   - Landed (`#409` step 3): `SlotPool` and `Scheduler` share one `*quickcache.Ledger`, as the landed list above says.
   - Landed: `QB_ABI_VERSION` (`packages/quickbatch/include/quickbatch.h`) and `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`) own the current versions. Slot, radix node and radix pin handles are generation-tagged `u64` values (`qslifecycle.Handle`, the same `{ slot, generation }` layout as `SeqHandle`). A stale handle returns `QB_ERR_STALE_HANDLE`.
-  - Planned: `qb_ledger_create`/`destroy`, `qb_lease_bind`/`qb_lease_complete` for external executors, and a radix trim that returns only freed bytes. Today `qb_radix_trim` returns `freed_bytes`, but it can still write freed page IDs to `out_freed_pages`.
+  - Landed (`#225` Lane C, `QB_ABI_VERSION = 4`): `qb_ledger_create`/`qb_ledger_destroy`, `qb_slot_pool_create_with_ledger`, and `qb_scheduler_create_with_ledger` let C callers share one `QbLedger*` across slot pools and schedulers; `qb_radix_trim` drops `out_freed_pages` and returns only `QbTrimResult` (`freed_bytes`, `freed_pages`, `evicted_nodes`) without exposing page IDs (`B11`).
+  - `qb_lease_bind` / `qb_lease_complete`: not built, no caller.
   - Landed: the `quickengine` model vtable (`packages/quickengine/src/model_vtable.zig`) has `u64` handles, `free_slot(seq, keep_len, key)`, and `trim` dispatched through the worker inbox. `memory_stats` is the plugin hook, and only the worker thread calls it. The runtime publishes its result as an atomic snapshot, and `memory()` reads that snapshot from any thread (`packages/quickengine/include/quickengine.h`).
 
 ## 6. Concurrency Contract
@@ -125,14 +126,14 @@ A row marked Planned depends on a lane that has not landed ([section 5](#5-integ
 | `B02` | Pages allocated in Phase 1 `bind` before GPU execution. |
 | `B03` | Donation / radix insert uses ledger committed `len` and full-page tokens only. |
 | `B07` | `end(h, 0, null)` transitions live sequence to `ending` and pages to `draining` until pins reach 0. |
-| `B10` | One shared `*Ledger` across `KvPool`, `Scheduler`, and `SlotPool`. Landed: `Scheduler`/`SlotPool` (`#409` step 3) and `KvPool` (`#225` Lane A). |
-| `B11` | Ledger page records count radix holders in `radix_refs`; radix entries hold page IDs. `RadixPrefixCache` makes no ledger calls: `Scheduler` retains pages through `retainCommittedPages` and releases them on eviction through `releaseRadixPage` (`#409` step 3). C-ABI `qb_radix_trim` page-ID removal planned for Lane C. |
+| `B10` | One shared `*Ledger` across `KvPool`, `Scheduler`, and `SlotPool`. Landed: `Scheduler`/`SlotPool` (`#409` step 3), `KvPool` (`#225` Lane A), and C-ABI `qb_ledger_create` / `qb_slot_pool_create_with_ledger` / `qb_scheduler_create_with_ledger` (`#225` Lane C). |
+| `B11` | Ledger page records count radix holders in `radix_refs`; radix entries hold page IDs. `RadixPrefixCache` makes no ledger calls: `Scheduler` retains pages through `retainCommittedPages` and releases them on eviction through `releaseRadixPage` (`#409` step 3). C-ABI `qb_radix_trim` returns only `QbTrimResult` without page IDs (`#225` Lane C, `QB_ABI_VERSION = 4`). |
 | `D01` | `Step.step_cmd` private (`zigcheck` `KV-1`); `DoubleBufferedScheduler` takes `*Step` and completes via `step.wait` (with fail-closed `finish()`/`deinit()` on `Error.Busy`). |
 | `D02` | Bind-ordered `len` advance; writing lease failure transitions sequence to `.failed` so later leases add nothing. |
 | `T01` | Owner-thread check on ledger mutations; worker-inbox `trim`; lock-free `statsAtomic()`. |
 
 ## 8. Known Limits
 
-- An external C-ABI executor's own GPU command buffers are opaque to the host ledger; its pins release when the executor calls `qb_lease_complete`. `qb_lease_complete` is planned for Lane C ([section 5](#5-integration-architecture-lanes-a-b-c)).
+- An external C-ABI executor's own GPU command buffers are opaque to the host ledger; `qb_lease_bind` / `qb_lease_complete` are not built (no caller).
 - Caller-allocated K/V tensors passed to any public attention or KV-append op in `src/ops.zig` or `src/ext/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
 - Kernel out-of-bounds bugs within a shared buffer remain guarded by kernel bounds checks (`S10`).
