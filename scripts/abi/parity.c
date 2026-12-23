@@ -812,6 +812,63 @@ static void f_order_categorical_nan(const row *r) {
     RUN(mlx_random_categorical(&y,x,-1,key,s));
     release(x); release(key);
 }
+static void f_order_softmax(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    bool ax0=(r->param&1)!=0,precise=(r->param&2)==0;
+    static const float edge6[6][4]={
+        {1.f,NAN,2.f,0.f},
+        {NAN,NAN,NAN,NAN},
+        {1.f,INFINITY,2.f,0.f},
+        {INFINITY,-INFINITY,1.f,0.f},
+        {-INFINITY,-INFINITY,-INFINITY,-INFINITY},
+        {1.f,-INFINITY,2.f,0.f},
+    };
+    float *vals=malloc((size_t)rows*(size_t)cols*sizeof(float));
+    if(ax0){
+        for(int rr=0;rr<rows;rr++){
+            for(int c=0;c<cols;c++){
+                float v;
+                if(cols==1){
+                    // Non-last axis with size-1 trailing dim (inner == 1, axis != ndim - 1):
+                    // exercises Stock MLX's exp/sum decomposition vs .mlx_row fast::exp*(1/sum).
+                    v=(rows==4)?edge6[5][rr]:((float)(rr%7)*0.25f);
+                } else if(c<6){
+                    if(rr<4) v=edge6[c][rr];
+                    else if(c==1) v=NAN;
+                    else if(c==4) v=-INFINITY;
+                    else v=0.25f;
+                } else {
+                    v=(float)(rr%7)*0.25f;
+                }
+                vals[rr*cols+c]=v;
+            }
+        }
+    } else {
+        for(int rr=0;rr<rows;rr++){
+            int ei=rr%6;
+            for(int c=0;c<cols;c++){
+                float v;
+                if(cols>=5000){
+                    // Exercise looped path iteration 1 (c=4500) for NaN/+inf/finite.
+                    if(ei==1) v=NAN;
+                    else if(ei==4) v=-INFINITY;
+                    else if(ei==0) v=(c==4500)?NAN:((c<4)?(float)c*0.5f:-2.f);
+                    else if(ei==2) v=(c==4500)?INFINITY:((c<4)?(float)c*0.5f:-2.f);
+                    else if(ei==3) v=(c==4500)?INFINITY:((c==0)?-INFINITY:-2.f);
+                    else v=(c==1)?-INFINITY:((c<4)?edge6[5][c]:-2.f);
+                } else {
+                    v=edge6[ei][c%4];
+                }
+                vals[rr*cols+c]=v;
+            }
+        }
+    }
+    mlx_array x=make_float_bits(r->dt,r->dims,2,vals,(size_t)rows*(size_t)cols);
+    free(vals);
+    RUN(mlx_softmax_axis(&y,x,ax0?0:1,precise,s));
+    release(x);
+}
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);

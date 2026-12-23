@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows, build-matrix tags, `fusion` imports, R5, `rdna_attn` row, CI jobs, selection order, granularity, Terms and Qwen4 parity rows against `d19347a2` on 2026-12-22. We checked the selection fallback, the SDPA and QMM terms and the `rdna_sampling` test step against `d9417d41` on 2026-12-22. We checked the Math mode term against `562671dd` on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows, build-matrix tags, `fusion` imports, R5, `rdna_attn` row, CI jobs, selection order, granularity, Terms and Qwen4 parity rows against `d19347a2` on 2026-12-22. We checked the selection fallback, the SDPA and QMM terms and the `rdna_sampling` test step against `d9417d41` on 2026-12-22. We checked the Math mode term against `562671dd` on 2026-12-22, and the `ops` and `gather` rows and the dependency diagram against `e0e1752c` on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -75,7 +75,8 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
 | `formats` | `quickgroup-formats` | Kernels that decode quantized formats to BF16, and a quantize kernel that writes F32 activations as Q8_1 F32 blocks (`kernels/qs_formats_quant.qk.hpp`). | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
-| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
+| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also the stock MLX 0.33.0 float32 GEMM kernels (`kernels/qs_mlx_steel_gemm_*.metal`), which are wrappers over `packages/mlx_stock_metal`. | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX GEMM kernels through `src/mlx_compat/stock_route.zig` |
+| `gather` | `quickgroup-gather` | Stock MLX 0.33.0 gather and quantized matmul kernels in `kernels/*.metal`. Most files are wrappers over the headers in `packages/mlx_stock_metal`; `qs_mlx_gather_offsets.metal` is a verbatim copy of one MLX kernel. | metal | Precompiled; the `mlx_*` ABI dispatches them through `src/mlx_compat/stock_route.zig` |
 | `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime; precompiled |
 | `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-sampling-test`). No runtime backend runs them |
@@ -99,6 +100,8 @@ flowchart BT
   ops["ops"]
   nax["nax"]
   elem["elem"]
+  gather["gather"]
+  msm["packages/mlx_stock_metal<br/>stock MLX Metal headers"]
   rdna["rdna_sampling<br/>AMD assembly"]
   rdna_attn["rdna_attn<br/>AMD assembly"]
   qwen4["qwen4<br/>parity and benchmark suites"]
@@ -109,6 +112,7 @@ flowchart BT
   core --> ops
   core --> nax
   core --> mu
+  core --> msm
   mu --> elem
   mu --> llm
   mu --> ops
@@ -117,6 +121,9 @@ flowchart BT
   mu --> attn
   mu --> common
   mu --> fusion
+  mu --> gather
+  gather --> msm
+  ops --> msm
   fusion --> core
   fusion --> common
   fusion --> qf
