@@ -1421,7 +1421,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "saveSafetensorsImpl" },
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "SaveTarget.write" },
                 .name = "typed",
                 .count = 1,
                 .reason = "MLX-C caller-supplied safetensors output file path",

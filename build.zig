@@ -510,6 +510,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_segmented.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_segmented_nax.metal",
         "packages/groups/ops/kernels/qs_mlx_sort.metal",
+        "packages/groups/ops/kernels/qs_mlx_compiled_act.metal",
         "packages/groups/ops/kernels/qs_mlx_ternary.metal",
         "packages/groups/ops/kernels/qs_mlx_sdpa_vector_f16.metal",
         "packages/groups/ops/kernels/qs_mlx_sdpa_vector_f32.metal",
