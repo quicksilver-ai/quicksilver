@@ -83,6 +83,11 @@ This section is the one list of reporting rules for Metal performance work. Othe
 8. Report readiness, cold start, TTFT (time to first token), p50/p95/p99 inter-token latency, peak bytes and replay misses. Keep GPU timing in separate columns from client timing.
 9. Report B=1 short context, B=1 at 16K context and the B=64 sweep in separate tables.
 10. Label pending results as pending.
+11. Guard against GPU power-state and cache artifacts in microbenchmarks and synthetic harnesses (especially on multi-die Apple Silicon such as M5 Ultra, #1389):
+    - Warm up for at least 50 ms immediately before the first timed sample; never time a kernel right after an idle pause (a pause of 60 ms or longer drops the GPU to an idle power state, up to ~3× slower on light memory streams).
+    - Run candidate and baseline in the same dispatch neighborhood using ABBA order (forward pass then reverse pass), and never interleave synthetic ALU probes inside a timed bandwidth loop (they artificially raise the GPU clock).
+    - Stay well outside the 96–192 MiB system-level cache (SLC) cliff when measuring SLC residency (< 96 MiB total working set) or DRAM bandwidth (> 256 MiB total working set).
+    - Before claiming a win in a synthetic loop, verify that the baseline arm reproduces the real model's measured speed and kernel shapes.
 
 ## Metal safety rules in the code today
 
