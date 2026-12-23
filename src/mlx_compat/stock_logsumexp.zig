@@ -17,8 +17,8 @@ pub fn kernelName(dt: ext.DType, axis_size: u32) sk.KernelName {
 }
 
 /// logsumexp.cpp:81-107. `in` is the first element of a contiguous input whose last axis has
-/// stride 1; `out` holds one element per row of its `out.elemCount() * axis_size` elements.
-pub fn encodeLogSumExp(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: ext.Tensor, axis_size: u32) ext.Error!void {
+/// stride 1 and holds `n_rows * axis_size` elements; `out` keeps the rows in memory order.
+pub fn encodeLogSumExp(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: ext.Tensor, n_rows: u64, axis_size: u32) ext.Error!void {
     const name = kernelName(out.dtype, axis_size);
     switch (out.dtype) {
         inline .float32, .float16, .bfloat16 => |dt| {
@@ -26,7 +26,6 @@ pub fn encodeLogSumExp(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, ou
                 &.{ "block_logsumexp_", "looped_logsumexp_" },
                 stock_binary.type_to_name(dt),
             ));
-            const n_rows = out.elemCount();
             const bound = try K.bind(ctx, enc, name.sliceZ(), .{in}, .{out}, n_rows);
             const simd_size = 32;
             const n_reads = 4;

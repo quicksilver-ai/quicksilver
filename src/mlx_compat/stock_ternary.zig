@@ -113,8 +113,8 @@ fn KernelsFor(comptime dt: ext.DType) type {
     return sk.Kernels(.kg_ops_mlx_ternary, &.{ .bool_, dt, dt }, &.{dt}, sk.namesWithSuffix(prefixes, "Select" ++ stock_binary.type_to_name(dt)));
 }
 
-/// `ternary_op_gpu_inplace` (mlx/backend/metal/ternary.cpp:76-136). `out` holds
-/// `d.out_data_size` elements; `out_shape` and `out_strides` are the output array's.
+/// `ternary_op_gpu_inplace` (mlx/backend/metal/ternary.cpp:76-136). `out` has the
+/// output's stock layout: `b`'s, or row-major.
 pub fn encodeSelect(
     ctx: *root.Context,
     enc: *ext.Encoder,
@@ -123,8 +123,6 @@ pub fn encodeSelect(
     b: ext.Tensor,
     c: ext.Tensor,
     out: ext.Tensor,
-    out_shape: []const i32,
-    out_strides: []const i64,
 ) ext.Error!void {
     const bound = switch (out.dtype) {
         inline else => |dt| try KernelsFor(dt).bind(ctx, enc, d.name.sliceZ(), .{ a, b, c }, .{out}, d.out_data_size),
@@ -159,7 +157,7 @@ pub fn encodeSelect(
     if (d.large) {
         const size: i64 = @intCast(d.out_data_size);
         try enc.setValue(i64, &size, 4);
-        const grid = try sk.get_2d_grid_dims_divisor(out_shape, out_strides, d.work_per_thread);
+        const grid = try sk.get_2d_grid_dims_divisor(out.shapeSlice(), out.stridesSlice(), d.work_per_thread);
         return enc.launchThreads(bound.v.ticket(), .{ grid[0], grid[1], 1 }, .{ group, 1, 1 });
     }
     const size: i32 = @intCast(d.out_data_size);

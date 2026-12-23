@@ -639,6 +639,254 @@ pub fn publishLicenseGate(
     return gate;
 }
 
+const MAX_ZIG_BUILD_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+fn hasParentEscapeSegment(path: []const u8) bool {
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+fn isAbsolutePath(path: []const u8) bool {
+    if (path.len >= 1 and (path[0] == '/' or path[0] == '\\')) return true;
+    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '/' or path[2] == '\\')) {
+        return true;
+    }
+    return false;
+}
+
+fn commandInvokesZigBuild(cmd: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, cmd, " \t\r\n");
+    var prev_is_zig = false;
+    while (it.next()) |tok| {
+        if (prev_is_zig and std.mem.eql(u8, tok, "build")) return true;
+        prev_is_zig = std.mem.eql(u8, tok, "zig") or std.mem.endsWith(u8, tok, "/zig");
+    }
+    return false;
+}
+
+fn manifestInvokesZigBuild(m: *const manifest.Manifest) bool {
+    var ep_it = m.entrypoints.iterator();
+    while (ep_it.next()) |entry| {
+        if (entry.value_ptr.build) |cmd| {
+            if (commandInvokesZigBuild(cmd)) return true;
+        }
+    }
+    for (m.scripts.items) |script| {
+        if (commandInvokesZigBuild(script.cmd)) return true;
+    }
+    return false;
+}
+
+fn checkZigFileForEscapingPaths(
+    allocator: Allocator,
+    pkg_name: []const u8,
+    file_name: []const u8,
+    bytes: []const u8,
+    reject_absolute: bool,
+) !void {
+    if (std.mem.indexOfScalar(u8, bytes, 0) != null) {
+        std.debug.print("qpk publish: {s}: {s} contains NUL byte\n", .{ pkg_name, file_name });
+        return error.NotStandalone;
+    }
+    const src_z = try allocator.dupeSentinel(u8, bytes, 0);
+    defer allocator.free(src_z);
+
+    var tok = std.zig.Tokenizer.init(src_z);
+    while (true) {
+        const t = tok.next();
+        switch (t.tag) {
+            .eof => break,
+            .invalid => {
+                std.debug.print("qpk publish: {s}: {s} has invalid Zig token\n", .{ pkg_name, file_name });
+                return error.NotStandalone;
+            },
+            .string_literal => {
+                const raw = src_z[t.loc.start..t.loc.end];
+                const decoded = std.zig.string_literal.parseAlloc(allocator, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        std.debug.print("qpk publish: {s}: {s} has invalid string literal\n", .{ pkg_name, file_name });
+                        return error.NotStandalone;
+                    },
+                };
+                defer allocator.free(decoded);
+                if (hasParentEscapeSegment(decoded) or (reject_absolute and isAbsolutePath(decoded))) {
+                    std.debug.print("qpk publish: {s}: {s} contains path escaping package directory ('{s}')\n", .{ pkg_name, file_name, decoded });
+                    return error.NotStandalone;
+                }
+            },
+            .multiline_string_literal_line => {
+                const raw = src_z[t.loc.start..t.loc.end];
+                const line = if (std.mem.startsWith(u8, raw, "\\\\")) raw[2..] else raw;
+                if (hasParentEscapeSegment(line) or (reject_absolute and isAbsolutePath(line))) {
+                    std.debug.print("qpk publish: {s}: {s} contains path escaping package directory ('{s}')\n", .{ pkg_name, file_name, line });
+                    return error.NotStandalone;
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+/// Static standalone check for `qpk publish`: refuses packages whose folder cannot build alone
+/// when extracted outside the monorepo:
+/// - `build.zig.zon` with any `..` parent-escape or absolute path literal, or without `build.zig`;
+/// - `build.zig` with any `..` parent-escape path literal;
+/// - manifest `entrypoints.*.build` or `scripts.*` invoking `zig build` without a `build.zig`
+///   inside the package folder.
+/// Returns `true` when the package folder contains a `build.zig` (so the caller can run an
+/// isolated `zig build` check outside the monorepo tree).
+pub fn validateStandalonePackage(
+    allocator: Allocator,
+    pkg_dir_fd: fsopen.Fd,
+    m: *const manifest.Manifest,
+) !bool {
+    const zon_opt = try fsopen.readOptional(allocator, pkg_dir_fd, "build.zig.zon", .{
+        .source = .project,
+        .max_bytes = MAX_ZIG_BUILD_FILE_BYTES,
+    });
+    defer if (zon_opt) |b| allocator.free(b);
+
+    const build_zig_opt = try fsopen.readOptional(allocator, pkg_dir_fd, "build.zig", .{
+        .source = .project,
+        .max_bytes = MAX_ZIG_BUILD_FILE_BYTES,
+    });
+    defer if (build_zig_opt) |b| allocator.free(b);
+
+    if (zon_opt) |zon_bytes| {
+        if (build_zig_opt == null) {
+            std.debug.print("qpk publish: {s}: build.zig.zon present without build.zig in package folder\n", .{m.name});
+            return error.NotStandalone;
+        }
+        try checkZigFileForEscapingPaths(allocator, m.name, "build.zig.zon", zon_bytes, true);
+    }
+
+    if (build_zig_opt) |bz_bytes| {
+        try checkZigFileForEscapingPaths(allocator, m.name, "build.zig", bz_bytes, false);
+        return true;
+    }
+
+    if (manifestInvokesZigBuild(m)) {
+        std.debug.print("qpk publish: {s}: manifest runs 'zig build' without a build.zig in the package folder\n", .{m.name});
+        return error.NotStandalone;
+    }
+
+    return false;
+}
+
+test "error-path: validateStandalonePackage" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Clean standalone package with build.zig + build.zig.zon (and ../ in a comment only) passes.
+    var clean_tmp = std.testing.tmpDir(.{});
+    defer clean_tmp.cleanup();
+    try clean_tmp.dir.writeFile(io, .{
+        .sub_path = "build.zig",
+        .data = "// comment mentioning ../ok\nconst std = @import(\"std\");\npub fn build(b: *std.Build) void { _ = b; }\n",
+    });
+    try clean_tmp.dir.writeFile(io, .{
+        .sub_path = "build.zig.zon",
+        .data = "// comment ../ignored\n.{ .name = .ok, .version = \"0.1.0\", .paths = .{ \"build.zig\", \"src\" }, .dependencies = .{} }\n",
+    });
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_path);
+    const clean_root = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &clean_tmp.sub_path });
+    defer gpa.free(clean_root);
+
+    var m_clean = try manifest.Manifest.initDefault(gpa, "ok");
+    defer m_clean.deinit();
+    try m_clean.scripts.append(gpa, .{
+        .name = try gpa.dupe(u8, "build"),
+        .cmd = try gpa.dupe(u8, "zig build -Doptimize=ReleaseFast"),
+    });
+
+    const runs = try qsgate.run(struct {
+        fn runClean(a: Allocator, dir_path: []const u8, mf: *const manifest.Manifest) !void {
+            var dir_h = try fsopen.openDir(a, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 });
+            defer dir_h.close();
+            const has_bz = try validateStandalonePackage(a, dir_h.fd, mf);
+            try std.testing.expect(has_bz);
+        }
+    }.runClean, .{ clean_root, &m_clean });
+    try std.testing.expect(runs >= 2);
+
+    // 2. Red test: build.zig.zon with ../ path is refused (error.NotStandalone).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build() void {}\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "build.zig.zon",
+            .data = ".{ .name = .bad, .version = \"0.1.0\", .dependencies = .{ .fsopen = .{ .path = \"../fsopen\" } } }\n",
+        });
+        const root = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(root);
+        var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+        defer dir_h.close();
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+    }
+
+    // 3. Red test: build.zig.zon with absolute path is refused.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build() void {}\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "build.zig.zon",
+            .data = ".{ .name = .bad, .version = \"0.1.0\", .dependencies = .{ .ext = .{ .path = \"/opt/ext\" } } }\n",
+        });
+        const root = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(root);
+        var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+        defer dir_h.close();
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+    }
+
+    // 4. Red test: build.zig with ../ path literal is refused.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "build.zig",
+            .data = "const p = \"../shared/foo.zig\";\n",
+        });
+        const root = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(root);
+        var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+        defer dir_h.close();
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+    }
+
+    // 5. Red test: manifest invoking `zig build` without build.zig is refused.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(root);
+        var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+        defer dir_h.close();
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+    }
+
+    // 6. Control: non-Zig package (no build.zig, no build.zig.zon, no zig build script) returns false.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(root);
+        var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+        defer dir_h.close();
+        var m_plain = try manifest.Manifest.initDefault(gpa, "plain");
+        defer m_plain.deinit();
+        try std.testing.expectEqual(false, try validateStandalonePackage(gpa, dir_h.fd, &m_plain));
+    }
+}
+
 test "error-path: publishLicenseGate" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;

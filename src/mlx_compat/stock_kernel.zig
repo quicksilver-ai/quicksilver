@@ -148,8 +148,8 @@ fn argContract(comptime dt: ?ext.DType, comptime written: bool) op_contract.ArgC
         .rank = op_contract.Rank.any,
         .dtypes = if (dt) |d| op_contract.DTypeSet.only(d) else op_contract.DTypeSet.any,
         .dtype_as = null,
-        .layout = .init(.{ .stock = if (written) .row_contiguous else .strided }),
-        .extent = if (written) .exact else .at_least,
+        .layout = .init(.{ .stock = .strided }),
+        .extent = .at_least, // an output can be broadcast: fewer elements in memory than its shape has
         .in_place_with = null,
     };
 }

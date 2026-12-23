@@ -1,3 +1,0 @@
-kind: raw_asset
-language: metal
-include: mlx/backend/metal/kernels

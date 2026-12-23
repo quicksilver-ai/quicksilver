@@ -14,15 +14,11 @@ pub const Operand = struct {
     layout: sb.ArrayLayout,
 };
 
-/// Whose layout both outputs take (`set_binary_op_output_data`, mlx/backend/common/binary.h:37-97).
-pub const OutLayout = enum { a, b, row_major };
-
 pub const Decision = struct {
     bopt: sb.BinaryOpType,
     large: bool,
     work_per_thread: u32,
     name: sk.KernelName,
-    out: OutLayout,
     out_data_size: u64,
     collapsed: sk.Collapsed(3) = .{},
 };
@@ -38,16 +34,10 @@ pub fn decideDivMod(dt: ext.DType, shape: []const i32, a: Operand, b: Operand) D
         .large = false,
         .work_per_thread = 1,
         .name = undefined,
-        .out = switch (bopt) {
-            .ScalarScalar, .VectorScalar, .VectorVector => .a,
-            .ScalarVector => .b,
-            .General => .row_major,
-        },
-        .out_data_size = switch (bopt) {
-            .ScalarScalar => 1,
-            .VectorScalar, .VectorVector => a.layout.data_size,
-            .ScalarVector => b.layout.data_size,
-            .General => size,
+        .out_data_size = switch (sb.outputLayoutFrom(bopt)) {
+            .a => a.layout.data_size,
+            .b => b.layout.data_size,
+            .row_contiguous => size,
         },
     };
     if (bopt == .General) {
@@ -83,8 +73,8 @@ fn KernelsFor(comptime dt: ext.DType) type {
     return sk.Kernels(.kg_ops_mlx_binary_two, &.{ dt, dt }, &.{ dt, dt }, sk.namesWithSuffix(prefixes, "DivMod" ++ sb.type_to_name(dt)));
 }
 
-/// `binary_op_gpu_inplace` (mlx/backend/metal/binary.cpp:107-166). Each output holds
-/// `d.out_data_size` elements; `out_shape` and `out_strides` are the output arrays'.
+/// `binary_op_gpu_inplace` (mlx/backend/metal/binary.cpp:107-166). Both outputs
+/// have the layout `sb.outputLayoutFrom(d.bopt)` gives.
 pub fn encodeDivMod(
     ctx: *root.Context,
     enc: *ext.Encoder,
@@ -92,8 +82,6 @@ pub fn encodeDivMod(
     a: ext.Tensor,
     b: ext.Tensor,
     outs: [2]ext.Tensor,
-    out_shape: []const i32,
-    out_strides: []const i64,
 ) ext.Error!void {
     const bound = switch (a.dtype) {
         inline else => |dt| try KernelsFor(dt).bind(ctx, enc, d.name.sliceZ(), .{ a, b }, outs, d.out_data_size),
@@ -130,7 +118,7 @@ pub fn encodeDivMod(
     if (d.large) {
         const size: i64 = @intCast(d.out_data_size);
         try enc.setValue(i64, &size, 4);
-        const grid = try sk.get_2d_grid_dims_divisor(out_shape, out_strides, d.work_per_thread);
+        const grid = try sk.get_2d_grid_dims_divisor(outs[0].shapeSlice(), outs[0].stridesSlice(), d.work_per_thread);
         return enc.launchThreads(bound.v.ticket(), .{ grid[0], grid[1], 1 }, .{ group, 1, 1 });
     }
     const size: u32 = @intCast(d.out_data_size);

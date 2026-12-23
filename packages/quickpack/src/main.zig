@@ -1730,6 +1730,8 @@ const PublishValidation = struct {
 fn validatePublishPackage(
     allocator: std.mem.Allocator,
     io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    stage_dir: []const u8,
     target_env: declaration.EnvInput,
     explicit_ep: ?[]const u8,
     explicit_dev: ?[]const u8,
@@ -1811,6 +1813,8 @@ fn validatePublishPackage(
         }
     }
 
+    const has_build_zig = try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+
     try fetcher.runParanoidScan(allocator, validate_dir, m.name);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
@@ -1876,6 +1880,60 @@ fn validatePublishPackage(
     if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
         std.debug.print("qpk publish: package.license must be Apache-2.0 (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
+    }
+
+    if (has_build_zig) {
+        const iso_root = try activation.temporary(allocator, stage_dir);
+        defer allocator.free(iso_root);
+        const iso_home = try activation.temporary(allocator, iso_root);
+        defer allocator.free(iso_home);
+        const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/pkg", .{iso_root});
+        defer allocator.free(iso_pkg);
+
+        var cp_res = try tools.run(allocator, io, .copy_fs, .{
+            .copy_mode = .recursive_no_deref,
+            .copy_src = validate_dir,
+            .copy_dst = iso_pkg,
+            .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
+        });
+        defer cp_res.deinit(allocator);
+        if (cp_res.status != .exited or cp_res.status.exited != 0) {
+            std.debug.print("qpk publish: {s}: failed to stage isolated standalone build copy\n", .{m.name});
+            return error.NotStandalone;
+        }
+
+        if (pst) |st| {
+            const iso_store = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_pkg, std.fs.path.basename(st.root_path) });
+            defer allocator.free(iso_store);
+            var cp_st = try tools.run(allocator, io, .copy_fs, .{
+                .copy_mode = .recursive_no_deref,
+                .copy_src = st.root_path,
+                .copy_dst = iso_store,
+                .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
+            });
+            defer cp_st.deinit(allocator);
+            if (cp_st.status != .exited or cp_st.status.exited != 0) {
+                std.debug.print("qpk publish: {s}: failed to copy locked store for isolated standalone build\n", .{m.name});
+                return error.NotStandalone;
+            }
+        }
+
+        var b_res = tools.run(allocator, io, .zig_build_runtime, .{
+            .cwd = .{ .path = iso_pkg },
+            .zig_args = &.{"build"},
+            .build_home = iso_home,
+            .zig_global_cache_dir = env_map.get("ZIG_GLOBAL_CACHE_DIR"),
+            .ceiling_dir = iso_root,
+            .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
+        }) catch |err| {
+            std.debug.print("qpk publish: {s}: isolated standalone 'zig build' failed ({s})\n", .{ m.name, @errorName(err) });
+            return error.NotStandalone;
+        };
+        defer b_res.deinit(allocator);
+        if (b_res.status != .exited or b_res.status.exited != 0) {
+            std.debug.print("qpk publish: {s}: isolated standalone 'zig build' failed\n", .{m.name});
+            return error.NotStandalone;
+        }
     }
 
     const is_scoped = is_subdir or is_monorepo_root;
@@ -2068,6 +2126,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         var vres = validatePublishPackage(
             allocator,
             io,
+            env_map,
+            stage_dir,
             ctx.cli_env.targetEnv(),
             explicit_ep,
             explicit_dev,
@@ -2969,11 +3029,15 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     var res = try patch_command.run(ctx.gpa, ctx.io, &gen, &project, op, dep, target_or_path, ctx.cli_env.targetEnv());
     defer res.deinit(ctx.gpa);
     if (res.mutated) {
-        errdefer if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
+        var manifest_renamed = false;
+        errdefer if (!manifest_renamed) {
+            if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
+        };
         const proposed = try project.serialize(ctx.gpa);
         defer ctx.gpa.free(proposed);
         try fetcher.checkpoint("enospc:manifest-write");
-        try gen.writeManifest(proposed);
+        try gen.writeManifestTracked(proposed, &manifest_renamed);
+        try fetcher.checkpoint("fail:manifest-post-rename-sync");
         std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
     }
 }
