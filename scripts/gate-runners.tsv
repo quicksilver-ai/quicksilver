@@ -14,6 +14,8 @@ scripts/abi/check-coverage-tsv.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/check-model.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-check-model.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/abi/test-mlx-abi-gates.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/abi/test-opdiff.py	ci:ci.yml:macos-gpu	always	metal	-
+scripts/abi/test-sweep.py	ci:ci.yml:macos-gpu	always	metal	-
 scripts/check-env-names.py	ci:ci.yml:macos-cpu	always	ci	-
 scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-kernel-groups-aot.sh	ci:ci.yml:macos-gpu,ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir	always	kernel-groups	-
@@ -49,8 +51,10 @@ scripts/test-package-qpk.sh	ci:ci.yml:macos-cpu,ci:ci.yml:quickpack-projects-lin
 scripts/test-qpk-acceptance.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-argv.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-boundary.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-build-mode.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-build-prompt.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-device-profile.sh	ci:ci.yml:macos-cpu,ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-global-store.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-graph.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-license-gate.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

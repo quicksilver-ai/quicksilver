@@ -26,6 +26,8 @@ const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
+const global_store = @import("global_store.zig");
+const receipt_mod = @import("receipt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -68,10 +70,50 @@ pub const FetchError = error{
     InvalidLockfile,
     UnsupportedArchive,
     UnsupportedBackendLibrary,
+    UnsupportedTargetOs,
     UnsupportedEndpoint,
     ArchiveTooLarge,
+    StoreCorrupted,
+    InvalidReceipt,
     IoFailed,
     OutOfMemory,
+};
+
+fn mapGlobalStoreErr(err: global_store.Error) FetchError {
+    return switch (err) {
+        error.OutOfMemory => FetchError.OutOfMemory,
+        error.PathEscape => FetchError.PathEscape,
+        error.StoreCorrupted => FetchError.StoreCorrupted,
+        error.InvalidHome, error.IoFailed => FetchError.IoFailed,
+    };
+}
+
+fn deleteRelTreeFsopen(allocator: Allocator, rel_path: []const u8) FetchError!void {
+    const parent = parentDirOf(rel_path);
+    const leaf = std.fs.path.basename(rel_path);
+    var pdir = store.Dir.openPath(allocator, parent) catch |err| return hashMapErr(err);
+    defer pdir.close();
+    _ = fsopen.removeTreeAt(allocator, pdir.fd, leaf) catch |err| return hashMapFsErr(err);
+}
+
+fn replaceDirFromStaging(allocator: Allocator, src_rel: []const u8, dst_rel: []const u8) FetchError!void {
+    try deleteRelTreeFsopen(allocator, dst_rel);
+    const src_z = try allocator.dupeSentinel(u8, src_rel, 0);
+    defer allocator.free(src_z);
+    const dst_z = try allocator.dupeSentinel(u8, dst_rel, 0);
+    defer allocator.free(dst_z);
+    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
+}
+
+pub const RebuiltRefresh = struct {
+    kind: manifest.DepKind,
+    slot_name: []u8,
+    build_key: [64]u8,
+    prepared_sha256: [64]u8,
+
+    pub fn deinit(self: *RebuiltRefresh, a: Allocator) void {
+        a.free(self.slot_name);
+    }
 };
 
 /// Per-run in-memory cache of Hugging Face `/api/models/<repo>/revision/<ref>`
@@ -354,6 +396,9 @@ pub const InstallOptions = struct {
     enforce_approval: bool = false,
     defer_wiring: bool = false,
     remove_root: ?[]const u8 = null,
+    /// When true (filtered operations and `qpk remove`), preserve the existing section's
+    /// `build_mode` instead of resetting it from current run flags (#1355).
+    preserve_section_build_mode: bool = false,
     /// Active `(backend, os, arch)` lock-section triple (#953 R5, required — computed once by `target_context`).
     target_triple: manifest.TargetTriple,
     /// Canonical sorted backends declared by `quickpack.yaml` (written to Lock v4 `provided_backends`).
@@ -383,6 +428,27 @@ pub const InstallOptions = struct {
     gen: ?*activation.Generation = null,
     /// Calling command's legacy v1/v2 lockfile policy for `installTransactional`'s read.
     legacy_v1: lock_reader.LegacyPolicy = .refuse,
+    /// Calling command's lockfile v4 policy for `installTransactional`'s read (#1272).
+    v4_policy: lock_reader.V4Policy = .refuse,
+    /// Use the per-user read-only shared content-addressed store under `$QUICKPACK_HOME/store/` (#1272).
+    /// CLI defaults to `true` (opt out via `--local`); direct unit tests default to `false`.
+    use_shared_store: bool = false,
+    /// Force fresh build execution even when `store/built/<build_key>` already exists (`--rebuild`, #1272).
+    rebuild: bool = false,
+    /// Internal: active shared-store handle (opened once by `installTransactional`).
+    global_store: ?*const global_store.GlobalStore = null,
+    /// Internal: staging receipt accumulator written to `stage/.qpk-receipt`.
+    stage_receipt: ?*receipt_mod.Receipt = null,
+    /// Internal: first clone mode observed during this install (reported once).
+    clone_mode_reported: ?*?fsopen.CloneMode = null,
+    /// Internal: built entries to refresh in `store/built/` after releasing `LOCK_SH` (`--rebuild`).
+    rebuilt_refreshes: ?*std.ArrayListUnmanaged(RebuiltRefresh) = null,
+    /// Internal: locked `prepared_sha256` from snapshot for pre-fetch `store/src/` lookup.
+    locked_prepared_sha256: ?[64]u8 = null,
+    /// Internal: locked `source_sha256` from snapshot paired with `locked_prepared_sha256`.
+    locked_source_sha256: ?[64]u8 = null,
+    /// Internal: locked adapter string from snapshot paired with `locked_prepared_sha256`.
+    locked_adapter: ?[]const u8 = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -426,6 +492,7 @@ const TreeEntry = struct {
     rel: []u8,
     kind: TreeEntryKind,
     mode: u32,
+    size: u64 = 0,
 };
 
 fn hashMapErr(err: store.OpenError) FetchError {
@@ -617,12 +684,76 @@ fn hashMapFsErr(err: fsopen.Error) FetchError {
     };
 }
 
+/// Minimum total regular-file bytes required before `hashTreeFdMode` fans out per-file
+/// SHA-256 across worker threads. Keeps tiny source/config packages on the zero-overhead
+/// single-threaded path while scaling multi-file/multi-GB packs across all CPU cores.
+const PARALLEL_HASH_MIN_BYTES: u64 = 1024 * 1024;
+
+const ParallelHashErr = enum(u8) {
+    none = 0,
+    io_failed = 1,
+    path_escape = 2,
+    out_of_memory = 3,
+};
+
+const FileWorkItem = struct {
+    entry_idx: usize,
+    result_idx: usize,
+};
+
+const ParallelHashCtx = struct {
+    root_fd: std.posix.fd_t,
+    entries: []const TreeEntry,
+    work_items: []const FileWorkItem,
+    results: []RelFileHash,
+    next: std.atomic.Value(usize),
+    err_code: std.atomic.Value(u8),
+};
+
+fn parallelHashWorker(ctx: *ParallelHashCtx) void {
+    var scratch_buf: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch_buf);
+    while (true) {
+        if (ctx.err_code.load(.acquire) != @backingInt(ParallelHashErr.none)) return;
+        const slot = ctx.next.fetchAdd(1, .monotonic);
+        if (slot >= ctx.work_items.len) return;
+        const item = ctx.work_items[slot];
+        fba.reset();
+        const rf = hashRelFile(fba.allocator(), ctx.root_fd, ctx.entries[item.entry_idx].rel) catch |err| {
+            const code: u8 = switch (err) {
+                FetchError.OutOfMemory => @backingInt(ParallelHashErr.out_of_memory),
+                FetchError.PathEscape => @backingInt(ParallelHashErr.path_escape),
+                else => @backingInt(ParallelHashErr.io_failed),
+            };
+            _ = ctx.err_code.cmpxchgStrong(@backingInt(ParallelHashErr.none), code, .acq_rel, .acquire);
+            return;
+        };
+        ctx.results[item.result_idx] = rf;
+    }
+}
+
 /// Hash a directory tree through an open directory handle. Every entry is
 /// opened relative to the handle without following symlinks (file opens use
 /// O_NOFOLLOW | O_NONBLOCK and fstat S_IFREG). Fields entering the digest are
 /// identical to the path-based walk: rel, kind, mode & 0o7757, content hash or
 /// link text.
 pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
+    return hashTreeFdMode(allocator, root_fd, false, PARALLEL_HASH_MIN_BYTES);
+}
+
+/// Variant of `hashTreeFd` for immutable read-only shared-store entries (`0o444`/`0o555`)
+/// that restores owner-write (`0o200`) when computing the canonical `sha256-tree-v2` digest
+/// so verified read-only store trees match writable materialized project trees bit-for-bit.
+pub fn hashTreeFdRestoreOwnerWrite(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
+    return hashTreeFdMode(allocator, root_fd, true, PARALLEL_HASH_MIN_BYTES);
+}
+
+fn hashTreeFdMode(
+    allocator: Allocator,
+    root_fd: std.posix.fd_t,
+    restore_owner_write: bool,
+    parallel_min_bytes: u64,
+) FetchError![64]u8 {
     var entries: std.ArrayListUnmanaged(TreeEntry) = .empty;
     defer {
         for (entries.items) |e| allocator.free(e.rel);
@@ -635,15 +766,92 @@ pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]
         }
     }.lessThan);
 
+    var file_count: usize = 0;
+    var total_bytes: u64 = 0;
+    for (entries.items) |entry| {
+        if (entry.kind == .reg) {
+            file_count += 1;
+            total_bytes +|= entry.size;
+        }
+    }
+
+    const cpu_count: usize = if (file_count >= 2 and total_bytes >= parallel_min_bytes)
+        (std.Thread.getCpuCount() catch 1)
+    else
+        1;
+
+    var prehashed: ?[]RelFileHash = null;
+    defer if (prehashed) |buf| allocator.free(buf);
+
+    if (file_count >= 2 and total_bytes >= parallel_min_bytes and cpu_count > 1) {
+        const file_hashes = try allocator.alloc(RelFileHash, file_count);
+        prehashed = file_hashes;
+
+        const work_items = try allocator.alloc(FileWorkItem, file_count);
+        defer allocator.free(work_items);
+        var file_idx: usize = 0;
+        for (entries.items, 0..) |entry, entry_idx| {
+            if (entry.kind == .reg) {
+                work_items[file_idx] = .{ .entry_idx = entry_idx, .result_idx = file_idx };
+                file_idx += 1;
+            }
+        }
+        // Schedule largest files first so dynamic work-stealing avoids tail stragglers.
+        std.mem.sort(FileWorkItem, work_items, entries.items, struct {
+            fn desc(items: []const TreeEntry, lhs: FileWorkItem, rhs: FileWorkItem) bool {
+                return items[lhs.entry_idx].size > items[rhs.entry_idx].size;
+            }
+        }.desc);
+
+        const worker_count = @min(cpu_count, file_count);
+        const helper_count = worker_count - 1;
+        const threads = try allocator.alloc(std.Thread, helper_count);
+        defer allocator.free(threads);
+
+        var ctx: ParallelHashCtx = .{
+            .root_fd = root_fd,
+            .entries = entries.items,
+            .work_items = work_items,
+            .results = file_hashes,
+            .next = std.atomic.Value(usize).init(0),
+            .err_code = std.atomic.Value(u8).init(@backingInt(ParallelHashErr.none)),
+        };
+
+        var spawned: usize = 0;
+        for (0..helper_count) |i| {
+            threads[i] = std.Thread.spawn(.{}, parallelHashWorker, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        // Calling thread participates as a worker so even if spawn fails completely, all files finish.
+        parallelHashWorker(&ctx);
+        for (threads[0..spawned]) |t| t.join();
+
+        const raw_err = ctx.err_code.load(.acquire);
+        if (raw_err != @backingInt(ParallelHashErr.none)) {
+            return switch (@as(ParallelHashErr, @fromBackingInt(@intCast(raw_err)))) {
+                .none => unreachable,
+                .out_of_memory => FetchError.OutOfMemory,
+                .path_escape => FetchError.PathEscape,
+                .io_failed => FetchError.IoFailed,
+            };
+        }
+    }
+
     var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var file_cursor: usize = 0;
     for (entries.items) |entry| {
         switch (entry.kind) {
             .reg => {
-                const rf = try hashRelFile(allocator, root_fd, entry.rel);
+                const rf = if (prehashed) |buf| blk: {
+                    const r = buf[file_cursor];
+                    file_cursor += 1;
+                    break :blk r;
+                } else try hashRelFile(allocator, root_fd, entry.rel);
                 // Preserve owner/group/other/exec/world-write/special mode bits while
                 // remaining portable across umask 0022 and 0002 (group-write bit 0o020).
                 // The mode is the one fstat gives on the opened fd.
-                const norm_mode: u32 = rf.mode & 0o7757;
+                const eff_mode: u32 = if (restore_owner_write) (rf.mode | 0o200) else rf.mode;
+                const norm_mode: u32 = eff_mode & 0o7757;
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("F\x00");
@@ -664,7 +872,8 @@ pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]
                 h.update("\n");
             },
             .dir => {
-                const norm_mode: u32 = entry.mode & 0o7757;
+                const eff_mode: u32 = if (restore_owner_write) (entry.mode | 0o200) else entry.mode;
+                const norm_mode: u32 = eff_mode & 0o7757;
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("D\x00");
@@ -681,7 +890,7 @@ pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]
 }
 
 pub const DigestMismatch = struct {
-    expected: []const u8,
+    expected: []u8,
     actual: [64]u8,
     section: ?[]const u8,
 };
@@ -694,14 +903,17 @@ pub const DigestOutcome = union(enum) {
 
     pub fn deinit(self: *DigestOutcome, a: Allocator) void {
         switch (self.*) {
-            .match, .mismatch => {},
+            .match => {},
+            .mismatch => |mm| a.free(mm.expected),
             .unreadable => |*issue| issue.deinit(a),
             .wrong_type => |*issue| issue.deinit(a),
         }
     }
 };
 
-/// Verifies an opened package handle against its locked tree digest.
+/// Verifies an opened package handle against its locked tree digest (or, for built
+/// packages under Lock v5, against the generation's `.quickpack/.qpk-receipt` after
+/// confirming `receipt.prepared_sha256 == lock.prepared_sha256`).
 /// Maps unreadable content to `.unreadable` and special files / depth escapes to
 /// `.wrong_type`, both carrying the package's store-relative path.
 pub fn verifyLockedDigest(
@@ -709,8 +921,53 @@ pub fn verifyLockedDigest(
     pkg: *const store.Dir,
     entry: *const manifest.LockEntry,
     section: ?[]const u8,
+    receipt_opt: ?*const receipt_mod.Receipt,
 ) !DigestOutcome {
-    const expected_hex = try manifest.validateLockedPin(entry);
+    const expected_prepared = try manifest.validateLockedPin(entry);
+    const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
+        // Built entry in Lock v5: MUST verify against a matching `.quickpack/.qpk-receipt`
+        // entry whose `prepared_sha256` equals the lockfile's `prepared_sha256`.
+        const rec = receipt_opt orelse return .{
+            .mismatch = .{
+                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                .actual = @splat('0'),
+                .section = section,
+            },
+        };
+        const re = rec.find(entry.kind, entry.name) orelse return .{
+            .mismatch = .{
+                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                .actual = @splat('0'),
+                .section = section,
+            },
+        };
+        if (!std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared)) {
+            return .{
+                .mismatch = .{
+                    .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                    .actual = re.prepared_sha256,
+                    .section = section,
+                },
+            };
+        }
+        break :blk_rec &re.built_tree_sha256;
+    } else blk_no_rec: {
+        // Non-built entry (source-only or `no-build` section): `.qpk-receipt` MUST NOT override
+        // `prepared_sha256`. Any forged/unexpected receipt entry for this package fails closed.
+        if (receipt_opt) |rec| {
+            if (rec.find(entry.kind, entry.name)) |re| {
+                return .{
+                    .mismatch = .{
+                        .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                        .actual = re.built_tree_sha256,
+                        .section = section,
+                    },
+                };
+            }
+        }
+        break :blk_no_rec expected_prepared;
+    };
+
     const actual_hex = hashTreeFd(allocator, pkg.fd) catch |err| switch (err) {
         FetchError.OutOfMemory => return error.OutOfMemory,
         FetchError.PathEscape => return .{
@@ -726,10 +983,10 @@ pub fn verifyLockedDigest(
             },
         },
     };
-    if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_hex)) {
+    if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_tree_hex)) {
         return .{
             .mismatch = .{
-                .expected = entry.sha256,
+                .expected = try manifest.formatTreeDigestV2(allocator, expected_tree_hex),
                 .actual = actual_hex,
                 .section = section,
             },
@@ -779,7 +1036,12 @@ fn collectTreeEntriesFdRec(
                 try collectTreeEntriesFdRec(allocator, sub_fd, child_rel, out, depth + 1);
             },
             .file => {
-                try out.append(allocator, .{ .rel = child_rel, .kind = .reg, .mode = ent.stat.mode & 0o7777 });
+                try out.append(allocator, .{
+                    .rel = child_rel,
+                    .kind = .reg,
+                    .mode = ent.stat.mode & 0o7777,
+                    .size = ent.stat.size,
+                });
                 transferred = true;
             },
             .symlink => {
@@ -967,10 +1229,96 @@ pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: 
 }
 
 // At most the single declared entrypoint shared library produced by an approved build
-// (any package kind) is exempted from `unexpected-native-binary`. Pre-build scans,
-// `--no-build` installs, symlinks (`symlink-detected`), and any second native binary
-// produced by the build's process group (killed by `tools.zig` before `admitTree` and
-// post-build scanning) still use the strict policy.
+// (any package kind) is exempted from `unexpected-native-binary`, and only after
+// `verifyBuiltSharedLibrary` confirms it exists as a regular file whose header identifies
+// a shared library for the install target OS (`MH_DYLIB` on macOS, `ET_DYN` with no
+// `PT_INTERP` on Linux — file-kind check only, not full structural validation). Pre-build
+// scans, `--no-build` installs, symlinks (`symlink-detected`), non-shared binaries, missing
+// declared outputs, and any second native binary produced by the build's process group
+// (killed by `tools.zig` before `admitTree` and post-build scanning) still use the strict policy.
+fn verifyBuiltSharedLibrary(
+    allocator: Allocator,
+    install_rel: []const u8,
+    lib_rel: []const u8,
+    dep_name: []const u8,
+    require_exists: bool,
+    format: scanner.SharedLibFormat,
+) FetchError!bool {
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    const st_opt = fsopen.statOptional(allocator, pkg.fd, lib_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        fsopen.Error.NotRegular => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is not a regular file\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to inspect declared entrypoint library '{s}' for '{s}' ({s})\n",
+                .{ lib_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    const st = st_opt orelse {
+        if (!require_exists) return false;
+        std.debug.print(
+            "qpk: approved build for '{s}' did not produce declared entrypoint library '{s}'\n",
+            .{ dep_name, lib_rel },
+        );
+        return FetchError.SecurityScanFailed;
+    };
+    if (st.size == 0) {
+        std.debug.print(
+            "qpk: built entrypoint '{s}' for '{s}' is not a valid shared library\n",
+            .{ lib_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    var mapped = fsopen.mapReadOnly(allocator, pkg.fd, lib_rel, .{
+        .source = .project,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to map declared entrypoint library '{s}' for '{s}' ({s})\n",
+                .{ lib_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    defer mapped.close();
+    if (!scanner.isValidSharedLibraryBytes(mapped.data, format)) {
+        std.debug.print(
+            "qpk: built entrypoint '{s}' for '{s}' is not a valid shared library\n",
+            .{ lib_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    return true;
+}
+
 fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
@@ -1228,24 +1576,69 @@ pub fn selectBuildCommand(
     };
 }
 
-/// Returns the host-resolved relative library path (within the installed package directory)
+/// Resolved built-library expectation for an approved build, with both path suffix and
+/// expected binary format derived from the single `manifest.sharedLibTargetForOs(target_os)` call.
+pub const ExpectedBuiltLibrary = struct {
+    rel_path: []u8,
+    source: manifest.ResolvedDepEntrypoint.Source,
+    format: ?scanner.SharedLibFormat,
+
+    pub fn deinit(self: *ExpectedBuiltLibrary, allocator: Allocator) void {
+        allocator.free(self.rel_path);
+    }
+};
+
+/// Returns whether the selected built entrypoint was explicitly declared (native `quickpack.yaml`,
+/// consumer `dep.entrypoints`, or an overlay entrypoint/library matching the chosen slot) rather
+/// than synthesized heuristically by the auto-adapter.
+fn isExplicitBuiltEntrypoint(
+    source: manifest.ResolvedDepEntrypoint.Source,
+    is_adapted: bool,
+    overlay_ptr: ?*const adapter.AdapterOverlay,
+) bool {
+    return switch (source) {
+        .consumer_specific, .consumer_default, .package_specific => true,
+        .package_default => !is_adapted or
+            (if (overlay_ptr) |ov| ov.library != null or ov.entrypoints.contains("default") else false),
+    };
+}
+
+/// Returns the target-resolved relative library path, entrypoint source, and expected binary
+/// format for an approved build using required `target_os` (no host default).
+pub fn selectExpectedBuiltLibraryAlloc(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) (Allocator.Error || error{UnsupportedTargetOs})!?ExpectedBuiltLibrary {
+    const ep_res = manifest.resolveDepEntrypointWithSource(dep, pkg_manifest, active_endpoint) orelse return null;
+    const lib_target = manifest.sharedLibTargetForOs(target_os) orelse return error.UnsupportedTargetOs;
+    const resolved = try manifest.resolveLibraryPathAlloc(allocator, ep_res.spec.library, target_os);
+    errdefer allocator.free(resolved);
+    if (manifest.isSafeRelPath(resolved) and std.mem.endsWith(u8, resolved, lib_target.suffix)) {
+        return .{
+            .rel_path = resolved,
+            .source = ep_res.source,
+            .format = lib_target.format,
+        };
+    }
+    allocator.free(resolved);
+    return null;
+}
+
+/// Returns the target-resolved relative library path (within the installed package directory)
 /// expected from an approved build, using the canonical dependency entrypoint selector
-/// (`manifest.resolveDepEntrypoint`) and `{ext}` expansion (`manifest.resolveLibraryPathAlloc`).
+/// (`manifest.resolveDepEntrypointWithSource`) and required `target_os` (`{ext}` expansion).
 pub fn selectExpectedBuiltLibraryRelAlloc(
     allocator: Allocator,
     dep: *const manifest.DepSpec,
     pkg_manifest: ?*const manifest.Manifest,
     active_endpoint: []const u8,
-) Allocator.Error!?[]u8 {
-    const ep = manifest.resolveDepEntrypoint(dep, pkg_manifest, active_endpoint) orelse return null;
-    const resolved = try manifest.resolveLibraryPathAlloc(allocator, ep.library, null);
-    errdefer allocator.free(resolved);
-    const suffix = builtin.target.dynamicLibSuffix();
-    if (manifest.isSafeRelPath(resolved) and std.mem.endsWith(u8, resolved, suffix)) {
-        return resolved;
-    }
-    allocator.free(resolved);
-    return null;
+    target_os: []const u8,
+) (Allocator.Error || error{UnsupportedTargetOs})!?[]u8 {
+    const sel = (try selectExpectedBuiltLibraryAlloc(allocator, dep, pkg_manifest, active_endpoint, target_os)) orelse return null;
+    return sel.rel_path;
 }
 
 fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -2310,7 +2703,58 @@ pub fn installDepWithOptions(
     // Clean up partially downloaded or hash-mismatched installs on any error.
     errdefer cwd.deleteTree(io, install_rel) catch {};
 
-    switch (dep.source) {
+    // Pre-fetch shared-store source hit (#1272): for pinned remote dependencies with no
+    // local patches or explicit adapter overlay (where `locked_src == locked_prep`), reuse
+    // `store/src/<prepared_sha256>` directly via handle-based CoW clone without touching
+    // the network. Digests are always derived from the verified clone, never trusted from
+    // mismatched lock fields (prevents cross-project `store/built` poisoning).
+    var cloned_from_src_store = false;
+    if (options.global_store) |gs| {
+        if (options.locked_prepared_sha256) |locked_prep| {
+            if (options.locked_source_sha256) |locked_src| {
+                if (std.mem.eql(u8, &locked_src, &locked_prep) and
+                    options.locked_adapter == null and
+                    dep.source != .path and
+                    !options.allow_update and
+                    dep.patches.items.len == 0 and
+                    dep.effectiveAdapter() == .none)
+                {
+                    try deleteRelTreeFsopen(allocator, install_rel);
+                    var pdir_dst = store.Dir.openPath(allocator, parentDirOf(install_rel)) catch |err| return hashMapErr(err);
+                    defer pdir_dst.close();
+                    var dst_dir = fsopen.createAndOpenDirAt(allocator, pdir_dst.fd, std.fs.path.basename(install_rel), 0o755) catch |err| return hashMapFsErr(err);
+                    const lookup = gs.tryCloneSrc(&locked_prep, dst_dir.fd) catch |err| {
+                        dst_dir.close();
+                        if (err == error.StoreCorrupted) {
+                            std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&locked_prep});
+                        }
+                        return mapGlobalStoreErr(err);
+                    };
+                    dst_dir.close();
+                    switch (lookup) {
+                        .hit => |h| {
+                            const cloned_digest = try sha256Path(allocator, install_rel);
+                            if (!std.mem.eql(u8, &cloned_digest, &locked_prep)) {
+                                return FetchError.StoreCorrupted;
+                            }
+                            cloned_from_src_store = true;
+                            if (options.clone_mode_reported) |slot| {
+                                if (slot.* == null) slot.* = h.clone_mode;
+                            }
+                            computed_pre_digest = cloned_digest;
+                            resolved = try depNormalizedLocationAlloc(allocator, dep);
+                            if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
+                        },
+                        .miss => {
+                            try deleteRelTreeFsopen(allocator, install_rel);
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    if (!cloned_from_src_store) switch (dep.source) {
         .path => {
             const src_p = dep.path orelse return FetchError.MissingSourceField;
             if (src_p.len == 0 or src_p[0] == '-') return FetchError.MissingSourceField;
@@ -2534,14 +2978,18 @@ pub fn installDepWithOptions(
             resolved_commit = try lowerHexAlloc(allocator, rev);
             resolved = try depNormalizedLocationAlloc(allocator, dep);
         },
-    }
+    };
 
     // Invariant I1 point (b): strip any git metadata at any depth BEFORE scan and hash.
-    try admitTree(allocator, install_rel);
+    if (!cloned_from_src_store) {
+        try admitTree(allocator, install_rel);
+    }
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-    try runParanoidScan(allocator, install_rel, dep.name);
+    if (!cloned_from_src_store) {
+        try runParanoidScan(allocator, install_rel, dep.name);
+    }
 
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
     // URL downloads have already been checked against their raw bytes.
@@ -2700,25 +3148,75 @@ pub fn installDepWithOptions(
         try validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
     }
 
-    if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
+    if (wrote_adapter_files) {
+        try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+        try runParanoidScan(allocator, install_rel, dep.name);
+        try scanPackage(allocator, install_rel, dep.name, null);
+    }
 
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
     const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
+
+    // Shared-store source publish/reuse (#1272): ensure `store/src/<prepared>` holds the
+    // verified prepared tree. On hit for a non-built package, swap in a CoW clone from
+    // `store/src/<prepared>` so disk extents are shared across projects.
+    if (options.global_store) |gs| {
+        if (!cloned_from_src_store) {
+            const src_tmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "ssrc", dep.name);
+            defer allocator.free(src_tmp);
+            var keep_src_tmp = false;
+            defer if (!keep_src_tmp) fsopen.deleteRelTreeBestEffort(allocator, src_tmp);
+            var src_tmp_dir = store.Dir.openPath(allocator, src_tmp) catch |err| return hashMapErr(err);
+            const src_lookup = gs.tryCloneSrc(&prepared, src_tmp_dir.fd) catch |err| {
+                src_tmp_dir.close();
+                if (err == error.StoreCorrupted) {
+                    std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&prepared});
+                }
+                return mapGlobalStoreErr(err);
+            };
+            src_tmp_dir.close();
+            switch (src_lookup) {
+                .hit => |h| {
+                    if (options.clone_mode_reported) |slot| {
+                        if (slot.* == null) slot.* = h.clone_mode;
+                    }
+                    try replaceDirFromStaging(allocator, src_tmp, install_rel);
+                    keep_src_tmp = true;
+                },
+                .miss => {
+                    var prep_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+                    defer prep_dir.close();
+                    gs.publishSrc(&prepared, prep_dir.fd) catch |err| {
+                        if (err == error.StoreCorrupted) {
+                            std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&prepared});
+                        }
+                        return mapGlobalStoreErr(err);
+                    };
+                },
+            }
+        }
+    }
+
     const ran_build = effective_build != null and options.run_builds;
+    var computed_build_key: ?[64]u8 = null;
+    var built_hit_digest: ?[64]u8 = null;
     if (effective_build) |bcmd| {
         const slot_name = options.store_name orelse dep.name;
+        const id = manifest.slotKeyDigest(base_id, resolved_commit);
+        const triple = options.target_triple;
+        const fallback_sec = try manifest.formatSectionKeyAlloc(
+            allocator,
+            triple.backend,
+            triple.os,
+            triple.arch,
+        );
+        defer allocator.free(fallback_sec);
+        const sec_key = options.section_key orelse fallback_sec;
+        // Single build-key owner (#1271 + #1272): exact `qpk-build-v4` digest.
+        const token = approval.digest(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
+        computed_build_key = token;
+
         if (options.request != null or (options.enforce_approval and options.run_builds)) {
-            const id = manifest.slotKeyDigest(base_id, resolved_commit);
-            const triple = options.target_triple;
-            const fallback_sec = try manifest.formatSectionKeyAlloc(
-                allocator,
-                triple.backend,
-                triple.os,
-                triple.arch,
-            );
-            defer allocator.free(fallback_sec);
-            const sec_key = options.section_key orelse fallback_sec;
-            const token = approval.digest(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
                     request.digest = token;
@@ -2741,41 +3239,118 @@ pub fn installDepWithOptions(
             }
         }
         if (options.run_builds) {
-            const scratch = try makeUniqueStagingDirIn(allocator, io, staging_parent, "build", dep.name);
-            defer allocator.free(scratch);
-            defer cwd.deleteTree(io, scratch) catch {};
-            const home = try realpathAlloc(allocator, scratch);
-            defer allocator.free(home);
-            var extra_env: std.ArrayListUnmanaged(tools.ExtraEnvPair) = .empty;
-            defer extra_env.deinit(allocator);
-            if (overlay_ptr) |ov| {
-                var it = ov.env.iterator();
-                while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
+            if (!options.rebuild) {
+                if (options.global_store) |gs| {
+                    const btmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "sbuilt", dep.name);
+                    defer allocator.free(btmp);
+                    var keep_btmp = false;
+                    defer if (!keep_btmp) fsopen.deleteRelTreeBestEffort(allocator, btmp);
+                    var btmp_dir = store.Dir.openPath(allocator, btmp) catch |err| return hashMapErr(err);
+                    const blookup = gs.tryCloneBuilt(&token, &prepared, btmp_dir.fd) catch |err| {
+                        btmp_dir.close();
+                        if (err == error.StoreCorrupted) {
+                            std.debug.print("qpk: shared store entry built/{s} is corrupted; run `qpk store gc`\n", .{&token});
+                        }
+                        return mapGlobalStoreErr(err);
+                    };
+                    btmp_dir.close();
+                    switch (blookup) {
+                        .hit => |h| {
+                            try replaceDirFromStaging(allocator, btmp, install_rel);
+                            keep_btmp = true;
+                            built_hit_digest = h.tree_sha256;
+                            if (options.clone_mode_reported) |slot| {
+                                if (slot.* == null) slot.* = h.clone_mode;
+                            }
+                        },
+                        .miss => {},
+                    }
+                }
             }
-            try tools.runVoid(allocator, io, .build_dep, .{
-                .cwd = .{ .path = install_rel },
-                .build_cmd = bcmd,
-                .build_home = home,
-                .ceiling_dir = parentDirOf(install_rel),
-                .extra_env = extra_env.items,
-                .env_lookup = options.tool_env,
-            });
+            if (built_hit_digest == null) {
+                // Isolated scratch build (#1315 item 3 Option A / #1272): run `build_cmd`
+                // inside a disposable `build_work` directory, admit it, copy admitted files
+                // into a fresh `build_clean` directory that the build process (and any detached
+                // background child) never saw, delete `build_work`, and then scan, hash, and
+                // publish only `build_clean`.
+                const build_work = try makeUniqueStagingDirIn(allocator, io, staging_parent, "bwork", dep.name);
+                defer allocator.free(build_work);
+                defer fsopen.deleteRelTreeBestEffort(allocator, build_work);
+                {
+                    var prep_dir_h = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+                    defer prep_dir_h.close();
+                    var work_dir_h = store.Dir.openPath(allocator, build_work) catch |err| return hashMapErr(err);
+                    defer work_dir_h.close();
+                    _ = fsopen.cloneOrCopyTreeAt(allocator, prep_dir_h.fd, work_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+                }
+
+                const scratch = try makeUniqueStagingDirIn(allocator, io, staging_parent, "build", dep.name);
+                defer allocator.free(scratch);
+                defer cwd.deleteTree(io, scratch) catch {};
+                const home = try realpathAlloc(allocator, scratch);
+                defer allocator.free(home);
+                var extra_env: std.ArrayListUnmanaged(tools.ExtraEnvPair) = .empty;
+                defer extra_env.deinit(allocator);
+                if (overlay_ptr) |ov| {
+                    var it = ov.env.iterator();
+                    while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
+                }
+                try tools.runVoid(allocator, io, .build_dep, .{
+                    .cwd = .{ .path = build_work },
+                    .build_cmd = bcmd,
+                    .build_home = home,
+                    .ceiling_dir = parentDirOf(build_work),
+                    .extra_env = extra_env.items,
+                    .env_lookup = options.tool_env,
+                });
+
+                try admitTree(allocator, build_work);
+                {
+                    var work_dir_h = store.Dir.openPath(allocator, build_work) catch |err| return hashMapErr(err);
+                    defer work_dir_h.close();
+                    const build_clean = try makeUniqueStagingDirIn(allocator, io, staging_parent, "bclean", dep.name);
+                    defer allocator.free(build_clean);
+                    var keep_build_clean = false;
+                    defer if (!keep_build_clean) fsopen.deleteRelTreeBestEffort(allocator, build_clean);
+                    {
+                        var clean_dir_h = store.Dir.openPath(allocator, build_clean) catch |err| return hashMapErr(err);
+                        defer clean_dir_h.close();
+                        _ = fsopen.cloneOrCopyTreeAt(allocator, work_dir_h.fd, clean_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+                    }
+                    try replaceDirFromStaging(allocator, build_clean, install_rel);
+                    keep_build_clean = true;
+                }
+                fsopen.deleteRelTreeBestEffort(allocator, build_work);
+            }
         }
     }
 
     // Invariant I1 point (c): strip any git metadata produced by `build_cmd` BEFORE scan and wiring.
     if (ran_build) {
         if (options.any_ran_build) |flag| flag.* = true;
-        try admitTree(allocator, install_rel);
+        if (built_hit_digest == null) {
+            try admitTree(allocator, install_rel);
+        }
     }
-    if (ran_build or wrote_adapter_files) {
+    if (ran_build) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
-        if (ran_build and options.enforce_approval) {
-            if (try selectExpectedBuiltLibraryRelAlloc(allocator, dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
-                defer allocator.free(lib_rel);
-                built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
+        if (options.enforce_approval) {
+            if (try selectExpectedBuiltLibraryAlloc(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os)) |sel_val| {
+                var sel = sel_val;
+                defer sel.deinit(allocator);
+                const fmt = sel.format orelse {
+                    std.debug.print(
+                        "qpk: target OS '{s}' has no supported shared-library format verifier; refusing built library '{s}' for '{s}'\n",
+                        .{ options.target_triple.os, sel.rel_path, dep.name },
+                    );
+                    return FetchError.SecurityScanFailed;
+                };
+                const has_explicit_entrypoint = isExplicitBuiltEntrypoint(sel.source, adapted.manifest != null, overlay_ptr);
+                if (try verifyBuiltSharedLibrary(allocator, install_rel, sel.rel_path, dep.name, has_explicit_entrypoint, fmt)) {
+                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, sel.rel_path });
+                }
             }
         }
         try scanPackage(allocator, install_rel, dep.name, built_library);
@@ -2785,12 +3360,73 @@ pub fn installDepWithOptions(
     }
     // Standalone API callers have no transaction to publish the runtime copies.
     if (!options.defer_wiring) {
-        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
-        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends");
+        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins", options.target_triple.os);
+        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends", options.target_triple.os);
     }
 
-    // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
-    const final_digest = if (ran_build) try sha256Path(allocator, install_rel) else prepared;
+    // Publish built tree to shared store and record per-generation `.qpk-receipt` (#1272).
+    if (ran_build) {
+        const bkey = computed_build_key.?;
+        const slot_name = options.store_name orelse dep.name;
+        const built_digest: [64]u8 = if (built_hit_digest) |hd|
+            hd
+        else blk_pub: {
+            const local_digest = try sha256Path(allocator, install_rel);
+            if (options.global_store) |gs| {
+                if (!options.rebuild) {
+                    var built_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+                    defer built_dir.close();
+                    const winner_digest = gs.publishBuilt(&bkey, &prepared, built_dir.fd) catch |err| {
+                        if (err == error.StoreCorrupted) {
+                            std.debug.print("qpk: shared store entry built/{s} is corrupted; run `qpk store gc`\n", .{&bkey});
+                        }
+                        return mapGlobalStoreErr(err);
+                    };
+                    if (!std.mem.eql(u8, &winner_digest, &local_digest)) {
+                        // Another concurrent installer won the `EEXIST` race with a distinct
+                        // verified build tree: materialize the winning tree into `install_rel`.
+                        const wtmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "swin", dep.name);
+                        defer allocator.free(wtmp);
+                        var keep_wtmp = false;
+                        defer if (!keep_wtmp) fsopen.deleteRelTreeBestEffort(allocator, wtmp);
+                        var wtmp_dir = store.Dir.openPath(allocator, wtmp) catch |err| return hashMapErr(err);
+                        const wlookup = gs.tryCloneBuilt(&bkey, &prepared, wtmp_dir.fd) catch |err| {
+                            wtmp_dir.close();
+                            return mapGlobalStoreErr(err);
+                        };
+                        wtmp_dir.close();
+                        switch (wlookup) {
+                            .hit => |wh| {
+                                try replaceDirFromStaging(allocator, wtmp, install_rel);
+                                keep_wtmp = true;
+                                if (options.clone_mode_reported) |slot| {
+                                    if (slot.* == null) slot.* = wh.clone_mode;
+                                }
+                            },
+                            .miss => return FetchError.StoreCorrupted,
+                        }
+                    }
+                    break :blk_pub winner_digest;
+                } else if (options.rebuilt_refreshes) |list| {
+                    const sname_dup = try allocator.dupe(u8, slot_name);
+                    errdefer allocator.free(sname_dup);
+                    try list.append(allocator, .{
+                        .kind = dep.kind,
+                        .slot_name = sname_dup,
+                        .build_key = bkey,
+                        .prepared_sha256 = prepared,
+                    });
+                }
+            }
+            break :blk_pub local_digest;
+        };
+        if (options.stage_receipt) |rec| {
+            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest);
+        }
+    }
+
+    // Lock v5 (#1272): portable `quickpack.lock` records `prepared_sha256` (never post-build
+    // output hashes). In-memory `entry.sha256` mirrors `prepared_sha256` for compatibility.
     const source_sha = try manifest.formatTreeDigestV2(allocator, &pre_digest);
     errdefer allocator.free(source_sha);
     const prepared_sha = try manifest.formatTreeDigestV2(allocator, &prepared);
@@ -2799,7 +3435,7 @@ pub fn installDepWithOptions(
     errdefer allocator.free(name_dup);
     const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
     errdefer if (subdir_dup) |sd| allocator.free(sd);
-    const sha_dup = try manifest.formatTreeDigestV2(allocator, &final_digest);
+    const sha_dup = try allocator.dupe(u8, prepared_sha);
 
     return .{
         .name = name_dup,
@@ -2815,6 +3451,7 @@ pub fn installDepWithOptions(
         .sha256 = sha_dup,
         .source_sha256 = source_sha,
         .prepared_sha256 = prepared_sha,
+        .built = ran_build,
     };
 }
 
@@ -3827,6 +4464,36 @@ const GraphResolver = struct {
         const slot_key_hex: []const u8 = &slot_key_hex_arr;
         const use_walk_cache = allow_res and !self.options.run_builds and self.options.request == null;
 
+        // Extract locked `prepared_sha256` / `source_sha256` from the snapshot for the exact
+        // same `(slot_key, kind, source)` so `installDepWithOptions` can reuse `store/src/`
+        // without re-fetching over the network (#1272).
+        var locked_prep: ?[64]u8 = null;
+        var locked_src: ?[64]u8 = null;
+        var locked_adapter: ?[]const u8 = null;
+        if (!self.options.allow_update) {
+            for (self.snapshot.entries.items) |*se| {
+                if (se.kind != dep.kind or se.source != dep.source) continue;
+                const sk = se.slotKey() orelse continue;
+                if (!std.mem.eql(u8, &sk, &slot_key)) continue;
+                if (se.prepared_sha256) |pstr| {
+                    if (std.mem.startsWith(u8, pstr, manifest.TREE_DIGEST_PREFIX)) {
+                        const hex = pstr[manifest.TREE_DIGEST_PREFIX.len..];
+                        if (manifest.validDigest(hex)) locked_prep = hex[0..64].*;
+                    }
+                }
+                if (se.source_sha256) |sstr| {
+                    if (std.mem.startsWith(u8, sstr, manifest.TREE_DIGEST_PREFIX)) {
+                        const hex = sstr[manifest.TREE_DIGEST_PREFIX.len..];
+                        if (manifest.validDigest(hex)) locked_src = hex[0..64].*;
+                    }
+                } else if (locked_prep != null and se.patches.items.len == 0 and se.adapter == null) {
+                    locked_src = locked_prep;
+                }
+                locked_adapter = se.adapter;
+                break;
+            }
+        }
+
         var lock_ent: manifest.LockEntry = undefined;
         var lock_owned = false;
         errdefer if (lock_owned) lock_ent.deinit(a);
@@ -3877,6 +4544,11 @@ const GraphResolver = struct {
                     .build_path = self.options.build_path,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
+                    .global_store = self.options.global_store,
+                    .clone_mode_reported = self.options.clone_mode_reported,
+                    .locked_prepared_sha256 = locked_prep,
+                    .locked_source_sha256 = locked_src,
+                    .locked_adapter = locked_adapter,
                 });
                 errdefer staged.deinit(a);
                 const ngv = if (dep.source != .github and dep.source != .git)
@@ -3931,6 +4603,14 @@ const GraphResolver = struct {
                 .build_path = self.options.build_path,
                 .git_listings = self.gitListings(),
                 .hf_revisions = self.hfRevisions(),
+                .rebuild = self.options.rebuild,
+                .global_store = self.options.global_store,
+                .stage_receipt = self.options.stage_receipt,
+                .clone_mode_reported = self.options.clone_mode_reported,
+                .rebuilt_refreshes = self.options.rebuilt_refreshes,
+                .locked_prepared_sha256 = locked_prep,
+                .locked_source_sha256 = locked_src,
+                .locked_adapter = locked_adapter,
             });
             lock_owned = true;
             if (dep.source != .github and dep.source != .git) {
@@ -4285,8 +4965,8 @@ const GraphResolver = struct {
                 defer a.free(plugins_dir);
                 cwd.createDirPath(self.io, backends_dir) catch return FetchError.IoFailed;
                 cwd.createDirPath(self.io, plugins_dir) catch return FetchError.IoFailed;
-                if (node.kind == .kernel) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "plugins");
-                if (node.kind == .backend) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "backends");
+                if (node.kind == .kernel) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "plugins", self.options.target_triple.os);
+                if (node.kind == .backend) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "backends", self.options.target_triple.os);
             }
         }
     }
@@ -4602,8 +5282,9 @@ fn wireSharedLibsIn(
     store_root: []const u8,
     install_rel: []const u8,
     target_subdir: []const u8,
+    target_os: []const u8,
 ) FetchError!void {
-    const suffix = builtin.target.dynamicLibSuffix();
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
     defer pkg.close();
     var files = try collectFilesInDir(allocator, &pkg);
@@ -5127,13 +5808,19 @@ fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
 }
 
+fn lockfileDefaultOs(lf: *const manifest.Lockfile) []const u8 {
+    if (!lf.isLegacy() and lf.sections.items.len > 0) return lf.sections.items[0].os;
+    return backend_catalog.osNameFromTag(builtin.os.tag);
+}
+
 fn storeHasExtraPackages(
     a: Allocator,
     st: *const store.Store,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     report_unexpected: bool,
 ) !bool {
-    const suffix = builtin.target.dynamicLibSuffix();
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
 
     for (manifest.DepKind.ALL) |kind| {
         const prefix = kind.sectionPrefix();
@@ -5203,9 +5890,10 @@ fn verifyStoreHasNoExtraPackages(
     a: Allocator,
     st: *const store.Store,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     report_unexpected: bool,
 ) !void {
-    if (try storeHasExtraPackages(a, st, entries, report_unexpected)) {
+    if (try storeHasExtraPackages(a, st, entries, target_os, report_unexpected)) {
         return error.HashMismatch;
     }
 }
@@ -5218,6 +5906,7 @@ fn verifyStoreHasNoExtraPackages(
 fn liveStoreMatchesTargetSection(
     a: Allocator,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
 ) !bool {
     var opened_st = try store.Store.openOptional(a, ".", .live);
     defer opened_st.deinit(a);
@@ -5226,7 +5915,9 @@ fn liveStoreMatchesTargetSection(
         .missing => return entries.len == 0,
         .wrong_type, .unreadable => return false,
     };
-    if (try storeHasExtraPackages(a, live_st, entries, false)) return false;
+    if (try storeHasExtraPackages(a, live_st, entries, target_os, false)) return false;
+    var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(a, live_st.fd);
+    defer rec.deinit();
     for (entries) |*e| {
         var opened_pkg = try live_st.openPackage(e.kind, e.name);
         defer opened_pkg.deinit(a);
@@ -5234,7 +5925,7 @@ fn liveStoreMatchesTargetSection(
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return false,
         };
-        var digest_out = try verifyLockedDigest(a, pkg, e, null);
+        var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
@@ -5251,18 +5942,19 @@ fn verifySectionAgainstStore(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     report_unexpected: bool,
 ) !void {
-    try verifyGenerationEntries(a, root, entries, &manifest.DepKind.ALL);
+    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     switch (opened_st) {
-        .ok => |*st| try verifyStoreHasNoExtraPackages(a, st, entries, report_unexpected),
+        .ok => |*st| try verifyStoreHasNoExtraPackages(a, st, entries, target_os, report_unexpected),
         .missing => {},
         .wrong_type => return error.PathEscape,
         .unreadable => return error.IoFailed,
     }
-    try runtimeLibrariesEntries(a, root, entries, null, null);
+    try runtimeLibrariesEntries(a, root, entries, target_os, null, null);
 }
 
 /// Prints any unexpected store entries against the first section when multi-section
@@ -5276,7 +5968,7 @@ fn reportUnexpectedOnTotalFailure(
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     switch (opened_st) {
-        .ok => |*st| _ = try storeHasExtraPackages(a, st, sections[0].entries.items, true),
+        .ok => |*st| _ = try storeHasExtraPackages(a, st, sections[0].entries.items, sections[0].os, true),
         .missing => {},
         .wrong_type => return error.PathEscape,
         .unreadable => return error.IoFailed,
@@ -5289,15 +5981,16 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
         .missing = .empty,
         .legacy_v1 = .allow,
         .earlier_v4 = .refuse,
+        .v4 = .allow,
     });
     defer lf.deinit();
     if (lf.isLegacy()) {
-        try verifySectionAgainstStore(a, live_dir, lf.entries.items, true);
+        try verifySectionAgainstStore(a, live_dir, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
         return;
     }
     const report_unexpected = lf.sections.items.len <= 1;
     for (lf.sections.items) |*sec| {
-        verifySectionAgainstStore(a, live_dir, sec.entries.items, report_unexpected) catch continue;
+        verifySectionAgainstStore(a, live_dir, sec.entries.items, sec.os, report_unexpected) catch continue;
         return;
     }
     if (!report_unexpected) {
@@ -5490,6 +6183,7 @@ fn runtimeLibrariesImpl(
     allocator: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     write_io: ?std.Io,
     out_trusted: ?*std.StringHashMapUnmanaged(void),
     cmd_prefix: ?[]const u8,
@@ -5497,7 +6191,7 @@ fn runtimeLibrariesImpl(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const suffix = builtin.target.dynamicLibSuffix();
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     const st: *const store.Store = switch (opened_st) {
@@ -5632,10 +6326,11 @@ pub fn runtimeLibrariesEntries(
     allocator: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     write_io: ?std.Io,
     out_trusted: ?*std.StringHashMapUnmanaged(void),
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, entries, write_io, out_trusted, null);
+    return runtimeLibrariesImpl(allocator, root, entries, target_os, write_io, out_trusted, null);
 }
 
 // The loader searches a flat directory. Every name must have exactly one
@@ -5643,11 +6338,11 @@ pub fn runtimeLibrariesEntries(
 // Read mode opens every package and the flat folder through handles; write mode
 // (under the writer lock) keeps `cp` on the package paths.
 pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
-    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), write_io, null, null);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), lockfileDefaultOs(lf), write_io, null, null);
 }
 
 pub fn runtimeLibrariesForSection(allocator: Allocator, root: []const u8, sec: *const manifest.LockSection, write_io: ?std.Io) !void {
-    return runtimeLibrariesImpl(allocator, root, sec.entries.items, write_io, null, null);
+    return runtimeLibrariesImpl(allocator, root, sec.entries.items, sec.os, write_io, null, null);
 }
 
 pub fn runtimeLibrariesForSectionCmd(
@@ -5656,7 +6351,7 @@ pub fn runtimeLibrariesForSectionCmd(
     sec: *const manifest.LockSection,
     cmd_prefix: []const u8,
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, sec.entries.items, null, null, cmd_prefix);
+    return runtimeLibrariesImpl(allocator, root, sec.entries.items, sec.os, null, null, cmd_prefix);
 }
 
 /// Verifies every wired runtime library in read mode and populates `out_trusted` with
@@ -5668,7 +6363,7 @@ pub fn verifyRuntimeLibrariesTrusted(
     lf: *const manifest.Lockfile,
     out_trusted: *std.StringHashMapUnmanaged(void),
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), null, out_trusted, null);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), lockfileDefaultOs(lf), null, out_trusted, null);
 }
 
 fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) bool {
@@ -5687,11 +6382,21 @@ pub fn verifyGenerationEntries(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    target_os: []const u8,
     kinds: ?[]const manifest.DepKind,
 ) !void {
+    var sec_buf = [_]manifest.LockSection{.{
+        .key = @constCast(""),
+        .backend = @constCast(""),
+        .os = @constCast(target_os),
+        .arch = @constCast(""),
+    }};
+    var sec_list = std.ArrayListUnmanaged(manifest.LockSection).initBuffer(&sec_buf);
+    sec_list.items.len = sec_buf.len;
     const view: manifest.Lockfile = .{
         .allocator = a,
         .entries = borrowedEntryList(entries),
+        .sections = sec_list,
     };
     return verifyGenerationKinds(a, root, &view, kinds);
 }
@@ -5716,6 +6421,13 @@ pub fn verifyGenerationKinds(
         .wrong_type => return error.PathEscape,
         .unreadable => return error.IoFailed,
     };
+    var rec = receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathEscape => return error.PathEscape,
+        error.InvalidReceipt => return error.InvalidReceipt,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer rec.deinit();
     for (entries) |e| {
         if (!kindMatchesFilter(e.kind, kinds)) continue;
         var opened_pkg = try st.openPackage(e.kind, e.name);
@@ -5734,7 +6446,7 @@ pub fn verifyGenerationKinds(
         defer a.free(real);
         try checkNoEscapingSymlinksDir(a, pkg, real, "", 0);
         try assertNoGitMetadataFd(a, pkg.fd);
-        var digest_out = try verifyLockedDigest(a, pkg, &e, null);
+        var digest_out = try verifyLockedDigest(a, pkg, &e, null, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
@@ -5744,7 +6456,7 @@ pub fn verifyGenerationKinds(
         }
     }
     if (kinds == null) {
-        try verifyStoreHasNoExtraPackages(a, st, entries, true);
+        try verifyStoreHasNoExtraPackages(a, st, entries, lockfileDefaultOs(lf), true);
     }
 }
 
@@ -5835,9 +6547,11 @@ pub fn installTransactional(
         .missing = .empty,
         .legacy_v1 = options.legacy_v1,
         .earlier_v4 = options.earlier_v4,
+        .v4 = options.v4_policy,
     });
     defer old_read.deinit();
     const old = old_read.bytes;
+    const was_v4_rewrite = lf.v4_lock or old_read.lock.v4_lock;
     try checkpoint("enospc:stage");
     const slot = try activation.temporary(a, history);
     const stage = try childPath(a, slot, "store");
@@ -5877,15 +6591,15 @@ pub fn installTransactional(
         }
     }
 
-    // Migrating a legacy v1/v2/v3 lock or rewriting an earlier per-device v4 lock
-    // always runs as a clean full walk from scratch (#953 R1).
+    // Migrating a legacy v1/v2/v3 lock, rewriting an earlier per-device v4 lock, or
+    // rewriting a v4 lockfile to v5 always runs as a clean full walk from scratch (#953 R1, #1272).
     // When the live store holds packages outside the target section (or misses/differs
     // from the target section's entries), a filtered write (`add`/`update`/`remove`)
     // also starts from a clean stage and does a full walk keeping the target section's
     // pins (#953 R3).
-    const full_rewrite = lf.isLegacy() or lf.earlier_v4_dropped_sections > 0;
+    const full_rewrite = lf.isLegacy() or was_v4_rewrite or lf.earlier_v4_dropped_sections > 0;
     const cross_section_store = (filter.len != 0 or options.remove_root != null) and
-        !try liveStoreMatchesTargetSection(a, working_lock.entries.items);
+        !try liveStoreMatchesTargetSection(a, working_lock.entries.items, triple.os);
     const use_clean_remove = options.remove_root != null and cross_section_store;
     const effective_filter: []const []const u8 = if ((full_rewrite or cross_section_store) and options.remove_root == null) &.{} else filter;
     const is_partial = effective_filter.len != 0 and options.remove_root == null;
@@ -5894,12 +6608,22 @@ pub fn installTransactional(
     // dependencies whose patches have already been applied in the live tree.
     const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{manifest.STORE_DIR});
     defer a.free(live_runtime);
+    var stage_receipt = receipt_mod.Receipt.init(allocator);
+    defer stage_receipt.deinit();
     if (is_partial or (options.remove_root != null and !use_clean_remove)) {
         try tools.runVoid(a, io, .copy_fs, .{
             .copy_mode = .recursive_no_deref,
             .copy_src = manifest.STORE_DIR,
             .copy_dst = stage,
         });
+        // Preserve existing per-generation receipt entries for unvisited built packages.
+        var opened_live_rec = try store.Store.openOptional(a, ".", .live);
+        defer opened_live_rec.deinit(a);
+        if (opened_live_rec == .ok) {
+            const prior_rec = try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, opened_live_rec.ok.fd);
+            stage_receipt.deinit();
+            stage_receipt = prior_rec;
+        }
     } else {
         try resetStageClean(a, io, stage, live_runtime);
     }
@@ -5909,6 +6633,38 @@ pub fn installTransactional(
     var shared_hf: HfRevisionCache = .{};
     defer shared_hf.deinit(allocator);
 
+    // Open per-user shared store under a single `LOCK_SH` for the entire transaction (#1272).
+    var gs_opt: ?global_store.GlobalStore = if (options.use_shared_store and options.request == null)
+        global_store.GlobalStore.open(allocator, options.home_env, .shared) catch |err| return mapGlobalStoreErr(err)
+    else
+        null;
+    defer if (gs_opt) |*gs| gs.close();
+
+    var clone_mode_reported: ?fsopen.CloneMode = null;
+    var rebuilt_refreshes: std.ArrayListUnmanaged(RebuiltRefresh) = .empty;
+    defer {
+        for (rebuilt_refreshes.items) |*rr| rr.deinit(allocator);
+        rebuilt_refreshes.deinit(allocator);
+    }
+
+    // Single-owner section `build_mode` policy (#1355):
+    // - Filtered runs (`install <name>`, `add`, `update <name>`, `lock <name>`) and `qpk remove`
+    //   read `prior_sec.buildMode()` and keep it instead of guessing from current run flags.
+    // - Only a full install/lock/update (or v1-v4 migration) sets or changes `build_mode`.
+    // - If a filtered install runs a build in an existing `no-build` section, it escalates to a
+    //   full install for that section in `build` mode with a one-line notice.
+    const prior_mode_opt: ?manifest.BuildMode = if (!full_rewrite and prior_sec_opt != null)
+        prior_sec_opt.?.buildMode()
+    else
+        null;
+    const preserve_mode = (is_partial or options.preserve_section_build_mode) and prior_mode_opt != null;
+    var section_mode: manifest.BuildMode = if (preserve_mode)
+        prior_mode_opt.?
+    else if (options.explicit_allow_builds)
+        .build
+    else
+        .no_build;
+
     var any_ran_build_flag = false;
     var opts = options;
     opts.store_root = stage;
@@ -5917,6 +6673,14 @@ pub fn installTransactional(
     opts.target_triple = triple;
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
     opts.any_ran_build = &any_ran_build_flag;
+    opts.explicit_allow_builds = section_mode.allowsBuilds();
+    if (use_clean_remove and preserve_mode and section_mode == .build) {
+        opts.run_builds = true;
+    }
+    opts.global_store = if (gs_opt) |*gs| gs else null;
+    opts.stage_receipt = &stage_receipt;
+    opts.clone_mode_reported = &clone_mode_reported;
+    opts.rebuilt_refreshes = &rebuilt_refreshes;
     if (opts.git_listings == null) opts.git_listings = &shared_git;
     if (opts.hf_revisions == null) opts.hf_revisions = &shared_hf;
 
@@ -5927,10 +6691,27 @@ pub fn installTransactional(
     else blk_run: {
         const upd_filter: []const []const u8 = if (opts.allow_update and options.remove_root == null) filter else &.{};
         const res = try runGraphResolution(allocator, io, m, &working_lock, effective_filter, upd_filter, endpoint, opts);
-        if (!res.escalate) break :blk_run res.installed_count;
-        // Partial run escalated to a full run: reset stage to clean and walk all roots,
-        // preserving `upd_filter` and reusing `shared_git` / `shared_hf` (0 extra ls-remote!).
+        const build_escalation = !did_full_walk and section_mode == .no_build and any_ran_build_flag;
+        if (!res.escalate and !build_escalation) break :blk_run res.installed_count;
+        // Partial run escalated to a full run (either transitive conflict or a filtered build
+        // inside a `no-build` section): reset stage to clean and walk all roots in the section's
+        // target mode, preserving `upd_filter` and reusing `shared_git` / `shared_hf`.
+        if (build_escalation) {
+            std.debug.print(
+                "qpk: switching section '{s}' from no-build to build mode (running full install for section)\n",
+                .{section_key},
+            );
+            section_mode = .build;
+            opts.explicit_allow_builds = true;
+        } else if (section_mode == .no_build and any_ran_build_flag) {
+            section_mode = .build;
+            opts.explicit_allow_builds = true;
+        }
         did_full_walk = true;
+        stage_receipt.deinit();
+        stage_receipt = receipt_mod.Receipt.init(allocator);
+        for (rebuilt_refreshes.items) |*rr| rr.deinit(allocator);
+        rebuilt_refreshes.clearRetainingCapacity();
         try resetStageClean(a, io, stage, live_runtime);
         const full_res = try runGraphResolution(allocator, io, m, &working_lock, &.{}, upd_filter, endpoint, opts);
         break :blk_run full_res.installed_count;
@@ -5946,8 +6727,42 @@ pub fn installTransactional(
         return count;
     }
 
-    try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, io, null);
-    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, null);
+    // Prune receipt entries for removed, unvisited, or no-longer-built packages and write
+    // `stage/.qpk-receipt` BEFORE `verifyGenerationEntries` so every built package is verified
+    // against the receipt and non-built packages carry no stale receipt entry.
+    {
+        var ri = stage_receipt.entries.items.len;
+        while (ri > 0) {
+            ri -= 1;
+            const re = &stage_receipt.entries.items[ri];
+            const still_built = blk_p: {
+                for (working_lock.entries.items) |*we| {
+                    if (we.built and we.kind == re.kind and std.mem.eql(u8, we.name, re.name)) break :blk_p true;
+                }
+                break :blk_p false;
+            };
+            if (!still_built) {
+                var removed = stage_receipt.entries.orderedRemove(ri);
+                removed.deinit(allocator);
+            }
+        }
+        if (stage_receipt.entries.items.len > 0) {
+            const rec_bytes = try stage_receipt.serialize(a);
+            try activation.writeFileDurable(a, io, try childPath(a, stage, receipt_mod.RECEIPT_FILE), rec_bytes);
+        } else {
+            var opened_st_rec = try store.Store.openRoot(a, stage);
+            defer opened_st_rec.deinit(a);
+            if (opened_st_rec == .ok) {
+                const stale_rec = try fsopen.statOptional(a, opened_st_rec.ok.fd, receipt_mod.RECEIPT_FILE, .{ .source = .project, .max_bytes = 0 }, .file);
+                if (stale_rec != null) {
+                    try unlinkatWithWritableParent(opened_st_rec.ok.fd, receipt_mod.RECEIPT_FILE, false);
+                }
+            }
+        }
+    }
+
+    try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
+    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
     // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
@@ -5970,21 +6785,13 @@ pub fn installTransactional(
 
     // A filtered operation can still cover the entire active project.
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
-    const final_lock_builds = options.explicit_allow_builds or any_ran_build_flag;
-    if (final_lock_builds and !options.explicit_allow_builds) {
-        // At least one dependency ran a build under default-build `qpk install` (#1271):
-        // stamp root edges visited in this run with `"build"` so `complete` and `qpk-resolution-v4`
-        // agree uniformly without falsely certifying unvisited siblings on a filtered install.
+    if (did_full_walk and !preserve_mode and section_mode == .no_build and any_ran_build_flag) {
+        // At least one dependency ran a build during a full default-build `qpk install` (#1271):
+        // promote the section to `build` mode and stamp every root edge with `"build"`.
+        section_mode = .build;
         var stamp_opts = opts;
         stamp_opts.explicit_allow_builds = true;
         for (working_lock.entries.items) |*entry| {
-            const was_visited = did_full_walk or effective_filter.len == 0 or blk_v: {
-                for (effective_filter) |fnm| {
-                    if (std.mem.eql(u8, fnm, entry.name)) break :blk_v true;
-                }
-                break :blk_v false;
-            };
-            if (!was_visited) continue;
             for (entry.edges.items) |*edge| {
                 if (std.mem.eql(u8, edge.from, root_from)) {
                     if (m.findDepConst(entry.name)) |d| {
@@ -5999,31 +6806,19 @@ pub fn installTransactional(
         const root = m.findDepConst(entry.name) orelse break false;
         if (!root.matchesEndpoint(endpoint)) break false;
     } else true;
-    var resolved_builds = final_lock_builds;
     const complete = blk: {
         if (!no_extra_roots) break :blk false;
-        const try_modes: []const bool = if (options.remove_root != null and !final_lock_builds)
-            &.{ false, true }
-        else
-            &.{final_lock_builds};
-        for (try_modes) |rb| {
-            var probe_opts = opts;
-            probe_opts.explicit_allow_builds = rb;
-            const ok_mode = for (m.deps.items) |*d| {
-                if (!d.matchesEndpoint(endpoint)) continue;
-                const e = working_lock.findEntry(d.name) orelse break false;
-                const redge = e.rootEdge() orelse break false;
-                if (!std.mem.eql(u8, redge.from, root_from)) break false;
-                const request = redge.request_sha256 orelse break false;
-                if (!std.mem.eql(u8, &request, &try requestDigest(a, m, d, endpoint, probe_opts))) break false;
-                if (e.kind != d.kind or e.source != d.source) break false;
-            } else true;
-            if (ok_mode) {
-                resolved_builds = rb;
-                break :blk true;
-            }
-        }
-        break :blk false;
+        var probe_opts = opts;
+        probe_opts.explicit_allow_builds = section_mode.allowsBuilds();
+        break :blk for (m.deps.items) |*d| {
+            if (!d.matchesEndpoint(endpoint)) continue;
+            const e = working_lock.findEntry(d.name) orelse break false;
+            const redge = e.rootEdge() orelse break false;
+            if (!std.mem.eql(u8, redge.from, root_from)) break false;
+            const request = redge.request_sha256 orelse break false;
+            if (!std.mem.eql(u8, &request, &try requestDigest(a, m, d, endpoint, probe_opts))) break false;
+            if (e.kind != d.kind or e.source != d.source) break false;
+        } else true;
     };
 
     {
@@ -6044,11 +6839,12 @@ pub fn installTransactional(
             }
         }
         manifest.sortOwnedStrings(new_section.provided_backends.items);
+        new_section.build_mode = section_mode;
         new_section.entries = working_lock.entries;
         working_lock.entries = .empty;
 
         new_section.resolution = if (complete)
-            try new_section.fingerprintOrder(allocator, m, resolved_builds, options.inputs_digest, options.sort_lists)
+            try new_section.fingerprintOrder(allocator, m, new_section.buildMode().allowsBuilds(), options.inputs_digest, options.sort_lists)
         else
             null;
         if (options.expected_fingerprint) |expected| {
@@ -6060,7 +6856,7 @@ pub fn installTransactional(
                 return error.FrozenResolutionMismatch;
         }
 
-        // Migrate legacy lock cleanly; for v4 locks, preserve all other triples' sections verbatim (#953 R8).
+        // Migrate legacy lock cleanly; for v4/v5 locks, preserve all other triples' sections (#953 R8).
         if (lf.isLegacy()) {
             lf.legacy_version = null;
             lf.resolution = null;
@@ -6069,6 +6865,7 @@ pub fn installTransactional(
             for (lf.sections.items) |*s| s.deinit(lf.allocator);
             lf.sections.clearRetainingCapacity();
         }
+        lf.v4_lock = false;
         try lf.upsertSection(new_section);
     }
 
@@ -6097,6 +6894,52 @@ pub fn installTransactional(
     const pub_res = gen.publishWithHooks(stage, lock_change, pkgPublishHooks());
     retain = pub_res.outcome != .not_started;
     if (pub_res.err) |err| return err;
+
+    // Release `LOCK_SH` before opportunistic `LOCK_EX | LOCK_NB` store refresh / staging sweep.
+    if (gs_opt) |*gs| {
+        gs.close();
+        gs_opt = null;
+    }
+    if (clone_mode_reported) |cm| {
+        const mode_str = switch (cm) {
+            .clonefile => "clonefile",
+            .ficlone => "ficlone",
+            .copy => "copy fallback",
+        };
+        std.debug.print("qpk: materialized from shared store ({s})\n", .{mode_str});
+    }
+    if (rebuilt_refreshes.items.len > 0) {
+        var opened_live = try store.Store.openOptional(a, ".", .live);
+        defer opened_live.deinit(a);
+        if (opened_live == .ok) {
+            for (rebuilt_refreshes.items) |*rr| {
+                var opened_pkg = try opened_live.ok.openPackage(rr.kind, rr.slot_name);
+                defer opened_pkg.deinit(a);
+                if (opened_pkg == .ok) {
+                    try global_store.GlobalStore.tryRefreshBuiltOnRebuild(
+                        allocator,
+                        options.home_env,
+                        &rr.build_key,
+                        &rr.prepared_sha256,
+                        opened_pkg.ok.fd,
+                    );
+                }
+            }
+        }
+    }
+    if (options.use_shared_store) {
+        _ = try global_store.GlobalStore.trySweepStaging(allocator, options.home_env);
+    }
+
+    if (was_v4_rewrite) {
+        if (old_read.lock.v4_lock) {
+            lock_reader.printV4MigrationNotice(&old_read.lock);
+        } else {
+            lf.v4_lock = true;
+            lock_reader.printV4MigrationNotice(lf);
+            lf.v4_lock = false;
+        }
+    }
     if (lf.earlier_v4_dropped_sections > 0) {
         lock_reader.printEarlierV4RewriteNotice(lf, section_key);
     } else if (old_read.lock.earlier_v4_dropped_sections > 0) {
@@ -6157,14 +7000,14 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
     if (slot_lock.lock.isLegacy()) {
-        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, true);
+        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
     } else {
         // #953 R2: a section passes only if every entry verifies AND the store holds no
         // package outside that section (so a zero-entry section passes only for an empty store).
         const report_unexpected = slot_lock.lock.sections.items.len <= 1;
         var matched = false;
         for (slot_lock.lock.sections.items) |*sec| {
-            verifySectionAgainstStore(allocator, stage, sec.entries.items, report_unexpected) catch continue;
+            verifySectionAgainstStore(allocator, stage, sec.entries.items, sec.os, report_unexpected) catch continue;
             matched = true;
             break;
         }
@@ -7009,7 +7852,8 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const suffix = builtin.target.dynamicLibSuffix();
+    const target_os: []const u8 = "linux";
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     const lib_a = try std.fmt.allocPrint(gpa, "libalpha{s}", .{suffix});
     defer gpa.free(lib_a);
     const lib_b = try std.fmt.allocPrint(gpa, "libbeta{s}", .{suffix});
@@ -7060,7 +7904,7 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
         var base_wiring = try collectKindWiringMap(gpa, st, &entries, .backend, suffix, null);
         defer base_wiring.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 2), base_wiring.expected.count());
-        try runtimeLibrariesEntries(gpa, store_root, &entries, null, null);
+        try runtimeLibrariesEntries(gpa, store_root, &entries, target_os, null, null);
     }
 
     const runs_direct = try qsgate.run(struct {
@@ -7080,7 +7924,7 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
     try std.testing.expect(runs_direct >= 2);
 
     const runs_entries = try qsgate.run(struct {
-        fn callEntries(a: Allocator, sroot: []const u8, ents: []const manifest.LockEntry) !void {
+        fn callEntries(a: Allocator, sroot: []const u8, ents: []const manifest.LockEntry, tos: []const u8) !void {
             const fd_before = testProbeLowestFd();
             defer {
                 const fd_after = testProbeLowestFd();
@@ -7088,9 +7932,9 @@ test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
                     @panic("runtimeLibrariesEntries leaked a package Dir fd on OOM");
                 }
             }
-            try runtimeLibrariesEntries(a, sroot, ents, null, null);
+            try runtimeLibrariesEntries(a, sroot, ents, tos, null, null);
         }
-    }.callEntries, .{ store_root, &entries });
+    }.callEntries, .{ store_root, &entries, target_os });
     try std.testing.expect(runs_entries >= 2);
 }
 
@@ -7324,6 +8168,7 @@ test "#962: fetcher installTransactional working_lock seed loops are OOM-safe" {
                 .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
                 .expected_fingerprint = @splat(0),
                 .legacy_v1 = .allow,
+                .v4_policy = .rewrite,
             }) catch |err| switch (err) {
                 error.FrozenResolutionMismatch => return,
                 else => return err,
@@ -7364,7 +8209,7 @@ fn validateBackendEntrypoint(
     active_endpoint: []const u8,
     target_os: []const u8,
 ) FetchError!void {
-    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     const entry = manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) orelse return;
     const resolved_lib = try manifest.resolveLibraryPathAlloc(allocator, entry.library, target_os);
     defer allocator.free(resolved_lib);
@@ -7392,7 +8237,7 @@ fn validateBackendLibraries(
     if (manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) != null) {
         return validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, target_os);
     }
-    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
     var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
     defer pkg.close();
     var files = try collectFilesInDir(allocator, &pkg);
@@ -7467,5 +8312,189 @@ test "error-path: validateBackendEntrypoint, validateBackendLibraries" {
             try validateBackendLibraries(a, path, d_noep, null, "metal", "macos");
         }
     }.runVal, .{ pkg_rel, dep_ep, dep_noep });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: replaceDirFromStaging" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(base);
+    const src = try std.fmt.allocPrint(gpa, "{s}/src", .{base});
+    defer gpa.free(src);
+    const dst = try std.fmt.allocPrint(gpa, "{s}/dst", .{base});
+    defer gpa.free(dst);
+
+    const runs = try qsgate.run(struct {
+        fn runRep(a: Allocator, io_h: std.Io, s: []const u8, d: []const u8) !void {
+            const cwd = std.Io.Dir.cwd();
+            try cwd.createDirPath(io_h, s);
+            try cwd.createDirPath(io_h, d);
+            try replaceDirFromStaging(a, s, d);
+        }
+    }.runRep, .{ io, src, dst });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: hashTreeFdRestoreOwnerWrite" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hi\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "there\n" });
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(base);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, base, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+    const runs = try qsgate.run(struct {
+        fn runHash(a: Allocator, fd: fsopen.Fd) !void {
+            _ = try hashTreeFdRestoreOwnerWrite(a, fd);
+            _ = try hashTreeFdMode(a, fd, true, 0);
+        }
+    }.runHash, .{dir.fd});
+    try std.testing.expect(runs >= 1);
+}
+
+test "quickpack.fetcher: hashTreeFdMode parallel parity and worker read-error propagation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "tree/sub/deep");
+    try tmp.dir.createDirPath(io, "tree/empty_dir");
+
+    // Create > 1 MiB across 4 regular files with varied sizes and permissions,
+    // plus an empty directory and an internal relative symlink.
+    const sizes = [_]usize{ 400 * 1024, 550 * 1024, 300 * 1024, 123 };
+    const paths = [_][]const u8{
+        "tree/sub/a.bin",
+        "tree/sub/deep/b.bin",
+        "tree/d.bin",
+        "tree/c.txt",
+    };
+    for (paths, sizes, 0..) |p, sz, idx| {
+        const buf = try gpa.alloc(u8, sz);
+        defer gpa.free(buf);
+        for (buf, 0..) |*byte, i| {
+            byte.* = @truncate((i *% 31 +% idx *% 97) ^ (i >> 8));
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = p, .data = buf });
+    }
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/tree", .{&tmp.sub_path});
+    defer gpa.free(base);
+
+    // Vary file modes (executable + owner-only 0o600) and add a relative symlink.
+    const b_path_z = try std.fmt.allocPrintSentinel(gpa, "{s}/sub/deep/b.bin", .{base}, 0);
+    defer gpa.free(b_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(b_path_z.ptr, 0o755));
+    const c_path_z = try std.fmt.allocPrintSentinel(gpa, "{s}/c.txt", .{base}, 0);
+    defer gpa.free(c_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(c_path_z.ptr, 0o600));
+    const link_path_z = try std.fmt.allocPrintSentinel(gpa, "{s}/link_to_c", .{base}, 0);
+    defer gpa.free(link_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("c.txt", link_path_z.ptr));
+
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, base, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+
+    // 1. Bit-identical sha256-tree-v2 between serial and parallel paths for both modes.
+    const serial_rw = try hashTreeFdMode(gpa, dir.fd, false, std.math.maxInt(u64));
+    const parallel_rw = try hashTreeFdMode(gpa, dir.fd, false, PARALLEL_HASH_MIN_BYTES);
+    const public_rw = try hashTreeFd(gpa, dir.fd);
+    try std.testing.expectEqualStrings(&serial_rw, &parallel_rw);
+    try std.testing.expectEqualStrings(&serial_rw, &public_rw);
+
+    const serial_ro = try hashTreeFdMode(gpa, dir.fd, true, std.math.maxInt(u64));
+    const parallel_ro = try hashTreeFdMode(gpa, dir.fd, true, PARALLEL_HASH_MIN_BYTES);
+    const public_ro = try hashTreeFdRestoreOwnerWrite(gpa, dir.fd);
+    try std.testing.expectEqualStrings(&serial_ro, &parallel_ro);
+    try std.testing.expectEqualStrings(&serial_ro, &public_ro);
+
+    // 2. Worker read error fails the entire hash cleanly with zero leaks.
+    if (std.c.geteuid() != 0) {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(c_path_z.ptr, 0o000));
+        defer _ = std.c.chmod(c_path_z.ptr, 0o600);
+        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, false, 0));
+        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, true, PARALLEL_HASH_MIN_BYTES));
+    }
+}
+
+test "error-path: verifyBuiltSharedLibrary, selectExpectedBuiltLibraryAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/subdir");
+    const macho_bytes = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00";
+    var elf_bytes: [64]u8 = @splat(0);
+    @memcpy(elf_bytes[0..4], "\x7fELF");
+    elf_bytes[4] = 2;
+    elf_bytes[5] = 1;
+    elf_bytes[16] = 3;
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libok_macos.dylib", .data = macho_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libok_linux.so", .data = &elf_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libtext.so", .data = "not-a-shlib" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libempty.so", .data = "" });
+    try tmp.dir.symLink(io, "libok_linux.so", "pkg/liblink.so", .{});
+
+    const pkg_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_rel);
+
+    try std.testing.expect(try verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_macos.dylib", "demo", true, .macho));
+    try std.testing.expect(try verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_linux.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_linux.so", "demo", true, .macho));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libok_macos.dylib", "demo", true, .elf));
+    try std.testing.expect(!try verifyBuiltSharedLibrary(gpa, pkg_rel, "missing.so", "demo", false, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "missing.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libtext.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libtext.so", "demo", false, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libempty.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "liblink.so", "demo", true, .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "subdir", "demo", true, .elf));
+
+    var m_sel = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: sel-demo
+        \\  version: 0.1.0
+        \\backends:
+        \\  quickmetal:
+        \\    source: path
+        \\    path: ./pkg
+        \\    entrypoints:
+        \\      metal:
+        \\        library: zig-out/lib/libquickmetal{ext}
+        \\
+    );
+    defer m_sel.deinit();
+    const dep_sel = m_sel.findDepConst("quickmetal").?;
+    try std.testing.expectError(error.UnsupportedTargetOs, selectExpectedBuiltLibraryAlloc(gpa, dep_sel, null, "metal", "unknown"));
+    {
+        var mac_sel = (try selectExpectedBuiltLibraryAlloc(gpa, dep_sel, null, "metal", "macos")).?;
+        defer mac_sel.deinit(gpa);
+        try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", mac_sel.rel_path);
+        try std.testing.expectEqual(@as(?scanner.SharedLibFormat, .macho), mac_sel.format);
+        var lin_sel = (try selectExpectedBuiltLibraryAlloc(gpa, dep_sel, null, "metal", "linux")).?;
+        defer lin_sel.deinit(gpa);
+        try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.so", lin_sel.rel_path);
+        try std.testing.expectEqual(@as(?scanner.SharedLibFormat, .elf), lin_sel.format);
+    }
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, path: []const u8, dep: *const manifest.DepSpec) !void {
+            _ = try verifyBuiltSharedLibrary(a, path, "libok_linux.so", "demo", true, .elf);
+            if (try selectExpectedBuiltLibraryAlloc(a, dep, null, "metal", "linux")) |s_val| {
+                var s = s_val;
+                s.deinit(a);
+            }
+        }
+    }.runCheck, .{ pkg_rel, dep_sel });
     try std.testing.expect(runs >= 2);
 }

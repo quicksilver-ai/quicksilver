@@ -10,12 +10,14 @@
 //!   `abortRound()` is rejected so two tickets can never share a `signal_value`.
 //! - `committed_timeline` only advances inside `submitAsync` AFTER `cb.commitAsync()` succeeds,
 //!   and checks against `u64` overflow (`maxInt(u64)`), so `abortRound()` leaves no dangling wait.
-//! - `submitAsync` takes `cb: *CommandBuffer`, moves ownership into `inflight[slot]` via
-//!   `cb.take()` (clearing both `cb.raw` and `cb.handle`) so caller `errdefer cb.release()`
-//!   can never double-release.
-//! - `waitSlot` always clears `inflight[slot] = null` (even on execution error); GPU execution
-//!   failure marks the timeline `poisoned = true`, blocking new acquisitions/commits until all
-//!   in-flight work is drained and `resetTimeline(dev)` installs a fresh event timeline.
+//! - `submitAsync` takes `step: *llm.Step`, transfers `Step` ownership (including its command
+//!   buffer and any bound `kv.Ledger` lease) into `inflight[slot]` via `step.submitAndTakeForScheduler`
+//!   so caller `defer step.deinit()` is a safe no-op (`#225` D01).
+//! - `waitSlot` calls `step.wait()` (completing any bound KV lease on the owner thread) and
+//!   clears `inflight[slot] = null` (even on execution error; off-owner-thread `Error.Busy`
+//!   preserves `inflight[slot]`); GPU execution failure marks the timeline `poisoned = true`,
+//!   blocking new acquisitions/commits until all in-flight work is drained and `resetTimeline(dev)`
+//!   installs a fresh event timeline.
 //! - `drainAll()` always drains BOTH slots unconditionally before returning the first error.
 
 const std = @import("std");
@@ -24,16 +26,17 @@ const device = @import("../device.zig");
 const arena_mod = @import("../arena.zig");
 const encoder_mod = @import("../encoder.zig");
 const hold_mod = @import("../lifecycle/hold.zig");
+const llm_mod = @import("../llm.zig");
 const Error = types.Error;
 const Arena = arena_mod.Arena;
 const Event = device.Event;
-const CommandBuffer = encoder_mod.CommandBuffer;
 const GpuTiming = encoder_mod.GpuTiming;
 const HoldContext = hold_mod.HoldContext;
+const Step = llm_mod.Step;
 
 pub const DoubleBufferedScheduler = struct {
     arenas: [2]Arena,
-    inflight: [2]?CommandBuffer = .{ null, null },
+    inflight: [2]?Step = .{ null, null },
     active_gen: [2]u64 = .{ 0, 0 },
     slot_signal: [2]u64 = .{ 0, 0 },
     recording_slot: ?u1 = null,
@@ -41,6 +44,7 @@ pub const DoubleBufferedScheduler = struct {
     next_slot: u1 = 0,
     committed_timeline: u64 = 0,
     poisoned: bool = false,
+    deinited: bool = false,
     trace_sink: ?*const TraceSink = null,
 
     pub const TraceOp = enum {
@@ -100,12 +104,39 @@ pub const DoubleBufferedScheduler = struct {
         };
     }
 
-    pub fn deinit(self: *DoubleBufferedScheduler) void {
-        self.drainAll() catch {};
+    /// Checked teardown: drains all in-flight steps before releasing arenas and event.
+    /// Returns `Error.Busy` (leaving `inflight`, `arenas`, and `event` intact) if any in-flight
+    /// step cannot drain on the current thread (e.g. off a bound KV ledger's owner thread).
+    pub fn finish(self: *DoubleBufferedScheduler) Error!void {
+        self.drainAll() catch |err| switch (err) {
+            Error.Busy => return Error.Busy,
+            else => {
+                if (self.inflight[0] != null or self.inflight[1] != null) return Error.Busy;
+            },
+        };
+        if (self.inflight[0] != null or self.inflight[1] != null) return Error.Busy;
         self.recording_slot = null;
-        self.event.deinit();
-        self.arenas[0].deinit();
-        self.arenas[1].deinit();
+        if (!self.deinited) {
+            self.deinited = true;
+            self.event.deinit();
+            self.arenas[0].deinit();
+            self.arenas[1].deinit();
+        }
+    }
+
+    /// Teardown: drains all in-flight steps and frees arenas and event. Never frees arenas or
+    /// event while any `inflight` step remains live; panics under `runtime_safety` on `Error.Busy`
+    /// (caller bug: off-owner-thread KV lease teardown, mirroring `llm.Step.deinit`).
+    pub fn deinit(self: *DoubleBufferedScheduler) void {
+        self.finish() catch |err| switch (err) {
+            Error.Busy => {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("ext.DoubleBufferedScheduler.deinit: finish failed (Busy: off-owner KV lease or inflight step still live)", .{});
+                }
+                return;
+            },
+            else => {},
+        };
     }
 
     pub const RoundTicket = struct {
@@ -177,11 +208,13 @@ pub const DoubleBufferedScheduler = struct {
         });
     }
 
-    /// Submit `cb` asynchronously for `ticket.slot`, consuming the active recording reservation,
-    /// transferring command buffer ownership into the scheduler (`cb.raw` is nulled on success),
-    /// and advancing `committed_timeline` strictly by 1.
-    /// Refuses a forged `ticket.arena` or a `cb` that holds the opposite slot's scratch arena (K20).
-    pub fn submitAsync(self: *DoubleBufferedScheduler, ticket: RoundTicket, cb: *CommandBuffer) Error!void {
+    /// Submit `step` asynchronously for `ticket.slot`, consuming the active recording reservation,
+    /// signaling `ticket.event` at `ticket.signal_value`, transferring `Step` ownership into
+    /// `inflight[slot]` (leaving caller's `step` empty so `defer step.deinit()` is a no-op), and
+    /// advancing `committed_timeline` strictly by 1 (`#225` D01).
+    /// Refuses a forged `ticket.arena`, a `step` bound to a different arena, or a `step` that
+    /// holds the opposite slot's scratch arena (`K20`).
+    pub fn submitAsync(self: *DoubleBufferedScheduler, ticket: RoundTicket, step: *Step) Error!void {
         if (self.poisoned) return Error.UnsupportedOperation;
         const rec = self.recording_slot orelse return Error.UnsupportedOperation;
         if (rec != ticket.slot) return Error.UnsupportedOperation;
@@ -193,13 +226,14 @@ pub const DoubleBufferedScheduler = struct {
         if (ticket.signal_value != self.committed_timeline + 1 or ticket.signal_value != self.slot_signal[ticket.slot]) {
             return Error.UnsupportedOperation;
         }
+        if (step.scratch != ticket.arena) return Error.UnsupportedOperation;
         const other_slot: u1 = ticket.slot ^ 1;
         if (self.arenas[other_slot].ownerHold()) |other_hold| {
-            if (cb.hasHold(other_hold)) return Error.UnsupportedOperation;
+            if (step.hasHold(other_hold)) return Error.UnsupportedOperation;
         }
-        try cb.commitAsync();
+        const moved = try step.submitAndTakeForScheduler(ticket.event, ticket.signal_value);
         self.recording_slot = null;
-        self.inflight[ticket.slot] = cb.take();
+        self.inflight[ticket.slot] = moved;
         self.committed_timeline = ticket.signal_value;
         self.emitTrace(.{
             .op = .commit,
@@ -211,10 +245,13 @@ pub const DoubleBufferedScheduler = struct {
         });
     }
 
-    /// Wait for a specific submitted slot and return its GPU execution timing.
-    /// Always clears `inflight[slot]` even if GPU execution failed; failure poisons the timeline.
+    /// Wait for a specific submitted slot via `Step.wait()` (completing any bound KV lease on the
+    /// ledger's owner thread) and return its GPU execution timing (`#225` D01).
+    /// Off-owner-thread `Error.Busy` preserves `inflight[slot]` intact; GPU execution failure
+    /// clears `inflight[slot]` and poisons the timeline.
     pub fn waitSlot(self: *DoubleBufferedScheduler, slot: u1) Error!GpuTiming {
-        if (self.inflight[slot]) |*cb| {
+        if (self.inflight[slot]) |*step| {
+            try step.checkWaitOwner();
             const gen = self.active_gen[slot];
             const sig = self.slot_signal[slot];
             const wait_v = if (sig > 0) sig - 1 else 0;
@@ -222,7 +259,7 @@ pub const DoubleBufferedScheduler = struct {
                 self.inflight[slot] = null;
                 self.slot_signal[slot] = 0;
             }
-            const timing = cb.wait() catch |e| {
+            const timing = step.wait() catch |e| {
                 self.poisoned = true;
                 self.emitTrace(.{
                     .op = .complete,

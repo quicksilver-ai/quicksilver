@@ -5,7 +5,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo_root/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+trap 'chmod -R u+rwx "$root" 2>/dev/null || true; rm -rf "$root"' EXIT
 cd "$root"
 mkdir -p upstream/src
 printf 'original\n' > upstream/src/value.txt

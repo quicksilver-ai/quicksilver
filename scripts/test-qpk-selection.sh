@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 source "$root/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir -p upstream/src/core upstream/tests
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
@@ -431,17 +431,19 @@ cat > "$tmp/fakebin/zig" <<EOF
 #!/bin/sh
 set -eu
 printf '%s\n' "\$*" >> "$tmp/fakebin/invoked"
-case "\$(uname -s)" in
-  Darwin) suffix=dylib ;;
-  *) suffix=so ;;
-esac
+mkdir -p zig-out/lib
 case "\$2" in
-  quickmetal) lib=libquickmetal.dylib ;;
-  quickcuda) lib="libquickcuda.\$suffix" ;;
+  quickmetal)
+    # Minimal Mach-O 64-bit MH_DYLIB header (little-endian, filetype=6).
+    printf '\317\372\355\376\014\000\000\001\000\000\000\000\006\000\000\000' > zig-out/lib/libquickmetal.dylib
+    ;;
+  quickcuda)
+    # Minimal ELF64 ET_DYN header (little-endian, e_type=3, e_phnum=0).
+    printf '\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\003\000' > zig-out/lib/libquickcuda.so
+    dd if=/dev/zero bs=46 count=1 2>/dev/null >> zig-out/lib/libquickcuda.so
+    ;;
   *) echo "unexpected zig build: \$*" >&2; exit 2 ;;
 esac
-mkdir -p zig-out/lib
-printf 'fixture %s library\n' "\$2" > "zig-out/lib/\$lib"
 EOF
 chmod +x "$tmp/fakebin/zig"
 export PATH="$tmp/fakebin:$PATH" QUICKPACK_HOME="$tmp/home"
@@ -467,7 +469,9 @@ test -f .quickpack/backends/quickmetal/build.zig
 test -d .quickpack/backends/quickmetal/packages/backends/quickmetal
 test ! -e .quickpack/backends/quickmetal/packages/backends/quickcuda
 test ! -e .quickpack/backends/quickmetal/packages/quickpack
+test -f .quickpack/backends/libquickmetal.dylib
 "$qpk" verify --endpoint metal --device apple-m4
+"$qpk" scan --endpoint metal --device apple-m4
 
 cat > "$tmp/cuda-device.yaml" <<'YAML'
 schema_version: 1
@@ -501,7 +505,9 @@ test -f .quickpack/backends/quickcuda/build.zig
 test -d .quickpack/backends/quickcuda/packages/backends/quickcuda
 test ! -e .quickpack/backends/quickcuda/packages/backends/quickmetal
 test ! -e .quickpack/backends/quickcuda/packages/quickpack
+test -f .quickpack/backends/libquickcuda.so
 QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" verify --endpoint cuda
+QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" scan --endpoint cuda
 
 # qpk-tag-verify route table + per-run ls-remote listing cache:
 # (a) Every fetch shape x variant x ref kind (moved and unmoved) goes through the single
@@ -2342,7 +2348,7 @@ for args in "install" "install --frozen" "install --offline" "verify"; do
   grep -q "qpk lock" v2fail.log
 done
 "$qpk" lock
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 grep -Fq "commit: $g2x_v130_sha" quickpack.lock
 test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 "$qpk" install --frozen
@@ -2557,7 +2563,7 @@ assert pkg_m, tampered
 pkgs_canon = ("packages:\n" + "\n".join(line[4:] for line in pkg_m.group(1).splitlines()) + "\n").encode()
 h = hashlib.sha256()
 recipes = hashlib.sha256(b"").digest()
-for field in (b"qpk-resolution-v4", proj, sec_key, b"no-build", recipes, pkgs_canon):
+for field in (b"qpk-resolution-v5", proj, sec_key, b"no-build", recipes, pkgs_canon):
     h.update(struct.pack("<Q", len(field)))
     h.update(field)
 new_res = h.hexdigest()

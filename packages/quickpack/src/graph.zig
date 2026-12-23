@@ -16,7 +16,7 @@ fn matches(slot: []const u8, name: []const u8) bool {
 
 pub const Mode = enum { tree, why, path };
 
-pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u8, from_parent: ?[]const u8, target_env: declaration.EnvInput) !void {
+pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u8, from_parent: ?[]const u8, target_env: declaration.EnvInput, path_prefix: ?[]const u8) !void {
     const tree = mode == .tree;
     const path = mode == .path;
     if ((tree and target_name != null) or (!tree and target_name == null)) return error.InvalidArgs;
@@ -132,8 +132,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
                     return error.IoFailed;
                 },
             }
-            try std.Io.File.stdout().writeStreamingAll(io, rel_path);
-            try std.Io.File.stdout().writeStreamingAll(io, "\n");
+            if (path_prefix) |prefix| {
+                const full = try std.fmt.allocPrint(a, "{s}/{s}\n", .{ std.mem.trimEnd(u8, prefix, "/"), rel_path });
+                defer a.free(full);
+                try std.Io.File.stdout().writeStreamingAll(io, full);
+            } else {
+                try std.Io.File.stdout().writeStreamingAll(io, rel_path);
+                try std.Io.File.stdout().writeStreamingAll(io, "\n");
+            }
             return;
         }
         const ver_opt = try e.displayVersionAlloc(a, st_opt);

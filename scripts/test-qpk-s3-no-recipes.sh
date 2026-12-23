@@ -16,7 +16,7 @@ fi
 qpk=$(cd "$(dirname "$qpk")" && pwd)/$(basename "$qpk")
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 mkdir -p "$work/home" "$work/qpk-home" "$work/proj"
 BASE_HOME="$work/home"

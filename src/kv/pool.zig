@@ -11,7 +11,6 @@
 //! `page_size == capacity`) through the exact same `KvPool` and `Step` encode path.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const quickcache = @import("quickcache");
 const kg_llm = @import("quickgroup_llm");
 const qs = @import("../root.zig");
@@ -92,11 +91,6 @@ pub const KvPool = struct {
     k_layers: []Buffer,
     v_layers: []Buffer,
     closed: bool = false,
-
-    /// Test-only red-mutant switch: skips GPU CoW copy dispatch in `encodeCowCopies`.
-    test_skip_cow_for_mutant: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
-    /// Test-only red-mutant switch: corrupts the first uploaded contiguous-mode slot mapping by +1.
-    test_corrupt_contiguous_slot_for_mutant: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     /// Total K+V device bytes per physical page across all layers (helper for `LedgerConfig.bytes_per_page`).
     pub fn bytesPerPage(cfg: KvPoolConfig, page_size: u32) Error!u64 {
@@ -286,11 +280,40 @@ pub const KvPool = struct {
         return self.v_layers[layer].asTensor(&self.layerDims(), self.dtype);
     }
 
+    /// Test-only entrypoint running `src/kv/kernels.zig` defensive GPU bounds-guard checks
+    /// (negative/OOB `slot_mapping` and negative/OOB physical `block_tables` entries) without
+    /// exposing raw paged KV launchers outside `src/kv/`.
+    pub fn verifyKernelBoundsGuardsOnGpuForTest(ctx: *qs.Context, alloc: std.mem.Allocator) !void {
+        if (comptime !@import("builtin").is_test) {
+            @compileError("verifyKernelBoundsGuardsOnGpuForTest is test-only");
+        }
+        return kernels.verifyBoundsGuardsOnGpuForTest(ctx, alloc);
+    }
+
+    /// Read-only host snapshot of one layer's K and V cache buffers (`[num_pages, page_size, HKV, D]`).
+    /// Copies raw bytes into caller-owned host slices without exposing device `Buffer` or `Tensor`
+    /// handles. Refuses when closed, off the ledger's owner thread, while any lease is active, or
+    /// on layer/size mismatch.
+    pub fn readLayerKv(
+        self: *const KvPool,
+        layer: u32,
+        dst_k: []u8,
+        dst_v: []u8,
+    ) (Error || quickcache.Error)!void {
+        if (self.closed) return quickcache.Error.InvalidState;
+        try self.ledger.checkOwnerThread();
+        if (self.ledger.activeLeaseCount() > 0) return quickcache.Error.ActiveLease;
+        if (layer >= self.num_layers) return Error.InvalidShape;
+        const need = self.k_layers[layer].len;
+        if (dst_k.len != need or dst_v.len != need) return Error.InvalidShape;
+        try self.k_layers[layer].copyToHost(self.ctx.queue, dst_k, 0);
+        try self.v_layers[layer].copyToHost(self.ctx.queue, dst_v, 0);
+    }
+
     // ── Step-only Phase 1/2 bind & encode entrypoints ───────────────────────
 
     /// Phase 1 GPU table allocation & upload (zero command encoding; rolls back cleanly on error).
     pub fn prepareLeaseTables(
-        self: *KvPool,
         ctx: *qs.Context,
         view: quickcache.LeaseView,
     ) Error!LeaseGpuTables {
@@ -312,17 +335,7 @@ pub const KvPool = struct {
             try bt_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.block_tables));
         }
         if (view.slot_mapping.len > 0) {
-            if (comptime builtin.is_test) {
-                if (self.test_corrupt_contiguous_slot_for_mutant and self.isContiguousMode()) {
-                    const first_corrupt = [_]i32{view.slot_mapping[0] +% 1};
-                    try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
-                    try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(&first_corrupt));
-                } else {
-                    try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
-                }
-            } else {
-                try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
-            }
+            try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.slot_mapping));
         }
         if (view.seq_lens.len > 0) {
             try sl_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(view.seq_lens));
@@ -353,9 +366,6 @@ pub const KvPool = struct {
         view: quickcache.LeaseView,
     ) Error!void {
         if (view.cow_copies.len == 0) return;
-        if (comptime builtin.is_test) {
-            if (self.test_skip_cow_for_mutant) return;
-        }
         const ps = self.pageSize();
         for (view.cow_copies) |cow| {
             if (cow.copy_tokens == 0) continue;

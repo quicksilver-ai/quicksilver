@@ -18,6 +18,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const fetcher = @import("fetcher.zig");
+const receipt_mod = @import("receipt.zig");
 const license = @import("license.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -240,6 +241,7 @@ fn loadStoreLock(
         .command = "",
         .missing = .refuse,
         .legacy_v1 = if (mode == .report) .allow else .refuse,
+        .v4 = if (mode == .report) .allow else .refuse,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -457,6 +459,12 @@ pub fn publishLicenseGate(
             if (gate.store_mismatch) return gate;
 
             if (gate.missing_count == 0) {
+                var rec = receipt_mod.Receipt.readOptionalFromStoreFd(allocator, st.fd) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.PathEscape => return error.PathEscape,
+                    else => return error.HashMismatch,
+                };
+                defer rec.deinit();
                 for (opts.entries) |*e| {
                     var opened_pkg = try st.openPackage(e.kind, e.name);
                     defer opened_pkg.deinit(allocator);
@@ -517,7 +525,7 @@ pub fn publishLicenseGate(
                     // an installed dependency while keeping `.quickpack/.qpk-lock` untouched fails
                     // closed in both `qpk publish` and `qpk licenses`.
                     if (!dep_blocked) {
-                        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key);
+                        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key, &rec);
                         defer digest_out.deinit(allocator);
                         switch (digest_out) {
                             .match => {},
@@ -677,7 +685,7 @@ test "error-path: publishLicenseGate" {
     defer gpa.free(dep_sha);
 
     const lock_yaml = try std.fmt.allocPrint(gpa,
-        \\version: 4
+        \\version: 5
         \\sections:
         \\  metal/macos/arm64:
         \\    backend: metal
@@ -685,6 +693,7 @@ test "error-path: publishLicenseGate" {
         \\    arch: arm64
         \\    provided_backends:
         \\      - metal
+        \\    build_mode: no-build
         \\    resolution: null
         \\    packages:
         \\      dep:
@@ -693,7 +702,7 @@ test "error-path: publishLicenseGate" {
         \\        resolved: path:upstream/dep
         \\        base_identity_sha256: "{s}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         \\        install_path: .quickpack/libs/dep
-        \\        sha256: "{s}"
+        \\        prepared_sha256: "{s}"
         \\        edges:
         \\          - from: "root:demo"
         \\            want: head

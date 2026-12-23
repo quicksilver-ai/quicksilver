@@ -16,7 +16,7 @@ if [ ! -x "$qpk" ]; then
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 export HOME="$work/home"
 export QUICKPACK_HOME="$work/qpk-home"

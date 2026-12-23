@@ -5840,13 +5840,35 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
         const l0 = try s0.bindKv(&pool, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
         // P08: pool.close() MUST refuse while a lease is active.
         try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
-        // Out-of-range layer and mismatched lease id MUST fail closed.
+        // Out-of-range layer, mismatched lease id, and mismatched pool pointer MUST fail closed.
         const k_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
         const v_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
         try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(l0, 2, k_in, v_in));
         var bad_lease = l0;
         bad_lease.id = l0.id + 99;
         try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(bad_lease, 0, k_in, v_in));
+        {
+            var other_ledger = try qs.kv.Ledger.init(alloc, .{
+                .max_slots = 2,
+                .num_pages = 4,
+                .page_size = 4,
+                .bytes_per_page = 1024,
+                .state_kinds = .attention_only,
+                .enforce_owner_thread = true,
+            });
+            defer other_ledger.deinit();
+            var other_pool = try qs.kv.KvPool.init(alloc, &env.ctx, &other_ledger, .{
+                .num_layers = 2,
+                .num_kv_heads = 2,
+                .head_dim = 16,
+            });
+            defer other_pool.deinit();
+            var wrong_pool_lease = l0;
+            wrong_pool_lease.pool = &other_pool;
+            try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(wrong_pool_lease, 0, k_in, v_in));
+            try other_pool.close();
+            try other_ledger.close();
+        }
         // Valid layer append + attention encode cleanly through KvPool.
         try s0.pagedAppend(l0, 0, k_in, v_in);
         const q_in = try arena.allocTensor(&.{ 1, 1, 4, 16 }, .bfloat16);
@@ -5933,6 +5955,150 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
         defer std.heap.c_allocator.destroy(cb);
         defer step.deinit();
         try std.testing.expectError(qs.kv.Error.InvalidState, step.bindKv(&pool, &.{}, .{}));
+    }
+    try ledger.close();
+}
+
+test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV leases on waitSlot (ok, failed, off-thread Busy)" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+
+    var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&env.ctx, 32768);
+    defer sched.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    const seq0 = try pool.open();
+    const seq1 = try pool.open();
+
+    // 1. Overlapped ping-pong submitAsync(*Step) on two sequences; caller defer step.deinit() is a no-op;
+    //    waitSlot completes each Step's KV lease cleanly.
+    const t0 = try sched.beginRound();
+    var step0 = try qs.llm.Step.begin(&env.ctx, t0.arena);
+    const cb0 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(cb0);
+    defer step0.deinit();
+    const toks0 = [_]i32{ 1, 2, 3 };
+    _ = try step0.bindKv(&pool, &.{.{ .seq = seq0, .append = 3, .tokens = &toks0 }}, .{});
+    try sched.submitAsync(t0, &step0);
+    try std.testing.expect(!step0.hasKvLease());
+    try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step0.phase());
+    try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+
+    const t1 = try sched.beginRound();
+    var step1 = try qs.llm.Step.beginWithWait(&env.ctx, t1.arena, t1.event, t1.wait_value);
+    const cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(cb1);
+    defer step1.deinit();
+    const toks1 = [_]i32{ 10, 11 };
+    _ = try step1.bindKv(&pool, &.{.{ .seq = seq1, .append = 2, .tokens = &toks1 }}, .{});
+    try sched.submitAsync(t1, &step1);
+    try std.testing.expectEqual(@as(u32, 2), ledger.stats().active_leases);
+
+    // Off-owner-thread waitSlot(0) AND finish() MUST return Busy without popping inflight[0]
+    // or freeing arenas/event under a live command buffer.
+    const OffThread = struct {
+        sched: *qs.ext.DoubleBufferedScheduler,
+        wait_busy: bool = false,
+        finish_busy: bool = false,
+        fn run(st: *@This()) void {
+            if (st.sched.waitSlot(0)) |_| {} else |err| {
+                st.wait_busy = (err == Error.Busy);
+            }
+            if (st.sched.finish()) |_| {} else |err| {
+                st.finish_busy = (err == Error.Busy);
+            }
+        }
+    };
+    var ot: OffThread = .{ .sched = &sched };
+    var th = try std.Thread.spawn(.{}, OffThread.run, .{&ot});
+    th.join();
+    try std.testing.expect(ot.wait_busy);
+    try std.testing.expect(ot.finish_busy);
+    try std.testing.expect(!sched.deinited);
+    try std.testing.expect(sched.inflight[0] != null);
+    try std.testing.expect(sched.inflight[1] != null);
+    try std.testing.expectEqual(@as(u32, 2), ledger.stats().active_leases);
+
+    // Owner thread completes slot 0 (.ok) and slot 1 (.failed), then finish() drains & frees cleanly.
+    FakeBackend.fireCb(cb0, 0);
+    _ = try sched.waitSlot(0);
+    try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq0));
+    try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+
+    FakeBackend.g_fail_wait.store(true, .release);
+    defer FakeBackend.g_fail_wait.store(false, .release);
+    FakeBackend.fireCb(cb1, 1);
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched.waitSlot(1));
+    try std.testing.expect(sched.poisoned);
+    try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+    try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq1));
+    try sched.finish();
+    try std.testing.expect(sched.deinited);
+
+    _ = try pool.end(seq0, 0, null);
+    _ = try pool.end(seq1, 0, null);
+
+    // KvPool.readLayerKv: refuses ActiveLease while a Step holds a lease, WrongThread off-owner,
+    // InvalidShape on bad layer/size, succeeds when idle, and refuses InvalidState after close.
+    {
+        const layer_bytes: usize = 8 * 4 * 2 * 16 * @sizeOf(u16);
+        const kd = try alloc.alloc(u8, layer_bytes);
+        defer alloc.free(kd);
+        const vd = try alloc.alloc(u8, layer_bytes);
+        defer alloc.free(vd);
+
+        try pool.readLayerKv(0, kd, vd);
+        try std.testing.expectError(Error.InvalidShape, pool.readLayerKv(1, kd, vd));
+        try std.testing.expectError(Error.InvalidShape, pool.readLayerKv(0, kd[0 .. layer_bytes - 1], vd));
+
+        var rb_arena = try env.ctx.createArena(4096);
+        defer rb_arena.deinit();
+        const s_rb = try pool.open();
+        var st_rb = try qs.llm.Step.begin(&env.ctx, &rb_arena);
+        defer st_rb.deinit();
+        _ = try st_rb.bindKv(&pool, &.{.{ .seq = s_rb, .append = 1, .tokens = &.{9} }}, .{});
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.readLayerKv(0, kd, vd));
+        try st_rb.finish();
+
+        const OffRead = struct {
+            p: *const qs.kv.KvPool,
+            kd: []u8,
+            vd: []u8,
+            wrong_thread: bool = false,
+            fn run(self: *@This()) void {
+                if (self.p.readLayerKv(0, self.kd, self.vd)) |_| {} else |err| {
+                    self.wrong_thread = (err == qs.kv.Error.WrongThread);
+                }
+            }
+        };
+        var or_st: OffRead = .{ .p = &pool, .kd = kd, .vd = vd };
+        var or_th = try std.Thread.spawn(.{}, OffRead.run, .{&or_st});
+        or_th.join();
+        try std.testing.expect(or_st.wrong_thread);
+
+        _ = try pool.end(s_rb, 0, null);
+        try pool.close();
+        try std.testing.expectError(qs.kv.Error.InvalidState, pool.readLayerKv(0, kd, vd));
     }
     try ledger.close();
 }
