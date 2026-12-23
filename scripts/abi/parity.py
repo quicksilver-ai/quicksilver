@@ -76,13 +76,14 @@ FORMS = {
     'linspace': (0, (1, 1), (0, 1, 2, 3, 4)), 'thread_local_stream': (1, ANY, None),
     'sum_axes': (1, (3, 3), tuple(range(8))), 'split_sections': (1, (3, 3), tuple(range(8))),
     'split_sections_shapes': (1, (3, 3), tuple(range(8))), 'axes_refusals': (1, (3, 3), None),
-    'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(11))), 'gather_refusals': (1, (3, 3), None),
+    'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(17))), 'gather_refusals': (1, (3, 3), None),
     'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
+    'unflatten': (1, (3, 3), tuple(range(7))), 'unflatten_refusals': (1, (3, 3), None),
     'random_split_num': (1, (2, 2), (1, 3)), 'clear_streams': (1, ANY, None),
     'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
     'logsumexp_axes': (1, (3, 3), tuple(range(7))), 'logsumexp': (1, ANY, (0, 1)),
     'logsumexp_special': (0, (2, 2), (0, 1)), 'logsumexp_refusals': (1, (3, 3), None),
-    'logsumexp_raw_axes': (1, (2, 2), None),
+    'logsumexp_raw_axes': (1, (2, 2), None), 'logsumexp_order': (0, (2, 2), None),
     'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
     'cumprod_refusals': (1, (3, 3), None),
     'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
@@ -130,6 +131,10 @@ FORMS = {
     'fedges_floor_divide': (0, (1, 1), None), 'fedges_remainder': (0, (1, 1), None),
     'fedges_sin': (0, (1, 1), None), 'fedges_cos': (0, (1, 1), None),
     'edges_sin': (0, (1, 1), None), 'edges_cos': (0, (1, 1), None),
+    'order_maximum': (0, (1, 1), None), 'order_minimum': (0, (1, 1), None),
+    'order_clip': (0, (1, 1), None),
+    'order_reduce_minmax': (0, (2, 2), (0, 1)),
+    'order_cummax': (0, (2, 2), (0, 1, 2, 3)),
     'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None),
     'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
     'slice_update_dynamic': (2, (2, 2), None),
@@ -165,6 +170,10 @@ FORMS = {
     'mxfp_qmm': (2, (2, 2), tuple(range(14))),
     'mxfp_gather_qmm': (2, (2, 2), (0, 1, 2, 3)),
     'mxfp_refusals': (1, (2, 2), None),
+    'moveaxis': (1, (3, 3), (0, 1, 2)),
+    # param: the fixture tensor (st_tensors in parity.c) or the .npy case (npy_cases).
+    'load_safetensors': (0, (0, 0), tuple(range(14))), 'load_safetensors_maps': (0, (0, 0), None),
+    'load_npy': (0, (0, 0), tuple(range(19))),
 }
 # The oMLX path's quantized projections: x (M,K) is the row, param is the weight's N.
 QMM_N = (1, 32, 64, 256, 512, 640, 2048, 4096, 8192, 12352, 248320)

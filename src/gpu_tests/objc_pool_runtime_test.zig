@@ -211,7 +211,7 @@ test "gpu: objc_pool HOT zero-autorelease measurement (primed bare thread, contr
 
             C.call(.qs_encoder_end, .{enc});
             cb_consumed = true;
-            _ = C.call(.qs_cmdbuf_commit_and_wait, .{ cb, null, null });
+            _ = C.call(.qs_cmdbuf_commit_and_wait, .{ cb, 0, null, null });
 
             if (count != 0) {
                 std.debug.print(
@@ -271,7 +271,7 @@ test "gpu: objc_pool HOT zero-autorelease measurement (primed bare thread, contr
 
             C.call(.qs_encoder_end, .{enc});
             cb_consumed = true;
-            _ = C.call(.qs_cmdbuf_commit_and_wait, .{ cb, null, null });
+            _ = C.call(.qs_cmdbuf_commit_and_wait, .{ cb, 0, null, null });
 
             if (count != 0) {
                 std.debug.print("[objc-pool-gpu] FAIL isolated op '{s}': autoreleased {d} object(s)\n", .{ @tagName(op), count });

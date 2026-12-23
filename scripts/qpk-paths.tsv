@@ -12,6 +12,7 @@ metal_files	packages/qsenv
 metal_files	packages/qsgate
 metal_files	packages/qslifecycle
 metal_files	packages/qsyaml
+metal_files	packages/quickcache
 metal_files	packages/quickdevice
 metal_files	packages/quickformats
 metal_files	packages/quickterm
@@ -31,6 +32,7 @@ cuda_files	packages/qsenv
 cuda_files	packages/qsgate
 cuda_files	packages/qslifecycle
 cuda_files	packages/qsyaml
+cuda_files	packages/quickcache
 cuda_files	packages/quickdevice
 cuda_files	packages/quickformats
 cuda_files	packages/quickterm
@@ -50,6 +52,7 @@ rdna4_files	packages/qsenv
 rdna4_files	packages/qsgate
 rdna4_files	packages/qslifecycle
 rdna4_files	packages/qsyaml
+rdna4_files	packages/quickcache
 rdna4_files	packages/quickdevice
 rdna4_files	packages/quickformats
 rdna4_files	packages/quickterm
@@ -69,6 +72,7 @@ hip_files	packages/qsenv
 hip_files	packages/qsgate
 hip_files	packages/qslifecycle
 hip_files	packages/qsyaml
+hip_files	packages/quickcache
 hip_files	packages/quickdevice
 hip_files	packages/quickformats
 hip_files	packages/quickterm

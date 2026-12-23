@@ -1697,7 +1697,7 @@ QS_HIDDEN int qs_cmdbuf_commit(void* cb) {
     }
 }
 
-QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s) {
+QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s) {
     if (out_gpu_start_s != NULL) *out_gpu_start_s = 0.0;
     if (out_gpu_end_s != NULL) *out_gpu_end_s = 0.0;
     if (cb == NULL) {
@@ -1710,24 +1710,19 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
     int rc = 0;
     @autoreleasepool {
         id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(raw_cb);
-        // Keep the calling P-core awake during synchronous GPU waits so macOS does not
-        // downclock the memory fabric mid-prefill (~320 ms penalty on 18K prompts)
-        // and avoid ~80-150 us kernel thread-wakeup latency per decode round. Capped at 2 s
-        // before falling through to blocking waitUntilCompleted.
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        MTLCommandBufferStatus st = b.status;
-        while (st >= MTLCommandBufferStatusEnqueued && st < MTLCommandBufferStatusCompleted) {
-            for (int i = 0; i < 64; ++i) {
+        // Polling saves the 80-150 us it takes to wake a blocked thread. The caller bounds it: a longer spin
+        // burns a core, and under some loads macOS then holds the GPU at its low clock (#1244).
+        if (spin_ns > 0) {
+            const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            while (b.status < MTLCommandBufferStatusCompleted && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < spin_ns) {
+                for (int i = 0; i < 64; ++i) {
 #if defined(__aarch64__) || defined(__arm64__)
-                __asm__ __volatile__("yield");
+                    __asm__ __volatile__("yield");
 #else
-                __asm__ __volatile__("pause");
+                    __asm__ __volatile__("pause");
 #endif
+                }
             }
-            if ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) >= 2000000000ULL) {
-                break;
-            }
-            st = b.status;
         }
         [b waitUntilCompleted];
         if (out_gpu_start_s != NULL) *out_gpu_start_s = b.GPUStartTime;
@@ -1740,12 +1735,12 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
     return rc;
 }
 
-QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s) {
+QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s) {
     if (qs_cmdbuf_commit(cb) != 0) {
         qs_cmdbuf_release(cb);
         return -1;
     }
-    return qs_cmdbuf_wait(cb, out_gpu_start_s, out_gpu_end_s);
+    return qs_cmdbuf_wait(cb, spin_ns, out_gpu_start_s, out_gpu_end_s);
 }
 
 QS_HIDDEN void qs_cmdbuf_release(void* cb) {
