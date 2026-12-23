@@ -87,6 +87,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/groups/gather/quickpack.yaml",
+        .source = .{ .exempt = "Metal gather kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/llm/quickpack.yaml",
         .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
     },
@@ -108,7 +112,7 @@ const PACKAGE_SPECS = [_]PackageSpec{
     },
     .{
         .manifest_rel = "packages/mlx_stock_metal/quickpack.yaml",
-        .source = .{ .exempt = "verbatim Stock MLX 0.33.0 Metal sources pinned by MANIFEST.sha256; no Zig/C package semver constant" },
+        .source = .{ .exempt = "verbatim Stock MLX 0.33.0 Metal preamble package pinned by MANIFEST.sha256; no Zig/C package semver constant" },
     },
     .{
         .manifest_rel = "packages/quicktok/quickpack.yaml",
@@ -719,7 +723,7 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
         .{ .suffix = "ALL", .host_val = reg.QS_BACKEND_BARRIER_ALL, .c_val = c_backend.QS_BACKEND_BARRIER_ALL },
     });
 
-    try std.testing.expectEqual(@as(u32, 5), reg.QS_BACKEND_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, 6), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendCompiledKernel)), @as(u32, @sizeOf(c_backend.QsBackendCompiledKernel)));

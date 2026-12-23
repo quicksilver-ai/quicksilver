@@ -208,8 +208,25 @@ class MLX_API array {
   template <typename It>
   static array from_iter(It src, Shape shape, Dtype dtype);
 
+  friend MLX_API void slice_update_into(
+      array& src,
+      const array& update,
+      const Shape& start,
+      const Shape& stop,
+      const Shape& strides);
+
   std::shared_ptr<detail::ArrayHandle> h_;
 };
+
+/** src = slice_update(src, update, start, stop, strides). When no other array shares src's handle,
+ * the call names that handle as both source and result, so the ABI library may donate src's
+ * buffer. MLX decides this at eval, from the graph. */
+MLX_API void slice_update_into(
+    array& src,
+    const array& update,
+    const Shape& start,
+    const Shape& stop,
+    const Shape& strides);
 
 template <typename It>
 array array::from_iter(It src, Shape shape, Dtype dtype) {

@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
+const qf = @import("quickformats");
 const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
@@ -47,6 +48,7 @@ pub const mlx_compile_cache = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_map_string_to_array = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_map_string_to_string = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_map_string_to_array_iterator = extern struct { ctx: ?*anyopaque = null, map_ctx: ?*anyopaque = null };
+pub const mlx_map_string_to_string_iterator = extern struct { ctx: ?*anyopaque = null, map_ctx: ?*anyopaque = null };
 pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_fast_metal_kernel_config = extern struct { ctx: ?*anyopaque = null };
 
@@ -712,6 +714,8 @@ const ActiveStream = struct {
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     next_hold_token: u64 = 0,
     pending_dispatches: u32 = 0,
+    /// Elements of the distinct buffers bound by the open eager CB (`noteBindLocked`).
+    pending_elems: u64 = 0,
     cb_has_heavy_op: bool = false,
     cb_has_graph_replay: bool = false,
     prefill_early_kicked: bool = false,
@@ -747,6 +751,7 @@ const ActiveStream = struct {
         event: ext.Event,
         unretained_cb: bool,
         hold_ctx: *ext.HoldContext,
+        flush_policy: root.FlushPolicy,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
@@ -762,10 +767,11 @@ const ActiveStream = struct {
         self.open_epoch = .init(EPOCH_NONE);
         self.next_hold_token = 0;
         self.pending_dispatches = 0;
+        self.pending_elems = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
-        self.flush_policy = root.FlushPolicy.defaults;
+        self.flush_policy = flush_policy;
         self.wave_engine.enabled = false;
         self.wave_engine.reset();
         self.wave_engine.barrier_count = 0;
@@ -1161,6 +1167,8 @@ const ActiveStream = struct {
 
         var cb = try ext.CommandBuffer.beginTimelineWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx);
         errdefer cb.release();
+        // An MLX operation's wait blocks at once, as stock MLX's does. Native sessions keep the bounded spin.
+        cb.wait_spin_ns = 0;
 
         const use_concurrent = true;
         const enc = try cb.beginComputeConcurrent();
@@ -1172,6 +1180,7 @@ const ActiveStream = struct {
             .use_concurrent = use_concurrent,
         } });
         self.pending_dispatches = 0;
+        self.pending_elems = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.wave_engine.enabled = barrierTrackingEnabled(use_concurrent);
@@ -1438,9 +1447,18 @@ const ActiveStream = struct {
         );
     }
 
+    /// Counts a box the open eager CB is about to bind, once per root buffer and CB, as stock's
+    /// `CommandEncoder::set_input_array` does. Call it before `markUsed` / `markWritten`.
+    inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: u64) void {
+        if (!self.flush_policy.usesMlxRule()) return;
+        if (box.rootBox().use_epochs[0].load(.monotonic) == ep) return;
+        self.pending_elems += box.meta().elemCount();
+    }
+
     inline fn shouldFlushEagerLocked(self: *const ActiveStream) bool {
         return self.flush_policy.shouldFlush(
             self.pending_dispatches,
+            self.pending_elems,
             self.cb_has_heavy_op,
             self.prefill_early_kicked,
             self.cb_has_graph_replay,
@@ -1529,6 +1547,7 @@ const ActiveStream = struct {
                 self.clearOpenSlotLocked();
                 const was_heavy = self.cb_has_heavy_op;
                 self.pending_dispatches = 0;
+                self.pending_elems = 0;
                 self.cb_has_heavy_op = false;
                 self.cb_has_graph_replay = false;
                 if (was_heavy) {
@@ -1759,6 +1778,14 @@ const ActiveStream = struct {
     }
 };
 
+/// MLX operations commit as stock MLX does.
+fn streamFlushPolicy(dev: root.Device) root.FlushPolicy {
+    return switch (dev.info.skuTier()) {
+        .max, .ultra => .forChip(true),
+        .base, .pro => .forChip(false),
+    };
+}
+
 const Runtime = struct {
     ctx: root.Context,
     pool: *root.pool.SlabPool,
@@ -1792,6 +1819,7 @@ const Runtime = struct {
             stream_ev,
             self.ctx.dev.env.unretained_cb,
             self.ctx.holdContext(),
+            streamFlushPolicy(self.ctx.dev),
         );
         self.streams[0].owns_event = true;
         self.pool.setBackpressure(
@@ -2244,6 +2272,9 @@ const Storage = union(enum) {
     lazy_init: *LazyInitSpec,
 };
 
+/// The kind of write `ArrayBox.isWritable` is asked about.
+const WriteKind = enum { host, gpu };
+
 pub const ArrayBox = struct {
     /// Active iff `has_hold == true` (`.pooled_buf`, `.tiny_const`, session `.arena_ref`,
     /// GPU-backed `.view_of`). Unused (`has_hold == false`) for `.managed_payload` (whose single
@@ -2517,6 +2548,21 @@ pub const ArrayBox = struct {
                 else => return cur,
             }
         }
+    }
+
+    /// The one decision (#875 Decision 3(a)) on whether an array's bytes may be written, by the
+    /// root box's storage (set when that box was created) and the kind of write:
+    /// - `.managed_payload` (mmap'd or wrapped external bytes, a load mapping included): neither;
+    /// - `.tiny_const` (a slot of the shared constant ring): host writes only. A GPU write would be
+    ///   tracked against the whole ring buffer, which every slot shares;
+    /// - everything else: both.
+    /// Every write path asks with its access kind and refuses with `ImmutableBuffer`.
+    fn isWritable(self: *const ArrayBox, kind: WriteKind) bool {
+        return switch (self.rootBoxConst().storage) {
+            .managed_payload => false,
+            .tiny_const => kind == .host,
+            else => true,
+        };
     }
 
     fn snapshotWriteEpochs(self: *const ArrayBox) EpochVec {
@@ -3069,8 +3115,12 @@ fn encodeOpImpl(
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
-    for (inputs) |ib| ib.markUsed(ep);
+    for (inputs) |ib| {
+        st.noteBindLocked(ib, ep);
+        ib.markUsed(ep);
+    }
     for (eff_outputs) |ob| {
+        st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
         if (work_elems_override == null and root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
             st.cb_has_heavy_op = true;
@@ -3133,9 +3183,7 @@ fn validateCustomWriteInputs(
             return ext.Error.UnsupportedOperation;
         }
         const rb = ib.rootBox();
-        if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
-            return ext.Error.ImmutableBuffer;
-        }
+        if (!ib.isWritable(.gpu)) return ext.Error.ImmutableBuffer;
         if (strict_cow) {
             const leaf_cpu_refs = ib.cpuRefCount();
             var direct_ib_in_count: u32 = 0;
@@ -3342,6 +3390,7 @@ fn encodeCustomOp(
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
+        st.noteBindLocked(ib, ep);
         if (input_access.isWritten(idx)) {
             ib.markWritten(ep);
         } else {
@@ -3349,6 +3398,7 @@ fn encodeCustomOp(
         }
     }
     for (eff_outputs) |ob| {
+        st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
         if (root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
             st.cb_has_heavy_op = true;
@@ -4043,6 +4093,11 @@ pub const NativeGraph = struct {
                     const strict_cow_env = if (self.rt) |rt| rt.ctx.dev.env.strict_cow else false;
                     try validateCustomWriteInputs(&one_box, 0b0001, false, strict_cow_env);
                 }
+            }
+            // Replay writes into an input the captured graph wrote in place.
+            if (self.input_is_write.items[i] and !b.isWritable(.gpu)) {
+                recordError("ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant");
+                return ext.Error.ImmutableBuffer;
             }
             dst_slice[i] = try b.gpuTensor();
             box_slice[i] = b;
@@ -5043,7 +5098,7 @@ pub fn qs_mlx_commit_residency() void {
 /// Adjust the primary GPU stream's eager CB dispatch threshold (`flush_policy.decode_dispatches`)
 /// at runtime (e.g. lifting from `48` to `512` during `B >= 2` eager warmup/drain rounds so
 /// 600-dispatch batched rounds are not fragmented into ~15 tiny command buffers).
-/// Passing `0` restores the default (`48`).
+/// Passing `0` or `48` restores the default: stock MLX's commit rule.
 /// Returns the previous threshold (or `48` without persisting if called before runtime init).
 pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     const rt = g_rt orelse return root.FlushPolicy.defaults.decode_dispatches;
@@ -5051,8 +5106,7 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     const prev = st.flush_policy.decode_dispatches;
-    const next = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
-    st.flush_policy = next;
+    st.flush_policy = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
     return prev;
 }
 
@@ -5539,7 +5593,8 @@ pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
     return mlx_array_strides(arr);
 }
 
-fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
+/// Reads of an array's bytes go here; writes go through `mlx_array_data_raw`.
+pub fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
     ensureHostReadable(box) catch return null;
@@ -5549,6 +5604,10 @@ fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
+    if (!box.isWritable(.host)) {
+        recordError("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
+        return null;
+    }
     ensureHostWritable(box) catch return null;
     return box.hostPtrAfterEnsure();
 }
@@ -6234,6 +6293,511 @@ pub fn mlx_save_safetensors(
     return 0;
 }
 
+/// Records `<what>: <error name>` and returns the failure code.
+fn failWithError(comptime what: []const u8, err: anyerror) c_int {
+    var msg_buf: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, what ++ ": {s}", .{@errorName(err)}) catch what ++ " failed";
+    return failErr(msg);
+}
+
+// ── Map iterators (mlx-c map.h) ──────────────────────────────────────────────
+// An iterator walks the map's owned keys in insertion order (`keys_z`); key pointers stay valid
+// while the map lives. `next` returns 0 for an entry, 2 at the end and 1 on error, like mlx-c.
+// Stock iterates its unordered_map in hash order; callers may not rely on either order.
+
+const MapIterCursor = struct { next: usize = 0 };
+
+fn newMapCursor(map_ctx: ?*anyopaque, comptime what: []const u8) ?*MapIterCursor {
+    if (map_ctx == null) {
+        _ = failErr("expected a non-empty " ++ what);
+        return null;
+    }
+    const cur = std.heap.c_allocator.create(MapIterCursor) catch {
+        _ = failErr(what ++ "_iterator_new: out of memory");
+        return null;
+    };
+    cur.* = .{};
+    return cur;
+}
+
+/// The next key of `keys` that owns a live entry of `entries` (an orphan key left by a failed
+/// insert is skipped), advancing the cursor past it; null at the end.
+fn nextMapKey(comptime V: type, cur: *MapIterCursor, keys: []const [:0]u8, entries: *const std.StringHashMapUnmanaged(V)) ?std.StringHashMapUnmanaged(V).Entry {
+    while (cur.next < keys.len) {
+        const k = keys[cur.next];
+        cur.next += 1;
+        const entry = entries.getEntry(k) orelse continue;
+        if (@intFromPtr(entry.key_ptr.*.ptr) == @intFromPtr(k.ptr)) return entry;
+    }
+    return null;
+}
+
+pub fn mlx_map_string_to_array_iterator_new(map: mlx_map_string_to_array) callconv(.c) mlx_map_string_to_array_iterator {
+    const cur = newMapCursor(map.ctx, "mlx_map_string_to_array") orelse return .{};
+    return .{ .ctx = @ptrCast(cur), .map_ctx = map.ctx };
+}
+
+pub fn mlx_map_string_to_array_iterator_next(key: *?[*:0]const u8, value: *mlx_array, it: mlx_map_string_to_array_iterator) callconv(.c) c_int {
+    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse {
+        recordError("expected a non-empty mlx_map_string_to_array_iterator");
+        return 1;
+    }));
+    const m: *MapStrArrBox = @ptrCast(@alignCast(it.map_ctx orelse {
+        recordError("expected a non-empty mlx_map_string_to_array");
+        return 1;
+    }));
+    const entry = nextMapKey(mlx_array, cur, m.keys_z.items, &m.entries) orelse return 2;
+    key.* = m.keys_z.items[cur.next - 1].ptr;
+    _ = mlx_array_set(value, entry.value_ptr.*);
+    return 0;
+}
+
+pub fn mlx_map_string_to_array_iterator_free(it: mlx_map_string_to_array_iterator) callconv(.c) c_int {
+    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse return 0));
+    std.heap.c_allocator.destroy(cur);
+    return 0;
+}
+
+pub fn mlx_map_string_to_string_iterator_new(map: mlx_map_string_to_string) callconv(.c) mlx_map_string_to_string_iterator {
+    const cur = newMapCursor(map.ctx, "mlx_map_string_to_string") orelse return .{};
+    return .{ .ctx = @ptrCast(cur), .map_ctx = map.ctx };
+}
+
+pub fn mlx_map_string_to_string_iterator_next(key: *?[*:0]const u8, value: *?[*:0]const u8, it: mlx_map_string_to_string_iterator) callconv(.c) c_int {
+    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse {
+        recordError("expected a non-empty mlx_map_string_to_string_iterator");
+        return 1;
+    }));
+    const m: *MapStrStrBox = @ptrCast(@alignCast(it.map_ctx orelse {
+        recordError("expected a non-empty mlx_map_string_to_string");
+        return 1;
+    }));
+    const entry = nextMapKey([:0]u8, cur, m.keys_z.items, &m.entries) orelse return 2;
+    key.* = m.keys_z.items[cur.next - 1].ptr;
+    value.* = entry.value_ptr.*.ptr;
+    return 0;
+}
+
+pub fn mlx_map_string_to_string_iterator_free(it: mlx_map_string_to_string_iterator) callconv(.c) c_int {
+    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse return 0));
+    std.heap.c_allocator.destroy(cur);
+    return 0;
+}
+
+// ── Loading (mlx/io/load.cpp, mlx/io/safetensors.cpp) ────────────────────────
+// Loaded arrays are views of a read-only file mapping, not copies: their pages come from the page
+// cache when first touched, so a loaded file is never resident twice. Stock reads lazily too (a
+// Load primitive reads the bytes at eval); Quicksilver checks every header field at load time.
+// The mapping is private and read-only: a file truncated while arrays still view it faults on
+// access, as with any mapping, and the host bytes of a loaded array cannot be written.
+
+/// Maps an MLX-C caller-supplied input file read-only. An empty file is refused, as stock
+/// refuses it when its first 8-byte read comes up short.
+fn mapLoadInput(file: [*:0]const u8) !fsopen.MappedFile {
+    const path = std.mem.span(file);
+    if (path.len == 0) return error.InvalidPath;
+    return fsopen.mapReadOnly(std.heap.c_allocator, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = std.math.maxInt(usize),
+    });
+}
+
+/// One read-only mapping of a loaded file, shared by every array one load made from it.
+/// Ownership: the loader holds one reference while it builds the arrays and drops it when it
+/// returns; each array that views the mapping holds one more, dropped by its `.managed_payload`
+/// destructor after the array's device buffer is released (possibly on a GPU completion thread).
+/// The last drop unmaps the file. So the mapping lives until the last array viewing it is freed,
+/// whichever is freed first, the caller's handles or the maps that hold the arrays.
+pub const LoadMapping = struct {
+    file: fsopen.MappedFile,
+    refs: std.atomic.Value(usize) = .init(1),
+
+    /// Mappings not yet unmapped (read by tests through `loadMappingsLiveForTest`).
+    var live: std.atomic.Value(usize) = .init(0);
+
+    fn mapFile(file: [*:0]const u8) !*LoadMapping {
+        var mapped = try mapLoadInput(file);
+        errdefer mapped.close();
+        const self = try std.heap.c_allocator.create(LoadMapping);
+        self.* = .{ .file = mapped };
+        _ = live.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn retain(self: *LoadMapping) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *LoadMapping) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.file.close();
+        std.heap.c_allocator.destroy(self);
+        _ = live.fetchSub(1, .monotonic);
+    }
+
+    /// The `.managed_payload` destructor of an array viewing the mapping.
+    fn dropArrayRef(payload: ?*anyopaque) callconv(.c) void {
+        const self: *LoadMapping = @ptrCast(@alignCast(payload orelse return));
+        self.release();
+    }
+
+    /// Pure page-bounds check for `wrapsInPlace`. Fails closed (`false` -> copy path) when the
+    /// host page size is unknown (`0`), non-power-of-two, or overflows.
+    fn wrapsInPlaceWithPage(
+        start: usize,
+        file_len: usize,
+        offset: usize,
+        nbytes: usize,
+        item: usize,
+        page_u64: u64,
+    ) bool {
+        if (nbytes == 0 or item == 0 or offset % item != 0) return false;
+        if (page_u64 == 0) return false;
+        const page = std.math.cast(usize, page_u64) orelse return false;
+        const ptr_addr = std.math.add(usize, start, offset) catch return false;
+        const bounds = root.buffer.computePageBoundsWithPage(ptr_addr, nbytes, page) orelse return false;
+        const file_end = std.math.add(usize, start, file_len) catch return false;
+        const end = root.types.alignUpChecked(file_end, page) orelse return false;
+        const bounds_end = std.math.add(usize, bounds.base, bounds.len) catch return false;
+        return bounds.base >= start and bounds_end <= end;
+    }
+
+    /// Whether the device can wrap `nbytes` at file offset `offset` in place. Device buffer
+    /// offsets must be a multiple of the element size, and the wrap covers whole host pages,
+    /// which must lie inside the mapping's pages. Fails closed to the copy path when
+    /// `quickdevice.hostPageSize()` returns `0`.
+    fn wrapsInPlace(self: *const LoadMapping, offset: usize, nbytes: usize, item: usize) bool {
+        return wrapsInPlaceWithPage(
+            @intFromPtr(self.file.data.ptr),
+            self.file.data.len,
+            offset,
+            nbytes,
+            item,
+            root.backend.quickdevice.hostPageSize(),
+        );
+    }
+
+    /// The array whose `nbytes` bytes start at file offset `offset` (checked by the caller to lie
+    /// in the file). It views the mapping when `wrapsInPlace`; otherwise its bytes are copied.
+    /// Those copies are the named exceptions: a tensor whose file offset is not a multiple of its
+    /// element size, and a wrap that would reach outside the mapping. Zero-byte arrays have no
+    /// bytes to map.
+    fn array(self: *LoadMapping, offset: usize, nbytes: usize, dims: *const [ext.types.MAX_DIMS]c_int, ndim: usize, dtype: mlx_dtype) !mlx_array {
+        const bytes = self.file.data[offset..][0..nbytes];
+        if (self.wrapsInPlace(offset, nbytes, mlx_dtype_size(dtype))) {
+            self.retain();
+            const arr = mlx_array_new_data_managed_payload(@ptrCast(@constCast(bytes.ptr)), dims, @intCast(ndim), dtype, self, dropArrayRef);
+            if (arr.ctx == null) {
+                self.release();
+                return error.ArrayCreateFailed;
+            }
+            return arr;
+        }
+        const arr = mlx_array_new_data(@ptrCast(bytes.ptr), dims, @intCast(ndim), dtype);
+        if (arr.ctx == null) return error.ArrayCreateFailed;
+        return arr;
+    }
+};
+
+pub const LoadMappingProbe = struct { bytes: []const u8, refs: usize };
+
+/// Test-only: the file mapping `arr` views (its bytes and reference count), or null when the
+/// array's bytes are not a load mapping (a copy).
+pub fn loadMappingOfArrayForTest(arr: mlx_array) ?LoadMappingProbe {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const box = boxFromArr(arr) orelse return null;
+    const mp = switch (box.rootBoxConst().storage) {
+        .managed_payload => |*p| p,
+        else => return null,
+    };
+    const ext_b = switch (mp.gpu_hold.backing) {
+        .external => |e| e,
+        else => return null,
+    };
+    const d = ext_b.dtor orelse return null;
+    if (d != &LoadMapping.dropArrayRef) return null;
+    const lm: *LoadMapping = @ptrCast(@alignCast(ext_b.payload orelse return null));
+    return .{ .bytes = lm.file.data, .refs = lm.refs.load(.acquire) };
+}
+
+/// Test-only: the number of load mappings not yet unmapped.
+pub fn loadMappingsLiveForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    return LoadMapping.live.load(.acquire);
+}
+
+/// Test-only: exercises `LoadMapping.wrapsInPlaceWithPage` directly (e.g. `page_u64 == 0` fail-closed).
+pub fn loadMappingWrapsInPlaceWithPageForTest(
+    start: usize,
+    file_len: usize,
+    offset: usize,
+    nbytes: usize,
+    item: usize,
+    page_u64: u64,
+) bool {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    return LoadMapping.wrapsInPlaceWithPage(start, file_len, offset, nbytes, item, page_u64);
+}
+
+/// mlx-c `set_` semantics: the caller's map is overwritten in place, or an empty handle gets the
+/// new map. Takes ownership of `fresh`.
+fn setMapStrArr(dst: *mlx_map_string_to_array, fresh: mlx_map_string_to_array) void {
+    const old_ctx = dst.ctx orelse {
+        dst.* = fresh;
+        return;
+    };
+    const old: *MapStrArrBox = @ptrCast(@alignCast(old_ctx));
+    const new: *MapStrArrBox = @ptrCast(@alignCast(fresh.ctx.?));
+    std.mem.swap(MapStrArrBox, old, new);
+    _ = mlx_map_string_to_array_free(fresh);
+}
+
+fn setMapStrStr(dst: *mlx_map_string_to_string, fresh: mlx_map_string_to_string) void {
+    const old_ctx = dst.ctx orelse {
+        dst.* = fresh;
+        return;
+    };
+    const old: *MapStrStrBox = @ptrCast(@alignCast(old_ctx));
+    const new: *MapStrStrBox = @ptrCast(@alignCast(fresh.ctx.?));
+    std.mem.swap(MapStrStrBox, old, new);
+    _ = mlx_map_string_to_string_free(fresh);
+}
+
+/// Stock refuses a JSON header length of 0 or of 100000000 bytes and more.
+const MLX_SAFETENSORS_MAX_HEADER_BYTES: u64 = 100_000_000 - 1;
+
+/// Stock MLX's Safetensors dtypes (`dtype_from_safetensor_str`): F8_E4M3 and F8_E8M0 load as
+/// uint8; F8_E5M2 and F64 are refused. Stock also takes C64, which Quicksilver cannot store
+/// (no complex64), so the format owner refuses it as an unknown tag.
+fn mlxDTypeFromSafetensors(tag: qf.DTypeTag) ?mlx_dtype {
+    return switch (tag) {
+        .bool_ => .bool_,
+        .uint8, .f8_e4m3, .f8_e8m0 => .uint8,
+        .uint16 => .uint16,
+        .uint32 => .uint32,
+        .uint64 => .uint64,
+        .int8 => .int8,
+        .int16 => .int16,
+        .int32 => .int32,
+        .int64 => .int64,
+        .float16 => .float16,
+        .float32 => .float32,
+        .bfloat16 => .bfloat16,
+        .f8_e5m2, .float64 => null,
+    };
+}
+
+fn loadSafetensorsImpl(file: [*:0]const u8, arrays: mlx_map_string_to_array, meta: mlx_map_string_to_string) !void {
+    const alloc = std.heap.c_allocator;
+    const mapping = try LoadMapping.mapFile(file);
+    // The loader's reference; every array that views the mapping holds its own.
+    defer mapping.release();
+    const bytes = mapping.file.data;
+    // Framing, JSON, dtype tags, shapes, data_offsets and `__metadata__` are the format owner's.
+    var header = try qf.safetensors_meta.parseHeaderMax(alloc, bytes, MLX_SAFETENSORS_MAX_HEADER_BYTES);
+    defer header.deinit();
+    const base = std.math.cast(usize, header.data_base_offset) orelse return error.InvalidHeader;
+
+    var mit = header.metadata.iterator();
+    while (mit.next()) |kv| {
+        const k = try alloc.dupeSentinel(u8, kv.key_ptr.*, 0);
+        defer alloc.free(k);
+        const v = try alloc.dupeSentinel(u8, kv.value_ptr.*, 0);
+        defer alloc.free(v);
+        if (mlx_map_string_to_string_insert(meta, k.ptr, v.ptr) != 0) return error.OutOfMemory;
+    }
+
+    for (header.tensors) |t| {
+        const dt = mlxDTypeFromSafetensors(t.dtype) orelse return error.UnsupportedDType;
+        if (t.shape.len > ext.types.MAX_DIMS) return error.TooManyDims;
+        var dims: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (t.shape, 0..) |d, i| dims[i] = std.math.cast(c_int, d) orelse return error.InvalidShape;
+        // parseHeaderMax checked start <= end <= payload length, so the payload is in the file.
+        const start = std.math.cast(usize, t.data_start) orelse return error.InvalidShape;
+        const nbytes = std.math.cast(usize, t.byteLen()) orelse return error.InvalidShape;
+        const arr = try mapping.array(base + start, nbytes, &dims, t.shape.len, dt);
+        defer _ = mlx_array_free(arr);
+        const name = try alloc.dupeSentinel(u8, t.name, 0);
+        defer alloc.free(name);
+        if (mlx_map_string_to_array_insert(arrays, name.ptr, arr) != 0) return error.OutOfMemory;
+    }
+}
+
+pub fn mlx_load_safetensors(res_0: *mlx_map_string_to_array, res_1: *mlx_map_string_to_string, file: [*:0]const u8, _: mlx_stream) callconv(.c) c_int {
+    const arrays = mlx_map_string_to_array_new();
+    if (arrays.ctx == null) return failErr("mlx_load_safetensors: out of memory");
+    const meta = mlx_map_string_to_string_new();
+    if (meta.ctx == null) {
+        _ = mlx_map_string_to_array_free(arrays);
+        return failErr("mlx_load_safetensors: out of memory");
+    }
+    loadSafetensorsImpl(file, arrays, meta) catch |err| {
+        _ = mlx_map_string_to_array_free(arrays);
+        _ = mlx_map_string_to_string_free(meta);
+        return failWithError("mlx_load_safetensors", err);
+    };
+    setMapStrArr(res_0, arrays);
+    setMapStrStr(res_1, meta);
+    return 0;
+}
+
+const NpyHeader = struct {
+    dtype: mlx_dtype,
+    big_endian: bool,
+    fortran_order: bool,
+    ndim: usize = 0,
+    dims: [ext.types.MAX_DIMS]c_int = @splat(0),
+    count: usize = 1,
+    data_offset: usize,
+};
+
+/// Stock `dtype_from_array_protocol` on the last two characters of the descr: `V2` is bfloat16,
+/// otherwise a kind letter and a byte size. float64 and complex64 parse here and are refused by
+/// the loader, which cannot store them.
+fn npyDType(kind: u8, size_char: u8) ?mlx_dtype {
+    if (kind == 'V' and size_char == '2') return .bfloat16;
+    const size = size_char -% '0';
+    return switch (kind) {
+        'b' => if (size == 1) .bool_ else null,
+        'i' => switch (size) {
+            1 => .int8,
+            2 => .int16,
+            4 => .int32,
+            8 => .int64,
+            else => null,
+        },
+        'u' => switch (size) {
+            1 => .uint8,
+            2 => .uint16,
+            4 => .uint32,
+            8 => .uint64,
+            else => null,
+        },
+        'f' => switch (size) {
+            2 => .float16,
+            4 => .float32,
+            8 => .float64,
+            else => null,
+        },
+        'c' => if (size == 8) .complex64 else null,
+        else => null,
+    };
+}
+
+/// `std::stoi(text, &pos)`: optional C-locale white space, an optional sign and at least one
+/// decimal digit; a value outside `int` is refused. Returns the value and the end of the digits.
+fn stoiPrefix(text: []const u8) !struct { value: c_int, end: usize } {
+    var i: usize = 0;
+    while (i < text.len and std.mem.indexOfScalar(u8, " \t\n\x0b\x0c\r", text[i]) != null) i += 1;
+    var negative = false;
+    if (i < text.len and (text[i] == '+' or text[i] == '-')) {
+        negative = text[i] == '-';
+        i += 1;
+    }
+    const digits_start = i;
+    var magnitude: i64 = 0;
+    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {
+        magnitude = std.math.mul(i64, magnitude, 10) catch return error.NpyDimOutOfRange;
+        magnitude = std.math.add(i64, magnitude, text[i] - '0') catch return error.NpyDimOutOfRange;
+    }
+    if (i == digits_start) return error.InvalidNpyShape;
+    const value = if (negative) -magnitude else magnitude;
+    return .{ .value = std.math.cast(c_int, value) orelse return error.NpyDimOutOfRange, .end = i };
+}
+
+/// Stock MLX's `.npy` header reader (mlx/io/load.cpp `load`), check for check: magic, version 1
+/// or 2, a u16 or u32 header length in host byte order, the descr at header[11..14] ('>' first
+/// means big-endian), fortran_order from header[34], and the shape between the last '(' and the
+/// last ')', read as `stoi` values each followed by two skipped characters.
+fn parseNpyHeader(bytes: []const u8) !NpyHeader {
+    if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..6], "\x93NUMPY")) return error.InvalidNpyMagic;
+    const version = bytes[6];
+    if (version != 1 and version != 2) return error.UnsupportedNpyVersion;
+    const len_size: usize = if (version == 1) 2 else 4;
+    if (bytes.len < 8 + len_size) return error.TruncatedNpyHeader;
+    const host = builtin.cpu.arch.endian();
+    const header_len: usize = if (version == 1) std.mem.readInt(u16, bytes[8..10], host) else std.mem.readInt(u32, bytes[8..12], host);
+    const header_start = 8 + len_size;
+    if (bytes.len - header_start < header_len) return error.TruncatedNpyHeader;
+    const header = bytes[header_start..][0..header_len];
+    // header.at(34) throws on a shorter header.
+    if (header.len < 35) return error.InvalidNpyHeader;
+    const descr = header[11..14];
+    var out: NpyHeader = .{
+        .dtype = npyDType(descr[1], descr[2]) orelse return error.UnsupportedNpyDType,
+        .big_endian = descr[0] == '>',
+        .fortran_order = header[34] == 'T',
+        .data_offset = header_start + header_len,
+    };
+
+    const first = if (std.mem.lastIndexOfScalar(u8, header, '(')) |p| p + 1 else 0;
+    // substr(first, close - first): a missing ')' or one before the '(' leaves the rest of the header.
+    var shape_text: []const u8 = header[first..];
+    if (std.mem.lastIndexOfScalar(u8, header, ')')) |close| {
+        if (close >= first) shape_text = header[first..close];
+    }
+    const max_count = std.math.maxInt(usize) / mlx_dtype_size(out.dtype);
+    while (shape_text.len > 0) {
+        const dim = try stoiPrefix(shape_text);
+        if (dim.value < 0) return error.NegativeNpyDim;
+        const d: usize = @intCast(dim.value);
+        if (d != 0 and out.count > max_count / d) return error.NpyShapeTooLarge;
+        out.count *= d;
+        if (out.ndim == ext.types.MAX_DIMS) return error.TooManyDims;
+        out.dims[out.ndim] = dim.value;
+        out.ndim += 1;
+        if (dim.end + 2 <= shape_text.len) {
+            shape_text = shape_text[dim.end + 2 ..];
+        } else {
+            const rest = shape_text[dim.end..];
+            if (rest.len != 0 and !std.mem.eql(u8, rest, " ") and !std.mem.eql(u8, rest, ",")) return error.InvalidNpyShape;
+            shape_text = "";
+        }
+    }
+    return out;
+}
+
+fn loadNpyImpl(file: [*:0]const u8) !mlx_array {
+    const mapping = try LoadMapping.mapFile(file);
+    // The loader's reference; the array holds its own when it views the mapping.
+    defer mapping.release();
+    const bytes = mapping.file.data;
+    const hdr = try parseNpyHeader(bytes);
+    // float64 and complex64 parse in stock; Quicksilver cannot store them.
+    const dt = toQsDType(hdr.dtype) catch return error.UnsupportedDType;
+    const item = dt.byteSize();
+    const nbytes = hdr.count * item;
+    // Stock refuses missing data bytes only when the array is evaluated.
+    if (bytes.len - hdr.data_offset < nbytes) return error.TruncatedNpyData;
+
+    var dims = hdr.dims;
+    if (hdr.fortran_order) std.mem.reverse(c_int, dims[0..hdr.ndim]);
+
+    // Data in the other byte order is the one load that must copy: it is swapped into new bytes.
+    const arr = if (hdr.big_endian != (builtin.cpu.arch.endian() == .big) and item > 1) swap: {
+        const buf = try std.heap.c_allocator.dupe(u8, bytes[hdr.data_offset..][0..nbytes]);
+        defer std.heap.c_allocator.free(buf);
+        var off: usize = 0;
+        while (off < buf.len) : (off += item) std.mem.reverse(u8, buf[off..][0..item]);
+        const copy = mlx_array_new_data(@ptrCast(buf.ptr), &dims, @intCast(hdr.ndim), hdr.dtype);
+        if (copy.ctx == null) return error.ArrayCreateFailed;
+        break :swap copy;
+    } else try mapping.array(hdr.data_offset, nbytes, &dims, hdr.ndim, hdr.dtype);
+    if (!hdr.fortran_order) return arr;
+    defer _ = mlx_array_free(arr);
+    var out = mlx_array_new();
+    if (mlx_transpose(&out, arr, .{}) != 0) {
+        _ = mlx_array_free(out);
+        return error.TransposeFailed;
+    }
+    return out;
+}
+
+pub fn mlx_load(res: *mlx_array, file: [*:0]const u8, _: mlx_stream) callconv(.c) c_int {
+    const arr = loadNpyImpl(file) catch |err| return failWithError("mlx_load", err);
+    return replaceArray(res, arr);
+}
+
 // ── Internal Metal Param Structs (exact 8-byte alignment matching `qs_elem_ops.metal`) ─
 
 const QsUnaryParams = extern struct {
@@ -6385,6 +6949,23 @@ const QsTakeAxisParams = extern struct {
     idx_len: u32,
     inner: u32,
     idx_is_u32: u32,
+};
+
+/// `QsGatherParams` in `qs_elem_index_sort_quant.qk.hpp`.
+const QsGatherParams = extern struct {
+    src_strides: [ext.types.MAX_DIMS]i64 = @splat(0),
+    idx_strides: [ext.types.MAX_DIMS * ext.types.MAX_DIMS]i64 = @splat(0),
+    ax_stride: [ext.types.MAX_DIMS]i64 = @splat(0),
+    b_dims: [ext.types.MAX_DIMS]i32 = @splat(1),
+    slice_sizes: [ext.types.MAX_DIMS]i32 = @splat(1),
+    ax_size: [ext.types.MAX_DIMS]i32 = @splat(0),
+    idx_kind: [ext.types.MAX_DIMS]u32 = @splat(0),
+    n_idx: i32,
+    b_nd: i32,
+    nd: i32,
+    slice_total: u32,
+    batch_total: u32,
+    _pad0: u32 = 0,
 };
 
 const QsAlongAxisParams = extern struct {
@@ -6733,6 +7314,29 @@ pub fn mlx_swapaxes(res: *mlx_array, a: mlx_array, axis1: c_int, axis2: c_int, s
     const tmp = axes[a1];
     axes[a1] = axes[a2];
     axes[a2] = tmp;
+    return mlx_transpose_axes(res, a, &axes, nd, s);
+}
+
+/// mlx/ops.cpp `moveaxis`: both axes in [-ndim, ndim) (a 0-d array always refuses); equal axes
+/// return the input itself, otherwise the transpose view with `source` moved to `destination`.
+pub fn mlx_moveaxis(res: *mlx_array, a: mlx_array, source: c_int, destination: c_int, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return failErr("[moveaxis] expected a non-empty mlx_array");
+    if (src.storage == .empty) return failErr("[moveaxis] expected a non-empty mlx_array");
+    const nd = src.meta().ndim;
+    const from = normAxis(source, nd) orelse return failErr("[moveaxis] Invalid source axis");
+    const to = normAxis(destination, nd) orelse return failErr("[moveaxis] Invalid destination axis");
+    if (from == to) return mlx_array_set(res, a);
+    var axes: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var next: usize = 0;
+    for (0..nd) |i| {
+        if (i == to) {
+            axes[i] = @intCast(from);
+            continue;
+        }
+        if (next == from) next += 1;
+        axes[i] = @intCast(next);
+        next += 1;
+    }
     return mlx_transpose_axes(res, a, &axes, nd, s);
 }
 
@@ -7104,8 +7708,12 @@ pub fn mlx_slice_update(
     stop_num: usize,
     strides: ?[*]const c_int,
     strides_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    // `a = slice_update(a, ...)`: assigning `res` ends the value `src_arr` holds, so its buffer can
+    // take the update in place, as MLX donates it (SliceUpdate::eval).
+    if (res.ctx != null and res.ctx == src_arr.ctx and
+        sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
     const src = boxFromArr(src_arr) orelse return -1;
     const upd_raw = boxFromArr(update_arr) orelse return -1;
     if (src.storage == .empty or upd_raw.storage == .empty) return -1;
@@ -7280,6 +7888,7 @@ pub fn mlx_slice_update_inplace(
     _: mlx_stream,
 ) callconv(.c) c_int {
     const dst_box = boxFromArr(dst) orelse return -1;
+    if (!dst_box.isWritable(.gpu)) return failErr("ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant");
     const upd_raw = boxFromArr(update) orelse return -1;
     if (dst_box.storage == .empty or upd_raw.storage == .empty) return -1;
     const nd: usize = dst_box.meta().ndim;
@@ -7747,10 +8356,43 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     return 0;
 }
 
-/// Safe copy-on-write / buffer-donating slice update: when `src_arr` has sole ownership
-/// (`refCount == 1`), owns a mutable `.pooled_buf` with zero foreign holds, does not alias
-/// `update_arr`, and is row-contiguous, updates `[start..stop]` in place and retains `src_arr`
-/// into `res`. Otherwise falls back to copy-out `mlx_slice_update`.
+/// Writes the update into `src_arr`'s own buffer and returns true when nothing else can see the
+/// old value: `src_arr` is the only owner (`refCount == 1`, so no view and no second handle) of a
+/// row-contiguous `.pooled_buf` with no foreign holds, and `update_arr` does not alias it.
+/// Otherwise writes nothing and returns false.
+fn sliceUpdateDonated(
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+    s: mlx_stream,
+) bool {
+    const src = boxFromArr(src_arr) orelse return false;
+    const upd = boxFromArr(update_arr) orelse return false;
+    if (src.storage != .pooled_buf or src.refCount() != 1 or !src.meta().isRowContiguous()) return false;
+    const st = src.outputTensor();
+    if (upd.rootBox() == src) return false;
+    if (!upd.isLazy() and st.mtlBuf() != null and upd.outputTensor().mtlBuf() == st.mtlBuf()) return false;
+    if (st.owner) |own| if (own.foreignCount() > 0) return false;
+    return mlx_slice_update_inplace(
+        src_arr,
+        update_arr,
+        start orelse return false,
+        start_num,
+        stop orelse return false,
+        stop_num,
+        strides orelse return false,
+        strides_num,
+        s,
+    ) == 0;
+}
+
+/// Slice update that may consume `src_arr`: donates its buffer when `sliceUpdateDonated` allows it
+/// and retains `src_arr` into `res`; otherwise copies out like `mlx_slice_update`.
 pub fn qsSliceUpdateDonate(
     res: *mlx_array,
     src_arr: mlx_array,
@@ -7763,33 +8405,9 @@ pub fn qsSliceUpdateDonate(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    if (boxFromArr(src_arr)) |src| {
-        if (src.storage == .pooled_buf and src.refCount() == 1 and src.meta().isRowContiguous()) {
-            const st = src.outputTensor();
-            const upd_opt = boxFromArr(update_arr);
-            const aliases_update = if (upd_opt) |u|
-                (u.rootBox() == src or (!u.isLazy() and st.mtlBuf() != null and u.outputTensor().mtlBuf() == st.mtlBuf()))
-            else
-                false;
-            const foreign_busy = if (st.owner) |own| own.foreignCount() > 0 else false;
-            if (!aliases_update and !foreign_busy and start != null and stop != null and strides != null) {
-                const rc = mlx_slice_update_inplace(
-                    src_arr,
-                    update_arr,
-                    start.?,
-                    start_num,
-                    stop.?,
-                    stop_num,
-                    strides.?,
-                    strides_num,
-                    s,
-                );
-                if (rc == 0) {
-                    assignRetained(res, src);
-                    return 0;
-                }
-            }
-        }
+    if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) {
+        assignRetained(res, boxFromArr(src_arr).?);
+        return 0;
     }
     return mlx_slice_update(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
 }
@@ -7877,6 +8495,44 @@ pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c
             dims[n - 1] *= v;
         } else {
             dims[n] = v;
+            n += 1;
+        }
+    }
+    return mlx_reshape(res, a, &dims, n, s);
+}
+
+/// Stock's unflatten (ops.cpp, `Unflatten::output_shape`): one axis split into `shape`, where one entry may be -1.
+pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return failErr("[unflatten] the array handle is empty");
+    if (shape_num == 0) return failErr("[unflatten] Shape to unflatten to cannot be empty.");
+    const new = (shape orelse return failErr("[unflatten] the shape pointer is null"))[0..shape_num];
+    const nd: usize = src.meta().ndim;
+    const ax = normAxis(axis, nd) orelse return failErr("[unflatten] Invalid axes for the array's dimensions.");
+    const len: i64 = src.meta().shape[ax];
+    var known: i64 = 1;
+    var infer: ?usize = null;
+    for (new, 0..) |d, i| {
+        if (d == -1) {
+            if (infer != null) return failErr("[Unflatten] Can only infer one dimension.");
+            infer = i;
+        } else {
+            known = std.math.mul(i64, known, d) catch return failErr("[Unflatten] the shape is too large");
+        }
+    }
+    if (infer != null and known <= 0) return failErr("[Unflatten] Cannot infer a dimension when the known size is zero.");
+    const inferred: i64 = if (infer != null) @divTrunc(len, known) else 1;
+    if (known * inferred != len) return failErr("[Unflatten] Cannot unflatten the axis into the shape.");
+    if (shape_num == 1) return mlx_array_set(res, a);
+    if (nd - 1 + shape_num > ext.types.MAX_DIMS) return failErr("[unflatten] the result has too many dimensions");
+    var dims: [ext.types.MAX_DIMS]c_int = undefined;
+    var n: usize = 0;
+    for (src.meta().shape[0..nd], 0..) |v, d| {
+        if (d != ax) {
+            dims[n] = v;
+            n += 1;
+        } else for (new) |e| {
+            dims[n] = if (e == -1) @intCast(inferred) else e;
             n += 1;
         }
     }
@@ -9697,11 +10353,27 @@ pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, 
         }
     }
     if (reduce_last_dim) {
-        var out = mlx_array_new();
-        defer _ = mlx_array_free(out);
-        if (runReduceAxis(&out, a, @intCast(nd - 1), true, 4) != 0) return -1;
-        if (!keepdims) return mlx_squeeze_axes(res, out, axes, axes_num, s);
-        return mlx_array_set(res, out);
+        const src_cast = castBox(src, out_dt) catch return -1;
+        defer src_cast.release();
+        const src_c = ensureContiguousBox(src_cast) catch return -1;
+        defer src_c.release();
+        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        for (0..nd) |d| out_dims[d] = if (d == nd - 1) 1 else src_c.meta().shape[d];
+        const RunnerLse = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
+                return ext.ops.logsumexpLastDim(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor());
+            }
+        };
+        const out_box = encodeOpAlloc1(
+            &.{src_c},
+            .{ .dims = out_dims[0..nd], .dt = out_dt },
+            RunnerLse.run,
+            .{src_c.gpuTensor() catch return -1},
+        ) catch return -1;
+        defer out_box.release();
+        if (!keepdims) return mlx_squeeze_axes(res, arrFromBox(out_box), axes, axes_num, s);
+        assignRetained(res, out_box);
+        return 0;
     }
 
     var maxval = mlx_array_new();
@@ -10343,13 +11015,13 @@ pub fn mlx_embed_take_tile(
 }
 
 /// Stock's gather (ops.cpp): the index arrays broadcast to a shape B, and
-/// out[b, t] = a[start + t] with start[axes[k]] = indices[k][b] (negative counts from the end) and
-/// 0 elsewhere, for t over slice_sizes; out's shape is B followed by slice_sizes. Pure data
-/// movement, so the bits are a's. Out-of-range indices (outside [-axis_size, axis_size) for signed
-/// types or >= axis_size for unsigned types) are undefined as in stock MLX; Quicksilver wraps them
-/// into [0, axis_size). One index array on axis 0 with whole rows is take_axis; every other case
-/// takes the linear indices sum_k norm(indices[k]) * stride(axes[k]) + offset(t) from the
-/// flattened input.
+/// out[b, t] = a[start + t] with start[axes[k]] = indices[k][b] (negative signed indices count
+/// from the end; out-of-range indices are undefined in stock and clamp to element 0 along that
+/// axis here, matching `take_axis`) and 0 elsewhere, for t over slice_sizes; out's shape is B
+/// followed by slice_sizes. Pure data movement, so the bits are a's. Contiguous whole-row axis-0
+/// gathers with contiguous int32/uint32 indices use `take_axis`; every other case dispatches one
+/// `qs_gather_u{8,16,32,64}` kernel reading all 8 integer index dtypes and arbitrary strides
+/// directly.
 pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes: ?[*]const c_int, axes_num: usize, slice_sizes: ?[*]const c_int, slice_sizes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return failErr("[gather] the array handle is empty");
@@ -10420,9 +11092,17 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         return failErr("[gather] If the input is empty, either the indices must be empty or the total slice size must be 0.");
     if (b_size == 0 or slice_total == 0) return mlx_zeros(res, &out_dims, out_nd, fromQsDType(src.meta().dtype), s);
 
-    // One index array on axis 0 taking whole rows: take_axis, then the slice's axis of size 1.
+    // Contiguous one-index axis-0 whole-row gather with contiguous int32/uint32 indices: take_axis
+    // (1 dispatch, 1D coalesced grid), then the slice's axis of size 1. Non-contiguous or narrow/64-bit
+    // index gathers go straight to qs_gather_* so they stay 1 dispatch with zero copy/cast.
     if (nd == 0) return mlx_copy(res, a, s); // no index arrays and an empty slice shape
-    var whole_rows = n_idx == 1 and ap[0] == 0 and sp[0] == 1;
+    var whole_rows = n_idx == 1 and ap[0] == 0 and sp[0] == 1 and src.meta().isRowContiguous();
+    if (whole_rows) {
+        const ib0 = boxFromArr(idx[0]).?;
+        if (!ib0.meta().isRowContiguous() or (ib0.meta().dtype != .int32 and ib0.meta().dtype != .uint32)) {
+            whole_rows = false;
+        }
+    }
     if (whole_rows) {
         for (1..nd) |d| {
             if (sp[d] != src.meta().shape[d]) whole_rows = false;
@@ -10435,66 +11115,78 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         return mlx_reshape(res, taken, &out_dims, out_nd, s);
     }
 
-    if (a_size > std.math.maxInt(i32)) return failErr("[gather] inputs of 2^31 or more elements are not supported");
-    var strides: [ext.types.MAX_DIMS]i64 = undefined;
-    var st: i64 = 1;
-    var d_r = nd;
-    while (d_r > 0) : (d_r -= 1) {
-        strides[d_r - 1] = st;
-        st *= src.meta().shape[d_r - 1];
+    const dt = src.meta().dtype;
+    const fn_name: [:0]const u8 = switch (dt.byteSize()) {
+        1 => "qs_gather_u8",
+        2 => "qs_gather_u16",
+        4 => "qs_gather_u32",
+        8 => "qs_gather_u64",
+        else => return failErr("[gather] unsupported element width"),
+    };
+    const slice_n = std.math.cast(u32, slice_total) orelse return failErr("[gather] the slice is too large");
+    const batch_n = std.math.cast(u32, b_size) orelse return failErr("[gather] the index arrays are too large");
+    var p: QsGatherParams = .{
+        .n_idx = @intCast(n_idx),
+        .b_nd = @intCast(b_nd),
+        .nd = @intCast(nd),
+        .slice_total = slice_n,
+        .batch_total = batch_n,
+    };
+    for (0..b_nd) |d| p.b_dims[d] = b_dims[d];
+    for (0..nd) |d| {
+        p.slice_sizes[d] = sp[d];
+        p.src_strides[d] = src.meta().strides[d];
     }
-    // base[b] = sum_k norm(indices[k][b]) * stride(axes[k]), reshaped to B followed by nd ones.
-    var base = mlx_array_new_int(0);
-    defer _ = mlx_array_free(base);
+    // The boxes the kernel reads: the source array, then each index array directly (zero cast/copy).
+    var boxes: [1 + ext.types.MAX_DIMS]*ArrayBox = undefined;
+    var in_tensors: [1 + ext.types.MAX_DIMS]ext.Tensor = undefined;
+    boxes[0] = src;
+    in_tensors[0] = src.gpuTensor() catch return -1;
     for (0..n_idx) |k| {
-        const ax: usize = @intCast(ap[k]);
-        var as_i32 = mlx_array_new();
-        defer _ = mlx_array_free(as_i32);
-        if (mlx_astype(&as_i32, idx[k], .int32, s) != 0) return -1;
-        const n_ax = mlx_array_new_int(@intCast(src.meta().shape[ax]));
-        defer _ = mlx_array_free(n_ax);
-        var normed = mlx_array_new();
-        defer _ = mlx_array_free(normed);
-        if (mlx_remainder(&normed, as_i32, n_ax, s) != 0) return -1;
-        const stride_a = mlx_array_new_int(@intCast(strides[ax]));
-        defer _ = mlx_array_free(stride_a);
-        var scaled = mlx_array_new();
-        defer _ = mlx_array_free(scaled);
-        if (mlx_multiply(&scaled, normed, stride_a, s) != 0) return -1;
-        var sum = mlx_array_new();
-        defer _ = mlx_array_free(sum);
-        if (mlx_add(&sum, base, scaled, s) != 0) return -1;
-        if (mlx_array_set(&base, sum) != 0) return -1;
-    }
-    var base_dims: [ext.types.MAX_DIMS]c_int = @splat(1);
-    for (0..b_nd) |d| base_dims[d] = b_dims[d];
-    var base_r = mlx_array_new();
-    defer _ = mlx_array_free(base_r);
-    if (mlx_broadcast_to(&base_r, base, &base_dims, b_nd, s) != 0) return -1;
-    var base_x = mlx_array_new();
-    defer _ = mlx_array_free(base_x);
-    if (mlx_reshape(&base_x, base_r, &base_dims, out_nd, s) != 0) return -1;
-    // offset[t] = sum_d t_d * stride_d over the slice grid, built on the host.
-    const offs = std.heap.c_allocator.alloc(i32, slice_total) catch return -1;
-    defer std.heap.c_allocator.free(offs);
-    for (offs, 0..) |*o, flat| {
-        var rem = flat;
-        var off: i64 = 0;
-        var d = nd;
-        while (d > 0) : (d -= 1) {
-            const size: usize = @intCast(sp[d - 1]);
-            off += @as(i64, @intCast(rem % size)) * strides[d - 1];
-            rem /= size;
+        const ib = boxFromArr(idx[k]).?;
+        const kind: u32 = switch (ib.meta().dtype) {
+            .int32 => 0,
+            .uint32 => 1,
+            .int64 => 2,
+            .uint64 => 3,
+            .int8 => 4,
+            .uint8 => 5,
+            .int16 => 6,
+            .uint16 => 7,
+            else => return failErr("[gather] Got indices with invalid dtype. Indices must be integral."),
+        };
+        boxes[1 + k] = ib;
+        in_tensors[1 + k] = ib.gpuTensor() catch return -1;
+        const it = ib.meta();
+        // Broadcast to the batch shape: a missing or size-1 dimension has stride 0.
+        for (0..it.ndim) |j| {
+            if (it.shape[j] != 1) p.idx_strides[k * ext.types.MAX_DIMS + b_nd - it.ndim + j] = it.strides[j];
         }
-        o.* = @intCast(off);
+        const ax: usize = @intCast(ap[k]);
+        p.ax_size[k] = src.meta().shape[ax];
+        p.ax_stride[k] = src.meta().strides[ax];
+        p.idx_kind[k] = kind;
     }
-    const off_a = mlx_array_new_data(@ptrCast(offs.ptr), sp, @intCast(nd), .int32);
-    if (off_a.ctx == null) return -1;
-    defer _ = mlx_array_free(off_a);
-    var linear = mlx_array_new();
-    defer _ = mlx_array_free(linear);
-    if (mlx_add(&linear, base_x, off_a, s) != 0) return -1;
-    return mlx_take(res, a, linear, s);
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, tensors: []const ext.Tensor, params: QsGatherParams, n_slice: u32, n_batch: u32, nm: [:0]const u8) ext.Error!void {
+            enc.setPipeline(try getElemPso(ctx.dev, &ctx.pipelines, nm));
+            try enc.setTensorReadOnly(tensors[0], 0);
+            try enc.setTensor(outs[0].outputTensor(), 1);
+            try enc.setValue(QsGatherParams, &params, 2);
+            // The kernel declares every index slot, so unused ones repeat the last bound input.
+            for (0..ext.types.MAX_DIMS) |k| try enc.setTensorReadOnly(tensors[@min(1 + k, tensors.len - 1)], @intCast(3 + k));
+            const tg_x = @min(n_slice, 256);
+            try enc.dispatchThreads(.{ n_slice, n_batch, 1 }, .{ tg_x, @min(n_batch, 256 / tg_x), 1 });
+        }
+    };
+    const in = boxes[0 .. 1 + n_idx];
+    const in_t = in_tensors[0 .. 1 + n_idx];
+    const out = encodeOpAlloc1(in, .{ .dims = out_dims[0..out_nd], .dt = dt }, Runner.run, .{ in_t, p, slice_n, batch_n, fn_name }) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    assignResult(res, out);
+    return 0;
 }
 
 pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -11022,6 +11714,7 @@ const QuantDims = struct {
     n_dim: i32,
     /// w.shape[0] for gather_qmm, 1 otherwise.
     e_len: u32,
+    e_dim: i32,
     /// Product of x.shape[:-1] for quantized_matmul and gather_qmm, 0 otherwise.
     x_rows: u32,
     x_rows_dim: i32,
@@ -11039,6 +11732,7 @@ const QuantDims = struct {
     fn expertRows(qd: QuantDims, experts: u32) QuantDims {
         var d = qd;
         d.e_len = experts;
+        d.e_dim = @intCast(experts);
         d.w_rows = experts * qd.n_len;
         return d;
     }
@@ -11112,6 +11806,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
         .n_len = @intCast(rows),
         .n_dim = rows,
         .e_len = 1,
+        .e_dim = 1,
         .x_rows = 0,
         .x_rows_dim = 0,
         .compute_dtype = .float32,
@@ -11145,6 +11840,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
     qd.n_len = @intCast(qd.n_dim);
     if (a.op == .gather_qmm) {
         if (wt.shape[0] == 0) return quantRefuse(a.op, "w.shape[0] must be positive");
+        qd.e_dim = wt.shape[0];
         qd.e_len = @intCast(wt.shape[0]);
     }
     const xb = optionalBox(a.x) orelse return quantRefuse(a.op, "x is missing");
@@ -12598,7 +13294,8 @@ pub fn mlx_gather_qmm(
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
     }
-    _ = sorted_indices;
+    const has_lhs_idx = optionalBox(lhs_indices) != null;
+    const has_rhs_idx = optionalBox(rhs_indices) != null;
     const qd = quantAdmit(.{
         .op = .gather_qmm,
         .x = x,
@@ -12609,7 +13306,7 @@ pub fn mlx_gather_qmm(
         .bits = bits,
         .mode = mode,
         .transpose = transpose_w,
-        .has_indices = optionalBox(lhs_indices) != null or optionalBox(rhs_indices) != null,
+        .has_indices = has_lhs_idx or has_rhs_idx,
     }) orelse return -1;
 
     const xb_c = ensureContiguousBox(boxFromArr(x).?) catch return -1;
@@ -12646,6 +13343,120 @@ pub fn mlx_gather_qmm(
     defer bb_c.release();
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
+
+    // Route-class slice 3 (#579): single route owner selects stock MLX 0.33.0's grouped
+    // `affine_gather_qmm_rhs_nax` (NAX) or `affine_gather_qmm_rhs` (non-NAX) for sorted bf16
+    // affine gather_qmm when stock's condition holds. Like stock MLX, `sorted_indices=true`
+    // trusts the flag (`gather_mm_offsets` binary-searches `rhs_indices`), so unsorted, negative,
+    // or out-of-range indices follow stock behavior rather than the legacy wrap/clamp fallback.
+    if (gi.count > 0 and qd.n_len > 0) blk_route: {
+        const b_i32 = std.math.cast(i32, gi.count) orelse break :blk_route;
+        const fdt = stock_route.FloatDType.fromDType(qd.out_dtype) orelse break :blk_route;
+        {
+            const rt = getRuntime() catch return -1;
+            const route = stock_route.routeGatherQmm(.{
+                .mode = .affine,
+                .dtype = fdt,
+                .bits = @intCast(qd.bits),
+                .group_size = @intCast(qd.group_size),
+                .transpose = transpose_w,
+                .m = xb.meta().shape[xb.meta().ndim - 2],
+                .b = b_i32,
+                .e = qd.e_dim,
+                .n = qd.n_dim,
+                .k = qd.k_dim,
+                .sorted_indices = sorted_indices,
+                .has_lhs_indices = has_lhs_idx,
+                .has_rhs_indices = has_rhs_idx,
+                .supports_nax = rt.ctx.dev.info.supportsNax(),
+            });
+            switch (route) {
+                .rhs => |plan| {
+                    // quantized.cpp:2139-2150: broadcast x with rhs_indices when batch counts differ.
+                    // Deliberate divergence from stock quantized.cpp:2766 (which passes pre-broadcast
+                    // M = x.size()/K and leaves remaining rows unwritten): we compute all B rows and
+                    // select bm from B/E — do not change this branch to reproduce stock's partial write.
+                    const x_rc = if (qd.x_rows == gi.count) blk_x: {
+                        xb.retain();
+                        break :blk_x xb;
+                    } else blk_x: {
+                        var bcast_x: [ext.types.MAX_DIMS]c_int = @splat(0);
+                        for (0..gi.ndim) |i| bcast_x[i] = @intCast(gi.shape[i]);
+                        bcast_x[gi.ndim] = xb.meta().shape[xb.meta().ndim - 2];
+                        bcast_x[gi.ndim + 1] = qd.k_dim;
+                        var xv = mlx_array_new();
+                        defer _ = mlx_array_free(xv);
+                        if (mlx_broadcast_to(&xv, arrFromBox(xb), &bcast_x, gi.ndim + 2, s) != 0) return -1;
+                        const xvb = boxFromArr(xv) orelse return -1;
+                        break :blk_x ensureContiguousBox(xvb) catch return -1;
+                    };
+                    defer x_rc.release();
+
+                    const rhs_u32 = castBox(gi.rhs, .uint32) catch return -1;
+                    defer rhs_u32.release();
+
+                    const m_rows: i32 = b_i32;
+                    const e_dim: i32 = qd.e_dim;
+                    const offset_dims = [_]i32{e_dim};
+                    const Runner = struct {
+                        fn run(
+                            ctx: *root.Context,
+                            enc: *ext.Encoder,
+                            outs: []const *ArrayBox,
+                            pl: stock_route.RhsPlan,
+                            xt: ext.Tensor,
+                            wt_: ext.Tensor,
+                            st: ext.Tensor,
+                            bt: ext.Tensor,
+                            idx: ext.Tensor,
+                            m_r: i32,
+                            n_d: i32,
+                            k_d: i32,
+                            e_d: i32,
+                        ) ext.Error!void {
+                            try stock_route.encodeGatherQmmRhs(
+                                ctx,
+                                enc,
+                                pl,
+                                xt,
+                                wt_,
+                                st,
+                                bt,
+                                idx,
+                                outs[0].outputTensor(),
+                                outs[1].outputTensor(),
+                                m_r,
+                                n_d,
+                                k_d,
+                                e_d,
+                            );
+                        }
+                    };
+                    const x_t = x_rc.gpuTensor() catch return -1;
+                    const w_t = wb.gpuTensor() catch return -1;
+                    const s_t = sb.gpuTensor() catch return -1;
+                    const b_t = bb.gpuTensor() catch return -1;
+                    const idx_t = rhs_u32.gpuTensor() catch return -1;
+                    const outs = encodeOpAllocN(
+                        2,
+                        &.{ x_rc, wb, sb, bb, rhs_u32 },
+                        .{
+                            .{ .dims = &offset_dims, .dt = .int32 },
+                            .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype },
+                        },
+                        Runner.run,
+                        .{ plan, x_t, w_t, s_t, b_t, idx_t, m_rows, qd.n_dim, qd.k_dim, e_dim },
+                    ) catch return -1;
+                    outs[0].release();
+                    defer outs[1].release();
+                    assignRetained(res, outs[1]);
+                    return 0;
+                },
+                .legacy_fallback => {},
+            }
+        }
+    }
+
     const out = QuantKernel.gatherQmm(qd, gi, xb, wb, sb, bb, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype }) catch return -1;
     defer out.release();
     assignRetained(res, out);
@@ -15291,14 +16102,14 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, null, event, false, hc);
+        self.initInPlace(queue, null, event, false, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 
     pub fn initInPlaceWithHoldContext(self: *EpochStream, queue: ext.Stream, event: ext.Event, hold_ctx: ?*ext.HoldContext) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         if (hold_ctx) |hc| {
-            self.initInPlace(queue, null, event, false, hc);
+            self.initInPlace(queue, null, event, false, hc, .defaults);
         } else {
             const hc = try ext.HoldContext.createForQueue(
                 queue.raw,
@@ -15307,7 +16118,7 @@ pub const slice_a_test = struct {
                 queue.vt.residencyCommit,
                 &test_ledger,
             );
-            self.initInPlace(queue, null, event, false, hc);
+            self.initInPlace(queue, null, event, false, hc, .defaults);
             self.owns_test_hold_ctx = true;
         }
     }
@@ -15326,7 +16137,7 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, residency_stream, event, false, hc);
+        self.initInPlace(queue, residency_stream, event, false, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 

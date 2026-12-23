@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure restore-point policy for per-sequence KV and recurrent (SSM/GDN) state (#1023).
+//! Pure restore-point policy for per-sequence KV and recurrent (SSM/GDN) state (#1023, #409).
 //!
-//! Deliberately carries zero `quickbatch` types in its public API so it moves directly
-//! into `packages/qskv` without a signature rewrite.
+//! Single owner deciding the restored position for all per-sequence state kinds
+//! on both prefix-cache attach/restore and sequence rewind/rollback.
 
-/// Per-sequence state kinds declared once by the model (no default; 0 is invalid).
-/// Non-exhaustive `enum(u32)` so C ABI callers passing 0 or unknown values are validated
+/// Per-sequence state kinds declared once by the model (no default; `.unset` / 0 is invalid).
+/// Non-exhaustive `enum(u32)` so FFI callers passing 0 or unknown values are validated
 /// cleanly at runtime without undefined behavior.
 pub const StateKinds = enum(u32) {
     /// Invalid sentinel (always rejected by `isValid()` / `InvalidConfig`; never a default).
@@ -49,7 +49,7 @@ pub const RestorePoint = struct {
 };
 
 /// Single owner deciding the restored position for all per-sequence state kinds
-/// on both radix prefix-cache restore and slot rollback.
+/// on both prefix-cache restore and sequence rewind/rollback.
 ///
 /// - Attention-only (`!kinds.hasRecurrent()`): restores `token_pos = kv_limit`, `recurrent_handle = 0`.
 /// - Hybrid (`kinds.hasRecurrent()`): selects the deepest valid checkpoint (`state_handle != 0`)

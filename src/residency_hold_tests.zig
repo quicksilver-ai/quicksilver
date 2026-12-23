@@ -293,7 +293,7 @@ const FakeBackend = struct {
             _ = std.c.pthread_mutex_unlock(&w_mu);
         }
     }
-    fn cmdWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdWait(raw: *anyopaque, _: u64) Error!hal.Timing {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
         if (g_worker_active.load(.acquire)) {
             _ = std.c.pthread_mutex_lock(&w_mu);
@@ -312,9 +312,9 @@ const FakeBackend = struct {
         }
         return .{ .start_s = 1.0, .end_s = 1.00125 };
     }
-    fn cmdCommitAndWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdCommitAndWait(raw: *anyopaque, spin_ns: u64) Error!hal.Timing {
         try cmdCommitAsync(raw);
-        return cmdWait(raw);
+        return cmdWait(raw, spin_ns);
     }
     fn cmdRelease(raw: *anyopaque) void {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
@@ -2103,7 +2103,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
             _ = std.c.pthread_cond_signal(&cv);
             _ = std.c.pthread_mutex_unlock(&mu);
         }
-        fn cmdWait(_: *anyopaque) Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) Error!hal.Timing {
             return .{};
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -5287,6 +5287,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer ledger.deinit();
@@ -5372,6 +5373,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer ledger.deinit();
@@ -5529,6 +5531,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
             .num_pages = 8,
             .page_size = 4,
             .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
@@ -5576,6 +5579,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
             .num_pages = 8,
             .page_size = 4,
             .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
@@ -5648,6 +5652,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
             .num_pages = 8,
             .page_size = 4,
             .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
@@ -5687,6 +5692,7 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer ledger.deinit();

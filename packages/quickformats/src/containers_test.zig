@@ -63,6 +63,32 @@ test "safetensors_meta: header metadata, shapes, FP8 dtypes and bounds" {
             safetensors_meta.parseHeaderJson(alloc, text, 1),
         );
     }
+
+    // A null __metadata__, which stock MLX writes for empty metadata, is no metadata.
+    var no_meta = try safetensors_meta.parseHeaderJson(alloc, "{\"__metadata__\":null,\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", 1);
+    defer no_meta.deinit();
+    try std.testing.expectEqual(@as(usize, 1), no_meta.tensors.len);
+    try std.testing.expect(no_meta.getMetadata("format") == null);
+}
+
+test "safetensors_meta: F8_E8M0 is a 1-byte non-FP8 tag and parseHeaderMax bounds the header length" {
+    const alloc = std.testing.allocator;
+    const e8 = safetensors_meta.DTypeTag.parse("F8_E8M0").?;
+    try std.testing.expectEqual(safetensors_meta.DTypeTag.f8_e8m0, e8);
+    try std.testing.expectEqualStrings("F8_E8M0", e8.name());
+    try std.testing.expectEqual(@as(usize, 1), e8.byteSize());
+    try std.testing.expect(!e8.isFp8());
+
+    const hdr = "{\"e\":{\"dtype\":\"F8_E8M0\",\"shape\":[3],\"data_offsets\":[0,3]}}";
+    var buf: [8 + hdr.len + 3]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8 .. 8 + hdr.len], hdr);
+    @memset(buf[8 + hdr.len ..], 0x7f);
+
+    var header = try safetensors_meta.parseHeaderMax(alloc, &buf, hdr.len);
+    defer header.deinit();
+    try std.testing.expectEqual(safetensors_meta.DTypeTag.f8_e8m0, header.getTensor("e").?.dtype);
+    try std.testing.expectError(safetensors_meta.Error.InvalidHeader, safetensors_meta.parseHeaderMax(alloc, &buf, hdr.len - 1));
 }
 
 test "config_json: MLX quantization wins over quantization_config and parses per-layer overrides" {
@@ -416,6 +442,7 @@ test "safetensors_meta (#395): single-owner constants and exhaustive DTypeTag li
         .{ .tag = .bfloat16, .name = "BF16", .bytes = 2 },
         .{ .tag = .f8_e4m3, .name = "F8_E4M3", .bytes = 1 },
         .{ .tag = .f8_e5m2, .name = "F8_E5M2", .bytes = 1 },
+        .{ .tag = .f8_e8m0, .name = "F8_E8M0", .bytes = 1 },
         .{ .tag = .uint32, .name = "U32", .bytes = 4 },
         .{ .tag = .int32, .name = "I32", .bytes = 4 },
         .{ .tag = .float32, .name = "F32", .bytes = 4 },
@@ -440,4 +467,22 @@ test "safetensors_meta (#395): single-owner constants and exhaustive DTypeTag li
     }
     try std.testing.expect(safetensors_meta.DTypeTag.parse("") == null);
     try std.testing.expect(safetensors_meta.DTypeTag.parse("bf16") == null);
+}
+
+test "safetensors_meta: parseHeaderMax enforces custom header bound and rejects malformed headers" {
+    const alloc = std.testing.allocator;
+    // Truncated (< 8 bytes)
+    try std.testing.expectError(safetensors_meta.Error.InvalidHeader, safetensors_meta.parseHeaderMax(alloc, "short", 64));
+    // Zero-length header
+    const zero_hdr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectError(safetensors_meta.Error.InvalidHeader, safetensors_meta.parseHeaderMax(alloc, &zero_hdr, 64));
+    // Header exceeding caller-supplied max_header_bytes
+    var valid_buf: [16]u8 = undefined;
+    std.mem.writeInt(u64, valid_buf[0..8], 2, .little);
+    @memcpy(valid_buf[8..10], "{}");
+    try std.testing.expectError(safetensors_meta.Error.InvalidHeader, safetensors_meta.parseHeaderMax(alloc, valid_buf[0..10], 1));
+    // Valid within bound
+    var hdr = try safetensors_meta.parseHeaderMax(alloc, valid_buf[0..10], 2);
+    defer hdr.deinit();
+    try std.testing.expectEqual(@as(usize, 0), hdr.tensors.len);
 }

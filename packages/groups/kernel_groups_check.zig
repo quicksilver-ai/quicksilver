@@ -966,7 +966,7 @@ pub fn scanCppIncludes(
             continue;
         }
 
-        if (std.mem.startsWith(u8, inc, "mlx/backend/metal/kernels/")) {
+        if (std.mem.startsWith(u8, inc, "mlx/") and std.mem.indexOf(u8, inc, "..") == null) {
             try pkg.addRef(a, "mlx-stock-metal", .c_include, rel_file, inc);
             continue;
         }

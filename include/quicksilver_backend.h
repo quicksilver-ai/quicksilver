@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 5`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 6`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 5u
+#define QS_BACKEND_ABI_VERSION 6u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -356,8 +356,10 @@ typedef struct QsBackendVTable {
     int (*cmd_commit_async)(void* cmd);
     // `cmd_wait` MUST return 0 only when the completion handler's terminal `status` is 0
     // (never 0 on a GPU fault or `QS_BACKEND_CMD_STATUS_NOT_TERMINAL`).
-    int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);
-    int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);
+    // Polls for at most `spin_ns` nanoseconds before it blocks; 0 blocks at once. The host sets it per
+    // command buffer. It is a hint: a backend that cannot poll ignores it.
+    int (*cmd_wait)(void* cmd, uint64_t spin_ns, QsBackendTiming* out_timing);
+    int (*cmd_commit_and_wait)(void* cmd, uint64_t spin_ns, QsBackendTiming* out_timing);
     void (*cmd_release)(void* cmd);
 
     // Copy-out last error string into host-owned `buf` of capacity `cap`.

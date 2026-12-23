@@ -386,6 +386,12 @@ pub const CommandBuffer = struct {
     vt: *const hal.VTable,
     raw: ?*anyopaque,
     handle: Handle = Handle.invalid,
+    /// How long `wait()` may poll before it blocks. Whoever opens the command buffer sets it.
+    wait_spin_ns: u64 = DEFAULT_WAIT_SPIN_NS,
+
+    /// Covers a decode round (about 13 ms on Qwen4), where one late wake-up per round costs about 0.5% of
+    /// decode. A long prefill blocks after it instead of holding a core.
+    pub const DEFAULT_WAIT_SPIN_NS: u64 = 20 * std.time.ns_per_ms;
 
     /// Test-only helper for unit/GPU tests that own a bare `device.Stream` without a `Context`.
     /// Production callers must use `Context.beginCommandBuffer` or `beginWithHoldContext` with the
@@ -844,7 +850,7 @@ pub const CommandBuffer = struct {
                 self.handle = Handle.invalid;
                 st.deinitDebug();
                 const raw = if (comptime VERIFY_READONLY_INPUTS) (st.verify_cb_raw orelse orig_raw) else orig_raw;
-                return self.vt.cmdWait(raw);
+                return self.vt.cmdWait(raw, self.wait_spin_ns);
             },
         }
     }
