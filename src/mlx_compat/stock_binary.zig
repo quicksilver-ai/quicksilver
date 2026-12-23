@@ -592,9 +592,7 @@ fn stockBinaryContract(comptime op: BinaryOp, comptime dt: ext.DType) op_contrac
                 .rank = op_contract.Rank.any,
                 .dtypes = op_contract.DTypeSet.only(out_dt),
                 .dtype_as = null,
-                // The output can take an input's layout (`outputLayoutFrom`), so it need not be row-major,
-                // and a broadcast one holds fewer elements than its shape has.
-                .layout = .init(.{ .stock = .strided }),
+                .layout = .init(.{ .stock = .strided }), // a contiguous input gives the output its strides
                 .extent = .at_least,
                 .in_place_with = null,
             },
