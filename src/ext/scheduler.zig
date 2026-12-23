@@ -44,6 +44,7 @@ pub const DoubleBufferedScheduler = struct {
     next_slot: u1 = 0,
     committed_timeline: u64 = 0,
     poisoned: bool = false,
+    deinited: bool = false,
     trace_sink: ?*const TraceSink = null,
 
     pub const TraceOp = enum {
@@ -103,12 +104,39 @@ pub const DoubleBufferedScheduler = struct {
         };
     }
 
-    pub fn deinit(self: *DoubleBufferedScheduler) void {
-        self.drainAll() catch {};
+    /// Checked teardown: drains all in-flight steps before releasing arenas and event.
+    /// Returns `Error.Busy` (leaving `inflight`, `arenas`, and `event` intact) if any in-flight
+    /// step cannot drain on the current thread (e.g. off a bound KV ledger's owner thread).
+    pub fn finish(self: *DoubleBufferedScheduler) Error!void {
+        self.drainAll() catch |err| switch (err) {
+            Error.Busy => return Error.Busy,
+            else => {
+                if (self.inflight[0] != null or self.inflight[1] != null) return Error.Busy;
+            },
+        };
+        if (self.inflight[0] != null or self.inflight[1] != null) return Error.Busy;
         self.recording_slot = null;
-        self.event.deinit();
-        self.arenas[0].deinit();
-        self.arenas[1].deinit();
+        if (!self.deinited) {
+            self.deinited = true;
+            self.event.deinit();
+            self.arenas[0].deinit();
+            self.arenas[1].deinit();
+        }
+    }
+
+    /// Teardown: drains all in-flight steps and frees arenas and event. Never frees arenas or
+    /// event while any `inflight` step remains live; panics under `runtime_safety` on `Error.Busy`
+    /// (caller bug: off-owner-thread KV lease teardown, mirroring `llm.Step.deinit`).
+    pub fn deinit(self: *DoubleBufferedScheduler) void {
+        self.finish() catch |err| switch (err) {
+            Error.Busy => {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("ext.DoubleBufferedScheduler.deinit: finish failed (Busy: off-owner KV lease or inflight step still live)", .{});
+                }
+                return;
+            },
+            else => {},
+        };
     }
 
     pub const RoundTicket = struct {

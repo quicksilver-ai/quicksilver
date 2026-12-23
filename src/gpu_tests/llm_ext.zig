@@ -775,6 +775,37 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     defer alloc.free(q_got);
     const o_got = try alloc.alloc(u16, M * HQ * D);
     defer alloc.free(o_got);
+
+    // Pre-seed every physical slot with a distinct sentinel (0x3c00 = 1.0 in f16 / ~0.0078 in bf16 -> use 7.0 bf16)
+    // via a temporary sequence, then end it so untouched slots outside `slot_mapping` retain the sentinel.
+    const sentinel: u16 = qs.f32ToBf16(7.0);
+    const k_init_vals = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(k_init_vals);
+    const v_init_vals = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(v_init_vals);
+    @memset(k_init_vals, sentinel);
+    @memset(v_init_vals, sentinel);
+    const k_seed_op = try case.input("l13_k_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = k_init_vals },
+    });
+    const v_seed_op = try case.input("l13_v_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = v_init_vals },
+    });
+    {
+        const seq_seed = try pool1.open();
+        var seed_toks: [28]i32 = undefined;
+        for (&seed_toks, 0..) |*t, i| t.* = @intCast(1000 + i);
+        var st = try qs.llm.Step.begin(&ctx, &arena);
+        defer st.deinit();
+        const l = try st.bindKv(&pool1, &.{.{ .seq = seq_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
+        try st.pagedAppend(l, 0, k_seed_op.tensor, v_seed_op.tensor);
+        try st.submit();
+        _ = try st.wait();
+        _ = try pool1.end(seq_seed, 0, null);
+    }
+
     {
         var st = try qs.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
@@ -795,12 +826,16 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         @memcpy(o_got, ot.hostSlice(u16).?);
     }
 
-    const k_ref = try alloc.alloc(u16, total_slots * HKV * D);
+    const k_got = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(k_got);
+    const v_got = try alloc.alloc(u16, total_slots * HKV * D);
+    defer alloc.free(v_got);
+    try pool1.readLayerKv(0, std.mem.sliceAsBytes(k_got), std.mem.sliceAsBytes(v_got));
+
+    const k_ref = try alloc.dupe(u16, k_init_vals);
     defer alloc.free(k_ref);
-    @memset(k_ref, 0);
-    const v_ref = try alloc.alloc(u16, total_slots * HKV * D);
+    const v_ref = try alloc.dupe(u16, v_init_vals);
     defer alloc.free(v_ref);
-    @memset(v_ref, 0);
     const q_ref = try alloc.alloc(u16, M * HQ * D);
     defer alloc.free(q_ref);
     const qkv_s = try qkv.logical(u16);
@@ -817,6 +852,9 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     });
     const q_floors = try alloc.alloc(f32, M * HQ * D);
     defer alloc.free(q_floors);
+    const k_floors = try alloc.alloc(f32, total_slots * HKV * D);
+    defer alloc.free(k_floors);
+    @memset(k_floors, 0.0);
     {
         const log_theta: f64 = @log(@as(f64, 10000.0));
         for (0..M) |mi| {
@@ -828,9 +866,36 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
                     q_floors[(mi * HQ + hi) * D + dd] = ropeDimsFloor(src, qnw_s, dd, rope_dims, true, pos_f, log_theta);
                 }
             }
+            const slot: usize = @intCast(slots_r[mi]);
+            for (0..HKV) |hi| {
+                const src = row[(HQ + hi) * D ..][0..D];
+                for (0..D) |dd| {
+                    k_floors[(slot * HKV + hi) * D + dd] = ropeDimsFloor(src, knw_s, dd, rope_dims, true, pos_f, log_theta);
+                }
+            }
         }
     }
     for (q_ref, q_got, q_floors) |want, got, fl| try expectBf16Near(want, got, fl, BF16_2ULP_REL);
+    // Exact V + untouched-slot preservation, plus K 2-ULP floors (0-ULP on every untouched slot).
+    try std.testing.expectEqualSlices(u16, v_ref, v_got);
+    for (k_ref, k_got, k_floors) |want, got, fl| try expectBf16Near(want, got, fl, BF16_2ULP_REL);
+    // Explicitly confirm untouched slots (including the last slot) kept their sentinel value.
+    for (0..total_slots) |sl_idx| {
+        var written = false;
+        for (slots_r) |ws| {
+            if (@as(usize, @intCast(ws)) == sl_idx) {
+                written = true;
+                break;
+            }
+        }
+        if (!written) {
+            const base = sl_idx * HKV * D;
+            for (0..HKV * D) |e| {
+                try std.testing.expectEqual(sentinel, k_got[base + e]);
+                try std.testing.expectEqual(sentinel, v_got[base + e]);
+            }
+        }
+    }
 
     const o_ref = try alloc.alloc(u16, M * HQ * D);
     defer alloc.free(o_ref);

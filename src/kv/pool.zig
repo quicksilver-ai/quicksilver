@@ -280,15 +280,43 @@ pub const KvPool = struct {
         return self.v_layers[layer].asTensor(&self.layerDims(), self.dtype);
     }
 
+    /// Test-only entrypoint running `src/kv/kernels.zig` defensive GPU bounds-guard checks
+    /// (negative/OOB `slot_mapping` and negative/OOB physical `block_tables` entries) without
+    /// exposing raw paged KV launchers outside `src/kv/`.
+    pub fn verifyKernelBoundsGuardsOnGpuForTest(ctx: *qs.Context, alloc: std.mem.Allocator) !void {
+        if (comptime !@import("builtin").is_test) {
+            @compileError("verifyKernelBoundsGuardsOnGpuForTest is test-only");
+        }
+        return kernels.verifyBoundsGuardsOnGpuForTest(ctx, alloc);
+    }
+
+    /// Read-only host snapshot of one layer's K and V cache buffers (`[num_pages, page_size, HKV, D]`).
+    /// Copies raw bytes into caller-owned host slices without exposing device `Buffer` or `Tensor`
+    /// handles. Refuses when closed, off the ledger's owner thread, while any lease is active, or
+    /// on layer/size mismatch.
+    pub fn readLayerKv(
+        self: *const KvPool,
+        layer: u32,
+        dst_k: []u8,
+        dst_v: []u8,
+    ) (Error || quickcache.Error)!void {
+        if (self.closed) return quickcache.Error.InvalidState;
+        try self.ledger.checkOwnerThread();
+        if (self.ledger.activeLeaseCount() > 0) return quickcache.Error.ActiveLease;
+        if (layer >= self.num_layers) return Error.InvalidShape;
+        const need = self.k_layers[layer].len;
+        if (dst_k.len != need or dst_v.len != need) return Error.InvalidShape;
+        try self.k_layers[layer].copyToHost(self.ctx.queue, dst_k, 0);
+        try self.v_layers[layer].copyToHost(self.ctx.queue, dst_v, 0);
+    }
+
     // ── Step-only Phase 1/2 bind & encode entrypoints ───────────────────────
 
     /// Phase 1 GPU table allocation & upload (zero command encoding; rolls back cleanly on error).
     pub fn prepareLeaseTables(
-        self: *KvPool,
         ctx: *qs.Context,
         view: quickcache.LeaseView,
     ) Error!LeaseGpuTables {
-        _ = self;
         const batch_u32 = std.math.cast(u32, view.entries.len) orelse return Error.InvalidShape;
         const slot_len_u32 = std.math.cast(u32, view.slot_mapping.len) orelse return Error.InvalidShape;
 

@@ -1310,6 +1310,12 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
         const q_out1 = try case.output("q_out1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
         const q_out2 = try case.output("q_out2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
+        const k_cache1 = try case.output("k_cache1", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const k_cache2 = try case.output("k_cache2", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const v_cache1 = try case.output("v_cache1", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const v_cache2 = try case.output("v_cache2", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const k_seed = try case.input("k_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const v_seed = try case.input("v_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
         const attn1 = try case.output("attn1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
         const attn2 = try case.output("attn2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
 
@@ -1322,10 +1328,16 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             .eps = 1e-6,
         };
         const toks = [_]i32{ 10, 20, 30 };
+        var seed_toks: [16]i32 = undefined;
+        for (&seed_toks, 0..) |*t, i| t.* = @intCast(1000 + i);
 
         var slot_vals: [3]i32 = undefined;
         var bt_vals: [1]i32 = undefined;
         var sl_vals: [1]i32 = undefined;
+        const k_init = try alloc.alloc(u16, total_slots * HKV * D);
+        defer alloc.free(k_init);
+        const v_init = try alloc.alloc(u16, total_slots * HKV * D);
+        defer alloc.free(v_init);
 
         for (0..2) |rep| {
             var ledger = try qs.kv.Ledger.init(alloc, .{
@@ -1343,6 +1355,21 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
                 .head_dim = @intCast(D),
             });
             defer pool.deinit();
+
+            // Seed all physical slots with known non-zero values so untouched-slot preservation is checked.
+            {
+                const s_seed = try pool.open();
+                var st = try qs.llm.Step.begin(&ctx, &arena);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
+                try st.pagedAppend(l, 0, k_seed.tensor, v_seed.tensor);
+                try st.submit();
+                _ = try st.wait();
+                _ = try pool.end(s_seed, 0, null);
+                if (rep == 0) {
+                    try pool.readLayerKv(0, std.mem.sliceAsBytes(k_init), std.mem.sliceAsBytes(v_init));
+                }
+            }
 
             const seq = try pool.open();
             var step = try qs.llm.Step.begin(&ctx, &arena);
@@ -1362,9 +1389,11 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             if (rep == 0) {
                 @memcpy(q_out1.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
                 @memcpy(attn1.tensor.hostSlice(u16).?, ao.hostSlice(u16).?);
+                try pool.readLayerKv(0, std.mem.sliceAsBytes(k_cache1.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_cache1.tensor.hostSlice(u16).?));
             } else {
                 @memcpy(q_out2.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
                 @memcpy(attn2.tensor.hostSlice(u16).?, ao.hostSlice(u16).?);
+                try pool.readLayerKv(0, std.mem.sliceAsBytes(k_cache2.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_cache2.tensor.hostSlice(u16).?));
             }
             _ = try pool.end(seq, 0, null);
             try pool.close();
@@ -1373,12 +1402,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
         const ref_q = try alloc.alloc(u16, M * HQ * D);
         defer alloc.free(ref_q);
-        const ref_k = try alloc.alloc(u16, total_slots * HKV * D);
+        const ref_k = try alloc.dupe(u16, k_init);
         defer alloc.free(ref_k);
-        const ref_v = try alloc.alloc(u16, total_slots * HKV * D);
+        const ref_v = try alloc.dupe(u16, v_init);
         defer alloc.free(ref_v);
-        @memset(ref_k, 0);
-        @memset(ref_v, 0);
 
         const qkv_s = try qkv.logical(u16);
         const qw_s = try qw.logical(u16);
@@ -1418,6 +1445,9 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
         const q_floors = try alloc.alloc(f32, M * HQ * D);
         defer alloc.free(q_floors);
+        const k_floors = try alloc.alloc(f32, total_slots * HKV * D);
+        defer alloc.free(k_floors);
+        @memset(k_floors, 0.0);
         const log_theta: f64 = @log(@as(f64, 10000.0));
         for (0..M) |mi| {
             const row = qkv_s[mi * row_stride ..][0..row_stride];
@@ -1428,14 +1458,29 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
                     q_floors[(mi * HQ + hi) * D + dd] = ropePagedFloor(src, qw_s, dd, 64, false, pos_f, log_theta, 1e-6);
                 }
             }
+            const slot: usize = @intCast(slot_vals[mi]);
+            for (0..HKV) |hi| {
+                const src = row[(HQ + hi) * D ..][0..D];
+                for (0..D) |dd| {
+                    k_floors[(slot * HKV + hi) * D + dd] = ropePagedFloor(src, kw_s, dd, 64, false, pos_f, log_theta, 1e-6);
+                }
+            }
         }
 
         try q_out1.expectSameAs(u16, q_out2);
+        try k_cache1.expectSameAs(u16, k_cache2);
+        try v_cache1.expectSameAs(u16, v_cache2);
         try attn1.expectSameAs(u16, attn2);
+        try v_cache1.expectEqual(u16, ref_v);
+        try v_cache2.expectEqual(u16, ref_v);
         try q_out1.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
         try q_out2.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
+        try k_cache1.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try k_cache2.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
         try q_out1.expectNear(u16, ref_q, 3e-2, 0.0);
         try q_out2.expectNear(u16, ref_q, 3e-2, 0.0);
+        try k_cache1.expectNear(u16, ref_k, 3e-2, 0.0);
+        try k_cache2.expectNear(u16, ref_k, 3e-2, 0.0);
         try attn1.expectNear(u16, ref_attn, 3e-2, 0.0);
         try attn2.expectNear(u16, ref_attn, 3e-2, 0.0);
         try case.finish();
@@ -1464,8 +1509,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const kw = try case.input("kw", .bfloat16, &.{d.D}, .{ .layout = .packed_no_contract });
         var pos_vals: [64]i32 = undefined;
         var toks: [64]i32 = undefined;
+        var seed_toks: [96]i32 = undefined;
         for (&pos_vals, 0..) |*p, i| p.* = @intCast(i * 5 + 3);
         for (&toks, 0..) |*t, i| t.* = @intCast(i + 100);
+        for (&seed_toks, 0..) |*t, i| t.* = @intCast(2000 + i);
         const positions = try case.indices("positions", &.{d.M}, .{
             .lo = 0,
             .hi = 400,
@@ -1474,6 +1521,12 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         });
         const q_out1 = try case.output("q_out1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
         const q_out2 = try case.output("q_out2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
+        const k_cache1 = try case.output("k_cache1", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const k_cache2 = try case.output("k_cache2", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const v_cache1 = try case.output("v_cache1", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const v_cache2 = try case.output("v_cache2", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const k_seed = try case.input("k_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
+        const v_seed = try case.input("v_seed", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{ .layout = .packed_no_contract });
         const attn1 = try case.output("attn1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
         const attn2 = try case.output("attn2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
 
@@ -1488,6 +1541,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         var slot_vals: [64]i32 = undefined;
         var bt_vals: [4]i32 = undefined;
         var sl_vals: [1]i32 = undefined;
+        const k_init = try alloc.alloc(u16, total_slots * HKV * D);
+        defer alloc.free(k_init);
+        const v_init = try alloc.alloc(u16, total_slots * HKV * D);
+        defer alloc.free(v_init);
 
         for (0..2) |rep| {
             var ledger = try qs.kv.Ledger.init(alloc, .{
@@ -1505,6 +1562,21 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
                 .head_dim = @intCast(D),
             });
             defer pool.deinit();
+
+            // Seed all physical slots with known non-zero values so untouched-slot preservation is checked.
+            {
+                const s_seed = try pool.open();
+                var st = try qs.llm.Step.begin(&ctx, &arena);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
+                try st.pagedAppend(l, 0, k_seed.tensor, v_seed.tensor);
+                try st.submit();
+                _ = try st.wait();
+                _ = try pool.end(s_seed, 0, null);
+                if (rep == 0) {
+                    try pool.readLayerKv(0, std.mem.sliceAsBytes(k_init), std.mem.sliceAsBytes(v_init));
+                }
+            }
 
             const seq = try pool.open();
             var step = try qs.llm.Step.begin(&ctx, &arena);
@@ -1524,9 +1596,11 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             if (rep == 0) {
                 @memcpy(q_out1.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
                 @memcpy(attn1.tensor.hostSlice(u16).?, ao.hostSlice(u16).?);
+                try pool.readLayerKv(0, std.mem.sliceAsBytes(k_cache1.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_cache1.tensor.hostSlice(u16).?));
             } else {
                 @memcpy(q_out2.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
                 @memcpy(attn2.tensor.hostSlice(u16).?, ao.hostSlice(u16).?);
+                try pool.readLayerKv(0, std.mem.sliceAsBytes(k_cache2.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_cache2.tensor.hostSlice(u16).?));
             }
             _ = try pool.end(seq, 0, null);
             try pool.close();
@@ -1535,12 +1609,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
         const ref_q = try alloc.alloc(u16, M * HQ * D);
         defer alloc.free(ref_q);
-        const ref_k = try alloc.alloc(u16, total_slots * HKV * D);
+        const ref_k = try alloc.dupe(u16, k_init);
         defer alloc.free(ref_k);
-        const ref_v = try alloc.alloc(u16, total_slots * HKV * D);
+        const ref_v = try alloc.dupe(u16, v_init);
         defer alloc.free(ref_v);
-        @memset(ref_k, 0);
-        @memset(ref_v, 0);
 
         const qkv_s = try qkv.logical(u16);
         const qw_s = try qw.logical(u16);
@@ -1580,6 +1652,9 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
         const q_floors = try alloc.alloc(f32, M * HQ * D);
         defer alloc.free(q_floors);
+        const k_floors = try alloc.alloc(f32, total_slots * HKV * D);
+        defer alloc.free(k_floors);
+        @memset(k_floors, 0.0);
         const log_theta: f64 = @log(@as(f64, 10000.0));
         for (0..M) |mi| {
             const row = qkv_s[mi * row_stride ..][0..row_stride];
@@ -1590,14 +1665,29 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
                     q_floors[(mi * HQ + hi) * D + dd] = ropePagedFloor(src, qw_s, dd, D, false, pos_f, log_theta, 1e-6);
                 }
             }
+            const slot: usize = @intCast(slot_vals[mi]);
+            for (0..HKV) |hi| {
+                const src = row[(HQ + hi) * D ..][0..D];
+                for (0..D) |dd| {
+                    k_floors[(slot * HKV + hi) * D + dd] = ropePagedFloor(src, kw_s, dd, D, false, pos_f, log_theta, 1e-6);
+                }
+            }
         }
 
         try q_out1.expectSameAs(u16, q_out2);
+        try k_cache1.expectSameAs(u16, k_cache2);
+        try v_cache1.expectSameAs(u16, v_cache2);
         try attn1.expectSameAs(u16, attn2);
+        try v_cache1.expectEqual(u16, ref_v);
+        try v_cache2.expectEqual(u16, ref_v);
         try q_out1.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
         try q_out2.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
+        try k_cache1.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try k_cache2.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
         try q_out1.expectNear(u16, ref_q, 3e-2, 0.0);
         try q_out2.expectNear(u16, ref_q, 3e-2, 0.0);
+        try k_cache1.expectNear(u16, ref_k, 3e-2, 0.0);
+        try k_cache2.expectNear(u16, ref_k, 3e-2, 0.0);
         try attn1.expectNear(u16, ref_attn, 3e-2, 0.0);
         try attn2.expectNear(u16, ref_attn, 3e-2, 0.0);
         try case.finish();
@@ -2629,7 +2719,24 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
             .layout = .packed_no_contract,
             .map = .{ .literal = &pos_vals },
         });
+        const init_kv = try alloc.alloc(u16, total_slots * HKV * D);
+        defer alloc.free(init_kv);
+        @memset(init_kv, qs.f32ToBf16(7.0));
+        const seed_k = try case.input("seed_k", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = init_kv },
+        });
+        const seed_v = try case.input("seed_v", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = init_kv },
+        });
         const q_out = try case.output("q_out", .bfloat16, &.{ d.M, d.HQ, d.D }, .{
+            .layout = .packed_no_contract,
+        });
+        const k_cache = try case.output("k_cache", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
+            .layout = .packed_no_contract,
+        });
+        const v_cache = try case.output("v_cache", .bfloat16, &.{ @intCast(total_slots), d.HKV, d.D }, .{
             .layout = .packed_no_contract,
         });
         const attn_out = try case.output("attn_out", .bfloat16, &.{ d.M, d.HQ, d.D }, .{
@@ -2651,6 +2758,20 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
             .head_dim = @intCast(D),
         });
         defer pool.deinit();
+
+        // Pre-seed every slot with 7.0 so untouched slots outside `slot_mapping` are verified 0-ULP unchanged.
+        {
+            const s_seed = try pool.open();
+            var seed_toks: [16]i32 = undefined;
+            for (&seed_toks, 0..) |*t, i| t.* = @intCast(500 + i);
+            var st = try qs.llm.Step.begin(&ctx, &arena);
+            defer st.deinit();
+            const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
+            try st.pagedAppend(l, 0, seed_k.tensor, seed_v.tensor);
+            try st.submit();
+            _ = try st.wait();
+            _ = try pool.end(s_seed, 0, null);
+        }
 
         const seq = try pool.open();
         var slot_vals: [12]i32 = undefined;
@@ -2679,15 +2800,14 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
             @memcpy(q_out.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
             @memcpy(attn_out.tensor.hostSlice(u16).?, ao.hostSlice(u16).?);
         }
+        try pool.readLayerKv(0, std.mem.sliceAsBytes(k_cache.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_cache.tensor.hostSlice(u16).?));
 
         const ref_q = try alloc.alloc(u16, M * HQ * D);
         defer alloc.free(ref_q);
-        const ref_k = try alloc.alloc(u16, total_slots * HKV * D);
+        const ref_k = try alloc.dupe(u16, init_kv);
         defer alloc.free(ref_k);
-        const ref_v = try alloc.alloc(u16, total_slots * HKV * D);
+        const ref_v = try alloc.dupe(u16, init_kv);
         defer alloc.free(ref_v);
-        @memset(ref_k, 0);
-        @memset(ref_v, 0);
 
         try qs.llm_ref.ropePagedKvAppend(
             try qkv.logical(u16),
@@ -2731,6 +2851,8 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
         );
 
         try q_out.expectEqual(u16, ref_q);
+        try k_cache.expectEqual(u16, ref_k);
+        try v_cache.expectEqual(u16, ref_v);
         try attn_out.expectNear(u16, ref_attn, 3e-2, 0.0);
         try case.finish();
 
@@ -2853,8 +2975,6 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
 
     const qkv_pfx = try case.input("qkv_pfx", .bfloat16, &.{ @intCast(M_pfx), qkv_cols }, .{ .layout = .packed_no_contract });
     const qkv_dec = try case.input("qkv_dec", .bfloat16, &.{ @intCast(M_dec), qkv_cols }, .{ .layout = .packed_no_contract });
-    const q_nw = try case.input("q_nw", .bfloat16, &.{@intCast(D)}, .{ .layout = .packed_no_contract });
-    const k_nw = try case.input("k_nw", .bfloat16, &.{@intCast(D)}, .{ .layout = .packed_no_contract });
 
     var pos_pfx_vals: [M_pfx]i32 = undefined;
     for (0..B) |b| {
@@ -2873,7 +2993,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         .set = .{ .literal_i32 = &pos_dec_vals },
     });
 
-    // 1. KvPool + Step.ropePagedAppend + Step.pagedAttention path vs independent llm_ref
+    // 1. KvPool + Step.ropePagedAppend + Step.pagedAttention path vs independent llm_ref (0-ULP Q, K, V)
     var ledger = try qs.kv.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = NUM_PAGES,
@@ -2890,6 +3010,31 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         .head_dim = D,
     });
     defer pool.deinit();
+
+    // Seed all physical slots with 7.0 so untouched slots outside `slot_mapping` are verified 0-ULP unchanged.
+    const init_kv = try alloc.alloc(u16, TOTAL_SLOTS * HKV * D);
+    defer alloc.free(init_kv);
+    @memset(init_kv, qs.f32ToBf16(7.0));
+    const seed_k_op = try case.input("lanea_seed_k", .bfloat16, &.{ @intCast(TOTAL_SLOTS), @intCast(HKV), @intCast(D) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = init_kv },
+    });
+    const seed_v_op = try case.input("lanea_seed_v", .bfloat16, &.{ @intCast(TOTAL_SLOTS), @intCast(HKV), @intCast(D) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = init_kv },
+    });
+    {
+        const s_seed = try pool.open();
+        var seed_toks: [TOTAL_SLOTS]i32 = undefined;
+        for (&seed_toks, 0..) |*t, i| t.* = @intCast(900 + i);
+        var st = try qs.llm.Step.begin(&ctx, &arena);
+        defer st.deinit();
+        const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(TOTAL_SLOTS), .tokens = &seed_toks }}, .{});
+        try st.pagedAppend(l, 0, seed_k_op.tensor, seed_v_op.tensor);
+        try st.submit();
+        _ = try st.wait();
+        _ = try pool.end(s_seed, 0, null);
+    }
 
     const seq0 = try pool.open();
     const seq1 = try pool.open();
@@ -2921,13 +3066,15 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
             .{ .seq = seq1, .append = S_PFX, .tokens = &t_pfx1 },
         }, .{});
         @memcpy(&slot_pfx_saved, lease.view.slot_mapping);
-        _ = try step.ropePagedAppend(lease, 0, qkv_pfx.tensor, q_nw.tensor, k_nw.tensor, pos_pfx.tensor, rope_cfg);
+        _ = try step.ropePagedAppend(lease, 0, qkv_pfx.tensor, null, null, pos_pfx.tensor, rope_cfg);
         try step.submit();
         _ = try step.wait();
     }
 
     // Decode step (append + attention in one Step)
     const q_dec_out = try case.output("q_dec_out", .bfloat16, &.{ @intCast(M_dec), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const k_dec_cache = try case.output("k_dec_cache", .bfloat16, &.{ @intCast(TOTAL_SLOTS), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const v_dec_cache = try case.output("v_dec_cache", .bfloat16, &.{ @intCast(TOTAL_SLOTS), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
     const o_dec_out = try case.output("o_dec_out", .bfloat16, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
     {
         var step = try qs.llm.Step.begin(&ctx, &arena);
@@ -2941,7 +3088,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         @memcpy(&bt_saved, lease.view.block_tables);
         @memcpy(&sl_saved, lease.view.seq_lens);
 
-        const q_rot = try step.ropePagedAppend(lease, 0, qkv_dec.tensor, q_nw.tensor, k_nw.tensor, pos_dec.tensor, rope_cfg);
+        const q_rot = try step.ropePagedAppend(lease, 0, qkv_dec.tensor, null, null, pos_dec.tensor, rope_cfg);
         const q_4d = try step.view(q_rot, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) });
         const attn_out = try step.pagedAttention(lease, 0, q_4d, .{
             .scale = scale,
@@ -2954,14 +3101,13 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         @memcpy(q_dec_out.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
         @memcpy(o_dec_out.tensor.hostSlice(u16).?, attn_out.hostSlice(u16).?);
     }
+    try pool.readLayerKv(0, std.mem.sliceAsBytes(k_dec_cache.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_dec_cache.tensor.hostSlice(u16).?));
 
     // Independent CPU reference via qs.llm_ref on the exact slot_mapping / block_tables / seq_lens
-    const ref_kc = try alloc.alloc(u16, TOTAL_SLOTS * HKV * D);
+    const ref_kc = try alloc.dupe(u16, init_kv);
     defer alloc.free(ref_kc);
-    const ref_vc = try alloc.alloc(u16, TOTAL_SLOTS * HKV * D);
+    const ref_vc = try alloc.dupe(u16, init_kv);
     defer alloc.free(ref_vc);
-    @memset(ref_kc, 0);
-    @memset(ref_vc, 0);
     const ref_q_pfx = try alloc.alloc(u16, M_pfx * HQ * D);
     defer alloc.free(ref_q_pfx);
     const ref_q_dec = try alloc.alloc(u16, M_dec * HQ * D);
@@ -2969,7 +3115,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
     const ref_o_dec = try alloc.alloc(u16, B * S_DEC * HQ * D);
     defer alloc.free(ref_o_dec);
 
-    try qs.llm_ref.ropePagedKvAppend(try qkv_pfx.logical(u16), try q_nw.logical(u16), try k_nw.logical(u16), &pos_pfx_vals, &slot_pfx_saved, ref_q_pfx, ref_kc, ref_vc, M_pfx, TOTAL_SLOTS, .{
+    try qs.llm_ref.ropePagedKvAppend(try qkv_pfx.logical(u16), null, null, &pos_pfx_vals, &slot_pfx_saved, ref_q_pfx, ref_kc, ref_vc, M_pfx, TOTAL_SLOTS, .{
         .hq = HQ,
         .hkv = HKV,
         .head_dim = D,
@@ -2979,7 +3125,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         .traditional = false,
         .eps = 1e-6,
     });
-    try qs.llm_ref.ropePagedKvAppend(try qkv_dec.logical(u16), try q_nw.logical(u16), try k_nw.logical(u16), &pos_dec_vals, &slot_dec_saved, ref_q_dec, ref_kc, ref_vc, M_dec, TOTAL_SLOTS, .{
+    try qs.llm_ref.ropePagedKvAppend(try qkv_dec.logical(u16), null, null, &pos_dec_vals, &slot_dec_saved, ref_q_dec, ref_kc, ref_vc, M_dec, TOTAL_SLOTS, .{
         .hq = HQ,
         .hkv = HKV,
         .head_dim = D,
@@ -2995,26 +3141,30 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         .is_causal = true,
     });
 
-    try q_dec_out.expectNear(u16, ref_q_dec, 3e-2, 0.0);
+    try q_dec_out.expectEqual(u16, ref_q_dec);
+    try k_dec_cache.expectEqual(u16, ref_kc);
+    try v_dec_cache.expectEqual(u16, ref_vc);
     try o_dec_out.expectNear(u16, ref_o_dec, 3e-2, 0.0);
 
     _ = try pool.end(seq0, 0, null);
     _ = try pool.end(seq1, 0, null);
 
     // 2. Paged-mode Step.pagedAppend + Step.pagedAttention independently verified against qs.llm_ref
-    //    (covers qs_llm_paged_kv_append_bf16 across interleaved non-contiguous pages without sharing any append kernel).
+    //    (covers qs_llm_paged_kv_append_bf16 at 0-ULP on K/V cache + untouched slots across non-contiguous pages).
     {
         const k_pa = try case.input("k_pa", .bfloat16, &.{ @intCast(M_pfx), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
         const v_pa = try case.input("v_pa", .bfloat16, &.{ @intCast(M_pfx), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
         const k_pd = try case.input("k_pd", .bfloat16, &.{ @intCast(M_dec), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
         const v_pd = try case.input("v_pd", .bfloat16, &.{ @intCast(M_dec), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
         const q_pa = try case.input("q_pa", .bfloat16, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
+        const k_pa_cache = try case.output("k_pa_cache", .bfloat16, &.{ @intCast(TOTAL_SLOTS), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+        const v_pa_cache = try case.output("v_pa_cache", .bfloat16, &.{ @intCast(TOTAL_SLOTS), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
         const o_pa = try case.output("o_pa", .bfloat16, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
 
         const sa = try pool.open();
         const sb = try pool.open();
-        @memset(ref_kc, 0);
-        @memset(ref_vc, 0);
+        // Snapshot current K/V layer state before Part 2 so untouched slots are verified 0-ULP preserved.
+        try pool.readLayerKv(0, std.mem.sliceAsBytes(ref_kc), std.mem.sliceAsBytes(ref_vc));
         const tok_stride = @as(usize, HKV) * @as(usize, D);
 
         {
@@ -3060,12 +3210,15 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
             _ = try step.wait();
             @memcpy(o_pa.tensor.hostSlice(u16).?, ao.hostSlice(u16).?);
         }
+        try pool.readLayerKv(0, std.mem.sliceAsBytes(k_pa_cache.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_pa_cache.tensor.hostSlice(u16).?));
 
         try qs.llm_ref.pagedGqaAttention(try q_pa.logical(u16), ref_kc, ref_vc, &bt_saved, &sl_saved, ref_o_dec, B, S_DEC, HQ, HKV, D, NUM_PAGES, 2, .{
             .page_size = PAGE_SIZE,
             .scale = scale,
             .is_causal = true,
         });
+        try k_pa_cache.expectEqual(u16, ref_kc);
+        try v_pa_cache.expectEqual(u16, ref_vc);
         try o_pa.expectNear(u16, ref_o_dec, 3e-2, 0.0);
 
         _ = try pool.end(sa, 0, null);
@@ -3477,4 +3630,13 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
     try o_contig.expectEqual(u16, got_bhsd);
 
     try case.finish();
+}
+
+test "gpu: #225 kv kernel bounds guards (negative/OOB slot_mapping skip and negative/OOB physical page skip)" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| {
+        return handleMissingDevice(err);
+    };
+    defer ctx.deinit();
+    try qs.kv.KvPool.verifyKernelBoundsGuardsOnGpuForTest(&ctx, alloc);
 }

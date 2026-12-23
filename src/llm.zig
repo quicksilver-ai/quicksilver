@@ -277,7 +277,7 @@ pub const Step = struct {
                 }
             };
             const lv = pool.ledger.leaseView(token.id).?;
-            var tables = try pool.prepareLeaseTables(self.ctx, lv);
+            var tables = try kv.pool.KvPool.prepareLeaseTables(self.ctx, lv);
             errdefer tables.deinit();
             break :blk .{ .token = token, .view = lv, .tables = tables };
         };

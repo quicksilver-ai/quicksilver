@@ -1070,6 +1070,55 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         _ = try pool.end(seq, 0, null);
         try pool.close();
         try ledger.close();
+
+        // CUDA backend refusal on Step.pagedAppend, Step.ropePagedAppend, and Step.pagedAttention (0 dispatches).
+        var kv_cuda_vt = CountingMock.makeVTable(.cuda);
+        var cuda_ctx = try qs.Context.initForTest(alloc, &kv_cuda_vt, kv_facts);
+        defer cuda_ctx.deinit();
+        var cuda_arena = try cuda_ctx.createArena(65536);
+        defer cuda_arena.deinit();
+        var cuda_ledger = try qs.kv.Ledger.init(alloc, .{
+            .max_slots = 2,
+            .num_pages = 4,
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
+            .enforce_owner_thread = true,
+        });
+        defer cuda_ledger.deinit();
+        var cuda_pool = try qs.kv.KvPool.init(alloc, &cuda_ctx, &cuda_ledger, .{
+            .num_layers = 1,
+            .num_kv_heads = 1,
+            .head_dim = 8,
+        });
+        defer cuda_pool.deinit();
+        const cuda_seq = try cuda_pool.open();
+
+        var cuda_qkv_b = try cuda_ctx.allocBuffer(2 * 32 * 2);
+        defer cuda_qkv_b.deinit();
+        var cuda_pos_b = try cuda_ctx.allocBuffer(2 * 4);
+        defer cuda_pos_b.deinit();
+        var cuda_k_b = try cuda_ctx.allocBuffer(2 * 1 * 8 * 2);
+        defer cuda_k_b.deinit();
+        var cuda_v_b = try cuda_ctx.allocBuffer(2 * 1 * 8 * 2);
+        defer cuda_v_b.deinit();
+        var cuda_qa_b = try cuda_ctx.allocBuffer(1 * 2 * 2 * 8 * 2);
+        defer cuda_qa_b.deinit();
+
+        CountingMock.resetCounts();
+        {
+            var st = try qs.llm.Step.begin(&cuda_ctx, &cuda_arena);
+            defer st.deinit();
+            const lease = try st.bindKv(&cuda_pool, &.{.{ .seq = cuda_seq, .append = 2, .tokens = &toks2 }}, .{});
+            try std.testing.expectError(Error.UnsupportedOperation, st.ropePagedAppend(lease, 0, try cuda_qkv_b.asTensor(&.{ 2, 32 }, .bfloat16), null, null, try cuda_pos_b.asTensor(&.{2}, .int32), rcfg));
+            try std.testing.expectError(Error.UnsupportedOperation, st.pagedAppend(lease, 0, try cuda_k_b.asTensor(&.{ 2, 1, 8 }, .bfloat16), try cuda_v_b.asTensor(&.{ 2, 1, 8 }, .bfloat16)));
+            try std.testing.expectError(Error.UnsupportedOperation, st.pagedAttention(lease, 0, try cuda_qa_b.asTensor(&.{ 1, 2, 2, 8 }, .bfloat16), acfg));
+            try st.finish();
+        }
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        _ = try cuda_pool.end(cuda_seq, 0, null);
+        try cuda_pool.close();
+        try cuda_ledger.close();
     }
 
     // 4. moeRouteTopK
@@ -1420,9 +1469,10 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try std.testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
 
     if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        const want_repeat_binds: usize = if (qs.device.isEagerV2Enabled()) 0 else 1;
         CountingMock.resetCounts();
         try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
-        try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(want_repeat_binds, CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         // Per-dimension boundary: maxInt(i32) (2^31 - 1) x 3 exceeds u32::max total elements but
@@ -1430,7 +1480,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         const max_i32_dim_in = makeBufTensor(0x30000, 0, &.{ std.math.maxInt(i32), 3 }, .uint8);
         CountingMock.resetCounts();
         try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
-        try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(want_repeat_binds, CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 

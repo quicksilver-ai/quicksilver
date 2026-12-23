@@ -3025,6 +3025,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         var fail_commit: bool = false;
         var fail_wait: bool = false;
         var event_counter: usize = 0;
+        var buf_counter: usize = 0;
 
         fn deviceInitDefault(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return @ptrFromInt(0x3000);
@@ -3035,7 +3036,8 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         }
         fn streamRelease(_: *anyopaque) void {}
         fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
-            return .{ .raw = @ptrFromInt(0x1000), .host_ptr = null, .len = len, .domain = domain };
+            buf_counter += 1;
+            return .{ .raw = @ptrFromInt(0x10000 + buf_counter * 0x10000), .host_ptr = null, .len = len, .domain = domain };
         }
         fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
             return @ptrFromInt(0x1100);
@@ -3376,6 +3378,22 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
         try std.testing.expect(sched.inflight[0] == null);
         try step_wrong.finish();
+
+        // K20 cross-slot hold: Step begun on `t0.arena` (`arenas[0]`) that reads a tensor allocated
+        // in `arenas[1]` passes `step.scratch == t0.arena` and MUST be refused by `step.hasHold(other_hold)`.
+        const x_other = try sched.arenas[1].allocTensor(&.{ 1, 8 }, .bfloat16);
+        var step_cross = try qs.llm.Step.begin(&ctx, t0.arena);
+        defer step_cross.deinit();
+        _ = try step_cross.rmsNorm(x_other, null, 1e-6);
+        try std.testing.expect(step_cross.hasHold(sched.arenas[1].ownerHold().?));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_cross));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_cross.phase());
+        try std.testing.expectEqual(@as(?u1, 0), sched.recording_slot);
+        try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
+        try std.testing.expect(sched.inflight[0] == null);
+        try step_cross.finish();
+        try t0.arena.reset();
+        try sched.arenas[1].reset();
 
         // Forged ticket.arena pointing to the other slot's arena MUST be refused by both abortRound and submitAsync.
         var t0_forged = t0;

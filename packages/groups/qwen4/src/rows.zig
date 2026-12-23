@@ -2608,8 +2608,8 @@ pub fn Rows(comptime Runner: type) type {
                 }
 
                 // 3. Step.ropePagedAppend (HQ=16, HKV=2, D=256, M=8) via KvPool
-                // Re-pinned in CTRL_FIDELITY.tsv under #225: KvPool owns K/V buffers privately,
-                // so this row hashes the rotated q_out ([8, 16, 256] bf16 = 65536 bytes).
+                // Re-pinned in CTRL_FIDELITY.tsv under #225: hashes q_out + full K/V cache
+                // read back via KvPool.readLayerKv (196608 bytes = 65536 q + 65536 K + 65536 V).
                 {
                     const hq: i32 = 16;
                     const hkv: i32 = 2;
@@ -2628,6 +2628,14 @@ pub fn Rows(comptime Runner: type) type {
                     defer qa.deinit();
                     var qb = try h.allocZeroOut(&qctx, &.{ m, hq, d }, .bfloat16);
                     defer qb.deinit();
+                    var ka = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
+                    defer ka.deinit();
+                    var kb = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
+                    defer kb.deinit();
+                    var va = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
+                    defer va.deinit();
+                    var vb = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
+                    defer vb.deinit();
 
                     const bpp = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(hkv), .head_dim = @intCast(d) }, 16);
                     var led_a = try qs.kv.Ledger.init(allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 16, .bytes_per_page = bpp, .state_kinds = .attention_only, .enforce_owner_thread = true });
@@ -2663,6 +2671,10 @@ pub fn Rows(comptime Runner: type) type {
                         pos: qs.Tensor,
                         qa: h.OwnedTensor,
                         qb: h.OwnedTensor,
+                        ka: h.OwnedTensor,
+                        kb: h.OwnedTensor,
+                        va: h.OwnedTensor,
+                        vb: h.OwnedTensor,
                         cfg: qs.kv.RopeAppendConfig,
                         fn runA(p: *@This()) anyerror!void {
                             _ = try p.pool_a.rewind(p.seq_a, 0);
@@ -2673,6 +2685,7 @@ pub fn Rows(comptime Runner: type) type {
                             try st.submit();
                             _ = try st.wait();
                             @memcpy(p.qa.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
+                            try p.pool_a.readLayerKv(0, p.ka.bytesMut(), p.va.bytesMut());
                         }
                         fn runB(p: *@This()) anyerror!void {
                             try h.candidateStubSubmit("QS-01/rope_kv", p, struct {
@@ -2685,15 +2698,16 @@ pub fn Rows(comptime Runner: type) type {
                                     try st.submit();
                                     _ = try st.wait();
                                     @memcpy(s.qb.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
+                                    try s.pool_b.readLayerKv(0, s.kb.bytesMut(), s.vb.bytesMut());
                                 }
                                 const P = @TypeOf(p.*);
                             }.go);
                         }
                         fn check(p: *@This()) h.BitCmp {
-                            return h.compareTensorsBitExact(p.qa, p.qb);
+                            return h.mergeCmp(h.compareTensorsBitExact(p.qa, p.qb), h.mergeCmp(h.compareTensorsBitExact(p.ka, p.kb), h.compareTensorsBitExact(p.va, p.vb)));
                         }
                     };
-                    var c: Ctx = .{ .q = &qctx, .pool_a = &pool_a, .pool_b = &pool_b, .arena_a = &arena_a, .arena_b = &arena_b, .seq_a = seq_a, .seq_b = seq_b, .toks = &toks, .qkv = qkv.tensor, .qn = qn.tensor, .kn = kn.tensor, .pos = pos.tensor, .qa = qa, .qb = qb, .cfg = rcfg };
+                    var c: Ctx = .{ .q = &qctx, .pool_a = &pool_a, .pool_b = &pool_b, .arena_a = &arena_a, .arena_b = &arena_b, .seq_a = seq_a, .seq_b = seq_b, .toks = &toks, .qkv = qkv.tensor, .qn = qn.tensor, .kn = kn.tensor, .pos = pos.tensor, .qa = qa, .qb = qb, .ka = ka, .kb = kb, .va = va, .vb = vb, .cfg = rcfg };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/rope_paged_kv_M8_D256_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                 }
