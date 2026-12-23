@@ -224,6 +224,8 @@ FORMS = {
     'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
     'stock_binary_1362': (2, (0, 4), tuple(range(18))),
+    'stock_indexing_1369': (2, (1, 4), tuple(range(16))),
+    'stock_indexing_refusals': (1, (2, 3), None),
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
     'softmax_multi': (1, (1, 4), (0, 1, 2, 3, 4, 5)),
     'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),

@@ -1491,7 +1491,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .{ .id = .kg_elem_unary_binary, .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_isfinite_bf16" },
         .{ .id = .kg_elem_movement, .src = kg_elem.MOVEMENT_MSL, .fn_z = "qs_where_u8" },
         .{ .id = .kg_elem_reduce_tile, .src = kg_elem.REDUCE_TILE_MSL, .fn_z = "qs_copy_into_slice_u8" },
-        .{ .id = .kg_elem_index_sort_quant, .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_take_axis_u8" },
+        .{ .id = .kg_elem_index_sort_quant, .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_argsort_small" },
         .{ .id = .kg_elem_nn_sdpa, .src = kg_elem.NN_SDPA_MSL, .fn_z = "qs_conv1d_f32" },
         .{ .id = .kg_ops_copy, .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16" },
         .{ .id = .kg_ops_layout, .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16" },

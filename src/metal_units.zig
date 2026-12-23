@@ -170,7 +170,18 @@ pub const UnitId = enum {
     kg_ops_mlx_all_steel_gemm_thin_nax,
     kg_ops_mlx_all_unary,
     kg_ops_mlx_all_fence,
+    kg_ops_mlx_indexing_gather_front,
+    kg_ops_mlx_indexing_gather_axis,
+    kg_ops_mlx_indexing_gather,
+    kg_ops_mlx_indexing_scatter_axis_none,
+    kg_ops_mlx_indexing_scatter_axis_sum,
+    kg_ops_mlx_indexing_scatter_none,
+    kg_ops_mlx_indexing_scatter_reduce,
+    kg_ops_mlx_indexing_masked_scatter,
 };
+
+/// Flattened Stock MLX v0.33.0 indexing headers for counted runtime-compile tail (#1369).
+pub const INDEXING_JIT_PREAMBLE_MSL: []const u8 = kg_ops_steel_msl.indexing_jit_preamble;
 
 pub const HeaderInput = kg_llm.HeaderInput;
 
@@ -1182,6 +1193,62 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_mlx_all_fence,
         .name = "qs_mlx_all_fence.metal",
         .source = kg_ops_steel_msl.qs_mlx_all_fence,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_gather_front,
+        .name = "qs_mlx_indexing_gather_front.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_gather_front,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_gather_axis,
+        .name = "qs_mlx_indexing_gather_axis.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_gather_axis,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_gather,
+        .name = "qs_mlx_indexing_gather.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_gather,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_scatter_axis_none,
+        .name = "qs_mlx_indexing_scatter_axis_none.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_scatter_axis_none,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_scatter_axis_sum,
+        .name = "qs_mlx_indexing_scatter_axis_sum.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_scatter_axis_sum,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_scatter_none,
+        .name = "qs_mlx_indexing_scatter_none.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_scatter_none,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_scatter_reduce,
+        .name = "qs_mlx_indexing_scatter_reduce.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_scatter_reduce,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_indexing_masked_scatter,
+        .name = "qs_mlx_indexing_masked_scatter.metal",
+        .source = kg_ops_steel_msl.qs_mlx_indexing_masked_scatter,
         .modes = &.{.mlx_stock},
         .metal_std = .metal3_2,
     },

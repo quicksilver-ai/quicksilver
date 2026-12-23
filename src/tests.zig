@@ -8932,7 +8932,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(std.mem.indexOf(u8, src, "#include \"qs_kernel.h\"") == null);
     }
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_where_u8").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_argsort_small").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_conv1d_f32").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
@@ -8954,7 +8954,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_take_axis_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_argsort_small")).math_mode,
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
@@ -14594,6 +14594,133 @@ test "chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs
         try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockLayerNorm(.float32, 0, 1024));
         try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.chooseStockLayerNorm(.int32, 64, 1024));
     }
+}
+
+fn makeStockIndexingTestMeta(dt: qs.DType, dims: []const i32, row_contig: bool) qs.mlx.stock_indexing.ArrayMeta {
+    const si = qs.mlx.stock_indexing;
+    var shape: [si.MAX_DIMS]i32 = @splat(0);
+    var strides: [si.MAX_DIMS]i64 = @splat(0);
+    var size: u64 = 1;
+    var st: i64 = 1;
+    var d: usize = dims.len;
+    while (d > 0) {
+        d -= 1;
+        shape[d] = dims[d];
+        strides[d] = st;
+        size *= @intCast(dims[d]);
+        st *= dims[d];
+    }
+    return .{
+        .ndim = dims.len,
+        .shape = shape,
+        .strides = strides,
+        .size = size,
+        .data_size = size,
+        .dtype = dt,
+        .row_contiguous = row_contig,
+    };
+}
+
+test "stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis, decideScatter, decideMaskedScatter" {
+    const si = qs.mlx.stock_indexing;
+
+    // 1. decideGather: gather_front wpt=2 vs wpt=1, general gather, precompiled IDX_NDIM clamp, nidx=0, JIT tail
+    const src_bf16 = makeStockIndexingTestMeta(.bfloat16, &.{ 1024, 64 }, true);
+    const idx_i32 = makeStockIndexingTestMeta(.int32, &.{ 2, 4 }, true);
+    const p1 = try si.decideGather(src_bf16, &.{idx_i32}, &.{0}, &.{ 1, 64 }, 8 * 64);
+    try std.testing.expectEqual(si.GatherKind.gather_front, p1.kind);
+    try std.testing.expectEqual(@as(u32, 2), p1.work_per_thread);
+    try std.testing.expectEqualStrings("gather_frontbfloat16_int32_int_2", p1.stock_kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_gather_front }, p1.backing);
+    try std.testing.expectEqual([3]u32{ 32, 8, 1 }, p1.grid_dims);
+
+    const src_small = makeStockIndexingTestMeta(.bfloat16, &.{ 10, 8 }, true);
+    const p2 = try si.decideGather(src_small, &.{idx_i32}, &.{0}, &.{ 1, 8 }, 8 * 8);
+    try std.testing.expectEqual(@as(u32, 1), p2.work_per_thread);
+    try std.testing.expectEqualStrings("gather_frontbfloat16_int32_int_1", p2.stock_kernel_name.slice());
+
+    const src_f32 = makeStockIndexingTestMeta(.float32, &.{ 1024, 64 }, true);
+    const p3 = try si.decideGather(src_f32, &.{idx_i32}, &.{0}, &.{ 1, 64 }, 8 * 64);
+    try std.testing.expectEqual(@as(u32, 1), p3.work_per_thread);
+    try std.testing.expectEqualStrings("gather_frontfloat32_int32_int_1", p3.stock_kernel_name.slice());
+
+    const idx_nc = makeStockIndexingTestMeta(.int32, &.{ 2, 4 }, false);
+    const p4 = try si.decideGather(src_bf16, &.{idx_nc}, &.{0}, &.{ 1, 64 }, 8 * 64);
+    try std.testing.expectEqual(si.GatherKind.gather_general, p4.kind);
+    try std.testing.expectEqualStrings("gatherbfloat16int32_1_2_int", p4.stock_kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_gather }, p4.backing);
+
+    const src_3d = makeStockIndexingTestMeta(.uint64, &.{ 4, 6, 5 }, true);
+    const idx_r3 = makeStockIndexingTestMeta(.uint64, &.{ 1, 2, 3 }, true);
+    const p5 = try si.decideGather(src_3d, &.{ idx_r3, idx_r3, idx_r3 }, &.{ 0, 1, 2 }, &.{ 1, 1, 1 }, 6);
+    try std.testing.expectEqualStrings("gatheruint64uint64_3_3_int", p5.stock_kernel_name.slice());
+    try std.testing.expectEqualStrings("gatheruint64uint64_3_2_int", p5.dispatch_kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_gather }, p5.backing);
+
+    const p6 = try si.decideGather(src_3d, &.{}, &.{}, &.{ 2, 3, 4 }, 24);
+    try std.testing.expectEqualStrings("gatheruint64_0_0_int", p6.stock_kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_gather }, p6.backing);
+
+    const src_4d = makeStockIndexingTestMeta(.float32, &.{ 2, 2, 2, 2 }, true);
+    const idx_1d_2 = makeStockIndexingTestMeta(.int32, &.{2}, true);
+    const p7 = try si.decideGather(src_4d, &.{ idx_1d_2, idx_1d_2, idx_1d_2, idx_1d_2 }, &.{ 0, 1, 2, 3 }, &.{ 1, 1, 1, 1 }, 2);
+    try std.testing.expectEqual(si.KernelBacking.jit_tail, p7.backing);
+    try std.testing.expectEqualStrings("gatherfloat32int32_4_1_int", p7.dispatch_kernel_name.slice());
+
+    var huge = src_bf16;
+    huge.data_size = @as(u64, std.math.maxInt(i32)) + 1;
+    const p8 = try si.decideGather(huge, &.{idx_i32}, &.{0}, &.{ 1, 64 }, 8 * 64);
+    try std.testing.expect(p8.large);
+    try std.testing.expectEqual(si.KernelBacking.jit_tail, p8.backing);
+    try std.testing.expectEqualStrings("gather_frontbfloat16_int32_int64_t_2", p8.stock_kernel_name.slice());
+
+    // 2. decideGatherAxis and decideScatterAxis
+    const src_c = makeStockIndexingTestMeta(.float16, &.{ 2, 5, 3 }, true);
+    const src_nc = makeStockIndexingTestMeta(.float16, &.{ 2, 5, 3 }, false);
+    const idx_c = makeStockIndexingTestMeta(.uint16, &.{ 2, 4, 3 }, true);
+    const idx_u16_nc = makeStockIndexingTestMeta(.uint16, &.{ 2, 4, 3 }, false);
+    const ga1 = try si.decideGatherAxis(src_c, idx_u16_nc, 1);
+    try std.testing.expectEqualStrings("gather_axisfloat16uint16_intcnc", ga1.kernel_name.slice());
+    try std.testing.expectEqual([3]u32{ 3, 4, 2 }, ga1.grid_dims);
+    try std.testing.expectEqualStrings("gather_axisfloat16uint16_intncc", (try si.decideGatherAxis(src_nc, idx_c, 1)).kernel_name.slice());
+
+    const upd_nc = makeStockIndexingTestMeta(.float16, &.{ 2, 4, 3 }, false);
+    const sa_none = try si.decideScatterAxis(src_c, idx_c, upd_nc, 1, .none);
+    try std.testing.expectEqualStrings("scatter_axisfloat16uint16_none_intncc", sa_none.kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_scatter_axis_none }, sa_none.backing);
+    const sa_sum = try si.decideScatterAxis(src_c, idx_u16_nc, upd_nc, 1, .sum);
+    try std.testing.expectEqualStrings("scatter_axisfloat16uint16_sum_intncnc", sa_sum.kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_scatter_axis_sum }, sa_sum.backing);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, si.decideScatterAxis(makeStockIndexingTestMeta(.int64, &.{ 2, 5, 3 }, true), idx_c, makeStockIndexingTestMeta(.int64, &.{ 2, 4, 3 }, true), 1, .none));
+
+    // 3. decideScatter nwork thresholds + precompiled vs JIT tail + 64-bit refusal
+    const out = makeStockIndexingTestMeta(.float32, &.{ 4, 5 }, true);
+    const idx_1d = makeStockIndexingTestMeta(.int32, &.{100}, true);
+    const upd_1d = makeStockIndexingTestMeta(.float32, &.{ 100, 1, 5 }, true);
+    const s1 = try si.decideScatter(out, &.{idx_1d}, upd_1d, &.{0}, .sum);
+    try std.testing.expectEqual(@as(u32, 1), s1.nwork);
+    try std.testing.expectEqualStrings("scatterfloat32int32_sum_1_updc_true_nwork1_int", s1.kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_scatter_reduce }, s1.backing);
+
+    const s2 = try si.decideScatter(out, &.{makeStockIndexingTestMeta(.int32, &.{ 4, 10 }, true)}, makeStockIndexingTestMeta(.float32, &.{ 4, 10, 1, 5 }, false), &.{0}, .none);
+    try std.testing.expectEqual(@as(u32, 4), s2.nwork);
+    try std.testing.expectEqualStrings("scatterfloat32int32_none_1_updc_false_nwork4_int", s2.kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking{ .precompiled = .kg_ops_mlx_indexing_scatter_none }, s2.backing);
+
+    const s3 = try si.decideScatter(out, &.{makeStockIndexingTestMeta(.int32, &.{ 10, 20 }, true)}, makeStockIndexingTestMeta(.float32, &.{ 10, 20, 1, 5 }, true), &.{0}, .max);
+    try std.testing.expectEqual(@as(u32, 8), s3.nwork);
+    try std.testing.expectEqual(si.KernelBacking.jit_tail, s3.backing);
+    try std.testing.expectEqual(@as(u32, 16), (try si.decideScatter(out, &.{makeStockIndexingTestMeta(.int32, &.{ 20, 20 }, true)}, makeStockIndexingTestMeta(.float32, &.{ 20, 20, 1, 5 }, true), &.{0}, .min)).nwork);
+    try std.testing.expectEqual(@as(u32, 32), (try si.decideScatter(out, &.{makeStockIndexingTestMeta(.int32, &.{ 32, 20 }, true)}, makeStockIndexingTestMeta(.float32, &.{ 32, 20, 1, 5 }, true), &.{0}, .prod)).nwork);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, si.decideScatter(makeStockIndexingTestMeta(.uint64, &.{ 4, 5 }, true), &.{idx_1d}, makeStockIndexingTestMeta(.uint64, &.{ 100, 1, 5 }, true), &.{0}, .none));
+
+    // 4. decideMaskedScatter
+    const m1 = try si.decideMaskedScatter(.bfloat16, 24, 1, makeStockIndexingTestMeta(.bfloat16, &.{ 1, 6, 4 }, true));
+    try std.testing.expectEqualStrings("masked_assign_bfloat16_true", m1.kernel_name.slice());
+    try std.testing.expectEqual(@as(i64, 24), m1.src_batch_size);
+    const m2 = try si.decideMaskedScatter(.bool_, 12, 1, makeStockIndexingTestMeta(.bool_, &.{ 1, 3, 2 }, false));
+    try std.testing.expectEqualStrings("masked_assign_bool__false", m2.kernel_name.slice());
+    try std.testing.expectEqual(@as(i64, 6), m2.src_batch_size);
 }
 
 test {

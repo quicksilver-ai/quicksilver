@@ -112,7 +112,6 @@ mlx_log10	log10
 mlx_logcumsumexp	logcumsumexp
 mlx_logcumsumexp_axis	logcumsumexp
 mlx_logical_xor	logical_xor
-mlx_masked_scatter	masked_scatter
 mlx_matrix_transpose	matrix_transpose
 mlx_median	median
 mlx_median_axis	median
@@ -138,11 +137,6 @@ mlx_reciprocal	reciprocal
 mlx_save	save
 mlx_save_safetensors_writer	src/io.cpp
 mlx_save_writer	src/io.cpp
-mlx_scatter	scatter
-mlx_scatter_add	scatter_add
-mlx_scatter_max	scatter_max
-mlx_scatter_min	scatter_min
-mlx_scatter_prod	scatter_prod
 mlx_searchsorted	searchsorted
 mlx_sinh	sinh
 mlx_slice_dynamic	slice

@@ -513,6 +513,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_segmented.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_segmented_nax.metal",
         "packages/groups/ops/kernels/qs_mlx_ternary.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_gather_front.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_gather_axis.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_gather.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_scatter_axis_none.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_scatter_axis_sum.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_scatter_none.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_scatter_reduce.metal",
+        "packages/groups/ops/kernels/qs_mlx_indexing_masked_scatter.metal",
+        "src/mlx_compat/indexing_jit_preamble.metal",
     }) |wrapper| {
         flatten_ops_steel.addFileArg(b.path(wrapper));
     }

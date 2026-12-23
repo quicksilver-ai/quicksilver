@@ -82,3 +82,11 @@ kernels/qs_mlx_all_steel_gemm_splitk_nax.metal	metal	mlx_stock
 kernels/qs_mlx_all_steel_gemm_thin_nax.metal	metal	mlx_stock
 kernels/qs_mlx_all_unary.metal	metal	mlx_stock
 kernels/qs_mlx_all_fence.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_gather_front.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_gather_axis.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_gather.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_axis_none.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_axis_sum.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_none.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_scatter_reduce.metal	metal	mlx_stock
+kernels/qs_mlx_indexing_masked_scatter.metal	metal	mlx_stock

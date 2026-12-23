@@ -3703,6 +3703,234 @@ static void f_gather_refusals(const row *r) {
     OK(mlx_vector_array_free(v2)); OK(mlx_vector_array_free(v13));
     release(i1); release(i3); release(ib); release(ifl); release(out); release(a);
 }
+
+// Stock MLX v0.33.0 indexing parity form (#1369): exercises gather_front (wpt=1/2), gather
+// (incl. 4-index JIT tail), take/take_axis, gather_axis (cc/ncnc + broadcast), scatter_axis
+// (none/sum + nc + broadcast), scatter (none/add/max/min/prod + nidx=0,1,2,3 + nwork=1,4),
+// and masked_scatter (full/prefix mask, non-contiguous src, broadcast value, OOB true count).
+static void f_stock_indexing_1369(const row *r) {
+    const int *d=r->dims;
+    switch(r->param) {
+        case 0: { // take_axis axis=0 -> gather_front wpt=2 (sizeof<4, slice>8) / wpt=1 (sizeof>=4)
+            mlx_array a=in(r,0);
+            mlx_array idx=ints(MLX_INT32,(int64_t[]){0,-1,3,-d[0],2,1},(int[]){2,3},2);
+            RUN(mlx_take_axis(&y,a,idx,0,s));
+            release(idx); release(a);
+            break;
+        }
+        case 1: { // take_axis axis=0 -> gather_front wpt=1 (slice_size == 8) with int64 indices
+            mlx_array a=in(r,0);
+            mlx_array idx=ints(MLX_INT64,(int64_t[]){-1,0,4,-d[0],2},(int[]){5},1);
+            RUN(mlx_take_axis(&y,a,idx,0,s));
+            release(idx); release(a);
+            break;
+        }
+        case 2: { // take_axis axis=1 on 3D (general gather + transpose + squeeze)
+            mlx_array a=in(r,0);
+            mlx_array idx=ints(MLX_INT16,(int64_t[]){-1,0,2,-d[1]},(int[]){2,2},2);
+            RUN(mlx_take_axis(&y,a,idx,1,s));
+            release(idx); release(a);
+            break;
+        }
+        case 3: { // take on transposed + reversed source
+            mlx_array a=in(r,0), t=mlx_array_new(), rev=mlx_array_new();
+            OK(mlx_transpose_axes(&t,a,(int[]){2,0,1},3,s));
+            OK(mlx_slice(&rev,t,(int[]){d[2]-1,d[0]-1,d[1]-1},3,(int[]){0,0,0},3,(int[]){-1,-1,-1},3,s));
+            mlx_array idx=ints(MLX_INT32,(int64_t[]){0,-1,7,-5,12,3},(int[]){2,3},2);
+            RUN(mlx_take(&y,rev,idx,s));
+            release(idx); release(rev); release(t); release(a);
+            break;
+        }
+        case 4: { // take_along_axis cc with uint16 indices
+            mlx_array a=in(r,0);
+            mlx_array idx=ints(MLX_UINT16,(int64_t[]){
+                0,2,1,3, 4,1,0,2, 3,0,4,1,
+                1,3,2,0, 2,4,1,3, 0,1,3,4
+            },(int[]){2,3,4},3);
+            RUN(mlx_take_along_axis(&y,a,idx,1,s));
+            release(idx); release(a);
+            break;
+        }
+        case 5: { // take_along_axis ncnc (transposed src + transposed int8 idx with broadcast + negative wrap)
+            mlx_array a=in(r,0), at=mlx_array_new();
+            OK(mlx_transpose_axes(&at,a,(int[]){1,0,2},3,s)); // [d1, d0, d2] = [6, 4, 5]
+            mlx_array raw2=ints(MLX_INT8,(int64_t[]){-1,0,2,-4, 1,-2,3,0, -3,1,0,-1, 2,-1,0,1, -2,3,1,-4},(int[]){5,4},2);
+            mlx_array rt2=mlx_array_new(), idx2=mlx_array_new();
+            OK(mlx_transpose_axes(&rt2,raw2,(int[]){1,0},2,s)); // [4, 5] non-contiguous
+            OK(mlx_expand_dims(&idx2,rt2,0,s));                 // [1, 4, 5] broadcasts dim 0 -> 6
+            RUN(mlx_take_along_axis(&y,at,idx2,1,s));
+            release(idx2); release(rt2); release(raw2); release(at); release(a);
+            break;
+        }
+        case 6: { // put_along_axis: strictly unique indices per lane (k=0,1,2 -> distinct mod 6), transposed nc upd + negative wrap
+            mlx_array a=in(r,0); // [4, 6, 5]
+            int8_t idx_vals[4*3*5];
+            for(int o=0;o<4;o++) for(int k=0;k<3;k++) for(int inn=0;inn<5;inn++) {
+                int v=(k*2+o+inn)%6;
+                idx_vals[(o*3+k)*5+inn]=(int8_t)((k==1)?(v-6):v);
+            }
+            mlx_array idx=mlx_array_new_data(idx_vals,(int[]){4,3,5},3,MLX_INT8);
+            mlx_array u0=make(r->dt,(int[]){5,3,4},3,r->seeds[1]), ut=mlx_array_new();
+            OK(mlx_transpose_axes(&ut,u0,(int[]){2,1,0},3,s)); // [4, 3, 5] non-contiguous
+            RUN(mlx_put_along_axis(&y,a,idx,ut,1,s));
+            release(ut); release(u0); release(idx); release(a);
+            break;
+        }
+        case 7: { // scatter_add_axis: unique indices per lane + scalar/broadcast upd + non-contiguous idx
+            mlx_array a=in(r,0); // [4, 6, 5]
+            mlx_array raw=ints(MLX_INT16,(int64_t[]){
+                0,-1,2, 1,-2,3, 2,-3,4, 3,-4,5, 4,-5,0
+            },(int[]){5,3},2);
+            mlx_array it=mlx_array_new(), idx=mlx_array_new();
+            OK(mlx_transpose_axes(&it,raw,(int[]){1,0},2,s)); // [3, 5] non-contiguous
+            OK(mlx_expand_dims(&idx,it,0,s));                 // [1, 3, 5] broadcasts dim 0 -> 4
+            mlx_array upd=make(r->dt,(int[]){4,3,5},3,r->seeds[1]);
+            RUN(mlx_scatter_add_axis(&y,a,idx,upd,1,s));
+            release(upd); release(idx); release(it); release(raw); release(a);
+            break;
+        }
+        case 8: { // mlx_scatter (None), nidx=1, updc=true, unique indices + negative wrap
+            mlx_array a=in(r,0); // [6, 5]
+            mlx_array i0=ints(MLX_INT32,(int64_t[]){0,-1,3,1},(int[]){4},1);
+            mlx_array upd=make(r->dt,(int[]){4,1,5},3,r->seeds[1]);
+            mlx_vector_array v=mlx_vector_array_new_data(&i0,1);
+            RUN(mlx_scatter(&y,a,v,upd,(int[]){0},1,s));
+            OK(mlx_vector_array_free(v));
+            release(upd); release(i0); release(a);
+            break;
+        }
+        case 9: { // mlx_scatter_add (Sum), nidx=2 (int32 + uint16 broadcast), updc=false (transposed upd)
+            mlx_array a=in(r,0); // [4, 6, 5]
+            mlx_array i0=ints(MLX_INT32,(int64_t[]){0,-1,2},(int[]){3,1},2);
+            mlx_array i1=ints(MLX_UINT16,(int64_t[]){1,4},(int[]){1,2},2);
+            mlx_array u0=make(r->dt,(int[]){5,2,3},3,r->seeds[1]), ut=mlx_array_new(), upd=mlx_array_new();
+            OK(mlx_transpose_axes(&ut,u0,(int[]){2,1,0},3,s)); // [3, 2, 5] non-contiguous
+            OK(mlx_reshape(&upd,ut,(int[]){3,2,1,1,5},5,s));   // non-contiguous [3, 2, 1, 1, 5]
+            mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){i0,i1},2);
+            RUN(mlx_scatter_add(&y,a,v,upd,(int[]){0,1},2,s));
+            OK(mlx_vector_array_free(v));
+            release(upd); release(ut); release(u0); release(i1); release(i0); release(a);
+            break;
+        }
+        case 10: { // mlx_scatter_max (Max), nidx=1, idx_ndim=2 with idx_to_out=2 -> nwork=4, updc=true
+            mlx_array a=in(r,0); // [4, 5] (size=20)
+            int32_t ids[40];
+            for(int k=0;k<40;k++) ids[k]=(k*3+1)%4;
+            mlx_array i0=mlx_array_new_data(ids,(int[]){4,10},2,MLX_INT32); // idx_size=40 -> idx_to_out=2 -> nwork=4
+            mlx_array upd=make(r->dt,(int[]){4,10,1,5},4,r->seeds[1]);
+            mlx_vector_array v=mlx_vector_array_new_data(&i0,1);
+            RUN(mlx_scatter_max(&y,a,v,upd,(int[]){0},1,s));
+            OK(mlx_vector_array_free(v));
+            release(upd); release(i0); release(a);
+            break;
+        }
+        case 11: { // mlx_scatter_min (Min), nidx=1, idx_ndim=2 (nwork=4), updc=false
+            mlx_array a=in(r,0); // [4, 5]
+            int32_t ids[40];
+            for(int k=0;k<40;k++) ids[k]=((k*5+2)%4)-((k%3==0)?4:0); // mix positive and negative
+            mlx_array i0=mlx_array_new_data(ids,(int[]){4,10},2,MLX_INT32);
+            mlx_array u0=make(r->dt,(int[]){5,10,4},3,r->seeds[1]), ut=mlx_array_new(), upd=mlx_array_new();
+            OK(mlx_transpose_axes(&ut,u0,(int[]){2,1,0},3,s)); // [4, 10, 5] non-contiguous
+            OK(mlx_expand_dims(&upd,ut,2,s));                  // [4, 10, 1, 5] non-contiguous
+            mlx_vector_array v=mlx_vector_array_new_data(&i0,1);
+            RUN(mlx_scatter_min(&y,a,v,upd,(int[]){0},1,s));
+            OK(mlx_vector_array_free(v));
+            release(upd); release(ut); release(u0); release(i0); release(a);
+            break;
+        }
+        case 12: { // mlx_scatter_prod (Prod), nidx=1 with int64 indices, unique destinations
+            mlx_array a=in(r,0); // [6, 5]
+            mlx_array i0=ints(MLX_INT64,(int64_t[]){1,-1,4,0},(int[]){4},1);
+            mlx_array upd=make(r->dt,(int[]){4,1,5},3,r->seeds[1]);
+            mlx_vector_array v=mlx_vector_array_new_data(&i0,1);
+            RUN(mlx_scatter_prod(&y,a,v,upd,(int[]){0},1,s));
+            OK(mlx_vector_array_free(v));
+            release(upd); release(i0); release(a);
+            break;
+        }
+        case 13: { // mlx_masked_scatter: full-rank mask + non-contiguous strided src + extra true positions beyond src
+            mlx_array a=in(r,0); // [4, 5]
+            mlx_array mask=ints(MLX_BOOL,(int64_t[]){
+                1,0,1,0,1,
+                0,1,1,0,0,
+                1,1,0,1,0,
+                0,1,0,1,1
+            },(int[]){4,5},2); // 11 trues; src has only 8 elements -> last 3 trues keep a's values
+            mlx_array s1=make(r->dt,(int[]){16},1,r->seeds[1]), src_nc=mlx_array_new();
+            OK(mlx_slice(&src_nc,s1,(int[]){0},1,(int[]){16},1,(int[]){2},1,s)); // [8] stride 2 -> non-contiguous!
+            RUN(mlx_masked_scatter(&y,a,mask,src_nc,s));
+            release(src_nc); release(s1); release(mask); release(a);
+            break;
+        }
+        case 14: { // mlx_masked_scatter: prefix mask [4] on [4, 5] + broadcast value [3, 1] -> [3, 5]
+            mlx_array a=in(r,0); // [4, 5]
+            mlx_array mask=ints(MLX_BOOL,(int64_t[]){1,0,1,1},(int[]){4},1);
+            mlx_array src=make(r->dt,(int[]){3,1},2,r->seeds[1]);
+            RUN(mlx_masked_scatter(&y,a,mask,src,s));
+            release(src); release(mask); release(a);
+            break;
+        }
+        case 15: { // Counted JIT tail: 4-index gather (nidx=4) on [2, 3, 2, 3]
+            mlx_array a=in(r,0);
+            mlx_array i0=ints(MLX_INT32,(int64_t[]){0,-1,1},(int[]){3},1);
+            mlx_array i1=ints(MLX_INT32,(int64_t[]){2,0,-1},(int[]){3},1);
+            mlx_array i2=ints(MLX_INT32,(int64_t[]){1,0,1},(int[]){3},1);
+            mlx_array i3=ints(MLX_INT32,(int64_t[]){-1,1,0},(int[]){3},1);
+            mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){i0,i1,i2,i3},4);
+            RUN(mlx_gather(&y,a,v,(int[]){0,1,2,3},4,(int[]){1,1,1,1},4,s));
+            OK(mlx_vector_array_free(v));
+            release(i3); release(i2); release(i1); release(i0); release(a);
+            break;
+        }
+    }
+}
+
+static void f_stock_indexing_refusals(const row *r) {
+    mlx_array a=in(r,0), out=mlx_array_new(); // [4, 5] float32
+    mlx_array a64=make(MLX_INT64,(int[]){4,5},2,r->seeds[0]);
+    mlx_array u64=make(MLX_UINT64,(int[]){4,5},2,r->seeds[0]);
+    mlx_array idx2=ints(MLX_INT32,(int64_t[]){0,1,2,3, 1,2,3,0},(int[]){4,2},2);
+    mlx_array upd2=make(MLX_FLOAT32,(int[]){4,2},2,11);
+    mlx_array upd64=make(MLX_INT64,(int[]){4,2},2,11);
+    mlx_array i1=ints(MLX_INT32,(int64_t[]){0,1},(int[]){2},1);
+    mlx_array ib=ints(MLX_BOOL,(int64_t[]){1,0},(int[]){2},1);
+    mlx_array ifl=make(MLX_FLOAT32,(int[]){2},1,7);
+    mlx_array su=make(MLX_FLOAT32,(int[]){2,1,5},3,13);
+    mlx_array su64=make(MLX_INT64,(int[]){2,1,5},3,13);
+    mlx_array bad_su=make(MLX_FLOAT32,(int[]){2,2,6},3,13);
+    mlx_array m_bad_dt=ints(MLX_INT32,(int64_t[]){1,0,1,0},(int[]){4},1);
+    mlx_array m_bad_sh=ints(MLX_BOOL,(int64_t[]){1,0,1},(int[]){3},1);
+    mlx_array m_ok=ints(MLX_BOOL,(int64_t[]){1,0,1,0},(int[]){4},1);
+    mlx_array v_bad_nd=make(MLX_FLOAT32,(int[]){2,2,5},3,17);
+    mlx_vector_array v1=mlx_vector_array_new_data(&i1,1);
+    mlx_vector_array vb=mlx_vector_array_new_data(&ib,1);
+    mlx_vector_array vf=mlx_vector_array_new_data(&ifl,1);
+    mlx_vector_array v2=mlx_vector_array_new_data((mlx_array[]){i1,i1},2);
+
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[12];
+    refused[0]=(mlx_put_along_axis(&out,a64,idx2,upd64,1,s)!=0 || mlx_array_eval(out)!=0);
+    refused[1]=(mlx_scatter_add_axis(&out,u64,idx2,upd64,1,s)!=0 || mlx_array_eval(out)!=0);
+    refused[2]=(mlx_scatter(&out,a64,v1,su64,(int[]){0},1,s)!=0 || mlx_array_eval(out)!=0);
+    refused[3]=(mlx_scatter_add(&out,u64,v1,su64,(int[]){0},1,s)!=0 || mlx_array_eval(out)!=0);
+    // Note: stock ops.cpp:4138 throws raw `const char*` on bool scatter indices (uncaught by mlx-c);
+    // test mismatched axes/indices count instead here.
+    refused[4]=mlx_scatter(&out,a,v2,su,(int[]){0},1,s)!=0;
+    refused[5]=mlx_scatter(&out,a,vf,su,(int[]){0},1,s)!=0;
+    refused[6]=mlx_scatter(&out,a,v2,su,(int[]){0,0},2,s)!=0;
+    refused[7]=mlx_scatter(&out,a,v1,bad_su,(int[]){0},1,s)!=0;
+    refused[8]=mlx_take_along_axis(&out,a,i1,1,s)!=0;
+    refused[9]=mlx_masked_scatter(&out,a,m_bad_dt,upd2,s)!=0;
+    refused[10]=mlx_masked_scatter(&out,a,m_bad_sh,upd2,s)!=0;
+    refused[11]=mlx_masked_scatter(&out,a,m_ok,v_bad_nd,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,12);
+
+    OK(mlx_vector_array_free(v2)); OK(mlx_vector_array_free(vf)); OK(mlx_vector_array_free(vb)); OK(mlx_vector_array_free(v1));
+    release(v_bad_nd); release(m_ok); release(m_bad_sh); release(m_bad_dt); release(bad_su); release(su64); release(su);
+    release(ifl); release(ib); release(i1); release(upd64); release(upd2); release(idx2); release(u64); release(a64);
+    release(out); release(a);
+}
 static void f_flatten(const row *r) {
     static const int cases[][2]={{0,-1},{1,2},{-2,-1},{1,1},{-10,10}};
     mlx_array x=in(r,0);
