@@ -300,8 +300,84 @@ const TinyConstSlot = struct {
 };
 
 const MAX_GPU_STREAMS: usize = root.pool.MAX_STREAMS;
-const EpochVec = root.pool.EpochVec;
-const ZERO_EPOCHS = root.pool.ZERO_EPOCHS;
+
+/// Process-wide monotonic runtime-stream identity counter for `RuntimeEpoch` (`#1317` / `#777`).
+var g_next_stream_rt_id: std.atomic.Value(u64) = .init(0);
+
+/// Single-owner runtime-scoped GPU stream epoch (`#1317` / `#777`).
+///
+/// Packs monotonic `(rt_id: u24, seq: u40)` into a single lock-free `u64`:
+/// - `_raw == 0` (`none`): no GPU write / already finished.
+/// - upper 24 bits: `rt_id` (`1 .. MAX_RT_ID`), monotonically incremented on each `ActiveStream` init.
+/// - lower 40 bits: stream-local sequence number (`1 .. MAX_SEQ`).
+///
+/// Unsigned `u64` ordering is lexicographic in `(rt_id, seq)`: any epoch from a live runtime
+/// `(rt2, 1)` is strictly greater than any epoch from a prior dead runtime `(rt1, N)`, so
+/// `AtomicRuntimeEpoch.fetchMax` atomically supersedes stale-runtime epochs in one RMW without tearing.
+///
+/// Ownership rule (`#1317`): only `ActiveStream.openRuntimeEpoch` opens a `RuntimeEpoch` against
+/// `self.rt_id`; any epoch whose `rt_id != self.rt_id` resolves to `EPOCH_NONE` (`0`) because
+/// `shutdown()` already drained every previous runtime.
+pub const RuntimeEpoch = struct {
+    pub const RT_ID_BITS: u6 = 24;
+    pub const SEQ_BITS: u6 = 40;
+    pub const SEQ_MASK: u64 = (@as(u64, 1) << SEQ_BITS) - 1;
+    pub const MAX_RT_ID: u64 = (@as(u64, 1) << RT_ID_BITS) - 1;
+    pub const MAX_SEQ: u64 = SEQ_MASK;
+    pub const none: RuntimeEpoch = .{ ._raw = 0 };
+
+    comptime {
+        std.debug.assert(@as(usize, RT_ID_BITS) + @as(usize, SEQ_BITS) == 64);
+    }
+
+    _raw: u64 = 0,
+
+    fn init(rt_id: u64, seq: u64) RuntimeEpoch {
+        if (seq == EPOCH_NONE) return .none;
+        std.debug.assert(rt_id > 0 and rt_id <= MAX_RT_ID);
+        std.debug.assert(seq <= MAX_SEQ);
+        return .{ ._raw = (rt_id << SEQ_BITS) | seq };
+    }
+
+    pub inline fn isNone(self: RuntimeEpoch) bool {
+        return self._raw == 0;
+    }
+
+    pub inline fn eql(self: RuntimeEpoch, other: RuntimeEpoch) bool {
+        return self._raw == other._raw;
+    }
+
+    inline fn latest(a: RuntimeEpoch, b: RuntimeEpoch) RuntimeEpoch {
+        return if (a._raw >= b._raw) a else b;
+    }
+
+    /// Opened exclusively by `ActiveStream.openRuntimeEpoch`: returns `EPOCH_NONE` (`0`) for
+    /// `.none` or any epoch belonging to a different (dead) runtime, else the stream-local `seq`.
+    inline fn resolveForRuntime(self: RuntimeEpoch, active_rt_id: u64) u64 {
+        if (self._raw == 0) return EPOCH_NONE;
+        if ((self._raw >> SEQ_BITS) != active_rt_id) return EPOCH_NONE;
+        return self._raw & SEQ_MASK;
+    }
+};
+
+const AtomicRuntimeEpoch = struct {
+    raw: std.atomic.Value(u64) = .init(0),
+
+    inline fn init(ep: RuntimeEpoch) AtomicRuntimeEpoch {
+        return .{ .raw = .init(ep._raw) };
+    }
+
+    inline fn load(self: *const AtomicRuntimeEpoch, comptime order: std.builtin.AtomicOrder) RuntimeEpoch {
+        return .{ ._raw = self.raw.load(order) };
+    }
+
+    inline fn fetchMax(self: *AtomicRuntimeEpoch, ep: RuntimeEpoch, comptime order: std.builtin.AtomicOrder) RuntimeEpoch {
+        return .{ ._raw = self.raw.fetchMax(ep._raw, order) };
+    }
+};
+
+const RuntimeEpochVec = [MAX_GPU_STREAMS]RuntimeEpoch;
+const ZERO_RT_EPOCHS: RuntimeEpochVec = @splat(.none);
 
 // Test-only hook invoked inside `ConstRingCore.destroyCore` immediately before freeing the
 // backing ring `Buffer` so G2 / H7 can verify exact teardown ordering (P17).
@@ -710,6 +786,7 @@ pub fn setTestAfterHandlerUnlockHookForTest(hook: ?TestAfterHandlerUnlockHook) v
 }
 
 const ActiveStream = struct {
+    rt_id: u64 = 0,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     open_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
     queue: ext.Stream = undefined,
@@ -766,6 +843,9 @@ const ActiveStream = struct {
         hold_ctx: *ext.HoldContext,
         flush_policy: root.FlushPolicy,
     ) void {
+        const rid = g_next_stream_rt_id.fetchAdd(1, .monotonic) + 1;
+        std.debug.assert(rid <= RuntimeEpoch.MAX_RT_ID);
+        self.rt_id = rid;
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
         self.queue = queue;
@@ -860,7 +940,47 @@ const ActiveStream = struct {
 
     /// Only called under `self.mu` by `openEagerLocked`, `openExternalLocked`, and `replaceExternalLocked`.
     fn nextEpoch(self: *ActiveStream) u64 {
-        return self.next_epoch_counter.fetchAdd(1, .monotonic) + 1;
+        const next = self.next_epoch_counter.fetchAdd(1, .monotonic) + 1;
+        if (next > RuntimeEpoch.MAX_SEQ) @panic("ActiveStream.nextEpoch: sequence overflow");
+        return next;
+    }
+
+    /// Single owner for opening an opaque `RuntimeEpoch` against this stream's `rt_id` (`#1317`).
+    /// Any epoch from a different (dead) runtime resolves to `EPOCH_NONE` (already drained).
+    inline fn openRuntimeEpoch(self: *const ActiveStream, ep: RuntimeEpoch) u64 {
+        return ep.resolveForRuntime(self.rt_id);
+    }
+
+    inline fn tagEpoch(self: *const ActiveStream, seq: u64) RuntimeEpoch {
+        return RuntimeEpoch.init(self.rt_id, seq);
+    }
+
+    fn currentOpenRuntimeEpochFast(self: *const ActiveStream) RuntimeEpoch {
+        return self.tagEpoch(self.currentOpenEpochFast());
+    }
+
+    fn openRuntimeEpochLocked(self: *const ActiveStream) RuntimeEpoch {
+        return self.tagEpoch(self.openEpochLocked());
+    }
+
+    inline fn belongsToStream(self: *const ActiveStream, ep: RuntimeEpoch) bool {
+        return self.openRuntimeEpoch(ep) > EPOCH_NONE;
+    }
+
+    fn isRuntimeEpochTerminal(self: *ActiveStream, target: RuntimeEpoch) bool {
+        return self.isEpochTerminal(self.openRuntimeEpoch(target));
+    }
+
+    fn isRuntimeEpochCompleted(self: *ActiveStream, target: RuntimeEpoch) bool {
+        return self.isEpochCompleted(self.openRuntimeEpoch(target));
+    }
+
+    fn waitForRuntimeEpoch(self: *ActiveStream, target: RuntimeEpoch) ext.Error!void {
+        try self.waitForEpoch(self.openRuntimeEpoch(target));
+    }
+
+    fn flushAsyncIfRuntimeEpoch(self: *ActiveStream, target: RuntimeEpoch) ext.Error!void {
+        try self.flushAsyncIfEpoch(self.openRuntimeEpoch(target));
     }
 
     fn setOpenSlotLocked(self: *ActiveStream, slot: OpenSlot) void {
@@ -1385,7 +1505,7 @@ const ActiveStream = struct {
     }
 
     /// Commits the open `.external` slot (validating `token`) and transitions `open -> .none`.
-    fn commitExternal(self: *ActiveStream, token: u64, wait_completed: bool) ext.Error!struct { committed_epoch: u64, timing: ext.GpuTiming } {
+    fn commitExternal(self: *ActiveStream, token: u64, wait_completed: bool) ext.Error!struct { committed_epoch: RuntimeEpoch, timing: ext.GpuTiming } {
         var ep: u64 = EPOCH_NONE;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
@@ -1409,11 +1529,12 @@ const ActiveStream = struct {
             _ = std.c.pthread_cond_broadcast(&self.open_cv);
         }
 
+        const tagged = self.tagEpoch(ep);
         if (wait_completed) {
             const timing = try self.waitForEpochSucceededWithTiming(ep);
-            return .{ .committed_epoch = ep, .timing = timing };
+            return .{ .committed_epoch = tagged, .timing = timing };
         }
-        return .{ .committed_epoch = ep, .timing = .{} };
+        return .{ .committed_epoch = tagged, .timing = .{} };
     }
 
     /// Commits a queue-ordered, signal-only command buffer for an aborted epoch `ep` so the GPU
@@ -1469,9 +1590,9 @@ const ActiveStream = struct {
 
     /// Counts a box the open eager CB is about to bind, once per root buffer and CB, as stock's
     /// `CommandEncoder::set_input_array` does. Call it before `markUsed` / `markWritten`.
-    inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: u64) void {
+    inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: RuntimeEpoch) void {
         if (!self.flush_policy.usesMlxRule()) return;
-        if (box.rootBox().use_epochs[0].load(.monotonic) == ep) return;
+        if (box.rootBox().use_epochs[0].load(.monotonic).eql(ep)) return;
         self.pending_elems += box.meta().elemCount();
     }
 
@@ -1848,6 +1969,7 @@ const Runtime = struct {
         _ = self.pool.setCacheLimit(memory_default);
         var stream_ev = try self.ctx.dev.createEvent();
         errdefer stream_ev.deinit();
+        if (g_next_stream_rt_id.load(.monotonic) >= RuntimeEpoch.MAX_RT_ID) return ext.Error.UnsupportedOperation;
         self.streams[0].initInPlace(
             self.ctx.queue,
             self.ctx.queue,
@@ -1934,15 +2056,15 @@ const Runtime = struct {
         try self.streams[0].sync();
     }
 
-    fn waitForEpochs(self: *Runtime, eps: EpochVec) ext.Error!void {
-        if (eps[0] > EPOCH_NONE) {
-            try self.streams[0].waitForEpoch(eps[0]);
+    fn waitForEpochs(self: *Runtime, eps: RuntimeEpochVec) ext.Error!void {
+        if (!eps[0].isNone()) {
+            try self.streams[0].waitForRuntimeEpoch(eps[0]);
         }
     }
 
-    fn flushEpochs(self: *Runtime, eps: EpochVec) ext.Error!void {
-        if (eps[0] > EPOCH_NONE) {
-            try self.streams[0].flushAsyncIfEpoch(eps[0]);
+    fn flushEpochs(self: *Runtime, eps: RuntimeEpochVec) ext.Error!void {
+        if (!eps[0].isNone()) {
+            try self.streams[0].flushAsyncIfRuntimeEpoch(eps[0]);
         }
     }
 };
@@ -2263,12 +2385,12 @@ pub const ActiveSession = struct {
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
 
     /// Reads the active session's epoch through `RuntimeOwner` (zero raw `*ActiveStream` pointer).
-    fn currentEpoch(self: *const ActiveSession) u64 {
-        if (self.record_only or self.owner_rt_id == 0 or self.direct_token == 0) return EPOCH_NONE;
-        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return EPOCH_NONE;
+    fn currentEpoch(self: *const ActiveSession) RuntimeEpoch {
+        if (self.record_only or self.owner_rt_id == 0 or self.direct_token == 0) return .none;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return .none;
         defer lease.release();
-        if (lease.rt.ctx.id != self.owner_rt_id) return EPOCH_NONE;
-        return lease.rt.streams[0].currentOpenEpochFast();
+        if (lease.rt.ctx.id != self.owner_rt_id) return .none;
+        return lease.rt.streams[0].currentOpenRuntimeEpochFast();
     }
 };
 
@@ -2278,7 +2400,7 @@ const ResolvedSession = struct {
     enc: *ext.Encoder,
     wave_engine: ?*root.WaveEngine,
     stream: ?*ActiveStream,
-    ep: u64,
+    ep: RuntimeEpoch,
 
     inline fn release(self: ResolvedSession) void {
         if (self.lease) |l| l.release();
@@ -2296,7 +2418,7 @@ fn resolveSessionRuntime(sess: *const ActiveSession) ext.Error!ResolvedSession {
             .enc = sess.enc,
             .wave_engine = sess.wave_engine,
             .stream = null,
-            .ep = EPOCH_NONE,
+            .ep = .none,
         };
     }
     const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
@@ -2309,7 +2431,7 @@ fn resolveSessionRuntime(sess: *const ActiveSession) ext.Error!ResolvedSession {
             .enc = sess.enc,
             .wave_engine = null,
             .stream = null,
-            .ep = EPOCH_NONE,
+            .ep = .none,
         };
     }
     const st = &lease.rt.streams[0];
@@ -2320,7 +2442,7 @@ fn resolveSessionRuntime(sess: *const ActiveSession) ext.Error!ResolvedSession {
         .enc = enc,
         .wave_engine = &st.wave_engine,
         .stream = st,
-        .ep = st.currentOpenEpochFast(),
+        .ep = st.currentOpenRuntimeEpochFast(),
     };
 }
 
@@ -2406,11 +2528,12 @@ pub fn currentSession() ?*ActiveSession {
 
 /// Wait ONLY for `target_epoch` on stream 0's inflight ring without blocking on
 /// newer queued command buffers (e.g. overlapped next-round draft CB at `target_epoch + 1`).
-pub fn waitForEpoch(target_epoch: u64) ext.Error!void {
-    if (target_epoch == 0) return;
+/// An epoch from a shut-down runtime counts as already finished (`#1317`).
+pub fn waitForEpoch(target_epoch: RuntimeEpoch) ext.Error!void {
+    if (target_epoch.isNone()) return;
     if (RuntimeOwner.tryAcquireExisting()) |lease| {
         defer lease.release();
-        try lease.rt.streams[0].waitForEpoch(target_epoch);
+        try lease.rt.streams[0].waitForRuntimeEpoch(target_epoch);
     }
 }
 
@@ -2422,9 +2545,9 @@ pub fn syncAll() ext.Error!void {
     }
 }
 
-/// Return the stream-0 GPU timeline write epoch of `arr`'s backing buffer (`0` = static / CPU-ready).
-pub fn arrayWriteEpoch(arr: mlx_array) u64 {
-    const box = rawBoxFromArr(arr) orelse return 0;
+/// Return the stream-0 GPU timeline write epoch of `arr`'s backing buffer (`.none` = static / CPU-ready).
+pub fn arrayWriteEpoch(arr: mlx_array) RuntimeEpoch {
+    const box = rawBoxFromArr(arr) orelse return .none;
     return box.rootBox().write_epochs[0].load(.acquire);
 }
 
@@ -3075,8 +3198,8 @@ pub const ArrayBox = struct {
     hold: ext.Hold = undefined,
     has_hold: bool = false,
     host_refs: std.atomic.Value(u32) = .init(1),
-    use_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
-    write_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
+    use_epochs: [MAX_GPU_STREAMS]AtomicRuntimeEpoch = @splat(.init(.none)),
+    write_epochs: [MAX_GPU_STREAMS]AtomicRuntimeEpoch = @splat(.init(.none)),
     /// Private backing tensor: external callers MUST go through `meta()` (metadata only),
     /// `gpuTensor()` (materializes lazy init), `ensureHostReadable()` + `hostPtrAfterEnsure()`,
     /// or `outputTensor()` (freshly allocated outputs).
@@ -3410,19 +3533,22 @@ pub const ArrayBox = struct {
         };
     }
 
-    fn snapshotWriteEpochs(self: *const ArrayBox) EpochVec {
-        var eps: EpochVec = ZERO_EPOCHS;
+    fn snapshotWriteEpochs(self: *const ArrayBox) RuntimeEpochVec {
+        var eps: RuntimeEpochVec = ZERO_RT_EPOCHS;
         inline for (0..MAX_GPU_STREAMS) |k| {
             eps[k] = self.write_epochs[k].load(.acquire);
         }
         return eps;
     }
 
-    fn hasAnyWriteEpoch(self: *const ArrayBox) bool {
-        inline for (0..MAX_GPU_STREAMS) |k| {
-            if (self.write_epochs[k].load(.acquire) > 0) return true;
-        }
-        return false;
+    /// True iff this root box carries a write epoch belonging to the currently active `Runtime`.
+    /// Any write epoch from a dead/shut-down runtime counts as finished (`#1317` D4).
+    fn hasWriteEpochInActiveRuntime(self: *const ArrayBox) bool {
+        const we = self.write_epochs[0].load(.acquire);
+        if (we.isNone()) return false;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return false;
+        defer lease.release();
+        return lease.rt.streams[0].belongsToStream(we);
     }
 
     /// Lazily wires `.managed_payload` (mmap'd model weights) buffers into the owning queue's
@@ -3456,15 +3582,15 @@ pub const ArrayBox = struct {
         }
     }
 
-    fn markUsed(self: *ArrayBox, ep: u64) void {
-        if (ep == 0) return;
+    fn markUsed(self: *ArrayBox, ep: RuntimeEpoch) void {
+        if (ep.isNone()) return;
         const rb = self.rootBox();
         rb.ensureGpuResident();
         _ = rb.use_epochs[0].fetchMax(ep, .acq_rel);
     }
 
-    fn markWritten(self: *ArrayBox, ep: u64) void {
-        if (ep == 0) return;
+    fn markWritten(self: *ArrayBox, ep: RuntimeEpoch) void {
+        if (ep.isNone()) return;
         const rb = self.rootBox();
         rb.ensureGpuResident();
         _ = rb.use_epochs[0].fetchMax(ep, .acq_rel);
@@ -3593,7 +3719,7 @@ fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
     if (tls_session) |sess| {
         if (sess.record_only) {
             const in_cap_arena = if (sess.arena) |ar| (rb._tensor_raw.mtlBuf() == ar.buf.raw) else false;
-            if (in_cap_arena or rb._tensor_raw.patchId() != null or rb.hasAnyWriteEpoch()) {
+            if (in_cap_arena or rb._tensor_raw.patchId() != null or rb.hasWriteEpochInActiveRuntime()) {
                 sess.non_recordable = true;
             }
             return;
@@ -4258,7 +4384,7 @@ fn encodeOpImpl(
         } else if (rs.wave_engine) |we| {
             wavePrepareOp(we, rs.enc, inputs, eff_outputs, .read_only);
         }
-        if (rs.ep != EPOCH_NONE) {
+        if (!rs.ep.isNone()) {
             for (inputs) |ib| ib.markUsed(rs.ep);
             for (eff_outputs) |ob| ob.markWritten(rs.ep);
         }
@@ -4294,7 +4420,7 @@ fn encodeOpImpl(
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     try st.openEagerLocked();
-    const ep = st.openEpochLocked();
+    const ep = st.openRuntimeEpochLocked();
     for (inputs) |ib| {
         st.noteBindLocked(ib, ep);
         ib.markUsed(ep);
@@ -4504,7 +4630,7 @@ fn encodeCustomOp(
         } else if (rs.wave_engine) |we| {
             wavePrepareOp(we, rs.enc, inputs, eff_outputs, input_access);
         }
-        if (rs.ep != EPOCH_NONE) {
+        if (!rs.ep.isNone()) {
             for (inputs, 0..) |ib, idx| {
                 if (input_access.isWritten(idx)) {
                     ib.markWritten(rs.ep);
@@ -4571,7 +4697,7 @@ fn encodeCustomOp(
     }
 
     try st.openEagerLocked();
-    const ep = st.openEpochLocked();
+    const ep = st.openRuntimeEpochLocked();
     for (inputs, 0..) |ib, idx| {
         st.noteBindLocked(ib, ep);
         if (input_access.isWritten(idx)) {
@@ -4688,7 +4814,7 @@ pub const NativeDirectSession = struct {
     /// End encoding, signal the timeline event, commit residency, submit asynchronously into
     /// `ActiveStream`'s inflight ring (ZERO host wait), and return the submitted epoch.
     /// Refuses if a nested capture sits on top of the session stack (S09) or Runtime changed.
-    pub fn commitAsync(self: *NativeDirectSession) ext.Error!u64 {
+    pub fn commitAsync(self: *NativeDirectSession) ext.Error!RuntimeEpoch {
         const sess = self.session orelse return ext.Error.CommandBufferCommitFailed;
         if (self.token == 0 or self.rt_id == 0) return ext.Error.CommandBufferCommitFailed;
         // S09: refuse committing if another session (e.g. NativeGraph capture) is on top of stack.
@@ -5370,7 +5496,7 @@ pub const NativeGraph = struct {
         self: *NativeGraph,
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
-    ) ext.Error!u64 {
+    ) ext.Error!RuntimeEpoch {
         if (!self.finalized or self.rt_id == 0) return ext.Error.UnsupportedOperation;
         const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
         defer lease.release();
@@ -5433,13 +5559,13 @@ pub const NativeGraph = struct {
             }
         }
 
-        var ep: u64 = 0;
+        var ep: RuntimeEpoch = .none;
         {
             _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
             defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
 
             try rt.streams[0].openEagerLocked();
-            ep = rt.streams[0].openEpochLocked();
+            ep = rt.streams[0].openRuntimeEpochLocked();
             const enc = rt.streams[0].activeEncoderLocked();
 
             // Retain the graph's resources and all dynamic inputs/outputs on this command buffer.
@@ -5590,13 +5716,13 @@ pub const NativeGraph = struct {
         self: *NativeGraph,
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
-    ) ext.Error!u64 {
+    ) ext.Error!RuntimeEpoch {
         if (!self.finalized or self.rt_id == 0) return ext.Error.UnsupportedOperation;
         const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
         defer lease.release();
         if (lease.rt.ctx.id != self.rt_id) return ext.Error.UnsupportedOperation;
         const ep = try self.replayIntoOpenStream(dynamic_inputs, out_arrays);
-        try lease.rt.streams[0].flushAsyncIfEpoch(ep);
+        try lease.rt.streams[0].flushAsyncIfRuntimeEpoch(ep);
         return ep;
     }
 
@@ -5605,7 +5731,7 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
         comptime wait: bool,
-    ) ext.Error!(if (wait) ext.GpuTiming else u64) {
+    ) ext.Error!(if (wait) ext.GpuTiming else RuntimeEpoch) {
         if (!self.finalized or self.rt_id == 0) return ext.Error.UnsupportedOperation;
         if (tls_session) |sess| {
             if (sess.record_only) return ext.Error.UnsupportedOperation;
@@ -5674,11 +5800,11 @@ pub const NativeGraph = struct {
             rt.streams[0].abortExternal(token) catch {};
         };
 
-        var ep: u64 = EPOCH_NONE;
+        var ep: RuntimeEpoch = .none;
         {
             _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
             defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
-            ep = rt.streams[0].openEpochLocked();
+            ep = rt.streams[0].openRuntimeEpochLocked();
             const enc = rt.streams[0].activeEncoderLocked();
             if (self.resources) |gr| {
                 try enc.addGraphHold(&gr.hold);
@@ -5771,7 +5897,7 @@ pub const NativeGraph = struct {
         self: *NativeGraph,
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
-    ) ext.Error!u64 {
+    ) ext.Error!RuntimeEpoch {
         return self.replayIntoOpenStream(dynamic_inputs, out_arrays);
     }
 
@@ -6054,9 +6180,9 @@ pub fn maxRecommendedWorkingSet() usize {
 /// The highest pending write epoch per stream over the arrays in `vec`, or null when no array in
 /// `vec` has a GPU write (empty arrays and host-only arrays have none). One owner for `mlx_eval` and
 /// `mlx_async_eval`, which differ only in whether the host waits.
-fn vecWriteEpochs(vec: mlx_vector_array) ?EpochVec {
+fn vecWriteEpochs(vec: mlx_vector_array) ?RuntimeEpochVec {
     const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return null));
-    var max_we: EpochVec = ZERO_EPOCHS;
+    var max_we: RuntimeEpochVec = ZERO_RT_EPOCHS;
     var any: bool = false;
     for (vb.items.items) |a| {
         const box = rawBoxFromArr(a) orelse continue;
@@ -6064,8 +6190,8 @@ fn vecWriteEpochs(vec: mlx_vector_array) ?EpochVec {
         const rb = box.rootBox();
         inline for (0..MAX_GPU_STREAMS) |k| {
             const we = rb.write_epochs[k].load(.acquire);
-            if (we > max_we[k]) {
-                max_we[k] = we;
+            if (!we.isNone()) {
+                max_we[k] = RuntimeEpoch.latest(max_we[k], we);
                 any = true;
             }
         }
@@ -6151,7 +6277,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
         const wes = box.raw().rootBox().snapshotWriteEpochs();
         var any = false;
         inline for (0..MAX_GPU_STREAMS) |k| {
-            if (wes[k] > EPOCH_NONE) any = true;
+            if (!wes[k].isNone()) any = true;
         }
         if (!any) return 0;
         lease.rt.waitForEpochs(wes) catch |e| {
@@ -6165,7 +6291,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     const wes = box.raw().rootBox().snapshotWriteEpochs();
     var any = false;
     inline for (0..MAX_GPU_STREAMS) |k| {
-        if (wes[k] > EPOCH_NONE) any = true;
+        if (!wes[k].isNone()) any = true;
     }
     if (!any) return 0;
     // Fact 2 ("E succeeded"): flush if needed, wait until handled, and refuse failed/aborted epochs (S07, D2).
@@ -6653,7 +6779,7 @@ pub fn mlx_array_new_data(
     // sub-allocate from pre-registered shared Metal `ConstRing`s (ZERO newBuffer/residency ioctls!).
     // Custom caller-owned `ActiveSession` (`owner_rt_id == 0`) skips `ConstRing` so it never
     // initializes or mixes buffers with `RuntimeOwner` (`#777` D4).
-    const allow_tiny_ring = if (tls_session) |sess| (!sess.record_only and sess.owner_rt_id != 0 and sess.arena == null and sess.currentEpoch() > EPOCH_NONE) else true;
+    const allow_tiny_ring = if (tls_session) |sess| (!sess.record_only and sess.owner_rt_id != 0 and sess.arena == null and !sess.currentEpoch().isNone()) else true;
     if (allow_tiny_ring and nb <= MED_CONST_MAX_BYTES) {
         if (RuntimeOwner.acquireOrInit()) |lease| {
             defer lease.release();
@@ -6975,17 +7101,18 @@ pub fn _mlx_array_is_available(res: *bool, arr: mlx_array) callconv(.c) c_int {
     const wes = box.raw().rootBox().snapshotWriteEpochs();
     var any = false;
     inline for (0..MAX_GPU_STREAMS) |k| {
-        if (wes[k] > 0) any = true;
+        if (!wes[k].isNone()) any = true;
     }
     if (!any) {
         res.* = true;
         return 0;
     }
-    if (RuntimeOwner.tryAcquireExistingNoWait()) |lease| {
+    if (RuntimeOwner.tryAcquireExisting()) |lease| {
         defer lease.release();
-        res.* = lease.rt.streams[0].isEpochCompleted(wes[0]);
+        res.* = lease.rt.streams[0].isRuntimeEpochCompleted(wes[0]);
     } else {
-        res.* = false;
+        // No live runtime (after shutdown finished draining): any prior runtime's epoch is complete (#1317 D3).
+        res.* = true;
     }
     return 0;
 }
@@ -10768,7 +10895,7 @@ fn isDynamicInRecordOnlySession(vb: *ArrayBox, sess: *const ActiveSession) bool 
     if (vb.isLazy()) return false;
     const rb = vb.rootBox();
     const in_cap_arena = if (sess.arena) |ar| (rb._tensor_raw.mtlBuf() == ar.buf.raw) else false;
-    return in_cap_arena or rb._tensor_raw.patchId() != null or rb.hasAnyWriteEpoch();
+    return in_cap_arena or rb._tensor_raw.patchId() != null or rb.hasWriteEpochInActiveRuntime();
 }
 
 /// Convert a 1-element scalar `LogicalBox` to raw target-dtype bits on CPU without launching a GPU
@@ -16362,7 +16489,7 @@ fn captureRandomKey(key: mlx_array) ext.Error!LazyKey {
         if (kb.storage != .empty) {
             const km = kb.meta();
             if (km.dtype != .uint32 or km.ndim != 1 or km.shape[0] != 2) return ext.Error.InvalidShape;
-            if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasAnyWriteEpoch()) {
+            if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasWriteEpochInActiveRuntime()) {
                 if (kb.hostPtrAfterEnsure()) |p| {
                     return .{ .words = .{
                         std.mem.readInt(u32, p[0..4], .little),
@@ -16398,7 +16525,7 @@ fn captureUniformBound(bound: *ArrayBox, target_dt: ext.DType, target_ndim: usiz
     if (bound.meta().elemCount() == 1 and
         bound.meta().ndim <= target_ndim and
         !bound.isLazy() and
-        !bound.rootBox().hasAnyWriteEpoch() and
+        !bound.rootBox().hasWriteEpochInActiveRuntime() and
         bound.hostPtrAfterEnsure() != null)
     {
         const bits = try readScalarBitsAsDType(bound.toLogical(), target_dt);
@@ -18327,7 +18454,7 @@ pub const slice_a_test = struct {
     pub fn commitExternal(self: *EpochStream, token: u64, wait_completed: bool) ext.Error!u64 {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         const r = try self.commitExternal(token, wait_completed);
-        return r.committed_epoch;
+        return self.openRuntimeEpoch(r.committed_epoch);
     }
 
     pub fn abortExternal(self: *EpochStream, token: u64) ext.Error!void {
@@ -18433,6 +18560,45 @@ pub const slice_a_test = struct {
         try rt.syncAllStreams();
     }
 
+    pub fn runtimeContextId(rt: *Runtime) u64 {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        return rt.ctx.id;
+    }
+
+    /// Marks `arr` as written at stream 0's currently open epoch (going through production `markWritten`).
+    pub fn runtimeMarkWrittenOpenStream0(rt: *Runtime, arr: mlx_array) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const box = deviceBoxFromArr("runtimeMarkWrittenOpenStream0", arr) orelse return ext.Error.InvalidShape;
+        const st = &rt.streams[0];
+        _ = std.c.pthread_mutex_lock(&st.mu);
+        defer _ = std.c.pthread_mutex_unlock(&st.mu);
+        const ep = st.openRuntimeEpochLocked();
+        if (ep.isNone()) return ext.Error.UnsupportedOperation;
+        box.markWritten(ep);
+    }
+
+    /// Calls production `noteBindLocked` + `markUsed` on stream 0's open epoch and returns `pending_elems`.
+    pub fn runtimeNoteBindAndMarkUsedOpenStream0(rt: *Runtime, arr: mlx_array) ext.Error!u64 {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const box = deviceBoxFromArr("runtimeNoteBindAndMarkUsedOpenStream0", arr) orelse return ext.Error.InvalidShape;
+        const st = &rt.streams[0];
+        _ = std.c.pthread_mutex_lock(&st.mu);
+        defer _ = std.c.pthread_mutex_unlock(&st.mu);
+        const ep = st.openRuntimeEpochLocked();
+        if (ep.isNone()) return ext.Error.UnsupportedOperation;
+        st.noteBindLocked(box, ep);
+        box.markUsed(ep);
+        return st.pending_elems;
+    }
+
+    pub fn runtimeSetMlxFlushRuleForTest(rt: *Runtime) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const st = &rt.streams[0];
+        _ = std.c.pthread_mutex_lock(&st.mu);
+        defer _ = std.c.pthread_mutex_unlock(&st.mu);
+        st.flush_policy = root.FlushPolicy.forChip(true);
+    }
+
     pub fn deinitRuntime(rt: *Runtime) void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         rt.deinitInPlace();
@@ -18460,12 +18626,12 @@ pub const slice_a_test = struct {
         setTestAfterHandlerUnlockHookForTest(hook);
     }
 
-    pub fn sessionEpoch(ds: *const NativeDirectSession) u64 {
-        if (ds.token == 0 or ds.rt_id == 0) return EPOCH_NONE;
-        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return EPOCH_NONE;
+    pub fn sessionEpoch(ds: *const NativeDirectSession) RuntimeEpoch {
+        if (ds.token == 0 or ds.rt_id == 0) return .none;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return .none;
         defer lease.release();
-        if (lease.rt.ctx.id != ds.rt_id) return EPOCH_NONE;
-        return lease.rt.streams[0].currentOpenEpochFast();
+        if (lease.rt.ctx.id != ds.rt_id) return .none;
+        return lease.rt.streams[0].currentOpenRuntimeEpochFast();
     }
 };
 
@@ -18486,8 +18652,8 @@ pub fn arrayWritesTerminalForTest(arr: mlx_array) bool {
     const box = rawBoxFromArr(arr) orelse return true;
     if (box.storage == .empty) return true;
     const wes = box.rootBox().snapshotWriteEpochs();
-    if (wes[0] == EPOCH_NONE) return true;
-    return lease.rt.streams[0].isEpochTerminal(wes[0]);
+    if (wes[0].isNone()) return true;
+    return lease.rt.streams[0].isRuntimeEpochTerminal(wes[0]);
 }
 
 /// Test-only helper: returns the backing `Tensor` (with `mtl_buf` and `owner` hold) of `arr`.
