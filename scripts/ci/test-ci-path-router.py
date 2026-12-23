@@ -513,8 +513,8 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertFalse(self._decide(["./docs/" + "ENVIRONMENT.md"])["docs_only"])
 
     def test_11_scoped_kernel_and_package_prs_narrow_parity_and_gpu_tests(self) -> None:
-        # Non-GPU package PR -> smoke-only parity + smoke GPU filter.
-        qpk = self._decide(["packages/quickpack/src/main.zig", "packages/fsopen/src/fsopen.zig"])
+        # Non-GPU package PR (quickpack/quickserve only) -> smoke-only parity + smoke GPU filter.
+        qpk = self._decide(["packages/quickpack/src/main.zig", "packages/quickserve/src/tests.zig"])
         self.assertEqual(qpk["parity_scope"], "scoped")
         self.assertEqual(qpk["parity_exports"], [])
         self.assertEqual(qpk["gpu_test_scope"], "scoped")
@@ -535,13 +535,20 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("gpu_tests.norm_reduce.test.", sm["gpu_test_filters"])
 
     def test_12_unmapped_kernel_shared_headers_and_core_paths_fail_closed_full(self) -> None:
-        # #1427 acceptance criterion: a changed kernel without a mapped row runs the full set.
+        # #1427 acceptance criterion: a changed kernel without a mapped row, shared headers,
+        # core runtime paths, and packages imported by core src/ (quickdevice, quickformats,
+        # fsopen, qsyaml, qslifecycle) MUST run the full set.
         must_full = [
             "packages/groups/ops/kernels/qs_mlx_brand_new_unmapped.metal",
             "packages/groups/elem/kernels/qs_unknown_op.qk.hpp",
             "packages/mlx_stock_metal/mlx/backend/metal/kernels/bf16.h",
             "packages/mlx_stock_metal/mlx/backend/metal/kernels/utils.h",
             "packages/groups/common/include/qs_kernel.h",
+            "packages/quickdevice/src/capability.zig",
+            "packages/quickformats/src/root.zig",
+            "packages/fsopen/src/fsopen.zig",
+            "packages/qsyaml/src/qsyaml.zig",
+            "packages/qslifecycle/src/root.zig",
             "src/encoder.zig",
             "src/buffer.zig",
             "src/device.zig",
@@ -704,6 +711,13 @@ class CiPathRouterTests(unittest.TestCase):
             missing_nat = sorted(set(entry["exports"]) - native)
             self.assertEqual(missing_nat, [], f"family {fam} exports not in exports.zig: {missing_nat}")
             self.assertTrue(set(entry["exports"]) & table_exps, f"family {fam} has no rows in parity-cases.tsv")
+
+        # Symbol classifier collision guards (review #1436):
+        self.assertIsNone(mod._classify_zig_symbol("computeOuterAxisInner"))
+        self.assertEqual(mod._classify_zig_symbol("mlx_outer"), ("matmul",))
+        self.assertEqual(mod._classify_zig_symbol("mlx_maximum"), ("elem_unary_binary",))
+        self.assertEqual(mod._classify_zig_symbol("mlx_minimum"), ("elem_unary_binary",))
+        self.assertEqual(mod._classify_zig_symbol("mlx_max_axis"), ("reduce",))
 
     def test_15_ci_yml_and_nax_trigger_wire_scopes_and_batch_branch(self) -> None:
         ci_text = CI_YML.read_text(encoding="utf-8")

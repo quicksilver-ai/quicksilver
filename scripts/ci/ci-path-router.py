@@ -588,12 +588,7 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "packages/quicktok/**",
     "packages/quickstream/**",
     "packages/quickquant/**",
-    "packages/quickformats/**",
-    "packages/quickdevice/**",
     "packages/quickkv/**",
-    "packages/fsopen/**",
-    "packages/qsyaml/**",
-    "packages/qslifecycle/**",
     "packages/backends/quickcuda/**",
     "packages/backends/quickrdna4/**",
     "packages/backends/quickhip/**",
@@ -646,13 +641,13 @@ HUB_FILES = frozenset({
 ZIG_SYMBOL_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"(?:sdpa|attn|attention|scaled_dot_product)", re.I), ("sdpa",)),
     (re.compile(r"(?:qmm|qmv|qqmm|quantize|dequantize|mxfp|nvfp|fp8|gather_qmm|gatherqmm|gatherrhs|tablehasgather|quantkernel|quantmode)", re.I), ("quant",)),
-    (re.compile(r"(?:gemm|gemv|matmul|addmm|splitk|steelaccum|segmented_mm|block_masked_mm|gather_mm|outer|dot_product|bf16dot|f16dot|f32dot|mlx_dot)", re.I), ("matmul",)),
+    (re.compile(r"(?:gemm|gemv|matmul|addmm|splitk|steelaccum|segmented_mm|block_masked_mm|gather_mm|^mlx_outer$|dot_product|bf16dot|f16dot|f32dot|mlx_dot)", re.I), ("matmul",)),
     (re.compile(r"(?:norm_reduce|normreduce)", re.I), ("norm", "reduce")),
     (re.compile(r"(?:rms_norm|rmsnorm|layer_norm|layernorm|softmax|stocknorm|normparam)", re.I), ("norm",)),
-    (re.compile(r"(?:reduce|argmax|argmin|logsumexp|median|mlx_sum|mlx_prod|mlx_mean|mlx_max|mlx_min|mlx_var|mlx_std|mlx_all|mlx_any|sum_ax|prod_ax|mean_ax|var_ax|std_ax|all_ax|any_ax)", re.I), ("reduce",)),
+    (re.compile(r"(?:reduce|argmax|argmin|logsumexp|median|^mlx_(?:sum|prod|mean|max|min|var|std|all|any)(?:_axis|_axes)?$|sum_ax|prod_ax|mean_ax|var_ax|std_ax|all_ax|any_ax)", re.I), ("reduce",)),
     (re.compile(r"(?:^|_)rope|fast_rope|rope_", re.I), ("rope",)),
     (re.compile(r"(?:conv1d|gated_delta|gdn_?step|gdn_)", re.I), ("llm_conv",)),
-    (re.compile(r"(?:^mlx_(?:abs|add|subtract|multiply|divide|floor_divide|remainder|power|maximum|minimum|equal|not_equal|less|less_equal|greater|greater_equal|logical_|bitwise_|left_shift|right_shift|negative|exp|expm1|log|log2|log10|log1p|sin|cos|tan|sinh|cosh|tanh|arcsin|arccos|arctan|arcsinh|arccosh|arctanh|sqrt|rsqrt|square|sigmoid|erf|erfinv|floor|ceil|round|sign|isnan|isinf|isfinite|clip|where|stop_gradient|reciprocal|degrees|radians|logaddexp|array_equal)$|stock_binary|binaryop|unaryop|elem_unary|elem_binary)", re.I), ("elem_unary_binary",)),
+    (re.compile(r"(?:^mlx_(?:abs|add|subtract|multiply|divide|floor_divide|remainder|power|maximum|minimum|equal|not_equal|less|less_equal|greater|greater_equal|logical_|bitwise_|left_shift|right_shift|negative|exp|expm1|log|log2|log1p|sin|cos|tanh|sqrt|rsqrt|square|sigmoid|erf|erfinv|floor|ceil|round|sign|isnan|isfinite|clip|where|stop_gradient|logaddexp|array_equal)$|stock_binary|binaryop|unaryop|elem_unary|elem_binary)", re.I), ("elem_unary_binary",)),
     (re.compile(r"(?:^mlx_(?:copy|contiguous|astype|reshape|transpose|swapaxes|moveaxis|squeeze|expand_dims|broadcast_|as_strided|flatten|unflatten|slice|concatenate|stack|split|pad|repeat|tile|roll|tril|triu|eye|arange|linspace|full|ones|zeros|meshgrid|view|take|put_along|scatter_add|gather)|slice_update|tilevec|qstile)", re.I), ("movement",)),
     (re.compile(r"(?:^mlx_(?:sort|argsort|topk|argpartition|cum|random)|threefry|cumsum|cumprod|cummax|cumaxis|cum_axis|argpartition)", re.I), ("index_sort_scan_rand",)),
     (re.compile(r"(?:f64_|host_f64|safetensors|load_npy|tostring)", re.I), ("host_f64_io",)),
@@ -921,10 +916,19 @@ def _analyze_zig_hub(
         if nc > 0:
             checks.append((head_lines, ns, ns + nc - 1))
         for src_lines, start_ln, end_ln in checks:
-            for ln_no in {start_ln, end_ln}:
+            seen_syms: set[tuple[str, ...]] = set()
+            for ln_no in range(start_ln, end_ln + 1):
+                if 1 <= ln_no <= len(src_lines):
+                    s = src_lines[ln_no - 1].strip()
+                    if not s or s.startswith("//"):
+                        continue
                 syms = _enclosing_zig_decls(src_lines, ln_no)
                 if not syms:
                     return False, set(), f"{rel_path}:{ln_no} outside recognized op declaration"
+                key = tuple(syms)
+                if key in seen_syms:
+                    continue
+                seen_syms.add(key)
                 mapped = None
                 for sym in syms:
                     mapped = _classify_zig_symbol(sym)
