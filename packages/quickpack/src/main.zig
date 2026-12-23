@@ -579,7 +579,17 @@ fn runInstallWithGen(
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
         effective_run_builds = fm.builds;
-        switch (try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, offline)) {
+        const replay = try resolution.preflight(
+            io,
+            &lf,
+            fm.section,
+            m,
+            triple,
+            fm.expected,
+            offline,
+            if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
+        );
+        switch (replay) {
             .warm => {
                 if (!opts.rebuild) {
                     try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, fm.section, "qpk install");
@@ -590,7 +600,6 @@ fn runInstallWithGen(
                 expected_section_key = fm.section.key;
             },
             .stage => {
-                if (offline) return error.StoreMiss;
                 expected_fingerprint = fm.expected;
                 expected_section_key = fm.section.key;
             },
@@ -623,6 +632,7 @@ fn runInstallWithGen(
             .earlier_v4 = lock_policy.earlier_v4,
             .v4_policy = lock_policy.v4,
             .use_shared_store = !opts.local_only,
+            .offline = offline,
             .rebuild = opts.rebuild,
             .provided_backends = @ptrCast(provided_backends),
             .inputs_digest = inputs,
@@ -642,8 +652,11 @@ fn runInstallWithGen(
         try gen.writeManifest(proposed);
     }
 
-    if (frozen) {
-        std.debug.print("qpk: installed {d} packages matching the frozen lock\n", .{installed});
+    if (frozen or offline) {
+        std.debug.print("qpk: installed {d} packages matching the {s} lock\n", .{
+            installed,
+            if (frozen) "frozen" else "offline",
+        });
         return;
     }
     if (request != null) {
