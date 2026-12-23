@@ -1984,7 +1984,7 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX rout
     }
 }
 
-test "gpu: #1345 vendored bf16 sdpa_vector (D=64,96,128,256; 1-pass, 2-pass, gqa, masked, window) vs f64 ref" {
+test "gpu: #1345 vendored bf16 sdpa_vector (D=64,96,128,256; 1-pass, 2-pass, gqa) repeatability" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
     const m = qs.mlx;
@@ -2056,48 +2056,6 @@ test "gpu: #1345 vendored bf16 sdpa_vector (D=64,96,128,256; 1-pass, 2-pass, gqa
         const got = m.mlx_array_data_bfloat16(out).?[0..n];
         const got2 = m.mlx_array_data_bfloat16(out2).?[0..n];
         try std.testing.expectEqualSlices(u16, got, got2);
-        try case.finish();
-    }
-
-    // 2. Sliding-window 1-pass (SK=67, window=17; SK=4099, window=513 where visible_keys=514 < 1024)
-    //    and 2-pass (SK=4099, window=1500 where visible_keys=1501 >= 1024) for D=128 bf16:
-    //    bit-exact repeatability across repeated dispatches (stock MLX 0.33.0 bit-exact parity is
-    //    checked separately against stock's own sliding-window call; no tolerance comparison).
-    for ([_]struct { sk: i32, win: i32, seed: u64 }{
-        .{ .sk = 67, .win = 17, .seed = 0x1345_0031 },
-        .{ .sk = 4099, .win = 513, .seed = 0x1345_0032 },
-        .{ .sk = 4099, .win = 1500, .seed = 0x1345_0033 },
-    }) |ws| {
-        const b: i32 = 2;
-        const hq: i32 = 4;
-        const hkv: i32 = 2;
-        const sq: i32 = 2;
-        const d: i32 = 128;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = ws.seed });
-        defer case.deinit();
-        const q = try case.input("q", .bfloat16, &.{ b, hq, sq, d }, .{ .layout = .packed_no_contract });
-        const k = try case.input("k", .bfloat16, &.{ b, hkv, ws.sk, d }, .{ .layout = .packed_no_contract });
-        const v = try case.input("v", .bfloat16, &.{ b, hkv, ws.sk, d }, .{ .layout = .packed_no_contract });
-
-        const qa = (try case.mlxInput("qa", .bfloat16, &.{ b, hq, sq, d }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try q.logical(u16) } })).mlx_arr.?;
-        const ka = (try case.mlxInput("ka", .bfloat16, &.{ b, hkv, ws.sk, d }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try k.logical(u16) } })).mlx_arr.?;
-        const va = (try case.mlxInput("va", .bfloat16, &.{ b, hkv, ws.sk, d }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try v.logical(u16) } })).mlx_arr.?;
-
-        var out_win1 = m.mlx_array_new();
-        var out_win2 = m.mlx_array_new();
-        defer {
-            _ = m.mlx_array_free(out_win1);
-            _ = m.mlx_array_free(out_win2);
-        }
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&out_win1, qa, ka, va, scale, ws.win, "causal", m.mlx_array_new(), m.mlx_array_new(), false, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&out_win2, qa, ka, va, scale, ws.win, "causal", m.mlx_array_new(), m.mlx_array_new(), false, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_win1));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_win2));
-        const n: usize = @intCast(b * hq * sq * d);
-        const w1 = m.mlx_array_data_bfloat16(out_win1).?[0..n];
-        const w2 = m.mlx_array_data_bfloat16(out_win2).?[0..n];
-        try std.testing.expectEqualSlices(u16, w1, w2);
         try case.finish();
     }
 }

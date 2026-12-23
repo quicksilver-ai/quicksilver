@@ -16,7 +16,7 @@ import socket
 import struct
 import sys
 
-MX_NAMES = """add addmm argpartition broadcast_to clip concatenate conv1d dequantize divide exp log logaddexp logsumexp
+MX_NAMES = """add addmm argpartition broadcast_to clip concatenate conv1d dequantize divide exp gather_mm gather_qmm log logaddexp logsumexp
 matmul max maximum mean minimum multiply pad power quantized_matmul repeat rsqrt sigmoid softmax sqrt square subtract sum
 take take_along_axis tanh where""".split()
 FAST_NAMES = "layer_norm rms_norm rope scaled_dot_product_attention".split()
