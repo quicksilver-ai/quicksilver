@@ -29,6 +29,13 @@ fn runExpectFail(
         .exited => |code| code == 0,
         else => false,
     };
+    if (required_needles.len == 0) {
+        if (!exited_zero) {
+            std.debug.print("[expect-compile-fail] FAIL ({s}): expected compile success\n--- stderr ---\n{s}\n", .{ label, res.stderr });
+            return error.UnexpectedCompileFailure;
+        }
+        return;
+    }
     if (exited_zero) {
         std.debug.print("[expect-compile-fail] FAIL ({s}): command succeeded unexpectedly\n", .{label});
         return error.UnexpectedCompileSuccess;
@@ -87,6 +94,11 @@ fn compileSyntheticCppExpectFail(
     );
 }
 
+const EmitHeaderOpts = struct {
+    be: fusion.contract.BackendKind = .metal,
+    cpp_body: ?[]const u8 = null,
+};
+
 fn emitMutatedHeaderExpectFail(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -97,8 +109,9 @@ fn emitMutatedHeaderExpectFail(
     root: fusion.tree.Root,
     abi: fusion.params.RootAbiLayout,
     required_needles: []const []const u8,
+    opts: EmitHeaderOpts,
 ) !void {
-    const hdr = try fusion.codegen.emitRootHeader(allocator, root, abi, .fast_lossless, .metal);
+    const hdr = try fusion.codegen.emitRootHeader(allocator, root, abi, .fast_lossless, opts.be);
     defer allocator.free(hdr);
 
     const cwd = std.Io.Dir.cwd();
@@ -108,11 +121,10 @@ fn emitMutatedHeaderExpectFail(
     defer allocator.free(hdr_path);
     try cwd.writeFile(io, .{ .sub_path = hdr_path, .data = hdr });
 
-    const cpp_src = try std.fmt.allocPrint(
-        allocator,
-        "#define QS_HOST_ABI_CHECK 1\n#include \"{s}\"\n",
-        .{hdr_name},
-    );
+    const cpp_src = if (opts.cpp_body) |body|
+        try std.fmt.allocPrint(allocator, "#define QS_HOST_ABI_CHECK 1\n#include \"{s}\"\n{s}", .{ hdr_name, body })
+    else
+        try std.fmt.allocPrint(allocator, "#define QS_HOST_ABI_CHECK 1\n#include \"{s}\"\n", .{hdr_name});
     defer allocator.free(cpp_src);
 
     try compileSyntheticCppExpectFail(
@@ -261,6 +273,7 @@ pub fn main(init: std.process.Init) !void {
             rms_root,
             abi,
             &.{"buffer_ro must be const"},
+            .{},
         );
     }
 
@@ -281,6 +294,7 @@ pub fn main(init: std.process.Init) !void {
             rms_root,
             abi,
             &.{"buffer_rw must be writable"},
+            .{},
         );
     }
 
@@ -301,6 +315,7 @@ pub fn main(init: std.process.Init) !void {
             rms_root,
             abi,
             &.{"buffer_ro slot must be dense 0..N-1"},
+            .{},
         );
     }
 
@@ -321,6 +336,7 @@ pub fn main(init: std.process.Init) !void {
             rms_root,
             abi,
             &.{"buffer_rw slot must be dense 0..N-1"},
+            .{},
         );
     }
 
@@ -338,6 +354,7 @@ pub fn main(init: std.process.Init) !void {
             rms_root,
             abi,
             &.{"Params slot must equal buffer_count"},
+            .{},
         );
     }
 
@@ -379,6 +396,7 @@ pub fn main(init: std.process.Init) !void {
             rope_root,
             abi,
             &.{tc.needle},
+            .{},
         );
     }
 
@@ -409,6 +427,7 @@ pub fn main(init: std.process.Init) !void {
             dp_root,
             abi,
             &.{"scalar_f32 must be float"},
+            .{},
         );
     }
 
@@ -472,6 +491,96 @@ pub fn main(init: std.process.Init) !void {
                 work_dir,
                 cpp_path,
             },
+            &.{"HookT::apply signature mismatch"},
+        );
+    }
+
+    // 6. Real C++14 granularity-aware CheckSig proof (#1335) on BOTH Metal and CUDA targets:
+    //    6a. Non-element (.tile_2d) hooks WITHOUT any scalar `apply()` pass CheckSig cleanly.
+    //    6b. Non-element (.tile_2d) hook WITH a mismatched scalar `apply()` still fails CheckSig.
+    //    6c. Element (.element) hook WITHOUT `apply()` still fails CheckSig.
+    {
+        const tile_root = fusion.graphs.graph_map_hint8_to_bf16.single;
+        inline for ([_]fusion.contract.BackendKind{ .metal, .cuda }) |be| {
+            const be_name = be.endpointName();
+            const tile_abi = comptime fusion.params.deriveRootAbiLayout(tile_root, be);
+
+            // 6a: Positive C++14 compile — tile_2d hooks omit `apply()` completely.
+            const ok_body = try std.fmt.allocPrint(allocator,
+                \\namespace qs_hooks {{
+                \\struct Hint8Loader16x16 {{ static void load_tile() {{}} }};
+                \\struct FwhtBlock16x16 {{ static void transform_tile() {{}} }};
+                \\struct DequantF32 {{ static void dequant_tile() {{}} }};
+                \\struct StoreBf16 {{ static void store_tile() {{}} }};
+                \\}}
+                \\QS_STATIC_ASSERT(qs_gen__map_hint8_to_bf16__{s}::Binding::VerifyHooks<void>::ok, "tile_2d hooks without apply() must pass");
+                \\
+            , .{be_name});
+            defer allocator.free(ok_body);
+            const ok_name = try std.fmt.allocPrint(allocator, "ok_1335_non_elem_{s}", .{be_name});
+            defer allocator.free(ok_name);
+            try emitMutatedHeaderExpectFail(
+                allocator,
+                init.io,
+                zig_exe,
+                common_inc,
+                work_dir,
+                ok_name,
+                tile_root,
+                tile_abi,
+                &.{},
+                .{ .be = be, .cpp_body = ok_body },
+            );
+
+            // 6b: Negative C++14 compile — tile_2d hook defines mismatched `apply()`.
+            const bad_body = try std.fmt.allocPrint(allocator,
+                \\namespace qs_hooks {{
+                \\struct Hint8Loader16x16 {{ static int apply(double, const Hint8Loader16x16__Ctx&) {{ return 0; }} }};
+                \\struct FwhtBlock16x16 {{ static void transform_tile() {{}} }};
+                \\struct DequantF32 {{ static void dequant_tile() {{}} }};
+                \\struct StoreBf16 {{ static void store_tile() {{}} }};
+                \\}}
+                \\bool check_bad_non_elem() {{ return qs_gen__map_hint8_to_bf16__{s}::Binding::VerifyHooks<void>::ok; }}
+                \\
+            , .{be_name});
+            defer allocator.free(bad_body);
+            const neg_name = try std.fmt.allocPrint(allocator, "neg_1335_non_elem_bad_apply_{s}", .{be_name});
+            defer allocator.free(neg_name);
+            try emitMutatedHeaderExpectFail(
+                allocator,
+                init.io,
+                zig_exe,
+                common_inc,
+                work_dir,
+                neg_name,
+                tile_root,
+                tile_abi,
+                &.{"non-element HookT::apply signature mismatch"},
+                .{ .be = be, .cpp_body = bad_body },
+            );
+        }
+
+        // 6c: Negative C++14 compile — .element hook omitting `apply()` STILL fails CheckSig.
+        const elem_missing_cpp =
+            \\#define QS_HOST_ABI_CHECK 1
+            \\#include "smoke_map_scaled_metal.hpp"
+            \\namespace qs_hooks {
+            \\struct Bf16ElemLoader { static void load_tile() {} };
+            \\struct ScaleF32Hook { static float apply(float x, const ScaleF32Hook__Ctx&) { return x; } };
+            \\struct Bf16ElemStore { static qs_bf16 apply(float x, const Bf16ElemStore__Ctx&) { return qs_f32_to_bf16(x); } };
+            \\}
+            \\bool check_elem_missing() { return qs_gen__smoke_map_scaled__metal::Binding::VerifyHooks<void>::ok; }
+            \\
+        ;
+        try compileSyntheticCppExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            gen_dir,
+            work_dir,
+            "neg_1335_elem_missing_apply",
+            elem_missing_cpp,
             &.{"HookT::apply signature mismatch"},
         );
     }
