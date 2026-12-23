@@ -4,12 +4,16 @@ The same mlx-lm code runs once per library. Every mlx call is recorded with the 
 output bits. An operation is wrong if its inputs are equal on both libraries and its output is not.
 
   opdiff.py run <model dir> <prompt.txt> <out.tsv>   record one library (the one that `import mlx.core` finds)
+  opdiff.py run ... --serve <socket>                 stock: also answer a run that follows
+  opdiff.py run ... --follow <socket>                ours: take stock's output wherever ours differs
   opdiff.py cmp <stock.tsv> <ours.tsv>               list the operations that differ; exit 0 only if the runs are equal
 
 See opdiff.md.
 """
 import argparse
 import hashlib
+import socket
+import struct
 import sys
 
 MX_NAMES = """add addmm argpartition broadcast_to clip concatenate conv1d dequantize divide exp log logaddexp logsumexp
@@ -20,11 +24,58 @@ ARRAY_NAMES = """__add__ __matmul__ __mul__ __neg__ __pow__ __radd__ __rmul__ __
 astype""".split()
 
 
+class Peer:
+    """Stock (`serve`) and ours (`follow`) meet after each recorded call. Stock says what it called and the hashes of its
+    outputs. Ours answers with the positions it wants, and stock sends those bytes. So a wrong output does not reach
+    the next call, and later calls still have equal inputs."""
+
+    def __init__(self, path, serve):
+        self.serve = serve
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if serve:
+            sock.bind(path)
+            sock.listen(1)
+            self.sock = sock.accept()[0]
+        else:
+            sock.connect(path)
+            self.sock = sock
+
+    def send(self, data):
+        self.sock.sendall(struct.pack("<Q", len(data)) + data)
+
+    def receive(self):
+        size = struct.unpack("<Q", self.exactly(8))[0]
+        return self.exactly(size)
+
+    def exactly(self, size):
+        data = bytearray()
+        while len(data) < size:
+            part = self.sock.recv(min(size - len(data), 1 << 24))
+            if not part:
+                raise EOFError("the other run ended")
+            data += part
+        return bytes(data)
+
+    def meet(self, call, hashes, outputs):
+        """`call` names the call; `outputs[i]()` gives the bytes of output i. Returns {i: stock's bytes}."""
+        if self.serve:
+            self.send("\t".join([call, *hashes]).encode())
+            for i in self.receive():
+                self.send(outputs[i]())
+            return {}
+        stock_call, *stock_hashes = self.receive().decode().split("\t")
+        if stock_call != call:
+            raise RuntimeError(f"stock calls {stock_call}, this run calls {call}")
+        wanted = [i for i, (a, b) in enumerate(zip(stock_hashes, hashes)) if a != b]
+        self.send(bytes(wanted))
+        return {i: self.receive() for i in wanted}
+
+
 class Recorder:
     """Wraps mlx functions so that each outermost call writes one line."""
 
-    def __init__(self, mx, np, out):
-        self.mx, self.np, self.out = mx, np, out
+    def __init__(self, mx, np, out, peer=None):
+        self.mx, self.np, self.out, self.peer = mx, np, out, peer
         self.phase = None  # nothing is recorded while this is None
         self.busy = False  # calls made inside a recorded call are not recorded
         self.count = 0
@@ -39,13 +90,31 @@ class Recorder:
             for v in value.values():
                 yield from self.leaves(v)
 
-    def digest(self, a):
+    def carrier(self, a):
+        """The numpy-compatible type that holds the bits of `a`."""
         mx = self.mx
-        if a.size == 0:
-            return "empty"
-        if a.dtype != mx.bool_:
-            a = mx.view(a, {1: mx.uint8, 2: mx.uint16, 4: mx.uint32, 8: mx.uint64}[a.itemsize])
-        return hashlib.sha1(self.np.array(a).tobytes()).hexdigest()[:16]
+        return a.dtype if a.dtype == mx.bool_ else {1: mx.uint8, 2: mx.uint16, 4: mx.uint32, 8: mx.uint64}[a.itemsize]
+
+    def data(self, a):
+        return self.np.array(self.mx.view(a, self.carrier(a))).tobytes() if a.size else b""
+
+    def digest(self, a):
+        return hashlib.sha1(self.data(a)).hexdigest()[:16]
+
+    def from_data(self, like, data):
+        name = str(self.carrier(like)).split(".")[-1]
+        bits = self.np.frombuffer(data, dtype=name).reshape(like.shape)
+        return self.mx.view(self.mx.array(bits), like.dtype)
+
+    def replace(self, value, new):
+        """`value` with its arrays taken from the iterator `new`, in the order of `leaves`."""
+        if isinstance(value, self.mx.array):
+            return next(new)
+        if isinstance(value, (list, tuple)):
+            return type(value)([self.replace(v, new) for v in value])
+        if isinstance(value, dict):
+            return {k: self.replace(v, new) for k, v in value.items()}
+        return value
 
     @staticmethod
     def describe(a):
@@ -76,6 +145,13 @@ class Recorder:
                 )
                 self.out.write("\t".join(fields) + "\n")
                 self.count += 1
+                if self.peer:
+                    call = " ".join([fields[0], name, fields[3], "->", fields[6]])
+                    stock = self.peer.meet(call, fields[7].split(), [lambda a=a: self.data(a) for a in outputs])
+                    if stock:
+                        fixed = [self.from_data(a, stock[i]) if i in stock else a for i, a in enumerate(outputs)]
+                        self.mx.eval(fixed)
+                        result = self.replace(result, iter(fixed))
                 return result
             finally:
                 self.busy = False
@@ -104,8 +180,9 @@ def run(args):
     import mlx.core as mx
     import numpy as np
 
+    peer = Peer(args.serve or args.follow, bool(args.serve)) if args.serve or args.follow else None
     with open(args.out, "w") as out:
-        rec = Recorder(mx, np, out)
+        rec = Recorder(mx, np, out, peer)
         rec.install()  # before mlx_lm: its modules call mx.compile when they are imported
         from mlx_lm import load
         from mlx_lm.models.cache import make_prompt_cache
@@ -193,6 +270,9 @@ def main():
     p.add_argument("--tokens", type=int, default=4796, help="prompt tokens to use")
     p.add_argument("--chunk", type=int, default=2048, help="prefill chunk")
     p.add_argument("--steps", type=int, default=24, help="greedy decode steps")
+    pair = p.add_mutually_exclusive_group()
+    pair.add_argument("--serve", metavar="SOCKET", help="wait here for a run with --follow (stock)")
+    pair.add_argument("--follow", metavar="SOCKET", help="take the outputs of the run with --serve where ours differ")
     p.set_defaults(fn=run)
     p = sub.add_parser("cmp")
     p.add_argument("stock")
