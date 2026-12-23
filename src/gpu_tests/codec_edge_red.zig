@@ -345,8 +345,9 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&out, tr, s));
         const p = m.mlx_array_data_float32(out).?;
-        // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid (0x355f3628 vs MLX 0x355f362b).
-        try expectKnownRed(u32, 0x355F_362B, 0x355F_3628, @as(u32, @bitCast(p[0])));
+        // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid under
+        // `.mlx_stock` (0x355f362d vs MLX 0x355f362b; was 0x355f3628 under `.mlx_safe` before #919).
+        try expectKnownRed(u32, 0x355F_362B, 0x355F_362D, @as(u32, @bitCast(p[0])));
     }
     try mcase.finish();
 
@@ -479,7 +480,8 @@ test "gpu: #922 PR 1a D12: nax_int8 MXFP4 e8m0=254 refused at weight admission (
     // 2. Typed weight admission (`disp.admitMxfp4G32`) refuses e8m0 == 254 (and unreadable host bytes)
     //    before any `WeightSpec.mxfp4_g32` can be constructed for `disp.encode`.
     try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(w_p.tensor));
-    const unread_w = try qs.Tensor.initContiguous(w_p.tensor.mtlBuf(), 0, null, &.{@intCast(packed_bytes)}, .uint8);
+    var unread_w = w_p.tensor;
+    unread_w.tensor_loc.buffer.host_ptr = null;
     try std.testing.expectError(error.UnreadableMxfp4Weight, disp.admitMxfp4G32(unread_w));
 
     // 3. Even if the raw kernel is invoked directly, `qs_fmt_mxfp4_e8m0_to_sw_x4(254)` returns +inf

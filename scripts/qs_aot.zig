@@ -323,7 +323,8 @@ fn parseMode(s: []const u8) !metal_units.MathMode {
     if (std.mem.eql(u8, s, "fast")) return .fast;
     if (std.mem.eql(u8, s, "precise")) return .precise;
     if (std.mem.eql(u8, s, "mlx_safe")) return .mlx_safe;
-    std.debug.print("[qs-aot] ERROR: unknown mode '{s}' (expected fast|precise|mlx_safe)\n", .{s});
+    if (std.mem.eql(u8, s, "mlx_stock")) return .mlx_stock;
+    std.debug.print("[qs-aot] ERROR: unknown mode '{s}' (expected fast|precise|mlx_safe|mlx_stock)\n", .{s});
     return error.InvalidMathMode;
 }
 
@@ -1691,7 +1692,7 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
             argv.append(ctx.allocator, opts.metal_fp32_functions_flag) catch return;
         },
         .fmath_mode, .legacy_fast_math => {
-            if (job.mode == .precise or job.mode == .mlx_safe) {
+            if (job.mode != .fast) {
                 job.err_msg = std.fmt.allocPrint(
                     ctx.allocator,
                     "refusing mislabelled entry for '{s}' mode '{s}': legacy math flag kind '{s}' cannot express '{s}'",
