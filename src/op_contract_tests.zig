@@ -1589,6 +1589,136 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
     try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 }
 
+test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV graphs with zero dispatches" {
+    CountingMock.resetAll();
+    const BatchSpy = struct {
+        var calls: usize = 0;
+        fn replayBatch(
+            _: *anyopaque,
+            _: [*]const hal.ReplayCmd,
+            _: u32,
+            _: [*]const hal.ReplayBind,
+            _: u32,
+            _: ?[*]const u8,
+            _: usize,
+            _: ?[*]const hal.ReplayPatchTensor,
+            _: u32,
+            _: u8,
+        ) Error!void {
+            calls += 1;
+        }
+    };
+    BatchSpy.calls = 0;
+
+    var vt = CountingMock.makeVTable(.metal);
+    vt.encReplayBatch = BatchSpy.replayBatch;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    const pso_normal = try dev.compileKernel(.msl, "", "replay_k0", .precise);
+    const kv_names = [_][:0]const u8{
+        "qs_llm_kv_cow_copy_bf16",
+        "qs_llm_paged_kv_append_bf16",
+        "qs_llm_rope_paged_kv_bf16",
+        "qs_llm_paged_gqa_attn_bf16",
+    };
+
+    const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    for (kv_names) |kv_name| {
+        const pso_kv = try dev.compileKernel(.msl, "", kv_name, .precise);
+
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+
+        // Non-KV dispatch first, followed by a KV dispatch: refusal MUST happen before any dispatch.
+        var c0 = graph.beginCmd();
+        try c0.bindTensor(0, t0);
+        try c0.finish(pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expect(!graph.isKvGraph());
+
+        var c1 = graph.beginCmd();
+        try c1.bindTensor(0, t0);
+        try c1.finish(pso_kv, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expect(graph.isKvGraph());
+
+        // 1. Unbaked replay + all barrier modes refused with zero dispatches.
+        CountingMock.resetCounts();
+        BatchSpy.calls = 0;
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &.{}));
+        for ([_]qs.ReplayGraph.BarrierMode{ .scheduled, .none, .every_cmd }) |mode| {
+            try std.testing.expectError(Error.UnsupportedOperation, graph.replayWithMode(&enc, &.{}, mode));
+        }
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+
+        // 2. Baked fast path MUST also refuse with zero encReplayBatch calls.
+        try graph.bakeReplayBatch();
+        try std.testing.expect(graph.baked_valid);
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &.{}));
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replayWithMode(&enc, &.{}, .none));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+
+        // 3. Nested replay into a recorder-only encoder MUST refuse without appending commands.
+        var outer = qs.ReplayGraph.init(std.testing.allocator);
+        defer outer.deinit();
+        var rec_enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try rec_enc.attachRecorder(&outer);
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&rec_enc, &.{}));
+        try std.testing.expectEqual(@as(usize, 0), outer.cmdCount());
+
+        // 4. Direct cmds.append bypassing CmdBuilder.finish (has_kv_ops == false) is still caught.
+        var manual = qs.ReplayGraph.init(std.testing.allocator);
+        defer manual.deinit();
+        try manual.cmds.append(std.testing.allocator, .{
+            .pso = pso_kv,
+            .binding_start = 0,
+            .binding_count = 0,
+            .barrier_before = false,
+            .use_threadgroups = true,
+            .grid = .{ 1, 1, 1 },
+            .tg = .{ 32, 1, 1 },
+        });
+        try std.testing.expect(manual.isKvGraph());
+        try std.testing.expectError(Error.UnsupportedOperation, manual.replay(&enc, &.{}));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // 5. Recorded via Encoder.attachRecorder: isKvGraph() is set and replay is refused with 0 dispatches.
+        var recorded = qs.ReplayGraph.init(std.testing.allocator);
+        defer recorded.deinit();
+        var cap_enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try cap_enc.attachRecorder(&recorded);
+        const rtick = op_contract.mintReplayTicket();
+        try cap_enc.bindPipeline(rtick, pso_kv);
+        try cap_enc.setTensorReadOnly(t0, 0);
+        try cap_enc.launchThreadgroups(rtick, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try std.testing.expect(recorded.isKvGraph());
+        CountingMock.resetCounts();
+        BatchSpy.calls = 0;
+        try std.testing.expectError(Error.UnsupportedOperation, recorded.replay(&enc, &.{}));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+
+        // 6. clear() resets KV status so subsequent non-KV graphs replay normally.
+        graph.clear();
+        try std.testing.expect(!graph.isKvGraph());
+        var c2 = graph.beginCmd();
+        try c2.bindTensor(0, t0);
+        try c2.finish(pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expect(!graph.isKvGraph());
+        CountingMock.resetCounts();
+        try graph.replay(&enc, &.{});
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+}
+
 test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and refuses unlisted pipelines with zero dispatches" {
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
@@ -3940,11 +4070,69 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_sn, q, k, v, no_scratch, o, 0.0625, true, .mlx));
     try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_2p_max, q, k, v, no_scratch, o, 0.0625, true, .mlx));
 
-    // Caller switch on .metal_full_nax: native .fast_lossless compiles .fast, mlx_abi compiles .mlx_stock.
+    // Caller switch on .metal_full_nax D=256: native .fast_lossless stays on qs_mlx_attn_nax_dsplit_bf16_d256 (.fast);
+    // mlx_abi maps to vendored steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16 (.mlx_stock).
     CountingMock.resetCounts();
     try qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, 0.0625, true, .fast_lossless);
     try std.testing.expectEqual(@as(?qs.types.MathMode, .fast), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("qs_mlx_attn_nax_dsplit_bf16_d256", CountingMock.dispatchedPipelines()[0]);
     CountingMock.resetCounts();
     try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, 0.0625, true, .fast_lossless);
     try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16", CountingMock.dispatchedPipelines()[0]);
+}
+
+test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per architecture letter" {
+    const mns = qs.mlx_nax_sdpa;
+
+    // Architecture suffix derivation via observed MTLDevice.architecture.name (overrides generic Paravirtual name).
+    const ArchRow = struct {
+        arch_name: []const u8,
+        devc: u8,
+        tgs: u32,
+        use_2p_1024_mha: bool,
+        use_2p_4096_gqa: bool,
+        blks_ns2_sk16k: u32,
+        blks_ns4_sk4k: u32,
+        blks_ns8_sk4k: u32,
+        blks_ns8_sk16k: u32,
+        blks_ns8_sk64k: u32,
+        blks_ns8_sk80k: u32,
+    };
+    const rows = [_]ArchRow{
+        // 'g': base Mac / Paravirtual base
+        .{ .arch_name = "applegpu_g15g", .devc = 'g', .tgs = 160, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
+        // 'p': phone / Paravirtual phone
+        .{ .arch_name = "applegpu_g17p", .devc = 'p', .tgs = 160, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
+        // 'c': Pro
+        .{ .arch_name = "applegpu_g16c", .devc = 'c', .tgs = 320, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
+        // 's': Max
+        .{ .arch_name = "applegpu_g17s", .devc = 's', .tgs = 320, .use_2p_1024_mha = true, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 64, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 128, .blks_ns8_sk16k = 256, .blks_ns8_sk64k = 512, .blks_ns8_sk80k = 1024 },
+        // 'd': Ultra
+        .{ .arch_name = "applegpu_g17d", .devc = 'd', .tgs = 320, .use_2p_1024_mha = true, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 256, .blks_ns4_sk4k = 128, .blks_ns8_sk4k = 128, .blks_ns8_sk16k = 512, .blks_ns8_sk64k = 1024, .blks_ns8_sk80k = 1024 },
+    };
+    for (rows) |r| {
+        var info: qs.device.DeviceInfo = .{ .backend = .metal };
+        info.observation.setName("Apple Paravirtual device");
+        info.observation.setArchName(r.arch_name);
+        try std.testing.expectEqual(r.devc, mns.stockArchChar(info));
+        try std.testing.expectEqual(r.tgs, mns.targetTgsForInfo(info));
+        try std.testing.expectEqual(r.use_2p_1024_mha, mns.stockShouldUseSdpa2Pass(r.devc, 8, 8, 1, 1024, -1, true));
+        try std.testing.expectEqual(r.use_2p_4096_gqa, mns.stockShouldUseSdpa2Pass(r.devc, 8, 2, 1, 4096, -1, true));
+        try std.testing.expectEqual(r.blks_ns2_sk16k, mns.stockSdpa2PassBlocks(r.devc, 2, 1, 16384, -1, true));
+        try std.testing.expectEqual(r.blks_ns4_sk4k, mns.stockSdpa2PassBlocks(r.devc, 4, 1, 4096, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk4k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 4096, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk16k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 16384, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk64k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 65536, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk80k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 80000, -1, true));
+    }
+
+    // visible_keys & window_size routing (`scaled_dot_product_attention.cpp:712-718, 2017-2023`):
+    // SK=4099 with causal window=513 and SQ=2 -> visible_keys = min(4099, 513 + 2 - 1) = 514 (< 1024 -> 1-pass!).
+    try std.testing.expectEqual(@as(u32, 514), mns.stockVisibleKeys(4099, 2, 513, true));
+    try std.testing.expectEqual(@as(u32, 1027), mns.stockVisibleKeys(4099, 2, 513, false));
+    try std.testing.expect(!mns.stockShouldUseSdpa2Pass('d', 4, 2, 2, 4099, 513, true));
+    try std.testing.expect(mns.stockShouldUseSdpa2Pass('d', 4, 2, 2, 4099, 1500, true));
+    // Single-token causal window: csl = do_causal && SQ > 1 = false -> span = 2*window_size.
+    try std.testing.expect(mns.stockShouldUseSdpa2Pass('d', 4, 2, 1, 4099, 513, true));
 }

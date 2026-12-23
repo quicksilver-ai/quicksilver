@@ -30,4 +30,16 @@ instantiate_kernel(
     4,
     1,
     bfloat16_t,
+    float)
+
+instantiate_kernel(
+    "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
+    attention_nax_dsplit,
+    bfloat16_t,
+    64,
+    32,
+    256,
+    4,
+    2,
+    bfloat16_t,
     float) // clang-format on

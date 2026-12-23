@@ -2,7 +2,7 @@
 // Instantiation macros from MLX v0.33.0 kernels/quantized.metal and gemm_splitk_accum from
 // kernels/steel/gemm/kernels/steel_gemm_splitk.h (MIT), verbatim; the qmm and qmv kernel bodies come from
 // the vendored wheel headers. bf16 affine quantized_matmul, transpose=true, without the tensor
-// units: 8-bit matrices, and few rows at 6 and 8 bits (#579).
+// units: 8-bit matrices, few rows at 6 and 8 bits (#579), and single-row 4-bit/2-bit decode (#1360).
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"
@@ -114,6 +114,15 @@ qs_qmv(bfloat16_t, 64, 6)
 qs_qmv(bfloat16_t, 64, 8)
 qs_qmv(bfloat16_t, 128, 6)
 qs_qmv(bfloat16_t, 128, 8)
+
+// Single-row decode at group size 64 for 4-bit and 2-bit weights (#1360).
+#define qs_qmv_single(type, group_size, bits)                    \
+  instantiate_qmv(affine_qmv, type, group_size, bits, 0, 0)      \
+  instantiate_qmv(affine_qmv_fast, type, group_size, bits, 0, 0) \
+  instantiate_qmv(affine_qmv_fast, type, group_size, bits, 0, 1)
+
+qs_qmv_single(bfloat16_t, 64, 4)
+qs_qmv_single(bfloat16_t, 64, 2)
 
 instantiate_qmm_aligned(affine_qmm_t, bfloat16_t, 64, 8)
 instantiate_qmm_aligned(affine_qmm_t, bfloat16_t, 128, 8)

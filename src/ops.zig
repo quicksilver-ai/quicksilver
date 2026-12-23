@@ -468,13 +468,15 @@ pub fn supportsStockSdpaVectorBf16(D: u32) bool {
 
 /// Returns the 2-pass block count when a masked/sinks/windowed bf16 vector SDPA call should use
 /// Stock MLX's 2-pass vector kernels (`sdpa_vector_2pass_1` + `sdpa_vector_2pass_2`), or `null`
-/// for single-pass (`sdpa_vector`). Uses the same SKU thresholds and block counts as `sdpaMlxBf16Kernel`.
-pub fn sdpaVectorMasked2PassBlocks(info: device.DeviceInfo, HQ: u32, HKV: u32, SQ: u32, SK: u32) ?u32 {
+/// for single-pass (`sdpa_vector`). Delegates strictly to Stock MLX's ported 2-pass rules
+/// (`scaled_dot_product_attention.cpp:712-718, 862-897, 2017-2023`).
+pub fn sdpaVectorMasked2PassBlocks(info: device.DeviceInfo, HQ: u32, HKV: u32, SQ: u32, SK: u32, window_size: i32, is_causal: bool) ?u32 {
     if (HKV == 0 or (HQ % HKV) != 0) return null;
     const gqa_factor: u32 = HQ / HKV;
     if (SQ > 8 or @as(u64, gqa_factor) * @as(u64, SQ) > 32) return null;
-    if (!mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info, HQ, HKV, SK)) return null;
-    return mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa_factor, SQ, SK);
+    const devc = mlx_nax_sdpa.stockArchChar(info);
+    if (!mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, window_size, is_causal)) return null;
+    return mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal);
 }
 
 /// Site 2 (#520 MM-2b): compiles `qs_nax_ops` in its declared `primaryMode` (`.mlx_safe`,
@@ -5637,7 +5639,9 @@ fn dispatchDenseSdpaKernel(
         var fc: device.FnConstants = .{};
         fc.putBool(20, false) catch unreachable; // has_mask
         fc.putBool(21, false) catch unreachable; // query_transposed
-        fc.putBool(22, is_causal) catch unreachable; // do_causal
+        // Stock MLX `scaled_dot_product_attention.cpp:2017`: `bool csl = do_causal_ && q.shape(2) > 1;`
+        // Single-token decode clears `do_causal` so the unrolled TK=4 loop drops per-key causal branches.
+        fc.putBool(22, is_causal and d.SQ > 1) catch unreachable; // do_causal
         fc.putBool(23, false) catch unreachable; // bool_mask
         fc.putBool(24, false) catch unreachable; // float_mask
         fc.putBool(25, false) catch unreachable; // has_sinks
@@ -5985,7 +5989,9 @@ fn dispatchDenseSdpa2PassMetal(
         var fc: device.FnConstants = .{};
         fc.putBool(20, false) catch unreachable; // has_mask
         fc.putBool(21, false) catch unreachable; // query_transposed
-        fc.putBool(22, is_causal) catch unreachable; // do_causal
+        // Stock MLX `scaled_dot_product_attention.cpp:2017`: `bool csl = do_causal_ && q.shape(2) > 1;`
+        // Single-token decode clears `do_causal` so the unrolled TK=4 loop drops per-key causal branches.
+        fc.putBool(22, is_causal and d.SQ > 1) catch unreachable; // do_causal
         fc.putBool(23, false) catch unreachable; // bool_mask
         fc.putBool(24, false) catch unreachable; // float_mask
         fc.putBool(25, false) catch unreachable; // has_sinks
@@ -6220,6 +6226,7 @@ pub const flash_sdpa_prefill_bf16_contract: op_contract.OpContract(
     .kernels = .init(.{
         .metal_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
         },
@@ -6441,6 +6448,7 @@ pub const sdpa_contract: op_contract.OpContract(
         .metal_decode = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
         .metal_prefill_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
         },
@@ -6782,6 +6790,7 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
         .metal_vector = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
         .metal_full_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
         },
@@ -7005,7 +7014,7 @@ fn sdpaVectorMaskedBf16WithCaller(
     var fc: device.FnConstants = .{};
     fc.putBool(20, has_mask) catch unreachable;
     fc.putBool(21, false) catch unreachable; // query_transposed
-    fc.putBool(22, mp.is_causal) catch unreachable;
+    fc.putBool(22, mp.is_causal and d.SQ > 1) catch unreachable;
     fc.putBool(23, bool_mask) catch unreachable;
     fc.putBool(24, float_mask) catch unreachable;
     fc.putBool(25, has_sinks) catch unreachable;

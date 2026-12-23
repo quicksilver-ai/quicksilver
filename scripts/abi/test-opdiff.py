@@ -93,8 +93,8 @@ class FakeArray:
 
 
 class InStep(unittest.TestCase):
-    def pair(self, stock_calls, our_calls):
-        """Runs both sides; each call is (name, function of one array). Returns the two records and our last value."""
+    def pair(self, stock_calls, our_calls, pack=lambda v: (FakeArray(v), 7), unpack=lambda r: r[0].value):
+        """Runs both sides; each call is (name, function of one array). Returns the two records and the last values."""
         errors, records, last = [], {}, {}
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
             path = f"{d}/s"
@@ -120,7 +120,7 @@ class InStep(unittest.TestCase):
                     rec.phase = "prefill0"
                     value = FakeArray(1)
                     for fn_name, fn in calls:
-                        value = rec.wrap(fn_name, lambda a, fn=fn: (FakeArray(fn(a.value)), 7))(value)[0]
+                        value = FakeArray(unpack(rec.wrap(fn_name, lambda a, fn=fn: pack(fn(a.value)))(value)))
                     records[name] = [line.split("\t") for line in out.getvalue().splitlines()]
                     last[name] = value.value
                 except Exception as e:
@@ -148,6 +148,18 @@ class InStep(unittest.TestCase):
         self.assertEqual((calls, comparable, unequal, split), (3, 3, None, None))
         self.assertEqual([key[0] for key in wrong], ["a", "c"])
         self.assertEqual(last, {"stock": 9, "ours": 9})
+
+    def test_replaces_each_wrong_output_of_a_call_with_its_own(self):
+        # Three outputs, nested; ours has the first right and the other two wrong.
+        records, last, errors = self.pair(
+            [("a", lambda v: (10, 20, 30))],
+            [("a", lambda v: (10, 21, 31))],
+            pack=lambda v: (FakeArray(v[0]), [FakeArray(v[1]), FakeArray(v[2])]),
+            unpack=lambda r: (r[0].value, r[1][0].value, r[1][1].value),
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(last, {"stock": (10, 20, 30), "ours": (10, 20, 30)})
+        self.assertEqual(len(opdiff.compare(records["stock"], records["ours"])[2]), 1)
 
     def test_another_call_stops_the_run(self):
         errors = self.pair([("a", lambda v: v)], [("b", lambda v: v)])[2]
