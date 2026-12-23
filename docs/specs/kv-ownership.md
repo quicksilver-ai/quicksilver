@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 landed list and Lane C against f721f4ed on 2026-12-22, and the `B11` row against 74cfb143 on 2026-12-22. We checked section 2's borrower list, the Lane A items in section 5 and the `P08`, `S03`, `C01` and `B10` rows against e0e1752c on 2026-12-22. We checked the `P04` and `P09`/`P10` rows against c1b1dab3 on 2026-12-22. We checked the Lane A items in section 5 and the section 7 rows that name `KV-1` or `KV-2` against 7e2be216 on 2026-12-23.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 landed list and Lane C against f721f4ed on 2026-12-22, and the `B11` row against 74cfb143 on 2026-12-22. We checked section 2's borrower list, the Lane A items in section 5 and the `P08`, `S03`, `C01` and `B10` rows against e0e1752c on 2026-12-22. We checked the `P04` and `P09`/`P10` rows against c1b1dab3 on 2026-12-22. We checked the Lane A items in section 5 and the section 7 rows that name `KV-1` or `KV-2` against 7e2be216 on 2026-12-23. We checked the section 5 summary line, the Lane C items and the section 7 lead-in against 8c18e5b8 on 2026-12-23.  
 Implementation root: `packages/quickcache/src/ledger.zig` (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
@@ -87,7 +87,7 @@ This section owns what has landed and what is planned. These items have landed:
   - Zig has no private fields, so `zigcheck` rows `KV-1` and `KV-2` keep `Step.step_cmd` and the internal encode, table and buffer members of `KvPool` out of other code.
   - The public `ext.llm.ropePagedKvAppendForTest` and `ext.llm.pagedGqaAttentionForTest` helpers and their contracts are deleted. Metal preflight advertises `.paged_kv` on `.attention` and `.append_kv` through the ledger-backed path.
 
-Planned: the rest of Lane B, and the Lane C C-ABI items marked Planned below.
+Lanes A, B and C have landed. The one part not built is the C lease API (`qb_lease_bind`/`qb_lease_complete`); Lane C below says why.
 
 - **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Landed (see the landed list above). `kTensor`, `vTensor`, flat views, `PagedKVCache`, `PagedSequence`, `allocPage`/`freePage`, public `unpin`, page generations, and `ext.llm.*ForTest` paged helpers are deleted; `recordCustom` and plugins receive no KV access.
 - **Lane B (Replay)**: Landed (`#225` Lane B).
@@ -98,7 +98,7 @@ Planned: the rest of Lane B, and the Lane C C-ABI items marked Planned below.
 - **Lane C (`quickbatch` C ABI, `quickengine` model vtable)**:
   - Landed (`#409` step 3): `SlotPool` and `Scheduler` share one `*quickcache.Ledger`, as the landed list above says.
   - Landed: `QB_ABI_VERSION` (`packages/quickbatch/include/quickbatch.h`) and `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`) own the current versions. Slot, radix node and radix pin handles are generation-tagged `u64` values (`qslifecycle.Handle`, the same `{ slot, generation }` layout as `SeqHandle`). A stale handle returns `QB_ERR_STALE_HANDLE`.
-  - Landed (`#225` Lane C, `QB_ABI_VERSION = 4`): `qb_ledger_create`/`qb_ledger_destroy`, `qb_slot_pool_create_with_ledger`, and `qb_scheduler_create_with_ledger` let C callers share one `QbLedger*` across slot pools and schedulers (borrower-counted: `qb_ledger_destroy` returns `QB_ERR_INVALID_STATE` while borrowers remain live); `qb_radix_trim` drops `out_freed_pages` and returns only `QbTrimResult` (`freed_bytes`, `freed_pages`, `evicted_nodes`) without exposing page IDs (`B11`).
+  - Landed (`#225` Lane C): `qb_ledger_create`/`qb_ledger_destroy`, `qb_slot_pool_create_with_ledger`, and `qb_scheduler_create_with_ledger` let C callers share one `QbLedger*` across slot pools and schedulers (borrower-counted: `qb_ledger_destroy` returns `QB_ERR_INVALID_STATE` while borrowers remain live); `qb_radix_trim` drops `out_freed_pages` and returns only `QbTrimResult` (`freed_bytes`, `freed_pages`, `evicted_nodes`) without exposing page IDs (`B11`).
   - `qb_lease_bind` / `qb_lease_complete`: not built, no caller. Because no C lease API exists, a C-only caller cannot advance a borrowed-ledger `QbSlotPool` via `qb_slot_advance_prefill` (`QB_ERR_INVALID_STATE`); page commits happen through the Zig `Ledger` / `KvPool` path.
   - Landed: the `quickengine` model vtable (`packages/quickengine/src/model_vtable.zig`) has `u64` handles, `free_slot(seq, keep_len, key)`, and `trim` dispatched through the worker inbox. `memory_stats` is the plugin hook, and only the worker thread calls it. The runtime publishes its result as an atomic snapshot, and `memory()` reads that snapshot from any thread (`packages/quickengine/include/quickengine.h`).
 
@@ -108,7 +108,7 @@ The ledger is single-threaded and owned by the model worker thread (or the host 
 
 ## 7. Defect-Class Coverage Map
 
-A row marked Planned depends on a lane that has not landed ([section 5](#5-integration-architecture-lanes-a-b-c)). Unmarked rows rest on the landed `Ledger`, and `T01` also on the quickengine `trim` inbox.
+Every row below rests on landed code: the `Ledger` and the lanes in [section 5](#5-integration-architecture-lanes-a-b-c). `T01` also rests on the quickengine `trim` inbox.
 
 | Failure IDs | Enforced By |
 |---|---|

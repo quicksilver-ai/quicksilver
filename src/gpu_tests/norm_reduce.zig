@@ -3106,29 +3106,25 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0003 });
         defer case.deinit();
         const sf = try case.input("am_f32", .float32, &.{ @intCast(rows), @intCast(vocab) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .two_pass_f32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_f32 = f_buf },
         });
         const sbf = try case.input("am_bf16", .bfloat16, &.{ @intCast(rows), @intCast(vocab) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .two_pass_bf16),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_u16 = bf_buf },
         });
         const df = try case.output("am_f32_out", .uint32, &.{@intCast(rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .two_pass_f32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
         const dbf = try case.output("am_bf16_out", .uint32, &.{@intCast(rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .two_pass_bf16),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
-        const sc_n = try qs.ops.argmaxAxisScratchElems(ctx.dev, sf.tensor, 1);
-        try std.testing.expectEqual(@as(u32, rows * 128 * 2), sc_n);
-        const sc = try case.scratch("am_sc", .uint32, &.{@intCast(sc_n)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .scratch, .two_pass_f32),
-        });
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(ctx.dev, sf.tensor, 1));
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, sf.tensor, df.tensor, 1, sc.tensor);
-        try qs.ops.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, sbf.tensor, dbf.tensor, 1, sc.tensor);
+        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sf.tensor, df.tensor, 1);
+        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sbf.tensor, dbf.tensor, 1);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3137,7 +3133,7 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         try case.finish();
     }
 
-    // 4. ArgMax int32 2-pass ([3, 5000], negative values + ties) + strided 1-pass ([2, 37, 13] axis=1).
+    // 4. ArgMax int32 ([3, 5000], negative values + ties) on Stock MLX arg_reduce.metal (zero scratch).
     {
         const i_rows: usize = 3;
         const i_len: usize = 5000;
@@ -3153,19 +3149,16 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0004 });
         defer case.deinit();
         const si = try case.input("am_i32", .int32, &.{ @intCast(i_rows), @intCast(i_len) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .two_pass_i32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_i32 = ibuf },
         });
         const di = try case.output("am_i32_out", .uint32, &.{@intCast(i_rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .two_pass_i32),
+            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
-        const sc_n = try qs.ops.argmaxAxisScratchElems(ctx.dev, si.tensor, 1);
-        const sc = try case.scratch("am_i32_sc", .uint32, &.{@intCast(sc_n)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .scratch, .two_pass_i32),
-        });
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(ctx.dev, si.tensor, 1));
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, si.tensor, di.tensor, 1, sc.tensor);
+        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, si.tensor, di.tensor, 1);
         enc.end();
         _ = try cb.commitAndWait();
         try di.expectEqual(u32, &.{ 0, 2501, 4999 });
@@ -4099,5 +4092,132 @@ test "gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.met
     try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y4));
 
     _ = try sess.commitAndWait();
+    try case.finish();
+}
+
+test "gpu: #1356 f16 mlx_fast_rms_norm and mlx_fast_layer_norm zero-cast single-dispatch (stock MLX rms_norm.metal + layer_norm.metal)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1356_9001 });
+    defer case.deinit();
+
+    const d_small = try case.dims(.{ .M = 2, .H = 197, .H2 = 394 });
+    const d_large = try case.dims(.{ .M = 2, .HR = 4103, .HL = 6657 });
+
+    const x_s = try case.mlxInput("x_s", .float16, &.{ d_small.M, d_small.H }, .{ .layout = .packed_no_contract, .set = .seeded });
+    const w_s = try case.mlxInput("w_s", .float16, &.{d_small.H}, .{ .layout = .packed_no_contract, .set = .seeded });
+    const b_s = try case.mlxInput("b_s", .float16, &.{d_small.H}, .{ .layout = .packed_no_contract, .set = .seeded });
+    const w_wide = try case.mlxInput("w_wide", .float16, &.{d_small.H2}, .{ .layout = .packed_no_contract, .set = .seeded });
+
+    const x_rl = try case.mlxInput("x_rl", .float16, &.{ d_large.M, d_large.HR }, .{ .layout = .packed_no_contract, .set = .seeded });
+    const w_rl = try case.mlxInput("w_rl", .float16, &.{d_large.HR}, .{ .layout = .packed_no_contract, .set = .seeded });
+
+    const x_ll = try case.mlxInput("x_ll", .float16, &.{ d_large.M, d_large.HL }, .{ .layout = .packed_no_contract, .set = .seeded });
+    const w_ll = try case.mlxInput("w_ll", .float16, &.{d_large.HL}, .{ .layout = .packed_no_contract, .set = .seeded });
+    const b_ll = try case.mlxInput("b_ll", .float16, &.{d_large.HL}, .{ .layout = .packed_no_contract, .set = .seeded });
+
+    // Create a strided 1D slice (step=2) before opening the direct session so its metadata view
+    // is ready and mlx_fast_* must consume it with w_stride=2 in strictly 1 dispatch (no copy).
+    var w_strided = m.mlx_array_new();
+    defer _ = m.mlx_array_free(w_strided);
+    const start1 = [_]c_int{0};
+    const stop1 = [_]c_int{d_small.H2};
+    const step1 = [_]c_int{2};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&w_strided, w_wide.mlx_arr.?, &start1, 1, &stop1, 1, &step1, 1, s));
+
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+
+    var sess = m.NativeDirectSession.init();
+    defer sess.deinit();
+    try sess.begin(null);
+
+    // 1. RMSNorm single-row with contiguous weight
+    var y1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y1);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&y1, x_s.mlx_arr.?, w_s.mlx_arr.?, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 1), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y1));
+
+    // 2. RMSNorm single-row with null weight (inline scalar 1.0, w_stride=0)
+    var y2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&y2, x_s.mlx_arr.?, empty, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 2), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y2));
+
+    // 3. RMSNorm single-row with strided 1D weight (w_stride=2, zero copy)
+    var y3 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y3);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&y3, x_s.mlx_arr.?, w_strided, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 3), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y3));
+
+    // 4. RMSNorm looped (> 4096) with weight
+    var y4 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y4);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&y4, x_rl.mlx_arr.?, w_rl.mlx_arr.?, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 4), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y4));
+
+    // 5. LayerNorm single-row affine (contiguous w + b)
+    var y5 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y5);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&y5, x_s.mlx_arr.?, w_s.mlx_arr.?, b_s.mlx_arr.?, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 5), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y5));
+
+    // 6. LayerNorm single-row null weight + null bias
+    var y6 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y6);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&y6, x_s.mlx_arr.?, empty, empty, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 6), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y6));
+
+    // 7. LayerNorm single-row strided weight + null bias (zero copy)
+    var y7 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y7);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&y7, x_s.mlx_arr.?, w_strided, empty, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 7), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y7));
+
+    // 8. LayerNorm looped (> 6656) affine
+    var y8 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y8);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&y8, x_ll.mlx_arr.?, w_ll.mlx_arr.?, b_ll.mlx_arr.?, 1e-5, s));
+    try std.testing.expectEqual(@as(u32, 8), sess.dispatchCount());
+    try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(y8));
+
+    _ = try sess.commitAndWait();
+
+    // 9. Negative-stride 1D weight fallback (materializes safely instead of wrapping u32 stride):
+    // must match mlx_contiguous(w_rev) bit-for-bit.
+    var w_rev = m.mlx_array_new();
+    defer _ = m.mlx_array_free(w_rev);
+    const rev_start = [_]c_int{d_small.H};
+    const rev_stop = [_]c_int{0};
+    const rev_step = [_]c_int{-1};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&w_rev, w_wide.mlx_arr.?, &rev_start, 1, &rev_stop, 1, &rev_step, 1, s));
+    var w_rev_dense = m.mlx_array_new();
+    defer _ = m.mlx_array_free(w_rev_dense);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&w_rev_dense, w_rev, false, s));
+    var y_rev = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y_rev);
+    var y_rev_ref = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y_rev_ref);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&y_rev, x_s.mlx_arr.?, w_rev, 1e-5, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&y_rev_ref, x_s.mlx_arr.?, w_rev_dense, 1e-5, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_rev));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_rev_ref));
+    const rev_n: usize = @intCast(d_small.M * d_small.H);
+    const rev_got: [*]const u16 = @ptrCast(m.mlx_array_data_float16(y_rev).?);
+    const rev_want: [*]const u16 = @ptrCast(m.mlx_array_data_float16(y_rev_ref).?);
+    try std.testing.expectEqualSlices(u16, rev_want[0..rev_n], rev_got[0..rev_n]);
+
     try case.finish();
 }

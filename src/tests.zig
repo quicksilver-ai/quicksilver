@@ -9366,7 +9366,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
     // Site 3: ops.getGroupOpsNormReducePso
     try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, active_order);
-    try qs.ops.mlx_abi.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, qs.mlx.abi_order);
+    try qs.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, x, y, 1, false, qs.mlx.abi_order);
     // Site 4: ops.getGroupOpsMatmulMlxPso
     try qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
     try qs.ops.mlx_abi.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
@@ -14378,6 +14378,63 @@ test "stock_copy.planCopy and mapStockCopyUnit match Stock MLX 0.33.0 copy.cpp r
         qs.Error.InvalidDType,
         sc.planCopy(.float16, .float32, &.{4}, &.{1}, &.{1}, 4, 4, .GeneralGeneral, false),
     );
+}
+
+test "chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)" {
+    // RMSNorm: RMS_N_READS=4, RMS_LOOPED_LIMIT=4096, SIMD=32.
+    {
+        const p67 = try qs.mlx.chooseStockRmsNorm(.float16, 67, 1024);
+        try std.testing.expectEqualStrings("rmsfloat16", p67.kernel);
+        try std.testing.expectEqual(@as(u32, 32), p67.tg_size);
+
+        const p129 = try qs.mlx.chooseStockRmsNorm(.bfloat16, 129, 1024);
+        try std.testing.expectEqualStrings("rmsbfloat16", p129.kernel);
+        try std.testing.expectEqual(@as(u32, 64), p129.tg_size);
+
+        const p4096 = try qs.mlx.chooseStockRmsNorm(.float32, 4096, 1024);
+        try std.testing.expectEqualStrings("rmsfloat32", p4096.kernel);
+        try std.testing.expectEqual(@as(u32, 1024), p4096.tg_size);
+
+        const p4097 = try qs.mlx.chooseStockRmsNorm(.float16, 4097, 1024);
+        try std.testing.expectEqualStrings("rms_loopedfloat16", p4097.kernel);
+        try std.testing.expectEqual(@as(u32, 1024), p4097.tg_size);
+
+        const p8192 = try qs.mlx.chooseStockRmsNorm(.bfloat16, 8192, 512);
+        try std.testing.expectEqualStrings("rms_loopedbfloat16", p8192.kernel);
+        try std.testing.expectEqual(@as(u32, 512), p8192.tg_size);
+
+        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockRmsNorm(.float32, 4096, 512));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockRmsNorm(.float32, 0, 1024));
+        try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.chooseStockRmsNorm(.int32, 64, 1024));
+    }
+
+    // LayerNorm: N_READS=8 (single-row), looped_limit=6656, SIMD=32.
+    {
+        const p37 = try qs.mlx.chooseStockLayerNorm(.float16, 37, 1024);
+        try std.testing.expectEqualStrings("layer_normfloat16", p37.kernel);
+        try std.testing.expectEqual(@as(u32, 32), p37.tg_size);
+
+        const p257 = try qs.mlx.chooseStockLayerNorm(.bfloat16, 257, 1024);
+        try std.testing.expectEqualStrings("layer_normbfloat16", p257.kernel);
+        try std.testing.expectEqual(@as(u32, 64), p257.tg_size);
+
+        const p6656 = try qs.mlx.chooseStockLayerNorm(.float32, 6656, 1024);
+        try std.testing.expectEqualStrings("layer_normfloat32", p6656.kernel);
+        try std.testing.expectEqual(@as(u32, 832), p6656.tg_size);
+
+        const p6657 = try qs.mlx.chooseStockLayerNorm(.float16, 6657, 1024);
+        try std.testing.expectEqualStrings("layer_norm_loopedfloat16", p6657.kernel);
+        try std.testing.expectEqual(@as(u32, 1024), p6657.tg_size);
+
+        const p8192 = try qs.mlx.chooseStockLayerNorm(.bfloat16, 8192, 512);
+        try std.testing.expectEqualStrings("layer_norm_loopedbfloat16", p8192.kernel);
+        try std.testing.expectEqual(@as(u32, 512), p8192.tg_size);
+
+        // Stock normalization.cpp:299 throws when single-row tg_size > maxTotalThreadsPerThreadgroup.
+        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockLayerNorm(.float32, 6656, 512));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockLayerNorm(.float32, 0, 1024));
+        try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.chooseStockLayerNorm(.int32, 64, 1024));
+    }
 }
 
 test {
