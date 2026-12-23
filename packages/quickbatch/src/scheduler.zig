@@ -53,6 +53,8 @@ pub const Error = error{
     InvalidPhase,
     RefusedMemory,
     OutOfKvPages,
+    WrongThread,
+    ActiveLease,
     OutOfMemory,
 };
 
@@ -216,6 +218,9 @@ const PendingRequest = struct {
 pub const Scheduler = struct {
     allocator: Allocator,
     cfg: SchedulerConfig,
+    /// Shared authoritative host KV/recurrent ledger (`#409` Step 3, `#225`).
+    ledger: *quickcache.Ledger,
+    owns_ledger: bool,
     slot_pool: SlotPool,
     radix_cache: RadixPrefixCache,
 
@@ -245,14 +250,49 @@ pub const Scheduler = struct {
             return Error.InvalidConfig;
         }
 
-        var slot_pool = SlotPool.init(allocator, .{
+        const owned_ledger = allocator.create(quickcache.Ledger) catch return Error.OutOfMemory;
+        errdefer allocator.destroy(owned_ledger);
+
+        owned_ledger.* = quickcache.Ledger.init(allocator, .{
             .max_slots = cfg.max_batch_size,
-            .total_pages = cfg.total_kv_pages,
+            .num_pages = cfg.total_kv_pages,
             .page_size = cfg.page_size,
             .bytes_per_page = cfg.bytes_per_page,
             .state_kinds = cfg.state_kinds,
         }) catch |err| return switch (err) {
             error.OutOfMemory => Error.OutOfMemory,
+            else => Error.InvalidConfig,
+        };
+        errdefer owned_ledger.deinit();
+
+        var sched = try initWithLedger(allocator, cfg, owned_ledger);
+        sched.owns_ledger = true;
+        return sched;
+    }
+
+    /// Initialize a `Scheduler` sharing an externally owned `*quickcache.Ledger` (`#409` Step 3).
+    /// Refuses configuration drift against `ledger.config()` (`InvalidConfig`) and wrong-thread
+    /// calls (`WrongThread`).
+    pub fn initWithLedger(allocator: Allocator, cfg: SchedulerConfig, ledger: *quickcache.Ledger) Error!Scheduler {
+        if (!cfg.state_kinds.isValid() or
+            cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
+            cfg.total_kv_pages == 0 or cfg.page_size == 0 or
+            cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
+            cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
+        {
+            return Error.InvalidConfig;
+        }
+        ledger.checkOwnerThread() catch return Error.WrongThread;
+
+        var slot_pool = SlotPool.initWithLedger(allocator, .{
+            .max_slots = cfg.max_batch_size,
+            .total_pages = cfg.total_kv_pages,
+            .page_size = cfg.page_size,
+            .bytes_per_page = cfg.bytes_per_page,
+            .state_kinds = cfg.state_kinds,
+        }, ledger) catch |err| return switch (err) {
+            error.OutOfMemory => Error.OutOfMemory,
+            error.WrongThread => Error.WrongThread,
             else => Error.InvalidConfig,
         };
         errdefer slot_pool.deinit();
@@ -271,19 +311,43 @@ pub const Scheduler = struct {
         return .{
             .allocator = allocator,
             .cfg = cfg,
+            .ledger = ledger,
+            .owns_ledger = false,
             .slot_pool = slot_pool,
             .radix_cache = radix_cache,
         };
     }
 
     pub fn deinit(self: *Scheduler) void {
+        // Unpin every active slot's radix chain first so all radix-held pages can be released
+        // back to the shared ledger before tearing down `slot_pool` and `radix_cache`.
+        for (self.slot_pool.activeSlots()) |sh| {
+            if (self.slot_pool.get(sh)) |s| {
+                if (s.prefix_pin.isValid()) {
+                    self.radix_cache.unpinChain(s.prefix_pin) catch {};
+                    s.prefix_pin = Handle.invalid;
+                }
+            } else |_| {}
+        }
+        var buf: [256]u32 = undefined;
+        while (true) {
+            const res = self.radix_cache.trimCollect(std.math.maxInt(u64), &buf);
+            if (res.freed_pages == 0) break;
+            for (buf[0..res.freed_pages]) |pid| {
+                self.ledger.releaseRadixPage(pid) catch {};
+            }
+        }
         for (self.pending.items) |req| {
             self.allocator.free(req.prompt_tokens);
         }
         self.pending.deinit(self.allocator);
         self.active_map.deinit(self.allocator);
-        self.radix_cache.deinit();
         self.slot_pool.deinit();
+        self.radix_cache.deinit();
+        if (self.owns_ledger) {
+            self.ledger.deinit();
+            self.allocator.destroy(self.ledger);
+        }
     }
 
     // ── Memory Budget & Admission Controller ─────────────────────────────────
@@ -355,8 +419,10 @@ pub const Scheduler = struct {
         return .refuse;
     }
 
-    /// Evict at least `want_bytes` from `radix_cache` and return freed physical pages to `slot_pool`.
-    pub fn evictFromCache(self: *Scheduler, want_bytes: u64) radix_mod.TrimResult {
+    /// Evict at least `want_bytes` from `radix_cache` and release radix refs in `self.ledger`
+    /// (`#409` B11; pages still pinned by an in-flight lease transition cleanly to `.draining`).
+    pub fn evictFromCache(self: *Scheduler, want_bytes: u64) Error!radix_mod.TrimResult {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         var total: radix_mod.TrimResult = .{};
         if (want_bytes == 0) return total;
 
@@ -366,7 +432,7 @@ pub const Scheduler = struct {
             const res = self.radix_cache.trimCollect(rem, &buf);
             if (res.freed_pages == 0) break;
             for (buf[0..res.freed_pages]) |pid| {
-                self.slot_pool.releasePage(pid) catch {};
+                self.ledger.releaseRadixPage(pid) catch {};
             }
             total.freed_bytes += res.freed_bytes;
             total.freed_pages += res.freed_pages;
@@ -379,7 +445,7 @@ pub const Scheduler = struct {
     fn enforceRadixCap(self: *Scheduler) radix_mod.TrimResult {
         const over = self.radix_cache.overBudgetBytes();
         if (over == 0) return .{};
-        return self.evictFromCache(over);
+        return self.evictFromCache(over) catch .{};
     }
 
     // ── Submission & Cancellation ────────────────────────────────────────────
@@ -393,6 +459,7 @@ pub const Scheduler = struct {
     }
 
     pub fn submit(self: *Scheduler, req: SubmitRequest) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         if (req.request_id == 0 or req.prompt_tokens.len == 0 or req.max_new_tokens == 0) {
             return Error.InvalidRequest;
         }
@@ -431,7 +498,10 @@ pub const Scheduler = struct {
     }
 
     /// Cancel a pending or active request cleanly (idempotent: returns `false` if unknown).
-    pub fn cancel(self: *Scheduler, request_id: u64) bool {
+    /// Enforces owner-thread affinity (`B09`) and ends the ledger sequence before retiring slot
+    /// state (`B08`).
+    pub fn cancel(self: *Scheduler, request_id: u64) Error!bool {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         // 1. Check pending queue.
         for (self.pending.items, 0..) |req, idx| {
             if (req.request_id == request_id) {
@@ -440,53 +510,90 @@ pub const Scheduler = struct {
                 return true;
             }
         }
-        // 2. Check active slots.
-        const kv = self.active_map.fetchRemove(request_id) orelse return false;
-        self.teardownSlot(kv.value, false);
+        // 2. Check active slots (B08: end ledger sequence before removing active_map/slot state).
+        const slot_handle = self.active_map.get(request_id) orelse return false;
+        try self.teardownSlot(slot_handle, false);
+        _ = self.active_map.remove(request_id);
         return true;
     }
 
-    /// Unpin prefix chain, release reservation, and free slot back to `slot_pool`.
-    fn teardownSlot(self: *Scheduler, slot_handle: Handle, commit_prefix: bool) void {
-        const s = self.slot_pool.get(slot_handle) catch return;
+    /// Commit prefix (if requested), end the sequence in `self.ledger` BEFORE releasing slot state
+    /// (`#409` B08), unpin the radix chain, and release reservation.
+    fn teardownSlot(self: *Scheduler, slot_handle: Handle, commit_prefix: bool) Error!void {
+        const s = self.slot_pool.get(slot_handle) catch return Error.StaleHandle;
         if (commit_prefix and (s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
             self.commitSlotPrefixToCache(slot_handle);
         }
-        if (s.prefix_pin.isValid()) {
-            self.radix_cache.unpinChain(s.prefix_pin) catch {};
-            s.prefix_pin = Handle.invalid;
+        const pin_to_release = s.prefix_pin;
+        const reserved = s.reserved_bytes;
+
+        // End ledger sequence and retire slot FIRST; if `ledger.end` fails, slot/pin/reservation
+        // remain intact (no half-torn-down state, B08).
+        self.slot_pool.releaseImmediate(slot_handle) catch |err| return switch (err) {
+            error.WrongThread => Error.WrongThread,
+            error.ActiveLease => Error.ActiveLease,
+            error.StaleHandle => Error.StaleHandle,
+            error.OutOfMemory => Error.OutOfMemory,
+            else => Error.InvalidPhase,
+        };
+
+        if (pin_to_release.isValid()) {
+            self.radix_cache.unpinChain(pin_to_release) catch {};
         }
-        self.live_reserved_bytes -|= s.reserved_bytes;
-        s.reserved_bytes = 0;
-        self.slot_pool.releaseImmediate(slot_handle) catch {};
+        self.live_reserved_bytes -|= reserved;
         _ = self.enforceRadixCap();
     }
 
-    /// Commit any full uncommitted KV pages on `slot_handle` into `radix_cache`, retaining refcounts
-    /// for newly inserted pages and transferring the slot's per-holder pin to the extended chain.
+    /// Commit any full uncommitted KV pages on `slot_handle` into `radix_cache`, retaining radix
+    /// refs and authoritative `committed_tokens` in `self.ledger` via `retainCommittedPages`
+    /// (`#409` B03/B11), releasing extra refs for already-cached prefix pages, and transferring
+    /// the slot's per-holder pin.
     fn commitSlotPrefixToCache(self: *Scheduler, slot_handle: Handle) void {
         const s = self.slot_pool.get(slot_handle) catch return;
+        const seq = self.slot_pool.seqHandle(slot_handle) catch return;
         const ps: usize = self.cfg.page_size;
-        const committed_tokens = @min(@as(usize, s.kv_len), s.tokens.items.len);
-        const full_pages = @min(committed_tokens / ps, s.kv_pages.items.len);
+        const cur_len = self.slot_pool.kvLen(slot_handle) catch return;
+        const pages = self.slot_pool.pageTable(slot_handle) catch return;
+        const committed_tokens = @min(@as(usize, cur_len), s.tokens.items.len);
+        const full_pages = @min(committed_tokens / ps, pages.len);
         if (full_pages == 0) return;
 
         const full_tokens: u32 = @intCast(full_pages * ps);
-        const exact_ssm = s.ssmHandleAt(full_tokens);
+        const exact_ssm = self.slot_pool.ssmHandleAt(slot_handle, full_tokens) catch 0;
+
+        // Donate full committed pages through `Ledger.retainCommittedPages` so every newly cached
+        // page gets authoritative `committed_tokens` and a `radix_ref` atomically (B03/B11).
+        const retained_buf = self.allocator.alloc(u32, full_pages) catch return;
+        defer self.allocator.free(retained_buf);
+        const n_retained = self.ledger.retainCommittedPages(seq, full_tokens, retained_buf) catch return;
+        if (n_retained == 0) return;
+
+        const retained_pages = retained_buf[0..n_retained];
+        const retained_tokens: u32 = @intCast(n_retained * ps);
+        const ssm_for_insert = if (retained_tokens == full_tokens) exact_ssm else (self.slot_pool.ssmHandleAt(slot_handle, retained_tokens) catch 0);
 
         const ins = self.radix_cache.insertPrefixWithSsm(
-            s.tokens.items[0..full_tokens],
-            s.kv_pages.items[0..full_pages],
-            exact_ssm,
-        ) catch return;
-
-        // Retain physical page refcounts ONLY for pages newly adopted by `radix_cache`.
-        if (ins.inserted_pages > 0) {
-            const start = ins.reused_pages;
-            const end = start + ins.inserted_pages;
-            for (s.kv_pages.items[start..end]) |pid| {
-                self.slot_pool.retainPage(pid) catch {};
+            s.tokens.items[0..retained_tokens],
+            retained_pages,
+            ssm_for_insert,
+        ) catch {
+            for (retained_pages) |pid| {
+                self.ledger.releaseRadixPage(pid) catch {};
             }
+            return;
+        };
+
+        // Keep `radix_ref` ONLY for pages newly adopted by `radix_cache` (`[reused..reused+inserted)`);
+        // drop the temporary ref for already-cached prefix pages (and any trailing pages not adopted).
+        const adopt_start = ins.reused_pages;
+        const adopt_end = adopt_start + ins.inserted_pages;
+        for (retained_pages, 0..) |pid, idx| {
+            if (idx < adopt_start or idx >= adopt_end) {
+                self.ledger.releaseRadixPage(pid) catch {};
+            }
+        }
+
+        if (ins.inserted_pages > 0) {
             // Pages now live in `radix_cache.evictableBytes()`; drop them from `live_reserved_bytes`
             // so memory accounting never double-counts cached pages.
             const shift_bytes = @min(s.reserved_bytes, ins.inserted_bytes);
@@ -504,7 +611,7 @@ pub const Scheduler = struct {
                 s.prefix_pin = new_pin;
             } else |_| {}
         }
-        s.shared_prefix_pages = @intCast(full_pages);
+        s.shared_prefix_pages = @intCast(n_retained);
     }
 
     // ── Admission Scheduling (Fairness, Priority, Exclusivity, Boundary) ─────
@@ -656,7 +763,7 @@ pub const Scheduler = struct {
             // Step B: Evict ONLY unpinned reclaimable cache bytes needed for memory & physical pages.
             if (!best_bill.fits()) {
                 const deficit = best_bill.needed - best_bill.available;
-                const trim_res = self.evictFromCache(deficit);
+                const trim_res = try self.evictFromCache(deficit);
                 evicted_pages.* += trim_res.freed_pages;
                 evicted_bytes.* += trim_res.freed_bytes;
                 if (best_bill.needed > self.availableMemoryBytes()) {
@@ -672,7 +779,7 @@ pub const Scheduler = struct {
             const prompt_new_pages = self.slot_pool.pagesForTokens(@intCast(req.prompt_tokens.len)) -| @as(u32, @intCast(matched_page_count));
             if (self.slot_pool.freePageCount() < prompt_new_pages) {
                 const page_deficit = prompt_new_pages - self.slot_pool.freePageCount();
-                const trim_res = self.evictFromCache(@as(u64, page_deficit) * self.cfg.bytes_per_page);
+                const trim_res = try self.evictFromCache(@as(u64, page_deficit) * self.cfg.bytes_per_page);
                 evicted_pages.* += trim_res.freed_pages;
                 evicted_bytes.* += trim_res.freed_bytes;
                 if (self.slot_pool.freePageCount() < prompt_new_pages) {
@@ -723,7 +830,7 @@ pub const Scheduler = struct {
             self.live_reserved_bytes += best_bill.needed;
 
             self.active_map.put(self.allocator, req.request_id, slot_handle) catch {
-                self.teardownSlot(slot_handle, false);
+                self.teardownSlot(slot_handle, false) catch {};
                 return Error.OutOfMemory;
             };
 
@@ -779,6 +886,7 @@ pub const Scheduler = struct {
     /// Admit eligible pending requests and form the next deterministic `StepPlan`
     /// (`.idle`, `.prefill_chunk`, or `.decode_batch`, up to `B=64` slots, zero heap allocs).
     pub fn planNextStep(self: *Scheduler) Error!StepPlan {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         self.step_counter += 1;
 
         var plan: StepPlan = .{
@@ -880,6 +988,8 @@ pub const Scheduler = struct {
             if (take == rem) flags |= STEP_ITEM_FLAG_LAST_PREFILL_CHUNK;
             if ((s.flags & SUBMIT_FLAG_SPECULATIVE) != 0) flags |= STEP_ITEM_FLAG_SPECULATIVE;
 
+            const klen = self.slot_pool.kvLen(sh) catch 0;
+            const ssm_h = self.slot_pool.ssmStateHandle(sh) catch 0;
             plan.items[item_idx] = .{
                 .request_id = s.request_id,
                 .slot_handle = s.handle,
@@ -889,8 +999,8 @@ pub const Scheduler = struct {
                 .token_count = take,
                 .draft_width = 0,
                 .cache_restore_offset = s.cached_prefix_tokens,
-                .kv_len = s.kv_len,
-                .ssm_checkpoint_handle = s.ssm_state_handle,
+                .kv_len = klen,
+                .ssm_checkpoint_handle = ssm_h,
             };
             item_idx += 1;
             budget -= take;
@@ -946,17 +1056,19 @@ pub const Scheduler = struct {
             if (s.cached_prefix_tokens > 0) flags |= STEP_ITEM_FLAG_PREFIX_RESTORED;
             if (draft_w > 0) flags |= STEP_ITEM_FLAG_SPECULATIVE;
 
+            const klen = self.slot_pool.kvLen(sh) catch 0;
+            const ssm_h = self.slot_pool.ssmStateHandle(sh) catch 0;
             plan.items[item_idx] = .{
                 .request_id = s.request_id,
                 .slot_handle = s.handle,
                 .priority = s.priority,
                 .flags = flags,
-                .token_offset = s.kv_len,
+                .token_offset = klen,
                 .token_count = tok_count,
                 .draft_width = draft_w,
                 .cache_restore_offset = s.cached_prefix_tokens,
-                .kv_len = s.kv_len,
-                .ssm_checkpoint_handle = s.ssm_state_handle,
+                .kv_len = klen,
+                .ssm_checkpoint_handle = ssm_h,
             };
             item_idx += 1;
             total_toks += tok_count;
@@ -981,17 +1093,18 @@ pub const Scheduler = struct {
     /// or slot index was later reused). When prefill completes, commits full prompt pages into
     /// `radix_cache` and transitions the slot `.prefilling -> .decoding`.
     pub fn commitPrefill(self: *Scheduler, slot_handle: Handle, tokens_processed: u32, ssm_handle: u64) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = try self.resolveActiveSlot(slot_handle);
         if (s.phase != .prefilling) return Error.InvalidPhase;
 
         const target_len = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
         const need_pages = self.slot_pool.pagesForTokens(target_len);
-        const cur_pages: u32 = @intCast(s.kv_pages.items.len);
+        const cur_pages: u32 = @intCast((self.slot_pool.pageTable(slot_handle) catch return Error.StaleHandle).len);
         if (need_pages > cur_pages) {
             const delta = need_pages - cur_pages;
             if (self.slot_pool.freePageCount() < delta) {
                 const deficit_pages = delta - self.slot_pool.freePageCount();
-                _ = self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
+                _ = try self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
             }
         }
 
@@ -999,6 +1112,8 @@ pub const Scheduler = struct {
             error.StaleHandle => Error.StaleHandle,
             error.InvalidConfig => Error.InvalidConfig,
             error.OutOfKvPages => Error.OutOfKvPages,
+            error.WrongThread => Error.WrongThread,
+            error.ActiveLease => Error.ActiveLease,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
@@ -1015,7 +1130,7 @@ pub const Scheduler = struct {
     /// Commit accepted decode tokens for `slot_handle`.
     /// Rejects stale/retired handles with `Error.StaleHandle`. On `hit_eos` or
     /// `generated_tokens >= max_new_tokens`, commits full generated pages into `radix_cache`,
-    /// unpins prefix chain, and releases the slot cleanly.
+    /// ends the ledger sequence, unpins prefix chain, and releases the slot cleanly.
     pub fn commitDecode(
         self: *Scheduler,
         slot_handle: Handle,
@@ -1023,17 +1138,19 @@ pub const Scheduler = struct {
         hit_eos: bool,
         ssm_handle: u64,
     ) Error!bool {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = try self.resolveActiveSlot(slot_handle);
         if (s.phase != .decoding) return Error.InvalidPhase;
 
-        const target_len = s.kv_len +| @as(u32, @intCast(accepted_tokens.len));
+        const cur_len = self.slot_pool.kvLen(slot_handle) catch return Error.StaleHandle;
+        const target_len = cur_len +| @as(u32, @intCast(accepted_tokens.len));
         const need_pages = self.slot_pool.pagesForTokens(target_len);
-        const cur_pages: u32 = @intCast(s.kv_pages.items.len);
+        const cur_pages: u32 = @intCast((self.slot_pool.pageTable(slot_handle) catch return Error.StaleHandle).len);
         if (need_pages > cur_pages) {
             const delta = need_pages - cur_pages;
             if (self.slot_pool.freePageCount() < delta) {
                 const deficit_pages = delta - self.slot_pool.freePageCount();
-                _ = self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
+                _ = try self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
             }
         }
 
@@ -1041,13 +1158,16 @@ pub const Scheduler = struct {
             error.StaleHandle => Error.StaleHandle,
             error.InvalidConfig => Error.InvalidConfig,
             error.OutOfKvPages => Error.OutOfKvPages,
+            error.WrongThread => Error.WrongThread,
+            error.ActiveLease => Error.ActiveLease,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
 
         if (hit_eos or s.generated_tokens >= s.max_new_tokens) {
-            _ = self.active_map.remove(s.request_id);
-            self.teardownSlot(slot_handle, true);
+            const req_id = s.request_id;
+            try self.teardownSlot(slot_handle, true);
+            _ = self.active_map.remove(req_id);
             return true;
         }
         return false;
@@ -1056,9 +1176,12 @@ pub const Scheduler = struct {
     /// Rewind `rejected_tokens` from an active `.decoding` slot on speculative verification mismatch.
     /// Rejects stale/retired handles with `Error.StaleHandle`.
     pub fn rollbackSpeculative(self: *Scheduler, slot_handle: Handle, rejected_tokens: u32) Error!RollbackResult {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         _ = try self.resolveActiveSlot(slot_handle);
         return self.slot_pool.rewindSpeculative(slot_handle, rejected_tokens) catch |err| return switch (err) {
             error.StaleHandle => Error.StaleHandle,
+            error.WrongThread => Error.WrongThread,
+            error.ActiveLease => Error.ActiveLease,
             error.InvalidTransition => Error.InvalidPhase,
             else => Error.InvalidRequest,
         };
