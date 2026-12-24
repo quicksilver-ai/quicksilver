@@ -18435,13 +18435,23 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
             saw_fg_active.store(false, .release);
         }
 
-        fn record(target_ctx_id: u64, _: *const pw.PrewarmItem) bool {
+        fn record(target_ctx_id: u64, _: *const pw.PrewarmItem) pw.CompileItemResult {
             if (qs.PipelineCache.foregroundCompilingCount() > 0) {
                 saw_fg_active.store(true, .release);
             }
             last_ctx.store(target_ctx_id, .release);
             _ = calls.fetchAdd(1, .acq_rel);
-            return true;
+            return .ok;
+        }
+
+        fn failFirst(_: u64, _: *const pw.PrewarmItem) pw.CompileItemResult {
+            const idx = calls.fetchAdd(1, .acq_rel);
+            return if (idx == 0) .failed else .ok;
+        }
+
+        fn stopFirst(_: u64, _: *const pw.PrewarmItem) pw.CompileItemResult {
+            _ = calls.fetchAdd(1, .acq_rel);
+            return .stop;
         }
 
         fn waitIdle() void {
@@ -18462,7 +18472,7 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
     var fg_held = true;
     defer if (fg_held) qs.PipelineCache.leaveForegroundCompileForTest();
 
-    try std.testing.expect(pw.startWithItems(42, true, two_items, &State.record));
+    try std.testing.expect(pw.startWithItems(42, true, 's', two_items, &State.record));
     {
         var ts: std.c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
         _ = std.c.nanosleep(&ts, null);
@@ -18476,7 +18486,7 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
 
     // 2. When foreground finishes, background prewarm resumes and completes all items.
     State.reset();
-    try std.testing.expect(pw.startWithItems(99, true, two_items, &State.record));
+    try std.testing.expect(pw.startWithItems(99, true, 's', two_items, &State.record));
     {
         var ts: std.c.timespec = .{ .sec = 0, .nsec = 3_000_000 };
         _ = std.c.nanosleep(&ts, null);
@@ -18494,11 +18504,312 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
     // 3. Rapid repeated start/stop cycles never hang, race, or leak active workers.
     State.reset();
     for (0..16) |i| {
-        _ = pw.startWithItems(@as(u64, 1000 + i), true, &pw.SCHEDULE, &State.record);
+        _ = pw.startWithItems(@as(u64, 1000 + i), true, 's', &pw.SCHEDULE, &State.record);
         pw.stop();
     }
     State.waitIdle();
     try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+
+    // 4. Failed items increment failedItemCount() and NOT completedItemCount(); .stop halts immediately.
+    State.reset();
+    const ok_before = pw.completedItemCount();
+    const fail_before = pw.failedItemCount();
+    try std.testing.expect(pw.startWithItems(101, true, 's', two_items, &State.failFirst));
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 2), State.calls.load(.acquire));
+    try std.testing.expectEqual(ok_before + 1, pw.completedItemCount());
+    try std.testing.expectEqual(fail_before + 1, pw.failedItemCount());
+
+    State.reset();
+    const ok_before_stop = pw.completedItemCount();
+    const fail_before_stop = pw.failedItemCount();
+    try std.testing.expect(pw.startWithItems(102, true, 's', two_items, &State.stopFirst));
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 1), State.calls.load(.acquire));
+    try std.testing.expectEqual(ok_before_stop, pw.completedItemCount());
+    try std.testing.expectEqual(fail_before_stop, pw.failedItemCount());
+}
+
+fn fnConstantsEqual(a: qs.FnConstants, b: qs.FnConstants) bool {
+    const as = a.slice();
+    const bs = b.slice();
+    if (as.len != bs.len) return false;
+    for (as, bs) |ca, cb| {
+        if (ca.index != cb.index or ca.kind != cb.kind or ca.value != cb.value) return false;
+    }
+    return true;
+}
+
+fn prewarmKeyMatchesRuntimeChooser(item: qs.mlx.prewarm.PrewarmItem, arch_char: u8) !bool {
+    const sdpa = qs.mlx_sdpa_stock;
+    const sr = qs.mlx.stock_route;
+    switch (item.unit_id) {
+        .kg_ops_mlx_steel_attention_nax => {
+            const want_fc = sdpa.buildFullFc(true, true, false, true, false, false, -1);
+            if (!fnConstantsEqual(item.fc, want_fc)) return false;
+            inline for (.{ qs.DType.float16, qs.DType.bfloat16 }) |dt| {
+                inline for (.{ @as(u32, 64), @as(u32, 128) }) |d| {
+                    const name = try sdpa.fullNaxName(dt, d, d, false);
+                    if (std.mem.eql(u8, item.fn_name, name)) return true;
+                }
+            }
+            return false;
+        },
+        .kg_ops_mlx_steel_attention => {
+            const want_fc = sdpa.buildFullFc(true, true, false, true, false, false, -1);
+            if (!fnConstantsEqual(item.fc, want_fc)) return false;
+            var info: qs.DeviceInfo = .{ .backend = .metal, .matrix_accel = .none };
+            const arch = [_]u8{ 'a', 'p', 'p', 'l', 'e', 'g', 'p', 'u', '_', 'g', '1', '6', arch_char };
+            @memcpy(info.arch_name_buf[0..arch.len], &arch);
+            info.arch_name_len = arch.len;
+            const p = sdpa.plan(
+                info,
+                .{ .B = 1, .H = 4, .kvH = 1, .qL = 64, .kL = 64, .D = 128, .V_D = 128, .dtype = .float16 },
+                .{ .is_causal = true, .is_gpu_stream = true, .force_fused = true },
+            );
+            const bk = switch (p) {
+                .full_steel => |fs| fs.bk,
+                else => return false,
+            };
+            const name = try sdpa.fullSteelName(.float16, bk, 128, 128, false);
+            return std.mem.eql(u8, item.fn_name, name);
+        },
+        .kg_ops_mlx_scaled_dot_product_attention => {
+            if (item.sdpa_2pass_gqa == 0) return false;
+            var info: qs.DeviceInfo = .{ .backend = .metal };
+            const arch = [_]u8{ 'a', 'p', 'p', 'l', 'e', 'g', 'p', 'u', '_', 'g', '1', '7', arch_char };
+            @memcpy(info.arch_name_buf[0..arch.len], &arch);
+            info.arch_name_len = arch.len;
+            const p = sdpa.plan(
+                info,
+                .{
+                    .B = 1,
+                    .H = item.sdpa_2pass_gqa,
+                    .kvH = 1,
+                    .qL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_QL,
+                    .kL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_KL,
+                    .D = 128,
+                    .V_D = 128,
+                    .dtype = .bfloat16,
+                },
+                .{ .is_gpu_stream = true, .force_fused = true },
+            );
+            const blocks = switch (p) {
+                .vector_2pass => |vp| blk_vp: {
+                    if (vp.use_gqa_p1) return false;
+                    break :blk_vp vp.blocks;
+                },
+                else => return false,
+            };
+            const want_fc = sdpa.buildVectorFc(false, false, false, false, @intCast(blocks), -1);
+            if (!fnConstantsEqual(item.fc, want_fc)) return false;
+            inline for (.{ qs.DType.float16, qs.DType.bfloat16 }) |dt| {
+                inline for (.{ @as(u32, 64), @as(u32, 128) }) |d| {
+                    const name = try sdpa.vector2Pass1Name(dt, d, d);
+                    if (std.mem.eql(u8, item.fn_name, name)) return true;
+                }
+            }
+            return false;
+        },
+        .kg_ops_mlx_all_quantized_nax => {
+            inline for (.{ sr.FloatDType.float16, sr.FloatDType.bfloat16 }) |dt| {
+                const route = sr.routeQmm(.{
+                    .mode = .affine,
+                    .dtype = dt,
+                    .bits = 4,
+                    .group_size = 64,
+                    .transpose = true,
+                    .m = 64,
+                    .n = 64,
+                    .k = 64,
+                    .b = 2,
+                    .non_batched = false,
+                    .x_offset = 0,
+                    .w_offset = 0,
+                    .supports_nax = true,
+                    .arch_gen = 16,
+                    .arch_size = arch_char,
+                    .gpu_cores = 40,
+                });
+                switch (route) {
+                    .stock => |p| if (p.unit == item.unit_id and p.math_mode == item.math_mode and std.mem.eql(u8, p.kernel_name.slice(), item.fn_name)) return true,
+                    else => {},
+                }
+            }
+            return false;
+        },
+        .kg_ops_mlx_all_quantized => {
+            inline for (.{ sr.FloatDType.float16, sr.FloatDType.bfloat16 }) |dt| {
+                const route = sr.routeQmm(.{
+                    .mode = .affine,
+                    .dtype = dt,
+                    .bits = 4,
+                    .group_size = 64,
+                    .transpose = true,
+                    .m = 1,
+                    .n = 64,
+                    .k = 512,
+                    .b = 2,
+                    .non_batched = false,
+                    .x_offset = 0,
+                    .w_offset = 0,
+                    .supports_nax = true,
+                    .arch_gen = 16,
+                    .arch_size = arch_char,
+                    .gpu_cores = 40,
+                });
+                switch (route) {
+                    .stock => |p| if (p.unit == item.unit_id and p.math_mode == item.math_mode and std.mem.eql(u8, p.kernel_name.slice(), item.fn_name)) return true,
+                    else => {},
+                }
+            }
+            return false;
+        },
+        else => return true,
+    }
+}
+
+fn scheduleCoversSdpa2Pass(
+    items: []const qs.mlx.prewarm.PrewarmItem,
+    arch_char: u8,
+    gqa: u32,
+    dt: qs.DType,
+    d: u32,
+) !bool {
+    const sdpa = qs.mlx_sdpa_stock;
+    var info: qs.DeviceInfo = .{ .backend = .metal };
+    const arch = [_]u8{ 'a', 'p', 'p', 'l', 'e', 'g', 'p', 'u', '_', 'g', '1', '7', arch_char };
+    @memcpy(info.arch_name_buf[0..arch.len], &arch);
+    info.arch_name_len = arch.len;
+    const p = sdpa.plan(
+        info,
+        .{
+            .B = 1,
+            .H = gqa,
+            .kvH = 1,
+            .qL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_QL,
+            .kL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_KL,
+            .D = d,
+            .V_D = d,
+            .dtype = dt,
+        },
+        .{ .is_gpu_stream = true, .force_fused = true },
+    );
+    const blocks = switch (p) {
+        .vector_2pass => |vp| blk_vp: {
+            if (vp.use_gqa_p1) return false;
+            break :blk_vp vp.blocks;
+        },
+        else => return false,
+    };
+    const want_name = try sdpa.vector2Pass1Name(dt, d, d);
+    const want_fc = sdpa.buildVectorFc(false, false, false, false, @intCast(blocks), -1);
+    for (items) |raw_item| {
+        if (raw_item.unit_id != .kg_ops_mlx_scaled_dot_product_attention) continue;
+        const item = qs.mlx.prewarm.resolveItemForArch(raw_item, arch_char);
+        if (std.mem.eql(u8, item.fn_name, want_name) and fnConstantsEqual(item.fc, want_fc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+test "mlx: #1477 prewarm schedule keys match runtime choosers across Apple tiers and reject dead keys" {
+    const pw = qs.mlx.prewarm;
+    const sdpa = qs.mlx_sdpa_stock;
+    const all_tiers = [_]u8{ 'g', 'c', 's', 'd', 'p', 'l' };
+
+    // 1. Every SCHEDULE entry resolved for each Apple Silicon tier ('g', 'c', 's', 'd', 'p', 'l')
+    //    must match an actual runtime chooser key (unit, fn_name, math_mode, fc).
+    for (all_tiers) |arch_char| {
+        for (pw.SCHEDULE) |raw_item| {
+            const item = pw.resolveItemForArch(raw_item, arch_char);
+            try std.testing.expect(try prewarmKeyMatchesRuntimeChooser(item, arch_char));
+        }
+    }
+
+    // 2. Verify device-tier SDPA 2-pass blocks resolve dynamically:
+    //    - Max ('s'): gqa=4 -> 64, gqa=8 -> 128 (never stuck at 32 or gqa=4-only 64).
+    //    - Ultra ('d'): 128 for both gqa=4 and gqa=8.
+    const sdpa_gqa4_item = blk: {
+        for (pw.SCHEDULE) |it| {
+            if (it.unit_id == .kg_ops_mlx_scaled_dot_product_attention and it.sdpa_2pass_gqa == 4) break :blk it;
+        }
+        unreachable;
+    };
+    const sdpa_gqa8_item = blk: {
+        for (pw.SCHEDULE) |it| {
+            if (it.unit_id == .kg_ops_mlx_scaled_dot_product_attention and it.sdpa_2pass_gqa == 8) break :blk it;
+        }
+        unreachable;
+    };
+    try std.testing.expectEqual(
+        sdpa.buildVectorFc(false, false, false, false, 64, -1).slice()[6].value,
+        pw.resolveItemForArch(sdpa_gqa4_item, 's').fc.slice()[6].value,
+    );
+    try std.testing.expectEqual(
+        sdpa.buildVectorFc(false, false, false, false, 128, -1).slice()[6].value,
+        pw.resolveItemForArch(sdpa_gqa8_item, 's').fc.slice()[6].value,
+    );
+    try std.testing.expectEqual(
+        sdpa.buildVectorFc(false, false, false, false, 128, -1).slice()[6].value,
+        pw.resolveItemForArch(sdpa_gqa4_item, 'd').fc.slice()[6].value,
+    );
+    try std.testing.expectEqual(
+        sdpa.buildVectorFc(false, false, false, false, 128, -1).slice()[6].value,
+        pw.resolveItemForArch(sdpa_gqa8_item, 'd').fc.slice()[6].value,
+    );
+
+    // 2b. Full SCHEDULE covers both gqa=4 and gqa=8 across all (dt, D) on every tier,
+    //     while a gqa=4-only schedule fails to cover M5 Max ('s') gqa=8 (blocks=128).
+    for (all_tiers) |arch_char| {
+        inline for (.{ @as(u32, 4), @as(u32, 8) }) |gqa| {
+            inline for (.{ qs.DType.float16, qs.DType.bfloat16 }) |dt| {
+                inline for (.{ @as(u32, 64), @as(u32, 128) }) |d| {
+                    try std.testing.expect(try scheduleCoversSdpa2Pass(&pw.SCHEDULE, arch_char, gqa, dt, d));
+                }
+            }
+        }
+    }
+    var gqa4_only_buf: [pw.SCHEDULE.len]pw.PrewarmItem = undefined;
+    var gqa4_only_len: usize = 0;
+    for (pw.SCHEDULE) |it| {
+        if (it.unit_id == .kg_ops_mlx_scaled_dot_product_attention and it.sdpa_2pass_gqa == 8) continue;
+        gqa4_only_buf[gqa4_only_len] = it;
+        gqa4_only_len += 1;
+    }
+    const gqa4_only = gqa4_only_buf[0..gqa4_only_len];
+    inline for (.{ qs.DType.float16, qs.DType.bfloat16 }) |dt| {
+        inline for (.{ @as(u32, 64), @as(u32, 128) }) |d| {
+            try std.testing.expect(!try scheduleCoversSdpa2Pass(gqa4_only, 's', 8, dt, d));
+        }
+    }
+
+    // 3. Negative mutant checks: the previously dead keys MUST be rejected.
+    var dead_steel = pw.SCHEDULE[0];
+    dead_steel.unit_id = .kg_ops_mlx_steel_attention_nax;
+    dead_steel.fn_name = "steel_attention_float16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_";
+    dead_steel.fc = sdpa.buildFullFc(true, true, false, true, false, false, -1);
+    try std.testing.expect(!try prewarmKeyMatchesRuntimeChooser(dead_steel, 's'));
+
+    var dead_sdpa = sdpa_gqa4_item;
+    dead_sdpa.fc = sdpa.buildVectorFc(false, false, false, false, 32, -1);
+    try std.testing.expect(!try prewarmKeyMatchesRuntimeChooser(dead_sdpa, 's'));
+    try std.testing.expect(!try prewarmKeyMatchesRuntimeChooser(dead_sdpa, 'd'));
+
+    var dead_qmm = pw.SCHEDULE[0];
+    dead_qmm.unit_id = .kg_ops_mlx_all_quantized_nax;
+    dead_qmm.math_mode = .mlx_stock;
+    dead_qmm.fn_name = "affine_qmm_t_nax_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2_wn_2";
+    try std.testing.expect(!try prewarmKeyMatchesRuntimeChooser(dead_qmm, 's'));
+    dead_qmm.fn_name = "affine_qmm_t_nax_float16_t_gs_64_b_4_hgs_0_alN_1_batch_1_bm_64_bn_64_wm_2_wn_2";
+    try std.testing.expect(!try prewarmKeyMatchesRuntimeChooser(dead_qmm, 's'));
+
+    var dead_qmv = pw.SCHEDULE[0];
+    dead_qmv.unit_id = .kg_ops_mlx_all_quantized;
+    dead_qmv.math_mode = .mlx_stock;
+    dead_qmv.fn_name = "affine_qmv_fast_float16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4";
+    try std.testing.expect(!try prewarmKeyMatchesRuntimeChooser(dead_qmv, 's'));
 }
 
 test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2, copy 2d grid, and neg-stride reduce plan" {
