@@ -1465,3 +1465,40 @@ static void f_omlx_suite_edges_1369(const row *r) {
         release(o1); release(i1); release(a0);
     }
 }
+
+// #1484: put_along_axis empty float32 indices + empty-axis shapes + int64/uint64 CPU vs GPU refusal.
+// FORM: put_along_1484 seeds=0 rank=0..0 param=0..2
+static void f_put_along_1484(const row *r) {
+    if(r->param==0) {
+        mlx_array a=mlx_array_new_data(NULL,(int[]){0},1,MLX_FLOAT32);
+        mlx_array idx=mlx_array_new_data(NULL,(int[]){0},1,MLX_FLOAT32);
+        mlx_array val=mlx_array_new_data(NULL,(int[]){0},1,MLX_FLOAT32);
+        mlx_array out=mlx_array_new();
+        OK(mlx_put_along_axis(&out,a,idx,val,0,s));
+        int32_t res[2]={(int32_t)mlx_array_ndim(out), mlx_array_dim(out,0)};
+        emit_ints(r->id,res,2);
+        release(out); release(val); release(idx); release(a);
+    } else if(r->param==1) {
+        mlx_array a=mlx_array_new_data(NULL,(int[]){3,0},2,MLX_FLOAT32);
+        mlx_array idx=mlx_array_new_data(NULL,(int[]){3,0},2,MLX_INT32);
+        mlx_array val=mlx_array_new_data(NULL,(int[]){3,0},2,MLX_FLOAT32);
+        mlx_array out=mlx_array_new();
+        OK(mlx_put_along_axis(&out,a,idx,val,1,s));
+        int32_t res[3]={(int32_t)mlx_array_ndim(out), mlx_array_dim(out,0), mlx_array_dim(out,1)};
+        emit_ints(r->id,res,3);
+        release(out); release(val); release(idx); release(a);
+    } else {
+        int64_t av[4]={10,20,30,40}, vv[2]={99,-77};
+        int32_t iv[2]={2,0};
+        mlx_array a=mlx_array_new_data(av,(int[]){4},1,MLX_INT64);
+        mlx_array idx=mlx_array_new_data(iv,(int[]){2},1,MLX_INT32);
+        mlx_array val=mlx_array_new_data(vv,(int[]){2},1,MLX_INT64);
+        mlx_array gpu_out=mlx_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int gpu_rc=mlx_put_along_axis(&gpu_out,a,idx,val,0,s);
+        mlx_set_error_handler(report_error,NULL,NULL);
+        assert(gpu_rc!=0);
+        RUN(mlx_put_along_axis(&y,a,idx,val,0,cpu_s));
+        release(gpu_out); release(val); release(idx); release(a);
+    }
+}

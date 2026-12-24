@@ -1909,11 +1909,92 @@ fn validateDet(comptime prefix: []const u8, a: mlx_array, s: mlx_stream) bool {
 }
 
 fn cLog(comptime T: type, x: T) T {
+    if (std.math.isNan(x)) return x;
     return if (T == f32) host_libm.logF32(x) else host_libm.logF64(x);
 }
 
 fn cExp(comptime T: type, x: T) T {
     return if (T == f32) host_libm.expF32(x) else host_libm.expF64(x);
+}
+
+pub fn cpuExpF64(x: f64) f64 {
+    return host_libm.expF64(x);
+}
+
+pub fn cpuSinF64(x: f64) f64 {
+    return host_libm.sinF64(x);
+}
+
+pub fn cpuCosF64(x: f64) f64 {
+    return host_libm.cosF64(x);
+}
+
+pub fn cpuErfF64(x: f64) f64 {
+    return host_libm.erfF64(x);
+}
+
+inline fn erfinvJuffaPoly(a: f32, t: f32) f64 {
+    @setFloatMode(.strict);
+    const p: f32 = if (@abs(t) > 6.125) blk_l: {
+        var v: f32 = 3.03697567e-10;
+        v = @mulAdd(f32, v, t, 2.93243101e-8);
+        v = @mulAdd(f32, v, t, 1.22150334e-6);
+        v = @mulAdd(f32, v, t, 2.84108955e-5);
+        v = @mulAdd(f32, v, t, 3.93552968e-4);
+        v = @mulAdd(f32, v, t, 3.02698812e-3);
+        v = @mulAdd(f32, v, t, 4.83185798e-3);
+        v = @mulAdd(f32, v, t, -2.64646143e-1);
+        break :blk_l @mulAdd(f32, v, t, 8.40016484e-1);
+    } else blk_r: {
+        var v: f32 = 5.43877832e-9;
+        v = @mulAdd(f32, v, t, 1.43285448e-7);
+        v = @mulAdd(f32, v, t, 1.22774793e-6);
+        v = @mulAdd(f32, v, t, 1.12963626e-7);
+        v = @mulAdd(f32, v, t, -5.61530760e-5);
+        v = @mulAdd(f32, v, t, -1.47697632e-4);
+        v = @mulAdd(f32, v, t, 2.31468678e-3);
+        v = @mulAdd(f32, v, t, 1.15392581e-2);
+        v = @mulAdd(f32, v, t, -2.32015476e-1);
+        break :blk_r @mulAdd(f32, v, t, 8.86226892e-1);
+    };
+    return @floatCast(p * a);
+}
+
+/// Scalar Stock MLX CPU `erfinv` for strided/non-contiguous `float64` inputs (uses scalar `logf`).
+pub fn cpuErfinvF64Scalar(x: f64) f64 {
+    @setFloatMode(.strict);
+    const a: f32 = @floatCast(x);
+    const u: f32 = @mulAdd(f32, a, 0.0 - a, 1.0);
+    return erfinvJuffaPoly(a, cLog(f32, u));
+}
+
+/// Exact Stock MLX CPU `erfinv` for contiguous `float64`: Norbert Juffa float32 FMA polynomial
+/// using 4-wide Apple libSystem `_simd_log_f4` chunks and scalar `cLog` tail, matching Stock 0-ULP.
+pub fn cpuErfinvF64Slice(dst: []f64, src: []const f64) void {
+    @setFloatMode(.strict);
+    var i: usize = 0;
+    if (comptime builtin.os.tag == .macos) {
+        while (i + 4 <= src.len) : (i += 4) {
+            const a0: f32 = @floatCast(src[i]);
+            const a1: f32 = @floatCast(src[i + 1]);
+            const a2: f32 = @floatCast(src[i + 2]);
+            const a3: f32 = @floatCast(src[i + 3]);
+            const u: @Vector(4, f32) = .{
+                @mulAdd(f32, a0, 0.0 - a0, 1.0),
+                @mulAdd(f32, a1, 0.0 - a1, 1.0),
+                @mulAdd(f32, a2, 0.0 - a2, 1.0),
+                @mulAdd(f32, a3, 0.0 - a3, 1.0),
+            };
+            const t = host_libm.simdLogF4(u);
+            dst[i] = erfinvJuffaPoly(a0, if (std.math.isNan(t[0])) std.math.nan(f32) else t[0]);
+            dst[i + 1] = erfinvJuffaPoly(a1, if (std.math.isNan(t[1])) std.math.nan(f32) else t[1]);
+            dst[i + 2] = erfinvJuffaPoly(a2, if (std.math.isNan(t[2])) std.math.nan(f32) else t[2]);
+            dst[i + 3] = erfinvJuffaPoly(a3, if (std.math.isNan(t[3])) std.math.nan(f32) else t[3]);
+        }
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = cpuErfinvF64Scalar(src[i]);
+    }
 }
 
 /// Apply Stock MLX CPU `simd::log` (`max_size<float>=8` via two `_simd_log_f4`,

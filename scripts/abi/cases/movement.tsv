@@ -633,3 +633,6 @@ omlx_suite.lazy_compile_sg_chain	mlx_ones+mlx_closure_new_func_payload+mlx_compi
 omlx_suite.empty_views	mlx_zeros+mlx_reshape+mlx_broadcast_to	omlx_suite_edges_1369	2	-	-	-
 omlx_suite.bcast_zero_take_along	mlx_zeros+mlx_take_along_axis	omlx_suite_edges_1369	3	-	-	-
 omlx_suite.bcast_zero_put_along	mlx_zeros+mlx_put_along_axis	omlx_suite_edges_1369	4	-	-	-
+put_along_1484.empty_f32_idx	mlx_put_along_axis	put_along_1484	0	-	-	-
+put_along_1484.empty_axis_3x0	mlx_put_along_axis	put_along_1484	1	-	-	-
+put_along_1484.i64_cpu_gpu_refuse	mlx_put_along_axis+mlx_set_error_handler	put_along_1484	2	-	-	-

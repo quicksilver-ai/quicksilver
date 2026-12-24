@@ -2845,7 +2845,7 @@ pub const rows = [_]Row{
                             "sinf", "cosf", "sinhf", "coshf",
                             "expf", "logf", "log2f", "log1pf", "logbf", "scalbnf",
                             "hypotf", "atan2f", "rintf",
-                            "sin", "cos", "exp", "log", "pow",
+                            "sin", "cos", "exp", "log", "pow", "erf",
                             "__sincosf_stret",
                             "_simd_log_f4", "_simd_log_d2", "_simd_pow_d2",
                             "__mulsc3",

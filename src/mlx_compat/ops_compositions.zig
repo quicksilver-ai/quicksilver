@@ -180,6 +180,10 @@ pub fn mlx_isclose(
     s: mlx_stream,
 ) callconv(.c) c_int {
     if (a.ctx == null or b.ctx == null) return mlx.failErr("[isclose] null input");
+    const is_f64 = (mlx.mlx_array_dtype(a) == .float64 or mlx.mlx_array_dtype(b) == .float64);
+    if (is_f64 and !mlx.isCpuStream(s)) return mlx.failErr("[isclose] float64 is not supported on the GPU");
+    // Match Stock MLX `ops.cpp:3651-3653`: `atol` and `rtol` are created as `float32` scalars even
+    // for `float64` inputs (promotes with `a`/`b` after f32 rounding).
     const atol_arr = mlx.mlx_array_new_float(@floatCast(atol));
     defer _ = mlx.mlx_array_free(atol_arr);
     const rtol_arr = mlx.mlx_array_new_float(@floatCast(rtol));

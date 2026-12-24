@@ -784,12 +784,29 @@ pub fn assertValidDecl(comptime contract_ptr: anytype) void {
     }
 }
 
-/// Validates all arguments against `contract_ptr` for `route`, returning `Validated(Route, Dims)`.
+/// Validates all arguments against `contract_ptr` for `route`, enforcing the default 32-bit
+/// `index_limit` element bound, returning `Validated(Route, Dims)`.
 pub fn validate(
     comptime contract_ptr: anytype,
     route: @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
     facts: *const Facts(@typeInfo(@TypeOf(contract_ptr)).pointer.child.ArgType),
     scalars: @typeInfo(@TypeOf(contract_ptr)).pointer.child.ScalarsType,
+) Error!Validated(
+    @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
+    @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
+) {
+    return validateWithLimit(contract_ptr, route, facts, scalars, index_limit);
+}
+
+/// Validates all arguments against `contract_ptr` for `route` with an explicit element-count
+/// ceiling `max_elems` (for kernels proven to use 64-bit indexing such as `init_reduce` and
+/// `all_reduce` / `*_large_*`).
+pub fn validateWithLimit(
+    comptime contract_ptr: anytype,
+    route: @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
+    facts: *const Facts(@typeInfo(@TypeOf(contract_ptr)).pointer.child.ArgType),
+    scalars: @typeInfo(@TypeOf(contract_ptr)).pointer.child.ScalarsType,
+    max_elems: u64,
 ) Error!Validated(
     @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
     @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
@@ -851,11 +868,11 @@ pub fn validate(
         }
     }
 
-    // Step 4: Checked element count (`<= index_limit`) and strided byte span (`byte_lo >= 0`).
+    // Step 4: Checked element count (`<= max_elems`) and strided byte span (`byte_lo >= 0`).
     var spans: [n_args]?Span = @splat(null);
     inline for (arg_vals, 0..) |arg, i| {
         if (facts.get(arg)) |f| {
-            spans[i] = try computeSpan(f);
+            spans[i] = try computeSpanWithLimit(f, max_elems);
         }
     }
 
@@ -867,7 +884,7 @@ pub fn validate(
         if (spans[i]) |sp| {
             const spec = contract.args.get(arg);
             const req = need.elems.get(arg);
-            if (req > index_limit) return Error.InvalidShape;
+            if (req > max_elems) return Error.InvalidShape;
             switch (spec.extent) {
                 .exact => if (sp.elems != req) return Error.InvalidShape,
                 .at_least => if (sp.elems < req) return Error.InvalidShape,
@@ -1422,4 +1439,37 @@ test "op_contract: sdpaDims enforces 4D GQA shape relations and checked element 
 
     // Rank != 4 -> InvalidShape.
     try std.testing.expectError(Error.InvalidShape, sdpaDims(makeFacts(.bfloat16, &.{ 8, 4, 64 }, null, 0x1000, 0), k, v, o));
+}
+
+test "op_contract: validateWithLimit allows 64-bit indexed contracts > maxInt(u32) while validate rejects" {
+    const Arg = enum { out };
+    const Route = enum { stock };
+    const Elems = struct { n: u64 };
+    const dimsFn = struct {
+        fn f(_: *const Facts(Arg), s: Elems) Error!Need(Arg, Elems) {
+            return .{ .dims = s, .elems = .init(.{ .out = s.n }) };
+        }
+    }.f;
+    const contract = comptime OpContract(Arg, Route, Elems, Elems){
+        .args = .init(.{
+            .out = .{
+                .role = .buffer_wo,
+                .required = true,
+                .rank = Rank.any,
+                .dtypes = DTypeSet.only(.bool_),
+                .dtype_as = null,
+                .layout = .init(.{ .stock = .row_contiguous }),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{ .stock = &.{"init_reduce_and_bool"} }),
+        .dims = dimsFn,
+    };
+    const big_n: u64 = 4 * (@as(u64, 1) << 30); // (4, 2^30) bool
+    const facts: Facts(Arg) = .init(.{
+        .out = makeFacts(.bool_, &.{ 4, 1 << 30 }, null, 0x1000, 0),
+    });
+    _ = try validateWithLimit(&contract, .stock, &facts, .{ .n = big_n }, std.math.maxInt(i64));
+    try std.testing.expectError(Error.InvalidShape, validate(&contract, .stock, &facts, .{ .n = big_n }));
 }

@@ -41,6 +41,7 @@ const sys = if (builtin.os.tag == .macos) struct {
     extern "c" fn exp(x: f64) f64;
     extern "c" fn log(x: f64) f64;
     extern "c" fn pow(x: f64, y: f64) f64;
+    extern "c" fn erf(x: f64) f64;
 
     // Apple libSystem sincos_stret (exact helper emitted by Apple clang++ -O3 for std::complex<float>).
     extern "c" fn __sincosf_stret(x: f32) Float2;
@@ -55,6 +56,7 @@ const sys = if (builtin.os.tag == .macos) struct {
     extern "c" fn __mulsc3(a: f32, b: f32, c: f32, d: f32) C64;
 } else struct {
     extern "c" fn pow(x: f64, y: f64) f64;
+    extern "c" fn erf(x: f64) f64;
 };
 
 pub inline fn sinF32(x: f32) f32 {
@@ -162,6 +164,10 @@ pub inline fn logF64(x: f64) f64 {
 
 pub inline fn powF64(x: f64, y: f64) f64 {
     return sys.pow(x, y);
+}
+
+pub inline fn erfF64(x: f64) f64 {
+    return sys.erf(x);
 }
 
 pub inline fn simdLogF4(x: @Vector(4, f32)) @Vector(4, f32) {

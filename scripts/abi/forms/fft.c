@@ -143,3 +143,27 @@ static void f_fft_1369(const row *r) {
     }
     release(x);
 }
+
+// #1484: CPU-stream Hadamard transform accumulates in f32 before rounding to f16/bf16.
+// param: 0 = [2048, 1, 2048, 0..0] len 24 with scale=1.0; 1 = signed_in default scale; 2 = scale 0.5; 3 = transposed.
+// FORM: hadamard_cpu_1484 seeds=1 rank=1..2 param=0..3
+static void f_hadamard_cpu_1484(const row *r) {
+    if(r->param==0) {
+        note_input(r,r->dt);
+        float vals[24]={0};
+        vals[0]=2048.0f; vals[1]=1.0f; vals[2]=2048.0f;
+        mlx_array xf=mlx_array_new_data(vals,(int[]){24},1,MLX_FLOAT32);
+        mlx_array x=mlx_array_new();
+        OK(mlx_astype(&x,xf,r->dt,cpu_s));
+        mlx_optional_float sc={.value=1.0f,.has_value=true};
+        RUN(mlx_hadamard_transform(&y,x,sc,cpu_s));
+        release(x); release(xf);
+        return;
+    }
+    mlx_array x=signed_in(r,0),v=mlx_array_new();
+    mlx_optional_float sc={0};
+    if(r->param==2) sc=(mlx_optional_float){.value=0.5f,.has_value=true};
+    if(r->param==3) OK(mlx_transpose(&v,x,cpu_s));
+    RUN(mlx_hadamard_transform(&y,r->param==3?v:x,sc,cpu_s));
+    release(v); release(x);
+}

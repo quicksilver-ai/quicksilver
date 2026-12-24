@@ -1647,9 +1647,9 @@ def selftest():
         dropped_moveaxis = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_moveaxis\t')) + '\n'
         dropped_zeros = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_zeros\t')) + '\n'
         for label, body, expect in [
-            ('uncovered f64 op', real_f64_tsv + 'mlx_exp\tunary\tf64\n', 'missing from CPU f64 parity rows'),
+            ('uncovered f64 op', real_f64_tsv + 'mlx_bitwise_invert\tunary\tf64\n', 'missing from CPU f64 parity rows'),
             ('uncovered data reader', real_f64_tsv + 'mlx_array_data_uint16\tdata\tf64\n', 'missing from CPU f64 parity rows'),
-            ('exported op using host gate', real_f64_tsv + 'mlx_exp\tunary\thost\n', 'cannot use parity_gate=host'),
+            ('exported op using host gate', real_f64_tsv + 'mlx_bitwise_invert\tunary\thost\n', 'cannot use parity_gate=host'),
             ('missing view op', dropped_moveaxis, 'view/meta/io ops missing from host_f64_ops.tsv'),
             ('missing creator op', dropped_zeros, 'float64 creator ops missing from host_f64_ops.tsv'),
         ]:

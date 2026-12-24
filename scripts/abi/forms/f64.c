@@ -335,9 +335,22 @@ static void f_f64_load(const row *r) {
 static void f_f64_gpu_refusals(const row *r) {
     mlx_array a=make_f64((int[]){3,4},2,11,false);
     mlx_array b=make_f64((int[]){3,4},2,17,false);
+    mlx_array sq2=make_f64((int[]){2,2},2,19,false);
     mlx_array col=make_f64((int[]){3,1},2,11,false);
     mlx_array sq=make_f64((int[]){1,3,1,4},4,11,false);
     mlx_array sc=mlx_array_new_double(2.5);
+    mlx_array lo=mlx_array_new_double(-1.0);
+    mlx_array hi=mlx_array_new_double(1.0);
+    mlx_array cond=mlx_array_new_data((bool[]){true,false,true,false,false,true,false,true,true,true,false,false},(int[]){3,4},2,MLX_BOOL);
+    mlx_array idx=mlx_array_new_data((int32_t[]){0,1},(int[]){2},1,MLX_INT32);
+    mlx_array c1_x=make_f64((int[]){1,4,2},3,23,false);
+    mlx_array c1_w=make_f64((int[]){2,2,2},3,29,false);
+    mlx_array c2_x=make_f64((int[]){1,4,4,2},4,31,false);
+    mlx_array c2_w=make_f64((int[]){2,2,2,2},4,37,false);
+    mlx_array c3_x=make_f64((int[]){1,3,3,3,2},5,41,false);
+    mlx_array c3_w=make_f64((int[]){2,2,2,2,2},5,43,false);
+    mlx_array rkey=mlx_array_new();
+    OK(mlx_random_key(&rkey,7));
     mlx_array f32=in(r,0),out=mlx_array_new();
     mlx_array u64_cast=mlx_array_new();
     OK(mlx_astype(&u64_cast,f32,MLX_UINT64,s));
@@ -348,8 +361,11 @@ static void f_f64_gpu_refusals(const row *r) {
     mlx_set_error_handler(count_f64_gpu_error,NULL,NULL);
     mlx_vector_array bvin=mlx_vector_array_new_data((mlx_array[]){col,a},2);
     mlx_vector_array catvin=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+    mlx_vector_array gidx=mlx_vector_array_new_data((mlx_array[]){idx},1);
     mlx_vector_array bvout=mlx_vector_array_new();
-    int32_t refused[55];
+    mlx_optional_float no_opt={0};
+    mlx_array u8=mlx_array_new_data((uint8_t[]){0x38,0x39,0x7E,0x7F},(int[]){4},1,MLX_UINT8);
+    int32_t refused[94];
     refused[0]=check_f64_gpu_refused(mlx_add(&out,a,b,s));
     refused[1]=check_f64_gpu_refused(mlx_subtract(&out,a,b,s));
     refused[2]=check_f64_gpu_refused(mlx_multiply(&out,a,b,s));
@@ -405,36 +421,75 @@ static void f_f64_gpu_refusals(const row *r) {
     refused[52]=check_f64_gpu_refused(mlx_fft_fftshift(&out,a,(int[]){0},1,s));
     refused[53]=check_f64_gpu_refused(mlx_fft_ifftshift(&out,a,(int[]){0},1,s));
     refused[54]=check_f64_gpu_refused(mlx_pad(&out,a,(int[]){0},1,(int[]){1},1,(int[]){1},1,sc,"constant",s));
+    refused[55]=check_f64_gpu_refused(mlx_abs(&out,a,s));
+    refused[56]=check_f64_gpu_refused(mlx_exp(&out,a,s));
+    refused[57]=check_f64_gpu_refused(mlx_sin(&out,a,s));
+    refused[58]=check_f64_gpu_refused(mlx_cos(&out,a,s));
+    refused[59]=check_f64_gpu_refused(mlx_erf(&out,a,s));
+    refused[60]=check_f64_gpu_refused(mlx_erfinv(&out,a,s));
+    refused[61]=check_f64_gpu_refused(mlx_isnan(&out,a,s));
+    refused[62]=check_f64_gpu_refused(mlx_isposinf(&out,a,s));
+    refused[63]=check_f64_gpu_refused(mlx_isneginf(&out,a,s));
+    refused[64]=check_f64_gpu_refused(mlx_isinf(&out,a,s));
+    refused[65]=check_f64_gpu_refused(mlx_equal(&out,a,b,s));
+    refused[66]=check_f64_gpu_refused(mlx_not_equal(&out,a,b,s));
+    refused[67]=check_f64_gpu_refused(mlx_less(&out,a,b,s));
+    refused[68]=check_f64_gpu_refused(mlx_less_equal(&out,a,b,s));
+    refused[69]=check_f64_gpu_refused(mlx_greater(&out,a,b,s));
+    refused[70]=check_f64_gpu_refused(mlx_greater_equal(&out,a,b,s));
+    refused[71]=check_f64_gpu_refused(mlx_array_equal(&out,a,b,false,s));
+    refused[72]=check_f64_gpu_refused(mlx_isclose(&out,a,b,1e-5,1e-8,false,s));
+    refused[73]=check_f64_gpu_refused(mlx_allclose(&out,a,b,1e-5,1e-8,false,s));
+    refused[74]=check_f64_gpu_refused(mlx_where(&out,cond,a,b,s));
+    refused[75]=check_f64_gpu_refused(mlx_clip(&out,a,lo,hi,s));
+    refused[76]=check_f64_gpu_refused(mlx_nan_to_num(&out,a,0.0f,no_opt,no_opt,s));
+    refused[77]=check_f64_gpu_refused(mlx_eye(&out,3,3,0,MLX_FLOAT64,s));
+    refused[78]=check_f64_gpu_refused(mlx_tril(&out,sq2,0,s));
+    refused[79]=check_f64_gpu_refused(mlx_triu(&out,sq2,0,s));
+    refused[80]=check_f64_gpu_refused(mlx_diag(&out,sq2,0,s));
+    refused[81]=check_f64_gpu_refused(mlx_diagonal(&out,sq2,0,0,1,s));
+    refused[82]=check_f64_gpu_refused(mlx_stack_axis(&out,catvin,0,s));
+    refused[83]=check_f64_gpu_refused(mlx_take_axis(&out,a,idx,0,s));
+    refused[84]=check_f64_gpu_refused(mlx_matmul(&out,sq2,sq2,s));
+    refused[85]=check_f64_gpu_refused(mlx_conv1d(&out,c1_x,c1_w,1,0,1,1,s));
+    refused[86]=check_f64_gpu_refused(mlx_conv2d(&out,c2_x,c2_w,1,1,0,0,1,1,1,s));
+    refused[87]=check_f64_gpu_refused(mlx_conv3d(&out,c3_x,c3_w,1,1,1,0,0,0,1,1,1,1,s));
+    refused[88]=check_f64_gpu_refused(mlx_conv_general(&out,c2_x,c2_w,(int[]){1,1},2,(int[]){0,0},2,(int[]){0,0},2,(int[]){1,1},2,(int[]){1,1},2,1,false,s));
+    refused[89]=check_f64_gpu_refused(mlx_random_uniform(&out,lo,hi,(int[]){4},1,MLX_FLOAT64,rkey,s));
+    refused[90]=check_f64_gpu_refused(mlx_random_truncated_normal(&out,lo,hi,(int[]){4},1,MLX_FLOAT64,rkey,s));
+    refused[91]=check_f64_gpu_refused(mlx_gather(&out,a,gidx,(int[]){0},1,(int[]){1,4},2,s));
+    refused[92]=check_f64_gpu_refused(mlx_to_fp8(&out,a,s));
+    refused[93]=check_f64_gpu_refused(mlx_from_fp8(&out,u8,MLX_FLOAT64,s));
     mlx_set_error_handler(report_error,NULL,NULL);
     OK(remove(npy_path));
-    emit_ints(r->id,refused,55);
-    mlx_vector_array_free(bvout); mlx_vector_array_free(catvin); mlx_vector_array_free(bvin);
-    release(u64_cast); release(out); release(f32); release(sc); release(sq); release(col); release(a); release(b);
+    emit_ints(r->id,refused,94);
+    release(u8);
+    mlx_vector_array_free(bvout); mlx_vector_array_free(gidx); mlx_vector_array_free(catvin); mlx_vector_array_free(bvin);
+    release(u64_cast); release(out); release(f32); release(rkey);
+    release(c3_w); release(c3_x); release(c2_w); release(c2_x); release(c1_w); release(c1_x);
+    release(idx); release(cond); release(hi); release(lo); release(sc); release(sq); release(col); release(sq2); release(a); release(b);
 }
 
 // FORM: f64_device_refusals seeds=1 rank=2..2 param=-
 static void f_f64_device_refusals(const row *r) {
     mlx_array a=make_f64((int[]){3,4},2,11,false);
-    mlx_array b=make_f64((int[]){4,3},2,17,false);
     mlx_array empty_f64=mlx_array_new_data(NULL,(int[]){0,4},2,MLX_FLOAT64);
     mlx_array f32=in(r,0),out=mlx_array_new();
     mlx_vector_array gidx_f64=mlx_vector_array_new_data((mlx_array[]){a},1);
     mlx_array i32_idx=mlx_array_new_data((int32_t[]){0},(int[]){1},1,MLX_INT32);
     mlx_vector_array gidx_i32=mlx_vector_array_new_data((mlx_array[]){i32_idx},1);
     mlx_set_error_handler(ignore_error,NULL,NULL);
-    int32_t refused[8];
+    int32_t refused[6];
     refused[0]=mlx_isfinite(&out,a,s)!=0;
-    refused[1]=mlx_isnan(&out,a,s)!=0;
-    refused[2]=mlx_bitwise_invert(&out,a,cpu_s)!=0;
-    refused[3]=mlx_bitwise_invert(&out,a,s)!=0;
-    refused[4]=mlx_gather(&out,f32,gidx_f64,(int[]){0},1,(int[]){1,4},2,cpu_s)!=0;
-    refused[5]=mlx_gather(&out,empty_f64,gidx_i32,(int[]){0},1,(int[]){1,4},2,s)!=0;
-    refused[6]=mlx_sum(&out,a,false,s)!=0;
-    refused[7]=mlx_matmul(&out,a,b,s)!=0;
+    refused[1]=mlx_bitwise_invert(&out,a,cpu_s)!=0;
+    refused[2]=mlx_bitwise_invert(&out,a,s)!=0;
+    refused[3]=mlx_gather(&out,f32,gidx_f64,(int[]){0},1,(int[]){1,4},2,cpu_s)!=0;
+    refused[4]=mlx_gather(&out,empty_f64,gidx_i32,(int[]){0},1,(int[]){1,4},2,s)!=0;
+    refused[5]=mlx_sum(&out,a,false,s)!=0;
     mlx_set_error_handler(report_error,NULL,NULL);
-    emit_ints(r->id,refused,8);
+    emit_ints(r->id,refused,6);
     mlx_vector_array_free(gidx_i32); release(i32_idx); mlx_vector_array_free(gidx_f64);
-    release(out); release(f32); release(empty_f64); release(b); release(a);
+    release(out); release(f32); release(empty_f64); release(a);
 }
 
 // FORM: f64_full_pad seeds=1 rank=1..1 param=0..2
@@ -625,4 +680,327 @@ static void f_f64_tostring(const row *r) {
     mlx_array a=mlx_array_new_data(vals,(int[]){7},1,MLX_FLOAT64);
     emit_string(r->id,a);
     release(a);
+}
+
+// FORM: f64_unary_1484 seeds=0 rank=1..1 param=0..16
+static void f_f64_unary_1484(const row *r) {
+    static const double vals[10]={-2.25,-0.5,-0.0,0.0,0.5,1.0+1e-12,(double)INFINITY,-(double)INFINITY,(double)NAN,3.141592653589793};
+    static const double erfinv_vals[9]={-0.95,-0.8892732539968533,-0.5030191268782487,-0.0,0.0,0.5,0.7939734604709578,0.99999,-1.0};
+    note_input(r,MLX_FLOAT64);
+    if(r->param==11) {
+        double src[10]={-0.9,-0.8892732539968533,-0.7,-0.5030191268782487,-0.2,0.1,0.4,0.7939734604709578,0.85,0.95};
+        mlx_array full=mlx_array_new_data(src,(int[]){10},1,MLX_FLOAT64);
+        mlx_array sv=mlx_array_new();
+        OK(mlx_slice(&sv,full,(int[]){0},1,(int[]){10},1,(int[]){2},1,cpu_s));
+        RUN(mlx_erfinv(&y,sv,cpu_s));
+        release(sv); release(full);
+        return;
+    }
+    if(r->param==12 || r->param==13) {
+        uint64_t neg_nan_bits=0xfff8000000000000ULL;
+        double neg_nan=0.0;
+        memcpy(&neg_nan,&neg_nan_bits,sizeof(neg_nan));
+        double nv[9]={neg_nan,neg_nan,neg_nan,neg_nan,neg_nan,neg_nan,neg_nan,neg_nan,neg_nan};
+        int n=(r->param==12)?1:9;
+        mlx_array a=mlx_array_new_data(nv,(int[]){n},1,MLX_FLOAT64);
+        RUN(mlx_erfinv(&y,a,cpu_s));
+        release(a);
+        return;
+    }
+    if(r->param>=14 && r->param<=16) {
+        mlx_array a=mlx_array_new_data(vals,(int[]){5},1,MLX_FLOAT64);
+        if(r->param==14) RUN(mlx_sin(&y,a,cpu_s));
+        else if(r->param==15) RUN(mlx_cos(&y,a,cpu_s));
+        else RUN(mlx_exp(&y,a,cpu_s));
+        release(a);
+        return;
+    }
+    mlx_array a=(r->param==5||r->param==10)
+        ? mlx_array_new_data(erfinv_vals,(int[]){r->param==5?9:3},1,MLX_FLOAT64)
+        : mlx_array_new_data(vals,(int[]){10},1,MLX_FLOAT64);
+    switch(r->param){
+        case 0: RUN(mlx_abs(&y,a,cpu_s)); break;
+        case 1: RUN(mlx_exp(&y,a,cpu_s)); break;
+        case 2: RUN(mlx_sin(&y,a,cpu_s)); break;
+        case 3: RUN(mlx_cos(&y,a,cpu_s)); break;
+        case 4: RUN(mlx_erf(&y,a,cpu_s)); break;
+        case 5: RUN(mlx_erfinv(&y,a,cpu_s)); break;
+        case 6: RUN(mlx_isnan(&y,a,cpu_s)); break;
+        case 7: RUN(mlx_isposinf(&y,a,cpu_s)); break;
+        case 8: RUN(mlx_isneginf(&y,a,cpu_s)); break;
+        case 9: RUN(mlx_isinf(&y,a,cpu_s)); break;
+        case 10: RUN(mlx_erfinv(&y,a,cpu_s)); break;
+    }
+    release(a);
+}
+
+// FORM: f64_compare_1484 seeds=0 rank=1..1 param=0..10
+static void f_f64_compare_1484(const row *r) {
+    static const double av[8]={1.0,-0.0,1.0+1e-12,-2.5,(double)INFINITY,-(double)INFINITY,(double)NAN,3.0};
+    static const double bv[8]={1.0,0.0,1.0,-2.5,(double)INFINITY,(double)INFINITY,(double)NAN,2.5};
+    note_input(r,MLX_FLOAT64);
+    mlx_array a=mlx_array_new_data(av,(int[]){8},1,MLX_FLOAT64);
+    mlx_array b=mlx_array_new_data(bv,(int[]){8},1,MLX_FLOAT64);
+    switch(r->param){
+        case 0: RUN(mlx_equal(&y,a,b,cpu_s)); break;
+        case 1: RUN(mlx_not_equal(&y,a,b,cpu_s)); break;
+        case 2: RUN(mlx_less(&y,a,b,cpu_s)); break;
+        case 3: RUN(mlx_less_equal(&y,a,b,cpu_s)); break;
+        case 4: RUN(mlx_greater(&y,a,b,cpu_s)); break;
+        case 5: RUN(mlx_greater_equal(&y,a,b,cpu_s)); break;
+        case 6: RUN(mlx_array_equal(&y,a,b,true,cpu_s)); break;
+        case 7: RUN(mlx_isclose(&y,a,b,1e-10,1e-13,true,cpu_s)); break;
+        case 8: RUN(mlx_allclose(&y,a,b,1e-10,1e-13,true,cpu_s)); break;
+        case 9: {
+            const double c0[2]={1.0,1.0+1e-12}, c1[2]={1.0,1.0};
+            mlx_array x0=mlx_array_new_data(c0,(int[]){2},1,MLX_FLOAT64);
+            mlx_array x1=mlx_array_new_data(c1,(int[]){2},1,MLX_FLOAT64);
+            RUN(mlx_allclose(&y,x0,x1,1e-10,1e-13,false,cpu_s));
+            release(x1); release(x0);
+            break;
+        }
+        case 10: {
+            const double c0[1]={0.0}, c1[1]={1.0000000001e-10};
+            mlx_array x0=mlx_array_new_data(c0,(int[]){1},1,MLX_FLOAT64);
+            mlx_array x1=mlx_array_new_data(c1,(int[]){1},1,MLX_FLOAT64);
+            RUN(mlx_isclose(&y,x0,x1,0.0,1e-10,false,cpu_s));
+            release(x1); release(x0);
+            break;
+        }
+    }
+    release(b); release(a);
+}
+
+// FORM: f64_select_1484 seeds=0 rank=1..1 param=0..3
+static void f_f64_select_1484(const row *r) {
+    static const double av[6]={-5.0,-0.0,0.5,(double)NAN,(double)INFINITY,-(double)INFINITY};
+    static const double bv[6]={10.0,20.0,30.0,40.0,50.0,60.0};
+    static const bool cv[6]={true,false,true,false,true,false};
+    note_input(r,MLX_FLOAT64);
+    mlx_array a=mlx_array_new_data(av,(int[]){6},1,MLX_FLOAT64);
+    mlx_array b=mlx_array_new_data(bv,(int[]){6},1,MLX_FLOAT64);
+    mlx_array c=mlx_array_new_data(cv,(int[]){6},1,MLX_BOOL);
+    mlx_array lo=mlx_array_new_double(-1.25);
+    mlx_array hi=mlx_array_new_double(2.75);
+    mlx_optional_float no_opt={0};
+    mlx_optional_float pos={.value=99.0f,.has_value=true};
+    mlx_optional_float neg={.value=-88.0f,.has_value=true};
+    switch(r->param){
+        case 0: RUN(mlx_where(&y,c,a,b,cpu_s)); break;
+        case 1: RUN(mlx_clip(&y,a,lo,hi,cpu_s)); break;
+        case 2: RUN(mlx_nan_to_num(&y,a,0.0f,no_opt,no_opt,cpu_s)); break;
+        case 3: RUN(mlx_nan_to_num(&y,a,7.5f,pos,neg,cpu_s)); break;
+    }
+    release(hi); release(lo); release(c); release(b); release(a);
+}
+
+// FORM: f64_shape_1484 seeds=2 rank=2..2 param=0..8
+static void f_f64_shape_1484(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    mlx_array a=make_f64(r->dims,2,r->seeds[0],false);
+    mlx_array b=make_f64(r->dims,2,r->seeds[1],false);
+    switch(r->param){
+        case 0: RUN(mlx_eye(&y,4,5,1,MLX_FLOAT64,cpu_s)); break;
+        case 1: RUN(mlx_tril(&y,a,-1,cpu_s)); break;
+        case 2: RUN(mlx_triu(&y,a,1,cpu_s)); break;
+        case 3: RUN(mlx_diag(&y,a,1,cpu_s)); break;
+        case 4: {
+            mlx_array v1=make_f64((int[]){4},1,r->seeds[0],false);
+            RUN(mlx_diag(&y,v1,-1,cpu_s));
+            release(v1);
+            break;
+        }
+        case 5: {
+            mlx_array a3=make_f64((int[]){2,3,4},3,r->seeds[0],false);
+            RUN(mlx_diagonal(&y,a3,1,1,2,cpu_s));
+            release(a3);
+            break;
+        }
+        case 6: {
+            mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+            RUN(mlx_stack_axis(&y,v,1,cpu_s));
+            OK(mlx_vector_array_free(v));
+            break;
+        }
+        case 7: {
+            mlx_array idx=mlx_array_new_data((int32_t[]){-1,0,2},(int[]){3},1,MLX_INT32);
+            RUN(mlx_take_axis(&y,a,idx,1,cpu_s));
+            release(idx);
+            break;
+        }
+        case 8: {
+            mlx_array idx=mlx_array_new_data((int32_t[]){2,0,3},(int[]){3},1,MLX_INT32);
+            mlx_vector_array gv=mlx_vector_array_new_data((mlx_array[]){idx},1);
+            RUN(mlx_gather(&y,a,gv,(int[]){0},1,(int[]){1,r->dims[1]},2,cpu_s));
+            OK(mlx_vector_array_free(gv));
+            release(idx);
+            break;
+        }
+    }
+    release(b); release(a);
+}
+
+// FORM: f64_matmul_conv_1484 seeds=2 rank=2..2 param=0..13
+static void f_f64_matmul_conv_1484(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    switch(r->param){
+        case 0: {
+            mlx_array a=make_f64((int[]){3,5},2,r->seeds[0],false);
+            mlx_array b=make_f64((int[]){5,4},2,r->seeds[1],false);
+            RUN(mlx_matmul(&y,a,b,cpu_s));
+            release(b); release(a);
+            break;
+        }
+        case 1: {
+            mlx_array a=make_f64((int[]){2,1,3,4},4,r->seeds[0],false);
+            mlx_array b=make_f64((int[]){1,3,4,2},4,r->seeds[1],false);
+            RUN(mlx_matmul(&y,a,b,cpu_s));
+            release(b); release(a);
+            break;
+        }
+        case 2: {
+            mlx_array a=make_f64((int[]){2,5,3},3,r->seeds[0],false);
+            mlx_array w=make_f64((int[]){4,3,3},3,r->seeds[1],false);
+            RUN(mlx_conv1d(&y,a,w,2,1,1,1,cpu_s));
+            release(w); release(a);
+            break;
+        }
+        case 3: {
+            double eps=1.0/1073741824.0;
+            double xvals[9]={1.0+eps,1.0,1.0, 1.0,1.0+eps,1.0, 1.0,1.0,1.0+eps};
+            double wvals[4]={1.0,-1.0, -1.0,1.0};
+            mlx_array a=mlx_array_new_data(xvals,(int[]){1,3,3,1},4,MLX_FLOAT64);
+            mlx_array w=mlx_array_new_data(wvals,(int[]){1,2,2,1},4,MLX_FLOAT64);
+            RUN(mlx_conv2d(&y,a,w,1,1,0,0,1,1,1,cpu_s));
+            release(w); release(a);
+            break;
+        }
+        case 4: {
+            mlx_array a=make_f64((int[]){1,4,4,4,2},5,r->seeds[0],false);
+            mlx_array w=make_f64((int[]){3,2,2,2,2},5,r->seeds[1],false);
+            RUN(mlx_conv3d(&y,a,w,1,1,1,0,0,0,1,1,1,1,cpu_s));
+            release(w); release(a);
+            break;
+        }
+        case 5: {
+            mlx_array a=make_f64((int[]){1,5,5,4},4,r->seeds[0],false);
+            mlx_array w=make_f64((int[]){4,2,2,2},4,r->seeds[1],false);
+            RUN(mlx_conv_general(&y,a,w,(int[]){1,2},2,(int[]){1,0},2,(int[]){0,1},2,(int[]){2,1},2,(int[]){1,1},2,2,true,cpu_s));
+            release(w); release(a);
+            break;
+        }
+        case 6: {
+            mlx_array a=make_f64((int[]){4},1,r->seeds[0],false);
+            mlx_array b=make_f64((int[]){4,3},2,r->seeds[1],false);
+            RUN(mlx_matmul(&y,a,b,cpu_s));
+            release(b); release(a);
+            break;
+        }
+        case 7: {
+            mlx_array a=make_f64((int[]){4,1,64},3,r->seeds[0],false);
+            mlx_array b=make_f64((int[]){64,64},2,r->seeds[1],false);
+            RUN(mlx_matmul(&y,a,b,cpu_s));
+            release(b); release(a);
+            break;
+        }
+        case 8: {
+            mlx_array a=make_f64((int[]){5,3},2,r->seeds[0],false);
+            mlx_array b=make_f64((int[]){5,4},2,r->seeds[1],false);
+            mlx_array at=mlx_array_new();
+            OK(mlx_transpose(&at,a,cpu_s));
+            RUN(mlx_matmul(&y,at,b,cpu_s));
+            release(at); release(b); release(a);
+            break;
+        }
+        case 9: {
+            mlx_array a=make_f64((int[]){2,12,6},3,r->seeds[0],false);
+            mlx_array w=make_f64((int[]){8,5,3},3,r->seeds[1],false);
+            RUN(mlx_conv1d(&y,a,w,1,0,1,2,cpu_s));
+            release(w); release(a);
+            break;
+        }
+        case 10: {
+            // Column-sliced operand a[:, :3] of [4, 5] has stride[-2]=5 != shape[-1]=3: must copy like Stock check_transpose.
+            mlx_array a=make_f64((int[]){4,5},2,r->seeds[0],false);
+            mlx_array b=make_f64((int[]){3,2},2,r->seeds[1],false);
+            mlx_array as=mlx_array_new();
+            OK(mlx_slice(&as,a,(int[]){0,0},2,(int[]){4,3},2,(int[]){1,1},2,cpu_s));
+            RUN(mlx_matmul(&y,as,b,cpu_s));
+            release(as); release(b); release(a);
+            break;
+        }
+        case 11: {
+            // 1D groups > 1 with flip routes to slow_conv_1D (Stock conv.cpp:1141-1180).
+            mlx_array a=make_f64((int[]){2,8,6},3,r->seeds[0],false);
+            mlx_array w=make_f64((int[]){4,3,3},3,r->seeds[1],false);
+            RUN(mlx_conv_general(&y,a,w,(int[]){1},1,(int[]){1},1,(int[]){1},1,(int[]){1},1,(int[]){1},1,2,true,cpu_s));
+            release(w); release(a);
+            break;
+        }
+        case 12: {
+            // 2D kernel_dilation={2,1} routes to slow_conv_2D with sequential f64 FMA accumulation.
+            mlx_array a=make_f64((int[]){1,5,5,8},4,r->seeds[0],false);
+            mlx_array w=make_f64((int[]){3,2,2,8},4,r->seeds[1],false);
+            RUN(mlx_conv_general(&y,a,w,(int[]){1,1},2,(int[]){0,0},2,(int[]){0,0},2,(int[]){2,1},2,(int[]){1,1},2,1,false,cpu_s));
+            release(w); release(a);
+            break;
+        }
+        case 13: {
+            // 3D kernel_dilation={2,1,1} routes to slow_conv_3D.
+            mlx_array a=make_f64((int[]){1,5,4,4,4},5,r->seeds[0],false);
+            mlx_array w=make_f64((int[]){2,2,2,2,4},5,r->seeds[1],false);
+            RUN(mlx_conv_general(&y,a,w,(int[]){1,1,1},3,(int[]){0,0,0},3,(int[]){0,0,0},3,(int[]){2,1,1},3,(int[]){1,1,1},3,1,false,cpu_s));
+            release(w); release(a);
+            break;
+        }
+    }
+}
+
+// FORM: f64_random_1484 seeds=0 rank=1..1 param=0..1
+static void f_f64_random_1484(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    mlx_array key=mlx_array_new();
+    OK(mlx_random_key(&key,19));
+    mlx_array lo=mlx_array_new_double(-1.25);
+    mlx_array hi=mlx_array_new_double(2.5);
+    if(r->param==0) RUN(mlx_random_uniform(&y,lo,hi,r->dims,1,MLX_FLOAT64,key,cpu_s));
+    else RUN(mlx_random_truncated_normal(&y,lo,hi,r->dims,1,MLX_FLOAT64,key,cpu_s));
+    release(hi); release(lo); release(key);
+}
+
+// FORM: f64_fp8_1484 seeds=0 rank=1..1 param=0..3
+static void f_f64_fp8_1484(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    double eps=1.0/1073741824.0;
+    double vals[16]={448.0,1.0625-eps,1.0625,1.0625+eps,-(1.0625+eps),0.015625,0.001953125,0.0009765625,
+                     (double)INFINITY,-(double)INFINITY,1e300,(double)NAN,-0.0,3.0e-3,-500.0,1.0e-300};
+    mlx_array x=mlx_array_new_data(vals,(int[]){16},1,MLX_FLOAT64);
+    switch(r->param){
+        case 0: RUN(mlx_to_fp8(&y,x,cpu_s)); break;
+        case 1: {
+            mlx_array xs=mlx_array_new();
+            OK(mlx_slice(&xs,x,(int[]){15},1,(int[]){-17},1,(int[]){-2},1,cpu_s));
+            RUN(mlx_to_fp8(&y,xs,cpu_s));
+            release(xs);
+            break;
+        }
+        case 2: {
+            uint8_t codes[256];
+            for(int i=0;i<256;i++) codes[i]=(uint8_t)i;
+            mlx_array u=mlx_array_new_data(codes,(int[]){256},1,MLX_UINT8);
+            RUN(mlx_from_fp8(&y,u,MLX_FLOAT64,cpu_s));
+            release(u);
+            break;
+        }
+        case 3: {
+            uint8_t codes[12]={0x00,0x01,0x07,0x08,0x38,0x39,0x7E,0x7F,0x80,0xB9,0xFE,0xFF};
+            mlx_array u=mlx_array_new_data(codes,(int[]){3,4},2,MLX_UINT8);
+            mlx_array ut=mlx_array_new();
+            OK(mlx_transpose(&ut,u,cpu_s));
+            RUN(mlx_from_fp8(&y,ut,MLX_FLOAT64,cpu_s));
+            release(ut); release(u);
+            break;
+        }
+    }
+    release(x);
 }
