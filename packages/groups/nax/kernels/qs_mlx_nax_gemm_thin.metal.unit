@@ -1,0 +1,5 @@
+id = qs_mlx_nax_gemm_thin
+backends = metal
+modes = precise, mlx_stock
+metal_std = metal4_0
+source = kg_nax.GEMM_THIN_MSL

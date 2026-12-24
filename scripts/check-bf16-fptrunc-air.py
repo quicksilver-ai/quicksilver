@@ -27,7 +27,12 @@ import subprocess
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_ALLOWLIST = REPO_ROOT / "scripts" / "bf16-fptrunc-allowlist.tsv"
+DEFAULT_ALLOWLIST = REPO_ROOT / "zig-out" / "precompiled_metallibs" / "bf16-fptrunc-allowlist.tsv"
+GROUPS_DIR = REPO_ROOT / "packages" / "groups"
+GLOBAL_WILDCARD_ROWS = (
+    {"unit": "*_metal.metal", "kernel": "qs_fus__*", "category": "native_only", "ref": "-"},
+    {"unit": "qs_mlx_*.metal", "kernel": "*", "category": "stock_converts", "ref": "vv_Powerbfloat16"},
+)
 EXPECTED_HEADER = "unit\tkernel\tcategory\tref"
 VALID_CATEGORIES = frozenset({"stock_converts", "native_only", "to_be_replaced"})
 ISSUE_REF_RE = re.compile(r"^#[1-9][0-9]*$")
@@ -264,9 +269,37 @@ def check_all(
     return 0
 
 
-def run_selftest(allowlist_path: pathlib.Path) -> int:
-    # Static validation of checked-in allowlist + regex unit tests (runs on Linux or macOS).
-    rows = load_allowlist(allowlist_path)
+def load_allowlist_from_units(groups_dir: pathlib.Path = GROUPS_DIR) -> list[dict[str, str]]:
+    """Derive the sorted allowlist directly from `packages/groups/**/*.unit` for `--selftest`."""
+    rows: list[dict[str, str]] = [dict(r) for r in GLOBAL_WILDCARD_ROWS]
+    for upath in sorted(groups_dir.rglob("*.unit")):
+        unit_name = upath.name[: -len(".unit")]
+        for raw in upath.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = [p.strip() for p in line.split("=", 1)]
+            if k != "bf16_allow":
+                continue
+            cols = v.split("\t")
+            if len(cols) != 3 or any(not c for c in cols):
+                sys.exit(f"[bf16-air] ERROR: {upath}: malformed bf16_allow row: {v!r}")
+            rows.append({"unit": unit_name, "kernel": cols[0], "category": cols[1], "ref": cols[2]})
+    rows.sort(key=lambda r: (r["unit"], r["kernel"]))
+    lines = [EXPECTED_HEADER] + [f"{r['unit']}\t{r['kernel']}\t{r['category']}\t{r['ref']}" for r in rows]
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False, encoding="utf-8") as tf:
+        tf.write("\n".join(lines) + "\n")
+        tmp_path = pathlib.Path(tf.name)
+    try:
+        return load_allowlist(tmp_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def run_selftest(allowlist_path: pathlib.Path | None) -> int:
+    # Static validation of unit-derived (or explicit generated) allowlist + regex unit tests.
+    rows = load_allowlist(allowlist_path) if allowlist_path is not None else load_allowlist_from_units()
     assert FPTRUNC_BF16_RE.search("  %10 = fptrunc float %9 to bfloat")
     assert FPTRUNC_BF16_RE.search("  %10 = fptrunc <4 x float> %9 to <4 x bfloat>")
     assert FPTRUNC_BF16_RE.search("  %10 = tail call bfloat @air.convert.f.bf16.f.f32(float %7)")
@@ -285,7 +318,7 @@ def run_selftest(allowlist_path: pathlib.Path) -> int:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--allowlist", type=pathlib.Path, default=DEFAULT_ALLOWLIST)
+    ap.add_argument("--allowlist", type=pathlib.Path, default=None)
     ap.add_argument("--metallibs-dir", type=pathlib.Path)
     ap.add_argument("--stock-metallib", type=pathlib.Path)
     ap.add_argument("--air-opt", type=str)
@@ -296,8 +329,9 @@ def main(argv: list[str]) -> int:
         return run_selftest(args.allowlist)
     if args.metallibs_dir is None:
         ap.error("--metallibs-dir is required unless --selftest is set")
+    allowlist_path = args.allowlist if args.allowlist is not None else (args.metallibs_dir / "bf16-fptrunc-allowlist.tsv")
     air_opt = resolve_air_opt(args.air_opt)
-    return check_all(args.allowlist, args.metallibs_dir, air_opt, args.stock_metallib)
+    return check_all(allowlist_path, args.metallibs_dir, air_opt, args.stock_metallib)
 
 
 if __name__ == "__main__":

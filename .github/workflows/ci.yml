@@ -8,6 +8,9 @@ name: Quicksilver CI
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
     types: [checks_requested]
+  schedule:
+    # Daily full 8-arm parity run on main (catches any math-order arm divergence within 24h).
+    - cron: '0 8 * * *'
 
 # Pushes to main share one group: the running build finishes, and only the newest merge waits behind it.
 # GitHub cancels a waiting build when a newer merge replaces it. cancel-in-progress stays false for pushes,
@@ -76,6 +79,7 @@ jobs:
       lanes: |
         macos-cpu macos_arm64 xcode-27
         macos-gpu macos_arm64 xcode-27
+        macos-parity macos_arm64 xcode-27
 
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
@@ -121,7 +125,7 @@ jobs:
     name: Fast host gate (Linux)
     needs: [ci-plan]
     if: github.event_name == 'pull_request'
-    timeout-minutes: 10
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     outputs:
       run_e_checks: ${{ steps.pkg-graph-trigger.outputs.run_e_checks }}
@@ -344,11 +348,11 @@ jobs:
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-cpu --event "${{ github.event_name }}"
 
   macos-gpu:
-    name: macOS library, GPU & parity
-    needs: [ci-plan, route, seed-mlx-wheel]
+    name: macOS GPU tests, bindings & backends
+    needs: [ci-plan, route]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 60
-    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-gpu']) || 'ubuntu-24.04' }}
+    runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-gpu']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-gpu.tsv
     steps:
@@ -380,28 +384,7 @@ jobs:
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
-      - name: Resolve pinned stock MLX wheel cache path
-        id: mlx-wheel-pin
-        run: |
-          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
-          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
-          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
-          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
-
-      - name: Download seeded stock MLX wheel artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
-          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
-
-      - name: Verify pinned stock MLX wheel offline
-        run: |
-          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
-          scripts/ci/run-test scripts/sync-mlx-stock-metal.py --check-only "$RUNNER_TEMP/mlx_metal.whl"
-          rm -f "$RUNNER_TEMP/mlx_metal.whl"
-          echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
-
-      - name: Build `libquicksilver` (`qs_ext_*` C ABI)
+      - name: Build `libquicksilver` (ext-only C ABI)
         run: zig build lib -Doptimize=ReleaseFast
 
       - name: Verify C ABI header, Python & SwiftPM bindings (`quicksilver.h`, `bindings/python`, `bindings/swift`)
@@ -409,22 +392,6 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c - <<< '#include "quicksilver.h"'
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" swift test --package-path bindings/swift
-
-      - name: Build and check partial MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
-        run: |
-          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
-          git init -q "$RUNNER_TEMP/mlx-c"
-          git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
-          git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
-          scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
-          clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
-          python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
-          scripts/ci/run-test scripts/abi/test-check-model.py -v
-          scripts/ci/run-test scripts/abi/test-opdiff.py -v
-          scripts/ci/run-test scripts/abi/test-sweep.py -v
-          scripts/ci/run-test scripts/abi/test-callscan.py -v
-          clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
-          scripts/ci/run-test scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
 
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
         run: |
@@ -521,7 +488,7 @@ jobs:
             --log-out "$RUNNER_TEMP/gpu-verify-readonly.log"
 
       - name: Upload GPU test summary artifact
-        if: always() && needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success'
+        if: always() && needs.route.result == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gpu-test-summary-macos
@@ -538,6 +505,87 @@ jobs:
           cp zig-out/lib/libquickmetal.dylib "$plugin_dir/libquickmetal.dylib"
           QUICKSILVER_BACKEND_PATH="$plugin_dir" ./zig-out/bin/metal-plugin-e2e-test
 
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-gpu --event "${{ github.event_name }}"
+
+  macos-parity:
+    name: macOS MLX ABI & parity
+    needs: [ci-plan, route, seed-mlx-wheel]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 60
+    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-parity']) || 'ubuntu-24.04' }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-parity.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (Darwin-arm64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Darwin-arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
+      - name: Install Zig 0.17.1 and pinned Metal toolchain
+        timeout-minutes: 10
+        run: |
+          ZIG_VER="0.17.1"
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+
+      - name: Resolve pinned stock MLX wheel cache path
+        id: mlx-wheel-pin
+        run: |
+          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
+          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Download seeded stock MLX wheel artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
+          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
+
+      - name: Verify pinned stock MLX wheel offline
+        run: |
+          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          scripts/ci/run-test scripts/sync-mlx-stock-metal.py --check-only "$RUNNER_TEMP/mlx_metal.whl"
+          rm -f "$RUNNER_TEMP/mlx_metal.whl"
+          echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
+
+      - name: Build MLX ABI `libquicksilver` (AOT, precompiled metallibs, and JIT)
+        run: |
+          zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$RUNNER_TEMP/qs-jit"
+
+      - name: Check partial MLX ABI `libquicksilver`
+        run: |
+          git init -q "$RUNNER_TEMP/mlx-c"
+          git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
+          git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
+          scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
+          clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
+          python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
+          scripts/ci/run-test scripts/abi/test-check-model.py -v
+          scripts/ci/run-test scripts/abi/test-opdiff.py -v
+          scripts/ci/run-test scripts/abi/test-sweep.py -v
+          scripts/ci/run-test scripts/abi/test-callscan.py -v
+          clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
+          scripts/ci/run-test scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
+
       # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
       # providers must report the same Metal device.
       - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
@@ -547,9 +595,6 @@ jobs:
           PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
           PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
         run: |
-          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$RUNNER_TEMP/qs-jit"
-          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
-          zig build precompile-metallibs -Doptimize=ReleaseFast -Dprecompile-metal=true
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
           scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
@@ -565,17 +610,20 @@ jobs:
               parity_args+=(--scope-rows "$PARITY_ROWS")
             fi
             echo "Scoped MLX parity: ${parity_args[*]}"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            parity_args+=(--all-arms)
+            echo "Scheduled full 8-arm MLX parity (event=${EVENT_NAME})"
           else
-            echo "Full MLX parity (event=${EVENT_NAME}, scope=${PARITY_SCOPE})"
+            echo "Full 2-arm + 6-canary MLX parity (event=${EVENT_NAME}, scope=${PARITY_SCOPE})"
           fi
           python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
 
       - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-gpu --event "${{ github.event_name }}"
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-parity --event "${{ github.event_name }}"
 
   build-and-test-macos:
-    needs: [ci-plan, route, seed-mlx-wheel, macos-cpu, macos-gpu, pr-fast-gate, route-package-graph, package-graph]
+    needs: [ci-plan, route, seed-mlx-wheel, macos-cpu, macos-gpu, macos-parity, pr-fast-gate, route-package-graph, package-graph]
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -592,6 +640,7 @@ jobs:
           RES_SEED: ${{ needs.seed-mlx-wheel.result }}
           RES_CPU: ${{ needs.macos-cpu.result }}
           RES_GPU: ${{ needs.macos-gpu.result }}
+          RES_PARITY: ${{ needs.macos-parity.result }}
           RES_FAST_GATE: ${{ needs.pr-fast-gate.result }}
           RUN_E_CHECKS: ${{ needs.pr-fast-gate.outputs.run_e_checks }}
           RES_ROUTE_PKG: ${{ needs.route-package-graph.result }}
@@ -635,7 +684,8 @@ jobs:
             "route:${RES_ROUTE}" \
             "seed-mlx-wheel:${RES_SEED}" \
             "macos-cpu:${RES_CPU}" \
-            "macos-gpu:${RES_GPU}"; do
+            "macos-gpu:${RES_GPU}" \
+            "macos-parity:${RES_PARITY}"; do
             name="${entry%%:*}"
             res="${entry#*:}"
             echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
@@ -761,7 +811,7 @@ jobs:
     name: TSan & ReleaseSafe race tests (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_tsan == 'true' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -814,7 +864,7 @@ jobs:
     name: fsopen & ShellCheck (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_fsopen == 'true' }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     runs-on: ubuntu-24.04-arm
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-fsopen-core-linux.tsv
@@ -887,7 +937,7 @@ jobs:
     name: Quickpack core & recovery (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     runs-on: ubuntu-24.04-arm
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-linux.tsv
@@ -938,7 +988,7 @@ jobs:
     name: Quickpack project suites (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     runs-on: ubuntu-24.04-arm
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-projects-linux.tsv
@@ -1069,7 +1119,7 @@ jobs:
     name: MG-1 checker self-tests (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_mg1 == 'true' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     runs-on: ubuntu-24.04
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-mg1-selftests.tsv

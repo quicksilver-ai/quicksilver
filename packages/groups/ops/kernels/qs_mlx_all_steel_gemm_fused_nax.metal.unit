@@ -1,0 +1,5 @@
+id = kg_ops_mlx_all_steel_gemm_fused_nax
+backends = metal
+modes = mlx_stock
+metal_std = metal4_0
+source = flatten

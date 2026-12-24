@@ -1,0 +1,5 @@
+id = kg_ops_steel_conv_mlx
+backends = metal
+modes = mlx_stock
+metal_std = metal3_2
+source = flatten

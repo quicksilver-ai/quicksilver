@@ -1,0 +1,6 @@
+id = kg_attn_dense_nax_bf16
+backends = metal
+modes = precise
+metal_std = metal4_0
+source = kg_attn_msl.DENSE_NAX_UNIT_MSL
+bf16_allow = *	native_only	-

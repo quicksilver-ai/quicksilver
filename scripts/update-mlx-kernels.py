@@ -69,7 +69,7 @@ def main(argv):
         got = new / ".quickpack" / "kernels" / "mlx_kernels" / KERNELS
         want = {f: p for f, p in files(got).items() if p.suffix in (".h", ".metal")}
         if check:
-            have = files(PKG / KERNELS)
+            have = {f: p for f, p in files(PKG / KERNELS).items() if not f.endswith(".sha256")}
             bad = sorted(set(want) ^ set(have)) + sorted(f for f in set(want) & set(have) if want[f].read_bytes() != have[f].read_bytes())
             lock = PKG.joinpath("quickpack.lock").read_text()
             if bad or pinned not in lock:
@@ -78,23 +78,23 @@ def main(argv):
             return
         shutil.rmtree(PKG / KERNELS)
         for f, p in want.items():
-            (PKG / KERNELS / f).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(p, PKG / KERNELS / f)
+            dst = PKG / KERNELS / f
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, dst)
+            dst.with_name(dst.name + ".sha256").write_text(f"{hashlib.sha256(dst.read_bytes()).hexdigest()}\n")
         for f in ("quickpack.yaml", "quickpack.lock"):
             shutil.copyfile(new / f, PKG / f)
-        manifest = PKG / "MANIFEST.sha256"
-        keep = [x for x in manifest.read_text().splitlines() if x.startswith("#") or str(KERNELS) not in x]
-        rows = [f"{hashlib.sha256((PKG / KERNELS / f).read_bytes()).hexdigest()}  {KERNELS / f}" for f in sorted(want)]
-        manifest.write_text("\n".join(keep + rows) + "\n")
         print(f"MLX {pinned} -> {argv[0]}, {len(want)} kernel files")
         if new != old:
             show("kernels", changes(old / ".quickpack/kernels/mlx_kernels" / KERNELS, got))
             show("C++ that chooses kernels (read our routes again)", changes(*(d / ".quickpack/kernels/mlx_routes" for d in (old, new))))
-    if UNITS.exists():
-        units = UNITS.read_text()
+    groups_dir = ROOT / "packages" / "groups"
+    if groups_dir.is_dir():
+        unit_names = {p.name[:-len(".unit")] for p in groups_dir.rglob("*.unit")}
         for f in sorted(want):
-            if f.endswith(".metal") and not re.search(rf'"qs_mlx_(all_)?{pathlib.Path(f).stem}\.metal"', units):
-                print(f"  not built: {f} has no unit in src/metal_units.zig")
+            stem = pathlib.Path(f).stem
+            if f.endswith(".metal") and f"qs_mlx_{stem}.metal" not in unit_names and f"qs_mlx_all_{stem}.metal" not in unit_names:
+                print(f"  not built: {f} has no .unit sidecar under packages/groups/")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,5 @@
+id = kg_gather_quantized_nax
+backends = metal
+modes = mlx_safe
+metal_std = metal4_0
+source = flatten

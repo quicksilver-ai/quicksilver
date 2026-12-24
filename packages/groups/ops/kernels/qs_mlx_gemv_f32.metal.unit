@@ -1,0 +1,5 @@
+id = kg_ops_gemv_f32
+backends = metal
+modes = mlx_safe
+metal_std = metal3_2
+source = flatten
