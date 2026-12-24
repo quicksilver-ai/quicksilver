@@ -2,7 +2,7 @@
 
 [Quickpack epic](QUICKPACK-EPIC.md) · [Support and layout](QUICKPACK-SUPPORT.md)
 
-**Status:** reference page for quicksilver-ai/quicksilver main, checked against cc360cf3 on 2026-12-21. We checked the patcher differential suite sentence against bfe67641 on 2026-12-23, and its `ci-batch` skip against 45e44b56 on 2026-12-24.
+**Status:** reference page for quicksilver-ai/quicksilver main, checked against cc360cf3 on 2026-12-21. We checked the patcher differential suite sentence against bfe67641 on 2026-12-23, and its skip rule against #1516 (139d0e54) on 2026-12-24.
 
 This page names the main commands that check Quickpack and Quickdevice behavior. The workflow files are the full record of what runs: [ci.yml](../.github/workflows/ci.yml) and [release-qpk.yml](../.github/workflows/release-qpk.yml). Each entry point names the suites it runs, so this page does not list them.
 
@@ -16,7 +16,7 @@ This page names the main commands that check Quickpack and Quickdevice behavior.
 - `scripts/check-qpk-recovery.sh` builds the fault-injection binary `qpk-fault-cli`. It then runs `scripts/test-qpk-recovery.sh` and `scripts/test-qpk-runtime.sh` with it.
 - `scripts/test-package-qpk.sh --native` checks the native Quickpack package.
 - `scripts/test-qpk-acceptance.sh` runs the acceptance flow and writes the receipt that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes.
-- The patcher differential suite, `scripts/test-qpk-patch-differential.py`, runs in the `quickpack-linux` CI job. That job runs on every push, merge-queue and scheduled run, and on pull requests that touch Quickpack paths. A push or pull request whose tree already passed on a `ci-batch/**` branch skips it. It compares each generated case with strict `git apply -p1`. It drives the patcher through `zig build qpk-patch-probe`, an executable that the release does not ship.
+- The patcher differential suite, `scripts/test-qpk-patch-differential.py`, runs in the `quickpack-linux` CI job. That job runs on pushes to `main` and `ci-batch/**`, in the merge queue, on the daily schedule, and on pull requests that touch Quickpack paths. A push to `main` whose tree a green merge batch tested skips it, and so does a scheduled run on a commit that an earlier scheduled run passed. It compares each generated case with strict `git apply -p1`. It drives the patcher through `zig build qpk-patch-probe`, an executable that the release does not ship.
 
 ## Release workflow
 
