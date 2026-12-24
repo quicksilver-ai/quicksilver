@@ -1590,6 +1590,9 @@ pub const ResolveProjectBackendOptions = struct {
     synthetic_host: ?*const qd.HostProbe = null,
     picker: ?PickerIo = null,
     diag: ?*Diagnostic = null,
+    /// When false (used by `qsrv recipe show`), allow resolving a declared model package directory
+    /// even before its shared library has been built so recipe inspection works prior to `qpk build`.
+    require_built_engine: bool = true,
     /// Injectable resolver for unit tests driving `BackendChoiceNeeded` -> picker -> retry.
     resolve_device_fn: *const @TypeOf(qd.resolveDevice) = qd.resolveDevice,
 };
@@ -1849,6 +1852,71 @@ fn setLockDiag(diag: ?*Diagnostic, project_dir: []const u8, err: anyerror, tripl
     }
 }
 
+fn setEngineResolveDiag(
+    diag: ?*Diagnostic,
+    is_models_store: bool,
+    name: []const u8,
+    backend: []const u8,
+    err: qpl.LookupError,
+) void {
+    if (is_models_store) {
+        setDiag(diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
+            name,
+            backend,
+            @errorName(err),
+            qpl.errorHint(err),
+        });
+    } else {
+        setDiag(diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
+            name,
+            backend,
+            @errorName(err),
+            qpl.errorHint(err),
+        });
+    }
+}
+
+const ResolvedEnginePackage = struct {
+    name: []u8,
+    pkg_dir: []u8,
+    lib_path: ?[]u8,
+};
+
+fn resolveInstalledEnginePackage(
+    allocator: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    name: []const u8,
+    backend: []const u8,
+    require_built: bool,
+    is_models_store: bool,
+    diag: ?*Diagnostic,
+) !ResolvedEnginePackage {
+    if (qpl.resolveEntrypoint(allocator, io, project_dir, name, backend)) |ep_val| {
+        var ep = ep_val;
+        defer ep.deinit(allocator);
+        const name_dup = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_dup);
+        const dir_dup = try allocator.dupe(u8, ep.package_dir);
+        errdefer allocator.free(dir_dup);
+        const lib_dup = try allocator.dupe(u8, ep.library_path);
+        return .{ .name = name_dup, .pkg_dir = dir_dup, .lib_path = lib_dup };
+    } else |err| {
+        if (!require_built and err == error.NotInstalled) {
+            if (qpl.resolvePackage(allocator, io, project_dir, .model, name)) |pkg_val| {
+                var pkg = pkg_val;
+                defer pkg.deinit(allocator);
+                const name_dup = try allocator.dupe(u8, name);
+                errdefer allocator.free(name_dup);
+                const dir_dup = try allocator.dupe(u8, pkg.root_path);
+                return .{ .name = name_dup, .pkg_dir = dir_dup, .lib_path = null };
+            } else |_| {}
+        }
+        setEngineResolveDiag(diag, is_models_store, name, backend, err);
+        return err;
+    }
+}
+
 /// Resolve host device + backend via `quickpack_lookup` (when in a qpk project with `quickpack.lock`)
 /// and `quickdevice.resolveDevice`. Handles `BackendChoiceNeeded` through `quickterm.readChoice` and
 /// persists the chosen backend through `quickdevice.saveBackendChoice`.
@@ -1980,25 +2048,30 @@ pub fn resolveProjectBackend(
         } else if (direct_path) {
             is_builtin_engine = false;
         } else {
-            var ep = qpl.resolveEntrypoint(allocator, io, opts.project_dir, opts.engine_arg, res.backend) catch |err| {
-                setDiag(opts.diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
-                    opts.engine_arg,
-                    res.backend,
-                    @errorName(err),
-                    qpl.errorHint(err),
-                });
-                return err;
-            };
-            defer ep.deinit(allocator);
+            const ep = try resolveInstalledEnginePackage(
+                allocator,
+                io,
+                opts.project_dir,
+                opts.engine_arg,
+                res.backend,
+                opts.require_built_engine,
+                false,
+                opts.diag,
+            );
             is_builtin_engine = false;
-            selected_engine_name = try allocator.dupe(u8, opts.engine_arg);
-            pkg_dir = try allocator.dupe(u8, ep.package_dir);
-            lib_path = try allocator.dupe(u8, ep.library_path);
+            selected_engine_name = ep.name;
+            pkg_dir = ep.pkg_dir;
+            lib_path = ep.lib_path;
         }
     } else {
         // Omitted `--engine`: first check root `quickpack.yaml` (`kind: model`), then `.quickpack/models/`.
+        var unbuilt_root_model = false;
         const root_ep_opt = qpl.resolveRootEntrypoint(allocator, io, opts.project_dir, .model, null, res.backend) catch |err| switch (err) {
-            error.NotInstalled => {
+            error.NotInstalled => blk_root_missing: {
+                if (!opts.require_built_engine) {
+                    unbuilt_root_model = true;
+                    break :blk_root_missing null;
+                }
                 setDiag(opts.diag, "root model package library is missing for backend '{s}'; run `qpk build` (or pass --engine builtin)", .{res.backend});
                 return err;
             },
@@ -2013,6 +2086,9 @@ pub fn resolveProjectBackend(
             is_builtin_engine = false;
             pkg_dir = try allocator.dupe(u8, root_ep.package_dir);
             lib_path = try allocator.dupe(u8, root_ep.library_path);
+        } else if (unbuilt_root_model) {
+            is_builtin_engine = false;
+            pkg_dir = try allocator.dupe(u8, opts.project_dir);
         } else {
             const candidates_opt: ?[][]u8 = qpl.listEntrypointPackages(allocator, io, opts.project_dir, .model, res.backend) catch |err| switch (err) {
                 error.StoreMissing => null,
@@ -2023,23 +2099,9 @@ pub fn resolveProjectBackend(
             };
             if (candidates_opt) |candidates| {
                 defer qpl.freeStringSlice(allocator, candidates);
-                if (candidates.len == 1) {
-                    const chosen = candidates[0];
-                    var ep = qpl.resolveEntrypoint(allocator, io, opts.project_dir, chosen, res.backend) catch |err| {
-                        setDiag(opts.diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
-                            chosen,
-                            res.backend,
-                            @errorName(err),
-                            qpl.errorHint(err),
-                        });
-                        return err;
-                    };
-                    defer ep.deinit(allocator);
-                    is_builtin_engine = false;
-                    selected_engine_name = try allocator.dupe(u8, chosen);
-                    pkg_dir = try allocator.dupe(u8, ep.package_dir);
-                    lib_path = try allocator.dupe(u8, ep.library_path);
-                } else if (candidates.len > 1) {
+                const chosen_opt: ?[]const u8 = if (candidates.len == 1)
+                    candidates[0]
+                else if (candidates.len > 1) blk_pick: {
                     var list_buf: [256]u8 = undefined;
                     const found_list = formatPackageList(&list_buf, candidates);
                     const pk = opts.picker orelse {
@@ -2064,21 +2126,24 @@ pub fn resolveProjectBackend(
                     };
                     // Picker saves nothing; asks each time (#1455).
                     const picked = try qterm.readChoice(pk.reader, pk.writer, "Choose a model engine", &sections, 0, true);
-                    const chosen = candidates[picked.item_index];
-                    var ep = qpl.resolveEntrypoint(allocator, io, opts.project_dir, chosen, res.backend) catch |err| {
-                        setDiag(opts.diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
-                            chosen,
-                            res.backend,
-                            @errorName(err),
-                            qpl.errorHint(err),
-                        });
-                        return err;
-                    };
-                    defer ep.deinit(allocator);
+                    break :blk_pick candidates[picked.item_index];
+                } else null;
+
+                if (chosen_opt) |chosen| {
+                    const ep = try resolveInstalledEnginePackage(
+                        allocator,
+                        io,
+                        opts.project_dir,
+                        chosen,
+                        res.backend,
+                        opts.require_built_engine,
+                        true,
+                        opts.diag,
+                    );
                     is_builtin_engine = false;
-                    selected_engine_name = try allocator.dupe(u8, chosen);
-                    pkg_dir = try allocator.dupe(u8, ep.package_dir);
-                    lib_path = try allocator.dupe(u8, ep.library_path);
+                    selected_engine_name = ep.name;
+                    pkg_dir = ep.pkg_dir;
+                    lib_path = ep.lib_path;
                 }
             }
         }

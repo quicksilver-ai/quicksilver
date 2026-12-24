@@ -10003,3 +10003,133 @@ test "quickpack.fetcher: Bug 4 single walk for pinned weight with 0 range edges 
     try std.testing.expectEqual(@as(usize, 1), res.installed_count);
     try std.testing.expectEqual(@as(usize, 1), resolver.walks_run);
 }
+
+test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) changes triggers second walk" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    const repo_url = "https://example.invalid/org/shared-lib.git";
+    const c1 = "a111111111111111111111111111111111111111"; // v1.0.0
+    const c2 = "b222222222222222222222222222222222222222"; // v1.1.0
+
+    // `dep_b` pins `pkg_c` at `c1` (`v1.0.0`), while root asks for `pkg_c` `^1.0.0`.
+    // Because `pkg_c` is a `libs` dep (multi-versionable, not a singleton), Walk 1 binds
+    // root -> c2 and dep_b -> c1 with ZERO conflicts, yet `dep_b`'s pin updates tier (a)
+    // for `pkg_c`'s group. The Bug 4 early-break guard MUST see `any_range_affected == true`
+    // and run Walk 2, which unifies root's range edge onto `c1`.
+    try tmp.dir.createDirPath(io, "dep_b");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "dep_b/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: dep_b
+        \\  version: 0.1.0
+        \\  license: MIT
+        \\libs:
+        \\  pkg_c:
+        \\    source: git
+        \\    url: https://example.invalid/org/shared-lib.git
+        \\    rev: "a111111111111111111111111111111111111111"
+        \\
+        ,
+    });
+
+    const yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: bug4-range-demo
+        \\  version: 0.1.0
+        \\libs:
+        \\  pkg_c:
+        \\    source: git
+        \\    url: https://example.invalid/org/shared-lib.git
+        \\    version: "^1.0.0"
+        \\  dep_b:
+        \\    source: path
+        \\    path: {s}/dep_b
+        \\
+    , .{tmp_abs});
+    defer a.free(yaml);
+    var root_m = try manifest.Manifest.parseFromYaml(a, yaml);
+    defer root_m.deinit();
+
+    const base_id = try manifest.baseIdentitySha256(a, &root_m.deps.items[0]);
+    defer a.free(base_id);
+    const sk1 = std.fmt.bytesToHex(manifest.slotKeyDigest(base_id, c1), .lower);
+    const sk2 = std.fmt.bytesToHex(manifest.slotKeyDigest(base_id, c2), .lower);
+    const ls_remote = try std.fmt.allocPrint(a, "{s}\trefs/tags/v1.0.0\n{s}\trefs/tags/v1.1.0\n", .{ c1, c2 });
+    defer a.free(ls_remote);
+
+    const store_root = try std.fmt.allocPrint(a, "{s}/store", .{tmp_abs});
+    defer a.free(store_root);
+    const cache_root = try std.fmt.allocPrint(a, "{s}/cache", .{tmp_abs});
+    defer a.free(cache_root);
+    try std.Io.Dir.cwd().createDirPath(io, cache_root);
+
+    var resolver: GraphResolver = .{
+        .allocator = a,
+        .io = io,
+        .root_manifest = &root_m,
+        .active_endpoint = "cpu",
+        .options = .{
+            .allow_resolution = true,
+            .store_root = store_root,
+            .run_builds = false,
+            .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+        },
+        .snapshot = manifest.Lockfile.init(a),
+        .walk_filter = &.{},
+        .update_filter = &.{},
+        .walk_lock = manifest.Lockfile.init(a),
+    };
+    defer resolver.deinit();
+    resolver.staged_cache_root = try a.dupe(u8, cache_root);
+
+    {
+        try resolver.owned_git_listings.entries.ensureUnusedCapacity(a, 1);
+        const url_k = try a.dupe(u8, repo_url);
+        errdefer a.free(url_k);
+        const ls_v = try a.dupe(u8, ls_remote);
+        resolver.owned_git_listings.entries.putAssumeCapacity(url_k, ls_v);
+    }
+
+    const dummy_sha = manifest.TREE_DIGEST_PREFIX ++ "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for ([_]struct { sk: []const u8, commit: []const u8 }{
+        .{ .sk = &sk1, .commit = c1 },
+        .{ .sk = &sk2, .commit = c2 },
+    }) |slot| {
+        const pkg_dir = try std.fmt.allocPrint(a, "{s}/libs/{s}", .{ cache_root, slot.sk });
+        defer a.free(pkg_dir);
+        try std.Io.Dir.cwd().createDirPath(io, pkg_dir);
+        const fpath = try std.fmt.allocPrint(a, "{s}/lib.txt", .{pkg_dir});
+        defer a.free(fpath);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fpath, .data = "ok\n" });
+
+        var ent: manifest.LockEntry = .{
+            .name = try a.dupe(u8, slot.sk),
+            .kind = .lib,
+            .source = .git,
+            .resolved = try std.fmt.allocPrint(a, "git+{s}@{s}", .{ repo_url, slot.commit }),
+            .base_identity_sha256 = try a.dupe(u8, base_id),
+            .commit = try a.dupe(u8, slot.commit),
+            .sha256 = try a.dupe(u8, dummy_sha),
+        };
+        errdefer ent.deinit(a);
+        try resolver.staged_cache.ensureUnusedCapacity(a, 1);
+        const ck = try a.dupe(u8, slot.sk);
+        resolver.staged_cache.putAssumeCapacity(ck, .{ .entry = ent });
+    }
+
+    var out_lock = manifest.Lockfile.init(a);
+    defer out_lock.deinit();
+    const res = try resolver.execute(&out_lock);
+    try std.testing.expect(!res.escalate);
+    try std.testing.expectEqual(@as(usize, 0), resolver.conflicts.items.len);
+    try std.testing.expect(resolver.walks_run >= 2);
+    const picked = out_lock.findEntry("pkg_c") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(c1, picked.commit.?);
+}

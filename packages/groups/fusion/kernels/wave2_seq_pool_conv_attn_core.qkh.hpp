@@ -52,7 +52,7 @@ struct SeqPoolConvAttnDispatch<0u> {
                 acc = qs_fma(xv, wv, acc);
             }
             coord.warp_idx = 0u;
-            (void)Binding::eval_store(qs_silu_f32(acc), b, p, coord);
+            (void)Binding::eval_store(qs_silu_precise_f32(acc), b, p, coord);
         }
         if (t < state_len) {
             coord.warp_idx = 0u;

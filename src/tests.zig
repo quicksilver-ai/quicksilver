@@ -18639,7 +18639,7 @@ test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2
     }
 }
 
-test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and free-on-release" {
+test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and first-free release" {
     const FakeExact = struct {
         var dev_raw: u8 = 0;
         var queue_raw: u8 = 0;
@@ -18876,6 +18876,10 @@ test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residen
         try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
         try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
     }
+    // Repeated 16 KiB (0 -> 16384) and 32 KiB (16385 -> 32768) earned reuse; >1 GiB was never parked.
+    try std.testing.expectEqual(@as(usize, 48 * 1024), pool.pooledBytes());
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
 
     // Overflow in alignUpChecked returns OutOfMemory with zero ledger/kv_usage leak.
     try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(std.math.maxInt(usize), .idle));
@@ -18889,6 +18893,364 @@ test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residen
     try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(64 * 1024, .idle));
     try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
+}
+
+test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated & 8x16K sizes reuse, stale/excess expire, pressure & holds safe" {
+    const FakeReuse = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var next_ptr: std.atomic.Value(usize) = .init(0x7000_0000);
+        var alloc_count: std.atomic.Value(usize) = .init(0);
+        var free_count: std.atomic.Value(usize) = .init(0);
+
+        fn reset() void {
+            next_ptr.store(0x7000_0000, .release);
+            alloc_count.store(0, .release);
+            free_count.store(0, .release);
+        }
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            _ = alloc_count.fetchAdd(1, .acq_rel);
+            const addr = next_ptr.fetchAdd(0x1000, .acq_rel);
+            return .{ .raw = @ptrFromInt(addr), .host_ptr = null, .len = len, .domain = domain };
+        }
+
+        fn bufRelease(_: *anyopaque) void {
+            _ = free_count.fetchAdd(1, .acq_rel);
+        }
+
+        fn resAdd(_: *anyopaque, _: *anyopaque) void {}
+        fn resRemove(_: *anyopaque, _: *anyopaque) void {}
+        fn resCommit(_: *anyopaque) void {}
+
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = resAdd,
+            .residencyRemove = resRemove,
+            .residencyCommit = resCommit,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    FakeReuse.reset();
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16 * 1024, .host);
+    try prof.setField(std.testing.allocator, .total_memory_bytes, 64 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 8 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 32 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .unified_memory, true, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    const dev: qs.Device = .{
+        .vt = &FakeReuse.vt,
+        .raw = @ptrCast(&FakeReuse.dev_raw),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .matrix_accel = .none },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &FakeReuse.vt, .raw = @ptrCast(&FakeReuse.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, FakeReuse.resAdd, FakeReuse.resRemove, FakeReuse.resCommit, &facts.ledger);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    const NUM_LAYERS: usize = 36;
+    const BUFS_PER_STEP: usize = NUM_LAYERS * 2; // K + V per layer
+
+    // 1. 36-layer monotonically growing single-conversation cache:
+    //    keeps 0 parked bytes at every point (mid-step, end-of-step, teardown), and peak
+    //    reserved memory equals today's unpooled peak (72 * S_final + 2 * S_prev).
+    const step_sizes = [_]usize{
+        4 * 1024 * 1024 + 16 * 1024,
+        8 * 1024 * 1024 + 16 * 1024,
+        16 * 1024 * 1024 + 16 * 1024,
+        32 * 1024 * 1024 + 16 * 1024,
+    };
+    var live_kv: [BUFS_PER_STEP]?qs.pool.PooledBuf = @splat(null);
+    var peak_reserved: u64 = 0;
+    for (step_sizes) |sz| {
+        for (0..NUM_LAYERS) |layer| {
+            const k_new = try pool.acquireExact(sz, .idle);
+            const v_new = try pool.acquireExact(sz, .idle);
+            try std.testing.expect(!k_new.from_pool);
+            try std.testing.expect(!v_new.from_pool);
+            peak_reserved = @max(peak_reserved, facts.ledger.snapshot().reserved);
+            try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+            if (live_kv[layer * 2]) |old_k| pool.release(old_k);
+            if (live_kv[layer * 2 + 1]) |old_v| pool.release(old_v);
+            live_kv[layer * 2] = k_new;
+            live_kv[layer * 2 + 1] = v_new;
+            try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+        }
+    }
+    const expected_grow_peak: u64 =
+        @as(u64, BUFS_PER_STEP) * step_sizes[step_sizes.len - 1] +
+        2 * @as(u64, step_sizes[step_sizes.len - 2]);
+    try std.testing.expectEqual(expected_grow_peak, peak_reserved);
+    for (&live_kv) |*slot| {
+        pool.release(slot.*.?);
+        slot.* = null;
+        try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    }
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
+
+    // 2. Repeated same-size 36-layer sequential requests:
+    //    Req 1 frees immediately (0 parked); Req 2 earns reuse and parks all 72 on release
+    //    (with zero dip as exact_live drops 72 -> 1 -> 0); Req 3 gets 72/72 hits.
+    const kv_16k: usize = 30 * 1024 * 1024 + 16 * 1024;
+    for (0..BUFS_PER_STEP) |i| live_kv[i] = try pool.acquireExact(kv_16k, .idle);
+    for (&live_kv) |*slot| {
+        pool.release(slot.*.?);
+        slot.* = null;
+    }
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    for (0..BUFS_PER_STEP) |i| live_kv[i] = try pool.acquireExact(kv_16k, .idle);
+    for (&live_kv) |*slot| {
+        pool.release(slot.*.?);
+        slot.* = null;
+    }
+    try std.testing.expectEqual(BUFS_PER_STEP * kv_16k, pool.pooledBytes());
+    const allocs_before_r3 = FakeReuse.alloc_count.load(.acquire);
+    for (0..BUFS_PER_STEP) |i| {
+        const pb = try pool.acquireExact(kv_16k, .idle);
+        try std.testing.expect(pb.from_pool);
+        try std.testing.expect(pb.exact);
+        try std.testing.expectEqual(kv_16k, pb.capacity);
+        live_kv[i] = pb;
+    }
+    try std.testing.expectEqual(allocs_before_r3, FakeReuse.alloc_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    for (&live_kv) |*slot| {
+        pool.release(slot.*.?);
+        slot.* = null;
+    }
+    try std.testing.expectEqual(BUFS_PER_STEP * kv_16k, pool.pooledBytes());
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 3. Continuous-batching 8 x 16K simulation (exact_live never drops to 0):
+    //    Each request allocates 72 x S1 (29.5 MiB) -> 72 x S2 (32 MiB, freeing S1) ->
+    //    72 x B_k (k * S2, freeing B_{k-1} and S2).
+    //    Req 3..8 must hit 72/72 on BOTH S1 and S2; growing B_2..B_7 must park 0 bytes.
+    const s1: usize = 29 * 1024 * 1024 + 512 * 1024; // 29.5 MiB
+    const s2: usize = 32 * 1024 * 1024; // 32 MiB
+    var batch_kv: [BUFS_PER_STEP]?qs.pool.PooledBuf = @splat(null);
+    var req_kv: [BUFS_PER_STEP]?qs.pool.PooledBuf = @splat(null);
+    for (1..9) |req_idx| {
+        // Stage A: prefill S1
+        const allocs_s1_before = FakeReuse.alloc_count.load(.acquire);
+        for (0..BUFS_PER_STEP) |i| {
+            const pb = try pool.acquireExact(s1, .idle);
+            if (req_idx >= 3) try std.testing.expect(pb.from_pool);
+            req_kv[i] = pb;
+        }
+        if (req_idx >= 3) {
+            try std.testing.expectEqual(allocs_s1_before, FakeReuse.alloc_count.load(.acquire));
+            // Exact parked check: all 72 S1 were popped; only 72 S2 remain (0 bytes of B_{k-1}).
+            try std.testing.expectEqual(BUFS_PER_STEP * s2, pool.pooledBytes());
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+        }
+
+        // Stage B: extend S1 -> S2 (frees S1)
+        const allocs_s2_before = FakeReuse.alloc_count.load(.acquire);
+        for (0..BUFS_PER_STEP) |i| {
+            const pb = try pool.acquireExact(s2, .idle);
+            if (req_idx >= 3) try std.testing.expect(pb.from_pool);
+            pool.release(req_kv[i].?);
+            req_kv[i] = pb;
+        }
+        if (req_idx >= 3) {
+            try std.testing.expectEqual(allocs_s2_before, FakeReuse.alloc_count.load(.acquire));
+        }
+        // Req 1 frees S1 for the first time (0 parked); Req 2..8 park exactly 72 S1 (0 bytes of S2 or B_{k-1}).
+        try std.testing.expectEqual(if (req_idx == 1) @as(usize, 0) else BUFS_PER_STEP * s1, pool.pooledBytes());
+
+        // Stage C: merge into growing batch B_k (frees B_{k-1} and S2)
+        const bk_size: usize = (req_idx + 1) * s2;
+        for (0..BUFS_PER_STEP) |i| {
+            const pb = try pool.acquireExact(bk_size, .idle);
+            try std.testing.expect(!pb.from_pool);
+            if (batch_kv[i]) |old_b| pool.release(old_b);
+            pool.release(req_kv[i].?);
+            req_kv[i] = null;
+            batch_kv[i] = pb;
+        }
+        // Exact byte proof: growing B_{k-1} buffers park 0 bytes (Req 1: 0; Req 2..8: exactly 72*(s1+s2)).
+        try std.testing.expectEqual(if (req_idx == 1) @as(usize, 0) else BUFS_PER_STEP * (s1 + s2), pool.pooledBytes());
+    }
+    for (&batch_kv) |*slot| {
+        pool.release(slot.*.?);
+        slot.* = null;
+    }
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 4. Hybrid 36-layer 2-size model (27 layers S_a + 9 layers S_b = 72 bufs/req):
+    //    Req 1 -> Req 2 -> Req 3 gets 72/72 hits across both sizes.
+    const sa: usize = 320 * 1024;
+    const sb: usize = 192 * 1024;
+    for (0..3) |req| {
+        const allocs_start = FakeReuse.alloc_count.load(.acquire);
+        for (0..NUM_LAYERS) |layer| {
+            const sz = if (layer % 4 == 3) sb else sa;
+            const pk = try pool.acquireExact(sz, .idle);
+            const pv = try pool.acquireExact(sz, .idle);
+            if (req == 2) {
+                try std.testing.expect(pk.from_pool);
+                try std.testing.expect(pv.from_pool);
+            }
+            live_kv[layer * 2] = pk;
+            live_kv[layer * 2 + 1] = pv;
+        }
+        if (req == 2) {
+            try std.testing.expectEqual(allocs_start, FakeReuse.alloc_count.load(.acquire));
+        }
+        for (&live_kv) |*slot| {
+            pool.release(slot.*.?);
+            slot.* = null;
+        }
+    }
+    // 5. Stale-size expiry: switching to another size for > W exact allocs sweeps all parked
+    //    S_a/S_b buffers automatically.
+    const kv_other: usize = 112 * 1024;
+    for (0..(BUFS_PER_STEP * 2 + 2)) |_| {
+        const pb = try pool.acquireExact(kv_other, .idle);
+        pool.release(pb);
+    }
+    try std.testing.expect(pool.pooledBytes() <= kv_other);
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 6. Pressure eviction prefers parked exact buffers BEFORE regular size-class slabs,
+    //    and setCacheLimit(0) drains and disables exact parking.
+    const reg = try pool.acquireForGpu(64 * 1024);
+    pool.release(reg);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), pool.pooledBytes());
+    const ex_sz: usize = 80 * 1024;
+    const e1 = try pool.acquireExact(ex_sz, .idle);
+    pool.release(e1);
+    const e2 = try pool.acquireExact(ex_sz, .idle);
+    pool.release(e2);
+    try std.testing.expectEqual(@as(usize, 64 * 1024 + ex_sz), pool.pooledBytes());
+    const prev_lim = pool.setCacheLimit(64 * 1024);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), pool.pooledBytes());
+    const reg2 = try pool.acquireForGpu(64 * 1024);
+    try std.testing.expect(reg2.from_pool);
+    pool.release(reg2);
+
+    _ = pool.setCacheLimit(0);
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    const e_nolim1 = try pool.acquireExact(ex_sz, .idle);
+    pool.release(e_nolim1);
+    const e_nolim2 = try pool.acquireExact(ex_sz, .idle);
+    pool.release(e_nolim2);
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    _ = pool.setCacheLimit(prev_lim);
+
+    // 6b. B1 regression (#1514): an exact miss of a never-freed size must NOT evict regular
+    //     size-class slabs when the pool is full at `setCacheLimit(X)` (release evicts only if
+    //     a buffer actually parks; a growing cache miss must leave size-class buckets untouched).
+    const prev_lim_b1 = pool.setCacheLimit(256 * 1024);
+    var b1_regs: [4]qs.pool.PooledBuf = undefined;
+    for (0..4) |i| b1_regs[i] = try pool.acquireForGpu(64 * 1024);
+    for (b1_regs) |r| pool.release(r);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), pool.pooledBytes());
+    const b1_exact = try pool.acquireExact(128 * 1024, .idle);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), pool.pooledBytes());
+    pool.release(b1_exact);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), pool.pooledBytes());
+    _ = pool.setCacheLimit(prev_lim_b1);
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 7. Residency hold safety: an exact buffer parked while foreign-GPU-held (`acquireOpen` +
+    //    `promoteOpenToGpu` => `gpu_holds == 1, foreign_holds == 1`) must NOT be popped by
+    //    `.idle` OR `.timeline`, and defers backend free past clearCache() until releaseGpu().
+    const hold_sz: usize = 96 * 1024;
+    const h1 = try pool.acquireExact(hold_sz, .idle);
+    pool.release(h1);
+    const h2 = try pool.acquireExact(hold_sz, .idle);
+    const h2_hold = h2.buf.ownerHold().?;
+    h2_hold.acquireOpen();
+    h2_hold.promoteOpenToGpu();
+    const frees_before_hold_clear = FakeReuse.free_count.load(.acquire);
+    pool.release(h2);
+    try std.testing.expectEqual(hold_sz, pool.pooledBytes());
+    // `.idle` must not reuse the GPU-busy parked buffer.
+    const h3_idle = try pool.acquireExact(hold_sz, .idle);
+    try std.testing.expect(!h3_idle.from_pool);
+    pool.release(h3_idle);
+    try std.testing.expectEqual(2 * hold_sz, pool.pooledBytes());
+    // `.timeline` pops the idle `h3_idle` buffer, then refuses foreign-held `h2`.
+    const h4_tl = try pool.acquireExact(hold_sz, .timeline);
+    try std.testing.expect(h4_tl.from_pool);
+    const h5_tl = try pool.acquireExact(hold_sz, .timeline);
+    try std.testing.expect(!h5_tl.from_pool);
+    pool.release(h4_tl);
+    pool.release(h5_tl);
+    // clearCache drops MemPool's ref on the busy buffer without freeing it until releaseGpu.
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    try std.testing.expectEqual(frees_before_hold_clear + 2, FakeReuse.free_count.load(.acquire)); // h3_idle + h5_tl freed; h2 still GPU-held
+    _ = h2_hold.releaseGpu();
+    try std.testing.expectEqual(frees_before_hold_clear + 3, FakeReuse.free_count.load(.acquire));
+
+    // 8. Heap-core teardown path (`deinitReportingWideFreed`) drains exact_idle cleanly.
+    const heap_pool = try qs.SlabPool.createHeapForTest(std.testing.allocator, dev, queue, hc);
+    const hp1 = try heap_pool.acquireExact(hold_sz, .idle);
+    heap_pool.release(hp1);
+    const hp2 = try heap_pool.acquireExact(hold_sz, .idle);
+    heap_pool.release(hp2);
+    try std.testing.expectEqual(hold_sz, heap_pool.pooledBytes());
+    _ = heap_pool.deinitReportingWideFreed();
+    try std.testing.expect(heap_pool.isPoisonedForTest());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
 }
 

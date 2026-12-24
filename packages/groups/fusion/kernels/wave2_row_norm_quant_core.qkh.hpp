@@ -521,7 +521,7 @@ struct RowNormQuantDispatch<8u> {
                 const float g_sc = dt / qs_sqrt_precise_f32((float)dim2);
                 const float g_abs = qs_max_f32(qs_fabs(g_sc), 1e-6f);
                 const float g_sgn = (g_sc > 0.0f) ? 1.0f : ((g_sc < 0.0f) ? -1.0f : 0.0f);
-                sh_c[0] = qs_sigmoid_f32(qs_sqrt_precise_f32(g_abs) * g_sgn);
+                sh_c[0] = qs_sigmoid_precise_f32(qs_sqrt_precise_f32(g_abs) * g_sgn);
             }
         }
         QS_BARRIER_TG();
@@ -682,7 +682,7 @@ struct Wave2HcDynamicMixLoadF32 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u64 off = ((qs_u64)ctx.row_idx * (qs_u64)ctx.batch_idx + (qs_u64)ctx.head_idx) * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
-        return qs_sigmoid_f32(qs_bf16_to_f32(ctx.qs__op_up_in[off])) * qs_bf16_to_f32(ctx.qs__op_n4_in[off]);
+        return qs_sigmoid_precise_f32(qs_bf16_to_f32(ctx.qs__op_up_in[off])) * qs_bf16_to_f32(ctx.qs__op_n4_in[off]);
     }
 };
 
@@ -704,7 +704,7 @@ struct Wave2AttnGateRotLoadF32 {
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u64 a_off = ((qs_u64)ctx.head_idx * (qs_u64)ctx.batch_idx + (qs_u64)ctx.row_idx) * 256ull + (qs_u64)ctx.k_idx;
         const qs_u64 g_off = (qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
-        return qs_bf16_to_f32(ctx.qs__op_attn_out[a_off]) * qs_sigmoid_f32(qs_bf16_to_f32(ctx.qs__op_gate_in[g_off]));
+        return qs_bf16_to_f32(ctx.qs__op_attn_out[a_off]) * qs_sigmoid_precise_f32(qs_bf16_to_f32(ctx.qs__op_gate_in[g_off]));
     }
 };
 

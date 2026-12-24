@@ -129,7 +129,7 @@ struct MulOp {
 struct Exp2SubOp {
   template <typename T>
   METAL_FUNC static constexpr T apply(T x, T y) {
-    return (y <= T(-1e30f)) ? T(0) : fast::exp2(x - y);
+    return (y <= T(-1e30f)) ? T(0) : T(qs_fast_exp2_f32(float(x - y)));
   }
 };
 

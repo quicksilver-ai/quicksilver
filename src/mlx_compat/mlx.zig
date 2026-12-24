@@ -3675,6 +3675,9 @@ const LazyInitSpec = struct {
         /// The result of a call that runs in shape-only mode.
         shape_only,
         file_load: FileLoadSpec,
+        /// A loaded weight in another dtype. The file is read at the first use, so a model that casts its weights and then
+        /// quantizes them one by one never holds all of them.
+        file_cast: *ArrayBox,
         slice_update: LazySliceUpdate,
     },
 
@@ -3700,6 +3703,7 @@ const LazyInitSpec = struct {
             .traced => |t| t.trace.release(),
             .shape_only => {},
             .file_load => |fl| fl.file.release(),
+            .file_cast => |src| src.release(),
             .slice_update => |u| u.release(),
         }
     }
@@ -5655,6 +5659,7 @@ fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ex
         .traced => |t| t.trace.evaluate(t.id),
         .shape_only => ext.Error.NoBackingBuffer,
         .file_load => |fl| materializeOneFileLoad(dims, dt, fl),
+        .file_cast => |src| castBox(src, dt),
         .slice_update => |*u| materializeSliceUpdate(u),
     };
 }
@@ -10102,22 +10107,13 @@ pub const compile_host = struct {
     }
 
     /// Runs a group's kernel. False if there is no pipeline for it now.
-    pub fn runGenerated(k: *compile_kernel.Kernel, in: []const *ArrayBox, outs: []*ArrayBox) ext.Error!bool {
-        var shape: Shape = .{};
-        if (k.shape) |fixed| {
-            shape.ndim = fixed.len;
-            @memcpy(shape.dims[0..fixed.len], fixed);
-        } else {
-            var arrays: [compile_trace.MAX_GROUP_ARRAYS]mlx_array = undefined;
-            for (in, arrays[0..in.len]) |x, *a| a.* = arrFromBox(x);
-            shape = commonShape(arrays[0..in.len]) orelse return false;
-        }
+    pub fn runGenerated(k: *compile_kernel.Kernel, in: []const *ArrayBox, shape: []const i32, outs: []*ArrayBox) ext.Error!bool {
         const ac = try activeContext();
         defer ac.release();
         if (ac.ctx.dev.vt.kind != .metal) return false;
-        const d = k.plan(ac.ctx, in, shape.slice()) orelse return false;
+        const d = k.plan(ac.ctx, in, shape) orelse return false;
         var specs: [compile_trace.MAX_GROUP_ARRAYS]OutputSpec = undefined;
-        for (k.outputs, specs[0..k.outputs.len]) |o, *sp| sp.* = .{ .dims = shape.slice(), .dt = toQsDType(k.ops[o].dtype) catch .uint64, .layout = d.layout };
+        for (k.outputs, specs[0..k.outputs.len]) |o, *sp| sp.* = .{ .dims = shape, .dt = toQsDType(k.ops[o].dtype) catch .uint64, .layout = d.layout };
         var bound: [compile_trace.MAX_GROUP_ARRAYS]*ArrayBox = undefined;
         var n: usize = 0;
         for (in, k.inputs) |x, spec| if (spec.constant == null) {
@@ -10283,7 +10279,17 @@ pub const compile_host = struct {
         var leaves: [compile_trace.MAX_GROUP_ARRAYS]*const ArrayBox = undefined;
         for (inputs, leaves[0..inputs.len]) |in, *l| l.* = boxOf(in).?;
         if (compiledCheckContiguity(leaves[0..inputs.len], box.layout().shapeSlice()).layout != null) return 0;
-        assignResult(a, copyBoxContiguous(box) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
+        assignLogicalResult(a, copyLogicalContiguous(box.toLogical()) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
+        return 0;
+    }
+
+    /// Broadcasts a result of a group to the shape that the group gives it, with bytes of its own as from MLX's kernel.
+    pub fn giveCompiledShape(a: *mlx_array, shape: []const i32) c_int {
+        if (std.mem.eql(i32, shapeOf(a.*), shape)) return 0;
+        const cpu = mlx_default_cpu_stream_new(); // a view, for every dtype
+        const rc = mlx_broadcast_to(a, a.*, shape.ptr, shape.len, cpu);
+        if (rc != 0) return rc;
+        assignLogicalResult(a, copyLogicalContiguous(boxOf(a.*).?.toLogical()) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
         return 0;
     }
 
@@ -10340,6 +10346,11 @@ pub const compile_host = struct {
         dims: [ext.types.MAX_DIMS]c_int = @splat(0),
         ndim: usize = 0,
 
+        pub fn of(dims: []const c_int) Shape {
+            var out: Shape = .{ .ndim = dims.len };
+            @memcpy(out.dims[0..dims.len], dims);
+            return out;
+        }
         pub fn slice(self: *const Shape) []const c_int {
             return self.dims[0..self.ndim];
         }
@@ -11627,7 +11638,7 @@ pub fn isPendingFileLoadForTest(arr: mlx_array) bool {
     var cur = box;
     while (cur.storage == .view_of) cur = cur.storage.view_of.parent;
     return switch (cur.storage) {
-        .lazy_init => |spec| spec.op == .file_load,
+        .lazy_init => |spec| spec.op == .file_load or spec.op == .file_cast,
         else => false,
     };
 }
@@ -14190,6 +14201,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
         defer kv_alloc.leave(kv_scope);
         var all_exact_weights = (!is_kv and tls_session == null and out_tmp.nbytes() >= 64 * 1024);
         if (all_exact_weights) {
+            var n_exact: usize = 0;
             for (in_boxes[0..n_active]) |ib| {
                 const rb = ib.rootBox();
                 const is_exact_weight = switch (rb.storage) {
@@ -14199,11 +14211,15 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                     .standalone_buf => |sb| sb.tracked_bytes > 0,
                     else => false,
                 };
-                if (!is_exact_weight) {
+                if (is_exact_weight) {
+                    n_exact += 1;
+                } else if (rb.storage != .pooled_buf or rb.meta().nbytes() >= 64 * 1024) {
+                    // Loaded weights below 64 KiB live in the pool, so they say nothing about the others.
                     all_exact_weights = false;
                     break;
                 }
             }
+            if (n_exact == 0) all_exact_weights = false;
         }
         const encodeConcatWave = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ot: ext.Tensor, nd_u: usize, ax_u: usize) ext.Error!void {
@@ -14992,7 +15008,8 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
 
 /// Explicit page-exact GPU array allocation (`#1514`): allocates an uninitialized GPU array
 /// backed by `SlabPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
-/// 16 KiB page-rounded, full ledger admission + backpressure + residency, freed on release).
+/// 16 KiB page-rounded, full ledger admission + backpressure + residency, demand-bounded same-size
+/// reuse on release).
 /// Refuses calls inside an active `NativeDirectSession` / capture session (`UnsupportedOperation`).
 pub fn qs_mlx_empty_exact(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype) callconv(.c) c_int {
     if (tls_session != null) return failOpErr("qs_mlx_empty_exact", ext.Error.UnsupportedOperation, &.{});
@@ -16863,9 +16880,27 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
     }
     const dev = ab.asDevice("astype") orelse return failDeviceBox("mlx_astype", ab.toArray());
     const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-    const out = castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+    const out = (castUnreadWeight(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a})) orelse
+        castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     assignResult(res, out);
     return 0;
+}
+
+/// The cast of a weight whose file has not been read yet, left for its first use. Null for any other array.
+fn castUnreadWeight(src: *ArrayBox, dt: ext.DType) ext.Error!?*ArrayBox {
+    if (src.mat_state.load(.acquire) == 0 or tls_session != null or compile_trace.shape_only != null or src.meta().dtype == dt) return null;
+    {
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        if (src.storage != .lazy_init) return null;
+        const op = src.storage.lazy_init.op;
+        if (op != .file_load and op != .file_cast) return null;
+    }
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
+    src.retain();
+    spec.* = .{ .op = .{ .file_cast = src } };
+    errdefer spec.deinit();
+    return try makeLazyInitBox(src.meta().shapeSlice(), dt, spec);
 }
 
 // ── Stock MLX Unary Ops (`qs_mlx_unary.metal`, all dtypes) ───────────────────

@@ -67,7 +67,7 @@ static inline void qs_attn_lane_merge_impl(
     if (mc == -INFINITY) continue;
     const float lc = pla[row];
     const float nm = max(m, mc);
-    const float e1 = (m == -INFINITY) ? 0.0f : fast::exp(m - nm);
+    const float e1 = qs_softmax_rescale_zero_fast_f32(m, nm);
     const float e2 = fast::exp(mc - nm);
     l = l * e1 + lc * e2;
     #pragma clang loop unroll(full)
@@ -83,7 +83,7 @@ static inline void qs_attn_lane_merge_impl(
     if (mc == -INFINITY) continue;
     const float lc = plb[row];
     const float nm = max(m, mc);
-    const float e1 = (m == -INFINITY) ? 0.0f : fast::exp(m - nm);
+    const float e1 = qs_softmax_rescale_zero_fast_f32(m, nm);
     const float e2 = fast::exp(mc - nm);
     l = l * e1 + lc * e2;
     #pragma clang loop unroll(full)
@@ -126,7 +126,7 @@ static inline void qs_attn_split_merge_impl(
     if (lc <= 0.0f) continue;
     const float mc = pm[slot * p.m_pad + int(row_idx)];
     const float nm = max(m, mc);
-    const float e1 = (m == -INFINITY) ? 0.0f : metal::exp(m - nm);
+    const float e1 = qs_softmax_rescale_zero_mode_f32(m, nm);
     const float e2 = metal::exp(mc - nm);
     l = l * e1 + lc * e2;
     const int64_t o_base = (slot * p.m_pad + int(row_idx)) * D + int(lane) * DP;

@@ -255,7 +255,12 @@ pub fn preflight(
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
-            .mismatch => return error.HashMismatch,
+            .mismatch => {
+                const diag = try formatHashMismatchDiagAlloc(a, e.name);
+                defer a.free(diag);
+                std.debug.print("{s}\n", .{diag});
+                return error.HashMismatch;
+            },
             .wrong_type => |issue| {
                 std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                 return error.PathEscape;
@@ -350,4 +355,36 @@ pub fn preflight(
         }
     }
     return replay;
+}
+
+/// Decides whether `qpk verify` permits a resolved lock section with 0 entries.
+/// - Local projects allow 0 entries only when the manifest declares deps (all filtered out for this target);
+///   0-dep local projects keep returning `EmptyLockfile`.
+/// - Global installs (`-g`) allow a resolved 0-entry section (e.g. right after `qpk remove -g <last>`).
+pub fn allowEmptyVerifiedSection(has_resolution: bool, manifest_dep_count: usize, is_global: bool) bool {
+    return has_resolution and (manifest_dep_count > 0 or is_global);
+}
+
+/// Formats the actionable diagnostic printed when `preflight` detects on-disk store drift.
+pub fn formatHashMismatchDiagAlloc(a: Allocator, pkg_name: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        a,
+        "qpk: installed package '{s}' in .quickpack does not match quickpack.lock (HashMismatch); run `qpk verify` to inspect or `qpk clean && qpk install --frozen` to restore",
+        .{pkg_name},
+    );
+}
+
+test "error-path: formatHashMismatchDiagAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn runDiag(a: Allocator) !void {
+            const msg = try formatHashMismatchDiagAlloc(a, "demo-pkg");
+            defer a.free(msg);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "demo-pkg") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "HashMismatch") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "qpk verify") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "qpk clean && qpk install --frozen") != null);
+        }
+    }.runDiag, .{});
+    try std.testing.expect(runs >= 2);
 }

@@ -685,6 +685,8 @@ const Step = struct {
         call: struct { run: *const fn (*const anyopaque, []const mlx_array, []mlx_array) c_int, args: *const anyopaque },
         /// Operations that MLX puts in one kernel.
         group: *const GroupStep,
+        /// The result is the input: a broadcast in a group, whose results get their shape at the end.
+        same,
     },
     /// For a call, one per array parameter.
     inputs: []const Slot,
@@ -701,12 +703,23 @@ const Step = struct {
     can_write: bool = false,
 };
 
+/// The shape of a group's result. However the group runs, its results have this shape, and nothing else decides it.
+const ResultShape = union(enum) {
+    /// As traced.
+    fixed: []const i32,
+    /// Of a shapeless function: what these inputs of the group have together (`Compiled::output_shapes`), whatever the
+    /// broadcasts in the group were asked for.
+    of_inputs: []const u16,
+};
+
 const GroupStep = struct {
     prebuilt: union(enum) { none, one: compile_fuse.MatchResult, two: struct { match: compile_fuse.TwoOutputMatch, g_first: bool } },
     /// MLX's kernel for the group, from its text. Null for what the GPU cannot take.
     kernel: ?*compile_kernel.Kernel,
-    /// The same operations, one kernel each.
+    /// The same operations, one kernel each, without their broadcasts.
     separate: []const Step,
+    /// One per result.
+    shapes: []const ResultShape,
 };
 
 const ArgSpec = struct { dtype: m.mlx_dtype, ndim: u8, shape: [ext.types.MAX_DIMS]i32 };
@@ -761,6 +774,11 @@ fn runStep(s: *const Step, slots: []mlx_array) c_int {
     const rc = switch (s.what) {
         .call => |c| runCall(c.run, c.args, s, slots),
         .group => |g| runGroup(g, s, slots),
+        .same => blk: {
+            h.boxOf(slots[s.inputs[0]]).?.retain();
+            slots[s.outputs[0]] = slots[s.inputs[0]];
+            break :blk 0;
+        },
     };
     for (s.free) |f| {
         if (h.boxOf(slots[f])) |b| b.release();
@@ -810,6 +828,26 @@ fn runGroup(g: *const GroupStep, s: *const Step, slots: []mlx_array) c_int {
     var in_boxes: [groups.MAX_ARRAYS]*ArrayBox = undefined;
     for (in, in_boxes[0..in.len]) |a, *b| b.* = h.boxOf(a).?;
     const boxes_in = in_boxes[0..in.len];
+    var shapes: [groups.MAX_ARRAYS]h.Shape = undefined;
+    for (g.shapes, shapes[0..g.shapes.len]) |want, *shape| shape.* = switch (want) {
+        .fixed => |dims| .of(dims),
+        .of_inputs => |which| blk: {
+            var some: [groups.MAX_ARRAYS]mlx_array = undefined;
+            for (which, some[0..which.len]) |i, *a| a.* = in[i];
+            break :blk h.commonShape(some[0..which.len]) orelse return m.failErr("[broadcast_shapes] Shapes cannot be broadcast.");
+        },
+    };
+    const ran = runOnePath(g, s, slots, in, boxes_in, shapes[0].slice());
+    if (ran != 0) return ran;
+    for (s.outputs, shapes[0..g.shapes.len]) |o, *shape| {
+        const rc = h.giveCompiledShape(&slots[o], shape.slice());
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+/// Sets the slots of the group's results. They can still have a smaller shape than the group gives them.
+fn runOnePath(g: *const GroupStep, s: *const Step, slots: []mlx_array, in: []const mlx_array, boxes_in: []const *ArrayBox, shape: []const i32) c_int {
     switch (g.prebuilt) {
         .none => {},
         .one => |match| if (h.runChain(boxes_in, match)) |box| {
@@ -826,7 +864,7 @@ fn runGroup(g: *const GroupStep, s: *const Step, slots: []mlx_array) c_int {
     }
     if (g.kernel) |k| {
         var outs: [groups.MAX_ARRAYS]*ArrayBox = undefined;
-        const ran = h.runGenerated(k, boxes_in, outs[0..s.outputs.len]) catch |err| return m.failOpErr("mlx_closure_apply", err, &.{});
+        const ran = h.runGenerated(k, boxes_in, shape, outs[0..s.outputs.len]) catch |err| return m.failOpErr("mlx_closure_apply", err, &.{});
         if (ran) {
             compile_fuse.recordGenerated();
             for (s.outputs, outs[0..s.outputs.len]) |slot, b| slots[slot] = h.handleOf(b);
@@ -921,26 +959,34 @@ const Builder = struct {
         var separate: std.ArrayListUnmanaged(Step) = .empty;
         for (g.tape) |id| {
             const arr = arrays[id];
-            if (self.kindOf(id) == .broadcast and self.readersBroadcast(g, id)) continue;
-            const in = try self.a.alloc(Slot, arr.inputs.len);
-            const direct = self.kindOf(id) == .elementwise and self.broadcastsItself(g, id);
-            for (arr.inputs, in) |i, *s| {
-                const from = if (direct) self.beforeBroadcast(g, i) else i;
-                s.* = of.get(from) orelse of.get(arrays[from].origin) orelse return error.UncapturedInput;
-            }
-            const slot = for (g.outputs, outs) |o, s| {
+            const is_broadcast = self.kindOf(id) == .broadcast;
+            // The other inputs of a broadcast only give their shape.
+            const from = if (is_broadcast) arr.inputs[0..1] else arr.inputs;
+            const in = try self.a.alloc(Slot, from.len);
+            for (from, in) |i, *s| s.* = of.get(i) orelse of.get(arrays[i].origin) orelse return error.UncapturedInput;
+            const result_slot: ?Slot = for (g.outputs, outs) |o, s| {
                 if (self.madeBy(o) == id) break s;
-            } else blk: {
+            } else null;
+            if (is_broadcast and result_slot == null) {
+                try of.put(self.a, id, in[0]);
+                continue;
+            }
+            const slot = result_slot orelse blk: {
                 defer self.n_slots += 1;
                 break :blk self.n_slots;
             };
             try of.put(self.a, id, slot);
             if (self.kindOf(id) == .elementwise) try of.put(self.a, arr.origin, slot);
-            try separate.append(self.a, try self.callStep(arr.op.?, in, try self.a.dupe(Slot, &.{slot})));
+            const out = try self.a.dupe(Slot, &.{slot});
+            try separate.append(self.a, if (is_broadcast) .{ .what = .same, .inputs = in, .outputs = out } else try self.callStep(arr.op.?, in, out));
         }
         try self.addFrees(separate.items, outs);
         const step = try self.a.create(GroupStep);
-        step.* = .{ .prebuilt = try self.prebuilt(g), .kernel = try self.generated(g), .separate = separate.items };
+        const shapes = try self.a.alloc(ResultShape, g.outputs.len);
+        const all = try self.a.alloc(u16, g.inputs.len);
+        for (all, 0..) |*x, i| x.* = @intCast(i);
+        for (g.outputs, shapes) |o, *x| x.* = if (self.t.shapeless) .{ .of_inputs = all } else .{ .fixed = arrays[o].shape };
+        step.* = .{ .prebuilt = try self.prebuilt(g), .kernel = try self.generated(g), .separate = separate.items, .shapes = shapes };
         return .{ .what = .{ .group = step }, .inputs = inputs, .outputs = outs };
     }
 
@@ -948,51 +994,6 @@ const Builder = struct {
     /// A copy of that broadcast in the same tape has the same `origin` and another number.
     fn madeBy(self: *const Builder, o: ArrayId) ArrayId {
         return self.p.arrays[o].origin;
-    }
-
-    fn beforeBroadcast(self: *const Builder, g: groups.Group, id: ArrayId) ArrayId {
-        var i = id;
-        while (std.mem.indexOfScalar(ArrayId, g.tape, i) != null and self.kindOf(i) == .broadcast) i = self.p.arrays[i].inputs[0];
-        return i;
-    }
-
-    /// Whether operation `id` of the group gets the same shape from what goes into its broadcasts, so that they need not run.
-    fn broadcastsItself(self: *const Builder, g: groups.Group, id: ArrayId) bool {
-        const arr = self.p.arrays[id];
-        var raw: [3]ArrayId = undefined;
-        var shape: [ext.types.MAX_DIMS]i32 = @splat(1);
-        for (arr.inputs, raw[0..arr.inputs.len]) |i, *r| {
-            r.* = self.beforeBroadcast(g, i);
-            const dims = self.p.arrays[r.*].shape;
-            for (dims, shape[arr.shape.len - dims.len .. arr.shape.len]) |d, *o| if (d != 1) {
-                o.* = d;
-            };
-        }
-        if (!std.mem.eql(i32, shape[0..arr.shape.len], arr.shape)) return false;
-        if (!self.t.shapeless) return true;
-        // The shape can be another in each call: every array that decides it must go into the operation.
-        for (arr.inputs) |first| {
-            var i = first;
-            while (std.mem.indexOfScalar(ArrayId, g.tape, i) != null and self.kindOf(i) == .broadcast) : (i = self.p.arrays[i].inputs[0]) {
-                for (self.p.arrays[i].inputs) |x| {
-                    if (std.mem.indexOfScalar(ArrayId, raw[0..arr.inputs.len], self.beforeBroadcast(g, x)) == null) return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    /// Whether nothing needs broadcast `b` itself: it is no result, and its readers in the group broadcast what goes into it.
-    fn readersBroadcast(self: *const Builder, g: groups.Group, b: ArrayId) bool {
-        for (g.outputs) |o| if (self.madeBy(o) == b) return false;
-        for (g.tape) |id| {
-            if (std.mem.indexOfScalar(ArrayId, self.p.arrays[id].inputs, b) == null) continue;
-            switch (self.kindOf(id)) {
-                .broadcast => if (!self.readersBroadcast(g, id)) return false,
-                else => if (!self.broadcastsItself(g, id)) return false,
-            }
-        }
-        return true;
     }
 
     fn kindOf(self: *const Builder, id: ArrayId) groups.Kind {
@@ -1024,7 +1025,7 @@ const Builder = struct {
             if (self.madeBy(o) == id) break @intCast(k);
         } else return error.UncapturedInput;
         const k = try self.a.create(compile_kernel.Kernel);
-        k.* = .{ .inputs = inputs, .ops = ops, .outputs = outputs, .shape = if (self.t.shapeless) null else arrays[g.outputs[0]].shape };
+        k.* = .{ .inputs = inputs, .ops = ops, .outputs = outputs };
         return k;
     }
 
@@ -1102,7 +1103,7 @@ const Builder = struct {
         return .{ .input = at };
     }
 
-    const Join = struct { members: []const bool, group: groups.Group, kernel: @FieldType(GroupStep, "prebuilt") };
+    const Join = struct { members: []const bool, group: groups.Group, kernel: @FieldType(GroupStep, "prebuilt"), shapes: []const ResultShape };
 
     /// What a step does, as a group. For an operation with its own kernel that is a group of one.
     fn asGroup(self: *Builder, s: groups.Step) !?groups.Group {
@@ -1178,7 +1179,29 @@ const Builder = struct {
         }
         const g: groups.Group = .{ .tape = tape.items, .inputs = inputs.items, .constants = constants.items, .outputs = outputs.items };
         const kernel = try self.prebuilt(g);
-        return if (kernel == .none) null else .{ .members = members, .group = g, .kernel = kernel };
+        if (kernel == .none) return null;
+        const shapes = try self.a.alloc(ResultShape, g.outputs.len);
+        for (g.outputs, shapes) |o, *x| x.* = if (self.t.shapeless) .{ .of_inputs = try self.reads(parts, g.inputs, o) } else .{ .fixed = self.p.arrays[o].shape };
+        return .{ .members = members, .group = g, .kernel = kernel, .shapes = shapes };
+    }
+
+    /// Which of `inputs` go into result `o` of several groups that run as one. Each of them gives its results the shape of all
+    /// that it reads.
+    fn reads(self: *Builder, parts: []const ?groups.Group, inputs: []const ArrayId, o: ArrayId) ![]const u16 {
+        var found: std.ArrayListUnmanaged(u16) = .empty;
+        var todo: std.ArrayListUnmanaged(ArrayId) = .empty;
+        try todo.append(self.a, o);
+        while (todo.pop()) |id| {
+            const maker = for (parts) |part| {
+                if (part) |g| if (std.mem.indexOfScalar(ArrayId, g.outputs, id) != null) break g;
+            } else {
+                const at: u16 = @intCast(std.mem.indexOfScalar(ArrayId, inputs, id).?);
+                if (std.mem.indexOfScalar(u16, found.items, at) == null) try found.append(self.a, at);
+                continue;
+            };
+            try todo.appendSlice(self.a, maker.inputs);
+        }
+        return found.items;
     }
 
     fn readsOf(self: *const Builder, s: groups.Step) []const ArrayId {
@@ -1205,7 +1228,7 @@ const Builder = struct {
         const outs = try self.slotsOf(j.group.outputs);
         try self.addFrees(separate.items, outs);
         const step = try self.a.create(GroupStep);
-        step.* = .{ .prebuilt = j.kernel, .kernel = null, .separate = separate.items };
+        step.* = .{ .prebuilt = j.kernel, .kernel = null, .separate = separate.items, .shapes = j.shapes };
         return .{ .what = .{ .group = step }, .inputs = try self.slotsOf(j.group.inputs), .outputs = outs };
     }
 

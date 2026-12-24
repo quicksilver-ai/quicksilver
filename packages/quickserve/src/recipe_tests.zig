@@ -2795,3 +2795,197 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         try std.testing.expectEqualStrings("qwen4-oq4e", res.package_name.?);
     }
 }
+
+test "resolveProjectBackend: require_built_engine=false allows recipe show before qpk build" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(base_dir);
+
+    var metal_gpu = try qd.testProfile(gpa, .{
+        .name = "apple-m5-max",
+        .vendor = qd.Vendor.apple,
+        .os = qd.Os.macos,
+        .arch = qd.Arch.arm64,
+        .gpu_family = "apple10",
+        .vram_gb = 128,
+        .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = @as([]const []const u8, &.{"metal"}),
+        .features = @as([]const []const u8, &.{ "metal4", "nax_int8", "nax_bf16" }),
+    }, .host);
+    defer metal_gpu.deinit(gpa);
+    var metal_gpus = [_]qd.ProbedGpu{
+        .{ .id = "apple-gpu-0", .profile = metal_gpu, .endpoints = &.{"metal"} },
+    };
+    const host: qd.HostProbe = .{
+        .host_profile = metal_gpu,
+        .gpus = &metal_gpus,
+    };
+
+    // Case 1: Root `kind: model` repo before `qpk build` (no zig-out/lib/libqwen4.dylib on disk).
+    try tmp.dir.createDirPath(io, "root_model/recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root_model/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: qwen4
+        \\  version: 0.1.0
+        \\  kind: model
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libqwen4.dylib
+        \\    symbol: qs_engine_v1
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root_model/recipes/metal/default.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  context: 8192
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root_model/recipes/metal/apple10@hint8.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  weight: qwen4-hint8
+        \\  context: 32768
+        \\
+        ,
+    });
+
+    const root_dir = try std.fmt.allocPrint(gpa, "{s}/root_model", .{base_dir});
+    defer gpa.free(root_dir);
+
+    // Serving (`require_built_engine = true`, default) still fails closed naming `qpk build`.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.NotInstalled, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = root_dir,
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk build") != null);
+    }
+
+    // `recipe show` (`require_built_engine = false`) succeeds and resolves package recipes.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = root_dir,
+            .synthetic_host = &host,
+            .diag = &diag,
+            .require_built_engine = false,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings(root_dir, res.engine_package_dir.?);
+        try std.testing.expect(res.engine_library_path == null);
+
+        var conflict: qd.devmatch.SealConflict = undefined;
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &.{}, res.engine_package_dir, root_dir, &conflict);
+        defer rset.deinit(gpa);
+        var resolved = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &res.resolution.profile,
+            .backend = res.resolution.backend,
+            .backend_rule = @tagName(res.resolution.rule),
+            .set = &rset,
+            .variant = "hint8",
+        }, null);
+        defer resolved.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4-hint8", resolved.weight.?);
+        try std.testing.expectEqual(@as(u32, 32768), resolved.context);
+    }
+
+    // Case 2: Consumer project with `.quickpack/models/qwen4` installed via `--no-build` (no dylib yet).
+    try tmp.dir.createDirPath(io, "consumer/.quickpack/models/qwen4/recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consumer/.quickpack/models/qwen4/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: qwen4
+        \\  version: 0.1.0
+        \\  kind: model
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libqwen4.dylib
+        \\    symbol: qs_engine_v1
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consumer/.quickpack/models/qwen4/recipes/metal/default.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  weight: qwen4-hint8
+        \\
+        ,
+    });
+
+    const consumer_dir = try std.fmt.allocPrint(gpa, "{s}/consumer", .{base_dir});
+    defer gpa.free(consumer_dir);
+
+    // Serving still fails closed on missing built dylib.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.NotInstalled, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = consumer_dir,
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+    }
+
+    // `recipe show` (`require_built_engine = false`) resolves `.quickpack/models/qwen4` for both auto-detect and explicit `--engine qwen4`.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = consumer_dir,
+            .synthetic_host = &host,
+            .require_built_engine = false,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
+        try std.testing.expect(res.engine_package_dir != null);
+        try std.testing.expect(res.engine_library_path == null);
+    }
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = consumer_dir,
+            .engine_arg = "qwen4",
+            .engine_explicit = true,
+            .synthetic_host = &host,
+            .require_built_engine = false,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
+        try std.testing.expect(res.engine_library_path == null);
+    }
+}

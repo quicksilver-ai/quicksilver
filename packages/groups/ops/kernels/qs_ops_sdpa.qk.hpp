@@ -503,7 +503,7 @@ kernel void qs_flash_sdpa_prefill_portable_bf16(
                 }
             }
             const float m_new = metal::max(m_max, row_max);
-            tile_alpha = (m_max == -INFINITY) ? 0.0f : metal::exp2(m_max - m_new);
+            tile_alpha = qs_softmax_rescale_zero_exp2_f32(m_max, m_new);
             float row_sum = 0.0f;
             for (uint r = 0; r < 16u; ++r) {
                 const float w = (r < k_cnt) ? metal::exp2(scores[r] - m_new) : 0.0f;

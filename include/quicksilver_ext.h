@@ -191,8 +191,9 @@ int qs_mlx_quantized_matmul_global_scale(
 // Returns 0 on success, -1 on error (null argument, immutable memory; sets `qs_ext_last_error()`).
 int qs_mlx_array_writable_data(void** out, void* array_ctx);
 // Allocate an uninitialized page-exact GPU array (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
-// 16 KiB page-rounded, freed on release; `#1514`). Explicit entry into the long-lived KV/cache
-// allocation path with full MemoryLedger admission, memory-limit backpressure/wait, and residency.
+// 16 KiB page-rounded, demand-bounded same-size reuse on release; `#1514`). Explicit entry into
+// the long-lived KV/cache allocation path with full MemoryLedger admission, memory-limit
+// backpressure/wait, and residency.
 // Must be called outside an active `NativeDirectSession` / capture session.
 // `out_array_ctx` is a pointer to an `mlx_array.ctx` slot (existing array released if non-NULL).
 // Returns 0 on success, -1 on error (sets `qs_ext_last_error()`).

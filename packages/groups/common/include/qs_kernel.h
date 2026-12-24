@@ -189,8 +189,9 @@ QS_FUNC QS_FORCEINLINE float  qs_sqrt_precise_f32(float x) { return metal::preci
 QS_FUNC QS_FORCEINLINE float  qs_rsqrt_precise(float x) { return 1.0f / metal::precise::sqrt(x); }
 // Hardware precise reciprocal sqrt: metal::precise::rsqrt(x) on Metal (may differ by <=1 ULP from 1/sqrt(x)); falls back to 1.0f / sqrt(x) elsewhere.
 QS_FUNC QS_FORCEINLINE float  qs_hw_precise_rsqrt_f32(float x) { return metal::precise::rsqrt(x); }
-// Metal transcendentals: `metal::{rsqrt,exp,tanh,cos,sin}` follow compile math mode (precise under Safe);
-// `metal::fast::exp` is explicitly fast. Non-Metal freestanding deletes transcendentals.
+// Metal transcendentals: unsuffixed `qs_<op>_f32` (`metal::{rsqrt,exp,log,exp2,tanh,cos,sin}`)
+// follow the unit's compile math mode; `qs_<op>_precise_f32` pins `metal::precise::<op>`;
+// `qs_fast_<op>_f32` pins `metal::fast::<op>`. Non-Metal freestanding deletes transcendentals.
 QS_FUNC QS_FORCEINLINE float  qs_rsqrt_f32(float x) { return metal::rsqrt(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp_f32(float x) { return metal::exp(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp_precise_f32(float x) { return metal::precise::exp(x); }
@@ -198,6 +199,7 @@ QS_FUNC QS_FORCEINLINE float  qs_log_f32(float x) { return metal::log(x); }
 QS_FUNC QS_FORCEINLINE float  qs_log_precise_f32(float x) { return metal::precise::log(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp2_f32(float x) { return metal::exp2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fast_exp_f32(float x) { return metal::fast::exp(x); }
+QS_FUNC QS_FORCEINLINE float  qs_fast_exp2_f32(float x) { return metal::fast::exp2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_tanh_f32(float x) { return metal::tanh(x); }
 QS_FUNC QS_FORCEINLINE float  qs_tanh_precise_f32(float x) { return metal::precise::tanh(x); }
 QS_FUNC QS_FORCEINLINE float  qs_clamp_f32(float x, float lo, float hi) { return metal::clamp(x, lo, hi); }
@@ -211,9 +213,10 @@ QS_FUNC QS_FORCEINLINE float  qs_exp2_precise_f32(float x) { return metal::preci
 QS_FUNC QS_FORCEINLINE float  qs_log2_precise_f32(float x) { return metal::precise::log2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_cos_precise_f32(float x) { return metal::precise::cos(x); }
 QS_FUNC QS_FORCEINLINE float  qs_sin_precise_f32(float x) { return metal::precise::sin(x); }
-QS_FUNC QS_FORCEINLINE float  qs_sigmoid_f32(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
-QS_FUNC QS_FORCEINLINE float  qs_silu_f32(float x) { return x / (1.0f + metal::precise::exp(-x)); }
-QS_FUNC QS_FORCEINLINE float  qs_softplus_f32(float x) { return (x > 20.0f) ? x : metal::precise::log(1.0f + metal::precise::exp(x)); }
+// Explicit-policy non-MLX f32 activations (distinct from `qs_{sigmoid,silu}_mlx_*`, #922 Ruling 2).
+QS_FUNC QS_FORCEINLINE float  qs_sigmoid_precise_f32(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+QS_FUNC QS_FORCEINLINE float  qs_silu_precise_f32(float x) { return x / (1.0f + metal::precise::exp(-x)); }
+QS_FUNC QS_FORCEINLINE float  qs_softplus_thresh20_precise_f32(float x) { return (x > 20.0f) ? x : metal::precise::log(1.0f + metal::precise::exp(x)); }
 QS_FUNC QS_FORCEINLINE float  qs_simd_sum_fast(float v) { return metal::simd_sum(v); }
 QS_FUNC QS_FORCEINLINE float  qs_simd_max_fast(float v) { return metal::simd_max(v); }
 QS_FUNC QS_FORCEINLINE qs_u32 qs_simd_min_u32_fast(qs_u32 v) { return metal::simd_min(v); }
@@ -614,6 +617,7 @@ QS_FUNC float qs_log_f32(float) = delete;
 QS_FUNC float qs_log_precise_f32(float) = delete;
 QS_FUNC float qs_exp2_f32(float) = delete;
 QS_FUNC float qs_fast_exp_f32(float) = delete;
+QS_FUNC float qs_fast_exp2_f32(float) = delete;
 QS_FUNC float qs_tanh_f32(float) = delete;
 QS_FUNC float qs_tanh_precise_f32(float) = delete;
 QS_FUNC float qs_cos_f32(float) = delete;
@@ -622,9 +626,9 @@ QS_FUNC float qs_exp2_precise_f32(float) = delete;
 QS_FUNC float qs_log2_precise_f32(float) = delete;
 QS_FUNC float qs_cos_precise_f32(float) = delete;
 QS_FUNC float qs_sin_precise_f32(float) = delete;
-QS_FUNC float qs_sigmoid_f32(float) = delete;
-QS_FUNC float qs_silu_f32(float) = delete;
-QS_FUNC float qs_softplus_f32(float) = delete;
+QS_FUNC float qs_sigmoid_precise_f32(float) = delete;
+QS_FUNC float qs_silu_precise_f32(float) = delete;
+QS_FUNC float qs_softplus_thresh20_precise_f32(float) = delete;
 #else
 QS_FUNC QS_FORCEINLINE float qs_exp_f32(float x) {
 #if defined(__CUDACC_RTC__)
@@ -655,6 +659,9 @@ QS_FUNC QS_FORCEINLINE float qs_exp2_f32(float x) {
 }
 QS_FUNC QS_FORCEINLINE float qs_fast_exp_f32(float x) {
     return qs_exp_f32(x);
+}
+QS_FUNC QS_FORCEINLINE float qs_fast_exp2_f32(float x) {
+    return qs_exp2_f32(x);
 }
 QS_FUNC QS_FORCEINLINE float qs_tanh_f32(float x) {
 #if defined(__CUDACC_RTC__)
@@ -692,9 +699,9 @@ QS_FUNC QS_FORCEINLINE float qs_log2_precise_f32(float x) {
 }
 QS_FUNC QS_FORCEINLINE float qs_cos_precise_f32(float x) { return qs_cos_f32(x); }
 QS_FUNC QS_FORCEINLINE float qs_sin_precise_f32(float x) { return qs_sin_f32(x); }
-QS_FUNC QS_FORCEINLINE float qs_sigmoid_f32(float x) { return 1.0f / (1.0f + qs_exp_precise_f32(-x)); }
-QS_FUNC QS_FORCEINLINE float qs_silu_f32(float x) { return x / (1.0f + qs_exp_precise_f32(-x)); }
-QS_FUNC QS_FORCEINLINE float qs_softplus_f32(float x) { return (x > 20.0f) ? x : qs_log_precise_f32(1.0f + qs_exp_precise_f32(x)); }
+QS_FUNC QS_FORCEINLINE float qs_sigmoid_precise_f32(float x) { return 1.0f / (1.0f + qs_exp_precise_f32(-x)); }
+QS_FUNC QS_FORCEINLINE float qs_silu_precise_f32(float x) { return x / (1.0f + qs_exp_precise_f32(-x)); }
+QS_FUNC QS_FORCEINLINE float qs_softplus_thresh20_precise_f32(float x) { return (x > 20.0f) ? x : qs_log_precise_f32(1.0f + qs_exp_precise_f32(x)); }
 #endif
 #undef QS_AMDGCN_REAL_DEVICE
 
@@ -1177,6 +1184,32 @@ QS_FUNC QS_FORCEINLINE float qs_sigmoid_turbonax(float x) {
 
 QS_FUNC QS_FORCEINLINE float qs_swiglu_turbonax(float g, float u) {
     return (g / (1.0f + qs_exp_f32(-g))) * u;
+}
+
+// Single-owner guarded online-softmax rescale & probability helpers (#922 PR 3b: A17/A19).
+// Each policy preserves exact `-INFINITY` guard semantics and exp variant (`fast`, `mode`, `exp2`).
+QS_FUNC QS_FORCEINLINE float qs_softmax_rescale_zero_fast_f32(float prev_m, float new_m) {
+    return (prev_m == qs_neg_inf_f32()) ? 0.0f : qs_fast_exp_f32(prev_m - new_m);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_softmax_rescale_zero_mode_f32(float prev_m, float new_m) {
+    return (prev_m == qs_neg_inf_f32()) ? 0.0f : qs_exp_f32(prev_m - new_m);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_softmax_rescale_zero_exp2_f32(float prev_m, float new_m) {
+    return (prev_m == qs_neg_inf_f32()) ? 0.0f : qs_exp2_f32(prev_m - new_m);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_softmax_rescale_one_mode_f32(float prev_m, float new_m) {
+    return (new_m == qs_neg_inf_f32() || new_m == prev_m) ? 1.0f : qs_exp_f32(prev_m - new_m);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_softmax_rescale_tile_fast_f32(float tile_max, float prev_m, float new_m) {
+    return (tile_max == qs_neg_inf_f32()) ? 1.0f : qs_fast_exp_f32(prev_m - new_m);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_softmax_prob_fast_f32(float score, float max_val) {
+    return (score == qs_neg_inf_f32()) ? 0.0f : qs_fast_exp_f32(score - max_val);
 }
 #endif // !QS_FREESTANDING_NO_TRANSCENDENTALS
 
@@ -1851,14 +1884,10 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_affine_unpack_bits(
     return q;
 }
 
-// Non-FMA Stock MLX affine scalar dequant: `scale * float(q) + bias`.
+// MLX affine scalar dequant: `scale * float(q) + bias` (follows the unit's FP_CONTRACT policy:
+// separate mul+add in precise units, contractable in `QS_FP_CONTRACT_ON` units).
 QS_FUNC QS_FORCEINLINE float qs_affine_dequant_f32(qs_u32 q, float scale, float bias) {
     return scale * (float)q + bias;
-}
-
-// FMA affine scalar dequant: `fma(q, scale, bias)` (single rounding; matches NAX BF16 affine loaders).
-QS_FUNC QS_FORCEINLINE float qs_affine_dequant_fma_f32(float q, float scale, float bias) {
-    return qs_fma(q, scale, bias);
 }
 
 #if defined(__METAL_VERSION__)

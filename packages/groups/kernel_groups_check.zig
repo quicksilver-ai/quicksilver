@@ -77,8 +77,8 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/groups/common/include/qs_kernel.h",
         .sincos_calls = 8,
-        .exp2_calls = 4,
-        .reason = "portable backend wrapper definitions (qs_sin/cos/exp2_f32)",
+        .exp2_calls = 7,
+        .reason = "portable backend wrapper definitions (qs_sin/cos/exp2_f32) and the shared softmax rescale (#922)",
     },
     .{
         .rel_path = "packages/groups/ops/kernels/qs_ops_norm_reduce.qk.hpp",
@@ -100,18 +100,6 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     },
     .{
         .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
-        .sincos_calls = 0,
-        .exp2_calls = 2,
-        .reason = "attention softmax exp2 only",
-    },
-    .{
-        .rel_path = "packages/groups/attn/kernels/bf16/attn_dense_nax_bf16.metal",
-        .sincos_calls = 0,
-        .exp2_calls = 1,
-        .reason = "attention softmax exp2 only",
-    },
-    .{
-        .rel_path = "packages/groups/attn/kernels/shared/attn_tiles.h",
         .sincos_calls = 0,
         .exp2_calls = 1,
         .reason = "attention softmax exp2 only",

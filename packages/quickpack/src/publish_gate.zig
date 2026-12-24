@@ -41,6 +41,10 @@ pub const GateOptions = struct {
     section_key: ?[]const u8 = null,
     policy: ?*const license.LicensePolicy,
     mode: Mode,
+    /// When true in `.report` mode (e.g. `qpk licenses -g`), skips auditing the synthetic
+    /// global container root itself (which has no project `LICENSE`) while still auditing
+    /// every locked dependency strictly. Ignored in `.publish` mode.
+    skip_project_root: bool = false,
 };
 
 pub const DepResult = struct {
@@ -59,6 +63,7 @@ pub const DepResult = struct {
 pub const GateReport = struct {
     allocator: Allocator,
     project_name: []u8,
+    skipped_project_root: bool = false,
     project_report: license.LicenseReport,
     deps: std.ArrayListUnmanaged(DepResult) = .empty,
     store_mismatch: bool = false,
@@ -93,31 +98,37 @@ pub const GateReport = struct {
         std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{self.deps.items.len});
 
         // Root project summary
-        const proj_spdx = self.project_report.primary_license orelse "MISSING";
-        const proj_status = if (self.project_report.blocked) "BLOCKED" else "OK";
-        std.debug.print("  [project] {s}: spdx={s}, category={s}, license_file={s}, notice={s}, scanned={d}, exempt={d}, refused={d} -> {s}\n", .{
-            self.project_name,
-            proj_spdx,
-            self.project_report.primary_category.asString(),
-            if (self.project_report.has_license_file) "yes" else "no",
-            if (self.project_report.has_notice_file) "yes" else "no",
-            self.project_report.scanned,
-            self.project_report.exempt.items.len,
-            self.project_report.refused.items.len,
-            proj_status,
-        });
-        for (self.project_report.applied_waivers.items) |w| {
-            std.debug.print("    waived ({s}:{s} sha256={s}): {s}\n", .{ w.package, w.path, w.sha256[0..@min(w.sha256.len, 12)], w.reason });
-        }
-        for (self.project_report.exempt.items) |ex| {
-            std.debug.print("    exempt ({s}): {s} ({s})\n", .{ ex.path, ex.rule_id, ex.reason });
-        }
-        if (self.project_report.blocked) {
-            std.debug.print("    reason ({s}): detected '{s}' — {s}\n", .{
-                self.project_report.block_path orelse self.project_name,
-                self.project_report.block_spdx orelse "UNKNOWN",
-                self.project_report.block_reason orelse "disallowed by licenses policy",
+        if (self.skipped_project_root) {
+            std.debug.print("  [global] {s}: container (auditing locked packages only)\n", .{self.project_name});
+        } else {
+            const proj_spdx = self.project_report.primary_license orelse "MISSING";
+            const proj_origin: []const u8 = if (self.project_report.primary_from_readme) " (from README.md)" else "";
+            const proj_status = if (self.project_report.blocked) "BLOCKED" else "OK";
+            std.debug.print("  [project] {s}: spdx={s}{s}, category={s}, license_file={s}, notice={s}, scanned={d}, exempt={d}, refused={d} -> {s}\n", .{
+                self.project_name,
+                proj_spdx,
+                proj_origin,
+                self.project_report.primary_category.asString(),
+                if (self.project_report.has_license_file) "yes" else "no",
+                if (self.project_report.has_notice_file) "yes" else "no",
+                self.project_report.scanned,
+                self.project_report.exempt.items.len,
+                self.project_report.refused.items.len,
+                proj_status,
             });
+            for (self.project_report.applied_waivers.items) |w| {
+                std.debug.print("    waived ({s}:{s} sha256={s}): {s}\n", .{ w.package, w.path, w.sha256[0..@min(w.sha256.len, 12)], w.reason });
+            }
+            for (self.project_report.exempt.items) |ex| {
+                std.debug.print("    exempt ({s}): {s} ({s})\n", .{ ex.path, ex.rule_id, ex.reason });
+            }
+            if (self.project_report.blocked) {
+                std.debug.print("    reason ({s}): detected '{s}' — {s}\n", .{
+                    self.project_report.block_path orelse self.project_name,
+                    self.project_report.block_spdx orelse "UNKNOWN",
+                    self.project_report.block_reason orelse "disallowed by licenses policy",
+                });
+            }
         }
 
         // Locked dependencies
@@ -132,12 +143,14 @@ pub const GateReport = struct {
             }
             const rep = &d.report.?;
             const spdx = rep.primary_license orelse "MISSING";
+            const origin: []const u8 = if (rep.primary_from_readme) " (from README.md)" else "";
             const status = if (rep.blocked) "BLOCKED" else "OK";
-            std.debug.print("  [{s}] {s} ({s}): spdx={s}, category={s}, license_file={s}, notice={s} -> {s}\n", .{
+            std.debug.print("  [{s}] {s} ({s}): spdx={s}{s}, category={s}, license_file={s}, notice={s} -> {s}\n", .{
                 d.kind.sectionPrefix(),
                 d.name,
                 if (d.transitive) "transitive" else "direct",
                 spdx,
+                origin,
                 rep.primary_category.asString(),
                 if (rep.has_license_file) "yes" else "no",
                 if (rep.has_notice_file) "yes" else "no",
@@ -357,19 +370,25 @@ pub fn publishLicenseGate(
     io: std.Io,
     opts: GateOptions,
 ) !GateReport {
-    // Step 1: Check published / project tree with root policy waivers.
+    // Step 1: Check published / project tree with root policy waivers (skipped ONLY for
+    // the synthetic global container in `.report` mode; NEVER skipped in `.publish` mode).
+    const skip_root = opts.skip_project_root and opts.mode == .report;
     const proj_name_dup = try allocator.dupe(u8, opts.project_name);
     var gate: GateReport = .{
         .allocator = allocator,
         .project_name = proj_name_dup,
-        .project_report = license.checkPackageTree(allocator, opts.project_dir, opts.policy, .{
-            .package_name = opts.project_name,
-            .is_dependency = false,
-            .exempt_root_store_dirs = (opts.mode == .report),
-        }) catch |err| {
-            allocator.free(proj_name_dup);
-            return err;
-        },
+        .skipped_project_root = skip_root,
+        .project_report = if (skip_root)
+            license.LicenseReport.init(allocator)
+        else
+            license.checkPackageTree(allocator, opts.project_dir, opts.policy, .{
+                .package_name = opts.project_name,
+                .is_dependency = false,
+                .exempt_root_store_dirs = (opts.mode == .report),
+            }) catch |err| {
+                allocator.free(proj_name_dup);
+                return err;
+            },
     };
     errdefer gate.deinit();
 

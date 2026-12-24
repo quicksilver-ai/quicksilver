@@ -1277,11 +1277,13 @@ pub fn detectAndSynthesize(
     }
 
     // Read declared root license label so synthesized manifests carry `package.license`
-    // without running the publish-time license gate.
+    // without running the publish-time license gate. Do NOT promote a weaker README.md
+    // frontmatter license into `.quickpack-adapted.yaml`, so `qpk licenses` and `qpk notices`
+    // continue reporting it as `(from README.md)`.
     var decl_lic = try license.declaredLicenseAt(allocator, clean_dir);
     defer decl_lic.deinit();
-    if (decl_lic.primary) |pl| {
-        synth.license = try allocator.dupe(u8, pl);
+    if (decl_lic.primary != null and !decl_lic.primary_from_readme) {
+        synth.license = try allocator.dupe(u8, decl_lic.primary.?);
     }
 
     const yaml_out = try synth.serialize(allocator);
