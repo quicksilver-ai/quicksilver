@@ -18,79 +18,28 @@ using namespace mpp::tensor_ops;
 typedef bfloat bfloat16_t;
 
 // ============================================================================
-// Parameter Structs (exact ABI match with `src/mlx_mxfp.zig`)
-// ============================================================================
-
-struct QsMxfpQmvParams {
-    uint B;
-    uint M;
-    uint N;
-    uint K;
-    uint io_dtype;         // 0 = f32, 1 = bf16, 2 = f16
-    uint group_size;       // 32 (mxfp8/mxfp4), 16 (nvfp4), or affine gs
-    uint has_global_scale; // 0 or 1 (nvfp4)
-    uint _pad0;
-    uint x_batch_stride;   // 0 = contiguous (M * K)
-    uint x_row_stride;     // 0 = contiguous (K)
-    uint _pad1;
-    uint _pad2;
-};
-
-struct QsMxfpQmmNaxParams {
-    uint B;
-    uint M;
-    uint N;
-    uint K;
-    uint swizzle_log;
-    uint has_global_scale; // 0 or 1 (nvfp4)
-    uint x_batch_stride;   // 0 = contiguous (M * K)
-    uint x_row_stride;     // 0 = contiguous (K)
-};
-
-struct QsMxfpGatherQmmParams {
-    uint M_batch;          // number of output batch entries
-    uint R;                // rows per batch entry (x.shape[-2], typically 1)
-    uint N;
-    uint K;
-    uint E;                // expert count (w.shape[0])
-    uint lhs_batches;      // number of batch entries in x
-    uint has_lhs_idx;      // 0 = direct/mod, 1 = lhs_idx buffer, 2 = broadcast div
-    uint has_rhs_idx;      // 0 = mod E, 1 = rhs_idx buffer
-    uint lhs_is_u32;       // 0 = int32, 1 = uint32
-    uint rhs_is_u32;       // 0 = int32, 1 = uint32
-    uint io_dtype;         // 0 = f32, 1 = bf16, 2 = f16
-    uint has_global_scale; // 0 or 1 (nvfp4)
-};
-
-struct QsGemmNtWidenParams {
-    uint M;
-    uint N;
-    uint K;
-    uint kblk;        // 0 = single running sum, >0 = blocked K-reduction block size
-    uint a_dtype;     // 0 = f32, 1 = bf16, 2 = f16
-    uint b_dtype;     // 0 = f32, 1 = bf16, 2 = f16
-    uint swizzle_log;
-    uint _pad0;
-};
-
+// Parameter structs (`QsMxfpQmvParams`, `QsMxfpQmmNaxParams`,
+// `QsMxfpGatherQmmParams`, `QsGemmNtWidenParams`) and `QS_MXFP_DTYPE_*`
+// constants are generated from `packages/groups/nax/qs_mxfp_abi.zig` (#519 D1)
+// and spliced into `MXFP_MSL` right after `qs_kernel.h`.
 // ============================================================================
 // Single-owner OCP FP8 E4M3FN, FP4 E2M1, and UE8M0 helpers live in `qs_kernel.h`.
 // ============================================================================
 
-// Generic typed float load/store helpers (`dtype`: 0 = f32, 1 = bf16, 2 = f16).
+// Generic typed float load/store helpers (`dtype`: `QS_MXFP_DTYPE_*`).
 inline float qs_load_f(const device uchar* raw, size_t idx, uint dt) {
-    if (dt == 1u) {
+    if (dt == QS_MXFP_DTYPE_BF16) {
         return float((reinterpret_cast<const device bfloat16_t*>(raw))[idx]);
-    } else if (dt == 2u) {
+    } else if (dt == QS_MXFP_DTYPE_F16) {
         return float((reinterpret_cast<const device half*>(raw))[idx]);
     }
     return (reinterpret_cast<const device float*>(raw))[idx];
 }
 
 inline void qs_store_f(device uchar* raw, size_t idx, float v, uint dt) {
-    if (dt == 1u) {
+    if (dt == QS_MXFP_DTYPE_BF16) {
         (reinterpret_cast<device bfloat16_t*>(raw))[idx] = bfloat16_t(v);
-    } else if (dt == 2u) {
+    } else if (dt == QS_MXFP_DTYPE_F16) {
         (reinterpret_cast<device half*>(raw))[idx] = half(v);
     } else {
         (reinterpret_cast<device float*>(raw))[idx] = v;
@@ -149,7 +98,7 @@ kernel void qs_mxfp8_qmv(
     const bool al16 = ((reinterpret_cast<ulong>(w_row) & 15ul) == 0ul);
 
     float acc = 0.0f;
-    if (p.io_dtype == 1u) {
+    if (p.io_dtype == QS_MXFP_DTYPE_BF16) {
         const device bfloat16_t* x_bf = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_row_off;
         const bool x_al8 = ((reinterpret_cast<ulong>(x_bf) & 7ul) == 0ul);
         if (al8 && x_al8) {
@@ -266,7 +215,7 @@ inline void qs_mx8_qmv_multi_impl(
     #pragma clang loop unroll(full)
     for (uint rm = 0u; rm < RM; ++rm) acc[rm] = 0.0f;
 
-    if (p.io_dtype == 1u) {
+    if (p.io_dtype == QS_MXFP_DTYPE_BF16) {
         const device bfloat16_t* x_bf0 = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_b_off;
         const bool x_al8 = ((reinterpret_cast<ulong>(x_bf0) & 7ul) == 0ul) && ((x_rs & 3ul) == 0ul);
         if (al8 && x_al8) {
@@ -425,7 +374,7 @@ kernel void qs_mxfp4_qmv(
     const bool al4 = ((reinterpret_cast<ulong>(w_row) & 3ul) == 0ul);
 
     float acc = 0.0f;
-    if (p.io_dtype == 1u) {
+    if (p.io_dtype == QS_MXFP_DTYPE_BF16) {
         const device bfloat16_t* x_bf = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_row_off;
         for (uint g = kl; g < ng; g += 8u) {
             const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
@@ -513,7 +462,7 @@ inline void qs_mx4_qmv_multi_impl(
     #pragma clang loop unroll(full)
     for (uint rm = 0u; rm < RM; ++rm) acc[rm] = 0.0f;
 
-    if (p.io_dtype == 1u) {
+    if (p.io_dtype == QS_MXFP_DTYPE_BF16) {
         const device bfloat16_t* x_bf0 = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_b_off;
         for (uint g = kl; g < ng; g += 8u) {
             const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
@@ -773,7 +722,7 @@ kernel void qs_gather_qmm_mxfp4(
     const bool al4 = ((reinterpret_cast<ulong>(w_row) & 3ul) == 0ul);
 
     float acc = 0.0f;
-    if (p.io_dtype == 1u) {
+    if (p.io_dtype == QS_MXFP_DTYPE_BF16) {
         const device bfloat16_t* x_bf = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_row_off;
         for (uint g = kl; g < ng; g += 8u) {
             const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
@@ -871,7 +820,7 @@ kernel void qs_gather_qmm_mxfp8(
     const bool al4 = ((reinterpret_cast<ulong>(w_row) & 3ul) == 0ul);
 
     float acc = 0.0f;
-    if (p.io_dtype == 1u) {
+    if (p.io_dtype == QS_MXFP_DTYPE_BF16) {
         const device bfloat16_t* x_bf = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_row_off;
         for (uint g = kl; g < ng; g += 8u) {
             const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));

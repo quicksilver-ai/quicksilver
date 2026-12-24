@@ -83,3 +83,30 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
     try std.testing.expectEqual(@as(usize, 82), seen.count());
     try std.testing.expect(!try hasKernelDef(kg_nax.SDPA_MSL, "row_reduce", &buf));
 }
+
+test "quickgroup-nax: qs_mxfp launch ABI is single-owner Zig-generated into MXFP_MSL (#519 D1)" {
+    // Host re-exports are identical types to the single-owner leaf (no second copy).
+    try std.testing.expect(qs.mlx_mxfp.QsMxfpDtype == kg_nax.mxfp_abi.QsMxfpDtype);
+    try std.testing.expect(qs.mlx_mxfp.QsMxfpQmvParams == kg_nax.mxfp_abi.QsMxfpQmvParams);
+    try std.testing.expect(qs.mlx_mxfp.QsMxfpQmmNaxParams == kg_nax.mxfp_abi.QsMxfpQmmNaxParams);
+    try std.testing.expect(qs.mlx_mxfp.QsMxfpGatherQmmParams == kg_nax.mxfp_abi.QsMxfpGatherQmmParams);
+    try std.testing.expect(qs.mlx_mxfp.QsGemmNtWidenParams == kg_nax.mxfp_abi.QsGemmNtWidenParams);
+    try std.testing.expectEqual(@as(usize, 4), kg_nax.mxfp_abi.PARAMS_TYPES.len);
+
+    // Raw `.metal` source contains zero hand-copied parameter struct definitions.
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_SOURCE, "struct QsMxfpQmvParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_SOURCE, "struct QsMxfpQmmNaxParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_SOURCE, "struct QsMxfpGatherQmmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_SOURCE, "struct QsGemmNtWidenParams") == null);
+
+    // Assembled `MXFP_MSL` carries the generated header with structs, static_asserts, and dtype constants.
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, kg_nax.mxfp_abi.MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "static_assert(sizeof(QsMxfpQmvParams) == 48, \"\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "static_assert(sizeof(QsMxfpQmmNaxParams) == 32, \"\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "static_assert(sizeof(QsMxfpGatherQmmParams) == 48, \"\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "static_assert(sizeof(QsGemmNtWidenParams) == 32, \"\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "__attribute__((unused)) constant constexpr uint QS_MXFP_DTYPE_F32 = 0u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "__attribute__((unused)) constant constexpr uint QS_MXFP_DTYPE_BF16 = 1u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "__attribute__((unused)) constant constexpr uint QS_MXFP_DTYPE_F16 = 2u;") != null);
+    try std.testing.expectEqualStrings(kg_nax.MXFP_MSL, qs.metal_units.get(.qs_mxfp).source);
+}
