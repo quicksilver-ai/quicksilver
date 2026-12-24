@@ -74,7 +74,15 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View,
         .bfloat16 => formatFloat(&buf, ext.bf16ToF32(std.mem.readInt(u16, p[0..2], .little))),
         .float32 => formatFloat(&buf, @bitCast(std.mem.readInt(u32, p[0..4], .little))),
         .float64 => formatDouble(&buf, @bitCast(std.mem.readInt(u64, p[0..8], .little))),
-        .complex64 => "0+0j",
+        .complex64 => {
+            // print(complex64_t), utils.cpp:105: a sign always, and a NaN imaginary part takes '+'.
+            try out.appendSlice(gpa, formatFloat(&buf, @bitCast(std.mem.readInt(u32, p[0..4], .little))));
+            const imag: f32 = @bitCast(std.mem.readInt(u32, p[4..8], .little));
+            const minus = imag < 0;
+            try out.append(gpa, if (minus) '-' else '+');
+            try out.appendSlice(gpa, formatFloat(&buf, if (minus) -imag else imag));
+            return out.append(gpa, 'j');
+        },
     };
     try out.appendSlice(gpa, text);
 }

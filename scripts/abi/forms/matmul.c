@@ -205,6 +205,19 @@ static void f_gather_mm_ext(const row *r) {
     if(p!=9) release(li);
     release(ri);
 }
+// 1-D operands: dims = {E, K, N}. param 0 = a (K), 1 = b (K), 2 = both (K); a or b that is not 1-D has E matrices.
+// FORM: gather_mm_1d seeds=2 rank=3..3 param=0..2
+static void f_gather_mm_1d(const row *r) {
+    int E=r->dims[0], K=r->dims[1], N=r->dims[2], p=r->param;
+    note_input(r,r->dt);
+    mlx_array a=p==1 ? make_mixed_float(r->dt,(int[]){E,N,K},3,r->seeds[0]) : make_mixed_float(r->dt,&K,1,r->seeds[0]);
+    mlx_array b=p==0 ? make_mixed_float(r->dt,(int[]){E,K,N},3,r->seeds[1]) : make_mixed_float(r->dt,&K,1,r->seeds[1]);
+    int32_t ids[5]={0,1,1,2,2};
+    if(p==2) memset(ids,0,sizeof ids);
+    mlx_array idx=mlx_array_new_data(ids,(int[]){5},1,MLX_INT32);
+    RUN(mlx_gather_mm(&y,a,b,p==0 ? none : idx,p==0 ? idx : none,true,s));
+    release(a); release(b); release(idx);
+}
 
 // a: (1,K) seeds[0]; w: (32,K) seeds[1], used transposed.
 // FORM: gemv seeds=2 rank=2..2 param=-

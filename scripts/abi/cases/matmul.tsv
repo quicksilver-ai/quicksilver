@@ -12,6 +12,12 @@ gather_mm.steel_nn.f32.4x19x68x37	mlx_gather_mm	gather_mm_ext	6	float32	4x19x68x
 gather_mm.steel_nt.bf16.4x33x64x65	mlx_transpose_axes+mlx_gather_mm	gather_mm_ext	7	bfloat16	4x33x64x65	43,47
 gather_mm.steel_tn_2d.f16.4x17x68x35	mlx_transpose_axes+mlx_gather_mm	gather_mm_ext	8	float16	4x17x68x35	47,53
 gather_mm.steel_tt_nolhs.f32.4x19x64x33	mlx_transpose_axes+mlx_gather_mm	gather_mm_ext	9	float32	4x19x64x33	53,59
+gather_mm.1d_a.f32	mlx_gather_mm	gather_mm_1d	0	float32	3x64x48	11,19
+gather_mm.1d_a.bf16	mlx_gather_mm	gather_mm_1d	0	bfloat16	3x64x48	11,19
+gather_mm.1d_b.f32	mlx_gather_mm	gather_mm_1d	1	float32	3x64x48	13,21
+gather_mm.1d_b.bf16	mlx_gather_mm	gather_mm_1d	1	bfloat16	3x64x48	13,21
+gather_mm.1d_ab.f32	mlx_gather_mm	gather_mm_1d	2	float32	3x64x48	15,23
+gather_mm.1d_ab.bf16	mlx_gather_mm	gather_mm_1d	2	bfloat16	3x64x48	15,23
 mlx_segmented_mm	mlx_transpose+mlx_segmented_mm	segmented_mm	-	float32	1x64	7,11
 segmented_mm.nn.f32.64x128x64	mlx_segmented_mm	segmented_mm_ext	0	float32	64x128x64	11,13
 segmented_mm.nt.f32.19x70x37	mlx_transpose+mlx_segmented_mm	segmented_mm_ext	1	float32	19x70x37	13,17
