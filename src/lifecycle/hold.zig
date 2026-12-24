@@ -437,6 +437,13 @@ pub const HoldContext = struct {
     refs: std.atomic.Value(u32) = .init(1),
     is_static: bool = false,
     inflight_handlers: u32 = 0,
+    /// Lock-free mirror of `inflight_handlers` updated exclusively under `mu` in
+    /// `beginHandler` / `endHandler`. Polled by `waitForCapacity`'s bounded spin on macOS
+    /// without contending on `mu` (#1452).
+    inflight_handlers_hint: std.atomic.Value(u32) = .init(0),
+    /// Per-context bounded spin duration (ns) before `waitForCapacity` falls back to
+    /// `pthread_cond_wait` on macOS (`0` = pure condvar wait, default for non-mlx_compat callers).
+    capacity_spin_ns: std.atomic.Value(u64) = .init(0),
     drop_epoch: u64 = 0,
     /// One-way monotonic flag: written ONLY under `mu` in `markFaulted()` (`.release`), read
     /// lock-free via `isFaulted()` (`.acquire`) so MemPool's hot acquire path never locks `hc.mu`.
@@ -962,6 +969,16 @@ pub const HoldContext = struct {
 
     pub const MAX_INFLIGHT_CBS: u32 = 10;
 
+    /// Configure the per-context bounded spin window (ns) used by `waitForCapacity` on macOS.
+    /// `0` disables spinning completely (default).
+    pub fn setCapacitySpinNs(self: *HoldContext, ns: u64) void {
+        self.capacity_spin_ns.store(ns, .release);
+    }
+
+    pub fn capacitySpinNs(self: *const HoldContext) u64 {
+        return self.capacity_spin_ns.load(.acquire);
+    }
+
     pub fn inflightHandlers(self: *HoldContext) u32 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -971,9 +988,27 @@ pub const HoldContext = struct {
     /// Block while more than `MAX_INFLIGHT_CBS` command-buffer completion handlers are in flight.
     /// Called from `CommandBuffer.commitAsync` after a successful backend commit so fast CPU
     /// encoders cannot pile up unbounded intermediate buffers ahead of a slower GPU.
+    /// On macOS, when `capacity_spin_ns > 0`, polls `inflight_handlers_hint` without holding `mu`
+    /// for at most `capacity_spin_ns` before falling back to `pthread_cond_wait`, keeping the
+    /// submitting CPU active across short decode CBs so CLPC does not downclock the GPU (#1452).
     /// In test builds (`builtin.is_test`), uses a 30 s timed wait so a missing completion
     /// handler panics loudly instead of hanging indefinitely.
     pub fn waitForCapacity(self: *HoldContext) void {
+        if (comptime builtin.os.tag == .macos) {
+            const spin_ns = self.capacity_spin_ns.load(.acquire);
+            if (spin_ns > 0 and self.inflight_handlers_hint.load(.acquire) > MAX_INFLIGHT_CBS) {
+                var ts0: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+                const t0: u64 = @as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec));
+                while (self.inflight_handlers_hint.load(.acquire) > MAX_INFLIGHT_CBS) {
+                    var ts1: std.c.timespec = undefined;
+                    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts1);
+                    const t1: u64 = @as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec));
+                    if (t1 -% t0 >= spin_ns) break;
+                    std.atomic.spinLoopHint();
+                }
+            }
+        }
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (comptime builtin.is_test) {
@@ -1021,6 +1056,7 @@ pub const HoldContext = struct {
         self.retain();
         self.inflight_handlers += 1;
         const depth = self.inflight_handlers;
+        self.inflight_handlers_hint.store(depth, .release);
         _ = std.c.pthread_mutex_unlock(&self.mu);
         return depth;
     }
@@ -1049,6 +1085,7 @@ pub const HoldContext = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         std.debug.assert(self.inflight_handlers > 0);
         self.inflight_handlers -= 1;
+        self.inflight_handlers_hint.store(self.inflight_handlers, .release);
         self.drop_epoch += 1;
         _ = std.c.pthread_cond_broadcast(&self.cv);
         if (comptime builtin.is_test) {

@@ -2745,6 +2745,10 @@ const Runtime = struct {
         self.ctx = ctx_val;
         if (self.ctx.id == 0) self.ctx.id = root.Context.nextId();
         errdefer self.ctx.deinit();
+        if (comptime builtin.os.tag == .macos) {
+            const spin_us = try root.config.capacitySpinUs();
+            self.ctx.holdContext().setCapacitySpinNs(spin_us * 1000);
+        }
         self.pool = try self.ctx.createPool(std.heap.c_allocator);
         errdefer self.pool.deinit();
         _ = self.pool.warmBufferPool(self.ctx.dev.env.warm_pool_bytes);
@@ -8322,10 +8326,6 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
         const in_use = g_active_bytes.load(.monotonic) +| hc.inflightDeadBytes();
         rt.pool.trimForMemoryLimit(in_use +| clearCacheFloor(hc.budgetBytes()));
     }
-    // Commit any pending `MTLResidencySet` removals (`[r removeAllocation:]` from evicted
-    // pooled or `UNPOOLED_CLASS` buffers) so macOS reclaims freed Metal buffer pages immediately
-    // on model unload rather than waiting for the next command buffer commit.
-    rt.ctx.holdContext().commitResident();
     return 0;
 }
 

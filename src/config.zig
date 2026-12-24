@@ -197,6 +197,12 @@ pub fn mlxCompileWait() types.Error!bool {
     return memo.inner.cfg.get(.mlx_compile_wait);
 }
 
+/// Pre-object getter for `QUICKSILVER_CAPACITY_SPIN_US`, loading the memo on first use.
+pub fn capacitySpinUs() types.Error!u64 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.capacity_spin_us);
+}
+
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,
 /// or `""` when the process environment is valid.
 pub fn lastEnvError() []const u8 {
