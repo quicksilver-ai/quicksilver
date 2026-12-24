@@ -1,0 +1,6 @@
+id = kg_elem_nn_sdpa
+backends = metal
+modes = mlx_safe, mlx_stock
+metal_std = metal3_2
+source = kg_elem.NN_SDPA_MSL
+bf16_allow = *	stock_converts	layer_normbfloat16
