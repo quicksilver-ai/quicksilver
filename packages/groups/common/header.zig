@@ -20,6 +20,25 @@ pub const HeaderInput = struct {
     source: []const u8,
 };
 
+pub const InlineHeader = struct {
+    marker: []const u8,
+    path: []const u8,
+    source: []const u8,
+};
+
+pub const StaticUnit = struct {
+    source: []const u8,
+    headers: []const HeaderInput,
+};
+
+pub const DEFAULT_SHARED_HEADERS = [_]InlineHeader{
+    .{
+        .marker = ROPE_MATH_INCLUDE_MARKER,
+        .path = QS_ROPE_MATH_HEADER_PATH,
+        .source = QS_ROPE_MATH_HEADER,
+    },
+};
+
 pub const MslSplit = struct {
     prefix: []const u8,
     suffix: []const u8,
@@ -44,45 +63,68 @@ pub fn splitPortableMsl(kernel_src: []const u8) MslSplit {
     return splitOnMarker(kernel_src, INCLUDE_MARKER);
 }
 
-/// Compile-time inline `qs_rope_math.h` into a `.qk.hpp` source containing `#include "qs_rope_math.h"`.
-pub fn inlineRopeMathStatic(comptime kernel_src: []const u8) []const u8 {
-    comptime {
+/// Compile-time splice one `#include "..."` marker into `unit.source` and append its
+/// `HeaderInput` to `unit.headers` in the same step. If `header.marker` does not appear
+/// in `unit.source`, returns `unit` unchanged.
+pub fn inlineHeaderStatic(comptime unit: StaticUnit, comptime header: InlineHeader) StaticUnit {
+    return comptime blk: {
         @setEvalBranchQuota(1_000_000);
-        if (std.mem.indexOf(u8, kernel_src, ROPE_MATH_INCLUDE_MARKER) == null) return kernel_src;
-        const parts = splitOnMarker(kernel_src, ROPE_MATH_INCLUDE_MARKER);
-        return parts.prefix ++ QS_ROPE_MATH_HEADER ++ "\n" ++ parts.suffix;
-    }
+        if (std.mem.indexOf(u8, unit.source, header.marker) == null) break :blk unit;
+        const parts = splitOnMarker(unit.source, header.marker);
+        var next_headers: [unit.headers.len + 1]HeaderInput = undefined;
+        for (unit.headers, 0..) |h, i| {
+            next_headers[i] = h;
+        }
+        next_headers[unit.headers.len] = .{
+            .path = header.path,
+            .source = header.source,
+        };
+        const final_headers = next_headers;
+        break :blk .{
+            .source = parts.prefix ++ header.source ++ "\n" ++ parts.suffix,
+            .headers = &final_headers,
+        };
+    };
+}
+
+/// Compile-time assemble a static `.rodata` MSL unit and its exact inlined-header list
+/// from one sequence of splice steps: splices `header_src` at `INCLUDE_MARKER` (or prepends
+/// it if absent) and records `header_path`, then applies each entry in `shared_headers`
+/// through `inlineHeaderStatic`.
+pub fn assembleStaticUnitWithHeaders(
+    comptime header_path: []const u8,
+    comptime header_src: []const u8,
+    comptime kernel_src: []const u8,
+    comptime shared_headers: []const InlineHeader,
+) StaticUnit {
+    return comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        const parts = splitPortableMsl(kernel_src);
+        var unit: StaticUnit = .{
+            .source = parts.prefix ++ header_src ++ "\n" ++ parts.suffix,
+            .headers = &.{.{ .path = header_path, .source = header_src }},
+        };
+        for (shared_headers) |hdr| {
+            unit = inlineHeaderStatic(unit, hdr);
+        }
+        break :blk unit;
+    };
+}
+
+/// Compile-time assemble a static `.rodata` MSL unit and its exact inlined-header list
+/// using `DEFAULT_SHARED_HEADERS` (`qs_rope_math.h`).
+pub fn assembleStaticUnit(
+    comptime header_path: []const u8,
+    comptime header_src: []const u8,
+    comptime kernel_src: []const u8,
+) StaticUnit {
+    return assembleStaticUnitWithHeaders(header_path, header_src, kernel_src, &DEFAULT_SHARED_HEADERS);
 }
 
 /// Compile-time inline `qs_kernel.h` (and `qs_rope_math.h` if present) into a portable
 /// `.qk.hpp` source for static `.rodata` Metal pipeline sources (`PipelineCache.getOrCompileBundle`).
 pub fn assembleStaticMsl(comptime header_src: []const u8, comptime kernel_src: []const u8) []const u8 {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        const parts = splitPortableMsl(kernel_src);
-        const with_kernel = parts.prefix ++ header_src ++ "\n" ++ parts.suffix;
-        return inlineRopeMathStatic(with_kernel);
-    }
-}
-
-/// Repo-relative shared headers inlined into `kernel_src` by `assembleStaticMsl`.
-/// Single-owner companion to `assembleStaticMsl` so the unit dump (`qs-aot --dump-units`)
-/// reports exact header membership without a second table or regex scan (#1340).
-pub fn staticMslHeaders(comptime kernel_src: []const u8) []const HeaderInput {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        const parts = splitPortableMsl(kernel_src);
-        const with_kernel = parts.prefix ++ QS_KERNEL_HEADER ++ "\n" ++ parts.suffix;
-        if (std.mem.indexOf(u8, with_kernel, ROPE_MATH_INCLUDE_MARKER) != null) {
-            return &.{
-                .{ .path = QS_KERNEL_HEADER_PATH, .source = QS_KERNEL_HEADER },
-                .{ .path = QS_ROPE_MATH_HEADER_PATH, .source = QS_ROPE_MATH_HEADER },
-            };
-        }
-        return &.{
-            .{ .path = QS_KERNEL_HEADER_PATH, .source = QS_KERNEL_HEADER },
-        };
-    }
+    return assembleStaticUnit(QS_KERNEL_HEADER_PATH, header_src, kernel_src).source;
 }
 
 /// Runtime wrapper over `splitPortableMsl` for dynamically loaded `.qk.hpp` sources.
@@ -92,19 +134,24 @@ pub fn assemblePortableMsl(
     kernel_src: []const u8,
 ) error{OutOfMemory}![]u8 {
     const parts = splitPortableMsl(kernel_src);
-    const with_kernel = try std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
+    var current = try std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
         parts.prefix,
         header_src,
         parts.suffix,
     });
-    if (std.mem.indexOf(u8, with_kernel, ROPE_MATH_INCLUDE_MARKER) == null) return with_kernel;
-    defer allocator.free(with_kernel);
-    const rope_parts = splitOnMarker(with_kernel, ROPE_MATH_INCLUDE_MARKER);
-    return std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
-        rope_parts.prefix,
-        QS_ROPE_MATH_HEADER,
-        rope_parts.suffix,
-    });
+    errdefer allocator.free(current);
+    for (DEFAULT_SHARED_HEADERS) |hdr| {
+        if (std.mem.indexOf(u8, current, hdr.marker) == null) continue;
+        const hdr_parts = splitOnMarker(current, hdr.marker);
+        const next = try std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
+            hdr_parts.prefix,
+            hdr.source,
+            hdr_parts.suffix,
+        });
+        allocator.free(current);
+        current = next;
+    }
+    return current;
 }
 
 pub const PortableUnit = struct {
@@ -168,6 +215,80 @@ pub fn assemblePortableUnits(
         try out.appendSlice(allocator, unit.source);
     }
     return out.toOwnedSlice(allocator);
+}
+
+test "assembleStaticUnit: single-owner source and headers pick up a third shared header" {
+    const custom_kernel_path = "packages/groups/common/include/test_custom_kernel.h";
+    const custom_kernel_src = "// custom kernel header body\n";
+    const third_path = "packages/groups/common/include/test_third_shared.h";
+    const third_src = "static inline float qs_test_third(float x) { return x + 1.0f; }\n";
+    const third_hdr: InlineHeader = .{
+        .marker = "#include \"test_third_shared.h\"",
+        .path = third_path,
+        .source = third_src,
+    };
+    const extended_shared = DEFAULT_SHARED_HEADERS ++ [_]InlineHeader{third_hdr};
+
+    // 1. Default assembly without rope_math reports only the passed primary header.
+    const base_src =
+        \\#include "qs_kernel.h"
+        \\kernel void k_base() {}
+        \\
+    ;
+    const base_unit = assembleStaticUnit(custom_kernel_path, custom_kernel_src, base_src);
+    try std.testing.expectEqual(@as(usize, 1), base_unit.headers.len);
+    try std.testing.expectEqualStrings(custom_kernel_path, base_unit.headers[0].path);
+    try std.testing.expectEqualStrings(custom_kernel_src, base_unit.headers[0].source);
+    try std.testing.expect(std.mem.indexOf(u8, base_unit.source, custom_kernel_src) != null);
+    try std.testing.expect(std.mem.indexOf(u8, base_unit.source, INCLUDE_MARKER) == null);
+    try std.testing.expectEqualStrings(
+        assembleStaticMsl(QS_KERNEL_HEADER, base_src),
+        assembleStaticUnit(QS_KERNEL_HEADER_PATH, QS_KERNEL_HEADER, base_src).source,
+    );
+
+    // 2. Adding a third shared header to the splice list makes `.headers` pick it up automatically.
+    const three_hdr_src =
+        \\#include "qs_kernel.h"
+        \\#include "qs_rope_math.h"
+        \\#include "test_third_shared.h"
+        \\kernel void k_three() {}
+        \\
+    ;
+    const three_unit = assembleStaticUnitWithHeaders(
+        QS_KERNEL_HEADER_PATH,
+        QS_KERNEL_HEADER,
+        three_hdr_src,
+        &extended_shared,
+    );
+    try std.testing.expectEqual(@as(usize, 3), three_unit.headers.len);
+    try std.testing.expectEqualStrings(QS_KERNEL_HEADER_PATH, three_unit.headers[0].path);
+    try std.testing.expectEqualStrings(QS_KERNEL_HEADER, three_unit.headers[0].source);
+    try std.testing.expectEqualStrings(QS_ROPE_MATH_HEADER_PATH, three_unit.headers[1].path);
+    try std.testing.expectEqualStrings(QS_ROPE_MATH_HEADER, three_unit.headers[1].source);
+    try std.testing.expectEqualStrings(third_path, three_unit.headers[2].path);
+    try std.testing.expectEqualStrings(third_src, three_unit.headers[2].source);
+    try std.testing.expect(std.mem.indexOf(u8, three_unit.source, third_src) != null);
+    try std.testing.expect(std.mem.indexOf(u8, three_unit.source, third_hdr.marker) == null);
+
+    // 3. A unit that does not include the third header omits it from `.headers`.
+    const no_third_unit = assembleStaticUnitWithHeaders(
+        QS_KERNEL_HEADER_PATH,
+        QS_KERNEL_HEADER,
+        base_src,
+        &extended_shared,
+    );
+    try std.testing.expectEqual(@as(usize, 1), no_third_unit.headers.len);
+    try std.testing.expectEqualStrings(QS_KERNEL_HEADER_PATH, no_third_unit.headers[0].path);
+
+    // 4. A later group-specific splice via `inlineHeaderStatic` appends to `.headers` in the same step.
+    const chained_unit = inlineHeaderStatic(
+        assembleStaticUnit(QS_KERNEL_HEADER_PATH, QS_KERNEL_HEADER, three_hdr_src),
+        third_hdr,
+    );
+    try std.testing.expectEqualStrings(three_unit.source, chained_unit.source);
+    try std.testing.expectEqual(@as(usize, 3), chained_unit.headers.len);
+    try std.testing.expectEqualStrings(third_path, chained_unit.headers[2].path);
+    try std.testing.expectEqualStrings(third_src, chained_unit.headers[2].source);
 }
 
 test {

@@ -203,4 +203,10 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
+
+    // Single-owner header tracking (#1364): every static unit records its inlined headers at assembly time.
+    try std.testing.expectEqual(@as(usize, 1), kg_elem.UNARY_BINARY_HEADERS.len);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.UNARY_BINARY_HEADERS[0].path);
+    try std.testing.expectEqual(@as(usize, 1), kg_elem.INDEX_SORT_QUANT_HEADERS.len);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.INDEX_SORT_QUANT_HEADERS[0].path);
 }

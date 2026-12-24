@@ -30,15 +30,19 @@ pub const TRANSCENDENTAL_MATH_MODE: UnitMathMode = lookupManifestMathMode(
     "kernels/qs_llm_transcendental.qk.hpp",
 ) catch |err| @compileError("backends.tsv transcendental math_mode error: " ++ @errorName(err));
 
+const CORE_UNIT = common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, CORE_SOURCE);
+const ARGMAX_PARTIALS_UNIT = common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, ARGMAX_PARTIALS_SOURCE);
+const TRANSCENDENTAL_UNIT = common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, TRANSCENDENTAL_SOURCE);
+
 /// Static compile-time assembled MSL translation units for `PipelineCache.getOrCompileBundle`.
-pub const CORE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, CORE_SOURCE);
-pub const ARGMAX_PARTIALS_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, ARGMAX_PARTIALS_SOURCE);
-pub const TRANSCENDENTAL_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, TRANSCENDENTAL_SOURCE);
+pub const CORE_MSL: []const u8 = CORE_UNIT.source;
+pub const ARGMAX_PARTIALS_MSL: []const u8 = ARGMAX_PARTIALS_UNIT.source;
+pub const TRANSCENDENTAL_MSL: []const u8 = TRANSCENDENTAL_UNIT.source;
 
 pub const HeaderInput = common_header.HeaderInput;
-pub const CORE_HEADERS: []const HeaderInput = common_header.staticMslHeaders(CORE_SOURCE);
-pub const ARGMAX_PARTIALS_HEADERS: []const HeaderInput = common_header.staticMslHeaders(ARGMAX_PARTIALS_SOURCE);
-pub const TRANSCENDENTAL_HEADERS: []const HeaderInput = common_header.staticMslHeaders(TRANSCENDENTAL_SOURCE);
+pub const CORE_HEADERS: []const HeaderInput = CORE_UNIT.headers;
+pub const ARGMAX_PARTIALS_HEADERS: []const HeaderInput = ARGMAX_PARTIALS_UNIT.headers;
+pub const TRANSCENDENTAL_HEADERS: []const HeaderInput = TRANSCENDENTAL_UNIT.headers;
 
 pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_greedy_argmax_bf16",
