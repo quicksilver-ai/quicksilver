@@ -33,6 +33,7 @@ pub const rows = [_]Row{
         .scope = &.{"src/mlx_compat/mlx.zig"},
         .owners = &.{
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "quantAdmit" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "fpGatherAdmit" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "QuantDims" },
         },
         .include_tests = false,
