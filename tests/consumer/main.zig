@@ -33,7 +33,7 @@ export fn consumerSurfaceCheck() usize {
     _ = &qs.op_contract.validate;
     _ = &op_contract.validate;
     _ = &quickformats.safetensors_meta.parseHeader;
-    _ = quickgroup_elem.UNARY_BINARY_MSL.len;
+    _ = quickgroup_elem.INDEX_SORT_QUANT_MSL.len;
     _ = &quickgroup_llm.lookupManifestMathMode;
     _ = quickgroup_ops.COPY_MSL.len;
     _ = quickgroup_nax.NAX_OPS_MSL.len;

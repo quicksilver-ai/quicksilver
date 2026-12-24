@@ -401,7 +401,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/attn/kernels/shared/attn_score_hooks.h": ("sdpa",),
     "packages/groups/attn/kernels/shared/attn_tiles.h": ("sdpa",),
     "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp": ("sdpa",),
-    "packages/groups/elem/kernels/qs_elem_nn_sdpa.qk.hpp": ("sdpa", "norm", "llm_conv"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/sdpa_vector.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/nax.h": ("sdpa",),
@@ -443,7 +442,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.h": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.metal": ("norm",),
     # Reduce / ArgReduce
-    "packages/groups/elem/kernels/qs_elem_reduce_tile.qk.hpp": ("reduce", "norm"),
     "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp": ("reduce", "llm_conv"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/arg_reduce.metal": ("reduce",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/atomic.h": ("reduce",),
@@ -458,7 +456,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/common/include/qs_rope_math.h": ("rope",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rope.metal": ("rope",),
     # Unary / Binary
-    "packages/groups/elem/kernels/qs_elem_unary_binary.qk.hpp": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/binary.h": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/binary_ops.h": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/erf.h": ("elem_unary_binary",),
@@ -466,7 +463,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/unary.h": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/unary_ops.h": ("elem_unary_binary",),
     # Movement / Layout
-    "packages/groups/elem/kernels/qs_elem_movement.qk.hpp": ("movement",),
     "packages/groups/ops/kernels/qs_ops_copy.qk.hpp": ("movement",),
     "packages/groups/ops/kernels/qs_ops_layout.qk.hpp": ("movement",),
     # Index / Sort / Scan / Random / Quant

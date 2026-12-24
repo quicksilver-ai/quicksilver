@@ -30789,38 +30789,6 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
     return mlx_array_set(out, parts[4]);
 }
 
-// Shared bindings for the inference kernels. Use encodeOpAllocN so replay and async
-// submission see every read and write, including optional state tensors.
-const InferenceParams = [16]u32;
-fn dispatchInferenceAlloc(comptime N: usize, name: [:0]const u8, inputs: []const *ArrayBox, out_specs: [N]OutputSpec, p: InferenceParams, total: usize) ext.Error![N]*ArrayBox {
-    for (inputs) |item| if (item.meta().elemCount() > std.math.maxInt(u32)) return ext.Error.InvalidShape;
-    for (out_specs) |spec| {
-        const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
-        if (tmp_t.elemCount() > std.math.maxInt(u32)) return ext.Error.InvalidShape;
-    }
-    if (total == 0) {
-        var outs: [N]*ArrayBox = undefined;
-        var n_done: usize = 0;
-        errdefer for (outs[0..n_done]) |ob| ob.release();
-        for (out_specs, 0..) |spec, i| {
-            outs[i] = try allocOutputBox(spec.dims, spec.dt);
-            n_done = i + 1;
-        }
-        return outs;
-    }
-    const count = std.math.cast(u32, total) orelse return ext.Error.InvalidShape;
-    const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kernel: [:0]const u8, ins: []const *ArrayBox, params: InferenceParams, threads: u32) ext.Error!void {
-            enc.setPipeline(try getElemPso(ctx.dev, &ctx.pipelines, kernel));
-            for (ins, 0..) |item, i| try enc.setTensorReadOnly(item.outputTensor(), @intCast(i));
-            for (outs, 0..) |item, i| try enc.setTensor(item.outputTensor(), @intCast(ins.len + i));
-            try enc.setValue(InferenceParams, &params, @intCast(ins.len + outs.len));
-            try enc.dispatchThreads(.{ threads, 1, 1 }, .{ 128, 1, 1 });
-        }
-    };
-    return encodeOpAllocN(N, inputs, out_specs, Runner.run, .{ name, inputs, p, count });
-}
-
 fn denseAs(a: *ArrayBox, dt: ext.DType) ext.Error!*ArrayBox {
     const dense = try ensureContiguousBox(a);
     defer dense.release();
