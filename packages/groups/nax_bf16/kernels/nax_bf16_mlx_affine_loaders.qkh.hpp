@@ -23,16 +23,6 @@ struct MlxAffineG64LoaderImpl {
         return bk + 8u;
     }
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 mask = (1u << BITS) - 1u;
-        const qs_u32 word = ctx.qs__op_w_q[ctx.k_idx / pack_factor];
-        const qs_u32 q = (word >> ((ctx.k_idx % pack_factor) * BITS)) & mask;
-        const float ws = qs_bf16_to_f32(ctx.qs__op_w_scales[ctx.group_idx]);
-        const float wb = qs_bf16_to_f32(ctx.qs__op_w_biases[ctx.group_idx]);
-        return qs_bf16_from_f32_hw(qs_affine_dequant_f32(q, ws, wb));
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     struct State {
         qs_u32 row_b;
@@ -221,10 +211,6 @@ struct MlxAffineG64LoaderImpl {
     QS_STATIC_CONSTEXPR qs_u32 pack_factor = Impl::pack_factor;                                        \
     static constexpr qs_u32 tgp_stride(qs_u32 bk) {                                                    \
         return Impl::tgp_stride(bk);                                                                   \
-    }                                                                                                  \
-    template <typename CtxT>                                                                           \
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {                            \
-        return Impl::apply(ctx);                                                                       \
     }                                                                                                  \
     QS_MLX_AFFINE_METAL4_METHODS(Impl)
 

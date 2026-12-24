@@ -23,22 +23,12 @@ struct Bf16GemvM1ActLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR qs_u32 gemv_bm = 1u;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_x_rot[ctx.col_idx];
-    }
 };
 
 struct Bf16GemvM4ActLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR qs_u32 gemv_bm = 4u;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_x_rot[ctx.col_idx];
-    }
 };
 
 } // namespace qs_hooks

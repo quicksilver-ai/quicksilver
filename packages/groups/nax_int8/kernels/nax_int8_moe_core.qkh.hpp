@@ -23,14 +23,6 @@ namespace qs_hooks {
 /// Note: relaxed f32 atomics across experts make cross-expert summation order nondeterministic;
 /// valid under `.fast_lossless` only and must not be offered under `.mlx` math order.
 struct NaxInt8MoeWeightedScatterStore {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 dst = ctx.qs__op_scatter_indices[ctx.row_idx];
-        const float weighted = v * ctx.qs__op_route_weights[ctx.row_idx];
-        ctx.qs__op_y_out[(qs_u64)dst + (qs_u64)ctx.col_idx] += weighted;
-        return weighted;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(

@@ -17,11 +17,6 @@ struct Int8DenseActLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_x_q[ctx.col_idx];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE const device int8_t* data_ptr(QS_CONST_REF(Bindings) b) {
@@ -81,11 +76,6 @@ struct Bf16DenseActLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_x_rot[ctx.col_idx];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE const device bfloat* data_ptr(QS_CONST_REF(Bindings) b) {
@@ -116,11 +106,6 @@ struct Int8TileWeightLoader {
     QS_STATIC_CONSTEXPR bool has_inline_w_scales = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 0u;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_w_q[ctx.col_idx];
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
@@ -191,11 +176,6 @@ struct W8a16Int8WeightLoader {
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 0u;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_w_q[ctx.col_idx];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE const device int8_t* data_ptr(QS_CONST_REF(Bindings) b) {
@@ -223,11 +203,6 @@ struct W8a16Int8WeightLoader {
 struct W8a16B256fScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool is_paired = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_w_s[ctx.col_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
@@ -264,11 +239,6 @@ struct Int8PairedGateUpLoader {
     QS_STATIC_CONSTEXPR bool has_inline_w_scales = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 0u;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_w_gu[ctx.col_idx];
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
@@ -322,11 +292,6 @@ struct B256fScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = true;
     QS_STATIC_CONSTEXPR bool is_paired = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_s[ctx.row_idx] * ctx.qs__op_w_s[ctx.col_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
@@ -432,11 +397,6 @@ struct RowScaleFold {
     QS_STATIC_CONSTEXPR bool uses_smem = true;
     QS_STATIC_CONSTEXPR bool is_paired = false;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_s[ctx.row_idx], 0.0f);
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_scales(
@@ -494,11 +454,6 @@ struct B256fPairedScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool is_paired = true;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_s[ctx.row_idx] * ctx.qs__op_ws_gu[ctx.col_idx], 0.0f);
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 NT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_paired_scales(
@@ -554,11 +509,6 @@ struct B256fRowMajorScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = false;
     QS_STATIC_CONSTEXPR bool is_paired = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_s[ctx.row_idx] * ctx.qs__op_w_s[ctx.col_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
@@ -626,11 +576,6 @@ struct B256fMixedScaleFold {
     QS_STATIC_CONSTEXPR bool uses_smem = false;
     QS_STATIC_CONSTEXPR bool is_paired = false;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_s[ctx.row_idx] * ctx.qs__op_w_s[ctx.col_idx], 0.0f);
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_scales(
@@ -679,11 +624,6 @@ struct B256fBlkMajorDirectScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = false;
     QS_STATIC_CONSTEXPR bool is_paired = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_s[ctx.row_idx] * ctx.qs__op_w_s[ctx.col_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
@@ -734,11 +674,6 @@ struct GgufQ80InlineScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = true;
     QS_STATIC_CONSTEXPR bool is_paired = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_scale[ctx.row_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
