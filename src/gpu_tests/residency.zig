@@ -435,8 +435,7 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
         }
     }
 
-    // B=256 truly non-contiguous strided fast path (transposed 4x2 -> 2x4, strides [1, 4],
-    // pinning `io += idx * in_strides[d]` in `qs_elem_reduce_tile.qk.hpp:31`).
+    // B=256 truly non-contiguous strided fast path (transposed 4x2 -> 2x4, strides [1, 4]).
     var strided_src: [256]m.mlx_array = undefined;
     var strided_t: [256]m.mlx_array = undefined;
     const perm_t = [_]c_int{ 1, 0 };

@@ -87,7 +87,7 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
 
     // Stock MLX 0.33.0 qqmm(mxfp4) flushes e8m0=0 (all codes) and e8m0=1 (code +-0.5) to 0x0000,
     // keeps e8m0=1 (+-1.0, +-1.5, +-6.0) and e8m0=2 (all codes), and chooses e8m0=138 at
-    // amax = 6 * nextafter(1024, +inf) (whereas elem qs_qq_groups chooses e8m0=137).
+    // amax = 6 * nextafter(1024, +inf).
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -146,8 +146,8 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
         }
     }
 
-    // D14 device red-first: elem qs_qq_groups chooseE8M0 at 6 * nextafter(1024, +inf) picks e8m0=137
-    // (scale=1024 -> 1536/1024=1.5 -> 1536.0), whereas stock MLX picks e8m0=138 (scale=2048 -> 2048.0).
+    // D14 device check: stock MLX qqmm(mxfp4) at 6 * nextafter(1024, +inf) picks e8m0=138
+    // (scale=2048 -> 2048.0).
     {
         var x_f32: [2 * 32]f32 = @splat(0.0);
         x_f32[0] = 6.0;
@@ -178,7 +178,7 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
         const pf = m.mlx_array_data_float32(out).?;
         // Row 0: (-NaN * (1/scale)) -> qs_fmt_f32_to_e2m1(NaN) == 0x7 -> +6.0 matching MLX.
         try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 6.0))), @as(u32, @bitCast(pf[0])));
-        // Row 1 (D14): promoted green in PR 1a — elem qs_qq_groups uses qs_fmt_choose_e8m0 -> 2048.0 matching MLX.
+        // Row 1 (D14): qqmm(mxfp4) chooses e8m0=138 -> 2048.0 matching Stock MLX.
         try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 2048.0))), @as(u32, @bitCast(pf[2])));
     }
     try case.finish();

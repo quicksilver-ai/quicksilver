@@ -156,9 +156,7 @@ test "gpu: denseSdpaBf16 (GQA HQ=16, HKV=2, D=256 causal) parity" {
 }
 
 // ============================================================================
-// #667 quickgroup-elem Slice 5b: all 12 remaining kernels in qs_elem_nn_sdpa.qk.hpp
-// (qs_conv1d_{bf16,f32}, qs_encode_fp8, qs_gated_delta, qs_ln_{f32,f16,bf16},
-//  qs_sdpa_masked_{bf16,mlx_bf16,mlx_f32,mlx_2pass_1_bf16,mlx_2pass_2_bf16})
+// #667 Slice 5b: conv1d, fp8 quantize, gated_delta, layer_norm, and masked SDPA
 // All outputs are checked 0-ULP bit-exact against Stock MLX 0.33.0 on non-dyadic inputs.
 // ============================================================================
 
@@ -1067,8 +1065,8 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
         qs.types.setMathOrder(null);
     }
 
-    // Part 1: SK = 16, B=1, HQ=4, HKV=2, SQ=3, D=64 with explicit additive array mask + sinks.
-    // Dispatches qs_sdpa_masked_bf16 (fast_lossless), qs_sdpa_masked_mlx_bf16 (mlx), and qs_sdpa_masked_mlx_f32 (mlx).
+    // Part 1: SK = 16, B=1, HQ=4, HKV=2, SQ=3, D=64 with explicit additive array mask + sinks
+    // across fast_lossless (bf16) and mlx (bf16, f32) math orders.
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     {
@@ -1106,7 +1104,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             }
         };
 
-        // 1a. fast_lossless order -> qs_sdpa_masked_bf16
+        // 1a. fast_lossless order (bf16)
         {
             m.shutdown();
             qs.types.setMathOrder(.fast_lossless);
@@ -1128,14 +1126,14 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, got);
         }
 
-        // 1b. mlx order -> qs_sdpa_masked_mlx_bf16 and qs_sdpa_masked_mlx_f32
+        // 1b. mlx order (bf16 and f32)
         {
             m.shutdown();
             qs.types.setMathOrder(.mlx);
             const s = m.mlx_default_gpu_stream_new();
             defer _ = m.mlx_stream_free(s);
 
-            // qs_sdpa_masked_mlx_bf16
+            // bf16
             {
                 var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0002 });
                 defer case.deinit();
@@ -1153,7 +1151,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
                 try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, got);
             }
 
-            // qs_sdpa_masked_mlx_f32
+            // f32
             {
                 var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0003 });
                 defer case.deinit();
@@ -1174,8 +1172,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
     }
 
     // Part 2: SK = 4096, HQ = 4, HKV = 2, SQ = 2, D = 64 in mlx order with causal + sinks:
-    // guaranteed to trigger shouldUseMlxSdpa2Pass on every Apple Silicon SKU (hkv < hq && sk >= 4096),
-    // exercising both qs_sdpa_masked_mlx_2pass_1_bf16 and qs_sdpa_masked_mlx_2pass_2_bf16.
+    // exercises Stock MLX 2-pass SDPA (hkv < hq && sk >= 4096).
     // High-signal inputs: non-zero block-varying V (1.1..2.75), dominant high-score key at sk=4095
     // with V ≈ -5.5 (causally excluded on sq=0, attended on sq=1), and sinks ~ln(4096) in [7.5, 9.4].
     // Because `stockSdpa2PassBlocks` selects 64 blocks on `'s'` (Max) vs 128 on `'d'` (Ultra) for
@@ -1241,9 +1238,9 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
     }
 }
 
-test "gpu: #667 qs_elem_slice5b masked SDPA fast_lossless (qs_sdpa_masked_bf16) f64 reference" {
+test "gpu: #667 masked SDPA fast_lossless bf16 f64 reference" {
     // Runs unconditionally on every Metal GPU (including CI Macs where recorded-M5 tables skip)
-    // to verify the fast_lossless kernel `qs_sdpa_masked_bf16` (additive array mask + -inf tail
+    // to verify fast_lossless masked SDPA (additive array mask + -inf tail
     // + attention sinks) against an independent host f64 reference with analytical BF16 floors.
     const m = qs.mlx;
     m.shutdown();

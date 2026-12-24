@@ -95,7 +95,7 @@ struct TreeWindowMaskHook {
 };
 
 // ── X12: Causal-conv stencil operand (k=4, channel-major [C, 4] weights + time-major BF16 [3, C] state) ──
-// Matches served GDN conv (`epilogue.metal:697-707`) and `qs_conv1d_bf16` (`qs_elem_ops.metal:2950`):
+// Matches served GDN conv (`epilogue.metal:697-707`):
 // weights `[C, 4]` (`ch * 4 + tap`), persistent state `[3, C]` (`w * C + ch`), channel count `ctx.row_len`.
 
 struct CausalConvStencilLoader {
@@ -208,7 +208,7 @@ struct IntMapCore {
     }
 };
 
-// ── X11 MaskedRowSoftmaxCore: 2-D per-row masked softmax matching `qs_sdpa_masked_bf16` ──
+// ── X11 MaskedRowSoftmaxCore: 2-D per-row masked softmax matching production SDPA ──
 // Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 256:
 //   - sm_vals [0..31]:  per-SG max and broadcast `row_max`
 //   - sm_any  [64..95]: per-SG active flag and broadcast `row_has_active`

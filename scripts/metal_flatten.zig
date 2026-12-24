@@ -31,6 +31,8 @@ const Flattener = struct {
     io: std.Io,
     include_root: []const u8,
     out: std.ArrayListUnmanaged(u8) = .empty,
+    vendor_bytes: std.ArrayListUnmanaged(u8) = .empty,
+    root_bytes: ?[]u8 = null,
     once: std.StringHashMapUnmanaged(void) = .empty,
     deps: *std.ArrayListUnmanaged([]const u8),
 
@@ -48,7 +50,11 @@ const Flattener = struct {
         const bytes = try self.readTracked(path);
         defer self.gpa.free(bytes);
         if (header_rel) |rel| {
+            try self.vendor_bytes.appendSlice(self.gpa, bytes);
+            try self.vendor_bytes.append(self.gpa, '\n');
             if (hasPragmaOnce(bytes)) try self.once.put(self.gpa, try self.gpa.dupe(u8, rel), {});
+        } else if (self.root_bytes == null) {
+            self.root_bytes = try self.gpa.dupe(u8, bytes);
         }
 
         var cond_depth: usize = 0;
@@ -104,8 +110,36 @@ const Flattener = struct {
         while (it.next()) |k| self.gpa.free(k.*);
         self.once.deinit(self.gpa);
         self.out.deinit(self.gpa);
+        self.vendor_bytes.deinit(self.gpa);
+        if (self.root_bytes) |rb| self.gpa.free(rb);
     }
 };
+
+/// Classify whether a `source = flatten` unit is verbatim/wrapper Stock MLX by comparing its
+/// raw source against the vendored `<include_root>/mlx/backend/metal/kernels/` corpus (#667).
+/// Quicksilver-authored flatten units (e.g. `qs_mlx_compiled_act.metal`,
+/// `qs_mlx_compiled_extra.metal`) carry Quicksilver's SPDX header and/or define new `struct`
+/// functors absent from vendored MLX headers, so they return `false` and stay under `MU-2`.
+fn isVendoredStockMlxSource(raw_src: []const u8, vendor_bytes: []const u8) bool {
+    if (std.mem.indexOf(u8, raw_src, "SPDX-License-Identifier:") != null) return false;
+    if (std.mem.indexOf(u8, raw_src, "Apple Inc.") == null) return false;
+
+    var lines = std.mem.splitScalar(u8, raw_src, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "struct ")) continue;
+        const rest = std.mem.trimStart(u8, line["struct ".len..], " \t");
+        var end: usize = 0;
+        while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) : (end += 1) {}
+        if (end == 0) continue;
+        const after = std.mem.trimStart(u8, rest[end..], " \t");
+        if (after.len > 0 and after[0] != '{' and after[0] != ':') continue;
+        var pat_buf: [160]u8 = undefined;
+        const pat = std.fmt.bufPrint(&pat_buf, "struct {s}", .{rest[0..end]}) catch return false;
+        if (std.mem.indexOf(u8, vendor_bytes, pat) == null) return false;
+    }
+    return true;
+}
 
 const Bf16AllowRow = struct {
     unit: []const u8,
@@ -126,6 +160,7 @@ const ParsedUnit = struct {
     prewarm_modes: std.ArrayListUnmanaged([]const u8) = .empty,
     metal_std: ?[]const u8 = null,
     source: ?[]const u8 = null,
+    is_stock_mlx: bool = false,
     entries: ?[]const u8 = null,
     headers: ?[]const u8 = null,
     bf16_rows: std.ArrayListUnmanaged(Bf16AllowRow) = .empty,
@@ -473,7 +508,7 @@ fn run(init: std.process.Init) !void {
         try writeOut(io, out_dir, base, fl.out.items);
     }
 
-    for (parsed.items, 0..) |u, idx| {
+    for (parsed.items, 0..) |*u, idx| {
         if (idx > 0 and std.mem.eql(u8, parsed.items[idx - 1].group, u.group) and std.mem.eql(u8, parsed.items[idx - 1].rel_path, u.rel_path)) {
             std.debug.print("[metal-flatten] ERROR: duplicate unit '{s}/{s}'\n", .{ u.group, u.rel_path });
             return error.ReportedFailure;
@@ -493,6 +528,7 @@ fn run(init: std.process.Init) !void {
                 var fl: Flattener = .{ .gpa = gpa, .io = io, .include_root = include_root, .deps = &deps };
                 defer fl.deinit();
                 try fl.emitFile(u.kernel_path, null, 0);
+                u.is_stock_mlx = isVendoredStockMlxSource(fl.root_bytes orelse "", fl.vendor_bytes.items);
                 try writeOut(io, out_dir, u.basename, fl.out.items);
             }
         }
@@ -537,7 +573,11 @@ fn run(init: std.process.Init) !void {
         if (std.mem.eql(u8, u.source.?, "flatten")) {
             try gen.appendSlice(gpa, "@embedFile(\"");
             try gen.appendSlice(gpa, u.basename);
-            try gen.appendSlice(gpa, "\"),\n            .is_stock_mlx = true");
+            if (u.is_stock_mlx) {
+                try gen.appendSlice(gpa, "\"),\n            .is_stock_mlx = true");
+            } else {
+                try gen.appendSlice(gpa, "\")");
+            }
         } else {
             try appendDepsPrefixed(gpa, &gen, u.source.?);
         }

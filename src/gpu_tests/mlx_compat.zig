@@ -729,7 +729,7 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
     }
 
     // 3. Strided + broadcast int64 & uint64: padded `.default_inner_unit` [3, 5] % [5]
-    //    (non-contiguous `a` pins `oa += int64_t(idx) * p.a_strides[d]` in `qs_elem_unary_binary.qk.hpp:410`).
+    //    (non-contiguous `a` exercises general strided indexing).
     {
         const d3 = try case.dims(.{ .R = 3, .C = 5 });
         const a_i64 = [_]i64{
@@ -7158,6 +7158,46 @@ test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity,
             return 0;
         }
 
+        fn clsGegluWith(
+            comptime act_fn: *const fn (*m.mlx_vector_array, m.mlx_vector_array, ?*anyopaque) callconv(.c) c_int,
+            out: *m.mlx_vector_array,
+            inp: m.mlx_vector_array,
+            payload: ?*anyopaque,
+        ) c_int {
+            var gate = m.mlx_array_new();
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(gate);
+            defer _ = m.mlx_array_free(x);
+            if (m.mlx_vector_array_get(&gate, inp, 0) != 0) return -1;
+            if (m.mlx_vector_array_get(&x, inp, 1) != 0) return -1;
+            const g_in = m.mlx_vector_array_new_value(gate);
+            defer _ = m.mlx_vector_array_free(g_in);
+            var g_out = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(g_out);
+            if (act_fn(&g_out, g_in, payload) != 0) return -1;
+            var g = m.mlx_array_new();
+            defer _ = m.mlx_array_free(g);
+            if (m.mlx_vector_array_get(&g, g_out, 0) != 0) return -1;
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o);
+            if (m.mlx_multiply(&o, g, x, m.mlx_default_gpu_stream_new()) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
+        fn clsGegluPlain(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            return clsGegluWith(clsGeluApproxPlain, out, inp, payload);
+        }
+
+        fn clsGegluExact(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            return clsGegluWith(clsGelu, out, inp, payload);
+        }
+
+        fn clsGegluFast(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            return clsGegluWith(clsGeluFast, out, inp, payload);
+        }
+
         fn clsNestedGated(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
             const p: *const ActPayload = @ptrCast(@alignCast(payload.?));
             var gate = m.mlx_array_new();
@@ -7374,6 +7414,9 @@ test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity,
         }{
             .{ .kind = .swiglu, .fn_ptr = Fns.clsSwiglu, .inner_fn = Fns.clsSilu },
             .{ .kind = .geglu, .fn_ptr = Fns.clsGeglu, .inner_fn = Fns.clsGeluApprox },
+            .{ .kind = .geglu_plain, .fn_ptr = Fns.clsGegluPlain, .inner_fn = Fns.clsGeluApproxPlain },
+            .{ .kind = .geglu_exact, .fn_ptr = Fns.clsGegluExact, .inner_fn = Fns.clsGelu },
+            .{ .kind = .geglu_fast, .fn_ptr = Fns.clsGegluFast, .inner_fn = Fns.clsGeluFast },
         };
         for (binary_cases) |bc| {
             const eager = m.mlx_closure_new_func_payload(bc.fn_ptr, &payload, null);
@@ -7398,7 +7441,9 @@ test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity,
             defer _ = m.mlx_array_free(got_y);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&ref_y, ref_vec, 0));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got_y, fused_vec, 0));
-            if (dt == .float32 and bc.kind == .geglu) {
+            const bin_fast_fp = (dt == .float32 and (bc.kind == .geglu or bc.kind == .geglu_plain)) or
+                (dt == .float16 and bc.kind == .geglu_exact);
+            if (bin_fast_fp) {
                 try Fns.expectFastFpClose(ref_y, got_y, dt, s);
             } else {
                 try Fns.expectExactBytes(ref_y, got_y, s);
@@ -7634,6 +7679,20 @@ test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and
             return outs;
         }
 
+        fn clsRelu(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
+            const st = m.mlx_default_gpu_stream_new();
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o);
+            if (m.mlx_maximum(&o, x, p.c_0, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
         fn clsRelu2(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
             const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
             const st = m.mlx_default_gpu_stream_new();
@@ -7648,6 +7707,144 @@ test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and
             if (m.mlx_square(&o, r, st) != 0) return -1;
             if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
             out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
+        fn clsRelu6(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
+            const st = m.mlx_default_gpu_stream_new();
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            var r = m.mlx_array_new();
+            defer _ = m.mlx_array_free(r);
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o);
+            if (m.mlx_maximum(&r, x, p.c_0, st) != 0) return -1;
+            if (m.mlx_minimum(&o, r, p.c_6, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
+        fn clsSoftplus(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
+            const st = m.mlx_default_gpu_stream_new();
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o);
+            if (m.mlx_logaddexp(&o, x, p.c_0, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
+        fn clsSoftsign(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
+            const st = m.mlx_default_gpu_stream_new();
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            var ax = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ax);
+            var d = m.mlx_array_new();
+            defer _ = m.mlx_array_free(d);
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o);
+            if (m.mlx_abs(&ax, x, st) != 0) return -1;
+            if (m.mlx_add(&d, p.c_1, ax, st) != 0) return -1;
+            if (m.mlx_divide(&o, x, d, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
+        fn clsHardTanh(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
+            const st = m.mlx_default_gpu_stream_new();
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            var lo = m.mlx_array_new();
+            defer _ = m.mlx_array_free(lo);
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o);
+            if (m.mlx_maximum(&lo, x, p.c_m1, st) != 0) return -1;
+            if (m.mlx_minimum(&o, lo, p.c_1, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
+        fn clsCelu1(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
+            const st = m.mlx_default_gpu_stream_new();
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            var pos = m.mlx_array_new();
+            var neg_v = m.mlx_array_new();
+            var d = m.mlx_array_new();
+            var e = m.mlx_array_new();
+            var sub = m.mlx_array_new();
+            var sc_v = m.mlx_array_new();
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(pos);
+            defer _ = m.mlx_array_free(neg_v);
+            defer _ = m.mlx_array_free(d);
+            defer _ = m.mlx_array_free(e);
+            defer _ = m.mlx_array_free(sub);
+            defer _ = m.mlx_array_free(sc_v);
+            defer _ = m.mlx_array_free(o);
+            if (m.mlx_maximum(&pos, x, p.c_0, st) != 0) return -1;
+            if (m.mlx_minimum(&neg_v, x, p.c_0, st) != 0) return -1;
+            if (m.mlx_divide(&d, neg_v, p.c_1, st) != 0) return -1;
+            if (m.mlx_exp(&e, d, st) != 0) return -1;
+            if (m.mlx_subtract(&sub, e, p.c_1, st) != 0) return -1;
+            if (m.mlx_multiply(&sc_v, p.c_1, sub, st) != 0) return -1;
+            if (m.mlx_add(&o, pos, sc_v, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(o);
+            return 0;
+        }
+
+        fn clsGdnG(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const p: *const ExtraPayload = @ptrCast(@alignCast(payload.?));
+            const st = m.mlx_default_gpu_stream_new();
+            var a_log = m.mlx_array_new();
+            var a = m.mlx_array_new();
+            var dt_bias = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a_log);
+            defer _ = m.mlx_array_free(a);
+            defer _ = m.mlx_array_free(dt_bias);
+            if (m.mlx_vector_array_get(&a_log, inp, 0) != 0) return -1;
+            if (m.mlx_vector_array_get(&a, inp, 1) != 0) return -1;
+            if (m.mlx_vector_array_get(&dt_bias, inp, 2) != 0) return -1;
+            var a32 = m.mlx_array_new();
+            var e = m.mlx_array_new();
+            var ne = m.mlx_array_new();
+            var x = m.mlx_array_new();
+            var sp = m.mlx_array_new();
+            var pr = m.mlx_array_new();
+            var g = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a32);
+            defer _ = m.mlx_array_free(e);
+            defer _ = m.mlx_array_free(ne);
+            defer _ = m.mlx_array_free(x);
+            defer _ = m.mlx_array_free(sp);
+            defer _ = m.mlx_array_free(pr);
+            defer _ = m.mlx_array_free(g);
+            if (m.mlx_astype(&a32, a_log, .float32, st) != 0) return -1;
+            if (m.mlx_exp(&e, a32, st) != 0) return -1;
+            if (m.mlx_negative(&ne, e, st) != 0) return -1;
+            if (m.mlx_add(&x, a, dt_bias, st) != 0) return -1;
+            if (m.mlx_logaddexp(&sp, x, p.c_0, st) != 0) return -1;
+            if (m.mlx_multiply(&pr, ne, sp, st) != 0) return -1;
+            if (m.mlx_exp(&g, pr, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_value(g);
             return 0;
         }
 
@@ -7855,10 +8052,16 @@ test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and
             kind: cf.ChainKind,
             fn_ptr: *const fn (*m.mlx_vector_array, m.mlx_vector_array, ?*anyopaque) callconv(.c) c_int,
         }{
+            .{ .kind = .relu, .fn_ptr = Fns.clsRelu },
             .{ .kind = .relu2, .fn_ptr = Fns.clsRelu2 },
+            .{ .kind = .relu6, .fn_ptr = Fns.clsRelu6 },
+            .{ .kind = .softplus, .fn_ptr = Fns.clsSoftplus },
             .{ .kind = .log_sigmoid, .fn_ptr = Fns.clsLogSigmoid },
+            .{ .kind = .softsign, .fn_ptr = Fns.clsSoftsign },
             .{ .kind = .mish, .fn_ptr = Fns.clsMish },
             .{ .kind = .hardswish, .fn_ptr = Fns.clsHardswish },
+            .{ .kind = .hard_tanh, .fn_ptr = Fns.clsHardTanh },
+            .{ .kind = .celu1, .fn_ptr = Fns.clsCelu1 },
             .{ .kind = .hc_act, .fn_ptr = Fns.clsHcAct },
         };
         for (cases1) |uc| {
@@ -7885,42 +8088,76 @@ test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g0, got_v, 0));
             // Stock's JIT mx.compile uses MTLMathFloatingPointFunctionsFast (.mlx_safe), which
             // differs from AOT .mlx_stock on f16 div-by-const (hardswish.f16) and f32 metal::exp
-            // inside LogAddExp (log_sigmoid.f32, mish.f32); bit-exact parity vs stock mx.compile
-            // is verified in parity-cases.tsv.
-            if (dt == .float32 and (uc.kind == .log_sigmoid or uc.kind == .mish)) {
+            // inside LogAddExp/Celu (softplus.f32, log_sigmoid.f32, mish.f32, celu1.f32); bit-exact
+            // parity vs stock mx.compile is verified in parity-cases.tsv.
+            if (dt == .float32 and (uc.kind == .softplus or uc.kind == .log_sigmoid or uc.kind == .mish or uc.kind == .celu1 or uc.kind == .softsign)) {
                 try Fns.expectFastFpCloseF32(r0, g0, s);
-            } else if (!(dt == .float16 and uc.kind == .hardswish)) {
+            } else if (!(dt == .float16 and (uc.kind == .hardswish or uc.kind == .softsign))) {
                 try Fns.expectExactBytes(r0, g0, s);
             }
         }
 
-        // Qwen3.5 2-output _compute_g_beta
-        {
-            const eager = m.mlx_closure_new_func_payload(Fns.clsGdnGBeta, &payload, null);
-            defer _ = m.mlx_closure_free(eager);
-            var comp: m.mlx_closure = .{ .ctx = null };
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
-            defer _ = m.mlx_closure_free(comp);
+        // Qwen3.5 1-output compute_g and 2-output _compute_g_beta across both same-dtype and f32 a_log
+        // (covers all 10 compiled_gdn_g_* / compiled_gdn_g_beta_* precompiled Metal kernels).
+        const a_log_f32 = (try case.mlxInput("a_log_f32", .float32, &.{d.H}, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+        const a_logs: []const m.mlx_array = if (dt == .float32) &.{a_log} else &.{ a_log, a_log_f32 };
+        for (a_logs) |al_cur| {
+            // 1-output compute_g
+            {
+                const eager = m.mlx_closure_new_func_payload(Fns.clsGdnG, &payload, null);
+                defer _ = m.mlx_closure_free(eager);
+                var comp: m.mlx_closure = .{ .ctx = null };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+                defer _ = m.mlx_closure_free(comp);
 
-            const ref_v = try Fns.applyVec(eager, &.{ a_log, a, b, dt_bias });
-            defer _ = m.mlx_vector_array_free(ref_v);
-            const st0 = cf.statsSnapshot();
-            const got_v = try Fns.applyVec(comp, &.{ a_log, a, b, dt_bias });
-            defer _ = m.mlx_vector_array_free(got_v);
-            const st1 = cf.statsSnapshot();
-            try std.testing.expectEqual(st0.fused_by_kind[@backingInt(cf.ChainKind.gdn_g_beta)] + 1, st1.fused_by_kind[@backingInt(cf.ChainKind.gdn_g_beta)]);
-            try std.testing.expectEqual(st0.unfused_total, st1.unfused_total);
-            for (0..2) |oi| {
+                const ref_v = try Fns.applyVec(eager, &.{ al_cur, a, dt_bias });
+                defer _ = m.mlx_vector_array_free(ref_v);
+                const st0 = cf.statsSnapshot();
+                const got_v = try Fns.applyVec(comp, &.{ al_cur, a, dt_bias });
+                defer _ = m.mlx_vector_array_free(got_v);
+                const st1 = cf.statsSnapshot();
+                try std.testing.expectEqual(st0.fused_by_kind[@backingInt(cf.ChainKind.gdn_g)] + 1, st1.fused_by_kind[@backingInt(cf.ChainKind.gdn_g)]);
+                try std.testing.expectEqual(st0.unfused_total, st1.unfused_total);
                 var r0 = m.mlx_array_new();
                 var g0 = m.mlx_array_new();
                 defer _ = m.mlx_array_free(r0);
                 defer _ = m.mlx_array_free(g0);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r0, ref_v, oi));
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g0, got_v, oi));
-                if (oi == 0 and dt == .float32) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r0, ref_v, 0));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g0, got_v, 0));
+                if (dt == .float32) {
                     try Fns.expectFastFpCloseF32(r0, g0, s);
                 } else {
                     try Fns.expectExactBytes(r0, g0, s);
+                }
+            }
+            // 2-output _compute_g_beta
+            {
+                const eager = m.mlx_closure_new_func_payload(Fns.clsGdnGBeta, &payload, null);
+                defer _ = m.mlx_closure_free(eager);
+                var comp: m.mlx_closure = .{ .ctx = null };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+                defer _ = m.mlx_closure_free(comp);
+
+                const ref_v = try Fns.applyVec(eager, &.{ al_cur, a, b, dt_bias });
+                defer _ = m.mlx_vector_array_free(ref_v);
+                const st0 = cf.statsSnapshot();
+                const got_v = try Fns.applyVec(comp, &.{ al_cur, a, b, dt_bias });
+                defer _ = m.mlx_vector_array_free(got_v);
+                const st1 = cf.statsSnapshot();
+                try std.testing.expectEqual(st0.fused_by_kind[@backingInt(cf.ChainKind.gdn_g_beta)] + 1, st1.fused_by_kind[@backingInt(cf.ChainKind.gdn_g_beta)]);
+                try std.testing.expectEqual(st0.unfused_total, st1.unfused_total);
+                for (0..2) |oi| {
+                    var r0 = m.mlx_array_new();
+                    var g0 = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(r0);
+                    defer _ = m.mlx_array_free(g0);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r0, ref_v, oi));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&g0, got_v, oi));
+                    if (oi == 0 and dt == .float32) {
+                        try Fns.expectFastFpCloseF32(r0, g0, s);
+                    } else {
+                        try Fns.expectExactBytes(r0, g0, s);
+                    }
                 }
             }
         }
