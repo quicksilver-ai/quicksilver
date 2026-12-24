@@ -13512,3 +13512,162 @@ test "gpu: #1484 hadamard CPU f32 accumulation, put_along empty/i64, f64 CPU ops
 
     try case.finish();
 }
+
+test "gpu: #547 complex64 floor_divide, logsumexp, softmax, 27 astype pairs, and dtype refusals" {
+    const m = qs.mlx;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5470_0001 });
+    defer case.deinit();
+
+    const gpu = m.mlx_default_gpu_stream_new();
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(gpu);
+    defer _ = m.mlx_stream_free(cpu);
+
+    const av = [_]f32{ 0.5, -0.25, -0.4, 0.3, 0.6, 0.2, -0.25, -0.5, 1.25, -0.75, -0.75, 0.5 };
+    const bv = [_]f32{ -0.5, 0.75, 0.25, -0.5, 1.0, 0.25, 0.5, 0.5, -0.25, 1.0, 0.75, -0.25 };
+    const a = test_operands.mlxValues(&av, &[_]c_int{ 2, 3 }, .complex64);
+    const b = test_operands.mlxValues(&bv, &[_]c_int{ 2, 3 }, .complex64);
+    defer _ = m.mlx_array_free(a);
+    defer _ = m.mlx_array_free(b);
+
+    // 1. mlx_floor_divide(complex64) matches mlx_divide bit-for-bit on GPU & CPU.
+    for ([_]m.mlx_stream{ gpu, cpu }) |st| {
+        var fd = m.mlx_array_new();
+        var dv = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fd);
+        defer _ = m.mlx_array_free(dv);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_floor_divide(&fd, a, b, st));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_divide(&dv, a, b, st));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(fd));
+        var fd_buf: [12]f32 = undefined;
+        var dv_buf: [12]f32 = undefined;
+        try readC64F32(fd, 6, &fd_buf);
+        try readC64F32(dv, 6, &dv_buf);
+        for (0..12) |i| try std.testing.expectEqual(@as(u32, @bitCast(dv_buf[i])), @as(u32, @bitCast(fd_buf[i])));
+    }
+
+    // 2. mlx_logsumexp_axis (keepdims false/true) and mlx_logsumexp on complex64.
+    {
+        var lse_ax = m.mlx_array_new();
+        var lse_kd = m.mlx_array_new();
+        var lse_all = m.mlx_array_new();
+        defer _ = m.mlx_array_free(lse_ax);
+        defer _ = m.mlx_array_free(lse_kd);
+        defer _ = m.mlx_array_free(lse_all);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp_axis(&lse_ax, a, 1, false, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp_axis(&lse_kd, a, 1, true, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp(&lse_all, a, false, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(lse_ax));
+        try std.testing.expectEqual(@as(usize, 1), m.mlx_array_ndim(lse_ax));
+        try std.testing.expectEqual(@as(usize, 2), m.mlx_array_ndim(lse_kd));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(lse_all));
+        var b_ax: [4]f32 = undefined;
+        var b_kd: [4]f32 = undefined;
+        var b_all: [2]f32 = undefined;
+        try readC64F32(lse_ax, 2, &b_ax);
+        try readC64F32(lse_kd, 2, &b_kd);
+        try readC64F32(lse_all, 1, &b_all);
+        for (0..4) |i| try std.testing.expectEqual(@as(u32, @bitCast(b_ax[i])), @as(u32, @bitCast(b_kd[i])));
+        try std.testing.expect(std.math.isFinite(b_all[0]) and std.math.isFinite(b_all[1]));
+    }
+
+    // 3. mlx_softmax_axis (precise false/true) and mlx_softmax on complex64; rows sum to 1 + 0i.
+    {
+        var sm0 = m.mlx_array_new();
+        var sm1 = m.mlx_array_new();
+        var sm_all = m.mlx_array_new();
+        var sm_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sm0);
+        defer _ = m.mlx_array_free(sm1);
+        defer _ = m.mlx_array_free(sm_all);
+        defer _ = m.mlx_array_free(sm_sum);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&sm0, a, 1, false, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&sm1, a, 1, true, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax(&sm_all, a, false, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(sm0));
+        var s0_buf: [12]f32 = undefined;
+        var s1_buf: [12]f32 = undefined;
+        try readC64F32(sm0, 6, &s0_buf);
+        try readC64F32(sm1, 6, &s1_buf);
+        for (0..12) |i| try std.testing.expectEqual(@as(u32, @bitCast(s0_buf[i])), @as(u32, @bitCast(s1_buf[i])));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&sm_sum, sm0, 1, false, gpu));
+        var sum_buf: [4]f32 = undefined;
+        try readC64F32(sm_sum, 2, &sum_buf);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_buf[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), sum_buf[1], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_buf[2], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), sum_buf[3], 1e-5);
+    }
+
+    // 4. All 27 mlx_astype pairs involving complex64.
+    {
+        const cv = [_]f32{ 0.0, 1.5, 1.0, -2.5, 2.0, 0.0, 3.0, 4.0, 5.0, -0.5, 0.0, 0.0 };
+        const c = test_operands.mlxValues(&cv, &[_]c_int{ 2, 3 }, .complex64);
+        defer _ = m.mlx_array_free(c);
+        const real_dts = [_]m.mlx_dtype{
+            .bool_, .uint8, .uint16, .uint32, .uint64,
+            .int8, .int16, .int32, .int64,
+            .float16, .float32, .bfloat16,
+        };
+        for (real_dts) |dt| {
+            var to_real = m.mlx_array_new();
+            var back_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(to_real);
+            defer _ = m.mlx_array_free(back_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&to_real, c, dt, gpu));
+            try std.testing.expectEqual(dt, m.mlx_array_dtype(to_real));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(to_real));
+            if (dt == .bool_) {
+                const bp = m.mlx_array_data_bool(to_real).?;
+                // (0, 1.5) is truthy; (0, 0) is falsy.
+                try std.testing.expect(bp[0]);
+                try std.testing.expect(!bp[5]);
+            }
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&back_c, to_real, .complex64, gpu));
+            try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(back_c));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(back_c));
+        }
+        var same_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(same_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&same_c, c, .complex64, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(same_c));
+
+        var to_f64 = m.mlx_array_new();
+        var from_f64 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(to_f64);
+        defer _ = m.mlx_array_free(from_f64);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&to_f64, c, .float64, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(to_f64));
+        try std.testing.expectEqual(@as(f64, 3.0), m.mlx_array_data_float64(to_f64).?[3]);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&from_f64, to_f64, .complex64, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(from_f64));
+    }
+
+    // 5. #547 refusals: mlx_negative(bool) and the 11 generic ops Stock MLX refuses on complex64 GPU.
+    {
+        const bv_bool = [_]f32{ 1.0, 0.0, 1.0, 0.0, 1.0, 0.0 };
+        const b_f32 = test_operands.mlxValues(&bv_bool, &[_]c_int{ 2, 3 }, .float32);
+        defer _ = m.mlx_array_free(b_f32);
+        var b_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&b_arr, b_f32, .bool_, gpu));
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_negative(&out, b_arr, gpu) != 0);
+        try std.testing.expect(m.mlx_argmax_axis(&out, a, 1, false, gpu) != 0);
+        try std.testing.expect(m.mlx_bitwise_and(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_bitwise_xor(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_ceil(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_erf(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_floor(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_left_shift(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_remainder(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_right_shift(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_sigmoid(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_to_fp8(&out, a, gpu) != 0);
+    }
+
+    try case.finish();
+}

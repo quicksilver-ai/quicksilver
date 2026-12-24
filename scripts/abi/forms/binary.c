@@ -429,3 +429,126 @@ static void f_complex64_1484_cpu(const row *r) {
     }
     release(b); release(a);
 }
+
+// Remaining #547 complex64 generic ops (floor_divide, logsumexp, softmax, abs, multiply, copy,
+// contiguous, logical_and, logical_or, max, mean).
+// FORM: complex64_547 seeds=0 rank=0..0 param=0..15
+static void f_complex64_547(const row *r) {
+    int p=r->param;
+    static const float av[12]={0.5f,-0.25f, -0.4f,0.3f, 0.6f,0.2f, -0.25f,-0.5f, 1.25f,-0.75f, -0.75f,0.5f};
+    static const float bv[12]={-0.5f,0.75f, 0.25f,-0.5f, 1.0f,0.25f, 0.5f,0.5f, -0.25f,1.0f, 0.75f,-0.25f};
+    mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+    mlx_array b=mlx_array_new_data(bv,(int[]){2,3},2,MLX_COMPLEX64);
+    switch(p) {
+        case 0: RUN(mlx_floor_divide(&y,a,b,s)); break;
+        case 1: RUN(mlx_floor_divide(&y,a,b,cpu_s)); break;
+        case 2: RUN(mlx_logsumexp_axis(&y,a,1,false,s)); break;
+        case 3: RUN(mlx_logsumexp_axis(&y,a,1,true,s)); break;
+        case 4: RUN(mlx_logsumexp(&y,a,false,s)); break;
+        case 5: RUN(mlx_softmax_axis(&y,a,1,false,s)); break;
+        case 6: RUN(mlx_softmax_axis(&y,a,1,true,s)); break;
+        case 7: RUN(mlx_softmax(&y,a,false,s)); break;
+        case 8: RUN(mlx_abs(&y,a,s)); break;
+        case 9: RUN(mlx_multiply(&y,a,b,s)); break;
+        case 10: RUN(mlx_copy(&y,a,s)); break;
+        case 11: {
+            mlx_array t=mlx_array_new();
+            OK(mlx_transpose(&t,a,s));
+            RUN(mlx_contiguous(&y,t,false,s));
+            release(t);
+            break;
+        }
+        case 12:
+        case 13: {
+            static const float zav[12]={0.0f,0.0f, 0.0f,1.5f, 1.0f,0.0f, 0.0f,0.0f, -0.5f,0.5f, -0.0f,-0.0f};
+            static const float zbv[12]={0.0f,0.0f, 1.0f,0.0f, 0.0f,0.0f, 0.0f,-2.0f, 0.0f,0.25f, 0.0f,0.0f};
+            mlx_array za=mlx_array_new_data(zav,(int[]){2,3},2,MLX_COMPLEX64);
+            mlx_array zb=mlx_array_new_data(zbv,(int[]){2,3},2,MLX_COMPLEX64);
+            if(p==12) RUN(mlx_logical_and(&y,za,zb,s));
+            else RUN(mlx_logical_or(&y,za,zb,s));
+            release(zb); release(za);
+            break;
+        }
+        case 14: RUN(mlx_max(&y,a,false,s)); break;
+        default: RUN(mlx_mean(&y,a,false,s)); break;
+    }
+    release(b); release(a);
+}
+
+// All 27 mlx_astype pairs involving complex64 (#547):
+// 0..11: real device dtypes -> complex64 (GPU); 12..23: complex64 -> real device dtypes (GPU);
+// 24: complex64 -> complex64 (GPU); 25: float64 -> complex64 (CPU); 26: complex64 -> float64 (CPU).
+// FORM: complex64_astype_547 seeds=0 rank=0..0 param=0..26
+static void f_complex64_astype_547(const row *r) {
+    static const mlx_dtype real_dts[12]={
+        MLX_BOOL, MLX_UINT8, MLX_UINT16, MLX_UINT32, MLX_UINT64,
+        MLX_INT8, MLX_INT16, MLX_INT32, MLX_INT64,
+        MLX_FLOAT16, MLX_FLOAT32, MLX_BFLOAT16
+    };
+    static const float cv[12]={0.0f,1.5f, 1.0f,-2.5f, 2.0f,0.0f, 3.0f,4.0f, 5.0f,-0.5f, 0.0f,0.0f};
+    int p=r->param;
+    if(p<12) {
+        mlx_array x=make(real_dts[p],(int[]){2,3},2,7);
+        RUN(mlx_astype(&y,x,MLX_COMPLEX64,s));
+        release(x);
+        return;
+    }
+    if(p<24) {
+        mlx_array c=mlx_array_new_data(cv,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_astype(&y,c,real_dts[p-12],s));
+        release(c);
+        return;
+    }
+    if(p==24) {
+        mlx_array c=mlx_array_new_data(cv,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_astype(&y,c,MLX_COMPLEX64,s));
+        release(c);
+        return;
+    }
+    if(p==25) {
+        static const double dv[6]={0.0, 1.5, 2.25, 3.0, -4.5, 0.0};
+        mlx_array d=mlx_array_new_data(dv,(int[]){2,3},2,MLX_FLOAT64);
+        RUN(mlx_astype(&y,d,MLX_COMPLEX64,cpu_s));
+        release(d);
+        return;
+    }
+    {
+        mlx_array c=mlx_array_new_data(cv,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_astype(&y,c,MLX_FLOAT64,cpu_s));
+        release(c);
+    }
+}
+
+static int refused_or_eval_failed(int rc, mlx_array *out) {
+    int r = (rc != 0) ? 1 : (mlx_array_eval(*out) != 0);
+    release(*out);
+    *out = mlx_array_new();
+    return r;
+}
+
+// #547 refusal parity: mlx_negative(bool) and the 11 generic exports MLX refuses on complex64 GPU.
+// FORM: dtype_refusals_547 seeds=0 rank=0..0 param=-
+static void f_dtype_refusals_547(const row *r) {
+    static const bool bv[6]={true,false,true,false,true,false};
+    static const float cv[12]={0.5f,-0.25f, -0.4f,0.3f, 0.6f,0.2f, -0.25f,-0.5f, 1.25f,-0.75f, -0.75f,0.5f};
+    mlx_array b=mlx_array_new_data(bv,(int[]){2,3},2,MLX_BOOL);
+    mlx_array c=mlx_array_new_data(cv,(int[]){2,3},2,MLX_COMPLEX64);
+    mlx_array out=mlx_array_new();
+    int32_t refused[12];
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    refused[0]=refused_or_eval_failed(mlx_negative(&out,b,s),&out);
+    refused[1]=refused_or_eval_failed(mlx_argmax_axis(&out,c,1,false,s),&out);
+    refused[2]=refused_or_eval_failed(mlx_bitwise_and(&out,c,c,s),&out);
+    refused[3]=refused_or_eval_failed(mlx_bitwise_xor(&out,c,c,s),&out);
+    refused[4]=refused_or_eval_failed(mlx_ceil(&out,c,s),&out);
+    refused[5]=refused_or_eval_failed(mlx_erf(&out,c,s),&out);
+    refused[6]=refused_or_eval_failed(mlx_floor(&out,c,s),&out);
+    refused[7]=refused_or_eval_failed(mlx_left_shift(&out,c,c,s),&out);
+    refused[8]=refused_or_eval_failed(mlx_remainder(&out,c,c,s),&out);
+    refused[9]=refused_or_eval_failed(mlx_right_shift(&out,c,c,s),&out);
+    refused[10]=refused_or_eval_failed(mlx_sigmoid(&out,c,s),&out);
+    refused[11]=refused_or_eval_failed(mlx_to_fp8(&out,c,s),&out);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,12);
+    release(out); release(c); release(b);
+}

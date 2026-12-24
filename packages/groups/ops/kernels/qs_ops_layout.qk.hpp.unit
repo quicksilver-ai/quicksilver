@@ -7,4 +7,4 @@ bf16_allow = qs_elemwise_bcast_gate_mul_bf16	native_only	-
 bf16_allow = qs_elemwise_gate_mul_bf16	native_only	-
 bf16_allow = qs_elemwise_gate_mul_bf16_v8	native_only	-
 bf16_allow = qs_sigmoid_bf16	stock_converts	v_Sigmoidbfloat16bfloat16
-bf16_allow = qs_sigmoid_mlx_bf16	to_be_replaced	#1356
+bf16_allow = qs_sigmoid_mlx_bf16	stock_converts	v_Sigmoidbfloat16bfloat16

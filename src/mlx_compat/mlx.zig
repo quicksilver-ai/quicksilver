@@ -17086,8 +17086,8 @@ pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
         if (stock_fft.unaryComplex64(&mag, a, .Abs, s) != 0) return failOpInner("mlx_abs", &.{a});
         return stock_fft.unaryComplex64(res, mag, .Real, s);
     }
-    const ab = deviceBoxFromArr("abs", a) orelse return failDeviceBox("mlx_exp", a);
-    if (ab.storage == .empty) return failOp("mlx_exp", "invalid argument", &.{a});
+    const ab = deviceBoxFromArr("abs", a) orelse return failDeviceBox("mlx_abs", a);
+    if (ab.storage == .empty) return failOp("mlx_abs", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.abs, res, a)) |rc| return rc;
@@ -17104,8 +17104,8 @@ pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 }
 pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Sign, s);
-    const ab = deviceBoxFromArr("sign", a) orelse return failDeviceBox("mlx_sqrt", a);
-    if (ab.storage == .empty) return failOp("mlx_sqrt", "invalid argument", &.{a});
+    const ab = deviceBoxFromArr("sign", a) orelse return failDeviceBox("mlx_sign", a);
+    if (ab.storage == .empty) return failOp("mlx_sign", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     return runStockUnary("sign", .Sign, res, a, false);
 }
@@ -17159,8 +17159,8 @@ pub fn mlx_sin(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
 }
 pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Square, s);
-    const ab = deviceBoxFromArr("square", a) orelse return failDeviceBox("mlx_cos", a);
-    if (ab.storage == .empty) return failOp("mlx_cos", "invalid argument", &.{a});
+    const ab = deviceBoxFromArr("square", a) orelse return failDeviceBox("mlx_square", a);
+    if (ab.storage == .empty) return failOp("mlx_square", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.square, res, a)) |rc| return rc;
@@ -17916,7 +17916,12 @@ pub fn mlx_outer(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) cal
     return mlx_multiply(res, a_col, b, s);
 }
 pub fn mlx_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_divide", res, a, b, 3, true, s); }
-pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("floor_divide", res, a, b, 4, false); }
+pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) {
+        return stock_fft.binaryComplex64(.Divide, res, a, b, s);
+    }
+    return runBinaryOp("floor_divide", res, a, b, 4, false);
+}
 pub fn mlx_maximum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_maximum", res, a, b, 5, false, s); }
 pub fn mlx_minimum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_minimum", res, a, b, 6, false, s); }
 pub fn mlx_logaddexp(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -19130,8 +19135,8 @@ fn logSumExpLastAxis(x: *ArrayBox) ext.Error!*ArrayBox {
 
 /// Stock's `logsumexp(a, axes, keepdims)` (mlx/ops.cpp:3211-3257).
 pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("logsumexp_axes", a) orelse return failDeviceBox("mlx_logsumexp_axes", a);
-    if (src.storage == .empty) return failErr("the array handle is empty");
+    const src = complexOrDeviceBoxFromArr(a) orelse return failDeviceBox("mlx_logsumexp_axes", a);
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().elemCount() == 0) return failErr("[logsumexp] Received empty array.");
     const nd: usize = src.meta().ndim;
     if (nd == 0 and axes_num > 0) return failErr("[logsumexp] Received non-empty axes for array with 0 dimensions.");
@@ -19149,8 +19154,10 @@ pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, 
             }
         }
     }
-    if (reduce_last_dim) {
-        const x = castBox(src, if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a});
+    const is_complex = src.meta().dtype == .complex64;
+    if (!is_complex and reduce_last_dim) {
+        const dev = src.asDevice("logsumexp_axes") orelse return failDeviceBox("mlx_logsumexp_axes", a);
+        const x = castBox(dev, if (isFloatDType(dev.meta().dtype)) dev.meta().dtype else .float32) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a});
         defer x.release();
         const out = logSumExpLastAxis(x) catch |err_val| return failOpErr("mlx_logsumexp_axes", err_val, &.{a});
         defer out.release();
@@ -19241,8 +19248,8 @@ const Chain = struct {
 };
 
 pub fn mlx_logsumexp(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("logsumexp", a) orelse return failDeviceBox("mlx_logsumexp", a);
-    if (src.storage == .empty) return failErr("the array handle is empty");
+    const src = complexOrDeviceBoxFromArr(a) orelse return failDeviceBox("mlx_logsumexp", a);
+    if (src.isEmpty()) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -26617,10 +26624,21 @@ fn makeSdpaFiniteMinArray(dt: ext.DType) mlx_array {
     };
 }
 
-/// Exact Stock MLX unfused SDPA fallback (`mlx/fast.cpp:835-926`) across `bfloat16`, `float16`,
-/// and `float32`:
-/// `q_scaled = dt(scale) * q -> scores = q_scaled @ k^T -> causal/window/array mask ->
-///  optional sinks concat -> softmax(precise=true) -> slice sinks -> @ v`.
+/// A 0-d array of the SDPA work dtype, including CPU `float64` (`array(v, dtype)` in fast.cpp).
+fn makeSdpaScalarArrayMlx(dt: mlx_dtype, value: f32) mlx_array {
+    if (dt == .float64) return mlx_array_new_double(value);
+    return makeSdpaScalarArray(toQsDType(dt) catch return mlx_array_new(), value);
+}
+
+/// `array(finfo(dt).min, dt)` for the SDPA work dtype, including CPU `float64`.
+fn makeSdpaFiniteMinArrayMlx(dt: mlx_dtype) mlx_array {
+    if (dt == .float64) return mlx_array_new_double(-std.math.floatMax(f64));
+    return makeSdpaFiniteMinArray(toQsDType(dt) catch return mlx_array_new());
+}
+
+/// Exact Stock MLX unfused SDPA fallback (`mlx/fast.cpp:835-926`) for device `bfloat16`,
+/// `float16` and `float32`: casts an additive mask and the sinks to the work dtype, then runs
+/// `runUnfusedSdpaCore` on the GPU stream.
 fn runUnfusedSdpaMlx(
     res: *mlx_array,
     qb: *ArrayBox,
@@ -26632,25 +26650,69 @@ fn runUnfusedSdpaMlx(
     mask_box_opt: ?*ArrayBox,
     sinks_box_opt: ?*ArrayBox,
 ) c_int {
-    const s = mlx_default_gpu_stream_new();
     const dt = qb.meta().dtype;
-    const B: c_int = @intCast(qb.meta().shape[0]);
-    const HQ: c_int = @intCast(qb.meta().shape[1]);
-    const SQ: c_int = @intCast(qb.meta().shape[2]);
-    const D: c_int = @intCast(qb.meta().shape[3]);
-    const V_D: c_int = @intCast(vb.meta().shape[3]);
-    const HKV: c_int = @intCast(kb.meta().shape[1]);
-    const SK: c_int = @intCast(kb.meta().shape[2]);
-    const n_repeats: c_int = @divExact(HQ, HKV);
-    const has_sinks = sinks_box_opt != null;
+    var m_typed: ?*ArrayBox = null;
+    defer if (m_typed) |m| m.release();
+    if (mask_box_opt) |mb| {
+        m_typed = if (mb.meta().dtype == .bool_ or mb.meta().dtype == dt) blk_mt: {
+            mb.retain();
+            break :blk_mt mb;
+        } else (castBox(mb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{}));
+    }
+    var s_typed: ?*ArrayBox = null;
+    defer if (s_typed) |sb| sb.release();
+    if (sinks_box_opt) |sb| {
+        s_typed = castBox(sb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{});
+    }
+    return runUnfusedSdpaCore(
+        res,
+        arrFromBox(qb),
+        arrFromBox(kb),
+        arrFromBox(vb),
+        fromQsDType(dt),
+        scale,
+        is_causal,
+        window_size,
+        if (m_typed) |m| arrFromBox(m) else null,
+        if (s_typed) |sb| arrFromBox(sb) else null,
+        mlx_default_gpu_stream_new(),
+    );
+}
 
-    const scale_arr = makeSdpaScalarArray(dt, scale);
+/// Stock MLX's unfused SDPA `fallback` (`mlx/fast.cpp:835-926`) on arrays already in the work
+/// dtype `dt` (a mask is `bool_` or `dt`; sinks are `dt`), on stream `s`:
+/// `q_scaled = dt(scale) * q -> scores = q_scaled @ k^T -> causal/window/array mask ->
+///  optional sinks concat -> softmax(precise=true) -> slice sinks -> @ v`.
+fn runUnfusedSdpaCore(
+    res: *mlx_array,
+    q_in: mlx_array,
+    k_in: mlx_array,
+    v_in: mlx_array,
+    dt: mlx_dtype,
+    scale: f32,
+    is_causal: bool,
+    window_size: c_int,
+    mask_in: ?mlx_array,
+    sinks_in: ?mlx_array,
+    s: mlx_stream,
+) c_int {
+    const B: c_int = mlx_array_dim(q_in, 0);
+    const HQ: c_int = mlx_array_dim(q_in, 1);
+    const SQ: c_int = mlx_array_dim(q_in, 2);
+    const D: c_int = mlx_array_dim(q_in, 3);
+    const V_D: c_int = mlx_array_dim(v_in, 3);
+    const HKV: c_int = mlx_array_dim(k_in, 1);
+    const SK: c_int = mlx_array_dim(k_in, 2);
+    const n_repeats: c_int = @divExact(HQ, HKV);
+    const has_sinks = sinks_in != null;
+
+    const scale_arr = makeSdpaScalarArrayMlx(dt, scale);
     if (scale_arr.ctx == null) return failErr("mlx_fast_sdpa: failed to allocate unfused scale scalar");
     defer _ = mlx_array_free(scale_arr);
 
     var q_work = mlx_array_new();
     defer _ = mlx_array_free(q_work);
-    if (mlx_multiply(&q_work, scale_arr, arrFromBox(qb), s) != 0) return failErr("mlx_fast_sdpa: unfused query scaling failed");
+    if (mlx_multiply(&q_work, scale_arr, q_in, s) != 0) return failErr("mlx_fast_sdpa: unfused query scaling failed");
 
     var k_work = mlx_array_new();
     defer _ = mlx_array_free(k_work);
@@ -26662,11 +26724,11 @@ fn runUnfusedSdpaMlx(
         defer _ = mlx_array_free(q_unflat);
         if (mlx_reshape(&q_unflat, q_work, &q_5d, 5, s) != 0) return failErr("mlx_fast_sdpa: unfused query reshape failed");
         if (mlx_array_set(&q_work, q_unflat) != 0) return failErr("mlx_fast_sdpa: unfused query assign failed");
-        if (mlx_expand_dims(&k_work, arrFromBox(kb), 2, s) != 0) return failErr("mlx_fast_sdpa: unfused key expand_dims failed");
-        if (mlx_expand_dims(&v_work, arrFromBox(vb), 2, s) != 0) return failErr("mlx_fast_sdpa: unfused value expand_dims failed");
+        if (mlx_expand_dims(&k_work, k_in, 2, s) != 0) return failErr("mlx_fast_sdpa: unfused key expand_dims failed");
+        if (mlx_expand_dims(&v_work, v_in, 2, s) != 0) return failErr("mlx_fast_sdpa: unfused value expand_dims failed");
     } else {
-        if (mlx_array_set(&k_work, arrFromBox(kb)) != 0) return failErr("mlx_fast_sdpa: unfused key assign failed");
-        if (mlx_array_set(&v_work, arrFromBox(vb)) != 0) return failErr("mlx_fast_sdpa: unfused value assign failed");
+        if (mlx_array_set(&k_work, k_in) != 0) return failErr("mlx_fast_sdpa: unfused key assign failed");
+        if (mlx_array_set(&v_work, v_in) != 0) return failErr("mlx_fast_sdpa: unfused value assign failed");
     }
 
     var k_t = mlx_array_new();
@@ -26682,7 +26744,7 @@ fn runUnfusedSdpaMlx(
     defer _ = mlx_array_free(has_visible_key);
 
     const has_built_mask = is_causal or (window_size > 0);
-    if (has_built_mask or mask_box_opt != null) {
+    if (has_built_mask or mask_in != null) {
         var mask_arr = mlx_array_new();
         defer _ = mlx_array_free(mask_arr);
         var mask_is_bool: bool = false;
@@ -26732,58 +26794,47 @@ fn runUnfusedSdpaMlx(
             }
             mask_is_bool = true;
 
-            if (mask_box_opt) |mb| {
-                const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == dt) blk_mt: {
-                    mb.retain();
-                    break :blk_mt mb;
-                } else (castBox(mb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{}));
-                defer m_typed.release();
+            if (mask_in) |m_typed| {
                 var combined = mlx_array_new();
                 defer _ = mlx_array_free(combined);
-                if (m_typed.meta().dtype == .bool_) {
-                    if (mlx_logical_and(&combined, mask_arr, arrFromBox(m_typed), s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+                if (mlx_array_dtype(m_typed) == .bool_) {
+                    if (mlx_logical_and(&combined, mask_arr, m_typed, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                     mask_is_bool = true;
                 } else {
-                    const min_arr = makeSdpaFiniteMinArray(dt);
+                    const min_arr = makeSdpaFiniteMinArrayMlx(dt);
                     if (min_arr.ctx == null) return failErr("mlx_fast_sdpa: unfused finite_min allocation failed");
                     defer _ = mlx_array_free(min_arr);
-                    if (mlx_where(&combined, mask_arr, arrFromBox(m_typed), min_arr, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+                    if (mlx_where(&combined, mask_arr, m_typed, min_arr, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                     mask_is_bool = false;
                 }
                 if (mlx_array_set(&mask_arr, combined) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             }
-        } else if (mask_box_opt) |mb| {
-            const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == dt) blk_mt2: {
-                mb.retain();
-                break :blk_mt2 mb;
-            } else (castBox(mb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{}));
-            defer m_typed.release();
-            if (mlx_array_set(&mask_arr, arrFromBox(m_typed)) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
-            mask_is_bool = (m_typed.meta().dtype == .bool_);
+        } else if (mask_in) |m_typed| {
+            if (mlx_array_set(&mask_arr, m_typed) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+            mask_is_bool = (mlx_array_dtype(m_typed) == .bool_);
         }
 
-        const mask_box_cur = deviceBoxFromArr("runUnfusedSdpaMlx.mask", mask_arr) orelse return failDeviceBox("runUnfusedSdpaMlx", mask_arr);
-        if (n_repeats > 1 and mask_box_cur.meta().ndim >= 3) {
-            const m_nd = mask_box_cur.meta().ndim;
+        const m_nd: usize = mlx_array_ndim(mask_arr);
+        if (n_repeats > 1 and m_nd >= 3) {
             var mask_work = mlx_array_new();
             defer _ = mlx_array_free(mask_work);
-            if (mask_box_cur.meta().shape[m_nd - 3] == 1) {
+            if (mlx_array_dim(mask_arr, @intCast(m_nd - 3)) == 1) {
                 if (mlx_expand_dims(&mask_work, mask_arr, -3, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             } else if (m_nd == 4) {
                 const m_5d = [_]c_int{
-                    @intCast(mask_box_cur.meta().shape[0]),
+                    mlx_array_dim(mask_arr, 0),
                     HKV,
                     n_repeats,
-                    @intCast(mask_box_cur.meta().shape[2]),
-                    @intCast(mask_box_cur.meta().shape[3]),
+                    mlx_array_dim(mask_arr, 2),
+                    mlx_array_dim(mask_arr, 3),
                 };
                 if (mlx_reshape(&mask_work, mask_arr, &m_5d, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             } else {
                 const m_4d = [_]c_int{
                     HKV,
                     n_repeats,
-                    @intCast(mask_box_cur.meta().shape[1]),
-                    @intCast(mask_box_cur.meta().shape[2]),
+                    mlx_array_dim(mask_arr, 1),
+                    mlx_array_dim(mask_arr, 2),
                 };
                 if (mlx_reshape(&mask_work, mask_arr, &m_4d, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             }
@@ -26794,14 +26845,14 @@ fn runUnfusedSdpaMlx(
         defer _ = mlx_array_free(masked);
         if (mask_is_bool) {
             if (!has_sinks) {
-                if (mask_box_cur.meta().ndim == 0) {
+                if (m_nd == 0) {
                     if (mlx_array_set(&has_visible_key, mask_arr) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                 } else {
                     if (mlx_any_axis(&has_visible_key, mask_arr, -1, true, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
                 }
                 have_visible_key = true;
             }
-            const min_arr = makeSdpaFiniteMinArray(dt);
+            const min_arr = makeSdpaFiniteMinArrayMlx(dt);
             if (min_arr.ctx == null) return failErr("mlx_fast_sdpa: unfused mask finite_min allocation failed");
             defer _ = mlx_array_free(min_arr);
             if (mlx_where(&masked, mask_arr, scores, min_arr, s) != 0) return failErr("mlx_fast_sdpa: unfused bool mask where failed");
@@ -26811,9 +26862,7 @@ fn runUnfusedSdpaMlx(
         if (mlx_array_set(&scores, masked) != 0) return failErr("mlx_fast_sdpa: unfused masked assign failed");
     }
 
-    if (sinks_box_opt) |sb| {
-        const sb_cast = castBox(sb, dt) catch |err_val| return failOpErr("runUnfusedSdpaMlx", err_val, &.{});
-        defer sb_cast.release();
+    if (sinks_in) |sb_arr| {
         var sinks_rs = mlx_array_new();
         defer _ = mlx_array_free(sinks_rs);
         var sinks_bc = mlx_array_new();
@@ -26821,12 +26870,12 @@ fn runUnfusedSdpaMlx(
         if (n_repeats > 1) {
             const s_5d = [_]c_int{ 1, HKV, n_repeats, 1, 1 };
             const bc_5d = [_]c_int{ B, HKV, n_repeats, SQ, 1 };
-            if (mlx_reshape(&sinks_rs, arrFromBox(sb_cast), &s_5d, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+            if (mlx_reshape(&sinks_rs, sb_arr, &s_5d, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             if (mlx_broadcast_to(&sinks_bc, sinks_rs, &bc_5d, 5, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
         } else {
             const s_4d = [_]c_int{ 1, HQ, 1, 1 };
             const bc_4d = [_]c_int{ B, HQ, SQ, 1 };
-            if (mlx_reshape(&sinks_rs, arrFromBox(sb_cast), &s_4d, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+            if (mlx_reshape(&sinks_rs, sb_arr, &s_4d, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
             if (mlx_broadcast_to(&sinks_bc, sinks_rs, &bc_4d, 4, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
         }
         const cat_arrs = [_]mlx_array{ sinks_bc, scores };
@@ -26842,7 +26891,7 @@ fn runUnfusedSdpaMlx(
     defer _ = mlx_array_free(probs);
     if (mlx_softmax_axis(&probs, scores, -1, true, s) != 0) return failErr("mlx_fast_sdpa: unfused softmax failed");
 
-    const zero_arr = makeSdpaScalarArray(dt, 0.0);
+    const zero_arr = makeSdpaScalarArrayMlx(dt, 0.0);
     if (zero_arr.ctx == null) return failErr("mlx_fast_sdpa: unfused zero scalar allocation failed");
     defer _ = mlx_array_free(zero_arr);
 
@@ -27661,6 +27710,139 @@ fn runStockSdpaF16F32(
     }
 }
 
+/// Stock `scaled_dot_product_attention` (mlx/fast.cpp) when the result type is `float64`: the
+/// same checks as the device entry, then `astype` to `float64`, the mask broadcast to
+/// `[B, HQ, SQ, SK]`, and stock's unfused `fallback` on the CPU stream (stock's fused kernels
+/// and `use_fallback` never apply to `float64`, which only the CPU runs).
+fn runSdpaHostF64(
+    res: *mlx_array,
+    queries: mlx_array,
+    keys: mlx_array,
+    values: mlx_array,
+    scale: f32,
+    window_size: c_int,
+    mask_mode: ?[*:0]const u8,
+    mask_arr: mlx_array,
+    sinks: mlx_array,
+    s: mlx_stream,
+) c_int {
+    const op = "mlx_fast_scaled_dot_product_attention";
+    const ql = logicalBoxFromArr(op, queries) orelse return failErr("mlx_fast_sdpa: invalid queries array");
+    const kl = logicalBoxFromArr(op, keys) orelse return failErr("mlx_fast_sdpa: invalid keys array");
+    const vl = logicalBoxFromArr(op, values) orelse return failErr("mlx_fast_sdpa: invalid values array");
+    if (ql.isEmpty() or kl.isEmpty() or vl.isEmpty()) {
+        return failErr("mlx_fast_sdpa: queries, keys, and values must be non-empty");
+    }
+    if (ql.meta().ndim != 4 or kl.meta().ndim != 4 or vl.meta().ndim != 4) {
+        return failErr("mlx_fast_sdpa: queries, keys, and values must be 4-D tensors");
+    }
+    if (ql.meta().dtype == .complex64 or kl.meta().dtype == .complex64 or vl.meta().dtype == .complex64) {
+        return failErr("[scaled_dot_product_attention] Received unsupported type.");
+    }
+    const qs_ = ql.meta().shapeSlice();
+    const ks = kl.meta().shapeSlice();
+    const vs = vl.meta().shapeSlice();
+    const B = qs_[0];
+    const HQ = qs_[1];
+    const SQ = qs_[2];
+    const D = qs_[3];
+    const HKV = ks[1];
+    const SK = ks[2];
+    const V_D = vs[3];
+    if (D == 0 or V_D == 0 or HKV == 0 or @rem(HQ, HKV) != 0) {
+        return failErr("mlx_fast_sdpa: invalid head dimensions or GQA ratio (D, V_D, and HKV must be > 0 and HQ divisible by HKV)");
+    }
+    if (ks[0] != B or vs[0] != B or ks[1] != vs[1] or ks[2] != vs[2] or ks[3] != D) {
+        return failErr("mlx_fast_sdpa: mismatched batch, sequence, or head dimensions between queries, keys, and values");
+    }
+    const m_str: []const u8 = if (mask_mode) |mm| std.mem.span(mm) else "";
+    const is_causal = std.mem.eql(u8, m_str, "causal");
+    if (!is_causal and m_str.len != 0 and !std.mem.eql(u8, m_str, "array")) {
+        return failErr("mlx_fast_sdpa: unsupported mask_mode (expected \"\", \"causal\", or \"array\")");
+    }
+    const has_mask = mask_arr.ctx != null;
+    if (is_causal and has_mask) {
+        return failErr("mlx_fast_sdpa: mask_arr must not be passed with mask_mode=\"causal\"");
+    }
+    const target_dims = [_]c_int{ B, HQ, SQ, SK };
+    if (has_mask) {
+        // Every real dtype promotes to float64; complex64 does not.
+        if (mlx_array_dtype(mask_arr) == .complex64) {
+            return failErr("[scaled_dot_product_attention] Mask type must promote to output type.");
+        }
+        const m_nd = mlx_array_ndim(mask_arr);
+        if (m_nd > 4) return failErr("mlx_fast_sdpa: mask_arr must have rank <= 4");
+        const offset = 4 - m_nd;
+        for (0..m_nd) |i| {
+            const md = mlx_array_dim(mask_arr, @intCast(i));
+            if (md != 1 and md != target_dims[offset + i]) {
+                return failErr("mlx_fast_sdpa: mask_arr shape is not broadcast-compatible with [B, HQ, SQ, SK]");
+            }
+        }
+    }
+    const has_sinks = sinks.ctx != null;
+    if (has_sinks) {
+        if (mlx_array_dtype(sinks) == .complex64) {
+            return failErr("[scaled_dot_product_attention] Type of sinks must promote to output type.");
+        }
+        if (mlx_array_ndim(sinks) != 1 or mlx_array_dim(sinks, 0) != HQ) {
+            return failErr("mlx_fast_sdpa: sinks must be 1-D with size HQ");
+        }
+    }
+    if (!isCpuStream(s)) return failErr("[scaled_dot_product_attention] float64 is not supported on the GPU");
+
+    if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) {
+        const empty_dims = [_]i32{ B, HQ, SQ, V_D };
+        const empty_out = allocHostF64Box(&empty_dims) catch return failErr("mlx_fast_sdpa: failed to allocate empty output");
+        assignLogicalResult(res, empty_out);
+        return 0;
+    }
+
+    // SDPA is an opaque primitive: never record its helper ops onto an active compile tape.
+    const saved_compile_scope = tls_compile_scope;
+    if (saved_compile_scope) |tape| tape.escaped = true;
+    tls_compile_scope = null;
+    defer tls_compile_scope = saved_compile_scope;
+
+    var q64 = mlx_array_new();
+    defer _ = mlx_array_free(q64);
+    var k64 = mlx_array_new();
+    defer _ = mlx_array_free(k64);
+    var v64 = mlx_array_new();
+    defer _ = mlx_array_free(v64);
+    if (mlx_astype(&q64, queries, .float64, s) != 0 or
+        mlx_astype(&k64, keys, .float64, s) != 0 or
+        mlx_astype(&v64, values, .float64, s) != 0) return failOpInner("runSdpaHostF64", &.{});
+
+    var mask64 = mlx_array_new();
+    defer _ = mlx_array_free(mask64);
+    if (has_mask) {
+        var mask_typed = mlx_array_new();
+        defer _ = mlx_array_free(mask_typed);
+        if (mlx_array_dtype(mask_arr) == .bool_) {
+            if (mlx_array_set(&mask_typed, mask_arr) != 0) return failOpInner("runSdpaHostF64", &.{});
+        } else if (mlx_astype(&mask_typed, mask_arr, .float64, s) != 0) return failOpInner("runSdpaHostF64", &.{});
+        if (mlx_broadcast_to(&mask64, mask_typed, &target_dims, 4, s) != 0) return failOpInner("runSdpaHostF64", &.{});
+    }
+    var sinks64 = mlx_array_new();
+    defer _ = mlx_array_free(sinks64);
+    if (has_sinks and mlx_astype(&sinks64, sinks, .float64, s) != 0) return failOpInner("runSdpaHostF64", &.{});
+
+    return runUnfusedSdpaCore(
+        res,
+        q64,
+        k64,
+        v64,
+        .float64,
+        scale,
+        is_causal,
+        window_size,
+        if (has_mask) mask64 else null,
+        if (has_sinks) sinks64 else null,
+        s,
+    );
+}
+
 pub fn mlx_fast_scaled_dot_product_attention(
     res: *mlx_array,
     queries: mlx_array,
@@ -27693,6 +27875,9 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         return failErr("[scaled_dot_product_attention] Fused attention kernels require a GPU stream.");
     }
     if (window_size == 0 or window_size < -1) return failErr("mlx_fast_sdpa: invalid SDPA window_size (must be -1 or > 0)");
+    if (mlx_array_dtype(queries) == .float64 or mlx_array_dtype(keys) == .float64 or mlx_array_dtype(values) == .float64) {
+        return runSdpaHostF64(res, queries, keys, values, scale, window_size, mask_mode, mask_arr, sinks, stream);
+    }
     const qb_raw = deviceBoxFromArr("fast_scaled_dot_product_attention_window", queries) orelse return failErr("mlx_fast_sdpa: invalid queries array");
     const kb_raw = deviceBoxFromArr("fast_scaled_dot_product_attention_window", keys) orelse return failErr("mlx_fast_sdpa: invalid keys array");
     const vb_raw = deviceBoxFromArr("fast_scaled_dot_product_attention_window", values) orelse return failErr("mlx_fast_sdpa: invalid values array");
@@ -29591,47 +29776,141 @@ pub fn mlx_softmax(out: *mlx_array, a: mlx_array, precise: bool, s: mlx_stream) 
     return mlx_softmax_axes(out, a, if (n > 0) &axes else null, n, precise, s);
 }
 
+const SoftmaxAxesError = error{ InvalidArgument, AxisOutOfBounds };
+
+/// Stock `softmax` (mlx/ops.cpp) axes checks and its `reduce_last_dim` rule: `axes` is non-empty,
+/// ends at the last dim (`nd - 1` or `-1`), and any preceding axes are consecutive with unit extent.
+fn softmaxReducesLastDim(shape: []const i32, axes: ?[*]const c_int, n: usize) SoftmaxAxesError!bool {
+    if (n > shape.len) return error.InvalidArgument;
+    if (n == 0) return false;
+    const list = axes orelse return error.InvalidArgument;
+    var seen: [ext.types.MAX_DIMS]bool = @splat(false);
+    for (list[0..n]) |axis| {
+        const d = normAxis(axis, shape.len) orelse return error.AxisOutOfBounds;
+        if (seen[d]) return error.InvalidArgument;
+        seen[d] = true;
+    }
+    var reduce_last_dim = (list[n - 1] == @as(c_int, @intCast(shape.len - 1)) or list[n - 1] == -1);
+    if (reduce_last_dim and n >= 2) {
+        var i: usize = n - 1;
+        while (i > 0) {
+            i -= 1;
+            const d_i = normAxis(list[i], shape.len) orelse unreachable;
+            if (list[i] + 1 != list[i + 1] or shape[d_i] != 1) {
+                reduce_last_dim = false;
+                break;
+            }
+        }
+    }
+    return reduce_last_dim;
+}
+
+fn failSoftmaxAxes(err: SoftmaxAxesError, a: mlx_array) c_int {
+    return switch (err) {
+        error.InvalidArgument => failOp("mlx_softmax_axes", "invalid argument", &.{a}),
+        error.AxisOutOfBounds => failOp("mlx_softmax_axes", "axis out of bounds", &.{a}),
+    };
+}
+
+/// Stock `softmax<double, double>` (mlx/backend/cpu/softmax.cpp) on one row: 4-lane accumulators
+/// (`max_size<double> == 4`), `simd::exp` as `std::exp` per lane, `reduce_add` as
+/// `(l0 + l2) + (l1 + l3)`, a sequential scalar tail, then `x * (1 / sum)`.
+fn softmaxRowHostF64(src: []const f64, dst: []f64) void {
+    @setFloatMode(.strict);
+    const N = 4;
+    const M = src.len;
+    var vmax: [N]f64 = @splat(-std.math.inf(f64));
+    var i: usize = 0;
+    while (M - i >= N) : (i += N) {
+        for (0..N) |l| {
+            const a = src[i + l];
+            const b = vmax[l];
+            // `simd::maximum(vals, vmaximum)`: asd::max, then a NaN in b, then a NaN in a wins.
+            vmax[l] = if (std.math.isNan(b)) b else if (std.math.isNan(a)) a else @max(a, b);
+        }
+    }
+    // `asd::reduce_max` over the lanes, then `std::max` over the tail.
+    var maximum: f64 = @max(@max(vmax[0], vmax[2]), @max(vmax[1], vmax[3]));
+    while (i < M) : (i += 1) {
+        const x = src[i];
+        maximum = if (maximum < x) x else maximum;
+    }
+
+    var vnorm: [N]f64 = @splat(0.0);
+    i = 0;
+    while (M - i >= N) : (i += N) {
+        for (0..N) |l| {
+            const e = linalg.cpuExpF64(src[i + l] - maximum);
+            dst[i + l] = e;
+            vnorm[l] = vnorm[l] + e;
+        }
+    }
+    var normalizer: f64 = (vnorm[0] + vnorm[2]) + (vnorm[1] + vnorm[3]);
+    while (i < M) : (i += 1) {
+        const e = linalg.cpuExpF64(src[i] - maximum);
+        dst[i] = e;
+        normalizer += e;
+    }
+    normalizer = 1.0 / normalizer;
+    for (dst) |*d| d.* = d.* * normalizer;
+}
+
+/// Stock `Softmax::eval_cpu` for a float64 input (CPU stream only): a last axis that is contiguous
+/// with unit stride keeps the input's layout, anything else is copied row-contiguous first.
+/// Stock's other axes go through `max`/`sum` reductions, which have no float64 route here yet.
+fn runSoftmaxHostF64(out: *mlx_array, ab: *LogicalBox, a: mlx_array, reduce_last_dim: bool, s: mlx_stream) c_int {
+    if (!isCpuStream(s)) return failErr("[softmax] float64 is not supported on the GPU");
+    if (!reduce_last_dim) return failErr("[softmax] float64 softmax is supported over the last axis only");
+
+    const shape = ab.meta().shapeSlice();
+    const nd = shape.len;
+    const m = ab.meta();
+    const keep_layout = m.flags.contiguous and m.strides[nd - 1] == 1;
+    const src = if (keep_layout) blk: {
+        ab.retain();
+        break :blk ab;
+    } else (copyHostF64Contiguous(ab) catch |err_val| return failOpErr("mlx_softmax_axes", err_val, &.{a}));
+    defer src.release();
+    const res_box = allocHostF64BoxWithLayout(src.layout()) catch |err_val| return failOpErr("mlx_softmax_axes", err_val, &.{a});
+    const M: usize = @intCast(shape[nd - 1]);
+    const ds = src.meta().data_size;
+    src.ensureHostReadable() catch |err_val| {
+        res_box.release();
+        return failOpErr("mlx_softmax_axes", err_val, &.{a});
+    };
+    const sp: [*]const f64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
+    const dp: [*]f64 = @ptrCast(@alignCast(res_box.hostPtrAfterEnsure().?));
+    var row: usize = 0;
+    while (row + M <= ds) : (row += M) softmaxRowHostF64(sp[row .. row + M], dp[row .. row + M]);
+    assignLogicalResult(out, res_box);
+    return 0;
+}
+
 pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n: usize, precise: bool, s: mlx_stream) callconv(.c) c_int {
-    const src_raw = deviceBoxFromArr("softmax", a) orelse return failDeviceBox("mlx_softmax_axes", a);
-    if (src_raw.storage == .empty) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
+    const src_raw = logicalBoxFromArr("mlx_softmax_axes", a) orelse return failDeviceBox("mlx_softmax_axes", a);
+    if (src_raw.isEmpty()) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
     if (src_raw.meta().elemCount() == 0) return mlx_array_set(out, a);
     const shape = src_raw.meta().shapeSlice();
     if (shape.len == 0 and n > 0) {
         return failErr("[softmax] Received non-empty axes for array with 0 dimensions.");
     }
-    if (n > shape.len) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
 
-    // Match Stock MLX 0.33.0 (`mlx/ops.cpp:softmax`): dispatch the verbatim Metal Softmax kernel
-    // iff `axes` is non-empty, ends at the last dim (`nd - 1` or `-1`), and any preceding axes in
-    // `axes` are contiguous with unit extent (`shape[axes[i]] == 1`).
-    var reduce_last_dim = false;
-    if (n > 0) {
-        const list = axes orelse return failOp("mlx_softmax_axes", "invalid argument", &.{a});
-        var seen: [ext.types.MAX_DIMS]bool = @splat(false);
-        for (list[0..n]) |axis| {
-            const d = normAxis(axis, shape.len) orelse return failOp("mlx_softmax_axes", "axis out of bounds", &.{a});
-            if (seen[d]) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
-            seen[d] = true;
-        }
-        reduce_last_dim = (list[n - 1] == @as(c_int, @intCast(shape.len - 1)) or list[n - 1] == -1);
-        if (reduce_last_dim and n >= 2) {
-            var i: usize = n - 1;
-            while (i > 0) {
-                i -= 1;
-                const d_i = normAxis(list[i], shape.len) orelse unreachable;
-                if (list[i] + 1 != list[i + 1] or shape[d_i] != 1) {
-                    reduce_last_dim = false;
-                    break;
-                }
-            }
-        }
+    // Match Stock MLX 0.33.0 (`mlx/ops.cpp:softmax`): dispatch the fused Softmax kernel iff
+    // `!is_complex` and `axes` is non-empty, ends at the last dim (`nd - 1` or `-1`), and any
+    // preceding axes in `axes` are contiguous with unit extent (`shape[axes[i]] == 1`).
+    const reduce_last_dim = softmaxReducesLastDim(shape, axes, n) catch |e| return failSoftmaxAxes(e, a);
+    const orig_mlx_dt = src_raw.meta().dtype;
+    switch (orig_mlx_dt) {
+        .float64 => return runSoftmaxHostF64(out, src_raw, a, reduce_last_dim, s),
+        .complex64 => {},
+        else => if (reduce_last_dim) {
+            const dev = src_raw.asDevice("softmax") orelse return failDeviceBox("mlx_softmax_axes", a);
+            return softmaxLastDimKernel(out, dev, precise);
+        },
     }
-    if (reduce_last_dim) return softmaxLastDimKernel(out, src_raw, precise);
 
     // General path (`mlx/ops.cpp:softmax`): `astype(divide(ex, sum(ex, axes, keepdims=true)), a.dtype())`.
-    const orig_dt = src_raw.meta().dtype;
-    const orig_mlx_dt = fromQsDType(orig_dt);
-    const upcast = precise and orig_dt != .float32;
+    const upcast = precise and orig_mlx_dt != .complex64 and orig_mlx_dt != .float32;
     var work = mlx_array_new();
     defer _ = mlx_array_free(work);
     if (upcast) {
@@ -29804,7 +30083,7 @@ fn runToFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
         };
         for (0..total) |i| dst[i] = toFp8FromF32Bits(narrowRoundToOddF64(readElemAsF64(ab, stridedElemOffset(shp, str, i))));
     }
-    assignResult(out, res_box);
+    assignLogicalResult(out, res_box.toLogical());
     return 0;
 }
 
