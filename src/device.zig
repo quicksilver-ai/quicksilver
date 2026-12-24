@@ -418,6 +418,30 @@ pub const PipelineCache = struct {
         w1: std.atomic.Value(usize) = .init(0),
     };
 
+    /// Process-wide count of active foreground `dev.compileKernelFc` misses (`#1477`).
+    /// Background pre-warm pauses whenever `foregroundCompilingCount() > 0` so it never
+    /// contends with a live foreground request inside `MTLCompilerService`.
+    var g_fg_compiling: std.atomic.Value(u32) = .init(0);
+
+    pub fn foregroundCompilingCount() u32 {
+        return g_fg_compiling.load(.acquire);
+    }
+
+    /// Test-only seam to simulate an active foreground compile window for pre-warm backoff tests.
+    pub fn enterForegroundCompileForTest() void {
+        comptime {
+            if (!builtin.is_test) @compileError("PipelineCache.enterForegroundCompileForTest is test-only");
+        }
+        _ = g_fg_compiling.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn leaveForegroundCompileForTest() void {
+        comptime {
+            if (!builtin.is_test) @compileError("PipelineCache.leaveForegroundCompileForTest is test-only");
+        }
+        _ = g_fg_compiling.fetchSub(1, .release);
+    }
+
     allocator: std.mem.Allocator,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(u64, *CacheEntry) = .{},
@@ -542,6 +566,20 @@ pub const PipelineCache = struct {
         math_mode: MathMode,
         fc: *const FnConstants,
     ) Error!Pipeline {
+        return self.getOrCompileByKeyMode(false, dev, key, lang, source, fn_name_z, math_mode, fc);
+    }
+
+    fn getOrCompileByKeyMode(
+        self: *PipelineCache,
+        comptime is_background: bool,
+        dev: Device,
+        key: u64,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
         if (self.fastLookup(key)) |cached| return cached;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
@@ -551,6 +589,10 @@ pub const PipelineCache = struct {
                 return entry.pipe;
             }
         }
+        if (comptime !is_background) _ = g_fg_compiling.fetchAdd(1, .acq_rel);
+        defer if (comptime !is_background) {
+            _ = g_fg_compiling.fetchSub(1, .release);
+        };
         var compiled = try dev.compileKernelFc(lang, source, fn_name_z, math_mode, fc);
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -625,6 +667,21 @@ pub const PipelineCache = struct {
     ) Error!Pipeline {
         const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
         return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, fc);
+    }
+
+    /// Background pre-warm variant of `getOrCompileStaticFc` (`#1477`): never increments
+    /// `g_fg_compiling` and never holds `self.mu` across backend library open / PSO creation.
+    pub fn getOrCompileStaticFcBackground(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
+        return self.getOrCompileByKeyMode(true, dev, key, lang, source, fn_name_z, math_mode, fc);
     }
 
     /// What identifies a pipeline of an immutable static source (see `getOrCompileStatic`).

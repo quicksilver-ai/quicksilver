@@ -284,6 +284,7 @@ const Job = struct {
     source: []const u8,
     mode: metal_units.MathMode,
     metal_std: metal_units.MetalStd,
+    prewarm: bool = false,
     sha256: [32]u8,
     lib_filename: []const u8,
     lang_ver: u32 = 0,
@@ -2223,6 +2224,7 @@ fn runMain(init: std.process.Init) !void {
                     .source = u.source,
                     .mode = mode,
                     .metal_std = u.metal_std,
+                    .prewarm = metal_units.unitPrewarmsMode(u, mode),
                     .sha256 = sha,
                     .lib_filename = lib_fn,
                 });
@@ -2340,6 +2342,7 @@ fn runMain(init: std.process.Init) !void {
         \\    source_sha256: [32]u8,
         \\    lang_ver: u32,
         \\    math_mode: c_int,
+        \\    prewarm: bool = false,
         \\    metallib: []const u8,
         \\};
         \\pub const precompile_enabled: bool = true;
@@ -2364,8 +2367,8 @@ fn runMain(init: std.process.Init) !void {
         }
         const tail = try std.fmt.allocPrint(
             gpa,
-            " }},\n        .lang_ver = 0x{x:0>8},\n        .math_mode = {d},\n        .metallib = @embedFile(\"{s}\"),\n    }},\n",
-            .{ job.lang_ver, @backingInt(job.mode), job.lib_filename },
+            " }},\n        .lang_ver = 0x{x:0>8},\n        .math_mode = {d},\n        .prewarm = {s},\n        .metallib = @embedFile(\"{s}\"),\n    }},\n",
+            .{ job.lang_ver, @backingInt(job.mode), if (job.prewarm) "true" else "false", job.lib_filename },
         );
         defer gpa.free(tail);
         try zig_out.appendSlice(gpa, tail);

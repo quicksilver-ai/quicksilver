@@ -119,6 +119,13 @@ pub const rows = [_]Row{
                 .remover = "none: std.Thread.spawn worker thread",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "startWithItems" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns one QOS_CLASS_UTILITY background pre-warm worker thread via std.Thread.spawn (not a child process, #1477)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
                 .site = .{ .path = "packages/quickengine/src/runtime.zig", .decl = "EngineRuntime.openWithVtable" },
                 .name = "spawn",
                 .count = 1,

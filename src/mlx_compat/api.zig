@@ -273,6 +273,7 @@ pub const stock_binary = raw.stock_binary;
 pub const stock_copy = raw.stock_copy;
 pub const stock_reduce = raw.stock_reduce;
 pub const stock_sort = raw.stock_sort;
+pub const prewarm = raw.prewarm;
 pub const compile_fuse = raw.compile_fuse;
 pub const order_window = raw.order_window;
 pub const abi_order = raw.abi_order;

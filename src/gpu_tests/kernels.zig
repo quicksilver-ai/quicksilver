@@ -2499,3 +2499,176 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
     defer p_jit2.deinit();
     try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
 }
+
+test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO cleanly with zero runtime JIT" {
+    const pw = qs.mlx.prewarm;
+    const precompiled = @import("precompiled_metallibs");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const supports_nax = ctx.dev.info.supportsNax();
+    const rt_before = ctx.dev.runtimeCompileCount();
+    var compiled_count: usize = 0;
+
+    for (pw.SCHEDULE) |item| {
+        if (!pw.itemEligibleForDevice(item, supports_nax)) continue;
+        // Under `-Dprecompile-metal=false`, compiling all 24 full-size stock MLX MSL units from
+        // source takes minutes of Clang JIT; exercise a fast representative subset (fc=1 RoPE,
+        // 0-fc RMSNorm, fc=8 SDPA vector, mlx_safe compiled_act) while `-Dprecompile-metal=true`
+        // verifies the entire build-generated schedule with zero runtime JIT.
+        if (comptime !precompiled.precompile_enabled) {
+            const is_fast_subset = item.unit_id == .kg_ops_rope_mlx or
+                item.unit_id == .kg_ops_rms_norm_mlx or
+                item.unit_id == .kg_ops_mlx_scaled_dot_product_attention or
+                item.unit_id == .kg_ops_mlx_compiled_act;
+            if (!is_fast_subset) continue;
+        }
+        const pso = try ctx.pipelines.getOrCompileStaticFcBackground(
+            ctx.dev,
+            .msl,
+            item.source,
+            item.fn_name,
+            item.math_mode,
+            &item.fc,
+        );
+        try std.testing.expect(pso.maxTotalThreadsPerThreadgroup() > 0);
+        compiled_count += 1;
+    }
+
+    const min_expected: usize = if (comptime precompiled.precompile_enabled) 10 else 4;
+    try std.testing.expect(compiled_count >= min_expected);
+    if (comptime precompiled.precompile_enabled) {
+        // Every build-generated prewarm unit MUST hit an AOT precompiled .metallib (zero JIT).
+        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+    }
+}
+
+test "gpu: #1477 concurrent foreground mlx ops + background prewarm + immediate shutdown race test" {
+    const pw = qs.mlx.prewarm;
+    const m = qs.mlx;
+
+    // Ensure clean start and cleanup across cycles.
+    m.shutdown();
+    defer m.shutdown();
+
+    for (0..3) |_| {
+        const s = m.mlx_default_gpu_stream_new();
+        defer _ = m.mlx_stream_free(s);
+
+        var a: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(a);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, 1.0, 5.0, 1.0, .float32, s));
+
+        // First GPU op initializes Runtime (and launches background prewarm when AOT is enabled).
+        var b: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(b);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&b, a, a, s));
+
+        var c: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&c, b, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(c));
+
+        var sum_val: f32 = 0.0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&sum_val, c));
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), sum_val, 1e-5);
+
+        // Immediate shutdown while background prewarm may still be running must complete cleanly.
+        m.shutdown();
+    }
+
+    var spins: usize = 0;
+    while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+}
+
+test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; warmed bf16 ops hit cache with 0 new compiles" {
+    const pw = qs.mlx.prewarm;
+    const m = qs.mlx;
+
+    m.shutdown();
+    defer m.shutdown();
+
+    // 1. Acquiring the runtime lease + running CPU-only ops must leave activeWorkerCount() == 0
+    //    (proves library-only tools, safetensors loaders, and CPU-stream callers never trigger prewarm).
+    const ctx = try m.getContext();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    const cs = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cs);
+    var ca: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(ca);
+    var cb: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(cb);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&ca, 1.0, 9.0, 1.0, .float32, cs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cb, ca, ca, cs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cb));
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+
+    // 2. Warm the hot bf16 rms_norm & rope PSOs through the exact prewarm schedule entries, then
+    //    execute bf16 rms_norm + rope on the GPU and assert 0 new PipelineCache entries were compiled.
+    const supports_nax = ctx.dev.info.supportsNax();
+    for (pw.SCHEDULE) |item| {
+        if (!pw.itemEligibleForDevice(item, supports_nax)) continue;
+        if (item.unit_id != .kg_ops_rms_norm_mlx and item.unit_id != .kg_ops_rope_mlx) continue;
+        _ = try ctx.pipelines.getOrCompileStaticFcBackground(
+            ctx.dev,
+            .msl,
+            item.source,
+            item.fn_name,
+            item.math_mode,
+            &item.fc,
+        );
+    }
+
+    const gs = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(gs);
+
+    // Prepare bf16 inputs [1, 1, 1, 128] and weight [128] (single-token decode shape) BEFORE
+    // snapshotting `pipelines.count()` so arange/reshape setup compiles are excluded.
+    var x_f32: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(x_f32);
+    var x_bf16: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(x_bf16);
+    var x_4d: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(x_4d);
+    var w_f32: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(w_f32);
+    var w_bf16: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(w_bf16);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&x_f32, 0.0, 128.0, 1.0, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x_bf16, x_f32, .bfloat16, gs));
+    const shape_4d = [_]c_int{ 1, 1, 1, 128 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x_4d, x_bf16, &shape_4d, shape_4d.len, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&w_f32, &[_]c_int{128}, 1, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&w_bf16, w_f32, .bfloat16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x_4d));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(w_bf16));
+
+    // Stop any background worker triggered by the setup GPU eval so `pipelines.count()` measures
+    // strictly the foreground bf16 rms_norm + rope calls.
+    pw.stop();
+    var spins: usize = 0;
+    while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    const count_before = ctx.pipelines.count();
+
+    var y_norm: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(y_norm);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&y_norm, x_4d, w_bf16, 1e-6, gs));
+
+    var y_rope: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(y_rope);
+    const no_freqs: m.mlx_array = .{};
+    const rope_base: m.mlx_optional_float = .{ .value = 10000.0, .has_value = true };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope(&y_rope, y_norm, 128, false, rope_base, 1.0, 0, no_freqs, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_rope));
+
+    // Both bf16 rms_norm and bf16 rope MUST hit the pre-warmed PSOs with 0 new PipelineCache compiles.
+    try std.testing.expectEqual(count_before, ctx.pipelines.count());
+}

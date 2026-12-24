@@ -135,6 +135,9 @@ pub const VarId = enum(usize) {
     // ── libquicksilver MLX compatibility toggles (#1369) ─────────────────────
     mlx_enable_tf32 = 25,
     mlx_disable_compile = 26,
+
+    // ── libquicksilver Metal background pre-warm opt-out (#1477) ─────────────
+    no_prewarm = 27,
 };
 
 pub const VarSpec = struct {
@@ -457,6 +460,16 @@ pub const TABLE = [_]VarSpec{
         .consumer = "src/mlx_compat/mlx.zig (mlxCompileEnabled)",
         .doc = "Disable `mlx_compile` graph capture and fusion in the `mlx_*` ABI (`1` = disabled, `0` = enabled). Runtime `mlx_enable_compile` / `mlx_disable_compile` calls take precedence.",
     },
+    .{
+        .id = .no_prewarm,
+        .name = "QS_NO_PREWARM",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/mlx_compat/prewarm.zig (background Metal library and hot-PSO pre-warm)",
+        .doc = "Disable background pre-warming of precompiled Metal libraries and hot LLM pipelines on first MLX GPU runtime init (`1` = disabled, `0` = enabled).",
+    },
 };
 
 comptime {
@@ -634,6 +647,7 @@ pub const Config = struct {
     qsrv_memory_budget_mb: u64 = defaultValue(.qsrv_memory_budget_mb),
     mlx_enable_tf32: bool = defaultValue(.mlx_enable_tf32),
     mlx_disable_compile: bool = defaultValue(.mlx_disable_compile),
+    no_prewarm: bool = defaultValue(.no_prewarm),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -743,6 +757,7 @@ pub const Config = struct {
             .qsrv_memory_budget_mb => cfg.qsrv_memory_budget_mb = parsed,
             .mlx_enable_tf32 => cfg.mlx_enable_tf32 = parsed,
             .mlx_disable_compile => cfg.mlx_disable_compile = parsed,
+            .no_prewarm => cfg.no_prewarm = parsed,
         }
     }
 
@@ -777,6 +792,7 @@ pub const Config = struct {
             .qsrv_memory_budget_mb => self.qsrv_memory_budget_mb,
             .mlx_enable_tf32 => self.mlx_enable_tf32,
             .mlx_disable_compile => self.mlx_disable_compile,
+            .no_prewarm => self.no_prewarm,
         };
     }
 
@@ -812,6 +828,7 @@ pub const Config = struct {
             .qsrv_memory_budget_mb => next.qsrv_memory_budget_mb = val,
             .mlx_enable_tf32 => next.mlx_enable_tf32 = val,
             .mlx_disable_compile => next.mlx_disable_compile = val,
+            .no_prewarm => next.no_prewarm = val,
         }
         return next;
     }

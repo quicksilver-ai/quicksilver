@@ -117,6 +117,7 @@ pub const stock_indexing = @import("stock_indexing.zig");
 pub const stock_gated_delta = @import("stock_gated_delta.zig");
 pub const stock_sdpa_blocked = @import("stock_sdpa_blocked.zig");
 pub const stock_qqmm = @import("stock_qqmm.zig");
+pub const prewarm = @import("prewarm.zig");
 pub const compile_fuse = @import("compile_fuse.zig");
 pub const order_window = @import("order_window.zig");
 
@@ -1357,6 +1358,9 @@ const ActiveStream = struct {
     /// Set by `RuntimeOwner` teardown before draining active `RuntimeLease` readers so any
     /// waiter blocked on `open_cv` wakes immediately and releases its `RuntimeLease` (`#777` D1).
     shutting_down: std.atomic.Value(bool) = .init(false),
+    /// Owning `Runtime` (set by `Runtime.initInPlace`; null in standalone unit tests) so the first
+    /// real GPU command-buffer commit triggers `#1477` background pre-warm lazily.
+    owner_rt: ?*Runtime = null,
 
     const FailedEpoch = struct {
         epoch: u64,
@@ -1434,6 +1438,7 @@ const ActiveStream = struct {
         self.session_early_kicked = false;
         self.session_total_dispatches = 0;
         self.shutting_down = .init(false);
+        self.owner_rt = null;
     }
 
     /// Wakes all threads blocked on `open_cv` before `RuntimeOwner` drains active readers (`#777` D1).
@@ -2331,6 +2336,10 @@ const ActiveStream = struct {
         self.inflight[slot_idx] = .{ .epoch = ep, .cb = cb };
         _ = self.submitted_epoch.fetchMax(ep, .release);
 
+        if (self.owner_rt) |rt| {
+            rt.maybeStartPrewarm();
+        }
+
         const hw_done = self.event.signaledValue();
         if (hw_done > self.reaped_epoch) {
             self.advanceCompletedEpoch(hw_done);
@@ -2603,6 +2612,7 @@ const Runtime = struct {
     med_ring: ?*ConstRingCore = null,
     streams: [MAX_GPU_STREAMS]ActiveStream,
     shutting_down: std.atomic.Value(bool),
+    prewarm_triggered: std.atomic.Value(u8),
     // MLX's allocator memory limit. Wired residency limit lives solely on `DeviceFacts.ledger` (`#1121` P3).
     memory_limit: std.atomic.Value(usize),
 
@@ -2618,6 +2628,7 @@ const Runtime = struct {
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
         errdefer if (self.med_ring) |mr| mr.deinit(&self.ctx);
         self.shutting_down = .init(false);
+        self.prewarm_triggered = .init(0);
         // Report MLX v0.33.0's exact default (`min(1.5 * raw_ws, 0.95 * hw.memsize)`) for
         // `mlx_set_memory_limit` / `mlx_set_cache_limit` parity (`runtime.limits`), while
         // `MemoryLedger` and `rt.memory_limit` hard-clamp all allocations to `<= alloc_ceiling` (#1028).
@@ -2645,6 +2656,7 @@ const Runtime = struct {
             streamFlushPolicy(self.ctx.dev),
         );
         self.streams[0].owns_event = true;
+        self.streams[0].owner_rt = self;
         const window = try std.heap.c_allocator.create(order_window.Window);
         window.init(self.ctx.queue.vt, &self.streams[0].wave_engine, order_window.EAGER_CAP);
         self.streams[0].window = window;
@@ -2661,6 +2673,22 @@ const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
         if (self.shutting_down.load(.acquire)) return;
         self.streams[0].flushAsync() catch {};
+    }
+
+    /// Trigger `#1477` background pre-warm at most once per `Runtime`, strictly on the first
+    /// real GPU command-buffer commit (never during runtime creation or CPU-only library usage).
+    inline fn maybeStartPrewarm(self: *Runtime) void {
+        if (self.prewarm_triggered.load(.monotonic) != 0) return;
+        if (self.shutting_down.load(.acquire)) return;
+        if (RuntimeOwner.isTearingDown()) return;
+        if (self.prewarm_triggered.cmpxchgStrong(0, 1, .acq_rel, .monotonic) != null) return;
+        prewarm.startIfEligible(
+            self.ctx.id,
+            self.ctx.dev.vt.kind,
+            self.ctx.dev.info.supportsNax(),
+            self.ctx.dev.env.no_prewarm,
+            &compilePrewarmItem,
+        );
     }
 
     fn quiesceForTeardown(self: *Runtime) void {
@@ -2792,6 +2820,10 @@ const RuntimeOwner = struct {
 
     pub inline fn enterNoBlockSection() void {
         tls_no_runtime_block += 1;
+    }
+
+    pub inline fn isTearingDown() bool {
+        return (g_rt_owner.gate.load(.acquire) & TEARING_DOWN) != 0;
     }
 
     pub inline fn leaveNoBlockSection() void {
@@ -2935,16 +2967,20 @@ const RuntimeOwner = struct {
         const ctx_val = try root.Context.initBackend(std.heap.c_allocator, kind);
         try next.initInPlace(ctx_val);
 
-        _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
-        defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
-        drainReadersLocked();
+        prewarm.stop();
+        {
+            _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
+            defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
+            drainReadersLocked();
+            prewarm.stop();
 
-        const old_opt = g_rt_owner.rt.swap(next, .acq_rel);
-        if (old_opt) |old| {
-            enterNoBlockSection();
-            defer leaveNoBlockSection();
-            old.deinitInPlace();
-            old.destroyHeap();
+            const old_opt = g_rt_owner.rt.swap(next, .acq_rel);
+            if (old_opt) |old| {
+                enterNoBlockSection();
+                defer leaveNoBlockSection();
+                old.deinitInPlace();
+                old.destroyHeap();
+            }
         }
     }
 
@@ -2958,9 +2994,11 @@ const RuntimeOwner = struct {
         _ = std.c.pthread_mutex_lock(&g_rt_owner.lifecycle_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_rt_owner.lifecycle_mu);
 
+        prewarm.stop();
         _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
         defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
         drainReadersLocked();
+        prewarm.stop();
 
         if (g_rt_owner.rt.swap(null, .acq_rel)) |old| {
             enterNoBlockSection();
@@ -2983,9 +3021,11 @@ const RuntimeOwner = struct {
 
         try ext.beginShutdownGlobalRegistry();
 
+        prewarm.stop();
         _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
         defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
         drainReadersLocked();
+        prewarm.stop();
 
         const old_opt = g_rt_owner.rt.swap(null, .acq_rel);
         enterNoBlockSection();
@@ -3239,6 +3279,24 @@ fn activeContext() ext.Error!ActiveCtx {
     }
     const lease = try RuntimeOwner.acquireOrInit();
     return .{ .ctx = &lease.rt.ctx, .lease = lease, .is_custom_session = false };
+}
+
+/// Background pre-warm item runner (`#1477`): holds a short `RuntimeLease` for a single item,
+/// never blocks on `lifecycle_mu`, and returns `false` if the target runtime was torn down.
+fn compilePrewarmItem(target_ctx_id: u64, item: *const prewarm.PrewarmItem) bool {
+    const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return false;
+    defer lease.release();
+    if (lease.rt.ctx.id != target_ctx_id) return false;
+    const ctx = &lease.rt.ctx;
+    _ = ctx.pipelines.getOrCompileStaticFcBackground(
+        ctx.dev,
+        .msl,
+        item.source,
+        item.fn_name,
+        item.math_mode,
+        &item.fc,
+    ) catch {};
+    return true;
 }
 
 /// Compiles a pipeline of the shared runtime on another thread. A caller that finds no pipeline later uses other kernels, so

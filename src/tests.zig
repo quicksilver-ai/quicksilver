@@ -18152,3 +18152,154 @@ test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev t
     try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_gemv, g.unit);
     try std.testing.expect(std.mem.startsWith(u8, g.kernel_name.slice(), "gemv_t_complex64_"));
 }
+
+test "#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out" {
+    const pw = qs.mlx.prewarm;
+
+    // 1. Build-generated prewarm manifest is non-empty and every entry is a precompiled unit
+    //    whose prewarm mode is declared in its `.unit` sidecar.
+    try std.testing.expect(qs.metal_units.prewarm_units.len >= 20);
+    for (qs.metal_units.prewarm_units) |entry| {
+        const u = qs.metal_units.get(entry.id);
+        try std.testing.expectEqual(qs.metal_units.AotPolicy.precompiled, u.aot);
+        try std.testing.expect(qs.metal_units.unitSupportsMode(u, entry.mode));
+        try std.testing.expect(qs.metal_units.unitPrewarmsMode(u, entry.mode));
+        try std.testing.expectEqual(u.metal_std, entry.metal_std);
+    }
+
+    // 2. SCHEDULE places rope_freqs_float16 first for immediate MTLCompilerService XPC wakeup,
+    //    covers every build-generated prewarm unit, and filters cleanly by supports_nax.
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_rope_mlx, pw.SCHEDULE[0].unit_id);
+    try std.testing.expectEqualStrings("rope_freqs_float16", pw.SCHEDULE[0].fn_name);
+    try std.testing.expect(pw.SCHEDULE[0].fc.len > 0);
+
+    var nax_count: usize = 0;
+    var non_nax_count: usize = 0;
+    var saw_non_nax_attn_on_nax = false;
+    var saw_metal4_on_non_nax = false;
+    for (pw.SCHEDULE) |item| {
+        if (pw.itemEligibleForDevice(item, true)) {
+            nax_count += 1;
+            if (item.unit_id == .kg_ops_mlx_steel_attention) saw_non_nax_attn_on_nax = true;
+        }
+        if (pw.itemEligibleForDevice(item, false)) {
+            non_nax_count += 1;
+            if (item.metal_std == .metal4_0) saw_metal4_on_non_nax = true;
+        }
+    }
+    try std.testing.expect(nax_count > 15);
+    try std.testing.expect(non_nax_count > 10);
+    try std.testing.expect(!saw_non_nax_attn_on_nax);
+    try std.testing.expect(!saw_metal4_on_non_nax);
+
+    // 3. Auto-start gate obeys backend kind, QS_NO_PREWARM=1, and precompile_enabled.
+    try std.testing.expect(!pw.shouldAutoStart(.cuda, false, true));
+    try std.testing.expect(!pw.shouldAutoStart(.metal, true, true));
+    try std.testing.expect(!pw.shouldAutoStart(.metal, false, false));
+    try std.testing.expectEqual(@import("builtin").os.tag == .macos, pw.shouldAutoStart(.metal, false, true));
+
+    // 4. QS_NO_PREWARM parses strictly through qsenv -> config.Memo -> config.Snapshot.
+    const Lookup = struct {
+        val: ?[]const u8,
+        fn get(self: @This(), k: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, k, qs.config.envName(.no_prewarm))) return self.val;
+            return null;
+        }
+    };
+    {
+        var memo: qs.config.Memo = .{};
+        _ = try memo.loadFromLookup(Lookup{ .val = null }, Lookup.get);
+        const snap = try memo.makeSnapshot();
+        try std.testing.expect(!snap.no_prewarm);
+    }
+    {
+        var memo: qs.config.Memo = .{};
+        _ = try memo.loadFromLookup(Lookup{ .val = "1" }, Lookup.get);
+        const snap = try memo.makeSnapshot();
+        try std.testing.expect(snap.no_prewarm);
+    }
+    {
+        var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(Lookup{ .val = "yes" }, Lookup.get));
+    }
+}
+
+test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, and concurrent start/stop race safety" {
+    const pw = qs.mlx.prewarm;
+
+    const State = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        var last_ctx: std.atomic.Value(u64) = .init(0);
+        var saw_fg_active: std.atomic.Value(bool) = .init(false);
+
+        fn reset() void {
+            calls.store(0, .release);
+            last_ctx.store(0, .release);
+            saw_fg_active.store(false, .release);
+        }
+
+        fn record(target_ctx_id: u64, _: *const pw.PrewarmItem) bool {
+            if (qs.PipelineCache.foregroundCompilingCount() > 0) {
+                saw_fg_active.store(true, .release);
+            }
+            last_ctx.store(target_ctx_id, .release);
+            _ = calls.fetchAdd(1, .acq_rel);
+            return true;
+        }
+
+        fn waitIdle() void {
+            var spins: usize = 0;
+            while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    };
+
+    const two_items = pw.SCHEDULE[0..2];
+
+    // 1. While foreground compiling > 0, background prewarm pauses and does not invoke compile_fn.
+    //    Calling stop() cancels the paused worker immediately without waiting for foreground.
+    State.reset();
+    qs.PipelineCache.enterForegroundCompileForTest();
+    var fg_held = true;
+    defer if (fg_held) qs.PipelineCache.leaveForegroundCompileForTest();
+
+    try std.testing.expect(pw.startWithItems(42, true, two_items, &State.record));
+    {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
+
+    pw.stop();
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
+
+    // 2. When foreground finishes, background prewarm resumes and completes all items.
+    State.reset();
+    try std.testing.expect(pw.startWithItems(99, true, two_items, &State.record));
+    {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 3_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
+
+    qs.PipelineCache.leaveForegroundCompileForTest();
+    fg_held = false;
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    try std.testing.expectEqual(@as(u32, 2), State.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 99), State.last_ctx.load(.acquire));
+    try std.testing.expect(!State.saw_fg_active.load(.acquire));
+
+    // 3. Rapid repeated start/stop cycles never hang, race, or leak active workers.
+    State.reset();
+    for (0..16) |i| {
+        _ = pw.startWithItems(@as(u64, 1000 + i), true, &pw.SCHEDULE, &State.record);
+        pw.stop();
+    }
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+}
