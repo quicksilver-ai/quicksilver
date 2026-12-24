@@ -10880,11 +10880,21 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
     };
 
     const alloc = std.heap.c_allocator;
+    // Pre-reserve exact worst-case capacities before claiming any `.file_load` spec so an OOM
+    // fails closed with zero leaked specs, files, or pooled buffers.
     var claimed: std.ArrayListUnmanaged(Claimed) = .empty;
     defer claimed.deinit(alloc);
+    claimed.ensureTotalCapacity(alloc, boxes.len) catch return ext.Error.OutOfMemory;
+
+    var specs_to_deinit: std.ArrayListUnmanaged(*LazyInitSpec) = .empty;
+    defer specs_to_deinit.deinit(alloc);
+    specs_to_deinit.ensureTotalCapacity(alloc, boxes.len) catch return ext.Error.OutOfMemory;
+
+    var failed_boxes: std.ArrayListUnmanaged(*ArrayBox) = .empty;
+    defer failed_boxes.deinit(alloc);
+    failed_boxes.ensureTotalCapacity(alloc, boxes.len) catch return ext.Error.OutOfMemory;
 
     _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
-    var claim_oom = false;
     for (boxes) |b| {
         if (b.mat_state.load(.acquire) == 0) continue;
         var cur = b;
@@ -10895,17 +10905,14 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
                 switch (spec.op) {
                     .file_load => |fl| {
                         const fm = cur.fileLoadMeta();
-                        claimed.append(alloc, .{
+                        claimed.appendAssumeCapacity(.{
                             .root = cur,
                             .spec = spec,
                             .dims = fm.dims,
                             .ndim = fm.ndim,
                             .dt = fm.dt,
                             .fl = fl,
-                        }) catch {
-                            claim_oom = true;
-                            break;
-                        };
+                        });
                         spec.in_progress = true;
                         cur.retain();
                     },
@@ -10915,16 +10922,21 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
             else => {},
         }
     }
-    if (claim_oom) {
+    _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+
+    if (claimed.items.len == 0) return;
+
+    // Hold a RuntimeLease from buffer allocation through adopt/release so concurrent
+    // `qs_ext_shutdown` cannot tear down the runtime or pool while a batch is in flight (#1422).
+    const rt_lease = RuntimeOwner.acquireOrInit() catch |err| {
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         for (claimed.items) |*c| c.spec.in_progress = false;
         _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
         _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
         for (claimed.items) |*c| c.root.release();
-        return ext.Error.OutOfMemory;
-    }
-    _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
-
-    if (claimed.items.len == 0) return;
+        return err;
+    };
+    defer rt_lease.release();
 
     // Suspend any active capture session so weights materialize into real pooled/exact buffers.
     const saved_sess = tls_session;
@@ -10973,11 +10985,6 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
 
     var any_read_failed = false;
     var rebind_err: ?ext.Error = null;
-    var specs_to_deinit: std.ArrayListUnmanaged(*LazyInitSpec) = .empty;
-    defer specs_to_deinit.deinit(alloc);
-    _ = specs_to_deinit.ensureTotalCapacity(alloc, claimed.items.len) catch {};
-    var failed_boxes: std.ArrayListUnmanaged(*ArrayBox) = .empty;
-    defer failed_boxes.deinit(alloc);
 
     _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
     for (claimed.items) |*c| {
@@ -10985,16 +10992,16 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
         if (c.failed.load(.acquire)) {
             any_read_failed = true;
             c.spec.in_progress = false;
-            failed_boxes.append(alloc, real_box) catch {};
+            failed_boxes.appendAssumeCapacity(real_box);
             continue;
         }
         c.root.adoptMaterializedRootLocked(real_box) catch |err| {
             if (rebind_err == null) rebind_err = err;
             c.spec.in_progress = false;
-            failed_boxes.append(alloc, real_box) catch {};
+            failed_boxes.appendAssumeCapacity(real_box);
             continue;
         };
-        specs_to_deinit.append(alloc, c.spec) catch {};
+        specs_to_deinit.appendAssumeCapacity(c.spec);
     }
     _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
     _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);

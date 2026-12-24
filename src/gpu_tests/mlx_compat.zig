@@ -4624,10 +4624,15 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
     try std.testing.expectEqual(live0, m.pendingFileLoadsLiveForTest());
 
     // 3. Large (> 4 MiB) multi-chunk parallel pread (Exercises FileLoadPool multi-thread path).
+    //    Use an injective offset-dependent pattern (bijection mod 2^24 -> exact f32) so any
+    //    wrong, swapped, or duplicated 4 MiB chunk offset fails immediately.
     const big_n: usize = 2_621_440; // 10 MiB of f32 (> 2 x 4 MiB chunks)
     const big_vals = try alloc.alloc(f32, big_n);
     defer alloc.free(big_vals);
-    for (big_vals, 0..) |*v, i| v.* = @floatFromInt(i % 1024);
+    for (big_vals, 0..) |*v, i| {
+        const uniq_u24: u32 = @truncate((i *% 2654435761) & 0x00ff_ffff);
+        v.* = @floatFromInt(uniq_u24);
+    }
     const big_bytes = std.mem.sliceAsBytes(big_vals);
     const big_json = try std.fmt.allocPrint(alloc, "{{\"big\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{ big_n, big_bytes.len });
     defer alloc.free(big_json);
@@ -4649,9 +4654,7 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(big_vec));
     try std.testing.expect(!m.isPendingFileLoadForTest(big_arr));
     const got_big = m.mlx_array_data_float32(big_arr).?[0..big_n];
-    try std.testing.expectEqual(big_vals[0], got_big[0]);
-    try std.testing.expectEqual(big_vals[1_048_576], got_big[1_048_576]);
-    try std.testing.expectEqual(big_vals[big_n - 1], got_big[big_n - 1]);
+    try std.testing.expectEqualSlices(f32, big_vals, got_big);
 
     // 4. Save over the SAME file while tensors are still pending:
     //    (a) load {a, b} -> modify a -> save {a_mod, b} to same path -> reload & verify;
