@@ -1516,6 +1516,7 @@ static void f_put_along_1484(const row *r) {
         mlx_array gpu_out=mlx_array_new();
         mlx_set_error_handler(ignore_error,NULL,NULL);
         int gpu_rc=mlx_put_along_axis(&gpu_out,a,idx,val,0,s);
+        if(gpu_rc==0) gpu_rc=mlx_array_eval(gpu_out); // stock refuses when it evaluates
         mlx_set_error_handler(report_error,NULL,NULL);
         assert(gpu_rc!=0);
         RUN(mlx_put_along_axis(&y,a,idx,val,0,cpu_s));
