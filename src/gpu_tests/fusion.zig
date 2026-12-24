@@ -133,21 +133,26 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
     try y_rope.expectEqual(u16, x_host);
 
     // Normal values (indices >= 4) and +/-0.0 match CPU RNE bit-for-bit.
-    // Inputs 2 and 3 are BF16 subnormals whose FP32 multiply reflects Apple GPU flush-to-zero (MSL §7.4).
+    // Inputs 2 and 3 are BF16 subnormals (0x0001 / 0x8001) whose FP32 multiply follows the probed GPU mode:
+    // `.ftz` flushes to 0x0000; `.ieee_subnormals` keeps exact IEEE RNE (`0x0001 * 1.75 -> 0x0002`, `0x8001 * 1.75 -> 0x8002`).
+    const fp32_mode = try common.probeFp32SubnormalMode(&ctx, qs.op_contract.mintTestTicket());
     const want_sc = try std.testing.allocator.alloc(u16, n);
     defer std.testing.allocator.free(want_sc);
     for (0..n) |i| {
-        want_sc[i] = if (i == 2 or i == 3)
+        want_sc[i] = if (fp32_mode == .ftz and (i == 2 or i == 3))
             0x0000
         else
             qs.f32ToBf16(qs.bf16ToF32(x_host[i]) * scale);
     }
     try y_sc.expectUlp(u16, want_sc, 0);
-    // Exact signed-zero check on indices 0..2 and normal elements 4..n.
+    // Exact signed-zero / subnormal check on indices 0..3 and normal elements 4..n.
     const got_sc = try y_sc.logical(u16);
     try std.testing.expectEqual(@as(u16, 0x0000), got_sc[0]);
     try std.testing.expectEqual(@as(u16, 0x8000), got_sc[1]);
-    try std.testing.expectEqual(@as(u16, 0x0000), got_sc[2]);
+    try std.testing.expectEqual(want_sc[2], got_sc[2]);
+    if (fp32_mode == .ieee_subnormals) {
+        try std.testing.expectEqual(want_sc[3], got_sc[3]);
+    }
     try std.testing.expectEqualSlices(u16, want_sc[4..], got_sc[4..]);
     try case.finish();
 }

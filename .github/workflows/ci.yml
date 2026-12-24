@@ -249,6 +249,7 @@ jobs:
       - name: Install Zig 0.17.1 and pinned Metal toolchain
         timeout-minutes: 10
         run: |
+          bash scripts/ci/macos-host-info.sh
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
@@ -297,6 +298,7 @@ jobs:
       - name: Install Zig 0.17.1 and pinned Metal toolchain
         timeout-minutes: 10
         run: |
+          bash scripts/ci/macos-host-info.sh
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
@@ -382,6 +384,9 @@ jobs:
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+
+      - name: Print macOS host hardware and GPU FP32 subnormal mode
+        run: bash scripts/ci/macos-host-info.sh --probe-gpu
 
       - name: Build `libquicksilver` (ext-only C ABI)
         run: zig build lib -Doptimize=ReleaseFast
@@ -543,6 +548,9 @@ jobs:
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+
+      - name: Print macOS host hardware and GPU FP32 subnormal mode
+        run: bash scripts/ci/macos-host-info.sh --probe-gpu
 
       - name: Resolve pinned stock MLX wheel cache path
         id: mlx-wheel-pin

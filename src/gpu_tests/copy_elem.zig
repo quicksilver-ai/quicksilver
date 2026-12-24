@@ -199,21 +199,23 @@ test "gpu: stridedSliceCopyBf16 & concatAxis2 0-ULP exact" {
     try case.finish();
 }
 
-fn refSigmoidMlxBf16(bits: u16) u16 {
+fn refSigmoidMlxBf16(bits: u16, fp32_mode: common.Fp32SubnormalMode) u16 {
     const xf: f32 = qs.bf16ToF32(bits);
     const ax_u16: u16 = qs.f32ToBf16(@abs(xf));
     const ex_u16: u16 = qs.f32ToBf16(@exp(qs.bf16ToF32(ax_u16)));
     const den_u16: u16 = qs.f32ToBf16(1.0 + qs.bf16ToF32(ex_u16));
     const y_raw: f32 = 1.0 / qs.bf16ToF32(den_u16);
-    // Apple Silicon Metal GPU flushes FP32 subnormals to zero (FTZ) on `1.0f / den`.
-    const y_ftz: f32 = if (@abs(y_raw) < std.math.floatMin(f32)) 0.0 else y_raw;
-    const y_u16: u16 = qs.f32ToBf16(y_ftz);
+    // On `.ftz` GPUs `1.0f / den` flushes FP32 subnormals to 0.0; on `.ieee_subnormals` GPUs
+    // it preserves exact IEEE-754 subnormals before rounding to BF16.
+    const y_val: f32 = if (fp32_mode == .ftz and @abs(y_raw) < std.math.floatMin(f32)) 0.0 else y_raw;
+    const y_u16: u16 = qs.f32ToBf16(y_val);
     return if (xf < 0.0) y_u16 else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_u16));
 }
 
 test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit patterns" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    const fp32_mode = try common.probeFp32SubnormalMode(&ctx, qs.op_contract.mintTestTicket());
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5101 });
     defer case.deinit();
     const LS = test_operands.LayoutSpec;
@@ -254,7 +256,7 @@ test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit pattern
             try std.testing.expect((d1[idx] & 0x7fff) > 0x7f80);
             want[idx] = d1[idx];
         } else {
-            want[idx] = refSigmoidMlxBf16(bits);
+            want[idx] = refSigmoidMlxBf16(bits, fp32_mode);
         }
     }
     try dst1.expectEqual(u16, want);
@@ -787,6 +789,7 @@ fn refSafeSigmoidF32(x: f32) f32 {
 test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard tail" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
+    const fp32_mode = try common.probeFp32SubnormalMode(&ctx, qs.op_contract.mintTestTicket());
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5801 });
     defer case.deinit();
     const LS = test_operands.LayoutSpec;
@@ -822,15 +825,16 @@ test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard t
     var want_f32: [vals.len]f32 = undefined;
     for (vals, 0..) |v, i| {
         want_bf[i] = qs.f32ToBf16(refSafeSigmoidF32(qs.bf16ToF32(bf_in_vals[i])));
-        want_f32[i] = if (v <= -88.0) 0.0 else if (v >= 88.0) 1.0 else refSafeSigmoidF32(v);
+        want_f32[i] = if (v <= -88.0 and fp32_mode == .ftz) 0.0 else if (v >= 88.0) 1.0 else refSafeSigmoidF32(v);
     }
     try bf16_fl.expectEqual(u16, &want_bf);
     // qs_ops_sigmoid_f32 compiles with `.precise` using `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
-    // Keep saturated extremes (`v <= -88` -> exact `0.0`, `v >= 88` -> exact `1.0`) bit-exact.
+    // On `.ftz` hosts `exp(-100.0)` flushes to exact `0.0`; on `.ieee_subnormals` hosts it stays a
+    // nonzero subnormal (~3.72e-44) checked within <= 3 f32 ULP above. `v >= 88` is exact `1.0` in both.
     try f32_fl.expectUlp(f32, &want_f32, 3);
     const got_f32 = try f32_fl.logical(f32);
     for (vals, 0..) |v, i| {
-        if (v <= -88.0) {
+        if (v <= -88.0 and fp32_mode == .ftz) {
             try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.0))), @as(u32, @bitCast(got_f32[i])));
         } else if (v >= 88.0) {
             try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 1.0))), @as(u32, @bitCast(got_f32[i])));
@@ -3883,6 +3887,12 @@ test "gpu: #556 mlx_sin and mlx_cos accurate for large float and integer argumen
 test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bcast, gate_mul) edge bits" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    const fp32_mode = try common.probeFp32SubnormalMode(&ctx, qs.op_contract.mintTestTicket());
+    const flushBf16IfFtz = struct {
+        fn call(bits: u16, mode: common.Fp32SubnormalMode) u16 {
+            return if (mode == .ftz and (bits & 0x7f80) == 0) (bits & 0x8000) else bits;
+        }
+    }.call;
     const LS = test_operands.LayoutSpec;
 
     const edge16 = [_]u16{
@@ -3941,8 +3951,8 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
         a_vals[5] = 0xb301;
         b_vals[5] = 0x3fc0;
         for (0..n) |i| {
-            a_f32[i] = if ((a_vals[i] & 0x7f80) == 0) qs.bf16ToF32(a_vals[i] & 0x8000) else qs.bf16ToF32(a_vals[i]);
-            b_f32[i] = if ((b_vals[i] & 0x7f80) == 0) qs.bf16ToF32(b_vals[i] & 0x8000) else qs.bf16ToF32(b_vals[i]);
+            a_f32[i] = qs.bf16ToF32(flushBf16IfFtz(a_vals[i], fp32_mode));
+            b_f32[i] = qs.bf16ToF32(flushBf16IfFtz(b_vals[i], fp32_mode));
         }
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1328_0100 + n });
         defer case.deinit();
@@ -3999,24 +4009,21 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
                 try std.testing.expect((got_add[i] & 0x7fff) > 0x7f80);
                 want_add[i] = got_add[i];
             } else {
-                const raw_bits = qs.f32ToBf16(add_r);
-                want_add[i] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                want_add[i] = flushBf16IfFtz(qs.f32ToBf16(add_r), fp32_mode);
             }
             const mul_r = af * bf;
             if (std.math.isNan(mul_r)) {
                 try std.testing.expect((got_mul[i] & 0x7fff) > 0x7f80);
                 want_mul[i] = got_mul[i];
             } else {
-                const raw_bits = qs.f32ToBf16(mul_r);
-                want_mul[i] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                want_mul[i] = flushBf16IfFtz(qs.f32ToBf16(mul_r), fp32_mode);
             }
             const rf = ref_silu_f32[i];
             if (std.math.isNan(rf)) {
                 try std.testing.expect((got_silu[i] & 0x7fff) > 0x7f80);
                 want_silu[i] = got_silu[i];
             } else {
-                const raw_bits = qs.f32ToBf16(rf);
-                want_silu[i] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                want_silu[i] = flushBf16IfFtz(qs.f32ToBf16(rf), fp32_mode);
             }
         }
         try out_add.expectEqual(u16, &want_add);
@@ -4034,8 +4041,8 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
         const a_vals = [_]u16{ 0x3f00, 0xb301, 0x8000, 0x7fc5 }; // +0.5, -3.0035e-8, -0.0, payload NaN
         var a_f32: [4]f32 = undefined;
         var b_f32: [16]f32 = undefined;
-        for (0..4) |r| a_f32[r] = if ((a_vals[r] & 0x7f80) == 0) qs.bf16ToF32(a_vals[r] & 0x8000) else qs.bf16ToF32(a_vals[r]);
-        for (0..16) |c| b_f32[c] = if ((edge16[c] & 0x7f80) == 0) qs.bf16ToF32(edge16[c] & 0x8000) else qs.bf16ToF32(edge16[c]);
+        for (0..4) |r| a_f32[r] = qs.bf16ToF32(flushBf16IfFtz(a_vals[r], fp32_mode));
+        for (0..16) |c| b_f32[c] = qs.bf16ToF32(flushBf16IfFtz(edge16[c], fp32_mode));
         const ta = try case.input("ba", .bfloat16, &.{ d.R, d.U }, .{
             .layout = LS.fromContract(qs.ops.elemwise_broadcast_contract, .a, .bcast_bf16),
             .set = .{ .literal_u16 = &a_vals },
@@ -4096,32 +4103,28 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
                     try std.testing.expect((got_add[idx] & 0x7fff) > 0x7f80);
                     want_add[idx] = got_add[idx];
                 } else {
-                    const raw_bits = qs.f32ToBf16(add_r);
-                    want_add[idx] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                    want_add[idx] = flushBf16IfFtz(qs.f32ToBf16(add_r), fp32_mode);
                 }
                 const sub_r = af - bf;
                 if (std.math.isNan(sub_r)) {
                     try std.testing.expect((got_sub[idx] & 0x7fff) > 0x7f80);
                     want_sub[idx] = got_sub[idx];
                 } else {
-                    const raw_bits = qs.f32ToBf16(sub_r);
-                    want_sub[idx] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                    want_sub[idx] = flushBf16IfFtz(qs.f32ToBf16(sub_r), fp32_mode);
                 }
                 const div_r = af / bf;
                 if (std.math.isNan(div_r)) {
                     try std.testing.expect((got_div[idx] & 0x7fff) > 0x7f80);
                     want_div[idx] = got_div[idx];
                 } else {
-                    const raw_bits = qs.f32ToBf16(div_r);
-                    want_div[idx] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                    want_div[idx] = flushBf16IfFtz(qs.f32ToBf16(div_r), fp32_mode);
                 }
                 const rf = ref_silu_f32[idx];
                 if (std.math.isNan(rf)) {
                     try std.testing.expect((got_silu[idx] & 0x7fff) > 0x7f80);
                     want_silu[idx] = got_silu[idx];
                 } else {
-                    const raw_bits = qs.f32ToBf16(rf);
-                    want_silu[idx] = if ((raw_bits & 0x7f80) == 0) (raw_bits & 0x8000) else raw_bits;
+                    want_silu[idx] = flushBf16IfFtz(qs.f32ToBf16(rf), fp32_mode);
                 }
             }
         }
@@ -4153,7 +4156,7 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
         for (0..65536) |idx| {
             const bits: u16 = @intCast(idx);
             all_a[idx] = bits;
-            all_a_f32[idx] = if ((bits & 0x7f80) == 0) qs.bf16ToF32(bits & 0x8000) else qs.bf16ToF32(bits);
+            all_a_f32[idx] = qs.bf16ToF32(flushBf16IfFtz(bits, fp32_mode));
             all_b[idx] = b_val_u16;
         }
         const ta_bf = try case.input("all_a_bf", .bfloat16, &.{d.ALL}, .{
@@ -4206,8 +4209,7 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
                 try std.testing.expect((got_bc[idx] & 0x7fff) > 0x7f80);
                 want[idx] = got_v8[idx];
             } else {
-                const raw = qs.f32ToBf16(rf);
-                want[idx] = if ((raw & 0x7f80) == 0) (raw & 0x8000) else raw;
+                want[idx] = flushBf16IfFtz(qs.f32ToBf16(rf), fp32_mode);
             }
         }
         try out_v8.expectEqual(u16, want);
