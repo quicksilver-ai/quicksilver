@@ -1138,18 +1138,18 @@ static void f_c64_vecdot_flip(const row *r) {
 // FORM: pad_reflect_1468 seeds=1 rank=1..2 param=0..8
 static void f_pad_reflect_1468(const row *r) {
     int p=r->param;
-    mlx_array a=in(r,0);
+    mlx_array a=in(r,0), pv=mlx_array_new_float(0.0f);
     if(p<=3) {
         int ax[1]={0}, lo[1]={p<2?1:5}, hi[1]={p<2?1:4};
-        RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,none,(p%2==0)?"reflect":"symmetric",s));
+        RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,pv,(p%2==0)?"reflect":"symmetric",s));
     } else if(p<=5) {
         int ax[2]={0,1}, lo[2]={1,0}, hi[2]={2,1};
-        RUN(mlx_pad(&y,a,ax,2,lo,2,hi,2,none,p==4?"reflect":"symmetric",s));
+        RUN(mlx_pad(&y,a,ax,2,lo,2,hi,2,pv,p==4?"reflect":"symmetric",s));
     } else if(p<=7) {
-        RUN(mlx_pad_symmetric(&y,a,2,none,p==6?"reflect":"symmetric",s));
+        RUN(mlx_pad_symmetric(&y,a,2,pv,p==6?"reflect":"symmetric",s));
     } else {
         int ax[1]={0}, lo[1]={2}, hi[1]={2};
-        RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,none,"reflect",s));
+        RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,pv,"reflect",s));
     }
-    release(a);
+    release(a); release(pv);
 }
