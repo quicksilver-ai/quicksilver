@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `MU-2`: Precompiled Metal kernel GPU-test / parity coverage gate (#667).
+//! `MU-2`: Precompiled Metal kernel GPU-test coverage gate (#667).
 //!
 //! Enforces 100% coverage of every Quicksilver-authored precompiled Metal kernel declared in
-//! `src/metal_units.zig` (static units with `is_stock_mlx == false` and all generated KGDAG
-//! fusion units) against the single-owner inventory `src/zigcheck/kernel_gpu_coverage.tsv`.
+//! `src/metal_units.zig` (static units with `is_stock_mlx == false`, including Quicksilver-written
+//! `source = flatten` units such as `qs_mlx_compiled_act.metal` and `qs_mlx_compiled_extra.metal`,
+//! plus all generated KGDAG fusion units) against `src/zigcheck/kernel_gpu_coverage.tsv`.
+//!
+//! Actual GPU dispatch proof is enforced at runtime by the live GPU test binaries
+//! (`src/gpu_tests/kernel_coverage_gate.zig` for `gpu-test` rows and
+//! `packages/groups/qwen4/src/tests_parity.zig` for `qwen4-fus-parity` rows) via the
+//! zero-product-cost `builtin.is_test` dispatch recorder in `src/encoder.zig` / `src/replay.zig`.
 //!
 //! Fails closed with row ID `MU-2` on:
 //! 1. Any Quicksilver-authored precompiled Metal kernel missing from `kernel_gpu_coverage.tsv`
 //!    (or whose recorded unit name disagrees with `metal_units.units`).
 //! 2. Any stale or duplicate entry in `kernel_gpu_coverage.tsv` that no longer exists in
 //!    `metal_units.units`.
-//! 3. Any coverage row whose witness (`<rel_path>::<token>`) does not point to a live GPU test /
-//!    parity file (`src/gpu_tests/*.zig` or `packages/groups/qwen4/src/*.zig`) containing `<token>`.
+//! 3. Any coverage row whose suite column is not an admitted live GPU suite (`gpu-test` or
+//!    `qwen4-fus-parity`).
 
 const std = @import("std");
 const metal_units = @import("metal_units");
@@ -28,11 +34,6 @@ pub const UnitView = struct {
     is_generated: bool = false,
     is_stock_mlx: bool = false,
     precompiled: bool = true,
-};
-
-pub const FileView = struct {
-    rel_path: []const u8,
-    bytes: []const u8,
 };
 
 fn isIdentChar(ch: u8) bool {
@@ -60,6 +61,22 @@ fn isWordBoundaryBefore(s: []const u8, idx: usize) bool {
     return idx == 0 or !isIdentChar(s[idx - 1]);
 }
 
+/// Returns true when `mbody` contains `host_name(<ws><param><ws>)` (handles multiline macro
+/// continuations such as Stock MLX `defines.h`'s `[[host_name( name)]]`).
+fn bodyHasHostNameParam(mbody: []const u8, param: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, mbody, pos, "host_name(")) |idx| {
+        pos = idx + "host_name(".len;
+        const p0 = skipWs(mbody, pos);
+        const id = readIdent(mbody, p0) orelse continue;
+        const after = skipWs(mbody, id.end);
+        if (after < mbody.len and mbody[after] == ')' and std.mem.eql(u8, id.text, param)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Find `<kw> <ident>(` or `<kw1> <kw2> <ident>(` inside `line`.
 fn findVoidKernelDecl(line: []const u8, prefix: []const u8) ?[]const u8 {
     var pos: usize = 0;
@@ -76,6 +93,32 @@ fn findVoidKernelDecl(line: []const u8, prefix: []const u8) ?[]const u8 {
     return null;
 }
 
+const FusedMacroKind = enum {
+    unary_float, // (opname, ...) -> v_<opname>{bfloat16bfloat16,float16float16,float32float32}
+    binary_float, // (op) -> vv_<op>{bfloat16,float16,float32}
+    binary_typed_arg1, // (op, tname, ...) -> vv_<op><tname>
+    binary_typed_arg2, // (op, ptype, tname, ...) -> vv_<op><tname>
+};
+
+fn readNthIdentArg(s: []const u8, lp_idx: usize, target_index: usize) ?[]const u8 {
+    var pos = lp_idx + 1;
+    var cur_idx: usize = 0;
+    while (pos < s.len) {
+        pos = skipWs(s, pos);
+        if (pos >= s.len or s[pos] == ')') return null;
+        if (s[pos] == '"') pos += 1;
+        const id = readIdent(s, pos) orelse return null;
+        if (cur_idx == target_index) return id.text;
+        pos = id.end;
+        if (pos < s.len and s[pos] == '"') pos += 1;
+        pos = skipWs(s, pos);
+        if (pos >= s.len or s[pos] != ',') return null;
+        pos += 1;
+        cur_idx += 1;
+    }
+    return null;
+}
+
 /// Extract all non-template Metal kernel entry names from an assembled unit MSL source.
 /// Supports:
 /// - `QS_KERNEL <name>(`
@@ -83,6 +126,8 @@ fn findVoidKernelDecl(line: []const u8, prefix: []const u8) ?[]const u8 {
 /// - `host_name("<name>")`
 /// - File-local `#define MACRO(NAME, ...) ... kernel void NAME(` / `host_name(NAME)`
 /// - File-local `#define MACRO(ARG) ... kernel void <prefix>##ARG(`
+/// - Compiled-activation functor instantiation macros (`instantiate_{compiled,extra}_{u1,b2}_*`),
+///   extracting each Quicksilver fused op × declared dtype primary kernel (`v_*` / `vv_*`).
 pub fn extractKernelsFromSource(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -128,6 +173,8 @@ pub fn extractKernelsFromSource(
     defer macros_first_arg.deinit(allocator);
     var macros_prefix_paste: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer macros_prefix_paste.deinit(allocator);
+    var macros_fused: std.StringHashMapUnmanaged(FusedMacroKind) = .empty;
+    defer macros_fused.deinit(allocator);
 
     for (logical.items) |line| {
         const st = std.mem.trim(u8, line, " \t\r");
@@ -142,11 +189,7 @@ pub fn extractKernelsFromSource(
         const mbody = st[close_paren + 1 ..];
 
         // Pattern A: body contains `host_name(a0)` or `kernel void a0(` or `QS_KERNEL a0(`.
-        var is_first_arg = false;
-        var hn_buf: [128]u8 = undefined;
-        if (std.fmt.bufPrint(&hn_buf, "host_name({s})", .{a0.text})) |pat| {
-            if (std.mem.indexOf(u8, mbody, pat) != null) is_first_arg = true;
-        } else |_| {}
+        var is_first_arg = bodyHasHostNameParam(mbody, a0.text);
         if (!is_first_arg) {
             if (findVoidKernelDecl(mbody, "kernel void")) |kn| {
                 if (std.mem.eql(u8, kn, a0.text)) is_first_arg = true;
@@ -175,6 +218,25 @@ pub fn extractKernelsFromSource(
                 }
             }
         } else |_| {}
+
+        // Pattern C: compiled-activation functor instantiation macros (qs_mlx_compiled_{act,extra}.metal).
+        if (std.mem.indexOf(u8, mbody, "bfloat16, bfloat16_t") != null and
+            std.mem.indexOf(u8, mbody, "float16, float16_t") != null and
+            std.mem.indexOf(u8, mbody, "float32, float") != null)
+        {
+            try macros_fused.put(allocator, mname.text, .unary_float);
+        } else if (std.mem.indexOf(u8, mbody, "bfloat16, bfloat16_t") != null and
+            std.mem.indexOf(u8, mbody, "float16, half") != null and
+            std.mem.indexOf(u8, mbody, "float32, float") != null)
+        {
+            try macros_fused.put(allocator, mname.text, .binary_float);
+        } else if (std.mem.indexOf(u8, mbody, "instantiate_kernel(\"vv_\"") != null) {
+            if (std.mem.indexOf(u8, mbody, "binary_param_vv") != null) {
+                try macros_fused.put(allocator, mname.text, .binary_typed_arg2);
+            } else {
+                try macros_fused.put(allocator, mname.text, .binary_typed_arg1);
+            }
+        }
     }
 
     // 3. Collect unique kernel names in declaration order.
@@ -204,6 +266,41 @@ pub fn extractKernelsFromSource(
         if (readIdent(st, 0)) |head| {
             const lp = skipWs(st, head.end);
             if (lp < st.len and st[lp] == '(') {
+                if (macros_fused.get(head.text)) |fkind| {
+                    if (readNthIdentArg(st, lp, 0)) |op_name| {
+                        switch (fkind) {
+                            .unary_float => {
+                                for ([_][]const u8{ "bfloat16bfloat16", "float16float16", "float32float32" }) |dt_sfx| {
+                                    const full = try std.fmt.allocPrint(allocator, "v_{s}{s}", .{ op_name, dt_sfx });
+                                    defer allocator.free(full);
+                                    try Helper.addName(allocator, &seen, out, full);
+                                }
+                            },
+                            .binary_float => {
+                                for ([_][]const u8{ "bfloat16", "float16", "float32" }) |dt_sfx| {
+                                    const full = try std.fmt.allocPrint(allocator, "vv_{s}{s}", .{ op_name, dt_sfx });
+                                    defer allocator.free(full);
+                                    try Helper.addName(allocator, &seen, out, full);
+                                }
+                            },
+                            .binary_typed_arg1 => {
+                                if (readNthIdentArg(st, lp, 1)) |tname| {
+                                    const full = try std.fmt.allocPrint(allocator, "vv_{s}{s}", .{ op_name, tname });
+                                    defer allocator.free(full);
+                                    try Helper.addName(allocator, &seen, out, full);
+                                }
+                            },
+                            .binary_typed_arg2 => {
+                                if (readNthIdentArg(st, lp, 2)) |tname| {
+                                    const full = try std.fmt.allocPrint(allocator, "vv_{s}{s}", .{ op_name, tname });
+                                    defer allocator.free(full);
+                                    try Helper.addName(allocator, &seen, out, full);
+                                }
+                            },
+                        }
+                        continue;
+                    }
+                }
                 var arg_pos = skipWs(st, lp + 1);
                 if (arg_pos < st.len and st[arg_pos] == '"') arg_pos += 1;
                 if (readIdent(st, arg_pos)) |arg0| {
@@ -256,17 +353,21 @@ pub fn extractKernelsFromSource(
             }
         }
 
-        // Skip templated definitions (`template <...>` in previous 3 logical lines).
+        // Skip templated definitions (`template <...>` within preceding lines before `;` or `}`).
         var is_template = false;
-        const start_prev = if (i >= 3) i - 3 else 0;
-        for (logical.items[start_prev..i]) |prev_line| {
-            const pt = std.mem.trim(u8, prev_line, " \t\r");
+        var back: usize = i;
+        var steps: usize = 0;
+        while (back > 0 and steps < 10) : (steps += 1) {
+            back -= 1;
+            const pt = std.mem.trim(u8, logical.items[back], " \t\r");
+            if (pt.len == 0 or std.mem.startsWith(u8, pt, "//")) continue;
             if (std.mem.startsWith(u8, pt, "template") and
                 (pt.len == "template".len or pt["template".len] == '<' or pt["template".len] == ' ' or pt["template".len] == '\t'))
             {
                 is_template = true;
                 break;
             }
+            if (std.mem.endsWith(u8, pt, "}") or std.mem.endsWith(u8, pt, ";")) break;
         }
         if (is_template) continue;
 
@@ -287,28 +388,38 @@ pub fn extractKernelsFromSource(
     }
 }
 
-fn isAllowedWitnessPath(rel_path: []const u8) bool {
-    return std.mem.startsWith(u8, rel_path, "src/gpu_tests/") or
-        std.mem.startsWith(u8, rel_path, "packages/groups/qwen4/src/");
+fn isAllowedSuite(suite: []const u8) bool {
+    return std.mem.eql(u8, suite, "gpu-test") or
+        std.mem.eql(u8, suite, "qwen4-fus-parity");
+}
+
+fn isAllowedCap(cap: []const u8) bool {
+    if (std.mem.eql(u8, cap, "any") or
+        std.mem.eql(u8, cap, "nax") or
+        std.mem.eql(u8, cap, "m5"))
+    {
+        return true;
+    }
+    const unreached_pfx = "unreached:";
+    if (std.mem.startsWith(u8, cap, unreached_pfx) and cap.len > unreached_pfx.len) {
+        for (cap[unreached_pfx.len..]) |ch| {
+            if (ch <= ' ' or ch >= 0x7f) return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 /// Core testable checker: verifies 1-to-1 bijection between Quicksilver-authored precompiled
-/// Metal kernels in `units` and `tsv_bytes`, plus live witness existence in `files`.
+/// Metal kernels in `units` and `tsv_bytes`, plus admitted GPU suite ownership (live dispatch
+/// proof is enforced inside each GPU binary via `qs.encoder.wasKernelDispatchedForTest`).
 pub fn checkUnitsAndTsv(
     allocator: std.mem.Allocator,
     units: []const UnitView,
     tsv_bytes: []const u8,
-    files: []const FileView,
     report: *root.Report,
 ) !void {
-    // 1. Index walked repo files by relative path.
-    var file_map: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer file_map.deinit(allocator);
-    for (files) |f| {
-        try file_map.put(allocator, f.rel_path, f.bytes);
-    }
-
-    // 2. Collect every Quicksilver-authored precompiled Metal kernel: kernel_name -> unit_name.
+    // 1. Collect every Quicksilver-authored precompiled Metal kernel: kernel_name -> unit_name.
     var expected: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer {
         var it = expected.keyIterator();
@@ -342,7 +453,7 @@ pub fn checkUnitsAndTsv(
         }
     }
 
-    // 3. Parse TSV rows and verify no duplicates, no stale rows, matching unit, and valid witness.
+    // 2. Parse TSV rows and verify no duplicates, no stale rows, matching unit, and admitted suite.
     var covered: std.StringHashMapUnmanaged(void) = .empty;
     defer covered.deinit(allocator);
 
@@ -355,19 +466,23 @@ pub fn checkUnitsAndTsv(
 
         var cols = std.mem.splitScalar(u8, line, '\t');
         const kname = cols.next() orelse {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing kernel name)", "");
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", "");
             continue;
         };
         const uname = cols.next() orelse {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing unit name)", kname);
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing unit; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
             continue;
         };
-        const witness = cols.next() orelse {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing test witness)", kname);
+        const suite = cols.next() orelse {
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing suite; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
+            continue;
+        };
+        const cap = cols.next() orelse {
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing host capability; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
             continue;
         };
         if (cols.next() != null) {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (extra column)", kname);
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (extra column; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
             continue;
         }
 
@@ -390,27 +505,14 @@ pub fn checkUnitsAndTsv(
             try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", msg, kname);
         }
 
-        // Verify witness `<rel_path>::<token>` points to a real GPU test / parity file containing `<token>`.
-        const sep = std.mem.indexOf(u8, witness, "::") orelse {
-            const msg = try std.fmt.allocPrint(allocator, "invalid witness '{s}' for kernel '{s}' (expected '<rel_path>::<token>')", .{ witness, kname });
+        if (!isAllowedSuite(suite)) {
+            const msg = try std.fmt.allocPrint(allocator, "invalid GPU suite '{s}' for kernel '{s}' (expected 'gpu-test' or 'qwen4-fus-parity')", .{ suite, kname });
             defer allocator.free(msg);
             try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", msg, kname);
-            continue;
-        };
-        const w_path = witness[0..sep];
-        const w_tok = witness[sep + 2 ..];
-        if (!isAllowedWitnessPath(w_path) or w_tok.len == 0) {
-            const msg = try std.fmt.allocPrint(allocator, "witness '{s}' for kernel '{s}' must cite src/gpu_tests/ or packages/groups/qwen4/src/", .{ witness, kname });
-            defer allocator.free(msg);
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", msg, kname);
-        } else if (file_map.get(w_path)) |w_bytes| {
-            if (std.mem.indexOf(u8, w_bytes, w_tok) == null) {
-                const msg = try std.fmt.allocPrint(allocator, "witness token '{s}' for kernel '{s}' not found in '{s}'", .{ w_tok, kname, w_path });
-                defer allocator.free(msg);
-                try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", msg, kname);
-            }
-        } else {
-            const msg = try std.fmt.allocPrint(allocator, "witness file '{s}' for kernel '{s}' does not exist", .{ w_path, kname });
+        }
+
+        if (!isAllowedCap(cap)) {
+            const msg = try std.fmt.allocPrint(allocator, "invalid host capability '{s}' for kernel '{s}' (expected 'any', 'nax', 'm5', or 'unreached:<reason>')", .{ cap, kname });
             defer allocator.free(msg);
             try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", msg, kname);
         }
@@ -418,14 +520,14 @@ pub fn checkUnitsAndTsv(
         try covered.put(allocator, kname, {});
     }
 
-    // 4. Every extracted precompiled kernel MUST be covered.
+    // 3. Every extracted precompiled kernel MUST be covered.
     var exp_it = expected.iterator();
     while (exp_it.next()) |entry| {
         if (!covered.contains(entry.key_ptr.*)) {
             const msg = try std.fmt.allocPrint(
                 allocator,
-                "precompiled Metal kernel '{s}' in unit '{s}' has no GPU test / parity coverage row in {s}",
-                .{ entry.key_ptr.*, entry.value_ptr.*, COVERAGE_TSV_PATH },
+                "precompiled Metal kernel '{s}' in unit '{s}' has no coverage row in {s} (add: {s}\\t{s}\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)",
+                .{ entry.key_ptr.*, entry.value_ptr.*, COVERAGE_TSV_PATH, entry.key_ptr.*, entry.value_ptr.* },
             );
             defer allocator.free(msg);
             try report.addFinding(allocator, "src/metal_units.zig", 1, 1, "MU-2", msg, entry.key_ptr.*);
@@ -449,12 +551,6 @@ pub fn checkRepoFiles(
     }
     if (!has_metal_units) return;
 
-    var views = try allocator.alloc(FileView, walked.len);
-    defer allocator.free(views);
-    for (walked, 0..) |f, i| {
-        views[i] = .{ .rel_path = f.rel_path, .bytes = f.bytes };
-    }
-
     var unit_views = try allocator.alloc(UnitView, metal_units.units.len);
     defer allocator.free(unit_views);
     for (metal_units.units, 0..) |u, i| {
@@ -468,18 +564,28 @@ pub fn checkRepoFiles(
         };
     }
 
-    try checkUnitsAndTsv(allocator, unit_views, COVERAGE_TSV, views, report);
+    try checkUnitsAndTsv(allocator, unit_views, COVERAGE_TSV, report);
 }
 
-test "MU-2: extracts all 5 kernel declaration styles and skips templates" {
+test "MU-2: extracts all kernel declaration styles, multiline templates, and compiled fused macros" {
     const a = std.testing.allocator;
     const sample =
-        \\#define MY_INST(name, fn, ...) template [[host_name(name)]] [[kernel]] decltype(fn<__VA_ARGS__>) fn<__VA_ARGS__>;
+        \\#define MY_INST(name, fn, ...) template [[host_name(  name)]] [[kernel]] decltype(fn<__VA_ARGS__>) fn<__VA_ARGS__>;
         \\#define MY_MULTI(N) kernel void qs_multi_##N(device float* x [[buffer(0)]]) {}
-        \\template <int K>
-        \\[[kernel]] void qs_templated_impl(device float* x [[buffer(0)]]) {}
-        \\MY_INST("qs_inst_a", qs_templated_impl, 4)
+        \\#define MY_U1_FLOAT(opname, op) \
+        \\  my_u1(opname, op, bfloat16, bfloat16_t) \
+        \\  my_u1(opname, op, float16, float16_t) \
+        \\  my_u1(opname, op, float32, float)
+        \\template <
+        \\    typename T,
+        \\    typename U,
+        \\    typename Op,
+        \\    int N = 1,
+        \\    typename IdxT = int64_t>
+        \\[[kernel]] void qs_multiline_template_impl(device float* x [[buffer(0)]]) {}
+        \\MY_INST("qs_inst_a", qs_multiline_template_impl, 4)
         \\MY_MULTI(2)
+        \\MY_U1_FLOAT(FusedDemo, FusedDemo)
         \\QS_KERNEL qs_portable_k(device float* x [[buffer(0)]]) {}
         \\kernel void qs_direct_k(device float* x [[buffer(0)]]) {}
         \\[[kernel, max_total_threads_per_threadgroup(128)]]
@@ -491,61 +597,62 @@ test "MU-2: extracts all 5 kernel declaration styles and skips templates" {
         ks.deinit(a);
     }
     try extractKernelsFromSource(a, sample, &ks);
-    try std.testing.expectEqual(@as(usize, 5), ks.items.len);
+    try std.testing.expectEqual(@as(usize, 8), ks.items.len);
     try std.testing.expectEqualStrings("qs_inst_a", ks.items[0]);
     try std.testing.expectEqualStrings("qs_multi_2", ks.items[1]);
-    try std.testing.expectEqualStrings("qs_portable_k", ks.items[2]);
-    try std.testing.expectEqualStrings("qs_direct_k", ks.items[3]);
-    try std.testing.expectEqualStrings("qs_attr_k", ks.items[4]);
+    try std.testing.expectEqualStrings("v_FusedDemobfloat16bfloat16", ks.items[2]);
+    try std.testing.expectEqualStrings("v_FusedDemofloat16float16", ks.items[3]);
+    try std.testing.expectEqualStrings("v_FusedDemofloat32float32", ks.items[4]);
+    try std.testing.expectEqualStrings("qs_portable_k", ks.items[5]);
+    try std.testing.expectEqualStrings("qs_direct_k", ks.items[6]);
+    try std.testing.expectEqualStrings("qs_attr_k", ks.items[7]);
 }
 
-test "MU-2: catches uncovered kernel, stale row, and phantom witness while ignoring stock MLX units" {
+test "MU-2: catches uncovered kernel (with row format hint), stale row, and invalid suite while ignoring stock MLX" {
     const a = std.testing.allocator;
     const units = [_]UnitView{
         .{ .name = "qs_demo.qk.hpp", .source = "kernel void qs_demo_a() {}\nkernel void qs_demo_b() {}\n" },
         .{ .name = "qs_mlx_stock_demo.metal", .source = "kernel void stock_only() {}\n", .is_stock_mlx = true },
         .{ .name = "gen_demo.metal", .fn_name = "qs_fus__gen_demo", .source = "", .is_generated = true },
     };
-    const files = [_]FileView{
-        .{ .rel_path = "src/gpu_tests/demo.zig", .bytes = "test \"gpu: qs_demo_a and qs_fus__gen_demo\" {}\n" },
-    };
 
-    // 1. Passing bijection
+    // 1. Passing bijection (including `unreached:<reason>`)
     {
         const good_tsv =
-            "qs_demo_a\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::qs_demo_a\n" ++
-            "qs_demo_b\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::qs_demo_a\n" ++
-            "qs_fus__gen_demo\tgen_demo.metal\tsrc/gpu_tests/demo.zig::qs_fus__gen_demo\n";
+            "qs_demo_a\tqs_demo.qk.hpp\tgpu-test\tany\n" ++
+            "qs_demo_b\tqs_demo.qk.hpp\tgpu-test\tunreached:#1302-native-only\n" ++
+            "qs_fus__gen_demo\tgen_demo.metal\tqwen4-fus-parity\tm5\n";
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkUnitsAndTsv(a, &units, good_tsv, &files, &rep);
+        try checkUnitsAndTsv(a, &units, good_tsv, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
-    // 2. Missing kernel (`qs_demo_b` omitted) -> fails MU-2
+    // 2. Missing kernel (`qs_demo_b` omitted) -> fails MU-2 and prints row format hint
     {
         const missing_tsv =
-            "qs_demo_a\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::qs_demo_a\n" ++
-            "qs_fus__gen_demo\tgen_demo.metal\tsrc/gpu_tests/demo.zig::qs_fus__gen_demo\n";
+            "qs_demo_a\tqs_demo.qk.hpp\tgpu-test\tany\n" ++
+            "qs_fus__gen_demo\tgen_demo.metal\tqwen4-fus-parity\tnax\n";
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkUnitsAndTsv(a, &units, missing_tsv, &files, &rep);
+        try checkUnitsAndTsv(a, &units, missing_tsv, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("MU-2", rep.findings.items[0].row_id);
         try std.testing.expectEqualStrings("qs_demo_b", rep.findings.items[0].decl);
+        try std.testing.expect(std.mem.indexOf(u8, rep.findings.items[0].message, "<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>") != null);
     }
 
-    // 3. Stale row (`qs_deleted_k`) + phantom witness (`nonexistent_test`) -> fails MU-2
+    // 3. Stale row (`qs_deleted_k`) + invalid suite (`token::fake`) + bare `unreached:` -> fails MU-2
     {
         const bad_tsv =
-            "qs_demo_a\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::nonexistent_test\n" ++
-            "qs_demo_b\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::qs_demo_a\n" ++
-            "qs_fus__gen_demo\tgen_demo.metal\tsrc/gpu_tests/demo.zig::qs_fus__gen_demo\n" ++
-            "qs_deleted_k\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::qs_demo_a\n";
+            "qs_demo_a\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::fake_token\tany\n" ++
+            "qs_demo_b\tqs_demo.qk.hpp\tgpu-test\tunreached:\n" ++
+            "qs_fus__gen_demo\tgen_demo.metal\tqwen4-fus-parity\tnax\n" ++
+            "qs_deleted_k\tqs_demo.qk.hpp\tgpu-test\tany\n";
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkUnitsAndTsv(a, &units, bad_tsv, &files, &rep);
-        try std.testing.expectEqual(@as(usize, 2), rep.findings.items.len);
+        try checkUnitsAndTsv(a, &units, bad_tsv, &rep);
+        try std.testing.expectEqual(@as(usize, 3), rep.findings.items.len);
     }
 }
 
@@ -568,15 +675,12 @@ test "error-path: extractKernelsFromSource, checkUnitsAndTsv, checkRepoFiles" {
             const units = [_]UnitView{
                 .{ .name = "qs_ep.qk.hpp", .source = sample },
             };
-            const files = [_]FileView{
-                .{ .rel_path = "src/gpu_tests/ep.zig", .bytes = "test \"qs_ep_a\" {}\n" },
-            };
             const tsv =
-                "qs_ep_a\tqs_ep.qk.hpp\tsrc/gpu_tests/ep.zig::qs_ep_a\n" ++
-                "qs_ep_b\tqs_ep.qk.hpp\tsrc/gpu_tests/ep.zig::qs_ep_a\n";
+                "qs_ep_a\tqs_ep.qk.hpp\tgpu-test\tany\n" ++
+                "qs_ep_b\tqs_ep.qk.hpp\tgpu-test\tnax\n";
             var rep: root.Report = .{};
             defer rep.deinit(a);
-            try checkUnitsAndTsv(a, &units, tsv, &files, &rep);
+            try checkUnitsAndTsv(a, &units, tsv, &rep);
 
             const non_repo = [_]walk.WalkedFile{
                 .{ .rel_path = @constCast("src/other.zig"), .bytes = @constCast("") },

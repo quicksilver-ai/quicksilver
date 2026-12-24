@@ -4039,6 +4039,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qwen4_parity_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
+    qwen4_parity_mod.addAnonymousImport("kernel_gpu_coverage.tsv", .{ .root_source_file = b.path("src/zigcheck/kernel_gpu_coverage.tsv") });
     const qwen4_parity_tests = addQsTest(b, "qwen4-fus-parity", qwen4_parity_mod, filters);
     const run_qwen4_parity = b.addRunArtifact(qwen4_parity_tests);
     run_qwen4_parity.has_side_effects = true;
