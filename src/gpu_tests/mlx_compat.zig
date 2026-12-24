@@ -3835,6 +3835,78 @@ test "gpu: #1514 KV caches get page-exact buffers through start, growth, leave, 
     _ = m.mlx_array_free(two);
 }
 
+test "gpu: #1514 a compiled function starts and grows a KV cache in page-exact buffers, a captured zero array included" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.gpuStream();
+    const chunk = [_]c_int{ 1, 8, 2048, 128 };
+    // The captured array stays zeros: writing into it makes a new array.
+    var captured = m.mlx_array_new();
+    defer _ = m.mlx_array_free(captured);
+    try ok(@as(c_int, 0), m.mlx_zeros(&captured, &chunk, 4, .float16, s));
+    const f = struct {
+        // Outputs: a cache started in new zeros, one started in the captured zeros, and the first one grown.
+        fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, raw: ?*anyopaque) callconv(.c) c_int {
+            const zeros: *const m.mlx_array = @ptrCast(@alignCast(raw.?));
+            const st = m.gpuStream();
+            var a: [6]m.mlx_array = undefined;
+            for (&a) |*v| v.* = m.mlx_array_new();
+            defer for (a) |v| {
+                _ = m.mlx_array_free(v);
+            };
+            const from = [_]c_int{ 0, 0, 0, 0 };
+            const to = [_]c_int{ 1, 8, 2, 128 };
+            const step = [_]c_int{ 1, 1, 1, 1 };
+            if (m.mlx_vector_array_get(&a[0], inp, 0) != 0) return -1;
+            if (m.mlx_zeros(&a[1], &chunk, 4, .float16, st) != 0) return -1;
+            if (m.mlx_slice_update(&a[2], a[1], a[0], &from, 4, &to, 4, &step, 4, st) != 0) return -1;
+            if (m.mlx_slice_update(&a[3], zeros.*, a[0], &from, 4, &to, 4, &step, 4, st) != 0) return -1;
+            if (m.mlx_zeros(&a[4], &[_]c_int{ 1, 8, 256, 128 }, 4, .float16, st) != 0) return -1;
+            const both = m.mlx_vector_array_new_data(&[_]m.mlx_array{ a[2], a[4] }, 2);
+            defer _ = m.mlx_vector_array_free(both);
+            if (m.mlx_concatenate_axis(&a[5], both, 2, st) != 0) return -1;
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+            res.* = m.mlx_vector_array_new_data(&[_]m.mlx_array{ a[2], a[3], a[5] }, 3);
+            return 0;
+        }
+    }.call;
+    const eager = m.mlx_closure_new_func_payload(f, &captured, null);
+    defer _ = m.mlx_closure_free(eager);
+    var fun = m.mlx_closure{ .ctx = null };
+    try ok(@as(c_int, 0), m.mlx_compile(&fun, eager, false));
+    defer _ = m.mlx_closure_free(fun);
+    for ([_]f32{ 3, 5 }) |v| {
+        const one = test_operands.mlxValues(&.{v}, &.{}, .float32);
+        defer _ = m.mlx_array_free(one);
+        var x = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x);
+        try ok(@as(c_int, 0), m.mlx_full(&x, &[_]c_int{ 1, 8, 2, 128 }, 4, one, .float16, s));
+        const ins = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(ins);
+        const before = m.kvAllocStats();
+        var outs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs);
+        try ok(@as(c_int, 0), m.mlx_closure_apply(&outs, fun, ins));
+        try ok(@as(c_int, 0), m.mlx_eval(outs));
+        try ok(before.n_born + 2, m.kvAllocStats().n_born);
+        try ok(before.n_grow + 1, m.kvAllocStats().n_grow);
+        for (0..3) |i| {
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            try ok(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, i));
+            try std.testing.expect(m.arrayIsExact(y));
+            var y32 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y32);
+            try ok(@as(c_int, 0), m.mlx_astype(&y32, y, .float32, s));
+            try ok(@as(c_int, 0), m.mlx_array_eval(y32));
+            const got = m.mlx_array_data_float32(y32) orelse return error.NoData;
+            try ok(v, got[0]);
+            try ok(@as(f32, 0), got[2 * 128]);
+        }
+        try std.testing.expect(!m.arrayIsExact(captured));
+    }
+}
+
 // Stock refuses this at the eval ("There is no Stream(gpu, N) in current thread."). Our streams accept every thread.
 test "gpu: #1484 two threads that work on one stream at once both get right values" {
     const m = qs.mlx;
