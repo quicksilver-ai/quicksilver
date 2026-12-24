@@ -1681,21 +1681,26 @@ fn sliceGpuView(src: *LogicalBox, starts: []const i32, slice_shape: []const i32,
     const data_size_i64 = (high_idx - low_idx) + 1;
     if (data_size_i64 < 0) return ext.Error.InvalidShape;
     const data_size: usize = @intCast(data_size_i64);
-    const byte_delta: usize = if (elem_off >= 0)
-        std.math.mul(usize, @intCast(elem_off), sm.byteSize()) catch return ext.Error.InvalidShape
-    else
+    const byte_delta = std.math.cast(isize, @as(i128, elem_off) * @as(i128, sm.byteSize())) orelse
         return ext.Error.InvalidShape;
 
     var shp: [MAX_DIMS]i32 = @splat(0);
     @memcpy(shp[0..nd], slice_shape[0..nd]);
     const chk = mlx.checkContiguityLayout(slice_shape[0..nd], out_strides[0..nd]);
+    var has_neg_non_singleton = false;
+    for (0..nd) |d| {
+        if (slice_shape[d] > 1 and out_strides[d] < 0) {
+            has_neg_non_singleton = true;
+            break;
+        }
+    }
     const view_layout: TensorLayout = .{
         .ndim = @intCast(nd),
         .shape = shp,
         .strides = out_strides,
         .data_size = data_size,
         .flags = .{
-            .contiguous = chk.row_contiguous or chk.col_contiguous or (sm.flags.contiguous and chk.no_broadcast_data_size == data_size),
+            .contiguous = !has_neg_non_singleton and (chk.row_contiguous or chk.col_contiguous or (sm.flags.contiguous and chk.no_broadcast_data_size == data_size)),
             .row_contiguous = chk.row_contiguous,
             .col_contiguous = chk.col_contiguous,
         },
