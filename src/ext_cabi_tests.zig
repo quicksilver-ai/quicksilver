@@ -1107,3 +1107,20 @@ test "ext_cabi: 31 qs_mlx_set_enable_tf32 / qs_mlx_get_enable_tf32 toggle, resto
     try expectCleared();
     try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_tf32());
 }
+
+test "ext_cabi: 32 qs_mlx_quantized_matmul_global_scale null and error contract" {
+    seedStale();
+    try std.testing.expectEqual(
+        @as(c_int, -1),
+        c_abi.qs_mlx_quantized_matmul_global_scale(null, null, null, null, null, true, false, 0, false, 0, "nvfp4", null, null),
+    );
+    try expectFreshError();
+
+    var out: ?*anyopaque = null;
+    seedStale();
+    try std.testing.expectEqual(
+        @as(c_int, -1),
+        c_abi.qs_mlx_quantized_matmul_global_scale(&out, null, null, null, null, true, false, 0, false, 0, "nvfp4", null, null),
+    );
+    try expectFreshError();
+}

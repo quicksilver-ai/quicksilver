@@ -209,6 +209,13 @@ pub const rows = [_]Row{
                 .reason = "test-only fixture compiler invokes zig cc to build test shared libraries",
                 .remover = "none: test-only helper in *_tests.zig",
             },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "FileLoadPool.ensureStartedLocked" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "std.Thread.spawn for parallel pread file-load worker pool (#1422), not a child process",
+                .remover = "none: in-process OS worker threads",
+            },
         },
         .include_tests = false,
         .rule = .{

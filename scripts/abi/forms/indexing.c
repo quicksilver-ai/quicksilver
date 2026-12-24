@@ -859,3 +859,25 @@ static void f_slice_update_refusals(const row *r) {
     emit_ints(r->id,refused,8);
     release(don3); release(don2); release(don1); release(extra5); release(extra1); release(big); release(out); release(src);
 }
+
+// mlx_take_along_axis with bool and float16/bfloat16/float32 index dtypes (#1468): param 0..3.
+// FORM: taa_nonint_1468 seeds=1 rank=2..2 param=0..3
+static void f_taa_nonint_1468(const row *r) {
+    int p=r->param;
+    mlx_array a=in(r,0);
+    if(p==0) {
+        static const unsigned char bm[3]={1,0,1};
+        mlx_array idx=mlx_array_new_data(bm,(int[]){1,3},2,MLX_BOOL);
+        RUN(mlx_take_along_axis(&y,a,idx,0,s));
+        release(idx);
+    } else {
+        static const float fv[6]={0.0f, 1.7f, -1.0f, 2.0f, 0.2f, 1.0f};
+        mlx_array idx_f=mlx_array_new_data(fv,(int[]){2,3},2,MLX_FLOAT32);
+        mlx_array idx=mlx_array_new();
+        mlx_dtype idt=(p==1)?MLX_FLOAT32:(p==2?MLX_FLOAT16:MLX_BFLOAT16);
+        OK(mlx_astype(&idx,idx_f,idt,s));
+        RUN(mlx_take_along_axis(&y,a,idx,0,s));
+        release(idx); release(idx_f);
+    }
+    release(a);
+}

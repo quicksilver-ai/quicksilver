@@ -125,6 +125,24 @@ int qs_mlx_set_enable_tf32(int enable);
 // Query effective TF32 setting (`0` = disabled, `1` = enabled, `-1` on invalid `MLX_ENABLE_TF32`
 // env value with `qs_ext_last_error()` set).
 int qs_mlx_get_enable_tf32(void);
+// Quantized matmul carrying an optional NVFP4 `global_scale` (`mlx-c`'s `mlx_quantized_matmul`
+// omits MLX 0.33.0's `global_scale` parameter). Each `*_ctx` pointer is the `.ctx` field of an
+// `mlx_array` or `mlx_stream` (`NULL` when omitted).
+// Returns 0 on success, -1 on error (sets `qs_ext_last_error()` and invokes the `mlx` error handler).
+int qs_mlx_quantized_matmul_global_scale(
+    void** res_ctx,
+    void* x_ctx,
+    void* w_ctx,
+    void* scales_ctx,
+    void* biases_ctx,
+    bool transpose,
+    bool has_group_size,
+    int group_size,
+    bool has_bits,
+    int bits,
+    const char* mode,
+    void* global_scale_ctx,
+    void* stream_ctx);
 
 // Stream-0 exclusive session holder contract:
 // While a thread holds an open `NativeDirectSession` or `NativeGraph` replay on stream 0,

@@ -418,8 +418,9 @@ static void f_gather_qqmm_ext(const row *r) {
 }
 
 // Empty-input parity for mlx_qqmm and mlx_gather_qqmm (#1468/#1484):
-// param: 0=qqmm M=0, 1=qqmm N=0, 2=qqmm K=0, 3=gather_qqmm M=0, 4=gather_qqmm empty indices.
-// FORM: qqmm_empty_1468 seeds=1 rank=1..1 param=0..4
+// param: 0=qqmm M=0, 1=qqmm N=0, 3=gather_qqmm M=0, 4=gather_qqmm empty indices.
+// (K=0 is covered in GPU tests; Stock MLX leaves K=0 output memory unwritten.)
+// FORM: qqmm_empty_1468 seeds=1 rank=1..1 param=0,1,3,4
 static void f_qqmm_empty_1468(const row *r) {
     note_input(r,r->dt);
     mlx_optional_int def={0};
@@ -432,11 +433,6 @@ static void f_qqmm_empty_1468(const row *r) {
         mlx_array x=make_mixed_float(r->dt,(int[]){4,64},2,r->seeds[0]);
         mlx_array w=mlx_array_new_data(NULL,(int[]){0,64},2,r->dt);
         RUN_EMPTY(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
-        release(x); release(w);
-    } else if(r->param==2) {
-        mlx_array x=mlx_array_new_data(NULL,(int[]){4,0},2,r->dt);
-        mlx_array w=mlx_array_new_data(NULL,(int[]){32,0},2,r->dt);
-        RUN(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
         release(x); release(w);
     } else if(r->param==3) {
         mlx_array x=mlx_array_new_data(NULL,(int[]){2,0,64},3,r->dt);
