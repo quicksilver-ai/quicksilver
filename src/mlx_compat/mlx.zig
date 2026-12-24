@@ -12369,9 +12369,10 @@ fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
                 @memcpy(dst, reader_bytes.?[hdr.data_offset..][0..nbytes]);
             }
             if (hdr.big_endian != (builtin.cpu.arch.endian() == .big)) {
-                // Complex64 stores two 32-bit floats; swap each 4-byte component independently.
+                // Match Stock MLX `Load::eval_cpu` (`mlx/backend/common/load.cpp:48`):
+                // `itemsize == 8` runs `swap_endianness<8>` across the full 8-byte element.
                 var off: usize = 0;
-                while (off < dst.len) : (off += 4) std.mem.reverse(u8, dst[off..][0..4]);
+                while (off < dst.len) : (off += 8) std.mem.reverse(u8, dst[off..][0..8]);
             }
         }
         const arr = arrFromLogical(box);
@@ -15638,7 +15639,6 @@ pub fn mlx_tri(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, 
 pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, axis2: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = complexOrDeviceBoxFromArr(a) orelse return failDeviceBox("mlx_diagonal", a);
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[diagonal] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     if (nd < 2) return failErr("[diagonal] requires an array of at least two dimensions");
     const ax1 = normAxis(axis1, nd) orelse return failErr("[diagonal] Invalid axis1 for array dimensions.");
@@ -15670,11 +15670,6 @@ pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, 
     if (diag_size == 0 or src.meta().elemCount() == 0) {
         if (src.meta().dtype == .complex64) {
             const out_empty = (if (isCpuStream(s)) allocHostComplex64Box(out_dims[0 .. k + 1]) else allocGpuComplex64Box(out_dims[0 .. k + 1], false)) catch |err_val| return failOpErr("mlx_diagonal", err_val, &.{a});
-            assignLogicalResult(res, out_empty);
-            return 0;
-        }
-        if (src.meta().dtype == .float64) {
-            const out_empty = allocHostF64Box(out_dims[0 .. k + 1]) catch |err_val| return failOpErr("mlx_diagonal", err_val, &.{a});
             assignLogicalResult(res, out_empty);
             return 0;
         }
@@ -15711,7 +15706,6 @@ pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, 
 pub fn mlx_diag(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = complexOrDeviceBoxFromArr(a) orelse return failDeviceBox("mlx_diag", a);
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[diag] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     if (nd == 2) return mlx_diagonal(res, a, k, 0, 1, s);
     if (nd != 1) return failErr("[diag] Input must be 1- or 2-d.");
@@ -15752,7 +15746,6 @@ pub fn mlx_diag(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv
         const axes = [_]c_int{ 0, 1 };
         return mlx_scatter(res, zero_mat, vec, upd, &axes, 2, s);
     }
-    if (dt == .float64) return failDeviceBox("mlx_diag", a);
 
     const r_start: i64 = -k64;
     const r_stop: i64 = n64 - k64;
