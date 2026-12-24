@@ -1124,3 +1124,14 @@ test "ext_cabi: 32 qs_mlx_quantized_matmul_global_scale null and error contract"
     );
     try expectFreshError();
 }
+
+test "ext_cabi: 33 qs_mlx_array_writable_data null contract" {
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_array_writable_data(null, null));
+    try expectFreshError();
+    var out: ?*anyopaque = @ptrFromInt(8);
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_array_writable_data(&out, null));
+    try expectFreshError();
+    try std.testing.expect(out == null);
+}

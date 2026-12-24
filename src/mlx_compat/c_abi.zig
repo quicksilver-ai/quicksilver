@@ -363,6 +363,24 @@ fn implGetEnableTf32() AbiError!c_int {
     return if (enabled) 1 else 0;
 }
 
+fn implArrayWritableData(out: ?*?*anyopaque, array_ctx: ?*anyopaque) AbiError!c_int {
+    const slot = out orelse {
+        Err.set("qs_mlx_array_writable_data: null out");
+        return error.InvalidArg;
+    };
+    slot.* = null;
+    const arr: mlx.mlx_array = .{ .ctx = array_ctx orelse {
+        Err.set("qs_mlx_array_writable_data: null array");
+        return error.InvalidArg;
+    } };
+    slot.* = mlx.mlx_array_data_raw(arr);
+    if (slot.* == null and mlx.mlx_array_size(arr) != 0) {
+        Err.set("qs_mlx_array_writable_data: the array has no writable host memory");
+        return error.Failed;
+    }
+    return 0;
+}
+
 fn implQuantizedMatmulGlobalScale(
     res_ctx: ?*?*anyopaque,
     x_ctx: ?*anyopaque,
@@ -559,6 +577,10 @@ pub export fn qs_mlx_get_enable_tf32() callconv(.c) c_int {
     return Err.callOrDefault(c_int, "qs_mlx_get_enable_tf32", -1, implGetEnableTf32, .{});
 }
 
+pub export fn qs_mlx_array_writable_data(out: ?*?*anyopaque, array_ctx: ?*anyopaque) callconv(.c) c_int {
+    return Err.callStatus("qs_mlx_array_writable_data", mapStatus, implArrayWritableData, .{ out, array_ctx });
+}
+
 pub export fn qs_mlx_quantized_matmul_global_scale(
     res_ctx: ?*?*anyopaque,
     x_ctx: ?*anyopaque,
@@ -618,6 +640,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
     "qs_mlx_quantized_matmul_global_scale",
+    "qs_mlx_array_writable_data",
 };
 
 /// Exhaustive list of `qs_*` prototypes declared in `include/quicksilver_ext.h`
@@ -637,6 +660,7 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
     "qs_mlx_quantized_matmul_global_scale",
+    "qs_mlx_array_writable_data",
     "qs_ext_arena_create",
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",
