@@ -4023,16 +4023,7 @@ pub const ArrayBox = struct {
 
                     // Adopt `real_box` as `.view_of` parent so `rb` inherits `real_box`'s real
                     // `HoldContext`, `PooledBuf`, `owner`, and `write_epochs` cleanly.
-                    const real_t = real_box._tensor_raw;
-                    const rebound = if (real_t.mtlBuf()) |buf|
-                        rb._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
-                    else if (real_t.inlineBytes()) |ib|
-                        rb._tensor_raw.withInline(ib)
-                    else if (rb.meta().elemCount() == 0)
-                        rb._tensor_raw.clearBacking()
-                    else
-                        ext.Error.NoBackingBuffer;
-                    rb._tensor_raw = rebound catch |err| {
+                    adoptMaterializedBackingLocked(&rb._tensor_raw, real_box) catch |err| {
                         spec.in_progress = false;
                         _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
                         _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
@@ -4082,6 +4073,8 @@ pub const ArrayBox = struct {
             std.mem.eql(i64, real_box_in._tensor_raw.strides[0..nd], target_box._tensor_raw.strides[0..nd]));
         const both_row_contig = (target_box.layout_flags.row_contiguous and
             real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
+            real_box_in._tensor_raw.ndim == nd and
+            std.mem.eql(i32, real_box_in._tensor_raw.shape[0..nd], target_box._tensor_raw.shape[0..nd]) and
             real_box_in.meta().isRowContiguous() and
             real_box_in.data_size >= target_box.meta().elemCount());
         if (real_box_in._tensor_raw.dtype != target_box._tensor_raw.dtype) {
@@ -4102,21 +4095,30 @@ pub const ArrayBox = struct {
         return real_box_in;
     }
 
+    /// Requires `g_lazy_mat_mu` held. Single owner for adopting materialized backing from `src`
+    /// onto `dst` without double-adding `byte_offset` to `host_ptr`. Permits 0-element targets
+    /// whose root storage legitimately carries no GPU/inline buffer (`.none`), and refuses
+    /// non-empty bufferless boxes with `NoBackingBuffer`.
+    fn adoptMaterializedBackingLocked(dst: *ext.Tensor, src: *const ArrayBox) ext.Error!void {
+        const src_t = src._tensor_raw;
+        if (src_t.mtlBuf() != null or src_t.inlineBytes() != null) {
+            dst.* = dst.adoptBacking(src_t);
+            return;
+        }
+        if (dst.elemCount() == 0 and src.rootBoxLockedConst().storage != .empty) {
+            dst.* = dst.clearBacking();
+            return;
+        }
+        return ext.Error.NoBackingBuffer;
+    }
+
     /// Requires `g_lazy_mat_mu` held. Syncs `self._tensor_raw` from materialized root `rb`
     /// plus `total_rel_offset` and publishes `self.mat_state = 0`.
     fn syncViewFromMaterializedRootLocked(self: *ArrayBox, rb: *const ArrayBox, total_rel_offset: usize) ext.Error!void {
         if (self != rb) {
-            const rb_t = rb._tensor_raw;
-            if (rb_t.mtlBuf()) |buf| {
-                const base_t = try self._tensor_raw.rebindBuffer(buf, rb_t.hostPtr(), rb_t.byteOffset(), rb_t.owner);
-                self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
-            } else if (rb_t.inlineBytes()) |ib| {
-                const base_t = try self._tensor_raw.withInline(ib);
-                self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
-            } else if (self.meta().elemCount() == 0) {
-                self._tensor_raw = self._tensor_raw.clearBacking();
-            } else {
-                return ext.Error.NoBackingBuffer;
+            try adoptMaterializedBackingLocked(&self._tensor_raw, rb);
+            if (total_rel_offset != 0) {
+                self._tensor_raw = try self._tensor_raw.advanceBytes(total_rel_offset);
             }
         }
         self.mat_state.store(0, .release);
@@ -4142,16 +4144,7 @@ pub const ArrayBox = struct {
                 return;
             },
         };
-        const real_t = real_box._tensor_raw;
-        const rebound = if (real_t.mtlBuf()) |buf|
-            self._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
-        else if (real_t.inlineBytes()) |ib|
-            self._tensor_raw.withInline(ib)
-        else if (self.meta().elemCount() == 0)
-            self._tensor_raw.clearBacking()
-        else
-            ext.Error.NoBackingBuffer;
-        self._tensor_raw = rebound catch |err| {
+        adoptMaterializedBackingLocked(&self._tensor_raw, real_box) catch |err| {
             _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
             real_box.release();
             return err;
@@ -4293,6 +4286,16 @@ pub const ArrayBox = struct {
         }
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        var cur = self;
+        while (true) {
+            switch (cur.storage) {
+                .view_of => |v| cur = v.parent,
+                else => return cur,
+            }
+        }
+    }
+
+    fn rootBoxLockedConst(self: *const ArrayBox) *const ArrayBox {
         var cur = self;
         while (true) {
             switch (cur.storage) {

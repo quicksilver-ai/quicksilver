@@ -8535,5 +8535,52 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
         try checkCompiled(s, .abs_on_col_contig, v, ref_ptr[0..n_base]);
     }
 
+    // 6. Row-contiguous slices with non-zero byte_offset (1-D x[2:5] and 2-D x[2:4, :]):
+    // read host_ptr directly via mlx_array_data_float32 WITHOUT mlx_copy to catch double-added byte_offset.
+    {
+        const checkDirectHostRead = struct {
+            fn run(stream: m.mlx_stream, kind: OpKind, v: m.mlx_array, expected: []const f32) !void {
+                var payload = Payload{ .kind = kind, .stream = stream };
+                const eager = m.mlx_closure_new_func_payload(closure_fn, &payload, null);
+                defer _ = m.mlx_closure_free(eager);
+                var compiled = m.mlx_closure{ .ctx = null };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&compiled, eager, false));
+                defer _ = m.mlx_closure_free(compiled);
+                const ins = m.mlx_vector_array_new_value(v);
+                defer _ = m.mlx_vector_array_free(ins);
+                for (0..2) |_| {
+                    var outs = m.mlx_vector_array_new();
+                    defer _ = m.mlx_vector_array_free(outs);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs, compiled, ins));
+                    var got = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(got);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, 0));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(got));
+                    const got_ptr = m.mlx_array_data_float32(got).?;
+                    try std.testing.expectEqualSlices(f32, expected, got_ptr[0..expected.len]);
+                }
+            }
+        }.run;
+
+        const vals1 = [_]f32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+        const x1 = test_operands.mlxValues(&vals1, &[_]c_int{8}, .float32);
+        defer _ = m.mlx_array_free(x1);
+        var v1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v1, x1, &[_]c_int{2}, 1, &[_]c_int{5}, 1, &[_]c_int{1}, 1, s));
+        try checkDirectHostRead(s, .astype_same, v1, vals1[2..5]);
+        try checkDirectHostRead(s, .stop_grad, v1, vals1[2..5]);
+
+        var vals2: [5 * 4]f32 = undefined;
+        for (&vals2, 0..) |*p, i| p.* = @floatFromInt(i + 1);
+        const x2 = test_operands.mlxValues(&vals2, &[_]c_int{ 5, 4 }, .float32);
+        defer _ = m.mlx_array_free(x2);
+        var v2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v2, x2, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 4, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try checkDirectHostRead(s, .astype_same, v2, vals2[2 * 4 .. 4 * 4]);
+        try checkDirectHostRead(s, .stop_grad, v2, vals2[2 * 4 .. 4 * 4]);
+    }
+
     try case.finish();
 }
