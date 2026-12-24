@@ -16748,6 +16748,9 @@ pub fn mlx_pad(
 
     const pvb = logicalBoxFromArr("mlx_pad_scalar", pad_value) orelse return failOp("mlx_pad", "empty pad_value", &.{ a, pad_value });
     if (pvb.isEmpty()) return failOp("mlx_pad", "empty pad_value", &.{ a, pad_value });
+    // Without widths, `edge_pad` and `reflect_pad` (ops.cpp) are a slice_update over all of the output,
+    // which is the update itself: `a`, with its strides.
+    if (mode_id != 0 and std.mem.eql(i32, out_dims[0..nd], src_lb.meta().shapeSlice())) return returnInput("mlx_pad", res, a);
     if (src_lb.meta().dtype == .float64) {
         return padHostF64(res, src_lb, mode_id, out_dims[0..nd], low_arr[0..nd], pad_value, s);
     }
@@ -16825,11 +16828,6 @@ pub fn mlx_pad(
     }
 
     // Stock MLX `edge_pad` (`ops.cpp:1525-1575`): zeros + interior slice_update + per-axis low/high slice & slice_update.
-    if (nd == 0 or axes_num == 0) {
-        const out = copyBoxContiguous(src) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
-        assignResult(res, out);
-        return 0;
-    }
     var out_c: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |d| out_c[d] = out_dims[d];
     var padded = mlx_array_new();
