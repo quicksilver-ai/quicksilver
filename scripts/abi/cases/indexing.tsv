@@ -115,6 +115,9 @@ slice_update_op_special.min.bf16	mlx_slice_update_min	slice_update_op_special	2	
 slice_update_op_special.prod.f16	mlx_slice_update_prod	slice_update_op_special	3	float16	2x4	-
 slice_update_op_refusals.f32	mlx_set_error_handler+mlx_slice_update_add+mlx_slice_update_max+mlx_slice_update_min+mlx_slice_update_prod	slice_update_op_refusals	-	float32	6x8	11,17
 slice_update_refusals.f32	mlx_set_error_handler+mlx_slice_update	slice_update_refusals	-	float32	6x8	11,17
+slice_update.scalar_0d.f32	mlx_array_new_float+mlx_slice_update	slice_update_0d	0	-	-	-
+slice_update.scalar_0d.cast_i32_f32	mlx_array_new_float+mlx_array_new_int+mlx_slice_update	slice_update_0d	1	-	-	-
+slice_update.scalar_0d.refusals	mlx_array_new_float+mlx_set_error_handler+mlx_slice_update	slice_update_0d	2	-	-	-
 slice_update_max.nan_bits.part.f32	mlx_slice_update_max	slice_update_op_nan_bits	0	float32	2x4	-
 slice_update_max.nan_bits.part.bf16	mlx_slice_update_max	slice_update_op_nan_bits	0	bfloat16	2x4	-
 slice_update_max.nan_bits.part.f16	mlx_slice_update_max	slice_update_op_nan_bits	0	float16	2x4	-

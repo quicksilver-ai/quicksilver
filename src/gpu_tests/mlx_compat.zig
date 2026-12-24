@@ -11341,6 +11341,60 @@ test "gpu: #1441 where keeps a transposed layout; slice_update over the whole ar
             try std.testing.expectEqual(raw_vals[j * 4 + i], got[(3 - i) * 6 + j]);
         };
     }
+
+    // 5. 0-d mlx_slice_update matches Stock ops.cpp:910-913 (`broadcast_to(astype(update), {})`):
+    //    accepts null/0 slice specs, casts update to src dtype, preserves aliasing safety, and
+    //    refuses higher-rank updates or mismatched slice length.
+    {
+        const s0_init = test_operands.mlxValues(&[_]f32{1.5}, &.{}, .float32);
+        defer _ = m.mlx_array_free(s0_init);
+        const u0_f = test_operands.mlxValues(&[_]f32{-2.25}, &.{}, .float32);
+        defer _ = m.mlx_array_free(u0_f);
+        const u0_seven = test_operands.mlxValues(&[_]f32{7.0}, &.{}, .float32);
+        defer _ = m.mlx_array_free(u0_seven);
+        var u0_i32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(u0_i32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&u0_i32, u0_seven, .int32, s));
+
+        // 5a. Same dtype, null/0 slice pointers.
+        var out0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out0, s0_init, u0_f, null, 0, null, 0, null, 0, s));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(out0));
+        var v0: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v0, out0));
+        try std.testing.expectEqual(@as(f32, -2.25), v0);
+
+        // 5b. Cross-dtype cast (int32 -> float32) on a pooled 0-d src assigned back to itself.
+        var pooled0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(pooled0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&pooled0, s0_init, s));
+        var alias0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(alias0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&alias0, pooled0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&pooled0, pooled0, u0_i32, null, 0, null, 0, null, 0, s));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(pooled0));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(pooled0));
+        var v_cast: f32 = 0;
+        var v_alias: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v_cast, pooled0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v_alias, alias0));
+        try std.testing.expectEqual(@as(f32, 7.0), v_cast);
+        try std.testing.expectEqual(@as(f32, 1.5), v_alias);
+
+        // 5c. Refusals: 1-d [1] update into 0-d src, and non-zero slice index count on 0-d src.
+        const upd1d = test_operands.mlxValues(&[_]f32{7.0}, &[_]c_int{1}, .float32);
+        defer _ = m.mlx_array_free(upd1d);
+        var bad = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bad);
+        var err_buf: [512]u8 = undefined;
+        try std.testing.expect(m.mlx_slice_update(&bad, s0_init, upd1d, null, 0, null, 0, null, 0, s) != 0);
+        _ = m.takeError(&err_buf);
+        const z1 = [_]c_int{0};
+        const o1 = [_]c_int{1};
+        try std.testing.expect(m.mlx_slice_update(&bad, s0_init, u0_f, &z1, 1, &o1, 1, &o1, 1, s) != 0);
+        _ = m.takeError(&err_buf);
+    }
 }
 
 test "gpu: #1369 part3 Class A compiled same-dtype astype/stop_gradient on lazy inputs and empty views" {
