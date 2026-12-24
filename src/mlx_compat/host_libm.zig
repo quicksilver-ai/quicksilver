@@ -38,27 +38,74 @@ const sys = if (builtin.os.tag == .macos) struct {
 
     extern "c" fn sin(x: f64) f64;
     extern "c" fn cos(x: f64) f64;
+    extern "c" fn tan(x: f64) f64;
+    extern "c" fn acos(x: f64) f64;
+    extern "c" fn asin(x: f64) f64;
+    extern "c" fn atan(x: f64) f64;
+    extern "c" fn atan2(y: f64, x: f64) f64;
+    extern "c" fn sinh(x: f64) f64;
+    extern "c" fn cosh(x: f64) f64;
+    extern "c" fn tanh(x: f64) f64;
+    extern "c" fn acosh(x: f64) f64;
+    extern "c" fn asinh(x: f64) f64;
+    extern "c" fn atanh(x: f64) f64;
     extern "c" fn exp(x: f64) f64;
+    extern "c" fn expm1(x: f64) f64;
     extern "c" fn log(x: f64) f64;
+    extern "c" fn log2(x: f64) f64;
+    extern "c" fn log10(x: f64) f64;
     extern "c" fn log1p(x: f64) f64;
     extern "c" fn pow(x: f64, y: f64) f64;
     extern "c" fn erf(x: f64) f64;
+    extern "c" fn rint(x: f64) f64;
+    extern "c" fn fmod(x: f64, y: f64) f64;
+    extern "c" fn remainder(x: f64, y: f64) f64;
 
     // Apple libSystem sincos_stret (exact helper emitted by Apple clang++ -O3 for std::complex<float>).
     extern "c" fn __sincosf_stret(x: f32) Float2;
 
-    // Apple libSystem SIMD math matching Stock MLX `mlx/backend/cpu/simd/accelerate_simd.h`
-    // (`simd::log` -> `_simd_log_f4`/`_simd_log_d2`, `simd::pow` -> `_simd_pow_d2`).
+    // Apple libSystem SIMD math matching Stock MLX `mlx/backend/cpu/simd/accelerate_simd.h`.
     extern "c" fn _simd_log_f4(x: @Vector(4, f32)) @Vector(4, f32);
+    extern "c" fn _simd_acos_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_acosh_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_asin_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_asinh_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_atan_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_atanh_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_atan2_d2(y: @Vector(2, f64), x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_cosh_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_expm1_d2(x: @Vector(2, f64)) @Vector(2, f64);
     extern "c" fn _simd_log_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_log2_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_log10_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_log1p_d2(x: @Vector(2, f64)) @Vector(2, f64);
     extern "c" fn _simd_pow_d2(x: @Vector(2, f64), y: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_remainder_d2(x: @Vector(2, f64), y: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_sinh_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_tan_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn _simd_tanh_d2(x: @Vector(2, f64)) @Vector(2, f64);
 
     // Apple libSystem complex multiplication (`(undefined) external ___mulsc3 (from libSystem)`).
     extern "c" fn __mulsc3(a: f32, b: f32, c: f32, d: f32) C64;
 } else struct {
+    extern "c" fn acos(x: f64) f64;
+    extern "c" fn acosh(x: f64) f64;
+    extern "c" fn asin(x: f64) f64;
+    extern "c" fn asinh(x: f64) f64;
+    extern "c" fn atan(x: f64) f64;
+    extern "c" fn atanh(x: f64) f64;
+    extern "c" fn atan2(y: f64, x: f64) f64;
+    extern "c" fn cosh(x: f64) f64;
+    extern "c" fn expm1(x: f64) f64;
     extern "c" fn log1p(x: f64) f64;
     extern "c" fn pow(x: f64, y: f64) f64;
     extern "c" fn erf(x: f64) f64;
+    extern "c" fn rint(x: f64) f64;
+    extern "c" fn fmod(x: f64, y: f64) f64;
+    extern "c" fn remainder(x: f64, y: f64) f64;
+    extern "c" fn sinh(x: f64) f64;
+    extern "c" fn tan(x: f64) f64;
+    extern "c" fn tanh(x: f64) f64;
 };
 
 pub inline fn sinF32(x: f32) f32 {
@@ -154,14 +201,72 @@ pub inline fn cosF64(x: f64) f64 {
     return @cos(x);
 }
 
+pub inline fn tanF64(x: f64) f64 {
+    return sys.tan(x);
+}
+
+pub inline fn acosF64(x: f64) f64 {
+    return sys.acos(x);
+}
+
+pub inline fn asinF64(x: f64) f64 {
+    return sys.asin(x);
+}
+
+pub inline fn atanF64(x: f64) f64 {
+    return sys.atan(x);
+}
+
+pub inline fn atan2F64(y: f64, x: f64) f64 {
+    return sys.atan2(y, x);
+}
+
+pub inline fn sinhF64(x: f64) f64 {
+    return sys.sinh(x);
+}
+
+pub inline fn coshF64(x: f64) f64 {
+    return sys.cosh(x);
+}
+
+pub inline fn tanhF64(x: f64) f64 {
+    return sys.tanh(x);
+}
+
+pub inline fn acoshF64(x: f64) f64 {
+    return sys.acosh(x);
+}
+
+pub inline fn asinhF64(x: f64) f64 {
+    return sys.asinh(x);
+}
+
+pub inline fn atanhF64(x: f64) f64 {
+    return sys.atanh(x);
+}
+
 pub inline fn expF64(x: f64) f64 {
     if (comptime builtin.os.tag == .macos) return sys.exp(x);
     return @exp(x);
 }
 
+pub inline fn expm1F64(x: f64) f64 {
+    return sys.expm1(x);
+}
+
 pub inline fn logF64(x: f64) f64 {
     if (comptime builtin.os.tag == .macos) return sys.log(x);
     return @log(x);
+}
+
+pub inline fn log2F64(x: f64) f64 {
+    if (comptime builtin.os.tag == .macos) return sys.log2(x);
+    return @log2(x);
+}
+
+pub inline fn log10F64(x: f64) f64 {
+    if (comptime builtin.os.tag == .macos) return sys.log10(x);
+    return @log10(x);
 }
 
 pub inline fn log1pF64(x: f64) f64 {
@@ -177,9 +282,66 @@ pub inline fn erfF64(x: f64) f64 {
     return sys.erf(x);
 }
 
+pub inline fn rintF64(x: f64) f64 {
+    return sys.rint(x);
+}
+
+pub inline fn fmodF64(x: f64, y: f64) f64 {
+    return sys.fmod(x, y);
+}
+
+pub inline fn remainderF64(x: f64, y: f64) f64 {
+    return sys.remainder(x, y);
+}
+
 pub inline fn simdLogF4(x: @Vector(4, f32)) @Vector(4, f32) {
     if (comptime builtin.os.tag == .macos) return sys._simd_log_f4(x);
     return .{ @log(x[0]), @log(x[1]), @log(x[2]), @log(x[3]) };
+}
+
+pub inline fn simdAcosD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_acos_d2(x);
+    return .{ sys.acos(x[0]), sys.acos(x[1]) };
+}
+
+pub inline fn simdAcoshD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_acosh_d2(x);
+    return .{ sys.acosh(x[0]), sys.acosh(x[1]) };
+}
+
+pub inline fn simdAsinD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_asin_d2(x);
+    return .{ sys.asin(x[0]), sys.asin(x[1]) };
+}
+
+pub inline fn simdAsinhD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_asinh_d2(x);
+    return .{ sys.asinh(x[0]), sys.asinh(x[1]) };
+}
+
+pub inline fn simdAtanD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_atan_d2(x);
+    return .{ sys.atan(x[0]), sys.atan(x[1]) };
+}
+
+pub inline fn simdAtanhD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_atanh_d2(x);
+    return .{ sys.atanh(x[0]), sys.atanh(x[1]) };
+}
+
+pub inline fn simdAtan2D2(y: @Vector(2, f64), x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_atan2_d2(y, x);
+    return .{ sys.atan2(y[0], x[0]), sys.atan2(y[1], x[1]) };
+}
+
+pub inline fn simdCoshD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_cosh_d2(x);
+    return .{ sys.cosh(x[0]), sys.cosh(x[1]) };
+}
+
+pub inline fn simdExpm1D2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_expm1_d2(x);
+    return .{ sys.expm1(x[0]), sys.expm1(x[1]) };
 }
 
 pub inline fn simdLogD2(x: @Vector(2, f64)) @Vector(2, f64) {
@@ -187,9 +349,44 @@ pub inline fn simdLogD2(x: @Vector(2, f64)) @Vector(2, f64) {
     return .{ @log(x[0]), @log(x[1]) };
 }
 
+pub inline fn simdLog2D2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_log2_d2(x);
+    return .{ @log2(x[0]), @log2(x[1]) };
+}
+
+pub inline fn simdLog10D2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_log10_d2(x);
+    return .{ @log10(x[0]), @log10(x[1]) };
+}
+
+pub inline fn simdLog1pD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_log1p_d2(x);
+    return .{ sys.log1p(x[0]), sys.log1p(x[1]) };
+}
+
 pub inline fn simdPowD2(x: @Vector(2, f64), y: @Vector(2, f64)) @Vector(2, f64) {
     if (comptime builtin.os.tag == .macos) return sys._simd_pow_d2(x, y);
     return .{ sys.pow(x[0], y[0]), sys.pow(x[1], y[1]) };
+}
+
+pub inline fn simdRemainderD2(x: @Vector(2, f64), y: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_remainder_d2(x, y);
+    return .{ sys.remainder(x[0], y[0]), sys.remainder(x[1], y[1]) };
+}
+
+pub inline fn simdSinhD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_sinh_d2(x);
+    return .{ sys.sinh(x[0]), sys.sinh(x[1]) };
+}
+
+pub inline fn simdTanD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_tan_d2(x);
+    return .{ sys.tan(x[0]), sys.tan(x[1]) };
+}
+
+pub inline fn simdTanhD2(x: @Vector(2, f64)) @Vector(2, f64) {
+    if (comptime builtin.os.tag == .macos) return sys._simd_tanh_d2(x);
+    return .{ sys.tanh(x[0]), sys.tanh(x[1]) };
 }
 
 pub inline fn mulComplex64(a: C64, b: C64) C64 {

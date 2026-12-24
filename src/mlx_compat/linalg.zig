@@ -141,6 +141,58 @@ fn newColMajorLast2Array(comptime T: type, col_major_buf: []const T, dims: []con
     return out;
 }
 
+/// Row-major CBLAS GEMM with explicit `alpha` and `beta` matching Stock MLX CPU
+/// `matmul` / `addmm` (`cblas_sgemm$NEWLAPACK` / `cblas_dgemm$NEWLAPACK`).
+pub fn cblasGemmRowMajorAlphaBeta(
+    comptime T: type,
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: T,
+    a: []const T,
+    lda: usize,
+    b: []const T,
+    ldb: usize,
+    beta: T,
+    c: []T,
+    ldc: usize,
+) void {
+    if (m == 0 or n == 0) return;
+    if (k == 0) {
+        if (beta == 0) {
+            @memset(c[0 .. m * ldc], 0);
+        } else {
+            for (0..m) |i| {
+                for (0..n) |j| c[i * ldc + j] *= beta;
+            }
+        }
+        return;
+    }
+    if (comptime builtin.os.tag == .macos) {
+        const ta = if (trans_a) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
+        const tb = if (trans_b) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
+        if (T == f32) {
+            accel.@"cblas_sgemm$NEWLAPACK"(accel.CBLAS_ROW_MAJOR, ta, tb, @intCast(m), @intCast(n), @intCast(k), alpha, a.ptr, @intCast(lda), b.ptr, @intCast(ldb), beta, c.ptr, @intCast(ldc));
+        } else if (T == f64) {
+            accel.@"cblas_dgemm$NEWLAPACK"(accel.CBLAS_ROW_MAJOR, ta, tb, @intCast(m), @intCast(n), @intCast(k), alpha, a.ptr, @intCast(lda), b.ptr, @intCast(ldb), beta, c.ptr, @intCast(ldc));
+        } else @compileError("unsupported cblasGemmRowMajorAlphaBeta type");
+    } else {
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var acc: T = 0;
+                for (0..k) |p| {
+                    const av = if (trans_a) a[p * lda + i] else a[i * lda + p];
+                    const bv = if (trans_b) b[j * ldb + p] else b[p * ldb + j];
+                    acc += av * bv;
+                }
+                c[i * ldc + j] = if (beta == 0) alpha * acc else alpha * acc + beta * c[i * ldc + j];
+            }
+        }
+    }
+}
+
 /// Row-major CBLAS GEMM matching Stock MLX CPU `matmul` (`cblas_sgemm$NEWLAPACK` / `cblas_dgemm$NEWLAPACK`).
 pub fn cblasGemmRowMajor(
     comptime T: type,
@@ -156,32 +208,7 @@ pub fn cblasGemmRowMajor(
     c: []T,
     ldc: usize,
 ) void {
-    if (m == 0 or n == 0) return;
-    if (k == 0) {
-        @memset(c[0 .. m * ldc], 0);
-        return;
-    }
-    if (comptime builtin.os.tag == .macos) {
-        const ta = if (trans_a) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
-        const tb = if (trans_b) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
-        if (T == f32) {
-            accel.@"cblas_sgemm$NEWLAPACK"(accel.CBLAS_ROW_MAJOR, ta, tb, @intCast(m), @intCast(n), @intCast(k), 1.0, a.ptr, @intCast(lda), b.ptr, @intCast(ldb), 0.0, c.ptr, @intCast(ldc));
-        } else if (T == f64) {
-            accel.@"cblas_dgemm$NEWLAPACK"(accel.CBLAS_ROW_MAJOR, ta, tb, @intCast(m), @intCast(n), @intCast(k), 1.0, a.ptr, @intCast(lda), b.ptr, @intCast(ldb), 0.0, c.ptr, @intCast(ldc));
-        } else @compileError("unsupported cblasGemmRowMajor type");
-    } else {
-        for (0..m) |i| {
-            for (0..n) |j| {
-                var acc: T = 0;
-                for (0..k) |p| {
-                    const av = if (trans_a) a[p * lda + i] else a[i * lda + p];
-                    const bv = if (trans_b) b[j * ldb + p] else b[p * ldb + j];
-                    acc += av * bv;
-                }
-                c[i * ldc + j] = acc;
-            }
-        }
-    }
+    cblasGemmRowMajorAlphaBeta(T, trans_a, trans_b, m, n, k, 1.0, a, lda, b, ldb, 0.0, c, ldc);
 }
 
 /// Row-major CBLAS complex64 GEMM matching Stock MLX CPU `matmul<complex64_t>`
@@ -1952,13 +1979,88 @@ pub fn cpuLog1pF64(x: f64) f64 {
     return host_libm.log1pF64(x);
 }
 
-/// Stock MLX `detail::LogAddExp` (`mlx/backend/cpu/binary_ops.h:72-80`) for `double`.
+/// Stock MLX `detail::LogAddExp` (`mlx/backend/cpu/binary_ops.h:72-80`) scalar (`Simd<double, 1>`).
 pub fn cpuLogAddExpF64(a: f64, b: f64) f64 {
     @setFloatMode(.strict);
-    const maxval = if (std.math.isNan(b)) b else if (std.math.isNan(a)) a else if (a < b) b else a;
-    const minval = if (std.math.isNan(b)) b else if (std.math.isNan(a)) a else if (a > b) b else a;
+    const maxval = if (std.math.isNan(a)) a else if (a > b) a else b;
+    const minval = if (std.math.isNan(a)) a else if (a < b) a else b;
     if (minval == -std.math.inf(f64) or maxval == std.math.inf(f64)) return maxval;
     return maxval + host_libm.log1pF64(host_libm.expF64(minval - maxval));
+}
+
+pub const CpuF64UnarySimdOp = enum {
+    arccos,
+    arccosh,
+    arcsin,
+    arcsinh,
+    arctan,
+    arctanh,
+    cosh,
+    expm1,
+    log,
+    log2,
+    log10,
+    log1p,
+    sinh,
+    tan,
+    tanh,
+};
+
+inline fn evalSimdD2Op(comptime op: CpuF64UnarySimdOp, v: @Vector(2, f64)) @Vector(2, f64) {
+    return switch (op) {
+        .arccos => host_libm.simdAcosD2(v),
+        .arccosh => host_libm.simdAcoshD2(v),
+        .arcsin => host_libm.simdAsinD2(v),
+        .arcsinh => host_libm.simdAsinhD2(v),
+        .arctan => host_libm.simdAtanD2(v),
+        .arctanh => host_libm.simdAtanhD2(v),
+        .cosh => host_libm.simdCoshD2(v),
+        .expm1 => host_libm.simdExpm1D2(v),
+        .log => host_libm.simdLogD2(v),
+        .log2 => host_libm.simdLog2D2(v),
+        .log10 => host_libm.simdLog10D2(v),
+        .log1p => host_libm.simdLog1pD2(v),
+        .sinh => host_libm.simdSinhD2(v),
+        .tan => host_libm.simdTanD2(v),
+        .tanh => host_libm.simdTanhD2(v),
+    };
+}
+
+pub inline fn evalScalarSimdOpF64(comptime op: CpuF64UnarySimdOp, v: f64) f64 {
+    return switch (op) {
+        .arccos => host_libm.acosF64(v),
+        .arccosh => host_libm.acoshF64(v),
+        .arcsin => host_libm.asinF64(v),
+        .arcsinh => host_libm.asinhF64(v),
+        .arctan => host_libm.atanF64(v),
+        .arctanh => host_libm.atanhF64(v),
+        .cosh => host_libm.coshF64(v),
+        .expm1 => host_libm.expm1F64(v),
+        .log => host_libm.logF64(v),
+        .log2 => host_libm.log2F64(v),
+        .log10 => host_libm.log10F64(v),
+        .log1p => host_libm.log1pF64(v),
+        .sinh => host_libm.sinhF64(v),
+        .tan => host_libm.tanF64(v),
+        .tanh => host_libm.tanhF64(v),
+    };
+}
+
+/// Apply Stock MLX CPU `Simd<double, 4>` (two `_simd_*_d2` calls per 4-wide chunk + scalar libm
+/// tail) on contiguous `src` into `dst`, matching `mlx/backend/cpu/simd/accelerate_simd.h` 0-ULP.
+pub fn cpuUnarySimdF64Slice(comptime op: CpuF64UnarySimdOp, dst: []f64, src: []const f64) void {
+    var i: usize = 0;
+    if (comptime builtin.os.tag == .macos) {
+        while (i + 4 <= src.len) : (i += 4) {
+            const r0 = evalSimdD2Op(op, .{ src[i], src[i + 1] });
+            const r1 = evalSimdD2Op(op, .{ src[i + 2], src[i + 3] });
+            dst[i] = r0[0];
+            dst[i + 1] = r0[1];
+            dst[i + 2] = r1[0];
+            dst[i + 3] = r1[1];
+        }
+    }
+    while (i < src.len) : (i += 1) dst[i] = evalScalarSimdOpF64(op, src[i]);
 }
 
 inline fn erfinvJuffaPoly(a: f32, t: f32) f64 {
@@ -3079,5 +3181,35 @@ pub fn evalScatterAxisComplex64Cpu(
         coords[axis] = clampAxisIdx(raw, ax_size, 1);
         const dst_ptr: *u64 = @ptrCast(@alignCast(out.bytesAt(coords[0..nd])));
         applyComplexScatterOp(op, dst_ptr, val);
+    }
+}
+
+/// Strict weak ordering for `float64` matching Stock MLX `SearchSorted` (`NaN` sorts last).
+inline fn searchSortedLessF64(a: f64, b: f64) bool {
+    const an = std.math.isNan(a);
+    const bn = std.math.isNan(b);
+    if (an or bn) return (!an) and bn;
+    return a < b;
+}
+
+/// Stock MLX `SearchSorted::eval_cpu` for `float64` over `HostView` inputs.
+pub fn evalSearchSortedF64Cpu(seq: HostView, vals: HostView, dst: HostView, right: bool) void {
+    const seq_len: usize = @intCast(seq.shape[0]);
+    const total = vals.count;
+    for (0..total) |i| {
+        const v = vals.get(f64, i);
+        var lo: usize = 0;
+        var hi: usize = seq_len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const s = seq.get(f64, mid);
+            const go_right = if (right) !searchSortedLessF64(v, s) else searchSortedLessF64(s, v);
+            if (go_right) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        dst.set(u32, i, @intCast(lo));
     }
 }
