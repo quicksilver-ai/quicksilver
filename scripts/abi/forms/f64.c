@@ -365,7 +365,8 @@ static void f_f64_gpu_refusals(const row *r) {
     mlx_vector_array bvout=mlx_vector_array_new();
     mlx_optional_float no_opt={0};
     mlx_array u8=mlx_array_new_data((uint8_t[]){0x38,0x39,0x7E,0x7F},(int[]){4},1,MLX_UINT8);
-    int32_t refused[94];
+    mlx_array q4=make_f64((int[]){1,1,2,4},4,11,false);
+    int32_t refused[96];
     refused[0]=check_f64_gpu_refused(mlx_add(&out,a,b,s));
     refused[1]=check_f64_gpu_refused(mlx_subtract(&out,a,b,s));
     refused[2]=check_f64_gpu_refused(mlx_multiply(&out,a,b,s));
@@ -460,10 +461,16 @@ static void f_f64_gpu_refusals(const row *r) {
     refused[91]=check_f64_gpu_refused(mlx_gather(&out,a,gidx,(int[]){0},1,(int[]){1,4},2,s));
     refused[92]=check_f64_gpu_refused(mlx_to_fp8(&out,a,s));
     refused[93]=check_f64_gpu_refused(mlx_from_fp8(&out,u8,MLX_FLOAT64,s));
+    refused[94]=check_f64_gpu_refused(mlx_softmax_axes(&out,a,(int[]){1},1,true,s));
+#ifdef OLD_SDPA
+    refused[95]=check_f64_gpu_refused(mlx_fast_scaled_dot_product_attention(&out,q4,q4,q4,0.5f,"",none,none,false,s));
+#else
+    refused[95]=check_f64_gpu_refused(mlx_fast_scaled_dot_product_attention(&out,q4,q4,q4,0.5f,-1,"",none,none,false,s));
+#endif
     mlx_set_error_handler(report_error,NULL,NULL);
     OK(remove(npy_path));
-    emit_ints(r->id,refused,94);
-    release(u8);
+    emit_ints(r->id,refused,96);
+    release(u8); release(q4);
     mlx_vector_array_free(bvout); mlx_vector_array_free(gidx); mlx_vector_array_free(catvin); mlx_vector_array_free(bvin);
     release(u64_cast); release(out); release(f32); release(rkey);
     release(c3_w); release(c3_x); release(c2_w); release(c2_x); release(c1_w); release(c1_x);
@@ -1003,4 +1010,97 @@ static void f_f64_fp8_1484(const row *r) {
         }
     }
     release(x);
+}
+
+#ifdef OLD_SDPA
+#define F64_SDPA(out,q,k,v,scale,mode,mask,sinks) mlx_fast_scaled_dot_product_attention(out,q,k,v,scale,mode,mask,sinks,false,cpu_s)
+#else
+#define F64_SDPA(out,q,k,v,scale,mode,mask,sinks) mlx_fast_scaled_dot_product_attention(out,q,k,v,scale,-1,mode,mask,sinks,false,cpu_s)
+#endif
+
+// FORM: f64_softmax_sdpa_1484 seeds=0 rank=1..1 param=0..8
+static void f_f64_softmax_sdpa_1484(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    switch(r->param){
+        case 0: {
+            mlx_array a=make_f64((int[]){3,7},2,11,false);
+            RUN(mlx_softmax_axis(&y,a,-1,true,cpu_s));
+            release(a);
+            break;
+        }
+        case 1: {
+            mlx_array a=make_f64((int[]){4,2,9},3,13,false);
+            mlx_array at=mlx_array_new();
+            OK(mlx_transpose_axes(&at,a,(int[]){1,0,2},3,cpu_s));
+            RUN(mlx_softmax_axes(&y,at,(int[]){2},1,false,cpu_s));
+            release(at); release(a);
+            break;
+        }
+        case 2: {
+            mlx_array a=make_f64((int[]){3,12},2,17,false);
+            mlx_array as=mlx_array_new();
+            OK(mlx_slice(&as,a,(int[]){0,0},2,(int[]){3,12},2,(int[]){1,2},2,cpu_s));
+            RUN(mlx_softmax_axis(&y,as,1,true,cpu_s));
+            release(as); release(a);
+            break;
+        }
+        case 3: {
+            double v[16]={0.0,-(double)INFINITY,700.0,-700.0, 1.0,2.0,3.0,4.0,
+                          -(double)INFINITY,-(double)INFINITY,-(double)INFINITY,-(double)INFINITY, -0.0,0.0,1e-300,-1e300};
+            mlx_array a=mlx_array_new_data(v,(int[]){4,4},2,MLX_FLOAT64);
+            RUN(mlx_softmax_axis(&y,a,-1,true,cpu_s));
+            release(a);
+            break;
+        }
+        case 4: {
+            mlx_array q=make_f64((int[]){1,4,3,8},4,19,false);
+            mlx_array k=make_f64((int[]){1,2,5,8},4,23,false);
+            mlx_array v=make_f64((int[]){1,2,5,6},4,29,false);
+            RUN(F64_SDPA(&y,q,k,v,0.35f,"",none,none));
+            release(v); release(k); release(q);
+            break;
+        }
+        case 5: {
+            double qv[8]={1,2,3,4, 4,3,2,1};
+            double kv[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            double vv[16]={1,1,1,1, 2,2,2,2, 100,100,100,100, 200,200,200,200};
+            double mv[8]={0.0,0.0,-(double)INFINITY,-(double)INFINITY, -(double)INFINITY,-(double)INFINITY,-(double)INFINITY,-(double)INFINITY};
+            mlx_array q=mlx_array_new_data(qv,(int[]){1,1,2,4},4,MLX_FLOAT64);
+            mlx_array k=mlx_array_new_data(kv,(int[]){1,1,4,4},4,MLX_FLOAT64);
+            mlx_array v=mlx_array_new_data(vv,(int[]){1,1,4,4},4,MLX_FLOAT64);
+            mlx_array m=mlx_array_new_data(mv,(int[]){1,1,2,4},4,MLX_FLOAT64);
+            RUN(F64_SDPA(&y,q,k,v,0.5f,"array",m,none));
+            release(m); release(v); release(k); release(q);
+            break;
+        }
+        case 6: {
+            mlx_array q=make_f64((int[]){2,2,3,4},4,31,false);
+            mlx_array k=make_f64((int[]){2,2,5,4},4,37,false);
+            mlx_array v=make_f64((int[]){2,2,5,4},4,41,false);
+            bool mv[15]={true,false,true,true,false, false,false,false,false,false, true,true,true,true,true};
+            mlx_array m=mlx_array_new_data(mv,(int[]){3,5},2,MLX_BOOL);
+            RUN(F64_SDPA(&y,q,k,v,0.5f,"array",m,none));
+            release(m); release(v); release(k); release(q);
+            break;
+        }
+        case 7: {
+            mlx_array q=make_f64((int[]){1,2,4,8},4,43,false);
+            mlx_array k=make_f64((int[]){1,1,6,8},4,47,false);
+            mlx_array v=make_f64((int[]){1,1,6,8},4,53,false);
+            mlx_array sk=mlx_array_new_data((double[]){0.25,-1.5},(int[]){2},1,MLX_FLOAT64);
+            RUN(F64_SDPA(&y,q,k,v,0.125f,"causal",none,sk));
+            release(sk); release(v); release(k); release(q);
+            break;
+        }
+        case 8: {
+            mlx_array q64=make_f64((int[]){1,2,3,4},4,59,false);
+            mlx_array q=mlx_array_new();
+            OK(mlx_astype(&q,q64,MLX_FLOAT32,cpu_s));
+            mlx_array k=make_f64((int[]){1,2,3,4},4,61,false);
+            mlx_array v=make_f64((int[]){1,2,3,4},4,67,false);
+            RUN(F64_SDPA(&y,q,k,v,0.5f,"",none,none));
+            release(v); release(k); release(q); release(q64);
+            break;
+        }
+    }
 }

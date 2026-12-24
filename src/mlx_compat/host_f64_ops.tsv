@@ -105,6 +105,8 @@ mlx_cos	unary	f64_stream
 mlx_erf	unary	f64_stream
 mlx_erfinv	unary	f64_stream
 mlx_to_fp8	unary	f64_stream
+mlx_softmax_axes	unary	f64_stream
+mlx_fast_scaled_dot_product_attention	linalg	f64_stream
 mlx_isnan	unary	f64_stream
 mlx_isposinf	unary	f64_stream
 mlx_isneginf	unary	f64_stream
