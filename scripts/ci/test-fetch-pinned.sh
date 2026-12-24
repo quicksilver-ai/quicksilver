@@ -1339,6 +1339,7 @@ SH
   cp "$ROOT/scripts/check-kernel-groups-aot.sh" "$KG_FIX/scripts/check-kernel-groups-aot.sh"
   cp "$ROOT/scripts/ci/test-lib.sh" "$KG_FIX/scripts/ci/test-lib.sh"
   cp -R "$ROOT/packages/groups/common/include" "$KG_FIX/packages/groups/common/include"
+  cp "$ROOT/packages/groups/common/math-mode-args.tsv" "$KG_FIX/packages/groups/common/math-mode-args.tsv"
   KG_VTOOLS="$TMP/kg-verify-tools"
   KG_POISON="$TMP/kg-poison-xcrun"
   KG_V_USED="$TMP/kg-verify-used"
