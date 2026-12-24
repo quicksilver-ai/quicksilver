@@ -135,6 +135,24 @@ QS_HIDDEN void* qs_pipeline_compile(
     uint32_t* out_simd_width,
     uint32_t* out_written_slots,
     uint8_t* out_has_written_slots);
+QS_HIDDEN void* qs_pipeline_compile_with_sha(
+    void* dev,
+    const char* source,
+    size_t source_len,
+    const uint8_t* precomputed_sha256,
+    const char* fn_name,
+    uint32_t lang_ver,
+    int math_mode,
+    uint32_t mtl_math_mode,
+    uint32_t mtl_fp_functions,
+    uint32_t macro_mask,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
+    uint32_t* out_max_tg_threads,
+    uint32_t* out_simd_width,
+    uint32_t* out_written_slots,
+    uint8_t* out_has_written_slots,
+    uint8_t* out_is_precompiled);
 QS_HIDDEN void* qs_pipeline_compile_metallib(
     void* dev,
     const void* metallib_bytes,
