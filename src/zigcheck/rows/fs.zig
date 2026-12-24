@@ -143,7 +143,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "c.fcntl", .kind = .member },
     .{ .path = "c.malloc", .kind = .member },
     .{ .path = "c.free", .kind = .member },
-    .{ .path = "c.sysctlbyname", .kind = .member },
+    .{ .path = "c.sysctlbyname", .kind = .owned, .owner_row_id = "CAP-4" },
     .{ .path = "c.geteuid", .kind = .member },
     .{ .path = "c.clock_gettime", .kind = .member },
     .{ .path = "c.nanosleep", .kind = .member },
