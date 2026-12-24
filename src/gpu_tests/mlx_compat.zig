@@ -1102,6 +1102,41 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     try case.finish();
 }
 
+test "gpu: #1468 gather_mm takes 1-D operands and drops the dimension it adds" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    // a = [1,2]; b = 2 matrices [[1,2,3],[4,5,6]] and [[7,8,9],[10,11,12]].
+    const a = test_operands.mlxValues(&.{ 1, 2 }, &.{2}, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = test_operands.mlxValues(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, &.{ 2, 2, 3 }, .float32);
+    defer _ = m.mlx_array_free(b);
+    const c = test_operands.mlxValues(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 2, 2 }, .float32);
+    defer _ = m.mlx_array_free(c);
+    var idx = test_operands.mlxValues(&.{ 1, 0, 1 }, &.{3}, .float32);
+    defer _ = m.mlx_array_free(idx);
+    try ok(@as(c_int, 0), m.mlx_astype(&idx, idx, .int32, s));
+    var zeros = test_operands.mlxValues(&.{ 0, 0, 0 }, &.{3}, .float32);
+    defer _ = m.mlx_array_free(zeros);
+    try ok(@as(c_int, 0), m.mlx_astype(&zeros, zeros, .int32, s));
+    const none: m.mlx_array = .{ .ctx = null };
+
+    const cases = [_]struct { a: m.mlx_array, b: m.mlx_array, l: m.mlx_array, r: m.mlx_array, shape: []const c_int, want: []const f32 }{
+        .{ .a = a, .b = b, .l = none, .r = idx, .shape = &.{ 3, 3 }, .want = &.{ 27, 30, 33, 9, 12, 15, 27, 30, 33 } },
+        .{ .a = c, .b = a, .l = idx, .r = none, .shape = &.{ 3, 2 }, .want = &.{ 17, 23, 5, 11, 17, 23 } },
+        .{ .a = a, .b = a, .l = zeros, .r = none, .shape = &.{3}, .want = &.{ 5, 5, 5 } },
+    };
+    for (cases) |tc| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try ok(@as(c_int, 0), m.mlx_gather_mm(&out, tc.a, tc.b, tc.l, tc.r, false, s));
+        try std.testing.expectEqualSlices(c_int, tc.shape, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)]);
+        try ok(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqualSlices(f32, tc.want, (m.mlx_array_data_float32(out) orelse return error.NoData)[0..tc.want.len]);
+    }
+}
+
 test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();

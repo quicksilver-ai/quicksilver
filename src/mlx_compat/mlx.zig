@@ -20647,6 +20647,28 @@ fn normalizeGatherIndexU32(box: *ArrayBox, dim: i32, s: mlx_stream) ext.Error!*A
     return castBox(wb_idx, .uint32);
 }
 
+/// MLX's 1-D operands (ops.cpp:6495-6562): `a` becomes one row, `b` one column, and the output loses
+/// the dimension that was added.
+fn gatherMm1d(res: *mlx_array, a: mlx_array, b: mlx_array, lhs: mlx_array, rhs: mlx_array, sorted: bool, s: mlx_stream) c_int {
+    var mats: [2]mlx_array = .{ mlx_array_new(), mlx_array_new() };
+    defer for (mats) |m| {
+        _ = mlx_array_free(m);
+    };
+    var squeeze: [2]c_int = undefined;
+    var n: usize = 0;
+    for ([_]mlx_array{ a, b }, 0..) |src, i| {
+        if (mlx_array_ndim(src) == 1) {
+            if (mlx_expand_dims(&mats[i], src, @intCast(i), s) != 0) return failOpInner("mlx_gather_mm", &.{ a, b, lhs, rhs });
+            squeeze[n] = @as(c_int, @intCast(i)) - 2;
+            n += 1;
+        } else if (mlx_array_set(&mats[i], src) != 0) return failOpInner("mlx_gather_mm", &.{ a, b, lhs, rhs });
+    }
+    var out = mlx_array_new();
+    defer _ = mlx_array_free(out);
+    if (mlx_gather_mm(&out, mats[0], mats[1], lhs, rhs, sorted, s) != 0) return failOpInner("mlx_gather_mm", &.{ a, b, lhs, rhs });
+    return mlx_squeeze_axes(res, out, &squeeze, n, s);
+}
+
 pub fn mlx_gather_mm(
     res: *mlx_array,
     a: mlx_array,
@@ -20663,7 +20685,8 @@ pub fn mlx_gather_mm(
     const ab_raw = deviceBoxFromArr("gather_mm", a) orelse return failDeviceBox("mlx_gather_mm", a);
     const bb_raw = deviceBoxFromArr("gather_mm", b) orelse return failDeviceBox("mlx_gather_mm", b);
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failOp("mlx_gather_mm", "invalid argument", &.{ a, b, lhs_indices, rhs_indices });
-    if (ab_raw.meta().ndim < 2 or bb_raw.meta().ndim < 2) return failErr("mlx_gather_mm: inputs must have ndim >= 2");
+    if (ab_raw.meta().ndim == 0 or bb_raw.meta().ndim == 0) return failErr("[gather_mm] Got 0 dimension input. Inputs must have at least one dimension.");
+    if (ab_raw.meta().ndim == 1 or bb_raw.meta().ndim == 1) return gatherMm1d(res, a, b, lhs_indices, rhs_indices, sorted_indices, s);
     const out_dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
     const fdt = stock_matmul_ext.FloatDType.fromDType(out_dt) orelse return failErr("mlx_gather_mm: the result dtype must be a real floating type");
 
