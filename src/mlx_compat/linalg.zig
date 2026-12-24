@@ -344,8 +344,11 @@ inline fn rintF32(x: f32) f32 {
 pub const CpuComplexUnaryOp = enum {
     Abs,
     ArcCos,
+    ArcCosh,
     ArcSin,
+    ArcSinh,
     ArcTan,
+    ArcTanh,
     Conjugate,
     Cos,
     Cosh,
@@ -476,7 +479,7 @@ inline fn cTanh(z: C64) C64 {
 }
 
 /// libc++ `std::asinh<float>` (`<complex>`).
-inline fn cAsinh(z: C64) C64 {
+fn cAsinh(z: C64) C64 {
     const pi: f32 = @floatCast(std.math.pi);
     if (std.math.isInf(z.re)) {
         if (std.math.isNan(z.im)) return z;
@@ -497,8 +500,33 @@ inline fn cAsinh(z: C64) C64 {
     return .{ .re = std.math.copysign(w.re, z.re), .im = std.math.copysign(w.im, z.im) };
 }
 
+/// libc++ `std::acosh<float>` (`<complex>`).
+fn cAcosh(z: C64) C64 {
+    const pi: f32 = @floatCast(std.math.pi);
+    if (std.math.isInf(z.re)) {
+        if (std.math.isNan(z.im)) return .{ .re = @abs(z.re), .im = z.im };
+        if (std.math.isInf(z.im)) {
+            if (z.re > 0.0) return .{ .re = z.re, .im = std.math.copysign(pi * 0.25, z.im) };
+            return .{ .re = -z.re, .im = std.math.copysign(pi * 0.75, z.im) };
+        }
+        if (z.re < 0.0) return .{ .re = -z.re, .im = std.math.copysign(pi, z.im) };
+        return .{ .re = z.re, .im = std.math.copysign(@as(f32, 0.0), z.im) };
+    }
+    if (std.math.isNan(z.re)) {
+        if (std.math.isInf(z.im)) return .{ .re = @abs(z.im), .im = z.re };
+        return .{ .re = z.re, .im = z.re };
+    }
+    if (std.math.isInf(z.im)) {
+        return .{ .re = @abs(z.im), .im = std.math.copysign(pi / 2.0, z.im) };
+    }
+    const sq0 = cSqr(z);
+    const root = cSqrt(.{ .re = sq0.re - 1.0, .im = sq0.im });
+    const w = c64Log(.{ .re = z.re + root.re, .im = z.im + root.im });
+    return .{ .re = std.math.copysign(w.re, @as(f32, 0.0)), .im = std.math.copysign(w.im, z.im) };
+}
+
 /// libc++ `std::atanh<float>` (`<complex>`).
-inline fn cAtanh(z: C64) C64 {
+fn cAtanh(z: C64) C64 {
     const pi: f32 = @floatCast(std.math.pi);
     if (std.math.isInf(z.im)) {
         return .{ .re = std.math.copysign(@as(f32, 0.0), z.re), .im = std.math.copysign(pi / 2.0, z.im) };
@@ -563,6 +591,7 @@ inline fn cLog1p(z: C64) C64 {
 
 /// CPU complex64 unary math matching Stock MLX `unary_ops.h` + libc++ `std::complex<float>` (`#1484`).
 pub fn evalComplexUnaryCpu(op: CpuComplexUnaryOp, z: C64) C64 {
+    @setEvalBranchQuota(10_000);
     return switch (op) {
         .Abs => .{ .re = libmHypotF32(z.re, z.im), .im = 0 },
         .Conjugate => .{ .re = z.re, .im = -z.im },
@@ -596,14 +625,17 @@ pub fn evalComplexUnaryCpu(op: CpuComplexUnaryOp, z: C64) C64 {
         .Cosh => cCosh(z),
         .Tanh => cTanh(z),
         .ArcCos => cAcos(z),
+        .ArcCosh => cAcosh(z),
         .ArcSin => blk: {
             const w = cAsinh(.{ .re = -z.im, .im = z.re });
             break :blk .{ .re = w.im, .im = -w.re };
         },
+        .ArcSinh => cAsinh(z),
         .ArcTan => blk: {
             const w = cAtanh(.{ .re = -z.im, .im = z.re });
             break :blk .{ .re = w.im, .im = -w.re };
         },
+        .ArcTanh => cAtanh(z),
         .Sign => blk: {
             if (z.re == 0.0 and z.im == 0.0) break :blk z;
             const r = libmHypotF32(z.re, z.im);
@@ -3215,6 +3247,32 @@ pub fn evalSearchSortedF64Cpu(seq: HostView, vals: HostView, dst: HostView, righ
             } else {
                 hi = mid;
             }
+        }
+        dst.set(u32, i, @intCast(lo));
+    }
+}
+
+/// Stock MLX `SearchSorted::eval_cpu` for `complex64` over `HostView` inputs.
+pub fn evalSearchSortedC64Cpu(seq: HostView, vals: HostView, dst: HostView, right: bool) void {
+    const seq_len: usize = @intCast(seq.shape[0]);
+    const total = vals.count;
+    for (0..total) |i| {
+        const vp = vals.bytes(i);
+        const v: C64 = .{
+            .re = @bitCast(std.mem.readInt(u32, vp[0..4], .little)),
+            .im = @bitCast(std.mem.readInt(u32, vp[4..8], .little)),
+        };
+        var lo: usize = 0;
+        var hi: usize = seq_len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const sp = seq.bytes(mid);
+            const s: C64 = .{
+                .re = @bitCast(std.mem.readInt(u32, sp[0..4], .little)),
+                .im = @bitCast(std.mem.readInt(u32, sp[4..8], .little)),
+            };
+            const go_right = if (right) !complexSortLess(v, s) else complexSortLess(s, v);
+            if (go_right) lo = mid + 1 else hi = mid;
         }
         dst.set(u32, i, @intCast(lo));
     }

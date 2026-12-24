@@ -552,3 +552,104 @@ static void f_dtype_refusals_547(const row *r) {
     emit_ints(r->id,refused,12);
     release(out); release(c); release(b);
 }
+
+// #547 extended complex64 ops (diff, tril, triu, searchsorted, slice_update*, slice_dynamic,
+// slice_update_dynamic on GPU+CPU; arcsinh, arccosh, arctanh, arange, argmax*, argmin* on CPU + GPU refusals).
+// FORM: complex64_547_ext seeds=0 rank=0..0 param=0..33
+static void f_complex64_547_ext(const row *r) {
+    int p=r->param;
+    static const float av[12]={0.5f,-0.25f, -0.4f,0.3f, 0.6f,0.2f, -0.25f,-0.5f, 1.25f,-0.75f, -0.75f,0.5f};
+    static const float uv[8]={2.0f,-1.0f, -0.5f,0.75f, 1.5f,0.25f, -1.25f,2.0f};
+    static const float sqv[18]={1.0f,0.5f, 2.0f,-1.0f, 3.0f,0.25f, 4.0f,-0.5f, 5.0f,1.5f, 6.0f,-2.0f, 7.0f,0.0f, 8.0f,0.75f, 9.0f,-0.25f};
+    static const float seqv[10]={-2.0f,0.0f, -0.5f,1.0f, 0.5f,-1.0f, 0.5f,2.0f, 3.0f,0.0f};
+    static const float qv[8]={-3.0f,0.0f, 0.5f,-1.0f, 0.5f,0.0f, 4.0f,0.0f};
+    mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+    mlx_array u=mlx_array_new_data(uv,(int[]){2,2},2,MLX_COMPLEX64);
+    mlx_array sq=mlx_array_new_data(sqv,(int[]){3,3},2,MLX_COMPLEX64);
+    mlx_array seq=mlx_array_new_data(seqv,(int[]){5},1,MLX_COMPLEX64);
+    mlx_array q=mlx_array_new_data(qv,(int[]){4},1,MLX_COMPLEX64);
+    mlx_array st=mlx_array_new_data((int32_t[]){1},(int[]){1},1,MLX_INT32);
+    switch(p) {
+        case 0: RUN(mlx_diff(&y,a,1,1,s)); break;
+        case 1: RUN(mlx_diff(&y,a,1,1,cpu_s)); break;
+        case 2: RUN(mlx_tril(&y,sq,0,s)); break;
+        case 3: RUN(mlx_triu(&y,sq,1,s)); break;
+        case 4: RUN(mlx_tril(&y,sq,-1,cpu_s)); break;
+        case 5: RUN(mlx_searchsorted(&y,seq,q,"left",s)); break;
+        case 6: RUN(mlx_searchsorted(&y,seq,q,"right",s)); break;
+        case 7: RUN(mlx_searchsorted(&y,seq,q,"left",cpu_s)); break;
+        case 8: RUN(mlx_slice_update(&y,a,u,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,s)); break;
+        case 9: RUN(mlx_slice_update(&y,a,u,(int[]){0,2},2,(int[]){2,0},2,(int[]){1,-1},2,s)); break;
+        case 10: RUN(mlx_slice_update(&y,a,u,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,cpu_s)); break;
+        case 11: RUN(mlx_slice_update_add(&y,a,u,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,s)); break;
+        case 12: RUN(mlx_slice_update_prod(&y,a,u,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,s)); break;
+        case 13: RUN(mlx_slice_update_max(&y,a,u,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,s)); break;
+        case 14: RUN(mlx_slice_update_min(&y,a,u,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,s)); break;
+        case 15: RUN(mlx_slice_update_add(&y,a,u,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,cpu_s)); break;
+        case 16: RUN(mlx_slice_dynamic(&y,a,st,(int[]){1},1,(int[]){2,2},2,s)); break;
+        case 17: RUN(mlx_slice_dynamic(&y,a,st,(int[]){1},1,(int[]){2,2},2,cpu_s)); break;
+        case 18: RUN(mlx_slice_update_dynamic(&y,a,u,st,(int[]){1},1,s)); break;
+        case 19: RUN(mlx_slice_update_dynamic(&y,a,u,st,(int[]){1},1,cpu_s)); break;
+        case 20: RUN(mlx_arcsinh(&y,a,cpu_s)); break;
+        case 21: {
+            static const float cv2[8]={1.5f,0.25f, 2.0f,-1.0f, -1.5f,0.5f, 0.5f,1.25f};
+            mlx_array c2=mlx_array_new_data(cv2,(int[]){2,2},2,MLX_COMPLEX64);
+            RUN(mlx_arccosh(&y,c2,cpu_s));
+            release(c2);
+            break;
+        }
+        case 22: RUN(mlx_arctanh(&y,a,cpu_s)); break;
+        case 23: RUN(mlx_arange(&y,1.5,4.5,0.5,MLX_COMPLEX64,cpu_s)); break;
+        case 24: RUN(mlx_argmax(&y,a,false,cpu_s)); break;
+        case 25: RUN(mlx_argmin(&y,a,false,cpu_s)); break;
+        case 26: RUN(mlx_argmax_axis(&y,a,1,false,cpu_s)); break;
+        case 27: RUN(mlx_argmin_axis(&y,a,1,false,cpu_s)); break;
+        case 28: {
+            mlx_array out=mlx_array_new();
+            int32_t refused[7];
+            mlx_set_error_handler(ignore_error,NULL,NULL);
+            refused[0]=refused_or_eval_failed(mlx_arcsinh(&out,a,s),&out);
+            refused[1]=refused_or_eval_failed(mlx_arccosh(&out,a,s),&out);
+            refused[2]=refused_or_eval_failed(mlx_arctanh(&out,a,s),&out);
+            refused[3]=refused_or_eval_failed(mlx_arange(&out,0.0,4.0,1.0,MLX_COMPLEX64,s),&out);
+            refused[4]=refused_or_eval_failed(mlx_argmax(&out,a,false,s),&out);
+            refused[5]=refused_or_eval_failed(mlx_argmin(&out,a,false,s),&out);
+            refused[6]=refused_or_eval_failed(mlx_argmin_axis(&out,a,1,false,s),&out);
+            mlx_set_error_handler(report_error,NULL,NULL);
+            emit_ints(r->id,refused,7);
+            release(out);
+            break;
+        }
+        case 29:
+        case 30: {
+            mlx_array h=mlx_array_new(), hr=mlx_array_new(), ht=mlx_array_new();
+            if(p==29) {
+                OK(mlx_arange(&h,0.0,6.0,1.0,MLX_COMPLEX64,cpu_s));
+                OK(mlx_reshape(&hr,h,(int[]){3,2},2,cpu_s));
+                OK(mlx_transpose(&ht,hr,cpu_s));
+                RUN(mlx_slice_dynamic(&y,ht,st,(int[]){1},1,(int[]){2,2},2,s));
+            } else {
+                OK(mlx_arange(&h,10.0,14.0,1.0,MLX_COMPLEX64,cpu_s));
+                OK(mlx_reshape(&hr,h,(int[]){2,2},2,cpu_s));
+                OK(mlx_transpose(&ht,hr,cpu_s));
+                RUN(mlx_slice_update(&y,a,ht,(int[]){0,1},2,(int[]){2,3},2,(int[]){1,1},2,s));
+            }
+            release(ht); release(hr); release(h);
+            break;
+        }
+        case 31: RUN(mlx_arange(&y,16777217.0,16777221.0,1.0,MLX_COMPLEX64,cpu_s)); break;
+        case 32:
+        default: {
+            float qnan=NAN;
+            float s5v[10]={0.0f,0.0f, 1.0f,2.0f, qnan,2.0f, 1.0f,qnan, 3.0f,4.0f};
+            float u4v[8]={qnan,5.0f, 2.0f,5.0f, 2.0f,5.0f, 2.0f,qnan};
+            mlx_array s5=mlx_array_new_data(s5v,(int[]){5},1,MLX_COMPLEX64);
+            mlx_array u4=mlx_array_new_data(u4v,(int[]){4},1,MLX_COMPLEX64);
+            if(p==32) RUN(mlx_slice_update_max(&y,s5,u4,(int[]){1},1,(int[]){5},1,(int[]){1},1,cpu_s));
+            else RUN(mlx_slice_update_min(&y,s5,u4,(int[]){1},1,(int[]){5},1,(int[]){1},1,cpu_s));
+            release(u4); release(s5);
+            break;
+        }
+    }
+    release(st); release(q); release(seq); release(sq); release(u); release(a);
+}
