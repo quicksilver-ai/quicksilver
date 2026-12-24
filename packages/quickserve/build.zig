@@ -254,19 +254,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(suite_tests).step);
 
-    const tsan_fsopen_mod = b.createModule(.{
-        .root_source_file = b.path("../fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-    });
-    const tsan_qslifecycle_mod = b.createModule(.{
-        .root_source_file = qslifecycle_dep.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .sanitize_thread = true,
-    });
+    // Leaf dependencies (`fsopen`, `qslifecycle`, `qsyaml`, `qsenv`, `quickdevice`,
+    // `quickpack_lookup`, `quickterm`) leave `sanitize_thread = null` so they inherit
+    // TSan from the TSan test roots without duplicating `fsopen.zig` across two modules.
     const tsan_qe_mod = b.createModule(.{
         .root_source_file = b.path("../quickengine/src/root.zig"),
         .target = target,
@@ -274,7 +264,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "qslifecycle", .module = tsan_qslifecycle_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
     const tsan_qst_mod = b.createModule(.{
@@ -284,7 +274,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
     const tsan_qt_mod = b.createModule(.{
@@ -294,7 +284,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_tsan_mod },
         },
     });
@@ -305,7 +295,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickengine", .module = tsan_qe_mod },
@@ -333,7 +323,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickterm", .module = qterm_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
-            .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
     const tsan_tests = b.addTest(.{
