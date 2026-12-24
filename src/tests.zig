@@ -5236,8 +5236,8 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .deviceInitDefault = devInit,
                 .deviceRelease = noopRel,
                 .deviceArchName = null,
-            .captureStart = null,
-            .captureStop = null,
+                .captureStart = null,
+                .captureStop = null,
                 .streamCreate = streamCreate,
                 .streamRelease = noopRel,
                 .residencyAdd = null,
@@ -11575,8 +11575,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .deviceInitDefault = undefined,
                 .deviceRelease = undefined,
                 .deviceArchName = null,
-            .captureStart = null,
-            .captureStop = null,
+                .captureStart = null,
+                .captureStop = null,
                 .streamCreate = undefined,
                 .streamRelease = undefined,
                 .residencyAdd = null,
@@ -14455,7 +14455,6 @@ test "stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mappin
         try std.testing.expectEqual(sr.ReduceStrategy.col_looped, d_cloop.strategy);
         try std.testing.expectEqualStrings("col_reduce_looped_1_32_32_reduce_andbool_", sr.formatKernelName(&name_buf, d_cloop.strategy, d_cloop.op, d_cloop.in_type, d_cloop.large, d_cloop.kernel_ndim));
     }
-
 }
 
 test "stock_ternary (#1369): Select picks MLX 0.33.0's kernel, layout and grid" {
@@ -15699,8 +15698,8 @@ test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gathe
         try std.testing.expect(!p_mv.transpose_mat);
         try std.testing.expectEqualStrings("gemv_gather_bfloat16_bm4_bn1_sm1_sn32_tm4_tn4", p_mv.kernel_name.slice());
 
-        const a_bstr = [_]i64{ 4 * 64 };
-        const b_bstr = [_]i64{ 64 * 64 };
+        const a_bstr = [_]i64{4 * 64};
+        const b_bstr = [_]i64{64 * 64};
         const p_wide = sm.planGatherMmWide(.bfloat16, 4, 64, 64, 3, 64, 64, 0, 0, &a_bstr, &b_bstr, 17).?;
         try std.testing.expectEqualStrings("gemv_wide_gather_bfloat16_nv4_kl32", p_wide.kernel_name.slice());
 
@@ -17165,4 +17164,133 @@ test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_sh
     try std.testing.expectEqualSlices(i32, &.{1}, c_scalar.shape[0..c_scalar.ndim]);
     try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[0][0..c_scalar.ndim]);
     try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[1][0..c_scalar.ndim]);
+}
+
+test "#1468 stock_unary planUnaryPair: ToFP8 and FromFP8 kernel names and wpt" {
+    const su = qs.mlx.stock_unary;
+    // Small contiguous -> v_
+    const p1 = try su.planUnaryPair(.ToFP8, .float16, .uint8, &.{ 4, 8 }, &.{ 8, 1 }, 32, 32, true);
+    try std.testing.expectEqualStrings("v_ToFP8float16uint8", p1.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 1), p1.wpt);
+    const p2 = try su.planUnaryPair(.FromFP8, .uint8, .bfloat16, &.{ 4, 8 }, &.{ 8, 1 }, 32, 32, true);
+    try std.testing.expectEqualStrings("v_FromFP8uint8bfloat16", p2.fnNameZ());
+    // Large (>= 65536) contiguous -> vn_ with wpt based on in_dt (float32 -> 2, uint8 -> 8).
+    const p3 = try su.planUnaryPair(.ToFP8, .float32, .uint8, &.{ 256, 256 }, &.{ 256, 1 }, 65536, 65536, true);
+    try std.testing.expectEqualStrings("vn_ToFP8float32uint8", p3.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 2), p3.wpt);
+    const p4 = try su.planUnaryPair(.FromFP8, .uint8, .float32, &.{ 256, 256 }, &.{ 256, 1 }, 65536, 65536, true);
+    try std.testing.expectEqualStrings("vn_FromFP8uint8float32", p4.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 8), p4.wpt);
+    // Strided -> gn1_
+    const p5 = try su.planUnaryPair(.ToFP8, .bfloat16, .uint8, &.{ 4, 8 }, &.{ 1, 4 }, 32, 32, false);
+    try std.testing.expectEqualStrings("gn1_ToFP8bfloat16uint8", p5.fnNameZ());
+    // Invalid pairs refused
+    try std.testing.expectError(qs.Error.InvalidDType, su.planUnaryPair(.ToFP8, .int32, .uint8, &.{4}, &.{1}, 4, 4, true));
+    try std.testing.expectError(qs.Error.InvalidDType, su.planUnaryPair(.FromFP8, .float32, .float32, &.{4}, &.{1}, 4, 4, true));
+}
+
+test "#1468 stock_qqmm planQqmm and planGatherQqmm cover MLX 0.33.0 paths" {
+    const sq = qs.mlx.stock_qqmm;
+    const base_q: sq.QqmmCall = .{
+        .mode = .nvfp4,
+        .dtype = .bfloat16,
+        .w_quantized = true,
+        .has_global_scale = false,
+        .m = 1,
+        .n = 64,
+        .k = 64,
+        .x_offset = 0,
+        .w_offset = 0,
+        .scales_offset = 0,
+        .supports_nax = true,
+        .enable_tf32 = false,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+    // K=64, no global_scale -> qmv_quad
+    const q1 = sq.planQqmm(base_q);
+    try std.testing.expectEqual(sq.QqmmPath.qmv_quad, q1.path);
+    try std.testing.expectEqualStrings("nvfp4_qmv_quad_bfloat16_t_gs_16_b_4_d_64_batch_0", q1.kernel_name.slice());
+    try std.testing.expect(!q1.has_third_slot);
+
+    // K=64 with global_scale -> skips qmv_quad, runs qmv (not fast since 64 % 512 != 0)
+    var gs_q = base_q;
+    gs_q.has_global_scale = true;
+    const q2 = sq.planQqmm(gs_q);
+    try std.testing.expectEqual(sq.QqmmPath.qmv, q2.path);
+    try std.testing.expectEqualStrings("nvfp4_qmv_bfloat16_t_gs_16_b_4_hgs_1_batch_0_pr_0_r_4", q2.kernel_name.slice());
+
+    // M=3, K=256 -> qmv_wide
+    var wide_q = base_q;
+    wide_q.m = 3;
+    wide_q.k = 256;
+    const q3 = sq.planQqmm(wide_q);
+    try std.testing.expectEqual(sq.QqmmPath.qmv_wide, q3.path);
+    try std.testing.expectEqualStrings("nvfp4_qmv_wide_bfloat16_t_gs_16_b_4_hgs_0_nv_3_kl_16_batch_0", q3.kernel_name.slice());
+
+    // M=1, K=512, N=4096, gen 17 's' nvfp4 -> narrow qmv_fast r_2
+    var nar_q = base_q;
+    nar_q.k = 512;
+    nar_q.n = 4096;
+    const q4 = sq.planQqmm(nar_q);
+    try std.testing.expectEqual(sq.QqmmPath.qmv, q4.path);
+    try std.testing.expectEqualStrings("nvfp4_qmv_fast_bfloat16_t_gs_16_b_4_hgs_0_batch_0_pr_0_r_2", q4.kernel_name.slice());
+
+    // M=64, N=512, K=512, has_global_scale=true, w_quantized=true, bf16, NAX -> staged qmm_t_nax
+    var nax_q = gs_q;
+    nax_q.m = 64;
+    nax_q.n = 512;
+    nax_q.k = 512;
+    const q5 = sq.planQqmm(nax_q);
+    try std.testing.expectEqual(sq.QqmmPath.qmm_t_nax, q5.path);
+    try std.testing.expectEqualStrings("nvfp4_qmm_t_nax_bfloat16_t_gs_16_b_4_hgs_1_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", q5.kernel_name.slice());
+
+    // M=64, N=512, K=512, has_global_scale=true, w_quantized=false -> dispatch_qmv (qmv_wide)
+    var fq_q = nax_q;
+    fq_q.w_quantized = false;
+    const q6 = sq.planQqmm(fq_q);
+    try std.testing.expectEqual(sq.QqmmPath.qmv_wide, q6.path);
+
+    // GatherQQMM: sorted rhs with global_scale + bf16 + quantized 3-D w -> rhs_nax
+    const g1 = sq.planGatherQqmm(.{
+        .mode = .nvfp4,
+        .dtype = .bfloat16,
+        .w_quantized = true,
+        .has_global_scale = true,
+        .w_ndim = 3,
+        .m = 1,
+        .n = 128,
+        .k = 64,
+        .b = 16,
+        .e = 2,
+        .right_sorted = true,
+        .supports_nax = true,
+        .enable_tf32 = false,
+        .arch_gen = 17,
+        .arch_size = 's',
+    });
+    try std.testing.expectEqual(sq.GatherPath.rhs, g1.path);
+    try std.testing.expectEqualStrings("nvfp4_gather_qmm_rhs_nax_bfloat16_t_gs_16_b_4_hgs_1_t_1_bm_32_bn_64", g1.kernel_name.slice());
+
+    // GatherQQMM without global_scale -> always gather_qmv / gather_qmv_fast
+    const g2 = sq.planGatherQqmm(.{
+        .mode = .mxfp8,
+        .dtype = .float16,
+        .w_quantized = false,
+        .has_global_scale = false,
+        .w_ndim = 3,
+        .m = 64,
+        .n = 128,
+        .k = 256,
+        .b = 16,
+        .e = 2,
+        .right_sorted = true,
+        .supports_nax = true,
+        .enable_tf32 = false,
+        .arch_gen = 17,
+        .arch_size = 's',
+    });
+    try std.testing.expectEqual(sq.GatherPath.qmv, g2.path);
+    try std.testing.expectEqualStrings("mxfp8_gather_qmv_fast_float16_t_gs_32_b_8_hgs_0", g2.kernel_name.slice());
 }

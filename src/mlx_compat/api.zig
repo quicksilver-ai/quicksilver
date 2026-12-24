@@ -808,6 +808,7 @@ pub const stock_unary = raw.stock_unary;
 pub const stock_indexing = raw.stock_indexing;
 pub const stock_gated_delta = raw.stock_gated_delta;
 pub const stock_sdpa_blocked = raw.stock_sdpa_blocked;
+pub const stock_qqmm = raw.stock_qqmm;
 pub const mlx_fast_cuda_kernel = raw.mlx_fast_cuda_kernel;
 pub const mlx_fast_cuda_kernel_config = raw.mlx_fast_cuda_kernel_config;
 pub const mlx_io_reader = raw.mlx_io_reader;

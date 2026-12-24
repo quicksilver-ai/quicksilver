@@ -139,3 +139,40 @@ static void f_nan_to_num_op(const row *r) {
     }
     release(x);
 }
+
+// FORM: to_fp8_strided seeds=1 rank=2..2 param=-
+static void f_to_fp8_strided(const row *r) {
+    mlx_array x=in(r,0),xt=mlx_array_new();
+    OK(mlx_transpose(&xt,x,s));
+    RUN(mlx_to_fp8(&y,xt,s));
+    release(x); release(xt);
+}
+
+// FORM: from_fp8_dtype seeds=1 rank=1..6 param=-
+static void f_from_fp8_dtype(const row *r) {
+    mlx_array x=in(r,0),codes=mlx_array_new();
+    OK(mlx_to_fp8(&codes,x,s));
+    RUN(mlx_from_fp8(&y,codes,r->dt,s));
+    release(x); release(codes);
+}
+
+// FORM: from_fp8_all256 seeds=0 rank=1..1 param=-
+static void f_from_fp8_all256(const row *r) {
+    note_input(r,MLX_UINT8);
+    uint8_t bytes[256];
+    for(int i=0;i<256;i++) bytes[i]=(uint8_t)i;
+    mlx_array codes=mlx_array_new_data(bytes,(int[]){256},1,MLX_UINT8);
+    RUN(mlx_from_fp8(&y,codes,r->dt,s));
+    release(codes);
+}
+
+// FORM: from_fp8_strided seeds=0 rank=2..2 param=-
+static void f_from_fp8_strided(const row *r) {
+    note_input(r,MLX_UINT8);
+    uint8_t bytes[256];
+    for(int i=0;i<256;i++) bytes[i]=(uint8_t)i;
+    mlx_array codes=mlx_array_new_data(bytes,(int[]){16,16},2,MLX_UINT8),ct=mlx_array_new();
+    OK(mlx_transpose(&ct,codes,s));
+    RUN(mlx_from_fp8(&y,ct,r->dt,s));
+    release(codes); release(ct);
+}
