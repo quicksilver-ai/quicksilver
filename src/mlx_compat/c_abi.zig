@@ -341,6 +341,28 @@ fn implSetFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) 
     return 0;
 }
 
+fn implSetEnableTf32(enable: c_int) AbiError!c_int {
+    switch (enable) {
+        -1 => mlx.setEnableTf32Override(null),
+        0 => mlx.setEnableTf32Override(false),
+        1 => mlx.setEnableTf32Override(true),
+        else => {
+            Err.setFmt("qs_mlx_set_enable_tf32: invalid value {d} (expected -1, 0, or 1)", .{enable});
+            return error.InvalidArg;
+        },
+    }
+    return 0;
+}
+
+fn implGetEnableTf32() AbiError!c_int {
+    const enabled = mlx.effectiveEnableTf32() catch {
+        const msg = qs.config.lastEnvError();
+        if (msg.len > 0) Err.set(msg) else Err.set("qs_mlx_get_enable_tf32: InvalidEnvValue");
+        return error.Failed;
+    };
+    return if (enabled) 1 else 0;
+}
+
 fn implSetMemoryBudget(budget_bytes: u64) u64 {
     return qs.device_facts.setProcessExternalBudget(budget_bytes);
 }
@@ -483,6 +505,14 @@ pub export fn qs_mlx_fast_metal_kernel_set_write_mask(kernel_ctx: ?*anyopaque, w
     );
 }
 
+pub export fn qs_mlx_set_enable_tf32(enable: c_int) callconv(.c) c_int {
+    return Err.callStatus("qs_mlx_set_enable_tf32", mapStatus, implSetEnableTf32, .{enable});
+}
+
+pub export fn qs_mlx_get_enable_tf32() callconv(.c) c_int {
+    return Err.callOrDefault(c_int, "qs_mlx_get_enable_tf32", -1, implGetEnableTf32, .{});
+}
+
 /// Exhaustive list of always-exported C-ABI functions enforced by `cabi_error.auditExports`
 /// and the build-time `ext-cabi-audit` binary symbol check.
 pub const exported_symbols = [_][]const u8{
@@ -516,6 +546,8 @@ pub const exported_symbols = [_][]const u8{
     "qs_ext_list_ops",
     "qs_ext_op_count",
     "qs_mlx_fast_metal_kernel_set_write_mask",
+    "qs_mlx_set_enable_tf32",
+    "qs_mlx_get_enable_tf32",
 };
 
 /// Exhaustive list of `qs_*` prototypes declared in `include/quicksilver_ext.h`
@@ -532,6 +564,8 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_commit_residency",
     "qs_mlx_set_stream_cb_dispatches",
     "qs_mlx_fast_metal_kernel_set_write_mask",
+    "qs_mlx_set_enable_tf32",
+    "qs_mlx_get_enable_tf32",
     "qs_ext_arena_create",
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",

@@ -110,6 +110,7 @@ FORMS = {
     'reduce_new_refusals': (1, (3, 3), None),
     'slice_update_op': (2, (2, 2), tuple(range(24))),
     'slice_update_op_tr': (2, (4, 4), tuple(range(8))),
+    'slice_update_unit_bcast': (2, (4, 4), (0, 1, 2, 3, 4)),
     'slice_update_neg': (2, (2, 2), (0, 1)),
     'slice_update_op_special': (0, (2, 2), (0, 1, 2, 3)),
     'slice_update_op_nan_bits': (0, (2, 2), (0, 1, 2, 3)),
@@ -128,7 +129,7 @@ FORMS = {
     'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
     'hadamard': (1, ANY, tuple(range(7))), 'fftshift': (1, (2, 2), (0, 1, 2, 3, 10, 11, 12, 13)),
     'fftfreq': (0, (1, 1), (0, 1, 2)), 'fft_hadamard_refusals': (1, (2, 2), None),
-    'fft_1369': (0, (1, 3), (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)),
+    'fft_1369': (0, (1, 3), (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33)),
     'conv': (2, (3, 5), 'int'), 'conv_refusals': (1, (4, 4), None),
     'scan': (1, ANY, 'int'), 'scan_special': (1, (1, 1), (0, 1, 2, 3, 4)), 'scan_refusals': (1, (3, 3), None),
     'f64_binary': (2, (2, 2), tuple(range(7))), 'f64_binary_bcast': (2, (2, 2), None),
@@ -206,7 +207,7 @@ FORMS = {
     'tostring_empty': (0, (0, 0), (0, 1, 2)), 'default_stream': (0, (0, 0), None),
     'reshape': (1, (2, 2), None), 'broadcast_to': (0, ANY, None), 'as_strided': (1, (2, 2), None),
     'slice': (1, (2, 2), None), 'slice_update': (2, (2, 2), None), 'repeat_axis': (1, ANY, None),
-    'tile': (1, (2, 2), None), 'arange': (0, (1, 1), None), 'arange_step': (0, (1, 1), tuple(range(10))),
+    'tile': (1, (2, 2), None), 'tile_ext': (1, (2, 5), (0, 1, 2, 3, 4)), 'arange': (0, (1, 1), None), 'arange_step': (0, (1, 1), tuple(range(10))),
     'full': (0, ANY, None),
     'ones': (0, ANY, None), 'zeros': (0, ANY, None), 'cummax_axis': (1, (2, 2), None),
     'cumsum_axis': (1, (2, 2), None), 'softmax_axes': (1, (2, 2), None),
@@ -235,7 +236,7 @@ FORMS = {
     'bf16_edge_cast_i32': (0, (1, 1), None),
     'bf16_edge_binary': (0, (1, 1), (0, 2)),
     'bf16_edge_reduce': (0, (2, 2), (2, 3)),
-    'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None), 'partition_axis': (1, ANY, None),
+    'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'pad_edge': (1, (2, 3), (0, 1, 2)), 'argpartition_axis': (1, ANY, None), 'partition_axis': (1, ANY, None),
     'partition_flat': (1, ANY, None), 'argpartition_flat': (1, ANY, None),
     'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
     'slice_update_dynamic': (2, (2, 2), None),
@@ -1433,6 +1434,26 @@ def stock_ref_selftest():
             sys.exit('selftest stock_ref overlap: accepted overlapping ledger row')
 
 
+# Float32 NAX-routed rows verified under `MLX_ENABLE_TF32=0` on both Stock MLX and Quicksilver
+# (covering matmul, quantized_matmul, SDPA full/masked/split, gather_mm, segmented_mm, gated_delta).
+TF32_OFF_ROW_IDS = (
+    'matmul_f32.mn_nn_aligned',
+    'matmul_f32.mn_nt_unaligned',
+    'matmul_f32.mn_splitk_tt_32x32',
+    'qmm_f32.qmm_t_nax_bm64_al_b8_g64',
+    'qmm_f32.qmm_t_nax_splitk_b2_g64',
+    'qmm_f32.qmm_n_nax_b4_g32',
+    'sdpa1345.prefill.f32.d128_causal',
+    'sdpa1345.prefill.f32.d256_causal',
+    'sdpa1345.prefill_mask.fmask.f32.d128',
+    'sdpa1345.split.f32.d128',
+    'gather_mm.rhs_nt.f32.3x70x70x37',
+    'segmented_mm.nn.f32.64x128x64',
+    'gated1369.chunk.f32.out',
+)
+TF32_OFF_ROW_SET = set(TF32_OFF_ROW_IDS)
+
+
 if __name__ == '__main__':
     test_map_text = inventory(rows)
     if sys.argv[1:] == ['--print']:
@@ -1445,6 +1466,9 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--check']:
         check_host_f64_ops(rows)
         load_smoke(ids, SMOKE)
+        missing_tf32 = sorted(TF32_OFF_ROW_SET - set(ids))
+        if missing_tf32:
+            sys.exit(f'TF32_OFF_ROW_IDS not found in parity-cases.tsv: {missing_tf32}')
         # Exercise boundary conditions even in jobs without a GPU.
         require_coverage(244, 256)
         require_coverage(247, 260)
@@ -1607,4 +1631,34 @@ if __name__ == '__main__':
             for line in lines_out:
                 print(f'{label}: {line}')
             any_failed |= arm_failed
+        # Verify MLX_ENABLE_TF32=0 matches Stock MLX bit-for-bit on NAX-routed float32 rows.
+        tf32_rows = [r for r in active_rows if r['id'] in TF32_OFF_ROW_SET]
+        if tf32_rows:
+            tf32_ids = [r['id'] for r in tf32_rows]
+            tf32_ledger = {k: v for k, v in active_ledger.items() if k in set(tf32_ids)}
+            tmp_tf32 = tmp / 'tf32'
+            tmp_tf32.mkdir()
+            (tmp_tf32 / 'trace.inc').write_text((tmp / 'trace.inc').read_text())
+            (tmp_tf32 / 'cases.inc').write_text(render(tf32_rows))
+            tf32_env = dict(clean, MLX_ENABLE_TF32='0')
+            tf32_ref, _, tf32_stock_device = run(
+                build(tmp_tf32, stock / 'include', stock / 'lib', 'mlxc', tag='-tf32'),
+                'mlxc',
+                tf32_env,
+                active_rows=tf32_rows,
+            )
+            for aot, lib in libs.items():
+                tf32_bin = build(tmp_tf32, headers, lib, 'quicksilver', tag=f'-tf32-aot-{aot}')
+                tf32_actual, _, tf32_native_device = run(
+                    tf32_bin,
+                    'quicksilver',
+                    tf32_env,
+                    active_rows=tf32_rows,
+                )
+                label = f'MLX_ENABLE_TF32=0, AOT {aot}'
+                tf32_failed = compare(tf32_ref, tf32_actual, tf32_stock_device, tf32_native_device, active_ids=tf32_ids)
+                lines_out, arm_failed = run_verdict(tf32_failed, tf32_actual, tf32_ledger, total_cases=len(tf32_rows))
+                for line in lines_out:
+                    print(f'{label}: {line}')
+                any_failed |= arm_failed
         sys.exit(any_failed)

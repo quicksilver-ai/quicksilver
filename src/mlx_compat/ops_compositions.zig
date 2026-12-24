@@ -901,42 +901,47 @@ pub fn mlx_unique(
         if (mlx.mlx_slice(&fill, sorted, &st0, 1, &sp1, 1, &str1, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
     }
 
-    // For each group g, exactly one sorted index i has boundary[i]==true, so
-    // scatter_add(zeros(buffer_size, i32), group, where(boundary, arange(n, i32)+1, 0), axis=0)
-    // equals scatter_max identically.
+    // Stock `mlx/ops.cpp:3147-3167`: scatter_max on uint32 (no int32 cast, uses Scatter kernels).
     const buffer_size: c_int = @max(n, size);
     const buf_sh = [_]c_int{buffer_size};
     var z_buf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(z_buf);
-    if (mlx.mlx_zeros(&z_buf, &buf_sh, 1, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+    if (mlx.mlx_zeros(&z_buf, &buf_sh, 1, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
-    var ar_i32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ar_i32);
-    if (mlx.mlx_arange(&ar_i32, 1.0, @floatFromInt(n + 1), 1.0, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+    var ar_u32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ar_u32);
+    if (mlx.mlx_arange(&ar_u32, 0.0, @floatFromInt(n), 1.0, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
-    const zero_i32 = mlx.mlx_array_new_int(0);
-    defer _ = mlx.mlx_array_free(zero_i32);
+    var ar_p1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ar_p1);
+    if (mlx.mlx_add(&ar_p1, ar_u32, one_u32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+
+    const zero_u32 = scalarU32(0);
+    defer _ = mlx.mlx_array_free(zero_u32);
     var cand = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cand);
-    if (mlx.mlx_where(&cand, boundary, ar_i32, zero_i32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+    if (mlx.mlx_where(&cand, boundary, ar_p1, zero_u32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+
+    var cand_exp = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_exp);
+    if (mlx.mlx_expand_dims(&cand_exp, cand, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+
+    const group_arrs = [_]mlx_array{group};
+    const group_vec = mlx.mlx_vector_array_new_data(&group_arrs, 1);
+    defer _ = mlx.mlx_vector_array_free(group_vec);
+    const ax0 = [_]c_int{0};
 
     var slots_full = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(slots_full);
-    if (mlx.mlx_scatter_add_axis(&slots_full, z_buf, group, cand, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+    if (mlx.mlx_scatter_max(&slots_full, z_buf, group_vec, cand_exp, &ax0, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
     const sl_st = [_]c_int{0};
     const sl_sp = [_]c_int{size};
     const sl_str = [_]c_int{1};
-    var slots_i32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(slots_i32);
-    if (mlx.mlx_slice(&slots_i32, slots_full, &sl_st, 1, &sl_sp, 1, &sl_str, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
-
     var slots = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(slots);
-    if (mlx.mlx_astype(&slots, slots_i32, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+    if (mlx.mlx_slice(&slots, slots_full, &sl_st, 1, &sl_sp, 1, &sl_str, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
-    const zero_u32 = scalarU32(0);
-    defer _ = mlx.mlx_array_free(zero_u32);
     var used = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(used);
     if (mlx.mlx_greater(&used, slots, zero_u32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
@@ -972,14 +977,22 @@ pub fn mlx_unique(
         defer _ = mlx.mlx_array_free(clamped);
         if (mlx.mlx_minimum(&clamped, group, max_g, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
+        var clamped_exp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(clamped_exp);
+        if (mlx.mlx_expand_dims(&clamped_exp, clamped, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+
         const n_sh = [_]c_int{n};
         var z_inv = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(z_inv);
         if (mlx.mlx_zeros(&z_inv, &n_sh, 1, .uint32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
+        const order_arrs = [_]mlx_array{order};
+        const order_vec = mlx.mlx_vector_array_new_data(&order_arrs, 1);
+        defer _ = mlx.mlx_vector_array_free(order_vec);
+
         var inv_flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inv_flat);
-        if (mlx.mlx_put_along_axis(&inv_flat, z_inv, order, clamped, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_scatter(&inv_flat, z_inv, order_vec, clamped_exp, &ax0, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         var inv_out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inv_out);
@@ -988,14 +1001,18 @@ pub fn mlx_unique(
     }
 
     if (return_counts) {
-        const n_sh = [_]c_int{n};
-        var ones_n = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ones_n);
-        if (mlx.mlx_ones(&ones_n, &n_sh, 1, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        var z_cnt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_cnt);
+        if (mlx.mlx_zeros(&z_cnt, &buf_sh, 1, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+
+        const n1_sh = [_]c_int{ n, 1 };
+        var ones_n1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ones_n1);
+        if (mlx.mlx_ones(&ones_n1, &n1_sh, 2, .int32, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         var cnt_full = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cnt_full);
-        if (mlx.mlx_scatter_add_axis(&cnt_full, z_buf, group, ones_n, 0, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
+        if (mlx.mlx_scatter_add(&cnt_full, z_cnt, group_vec, ones_n1, &ax0, 1, s) != 0) return mlx.failOpInner("mlx_unique", &.{ a, fill_value });
 
         var cnt_out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cnt_out);

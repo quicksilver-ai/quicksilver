@@ -118,6 +118,13 @@ uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // and refuses calls after the kernel's first `apply`.
 // Returns 0 on success, -1 on invalid arguments or post-apply call (sets `qs_ext_last_error()`).
 int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_mask);
+// Enable or disable TF32 (NAX) execution for float32 ops in the `mlx_*` ABI
+// (`0` = full IEEE-754 float32, `1` = allow TF32, `-1` = restore the `MLX_ENABLE_TF32` env default).
+// Returns 0 on success, -1 on invalid value (sets `qs_ext_last_error()`).
+int qs_mlx_set_enable_tf32(int enable);
+// Query effective TF32 setting (`0` = disabled, `1` = enabled, `-1` on invalid `MLX_ENABLE_TF32`
+// env value with `qs_ext_last_error()` set).
+int qs_mlx_get_enable_tf32(void);
 
 // Stream-0 exclusive session holder contract:
 // While a thread holds an open `NativeDirectSession` or `NativeGraph` replay on stream 0,
