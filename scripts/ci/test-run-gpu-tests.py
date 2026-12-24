@@ -510,8 +510,14 @@ class RunGpuTestsUnit(unittest.TestCase):
             for line in joined.splitlines()
             if "scripts/ci/run-gpu-tests.py" in line and "--require-test" not in line
         ]
-        self.assertEqual(len(lane_a_runner_lines), 1, f"expected one Lane A run-gpu-tests.py line, found {lane_a_runner_lines}")
-        self.assertIn("--host-dependent-tsv", shlex.split(lane_a_runner_lines[0]))
+        # The whole suite runs twice: as it is, and with NAX hidden. Only the output files may differ.
+        self.assertEqual(len(lane_a_runner_lines), 2, f"expected two Lane A run-gpu-tests.py lines, found {lane_a_runner_lines}")
+        normal, hidden = (shlex.split(line) for line in lane_a_runner_lines)
+        self.assertIn("--host-dependent-tsv", normal)
+        self.assertEqual(normal[: normal.index("--summary-out")], hidden[: hidden.index("--summary-out")])
+        hidden_step = mac_body[mac_body.index("- name: Run Metal GPU test binary with NAX hidden") :].split("- name:", 2)[1]
+        self.assertIn('          QS_TEST_HIDE_NAX: "1"\n', hidden_step)
+        self.assertEqual(mac_body.count("QS_TEST_HIDE_NAX"), 1)
 
         expected_required = {
             "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",

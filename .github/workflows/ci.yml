@@ -512,6 +512,20 @@ jobs:
             --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
+      # Our Macs all have NAX. This run hides it (test builds only), so the paths of older chips are tested too.
+      - name: Run Metal GPU test binary with NAX hidden
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.build-gpu-tests.outcome == 'success' }}
+        env:
+          QS_TEST_HIDE_NAX: "1"
+        run: |
+          python3 -I scripts/ci/run-gpu-tests.py \
+            --binary ./zig-out/bin/quicksilver-gpu-test \
+            --allowlist src/gpu_tests_skip_allowlist.txt \
+            --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
+            --summary-out "$RUNNER_TEMP/gpu-test-hidden-nax-summary.txt" \
+            --log-out "$RUNNER_TEMP/gpu-test-hidden-nax.log"
+
       - name: Run Metal GPU read-only input verification tests (`-Dverify-readonly-inputs=true`, #1066)
         timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
