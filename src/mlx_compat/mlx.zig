@@ -3665,17 +3665,10 @@ fn sliceViewLayout(in: TensorLayout, out_shape: []const i32, out_strides: []cons
     }
     const ds: usize = @intCast((high_idx - low_idx) + 1);
     const cc = checkContiguityLayout(out_shape, out_strides);
-    var has_neg_non_singleton = false;
-    for (0..nd) |i| {
-        if (out_shape[i] > 1 and out_strides[i] < 0) {
-            has_neg_non_singleton = true;
-            break;
-        }
-    }
     var flags = in.flags;
     flags.row_contiguous = cc.row_contiguous;
     flags.col_contiguous = cc.col_contiguous;
-    flags.contiguous = !has_neg_non_singleton and (cc.row_contiguous or cc.col_contiguous or (flags.contiguous and cc.no_broadcast_data_size == ds));
+    flags.contiguous = cc.row_contiguous or cc.col_contiguous or (flags.contiguous and cc.no_broadcast_data_size == ds);
     out.data_size = ds;
     out.flags = flags;
     return out;

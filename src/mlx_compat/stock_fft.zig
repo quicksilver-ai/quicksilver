@@ -1687,20 +1687,13 @@ fn sliceGpuView(src: *LogicalBox, starts: []const i32, slice_shape: []const i32,
     var shp: [MAX_DIMS]i32 = @splat(0);
     @memcpy(shp[0..nd], slice_shape[0..nd]);
     const chk = mlx.checkContiguityLayout(slice_shape[0..nd], out_strides[0..nd]);
-    var has_neg_non_singleton = false;
-    for (0..nd) |d| {
-        if (slice_shape[d] > 1 and out_strides[d] < 0) {
-            has_neg_non_singleton = true;
-            break;
-        }
-    }
     const view_layout: TensorLayout = .{
         .ndim = @intCast(nd),
         .shape = shp,
         .strides = out_strides,
         .data_size = data_size,
         .flags = .{
-            .contiguous = !has_neg_non_singleton and (chk.row_contiguous or chk.col_contiguous or (sm.flags.contiguous and chk.no_broadcast_data_size == data_size)),
+            .contiguous = chk.row_contiguous or chk.col_contiguous or (sm.flags.contiguous and chk.no_broadcast_data_size == data_size),
             .row_contiguous = chk.row_contiguous,
             .col_contiguous = chk.col_contiguous,
         },
