@@ -10639,6 +10639,51 @@ test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on
     var gt_cnt: i32 = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int32(&gt_cnt, gt_sum));
     try std.testing.expectEqual(@as(i32, 6), gt_cnt);
+
+    // 5. Out-of-range tril/triu and empty-axes edge pad on transposed input must return row-contiguous
+    //    (matching Stock MLX where tril/triu is a General where and Pad allocates a row-contiguous output).
+    const n64x96: usize = 64 * 96;
+    const vals64 = try std.testing.allocator.alloc(f32, n64x96);
+    defer std.testing.allocator.free(vals64);
+    for (vals64, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13 + 0.5);
+    const x64 = test_operands.mlxValues(vals64, &[_]c_int{ 64, 96 }, .float32);
+    defer _ = m.mlx_array_free(x64);
+    var x64_t = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x64_t);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&x64_t, x64, s));
+    var x64_tc = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x64_tc);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&x64_tc, x64_t, false, s));
+    var sum_ref = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sum_ref);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&sum_ref, x64_tc, false, s));
+    var ref_f: f32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&ref_f, sum_ref));
+
+    var out_tril = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_tril);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_tril(&out_tril, x64_t, 1000, s));
+    var out_triu = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_triu);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_triu(&out_triu, x64_t, -1000, s));
+    const pad_zero = test_operands.mlxValues(&[_]f32{0.0}, &[_]c_int{}, .float32);
+    defer _ = m.mlx_array_free(pad_zero);
+    var out_pad = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_pad);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&out_pad, x64_t, null, 0, null, 0, null, 0, pad_zero, "edge", s));
+
+    for ([_]m.mlx_array{ out_tril, out_triu, out_pad }) |arr| {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+        const st = m.mlx_array_strides(arr);
+        try std.testing.expectEqual(@as(usize, 64), st[0]);
+        try std.testing.expectEqual(@as(usize, 1), st[1]);
+        var arr_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(arr_sum);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&arr_sum, arr, false, s));
+        var got_f: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got_f, arr_sum));
+        try std.testing.expectEqual(@as(u32, @bitCast(ref_f)), @as(u32, @bitCast(got_f)));
+    }
 }
 
 test "gpu: #1369 part3 Class A compiled same-dtype astype/stop_gradient on lazy inputs and empty views" {

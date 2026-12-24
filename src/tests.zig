@@ -17226,8 +17226,7 @@ test "#1450: fallible handle constructors, closure rc, re-entrant handler, long 
         cap.reset();
         try std.testing.expectError(error.CommandBufferExecutionFailed, m.slice_a_test.runErrorUnionForTest("waitForEpoch", "gpu timeout"));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
-        try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "waitForEpoch: "));
-        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "gpu timeout") != null);
+        try std.testing.expectEqualStrings("CommandBufferExecutionFailed: gpu timeout", cap.msg());
     }
 
     // Item 3: mlx_closure_apply records non-zero closure rc when closure made no failing MLX call.

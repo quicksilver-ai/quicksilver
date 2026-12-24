@@ -517,8 +517,12 @@ pub inline fn runApiErrorUnion(
     tls_err_frame = &frame;
     defer tls_err_frame = frame.prev;
     return @call(.auto, impl, args) catch |err| {
-        if (frame.len == 0) writeFrameError(@errorName(err), err);
-        finalizeErrFrame(op, &frame, true);
+        if (frame.len == 0) {
+            writeFrameError(@errorName(err), err);
+            finalizeErrFrame(op, &frame, true);
+        } else {
+            finalizeErrFrame("", &frame, false);
+        }
         return err;
     };
 }
@@ -664,7 +668,10 @@ pub fn mlx_set_error_handler(
     dtor: ?*const fn (?*anyopaque) callconv(.c) void,
 ) callconv(.c) void {
     const new_state: ?*ErrorHandlerState = if (handler != null or data != null or dtor != null) blk: {
-        const st = std.heap.c_allocator.create(ErrorHandlerState) catch break :blk null;
+        const st = std.heap.c_allocator.create(ErrorHandlerState) catch {
+            if (dtor) |d| d(data);
+            break :blk null;
+        };
         st.* = .{
             .handler = handler,
             .data = data,
@@ -15564,16 +15571,28 @@ fn runTriMask(comptime is_upper: bool, res: *mlx_array, x: mlx_array, k: c_int, 
     if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     if (nd < 2) return failErr("array must be at least 2-D");
-    if (src.meta().elemCount() == 0) return mlx_copy(res, x, s);
+    if (src.meta().elemCount() == 0) {
+        const out = copyBoxContiguous(src) catch |err_val| return failOpErr(op_name, err_val, &.{x});
+        assignResult(res, out);
+        return 0;
+    }
 
     const h: i64 = src.meta().shape[nd - 2];
     const w: i64 = src.meta().shape[nd - 1];
     const k64: i64 = k;
     if (!is_upper) {
-        if (k64 >= w - 1) return mlx_copy(res, x, s);
+        if (k64 >= w - 1) {
+            const out = copyBoxContiguous(src) catch |err_val| return failOpErr(op_name, err_val, &.{x});
+            assignResult(res, out);
+            return 0;
+        }
         if (k64 <= -h) return mlx_zeros_like(res, x, s);
     } else {
-        if (k64 <= -(h - 1)) return mlx_copy(res, x, s);
+        if (k64 <= -(h - 1)) {
+            const out = copyBoxContiguous(src) catch |err_val| return failOpErr(op_name, err_val, &.{x});
+            assignResult(res, out);
+            return 0;
+        }
         if (k64 >= w) return mlx_zeros_like(res, x, s);
     }
 
@@ -15806,6 +15825,12 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
         var bcast = mlx_array_new();
         defer _ = mlx_array_free(bcast);
         if (mlx_broadcast_to(&bcast, v_cast_arr, shape, shape_num, mlx_default_gpu_stream_new()) != 0) return failOpInner("mlx_full", &.{val});
+        if (vb.meta().elemCount() == 1) {
+            const bdev = deviceBoxFromArr("mlx_full", bcast) orelse return failDeviceBox("mlx_full", bcast);
+            const out = copyBoxContiguous(bdev) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
+            assignResult(res, out);
+            return 0;
+        }
         return mlx_copy(res, bcast, mlx_default_gpu_stream_new());
     }
     // Non-scalar or GPU-dynamic scalar val: cast on GPU then broadcast + copy (100% recordable).
@@ -15815,6 +15840,12 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
     var bcast = mlx_array_new();
     defer _ = mlx_array_free(bcast);
     if (mlx_broadcast_to(&bcast, arrFromBox(v_cast), shape, shape_num, mlx_default_gpu_stream_new()) != 0) return failOpInner("mlx_full", &.{val});
+    if (vb_dev.meta().elemCount() == 1) {
+        const bdev = deviceBoxFromArr("mlx_full", bcast) orelse return failDeviceBox("mlx_full", bcast);
+        const out = copyBoxContiguous(bdev) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
+        assignResult(res, out);
+        return 0;
+    }
     return mlx_copy(res, bcast, mlx_default_gpu_stream_new());
 }
 
@@ -16210,7 +16241,11 @@ pub fn mlx_pad(
     }
 
     // Stock MLX `edge_pad` (`ops.cpp:1525-1575`): zeros + interior slice_update + per-axis low/high slice & slice_update.
-    if (nd == 0 or axes_num == 0) return mlx_copy(res, a, s);
+    if (nd == 0 or axes_num == 0) {
+        const out = copyBoxContiguous(src) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
+        assignResult(res, out);
+        return 0;
+    }
     var out_c: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |d| out_c[d] = out_dims[d];
     var padded = mlx_array_new();

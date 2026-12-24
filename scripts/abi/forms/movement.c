@@ -715,11 +715,12 @@ static void f_layout_value(const row *r) { mlx_array y=layout_op(r,r->param); em
 // Two-call op-then-sum parity across transposed, broadcast and reversed inputs (#1441).
 // op = param / 3: 0=copy, 1=compare(less), 2=logical(logical_and), 3=unary(exp), 4=binary(add), 5=cast(astype).
 // lay = param % 3: 0=transposed, 1=broadcast, 2=reversed.
-// FORM: layout_op_sum seeds=1 rank=3..3 param=0..17
+// FORM: layout_op_sum seeds=1 rank=3..3 param=0..20
 static void f_layout_op_sum(const row *r) {
     note_input(r,r->dt);
-    int op=r->param/3, lay=r->param%3;
-    mlx_array x=mlx_array_new(), v=mlx_array_new(), y=mlx_array_new(), f=mlx_array_new(), t=mlx_array_new();
+    int op=r->param<18 ? r->param/3 : r->param;
+    int lay=r->param<18 ? r->param%3 : 0;
+    mlx_array x={0}, v=mlx_array_new(), y=mlx_array_new(), f=mlx_array_new(), t=mlx_array_new();
     if(lay==0) {
         x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value);
         OK(mlx_transpose(&v,x,s));
@@ -751,6 +752,14 @@ static void f_layout_op_sum(const row *r) {
         case 3: OK(mlx_exp(&y,v,s)); break;
         case 4: OK(mlx_add(&y,v,v,s)); break;
         case 5: OK(mlx_astype(&y,v,r->dt==MLX_FLOAT32?MLX_BFLOAT16:MLX_FLOAT32,s)); break;
+        case 18: OK(mlx_tril(&y,v,1000,s)); break;
+        case 19: OK(mlx_triu(&y,v,-1000,s)); break;
+        case 20: {
+            mlx_array z=mlx_array_new_float(0.0f);
+            OK(mlx_pad(&y,v,NULL,0,NULL,0,NULL,0,z,"edge",s));
+            release(z);
+            break;
+        }
         default: exit(3);
     }
     OK(mlx_astype(&f,y,MLX_FLOAT32,s));
