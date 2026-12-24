@@ -49,7 +49,6 @@ const c_raw_probes = if (has_test_probes) struct {
 
 const c_raw = struct {
     pub extern "c" fn qs_metal_last_error() ?[*:0]const u8;
-    pub extern "c" fn qs_metal_latch_eager_v2(enabled: c_int) c_int;
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
@@ -206,8 +205,8 @@ const c_raw = struct {
 };
 
 /// Exact list of per-dispatch C entry points called without an autorelease pool (`#906`).
-/// Each entry is verified zero-autorelease by the 4-process GPU runtime measurement test
-/// (`QS_EAGER_V2` in {0, 1} × default / `MTL_DEBUG_LAYER=1`).
+/// Each entry is verified zero-autorelease by the GPU runtime measurement test
+/// (default and `MTL_DEBUG_LAYER=1`).
 /// Note: `qs_encoder_set_bytes` (2 autoreleases on serial encoder growth) and
 /// `qs_encoder_barrier_buffers` (5 autoreleases on concurrent encoder) were empirically caught
 /// autoreleasing under `MTL_DEBUG_LAYER=1` and therefore route through `C.call(...)`.
@@ -403,19 +402,13 @@ fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
 }
 
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
-    const eager_v2 = try hal.backendConfigEagerV2(cfg);
+    try hal.validateBackendConfig(cfg);
 
     const raw = C.call(.qs_device_default, .{}) orelse return Error.NoMetalDevice;
     const obs = qd_observe.observeDevice(raw) orelse {
         C.call(.qs_device_release, .{ raw });
         return Error.DeviceInfoFailed;
     };
-    // Latch C mirror strictly AFTER device creation and info succeed (F5 / rev 3 invariant 3:
-    // a failing deviceInitDefault never latches).
-    if (!latchEagerV2(eager_v2)) {
-        C.call(.qs_device_release, .{ raw });
-        return Error.InvalidEnvValue;
-    }
     const info = deviceInfoFromObservation(obs);
     const effective_lang_ver = if (cfg.metal_language_version != 0) cfg.metal_language_version else info.api_version;
     g_metal_lang_ver.store(effective_lang_ver, .release);
@@ -493,24 +486,6 @@ fn commitResidency(stream_raw: *anyopaque) void {
     if (comptime is_macos) {
         C.call(.qs_queue_commit_residency, .{ stream_raw });
     }
-}
-
-/// Backend-internal write-once mirror latch called by `deviceInitDefault`.
-/// Returns `true` on first latch, matching repeat, or non-macOS; `false` on conflict.
-fn latchEagerV2(enabled: bool) bool {
-    if (comptime is_macos) {
-        return C.call(.qs_metal_latch_eager_v2, .{ if (enabled) @as(c_int, 1) else @as(c_int, 0) }) == 0;
-    }
-    return true;
-}
-
-/// Test-only headless access to the built-in Metal C mirror latch (PG-V2a / F6).
-pub fn latchEagerV2ForTest(enabled: bool) bool {
-    comptime {
-        if (!builtin.is_test) @compileError("latchEagerV2ForTest is test-only");
-    }
-    if (hal.registry.isDynamicallyLoaded(.metal)) return true;
-    return latchEagerV2(enabled);
 }
 
 pub const ResidencyStats = struct {
@@ -1232,7 +1207,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
 } else stub_vtable;
 
 fn stubDevice(cfg: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
-    _ = try hal.backendConfigEagerV2(cfg);
+    try hal.validateBackendConfig(cfg);
     return Error.UnsupportedOperation;
 }
 fn stubRelease(_: *anyopaque) void {}
@@ -1351,7 +1326,6 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "c",
     "precompiledMetallibBytes",
     "deviceInfoFromObservation",
-    "latchEagerV2ForTest",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
     "supportsResidencySetsForTest",

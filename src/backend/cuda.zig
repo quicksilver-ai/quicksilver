@@ -54,7 +54,7 @@ fn attribute(cu: *const api.Driver, ordinal: c_int, id: c_int) Error!u32 {
     return @intCast(value);
 }
 fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
-    _ = try hal.backendConfigEagerV2(cfg);
+    try hal.validateBackendConfig(cfg);
     const lib = try api.open(&.{"libcuda.so.1"});
     errdefer api.close(lib);
     const cu = try api.bind(api.Driver,lib);

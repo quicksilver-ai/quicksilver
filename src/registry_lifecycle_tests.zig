@@ -1889,8 +1889,7 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     vt.encLaunchThreads = FakeVTable.encDispatchT;
     vt.encEnd = FakeVTable.encEnd;
 
-    // Latch the single process-wide QS_EAGER_V2 toggle on the main thread via Device.initWithVTable
-    // BEFORE spawning worker threads (single-process rule: workers only read `device.isEagerV2Enabled()`).
+    // Initialize Device on the main thread via Device.initForTest BEFORE spawning worker threads.
     const DevMock = struct {
         var fake_dev: u8 = 0;
         fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-binary fresh-process test runner (`--qs-test-filter <exact-or-suffix>`).
 //!
-//! Allows suites that require fresh OS processes per case (`eager-v2-toggle-test`,
-//! `env-load-order-test`) to compile ONE test binary instead of N copies while still
+//! Allows suites that require fresh OS processes per case (`env-load-order-test`)
+//! to compile ONE test binary instead of N copies while still
 //! exec()ing one isolated OS process per case and failing closed unless exactly one
 //! compiled test matches the requested filter.
 

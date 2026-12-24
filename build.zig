@@ -2094,68 +2094,6 @@ pub fn build(b: *std.Build) void {
         verify_ro_headless_step.dependOn(&b.addFail("verify-readonly-headless-test requires -Dverify-readonly-inputs=true").step);
     }
 
-    // Isolated fresh-process tests for the single-owner write-once QS_EAGER_V2 toggle
-    // (T-TOGGLE-1 and T-TOGGLE-2; zero fork(), compiled ONCE and each case runs in its own exec()ed process).
-    const toggle_test_step = b.step("eager-v2-toggle-test", "Run isolated fresh-process QS_EAGER_V2 write-once toggle tests");
-    const toggle_mod = b.createModule(.{
-        .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
-    });
-    const toggle_exe = addQsFilteredTest(b, "eager-v2-toggle-test", toggle_mod);
-    const toggle_cases = [_]struct {
-        name: []const u8,
-        filter: []const u8,
-        env_val: ?[]const u8,
-        macos_only: bool,
-    }{
-        .{ .name = "eager-v2-toggle-latch-off", .filter = "T-TOGGLE-1 latch-off", .env_val = "0", .macos_only = false },
-        .{ .name = "eager-v2-toggle-latch-on", .filter = "T-TOGGLE-1 latch-on", .env_val = "1", .macos_only = false },
-        .{ .name = "eager-v2-toggle-failed-init", .filter = "T-TOGGLE-1 failed-init-no-latch", .env_val = "1", .macos_only = false },
-        .{ .name = "eager-v2-toggle-c-latch-off", .filter = "T-TOGGLE-2 c-latch-off", .env_val = "1", .macos_only = true },
-        .{ .name = "eager-v2-toggle-c-latch-on", .filter = "T-TOGGLE-2 c-latch-on", .env_val = "0", .macos_only = true },
-        .{ .name = "pg-v2a-host-latch-decoupled", .filter = "PG-V2a: host latchEagerV2 does not touch Metal C mirror", .env_val = "1", .macos_only = true },
-        .{ .name = "pg-v1-t4-plugin-config-on", .filter = "PG-V1 T4: host latches eager_v2 ON", .env_val = "1", .macos_only = false },
-        .{ .name = "pg-v1-t4-plugin-config-conflict", .filter = "PG-V1 T4: fake C plugin config conflict", .env_val = "1", .macos_only = false },
-    };
-    var unconfigured_toggle_filters: std.ArrayList(build_graph_audit.UnconfiguredTestFilter) = .empty;
-    for (toggle_cases) |tc| {
-        if (tc.macos_only and target.result.os.tag != .macos) {
-            unconfigured_toggle_filters.append(b.allocator, .{
-                .rel_path = "src/eager_v2_toggle_test.zig",
-                .filter = tc.filter,
-            }) catch @panic("OOM");
-            continue;
-        }
-        const trun = b.addRunArtifact(toggle_exe);
-        trun.setName(b.fmt("run test {s}", .{tc.name}));
-        trun.addArgs(&.{ "--qs-test-filter", tc.filter });
-        if (tc.env_val) |ev| {
-            trun.setEnvironmentVariable("QS_EAGER_V2", ev);
-        }
-        trun.has_side_effects = true;
-        toggle_test_step.dependOn(&trun.step);
-        test_step.dependOn(&trun.step);
-    }
-
-    // Fresh-process proof (#740): Device.initBackend(.cuda) as the first call in a new OS process
-    // must load QUICKSILVER_BACKEND_PATH via config.backendSearchPath() before registry discovery scans.
-    {
-        const bad_dir = b.addWriteFiles();
-        const bad_lib = if (target.result.os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
-        _ = bad_dir.add(bad_lib, "not a real shared library");
-        const run_env_o = b.addSystemCommand(&.{"/usr/bin/env"});
-        run_env_o.setName("run test env-o-backend-path-fresh-proc");
-        run_env_o.addPrefixedDirectoryArg("QUICKSILVER_BACKEND_PATH=", bad_dir.getDirectory());
-        run_env_o.addArtifactArg(toggle_exe);
-        run_env_o.addArgs(&.{ "--qs-test-filter", "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH" });
-        run_env_o.has_side_effects = true;
-        toggle_test_step.dependOn(&run_env_o.step);
-        test_step.dependOn(&run_env_o.step);
-    }
-
     const core_tsan = quicksilverModules(b, .{
         .target = target,
         .optimize = optimize,
@@ -3853,9 +3791,9 @@ pub fn build(b: *std.Build) void {
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
 
-    // §6 GPU runtime autorelease-pool measurement test (#906): 4 isolated processes
-    // (QS_EAGER_V2 in {0, 1} × default / MTL_DEBUG_LAYER=1), coalescing disabled.
-    const objc_pool_gpu_step = b.step("objc-pool-gpu-test", "Run 4-process objc_pool HOT zero-autorelease GPU measurement suite (#906)");
+    // §6 GPU runtime autorelease-pool measurement test (#906): 2 isolated processes
+    // (default / MTL_DEBUG_LAYER=1), coalescing disabled.
+    const objc_pool_gpu_step = b.step("objc-pool-gpu-test", "Run 2-process objc_pool HOT zero-autorelease GPU measurement suite (#906)");
     if (target.result.os.tag == .macos) {
         const op_gpu_opts_default = b.addOptions();
         op_gpu_opts_default.addOption(bool, "expect_debug_layer", false);
@@ -3889,22 +3827,13 @@ pub fn build(b: *std.Build) void {
         gpu_build_step.dependOn(&b.addInstallArtifact(op_gpu_exe, .{}).step);
         gpu_build_step.dependOn(&b.addInstallArtifact(op_gpu_dbg_exe, .{}).step);
 
-        const op_gpu_cfgs = [_]struct {
-            eager_v2: []const u8,
-            debug_layer: ?[]const u8,
-        }{
-            .{ .eager_v2 = "0", .debug_layer = null },
-            .{ .eager_v2 = "1", .debug_layer = null },
-            .{ .eager_v2 = "0", .debug_layer = "1" },
-            .{ .eager_v2 = "1", .debug_layer = "1" },
-        };
-        for (op_gpu_cfgs) |cfg| {
-            const exe = if (cfg.debug_layer != null) op_gpu_dbg_exe else op_gpu_exe;
+        const op_gpu_cfgs = [_]?[]const u8{ null, "1" };
+        for (op_gpu_cfgs) |debug_layer| {
+            const exe = if (debug_layer != null) op_gpu_dbg_exe else op_gpu_exe;
             const run = b.addRunArtifact(exe);
             run.setEnvironmentVariable("OBJC_DISABLE_AUTORELEASE_COALESCING", "YES");
             run.setEnvironmentVariable("OBJC_DISABLE_AUTORELEASE_COALESCING_LRU", "YES");
-            run.setEnvironmentVariable("QS_EAGER_V2", cfg.eager_v2);
-            if (cfg.debug_layer) |dl| {
+            if (debug_layer) |dl| {
                 run.setEnvironmentVariable("MTL_DEBUG_LAYER", dl);
             }
             run.has_side_effects = true;
@@ -3925,12 +3854,9 @@ pub fn build(b: *std.Build) void {
             },
         });
         const op_bench_exe = addQsTest(b, "objc-pool-bench", op_bench_mod, filters);
-        for ([_][]const u8{ "0", "1" }) |ev| {
-            const run = b.addRunArtifact(op_bench_exe);
-            run.setEnvironmentVariable("QS_EAGER_V2", ev);
-            run.has_side_effects = true;
-            objc_pool_bench_step.dependOn(&run.step);
-        }
+        const run_bench = b.addRunArtifact(op_bench_exe);
+        run_bench.has_side_effects = true;
+        objc_pool_bench_step.dependOn(&run_bench.step);
     }
 
     // Quantized mlx_* admission rows (#579): one process per row, so a row that panics fails alone.
@@ -4841,7 +4767,7 @@ pub fn build(b: *std.Build) void {
                 .name = "env-load-order-l3-invalid",
                 .filter = "ENV-O L3-invalid: lookupRegistered(.hip) returns InvalidEnvValue on invalid env",
                 .plugin_lib = quickhip_lib,
-                .env_name = "QS_EAGER_V2",
+                .env_name = "QS_TRACE_CUDA",
                 .env_val = "yes",
             },
             .{
@@ -4853,13 +4779,13 @@ pub fn build(b: *std.Build) void {
             .{
                 .name = "env-load-order-l5",
                 .filter = "ENV-O L5: invalid env fails Context.init then defaultOrder returns InvalidEnvValue without panic",
-                .env_name = "QS_EAGER_V2",
+                .env_name = "QS_TRACE_CUDA",
                 .env_val = "yes",
             },
             .{
                 .name = "env-load-order-l6",
-                .filter = "ENV-O L6: Device.initDefault twice with QS_EAGER_V2=1 succeeds with eager-v2 on",
-                .env_name = "QS_EAGER_V2",
+                .filter = "ENV-O L6: Device.initDefault twice succeeds with zero backend config flags",
+                .env_name = "QS_TRACE_CUDA",
                 .env_val = "1",
             },
         };
@@ -4875,7 +4801,7 @@ pub fn build(b: *std.Build) void {
             const lrun = b.addSystemCommand(&.{
                 "/usr/bin/env",
                 "-u",
-                "QS_EAGER_V2",
+                "QS_TRACE_CUDA",
                 "-u",
                 "QUICKSILVER_MATH_ORDER",
                 "-u",
@@ -4893,6 +4819,22 @@ pub fn build(b: *std.Build) void {
             lrun.addArgs(&.{ "--qs-test-filter", lc.filter });
             env_load_order_step.dependOn(&lrun.step);
             test_step.dependOn(&lrun.step);
+        }
+
+        // Fresh-process proof (#740): Device.initBackend(.cuda) as the first call in a new OS process
+        // must load QUICKSILVER_BACKEND_PATH via config.backendSearchPath() before registry discovery scans.
+        {
+            const bad_dir = b.addWriteFiles();
+            const bad_lib = if (target.result.os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
+            _ = bad_dir.add(bad_lib, "not a real shared library");
+            const run_env_o = b.addSystemCommand(&.{"/usr/bin/env"});
+            run_env_o.setName("run test env-o-backend-path-fresh-proc");
+            run_env_o.addPrefixedDirectoryArg("QUICKSILVER_BACKEND_PATH=", bad_dir.getDirectory());
+            run_env_o.addArtifactArg(lo_exe);
+            run_env_o.addArgs(&.{ "--qs-test-filter", "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH" });
+            run_env_o.has_side_effects = true;
+            env_load_order_step.dependOn(&run_env_o.step);
+            test_step.dependOn(&run_env_o.step);
         }
     }
 
@@ -4999,7 +4941,7 @@ pub fn build(b: *std.Build) void {
             .cli_filters = filters,
             .test_gate_steps = test_gate_steps.items,
             .unconfigured_test_paths = unconfigured_test_paths.items,
-            .unconfigured_test_filters = unconfigured_toggle_filters.items,
+            .unconfigured_test_filters = &.{},
             .skip_root_dir = zc_handles.skip_root_dir,
         }, zc_handles.exe);
         zc_step.dependOn(graph_audit);
@@ -5261,7 +5203,6 @@ pub fn build(b: *std.Build) void {
             "qs-test",
             "qsenv-test",
             "registry-test",
-            "eager-v2-toggle-test",
             "env-load-order-test",
             "gpu-test-build",
             "metal-plugin-gpu-test-build",

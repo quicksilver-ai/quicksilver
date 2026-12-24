@@ -1317,18 +1317,11 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
         try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
         try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
-        // Under QS_EAGER_V2=1, the consecutive identical BF16 PSO bind is deduplicated.
+        // Consecutive identical BF16 PSO binds are deduplicated.
         const rope_binds = CountingMock.boundPipelines();
-        if (qs.device.isEagerV2Enabled()) {
-            try std.testing.expectEqual(@as(usize, 2), rope_binds.len);
-            try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
-            try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[1]);
-        } else {
-            try std.testing.expectEqual(@as(usize, 3), rope_binds.len);
-            try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
-            try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[1]);
-            try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[2]);
-        }
+        try std.testing.expectEqual(@as(usize, 2), rope_binds.len);
+        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
+        try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[1]);
     }
 
     // 10. denseGqaAttention
@@ -1360,14 +1353,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
         try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
         const dense_binds = CountingMock.boundPipelines();
-        if (qs.device.isEagerV2Enabled()) {
-            try std.testing.expectEqual(@as(usize, 1), dense_binds.len);
-            try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
-        } else {
-            try std.testing.expectEqual(@as(usize, 2), dense_binds.len);
-            try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
-            try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[1]);
-        }
+        try std.testing.expectEqual(@as(usize, 1), dense_binds.len);
+        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
     }
 }
 
@@ -1500,7 +1487,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try std.testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
 
     if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
-        const want_repeat_binds: usize = if (qs.device.isEagerV2Enabled()) 0 else 1;
+        const want_repeat_binds: usize = 0;
         CountingMock.resetCounts();
         try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
         try std.testing.expectEqual(want_repeat_binds, CountingMock.set_kernel_calls);

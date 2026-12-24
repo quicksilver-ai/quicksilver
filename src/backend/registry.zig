@@ -33,7 +33,6 @@ const VTable = hal.VTable;
 
 pub const QS_BACKEND_ABI_VERSION: u32 = 8;
 
-pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
 pub const QS_BACKEND_INIT_OK: c_int = 0;
 pub const QS_BACKEND_INIT_ERR_NO_DEVICE: c_int = -1;

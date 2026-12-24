@@ -613,7 +613,6 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "src/abi_facts_tests.zig",
     "src/ext_cabi_tests.zig",
     "src/env_load_order_test.zig",
-    "src/eager_v2_toggle_test.zig",
     "src/memory_budget_owner_tests.zig",
     "src/pagesize_slice_b_tests.zig",
     "src/registry_lifecycle_tests.zig",

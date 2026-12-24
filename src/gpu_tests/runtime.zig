@@ -1320,7 +1320,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     }
 }
 
-test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
+test "gpu: T-P0-DEBUG-IMP (#481) primary stream uses lock-free encoder and cached IMP dispatch" {
     const msl =
         \\#include <metal_stdlib>
         \\using namespace metal;
@@ -1332,12 +1332,8 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
         \\}
     ;
 
-    const process_snap = try qs.config.snapshot();
-    const eager_v2 = process_snap.eager_v2;
-
     var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
     defer ctx.deinit();
-    try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
 
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "imp_gate_k", .precise);
     var out_buf = try ctx.allocBuffer(64);
@@ -1345,9 +1341,8 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     const out_u32 = out_buf.sliceAs(u32, 4).?;
 
     out_u32[0] = 0;
-    const addend: u32 = if (eager_v2) 42 else 7;
+    const addend: u32 = 42;
 
-    qs.encoder.resetVerifyLiveStatsForTest();
     qs.backend.metal.resetEagerImpHitsForTest();
 
     const tt = qs.op_contract.mintTestTicket();
@@ -1355,7 +1350,7 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     defer cb.release();
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pso);
-    try enc.bindPipeline(tt, pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
+    try enc.bindPipeline(tt, pso); // consecutive identical PSO bind is deduplicated
     try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
     try enc.setBytes(&addend, @sizeOf(u32), 1);
     enc.memoryBarrierBuffers();
@@ -1365,25 +1360,10 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
 
     try std.testing.expectEqual(@as(u32, 0x100) + addend, out_u32[0]);
 
-    // Zig Encoder path proof (active in BOTH Debug and ReleaseFast test builds).
-    const vstats = qs.encoder.verifyLiveStatsForTest();
-    if (eager_v2) {
-        try std.testing.expect(vstats.fast_hits > 0);
-        try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
-    } else {
-        try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
-        try std.testing.expect(vstats.locked_hits > 0);
-    }
-
     // Metal C eager IMP cache proof (enabled on all test artifacts regardless of optimize mode).
     const hits = qs.backend.metal.eagerImpHitsForTest() orelse return error.SkipZigTest;
-    if (eager_v2) {
-        // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
-        // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
-        try std.testing.expectEqual(@as(u64, 5), hits);
-    } else {
-        try std.testing.expectEqual(@as(u64, 0), hits);
-    }
+    // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
+    try std.testing.expectEqual(@as(u64, 5), hits);
 }
 
 test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused" {

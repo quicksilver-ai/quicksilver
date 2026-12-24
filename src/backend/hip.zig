@@ -28,7 +28,7 @@ pub fn preflightCompile(lang: hal.KernelLanguage) Error!void {
 }
 
 fn unimplDevice(cfg: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
-    _ = try hal.backendConfigEagerV2(cfg);
+    try hal.validateBackendConfig(cfg);
     return Error.UnsupportedOperation;
 }
 fn noopRelease(_: *anyopaque) void {}

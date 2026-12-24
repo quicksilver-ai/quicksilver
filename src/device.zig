@@ -22,34 +22,6 @@ pub const DeviceInfo = hal.DeviceInfo;
 pub const FnConstants = hal.FnConstants;
 pub const PrecompiledEntry = hal.PrecompiledEntry;
 
-const EagerV2State = enum(u8) {
-    unset = 0,
-    off = 1,
-    on = 2,
-};
-
-// Single-process caller-serialized write-once toggle (plain state, zero atomics/mutex).
-// Every GPU/worker reader executes strictly after top-level Device/test init latches.
-var g_eager_v2_state: EagerV2State = .unset;
-
-/// Single Zig-side reader for the process-wide `QS_EAGER_V2` toggle.
-pub fn isEagerV2Enabled() bool {
-    return g_eager_v2_state == .on;
-}
-
-/// Write-once host latch (private to `device.zig`; `Device.initWithVTable` is the sole writer).
-/// Matching repeats are no-ops; opposite-value calls fail closed with `InvalidEnvValue`
-/// as a returned error only (no second stored error slot). Backend-side C mirrors latch
-/// inside `vt.deviceInitDefault(cfg, ...)` before `Device.initWithVTable` publishes host state.
-fn latchEagerV2(enabled: bool) Error!void {
-    const desired: EagerV2State = if (enabled) .on else .off;
-    if (g_eager_v2_state != .unset) {
-        if (g_eager_v2_state == desired) return;
-        return Error.InvalidEnvValue;
-    }
-    g_eager_v2_state = desired;
-}
-
 pub fn lastError() []const u8 {
     const env_err = config.lastEnvError();
     if (env_err.len > 0) return env_err;
@@ -86,25 +58,18 @@ pub const Device = struct {
         return initWithVTable(try hal.getVTableChecked(kind));
     }
 
-    /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, latches
-    /// the temporary process-wide `QS_EAGER_V2` toggle from that snapshot, joins the opened
+    /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, joins the opened
     /// hardware device to its probed `quickdevice` profile (`DeviceFacts`), and fills
     /// `info.max_buffer_bytes` and `info.recommended_working_set_bytes` from that profile.
     pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
         device_facts.clearJoinDiag();
         const env = try config.snapshot();
-        const eager_v2 = env.eager_v2;
-        const desired: EagerV2State = if (eager_v2) .on else .off;
-        if (g_eager_v2_state != .unset and g_eager_v2_state != desired) {
-            return Error.InvalidEnvValue;
-        }
         var info: DeviceInfo = .{};
         const backend_cfg: hal.BackendConfig = .{
-            .flags = if (eager_v2) hal.BACKEND_CONFIG_FLAG_EAGER_V2 else 0,
+            .flags = 0,
         };
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
-        try latchEagerV2(eager_v2);
         const report: quickdevice.ProbeReport = .{
             .total_memory_bytes = info.memory_size_bytes,
             .max_buffer_bytes = if (info.backend == .metal) info.observation.max_buffer_length else info.max_buffer_bytes,
@@ -125,18 +90,12 @@ pub const Device = struct {
         }
         device_facts.clearJoinDiag();
         const env = try config.snapshot();
-        const eager_v2 = env.eager_v2;
-        const desired: EagerV2State = if (eager_v2) .on else .off;
-        if (g_eager_v2_state != .unset and g_eager_v2_state != desired) {
-            return Error.InvalidEnvValue;
-        }
         var info: DeviceInfo = .{};
         const backend_cfg: hal.BackendConfig = .{
-            .flags = if (eager_v2) hal.BACKEND_CONFIG_FLAG_EAGER_V2 else 0,
+            .flags = 0,
         };
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
-        try latchEagerV2(eager_v2);
         facts.applyToDeviceInfo(&info);
         return .{ .vt = vt, .raw = raw, .info = info, .env = env, .facts = facts };
     }

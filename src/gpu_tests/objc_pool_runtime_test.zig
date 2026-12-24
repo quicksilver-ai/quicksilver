@@ -3,8 +3,7 @@
 //!
 //! Runs on a bare `std.Thread` (no Cocoa autorelease pool) with
 //! `OBJC_DISABLE_AUTORELEASE_COALESCING=YES` and `OBJC_DISABLE_AUTORELEASE_COALESCING_LRU=YES`,
-//! invoked as 4 isolated processes in `build.zig` (`QS_EAGER_V2` in {"0", "1"} × default /
-//! `MTL_DEBUG_LAYER=1`).
+//! invoked as 2 isolated processes in `build.zig` (default and `MTL_DEBUG_LAYER=1`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -308,10 +307,8 @@ test "gpu: objc_pool HOT zero-autorelease measurement (primed bare thread, contr
                 return error.ControlMeasurementMismatch;
             }
 
-            // Latch QS_EAGER_V2 from process environment via single-owner config path.
             var dev_obj = try qs.Device.initDefault();
             defer dev_obj.deinit();
-            const eager_on = qs.device.isEagerV2Enabled();
 
             var h = try Harness.init();
             defer h.deinit();
@@ -372,13 +369,9 @@ test "gpu: objc_pool HOT zero-autorelease measurement (primed bare thread, contr
 
             const hits = metal.eagerImpHitsForTest() orelse 0;
             res.imp_hits = hits;
-            if (eager_on and hits == 0) {
-                std.debug.print("[objc-pool-gpu] FAIL: QS_EAGER_V2=1 recorded 0 IMP hits\n", .{});
+            if (hits == 0) {
+                std.debug.print("[objc-pool-gpu] FAIL: eager IMP path recorded 0 hits\n", .{});
                 return error.EagerImpPathNotExercised;
-            }
-            if (!eager_on and hits != 0) {
-                std.debug.print("[objc-pool-gpu] FAIL: QS_EAGER_V2=0 recorded {d} IMP hits\n", .{hits});
-                return error.UnexpectedEagerImpHits;
             }
         }
     };

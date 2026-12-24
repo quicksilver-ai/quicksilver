@@ -14,7 +14,7 @@ Exits 0 iff:
   1. `zig build test -Dprecompile-metal=false` at `--base` is covered with zero loss
      (and when split into `test-portable` + `test-macos`, the two sets are disjoint
      and their union covers 100% of `--base` `test`).
-  2. Every `QS_EAGER_V2=1` test step at `--base` still runs at HEAD.
+  2. Every core runtime test step (`qsenv-test`, `qs-test`, `registry-test`) at `--base` still runs at HEAD.
   3. Every `-Dverify-readonly-inputs=true` test step whose build/module graph
      transitively imports `quicksilver` / `qs_image_opts` at `--base` still runs
      under `verify-readonly-headless-test` at HEAD.
@@ -522,8 +522,8 @@ def main(argv: list[str] | None = None) -> int:
     missing_test = sorted(set(b_test) - union_portable_macos)
     union_vs_test_diff = sorted(set(h_test) ^ union_portable_macos)
 
-    # 2. `QS_EAGER_V2=1` steps
-    eager_steps = ("qsenv-test", "qs-test", "registry-test", "eager-v2-toggle-test")
+    # 2. Core runtime test steps
+    eager_steps = ("qsenv-test", "qs-test", "registry-test")
     b_eager = {k: (s, r) for s in eager_steps for k, r in by_top(base_default, s).items()}
     h_eager = {k: (s, r) for s in eager_steps for k, r in by_top(head_default, s).items()}
     missing_eager = sorted(set(b_eager) - set(h_eager))
@@ -638,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     if missing_test:
         failures.append(f"missing default `zig build test` steps: {missing_test}")
     if missing_eager:
-        failures.append(f"missing `QS_EAGER_V2=1` steps: {missing_eager}")
+        failures.append(f"missing core runtime steps: {missing_eager}")
     if missing_ro_qs:
         failures.append(f"missing `-Dverify-readonly-inputs=true` quicksilver-importing steps: {missing_ro_qs}")
     if missing_gpu:
@@ -663,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
         "| Suite / Check Category | Before (`0df21b7e4`) | After (Mac + Linux) | Missing | Notes |",
         "|---|---:|---:|---:|---|",
         f"| `zig build test -Dprecompile-metal=false` (executed graph steps) | {len(b_test)} | {len(union_portable_macos)} ({len(h_test_macos)} Mac + {len(h_test_portable)} Linux) | **{len(missing_test)}** | Disjoint exact partition (`overlap={len(overlap_portable_macos)}`): `test-portable` on `portable-tests-linux` + `test-macos` on `macos-ci` |",
-        f"| `QS_EAGER_V2=1` (`qsenv-test`, `qs-test`, `registry-test`, `eager-v2-toggle-test`) | {len(b_eager)} | {len(h_eager)} | **{len(missing_eager)}** | `macos-cpu` -> `macos-ci` |",
+        f"| Core runtime steps (`qsenv-test`, `qs-test`, `registry-test`) | {len(b_eager)} | {len(h_eager)} | **{len(missing_eager)}** | `macos-cpu` -> `macos-ci` |",
         f"| `-Dverify-readonly-inputs=true` (all `quicksilver`/`qs_image_opts`-importing steps) | {len(b_ro_qs)} | {len(h_ro_step)} | **{len(missing_ro_qs)}** | Auto-derived from build graph (`verify-readonly-headless-test`); {len(b_ro_non_qs)} non-`quicksilver` steps run once in `test-portable`/`test-macos` |",
         f"| GPU build steps (`gpu-test-build`, `metal-plugin-gpu-test-build`) | {len(b_gpu)} | {len(h_gpu)} | **{len(missing_gpu)}** | `macos-gpu` -> `macos-ci` |",
         f"| `scripts/gate-runners.tsv` gate scripts | {len(before_gates)} | {len(after_gates)} | **{len(missing_gates)}** | `check-package-graph.sh` receipt-verified on BOTH `macos-ci:package-graph` and `portable-tests-linux:package-graph` |",
@@ -760,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
     md += ["", "</details>", ""]
 
     md += [
-        "## 4. Executed Build-Graph Steps: `QS_EAGER_V2=1`",
+        "## 4. Executed Build-Graph Steps: Core Runtime Suites",
         "",
         "| Top Step | Step / Test Target | Root Source | Filter | Before -> After Runner |",
         "|---|---|---|---|---|",

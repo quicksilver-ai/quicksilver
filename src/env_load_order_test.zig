@@ -51,7 +51,7 @@ test "ENV-O L3: lookupRegistered(.hip) loads plugin on QUICKSILVER_BACKEND_PATH 
 test "ENV-O L3-invalid: lookupRegistered(.hip) returns InvalidEnvValue on invalid env" {
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.BackendRegistry.lookupRegistered(.hip));
     try std.testing.expectEqual(@as(usize, 0), qs.BackendRegistry.discoveryFailureCount());
-    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.eager_v2)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.trace_cuda)) != null);
 }
 
 test "ENV-O L4: defaultOrder first call honors QUICKSILVER_MATH_ORDER=mlx" {
@@ -61,7 +61,7 @@ test "ENV-O L4: defaultOrder first call honors QUICKSILVER_MATH_ORDER=mlx" {
 test "ENV-O L5: invalid env fails Context.init then defaultOrder returns InvalidEnvValue without panic" {
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Context.init(std.testing.allocator));
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.defaultOrder());
-    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.eager_v2)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.trace_cuda)) != null);
     if (comptime builtin.os.tag.isDarwin()) {
         var avail: bool = true;
         try std.testing.expectEqual(@as(c_int, -1), qs.mlx.mlx_metal_is_available(&avail));
@@ -69,7 +69,7 @@ test "ENV-O L5: invalid env fails Context.init then defaultOrder returns Invalid
     }
 }
 
-test "ENV-O L6: Device.initDefault twice with QS_EAGER_V2=1 succeeds with eager-v2 on" {
+test "ENV-O L6: Device.initDefault twice succeeds with zero backend config flags" {
     const reg = qs.BackendRegistry;
     const default_kind: qs.BackendKind = if (comptime builtin.os.tag == .macos) .metal else .cuda;
     const MockC = struct {
@@ -111,8 +111,15 @@ test "ENV-O L6: Device.initDefault twice with QS_EAGER_V2=1 succeeds with eager-
     defer d2.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), MockC.init_calls);
-    try std.testing.expectEqual(reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2, MockC.last_flags);
-    try std.testing.expect(qs.device.isEagerV2Enabled());
-    try std.testing.expect(d1.env.eager_v2);
-    try std.testing.expect(d2.env.eager_v2);
+    try std.testing.expectEqual(@as(u32, 0), MockC.last_flags);
+    try std.testing.expect(d1.env.trace_cuda);
+    try std.testing.expect(d2.env.trace_cuda);
+}
+
+test "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH" {
+    // First runtime call in a fresh OS process (zero prior config load or discoverBackends()):
+    // Device.initBackend(.cuda) reads QUICKSILVER_BACKEND_PATH directly from config.zig during
+    // resolveVTable() discovery, surfacing PluginLoadFailed naming the bogus libquickcuda.
+    try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
+    try std.testing.expect(std.mem.indexOf(u8, qs.BackendRegistry.lastDiscoveryError(), "libquickcuda") != null);
 }
