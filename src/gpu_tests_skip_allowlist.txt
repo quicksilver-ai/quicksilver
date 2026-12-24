@@ -37,3 +37,10 @@ gpu_tests.fusion_wave2b.test.gpu: wave2 family5 MoeRouterScatterCore parity (5 K
 gpu_tests.fusion_wave2b.test.gpu: wave2 family6 SeqPoolConvAttnCore parity (6 KGDAG graphs)
 gpu_tests.fusion_wave2b.test.gpu: wave2 family7 TableLookupGateCore HINT4XL lookup+gate parity (1 KGDAG graph)
 gpu_tests.fusion_wave2b.test.gpu: wave2b families 4-7 fail-closed InvalidShape probes (PROBE-A, PROBE-B, all kernel family limits)
+
+# #667 NAX kernel coverage tests (call requireNax; NAX=false on paravirtual / pre-M5 runners):
+gpu_tests.device_nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs CPU f64
+gpu_tests.device_nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64
+gpu_tests.matmul.test.gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_qmv_nax_bf16 vs CPU f64
+gpu_tests.sdpa.test.gpu: #667 quickgroup-nax splitSdpaMlxNax D=64 and D=128 (causal + non-causal, GQA, ragged SK) vs CPU f64
+gpu_tests.mxfp.test.gpu: #667 quickgroup-nax qs_mxfp all 31 remaining QMV/QMM/gather/affine/widen kernels vs CPU f64

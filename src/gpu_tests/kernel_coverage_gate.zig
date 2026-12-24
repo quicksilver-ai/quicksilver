@@ -42,6 +42,55 @@ pub fn rowRequiredOnHost(cap: HostCap, has_nax: bool, is_m5: bool) bool {
     };
 }
 
+pub const CoverageSummary = struct {
+    checked: usize = 0,
+    skipped_nax: usize = 0,
+    skipped_m5: usize = 0,
+    skipped_unreached: usize = 0,
+    missing: usize = 0,
+};
+
+pub fn evaluateTsvCoverage(
+    tsv: []const u8,
+    has_nax: bool,
+    is_m5: bool,
+    wasDispatched: *const fn ([]const u8) bool,
+    log_missing: bool,
+) error{InvalidCapabilityTag}!CoverageSummary {
+    var summary: CoverageSummary = .{};
+    var lines = std.mem.splitScalar(u8, tsv, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const kname = cols.next() orelse continue;
+        const uname = cols.next() orelse continue;
+        const suite = cols.next() orelse continue;
+        const cap_str = cols.next() orelse return error.InvalidCapabilityTag;
+        if (!std.mem.eql(u8, suite, "gpu-test")) continue;
+
+        const cap = try HostCap.parse(cap_str);
+        if (!rowRequiredOnHost(cap, has_nax, is_m5)) {
+            switch (cap) {
+                .nax => summary.skipped_nax += 1,
+                .m5 => summary.skipped_m5 += 1,
+                .unreached => summary.skipped_unreached += 1,
+                .any => unreachable,
+            }
+            continue;
+        }
+
+        summary.checked += 1;
+        if (!wasDispatched(kname)) {
+            if (log_missing) {
+                std.debug.print("[MU-2 MISSING GPU DISPATCH] {s}\t{s}\t{s}\t{s}\n", .{ kname, uname, suite, cap_str });
+            }
+            summary.missing += 1;
+        }
+    }
+    return summary;
+}
+
 test "gpu_unit: #667 MU-2 host capability filter (Paravirtual, M4, M5)" {
     // Apple Paravirtual (nax=false, m5=false) and M1-M4 (nax=false, m5=false): only `any` required.
     try std.testing.expect(rowRequiredOnHost(.any, false, false));
@@ -67,6 +116,37 @@ test "gpu_unit: #667 MU-2 host capability filter (Paravirtual, M4, M5)" {
     try std.testing.expectEqual(HostCap.unreached, try HostCap.parse("unreached:#1302-native-only"));
     try std.testing.expectError(error.InvalidCapabilityTag, HostCap.parse("unreached:"));
     try std.testing.expectError(error.InvalidCapabilityTag, HostCap.parse("bogus"));
+
+    // Prove the checked-in inventory against a synthetic non-NAX host (has_nax=false, is_m5=false):
+    // every `nax`/`m5`/`unreached` row is skipped, and dispatching only `any` rows yields missing=0
+    // on non-NAX while flagging missing NAX/M5 rows on M5.
+    const OnlyAny = struct {
+        fn wasDispatched(kname: []const u8) bool {
+            var lines = std.mem.splitScalar(u8, COVERAGE_TSV, '\n');
+            while (lines.next()) |raw| {
+                const line = std.mem.trim(u8, raw, " \t\r");
+                if (line.len == 0 or line[0] == '#') continue;
+                var cols = std.mem.splitScalar(u8, line, '\t');
+                const k = cols.next() orelse continue;
+                _ = cols.next() orelse continue;
+                const suite = cols.next() orelse continue;
+                const cap = cols.next() orelse continue;
+                if (std.mem.eql(u8, suite, "gpu-test") and std.mem.eql(u8, k, kname)) {
+                    return std.mem.eql(u8, cap, "any");
+                }
+            }
+            return false;
+        }
+    };
+    const non_nax = try evaluateTsvCoverage(COVERAGE_TSV, false, false, &OnlyAny.wasDispatched, false);
+    try std.testing.expect(non_nax.checked > 0);
+    try std.testing.expect(non_nax.skipped_nax > 0);
+    try std.testing.expect(non_nax.skipped_m5 > 0);
+    try std.testing.expectEqual(@as(usize, 0), non_nax.missing);
+
+    const on_m5 = try evaluateTsvCoverage(COVERAGE_TSV, true, true, &OnlyAny.wasDispatched, false);
+    try std.testing.expectEqual(non_nax.checked + non_nax.skipped_nax + non_nax.skipped_m5, on_m5.checked);
+    try std.testing.expectEqual(non_nax.skipped_nax + non_nax.skipped_m5, on_m5.missing);
 }
 
 test "gpu: #667 MU-2 live GPU dispatch coverage gate" {
@@ -90,40 +170,13 @@ test "gpu: #667 MU-2 live GPU dispatch coverage gate" {
     const total_dispatched = qs.encoder.dispatchedKernelCountForTest();
     try std.testing.expect(total_dispatched > 0);
 
-    var checked: usize = 0;
-    var skipped_nax: usize = 0;
-    var skipped_m5: usize = 0;
-    var skipped_unreached: usize = 0;
-    var missing: usize = 0;
-
-    var lines = std.mem.splitScalar(u8, COVERAGE_TSV, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        var cols = std.mem.splitScalar(u8, line, '\t');
-        const kname = cols.next() orelse continue;
-        const uname = cols.next() orelse continue;
-        const suite = cols.next() orelse continue;
-        const cap_str = cols.next() orelse return error.InvalidCapabilityTag;
-        if (!std.mem.eql(u8, suite, "gpu-test")) continue;
-
-        const cap = try HostCap.parse(cap_str);
-        if (!rowRequiredOnHost(cap, has_nax, is_m5)) {
-            switch (cap) {
-                .nax => skipped_nax += 1,
-                .m5 => skipped_m5 += 1,
-                .unreached => skipped_unreached += 1,
-                .any => unreachable,
-            }
-            continue;
-        }
-
-        checked += 1;
-        if (!qs.encoder.wasKernelDispatchedForTest(kname)) {
-            std.debug.print("[MU-2 MISSING GPU DISPATCH] {s}\t{s}\t{s}\t{s}\n", .{ kname, uname, suite, cap_str });
-            missing += 1;
-        }
-    }
+    const summary = try evaluateTsvCoverage(
+        COVERAGE_TSV,
+        has_nax,
+        is_m5,
+        &qs.encoder.wasKernelDispatchedForTest,
+        true,
+    );
 
     std.debug.print(
         "[MU-2 GPU GATE] host={s} nax={} m5={} dispatched_unique={d} checked={d} skipped_by_cap={d} (nax={d}, m5={d}, unreached={d}) missing={d}\n",
@@ -132,14 +185,28 @@ test "gpu: #667 MU-2 live GPU dispatch coverage gate" {
             has_nax,
             is_m5,
             total_dispatched,
-            checked,
-            skipped_nax + skipped_m5 + skipped_unreached,
-            skipped_nax,
-            skipped_m5,
-            skipped_unreached,
-            missing,
+            summary.checked,
+            summary.skipped_nax + summary.skipped_m5 + summary.skipped_unreached,
+            summary.skipped_nax,
+            summary.skipped_m5,
+            summary.skipped_unreached,
+            summary.missing,
         },
     );
-    try std.testing.expect(checked > 0);
-    try std.testing.expectEqual(@as(usize, 0), missing);
+    try std.testing.expect(summary.checked > 0);
+    try std.testing.expectEqual(@as(usize, 0), summary.missing);
+
+    // Also prove the non-NAX/non-M5 filter path directly against live recorded dispatches.
+    if (has_nax or is_m5) {
+        const no_nax = try evaluateTsvCoverage(
+            COVERAGE_TSV,
+            false,
+            false,
+            &qs.encoder.wasKernelDispatchedForTest,
+            false,
+        );
+        try std.testing.expect(no_nax.checked > 0);
+        try std.testing.expect(no_nax.skipped_nax > 0);
+        try std.testing.expectEqual(@as(usize, 0), no_nax.missing);
+    }
 }

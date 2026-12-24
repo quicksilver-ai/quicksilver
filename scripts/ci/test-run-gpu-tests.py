@@ -379,6 +379,44 @@ class RunGpuTestsUnit(unittest.TestCase):
             gpu_tests_src = src_path.read_text(encoding="utf-8")
             self.assertIn(f'test "{test_name}"', gpu_tests_src, f"stale allow-list entry: {entry}")
 
+        # Reverse check: every GPU test in src/gpu_tests.zig's imported modules that unconditionally
+        # skips on non-NAX hardware (via `try [common.]requireNax(<ctx>.info, ...)` or
+        # `if (!<ctx>.supportsNax()) return error.SkipZigTest`) must be registered in either
+        # src/gpu_tests_skip_allowlist.txt or scripts/abi/parity-host-dependent.tsv, otherwise
+        # Lane A (non-NAX CI Mac) fails with SKIP (DISALLOWED).
+        spec = importlib.util.spec_from_file_location("run_gpu_tests_allowlist_check", RUNNER)
+        assert spec and spec.loader
+        runner_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner_mod)
+        host_dep_entries = runner_mod.load_host_dependent_gpu_tests(
+            REPO_ROOT / "scripts" / "abi" / "parity-host-dependent.tsv"
+        )
+        allowed_all = seen | host_dep_entries
+        gpu_root = (REPO_ROOT / "src" / "gpu_tests.zig").read_text(encoding="utf-8")
+        imported_files = re.findall(r'@import\("gpu_tests/([^"]+)"\)', gpu_root)
+        test_hdr_re = re.compile(r'(?m)^test\s+"([^"]+)"\s*\{')
+        nax_skip_re = re.compile(
+            r'try\s+(?:common\.)?requireNax\([^,]*\.info\b'
+            r'|if\s*\(\s*![^)]*\.supportsNax\(\)\s*\)\s*return\s+error\.SkipZigTest\b'
+        )
+        unlisted_nax_skips: list[str] = []
+        for fname in imported_files:
+            area = pathlib.Path(fname).stem
+            src = (REPO_ROOT / "src" / "gpu_tests" / fname).read_text(encoding="utf-8")
+            matches = list(test_hdr_re.finditer(src))
+            for idx, m in enumerate(matches):
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(src)
+                body = src[m.start():end]
+                if nax_skip_re.search(body):
+                    full_name = f"gpu_tests.{area}.test.{m.group(1)}"
+                    if full_name not in allowed_all:
+                        unlisted_nax_skips.append(full_name)
+        self.assertEqual(
+            unlisted_nax_skips,
+            [],
+            f"NAX-skipping GPU tests missing from src/gpu_tests_skip_allowlist.txt: {unlisted_nax_skips}",
+        )
+
     def test_require_test_passes_when_required_tests_pass(self) -> None:
         mock = write_mock_binary(
             self.td,

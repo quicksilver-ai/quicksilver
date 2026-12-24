@@ -5026,7 +5026,7 @@ test "gpu: #1512 SDPA vector 1-pass and 2-pass zero-copy negative-stride mask (D
 test "gpu: #667 quickgroup-nax splitSdpaMlxNax D=64 and D=128 (causal + non-causal, GQA, ragged SK) vs CPU f64" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try common.requireNax(ctx.dev.info, "#667 quickgroup-nax splitSdpaMlxNax");
 
     const LS = test_operands.LayoutSpec;
     const alloc = std.testing.allocator;
