@@ -1336,12 +1336,22 @@ fn addQsTest(
     root_module: *std.Build.Module,
     filters: []const []const u8,
 ) *std.Build.Step.Compile {
+    return addQsTestWithMacosRuntime(b, name, root_module, filters, macosMathRuntimeForModule(b, root_module));
+}
+
+fn addQsTestWithMacosRuntime(
+    b: *std.Build,
+    name: []const u8,
+    root_module: *std.Build.Module,
+    filters: []const []const u8,
+    macos_runtime: MacosMathRuntime,
+) *std.Build.Step.Compile {
     const t = b.addTest(.{
         .name = name,
         .root_module = root_module,
         .filters = filters,
     });
-    linkQsTestMacosRuntime(b, t, root_module);
+    linkQsTestMacosRuntime(b, t, root_module, macos_runtime);
     return t;
 }
 
@@ -1358,31 +1368,88 @@ fn addQsFilteredTest(
             .mode = .simple,
         },
     });
-    linkQsTestMacosRuntime(b, t, root_module);
+    linkQsTestMacosRuntime(b, t, root_module, macosMathRuntimeForModule(b, root_module));
     return t;
+}
+
+/// macOS `compiler_rt` / `libSystem` math policy for test binaries (#1484).
+///
+/// Zig compiles `compiler_rt` into a single indivisible object whose private-external weak
+/// `_exp*`/`_sin*`/`_log*`/`___mulsc3` symbols shadow Apple's `libSystem` (`libm`).
+/// - `.libsystem_only`: required for any test whose module graph reaches `quicksilver` /
+///   `src/mlx_compat/` so CPU math binds to Apple `libSystem`, identical to `libquicksilver.dylib`
+///   (verified by `ext-cabi-audit --math-audit-only`). Links `qs_ubsan_float_ext` in Debug/Safe.
+/// - `.zig_default`: for non-quicksilver package tests (JSON/YAML, manifests, ABI facts,
+///   engine handles, tokenizer, HTTP server, etc.) that do no `mlx_compat` CPU math and need
+///   Zig's `f128` (`___divtf3`, `_roundf128`, ...) builtins from `compiler_rt`.
+const MacosMathRuntime = enum {
+    libsystem_only,
+    zig_default,
+};
+
+fn macosMathRuntimeForModule(b: *std.Build, root_module: *std.Build.Module) MacosMathRuntime {
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var stack: std.ArrayListUnmanaged(*std.Build.Module) = .empty;
+    seen.put(b.allocator, root_module, {}) catch @panic("OOM");
+    stack.append(b.allocator, root_module) catch @panic("OOM");
+    while (stack.pop()) |mod| {
+        if (mod.root_source_file) |lp| {
+            switch (lp) {
+                .src_path => |sp| {
+                    if (sp.owner == b and
+                        (std.mem.eql(u8, sp.sub_path, "src/root.zig") or
+                            std.mem.startsWith(u8, sp.sub_path, "src/mlx_compat/")))
+                    {
+                        return .libsystem_only;
+                    }
+                },
+                else => {},
+            }
+        }
+        var it = mod.import_table.iterator();
+        while (it.next()) |ent| {
+            if (std.mem.eql(u8, ent.key_ptr.*, "quicksilver") or
+                std.mem.eql(u8, ent.key_ptr.*, "c_abi"))
+            {
+                return .libsystem_only;
+            }
+            const child = ent.value_ptr.*;
+            const gop = seen.getOrPut(b.allocator, child) catch @panic("OOM");
+            if (!gop.found_existing) {
+                stack.append(b.allocator, child) catch @panic("OOM");
+            }
+        }
+    }
+    return .zig_default;
 }
 
 fn linkQsTestMacosRuntime(
     b: *std.Build,
     t: *std.Build.Step.Compile,
     root_module: *std.Build.Module,
+    macos_runtime: MacosMathRuntime,
 ) void {
     if (root_module.resolved_target) |rt| {
         if (rt.result.os.tag == .macos) {
-            t.bundle_compiler_rt = false;
-            const opt = root_module.optimize orelse .debug;
-            if (opt == .debug or opt == .safe) {
-                const ubsan_lib = b.addLibrary(.{
-                    .name = "qs_ubsan_float_ext",
-                    .linkage = .static,
-                    .root_module = b.createModule(.{
-                        .root_source_file = b.path("packages/quickdevice/link/ubsan_float_ext.zig"),
-                        .target = rt,
-                        .optimize = .fast,
-                    }),
-                });
-                ubsan_lib.bundle_compiler_rt = false;
-                t.root_module.linkLibrary(ubsan_lib);
+            switch (macos_runtime) {
+                .libsystem_only => {
+                    t.bundle_compiler_rt = false;
+                    const opt = root_module.optimize orelse .debug;
+                    if (opt == .debug or opt == .safe) {
+                        const ubsan_lib = b.addLibrary(.{
+                            .name = "qs_ubsan_float_ext",
+                            .linkage = .static,
+                            .root_module = b.createModule(.{
+                                .root_source_file = b.path("packages/quickdevice/link/ubsan_float_ext.zig"),
+                                .target = rt,
+                                .optimize = .fast,
+                            }),
+                        });
+                        ubsan_lib.bundle_compiler_rt = false;
+                        t.root_module.linkLibrary(ubsan_lib);
+                    }
+                },
+                .zig_default => {},
             }
         }
     }
@@ -2297,7 +2364,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickrdna4_version", .module = quickrdna4_ver_mod },
         },
     });
-    const abi_facts_tests = addQsTest(b, "abi-facts-test", abi_facts_mod, filters);
+    // Imports `quicksilver`/`c_abi` only for comptime enum/layout/version metadata and parses
+    // YAML manifests (`qsyaml` -> `f128` formatting); runs no numeric CPU math.
+    const abi_facts_tests = addQsTestWithMacosRuntime(b, "abi-facts-test", abi_facts_mod, filters, .zig_default);
     const run_abi_facts = b.addRunArtifact(abi_facts_tests);
     run_abi_facts.setCwd(b.path("."));
     run_abi_facts.has_side_effects = true;
@@ -4330,6 +4399,37 @@ pub fn build(b: *std.Build) void {
         run_math_audit_neg.expectStdErrMatch("ForbiddenDefinedMathSymbol");
         test_step.dependOn(&run_math_audit_neg.step);
         cabi_audit_step.dependOn(&run_math_audit_neg.step);
+
+        // Positive proof (#1484): core quicksilver CPU/C-ABI test binaries must disable
+        // `bundle_compiler_rt` and pass `--math-audit-only` (zero defined libm/complex symbols,
+        // proving exp/sin/log/__mulsc3 resolve to Apple libSystem identically to libquicksilver.dylib).
+        const audited_test_bins = [_]*std.Build.Step.Compile{
+            cpu_tests,
+            core_unit_tests,
+            c_abi_tests,
+            ext_cabi_tests,
+        };
+        for (audited_test_bins) |tb| {
+            if (tb.bundle_compiler_rt != false) {
+                @panic("quicksilver macOS test binary must disable bundle_compiler_rt");
+            }
+            const run_test_math_audit = b.addRunArtifact(ext_cabi_audit_exe);
+            run_test_math_audit.addArg("--math-audit-only");
+            run_test_math_audit.addArtifactArg(tb);
+            test_step.dependOn(&run_test_math_audit.step);
+            if (tb == c_abi_tests) {
+                cabi_audit_step.dependOn(&run_test_math_audit.step);
+            }
+        }
+        if (gpu_tests.bundle_compiler_rt != false) {
+            @panic("quicksilver-gpu-test must disable bundle_compiler_rt on macOS");
+        }
+        if (abi_facts_tests.bundle_compiler_rt != null or
+            qe_unit_tests.bundle_compiler_rt != null or
+            qe_tests.bundle_compiler_rt != null)
+        {
+            @panic("non-quicksilver macOS package tests must keep default compiler_rt");
+        }
     }
 
     // Header parity negative fixtures (#337): stale `qs_mlx_*` prototype and missing `qs_mlx_*`
