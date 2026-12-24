@@ -13,7 +13,7 @@
 | Table | What it holds | CI check |
 |---|---|---|
 | [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) (owner) | Scope, signatures, tests and parity kind for each upstream name, plus a copy of the export status | [check-mlx-abi.sh](../scripts/check-mlx-abi.sh) fails when its export column differs from the exports, and [check-coverage-tsv.py](../scripts/abi/check-coverage-tsv.py) checks `parity_kind` against `parity.py`'s in-memory inventory. |
-| On-demand per-symbol test map (`python3 scripts/abi/parity.py --print`) | The test sources and parity cases for each export, computed from `exports.zig`, `parity-cases.tsv`, and the C test sources (not committed) | `parity.py --check` checks the map in memory and fails on any export with no test call or coverage drop. |
+| On-demand per-symbol test map (`python3 scripts/abi/parity.py --print`) | The test sources and parity cases for each export, computed from `exports.zig`, `scripts/abi/cases/*.tsv`, and the C test sources (not committed) | `parity.py --check` checks the map in memory and fails on any export with no test call or coverage drop. |
 
 CI runs these checks in the `macos-gpu` job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
 

@@ -2370,6 +2370,18 @@ test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and
         try std.testing.expect(p[2] != p[3]);
         try std.testing.expectEqual(p[3], p[1]);
     }
+
+    // An empty grid runs no thread, as in MLX: the output holds the init value.
+    try std.testing.expect(m.mlx_fast_metal_kernel_config_set_grid(cfg, -1, 1, 1) != 0);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 0, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_init_value(cfg, 7));
+    var idle = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(idle);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&idle, k, inputs, cfg, s));
+    var idle_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(idle_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&idle_out, idle, 0));
+    try std.testing.expectEqualSlices(u32, &.{ 7, 7, 7, 7 }, m.mlx_array_data_uint32(idle_out).?[0..4]);
     try case.finish();
 }
 
@@ -2448,6 +2460,18 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
             lv,
             @intFromEnum(qs.MathMode.mlx_safe),
         }));
+    }
+
+    // 2b. Zero-copy embedded .metallib open + cached static SHA on a large stock unit (all_reduce).
+    {
+        const ar_src = qs.metal_units.get(.kg_ops_mlx_all_reduce).source;
+        const rt_before_ar = ctx.dev.runtimeCompileCount();
+        const p_ar1 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_sumfloat16", .mlx_stock, &.none);
+        const p_ar2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_maxfloat16", .mlx_stock, &.none);
+        try std.testing.expect(p_ar1.raw != p_ar2.raw);
+        if (comptime @import("precompiled_metallibs").precompile_enabled) {
+            try std.testing.expectEqual(rt_before_ar, ctx.dev.runtimeCompileCount());
+        }
     }
 
     // 3. Unregistered MSL kernel triggers exactly one runtime compile and records its exact fn_name.

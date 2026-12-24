@@ -40,6 +40,27 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BATCH_BRANCH_PREFIX = "ci-batch/"
 BATCH_NAX_CONTEXT = "quicksilver/gpu-nax-batch"
 BATCH_REQUIRED_JOBS = ("build-and-test-macos", "fsopen Linux tests")
+PR_FULL_COMMON_JOBS = (
+    "Plan CI parts from changed paths",
+    "Fast host gate (Linux)",
+    "Host static checks (Linux)",
+    "macOS CPU tests & macOS Quickpack",
+    "Package graph E1-E4 (macOS)",
+    "TSan & ReleaseSafe race tests (Linux)",
+    "fsopen & ShellCheck (Linux)",
+    "Quickpack core & recovery (Linux)",
+    "Quickpack project suites (Linux)",
+    "MG-1 checker self-tests (Linux)",
+    "build-and-test-macos",
+    "fsopen Linux tests",
+)
+PR_FULL_GPU_JOB_SETS = (
+    ("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
+    ("macOS library, GPU & parity",),
+)
+CI_PLAN_JOB_NAME = "Plan CI parts from changed paths"
+MACOS_CPU_JOB_NAME = "macOS CPU tests & macOS Quickpack"
+MACOS_HEAVY_DYLIB_STEP_PREFIX = "Heavy macOS `.dylib` Quickpack suites"
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 GENERIC_DOC_BASENAMES = frozenset({"README.md", "SKILL.md", "NOTICE"})
 SMOKE_GPU_FILTER = "gpu_tests.device_nax.test."
@@ -782,23 +803,70 @@ def _parse_hunk_ranges(diff_text: str) -> list[tuple[int, int, int, int, list[st
     return hunks
 
 
+def _git_ls_tree(repo: pathlib.Path, rev: str, prefix: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", rev, "--", prefix],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    return sorted(ln for ln in proc.stdout.decode("utf-8", errors="replace").splitlines() if ln)
+
+
+def _is_parity_cases_path(rel_path: str) -> bool:
+    return rel_path == "scripts/abi/parity-cases.tsv" or (
+        rel_path.startswith("scripts/abi/cases/") and rel_path.endswith(".tsv") and "/" not in rel_path[len("scripts/abi/cases/"):]
+    )
+
+
+def _is_parity_known_red_path(rel_path: str) -> bool:
+    return rel_path == "scripts/abi/parity-known-red.tsv" or (
+        rel_path.startswith("scripts/abi/known-red/") and rel_path.endswith(".tsv") and "/" not in rel_path[len("scripts/abi/known-red/"):]
+    )
+
+
+def _is_parity_forms_path(rel_path: str) -> bool:
+    return (
+        rel_path.startswith("scripts/abi/forms/")
+        and rel_path.endswith(".c")
+        and "/" not in rel_path[len("scripts/abi/forms/"):]
+    )
+
+
 def _load_parity_table_info(repo: pathlib.Path, rev: str | None) -> tuple[dict[str, tuple[list[str], str]], set[str]]:
-    """Return ({row_id: (exports, form)}, all_exports_present) from parity-cases.tsv."""
-    text = _git_show(repo, rev, "scripts/abi/parity-cases.tsv") if rev else None
-    if text is None:
-        p = repo / "scripts/abi/parity-cases.tsv"
-        if not p.is_file():
-            return {}, set()
-        text = p.read_text(encoding="utf-8", errors="replace")
+    """Return ({row_id: (exports, form)}, all_exports_present) from scripts/abi/cases/*.tsv (or legacy parity-cases.tsv)."""
+    texts: list[str] = []
+    if rev:
+        case_paths = [p for p in _git_ls_tree(repo, rev, "scripts/abi/cases") if p.endswith(".tsv")]
+        for cp in case_paths:
+            t = _git_show(repo, rev, cp)
+            if t is not None:
+                texts.append(t)
+        if not texts:
+            t = _git_show(repo, rev, "scripts/abi/parity-cases.tsv")
+            if t is not None:
+                texts.append(t)
+    if not texts:
+        cases_dir = repo / "scripts/abi/cases"
+        if cases_dir.is_dir():
+            for p in sorted(cases_dir.glob("*.tsv")):
+                if p.is_file():
+                    texts.append(p.read_text(encoding="utf-8", errors="replace"))
+        else:
+            p = repo / "scripts/abi/parity-cases.tsv"
+            if p.is_file():
+                texts.append(p.read_text(encoding="utf-8", errors="replace"))
     row_info: dict[str, tuple[list[str], str]] = {}
     all_exps: set[str] = set()
-    lines = text.splitlines()
-    for ln in lines[1:]:
-        cols = ln.split("\t")
-        if len(cols) >= 3:
-            exps = [e for e in cols[1].split("+") if e]
-            row_info[cols[0]] = (exps, cols[2])
-            all_exps.update(exps)
+    for text in texts:
+        lines = text.splitlines()
+        for ln in lines[1:]:
+            cols = ln.split("\t")
+            if len(cols) >= 3:
+                exps = [e for e in cols[1].split("+") if e]
+                row_info[cols[0]] = (exps, cols[2])
+                all_exps.update(exps)
     return row_info, all_exps
 
 
@@ -1054,22 +1122,29 @@ def _analyze_build_zig(repo: pathlib.Path, base_sha: str, head_sha: str, has_map
     return True, ""
 
 
+PARITY_CASES_HEADER = "id\texports\tform\tparam\tdtype\tshape\tseeds"
+
+
 def _analyze_parity_cases(
     repo: pathlib.Path,
     base_sha: str,
     head_sha: str,
     head_rows: dict[str, tuple[list[str], str]],
+    rel: str = "scripts/abi/parity-cases.tsv",
 ) -> tuple[bool, set[str], set[str], str]:
-    rel = "scripts/abi/parity-cases.tsv"
     diff_text = _git_diff_u0(repo, base_sha, head_sha, rel)
     if diff_text is None:
         return False, set(), set(), f"{rel}: diff unavailable"
     exps: set[str] = set()
     rids: set[str] = set()
     for os_, oc, ns, nc, del_lines, add_lines in _parse_hunk_ranges(diff_text):
-        if (oc > 0 and os_ == 1) or (nc > 0 and ns == 1):
+        new_file = oc == 0 and os_ == 0 and ns == 1 and bool(add_lines) and add_lines[0] == PARITY_CASES_HEADER
+        del_file = nc == 0 and ns == 0 and os_ == 1 and bool(del_lines) and del_lines[0] == PARITY_CASES_HEADER
+        if ((oc > 0 and os_ == 1) and not del_file) or ((nc > 0 and ns == 1) and not new_file):
             return False, set(), set(), f"{rel}: header changed"
-        for ln in del_lines + add_lines:
+        eff_del = del_lines[1:] if del_file else del_lines
+        eff_add = add_lines[1:] if new_file else add_lines
+        for ln in eff_del + eff_add:
             if not ln.strip():
                 continue
             cols = ln.split("\t")
@@ -1087,8 +1162,8 @@ def _analyze_parity_known_red(
     base_sha: str,
     head_sha: str,
     head_rows: dict[str, tuple[list[str], str]],
+    rel: str = "scripts/abi/parity-known-red.tsv",
 ) -> tuple[bool, set[str], set[str], str]:
-    rel = "scripts/abi/parity-known-red.tsv"
     diff_text = _git_diff_u0(repo, base_sha, head_sha, rel)
     if diff_text is None:
         return False, set(), set(), f"{rel}: diff unavailable"
@@ -1134,8 +1209,8 @@ def _analyze_parity_c(
     left_sha: str,
     head_sha: str,
     head_rows: dict[str, tuple[list[str], str]],
+    rel: str = "scripts/abi/parity.c",
 ) -> tuple[bool, set[str], set[str], str]:
-    rel = "scripts/abi/parity.c"
     diff_text = _git_diff_u0(repo, left_sha, head_sha, rel)
     if diff_text is None:
         return False, set(), set(), f"{rel}: diff unavailable"
@@ -1146,6 +1221,7 @@ def _analyze_parity_c(
     head_lines = (_git_show(repo, head_sha, rel) or "").splitlines()
     form_fn_re = re.compile(r"^static void f_(\w+)\(const row \*r\)")
     macro_form_re = re.compile(r"^(?:X?B?|MIXED|EDGE)_FORM\(f_(\w+),")
+    form_tag_re = re.compile(r"^// FORM: ([a-z][a-z0-9_]*)\b")
     static_fn_re = re.compile(r"^static\s+[A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
     static_var_re = re.compile(r"^static\s+(?:const\s+)?(?:struct\s*\{[^}]*\}\s*|[A-Za-z0-9_*\s]+)\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[|=|;)")
     any_top_re = re.compile(r"^(?:static\s+|int\s+main\(|#define\s+)")
@@ -1237,6 +1313,12 @@ def _analyze_parity_c(
     h_defs = index_defs(head_lines)
     forms: set[str] = set()
     for os_, oc, ns, nc, del_lines, add_lines in hunks:
+        for ln in del_lines + add_lines:
+            if ln.startswith("// FORM:"):
+                mt = form_tag_re.match(ln)
+                if not mt:
+                    return False, set(), set(), f"{rel}: malformed FORM header {ln[:40]!r}"
+                forms.add(mt.group(1))
         if not any(l.strip() and not l.strip().startswith("//") for l in del_lines + add_lines):
             continue
         for src_lines, defs, start_ln, count in ((base_lines, b_defs, os_, oc), (head_lines, h_defs, ns, nc)):
@@ -1406,7 +1488,7 @@ def _plan_pr_scopes(
             gpu_filters.add(GPU_TEST_FILE_MAP[p])
             continue
 
-        if p in HUB_FILES:
+        if p in HUB_FILES or _is_parity_cases_path(p) or _is_parity_known_red_path(p) or _is_parity_forms_path(p):
             hub_files_touched.append(p)
             continue
 
@@ -1433,8 +1515,8 @@ def _plan_pr_scopes(
         # line numbers belong to `left_sha`, not `base_sha`.
         left_sha = _git_merge_base(repo, base_sha, head_sha)
         for hp in hub_files_touched:
-            if hp == "scripts/abi/parity-cases.tsv":
-                ok, exps, rids, why = _analyze_parity_cases(repo, left_sha, head_sha, head_rows)
+            if _is_parity_cases_path(hp):
+                ok, exps, rids, why = _analyze_parity_cases(repo, left_sha, head_sha, head_rows, rel=hp)
                 if not ok:
                     return full(why)
                 parity_rows.update(rids)
@@ -1444,8 +1526,8 @@ def _plan_pr_scopes(
                 for e in exps:
                     if not any(e in head_rows[r][0] for r in rids if r in head_rows):
                         parity_exports.add(e)
-            elif hp == "scripts/abi/parity-known-red.tsv":
-                ok, exps, rids, why = _analyze_parity_known_red(repo, left_sha, head_sha, head_rows)
+            elif _is_parity_known_red_path(hp):
+                ok, exps, rids, why = _analyze_parity_known_red(repo, left_sha, head_sha, head_rows, rel=hp)
                 if not ok:
                     return full(why)
                 parity_rows.update(rids)
@@ -1454,8 +1536,8 @@ def _plan_pr_scopes(
                 if not ok:
                     return full(why)
                 gpu_filters.update(flts)
-            elif hp == "scripts/abi/parity.c":
-                ok, exps, rids, why = _analyze_parity_c(repo, left_sha, head_sha, head_rows)
+            elif hp == "scripts/abi/parity.c" or _is_parity_forms_path(hp):
+                ok, exps, rids, why = _analyze_parity_c(repo, left_sha, head_sha, head_rows, rel=hp)
                 if not ok:
                     return full(why)
                 parity_rows.update(rids)
@@ -1542,14 +1624,125 @@ def _gh_api_json(api_url: str, path: str, token: str) -> object | None:
         return None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _gh_api_get_text(api_url: str, path: str, token: str, max_bytes: int = 262144) -> str | None:
+    """Fetch plain-text job logs from GitHub Actions API without leaking Authorization across 302 redirects."""
+    if not api_url.startswith("https://") or not token:
+        return None
+    req = urllib.request.Request(
+        f"{api_url.rstrip('/')}/{path.lstrip('/')}",
+        method="GET",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        try:
+            with opener.open(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return resp.read(max_bytes).decode("utf-8", errors="replace")
+                return None
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (301, 302, 303, 307, 308):
+                return None
+            loc = exc.headers.get("Location", "")
+            if not loc.startswith("https://"):
+                return None
+            with urllib.request.urlopen(urllib.request.Request(loc, method="GET"), timeout=15) as resp2:
+                if 200 <= resp2.status < 300:
+                    return resp2.read(max_bytes).decode("utf-8", errors="replace")
+                return None
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+
+def format_plan_receipt(
+    event: str,
+    tested_tree: str,
+    parity_scope: str,
+    gpu_test_scope: str,
+    run_builds: bool,
+) -> str:
+    return (
+        f"ci-plan-receipt: event={event} tested_tree={tested_tree} "
+        f"parity_scope={parity_scope} gpu_test_scope={gpu_test_scope} "
+        f"run_builds={'true' if run_builds else 'false'}"
+    )
+
+
+def match_verified_full_pr_run(
+    head_tree: str,
+    repo_name: str,
+    pr_runs_payload: object,
+    fetch_jobs,
+    fetch_job_log,
+) -> tuple[bool, str]:
+    """Pure verifier for `ci-batch/*` pushes: returns (True, reason) iff a completed green same-repo
+    `pull_request` run ALREADY executed the FULL macOS + Linux CI suite (zero skipped required/subsystem
+    jobs, parity_scope=full, gpu_test_scope=full) on the exact `head_tree`. `gpu-nax-batch` still runs."""
+    if not SHA40_RE.match(head_tree) or not REPO_RE.match(repo_name) or not isinstance(pr_runs_payload, dict):
+        return False, "invalid tree, repo, or PR runs payload"
+    runs = pr_runs_payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        return False, "missing PR workflow_runs"
+    expected_receipt = format_plan_receipt("pull_request", head_tree, "full", "full", True)
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if run.get("event") != "pull_request" or run.get("conclusion") != "success":
+            continue
+        head_repo = run.get("head_repository") or {}
+        if not isinstance(head_repo, dict) or head_repo.get("full_name") != repo_name:
+            continue
+        run_id = run.get("id")
+        if not isinstance(run_id, int):
+            continue
+        jobs_payload = fetch_jobs(run_id)
+        if not isinstance(jobs_payload, dict) or not isinstance(jobs_payload.get("jobs"), list):
+            continue
+        jobs = [j for j in jobs_payload["jobs"] if isinstance(j, dict)]
+        conclusions = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs}
+        if not all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS):
+            continue
+        if not any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS):
+            continue
+        cpu_job = next((j for j in jobs if j.get("name") == MACOS_CPU_JOB_NAME), None)
+        cpu_steps = cpu_job.get("steps") if isinstance(cpu_job, dict) else None
+        if not isinstance(cpu_steps, list) or not any(
+            isinstance(st, dict)
+            and str(st.get("name") or "").startswith(MACOS_HEAVY_DYLIB_STEP_PREFIX)
+            and st.get("conclusion") == "success"
+            for st in cpu_steps
+        ):
+            continue
+        plan_job_id = next((j.get("id") for j in jobs if j.get("name") == CI_PLAN_JOB_NAME and isinstance(j.get("id"), int)), None)
+        if plan_job_id is None:
+            continue
+        log_text = fetch_job_log(plan_job_id)
+        if not isinstance(log_text, str) or expected_receipt not in log_text:
+            continue
+        pr_sha = str(run.get("head_sha") or "")[:12]
+        return True, f"identical tree {head_tree[:12]} already verified full-scope by PR run {run_id} (head {pr_sha})"
+    return False, f"no green full-scope PR run matching tree {head_tree[:12]}"
+
+
 def match_verified_batch_run(
     head_tree: str,
     runs_payload: object,
     fetch_jobs,
     fetch_statuses,
+    *,
+    require_nax: bool = True,
 ) -> tuple[bool, str]:
     """Pure verifier: returns (True, reason) iff a green `ci-batch/*` push run already verified `head_tree`
-    across all required CI jobs AND `quicksilver/gpu-nax-batch`. Fail-closed on any mismatch or error."""
+    across all required CI jobs (and `quicksilver/gpu-nax-batch` when `require_nax=True`). Fail-closed."""
     if not SHA40_RE.match(head_tree) or not isinstance(runs_payload, dict):
         return False, "invalid tree or runs payload"
     runs = runs_payload.get("workflow_runs")
@@ -1576,16 +1769,17 @@ def match_verified_batch_run(
         job_conclusions = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs_payload["jobs"] if isinstance(j, dict)}
         if not all(job_conclusions.get(req) == "success" for req in BATCH_REQUIRED_JOBS):
             continue
-        statuses = fetch_statuses(batch_sha)
-        if not isinstance(statuses, list):
-            continue
-        nax_state = None
-        for st in statuses:
-            if isinstance(st, dict) and st.get("context") == BATCH_NAX_CONTEXT:
-                nax_state = st.get("state")
-                break
-        if nax_state != "success":
-            continue
+        if require_nax:
+            statuses = fetch_statuses(batch_sha)
+            if not isinstance(statuses, list):
+                continue
+            nax_state = None
+            for st in statuses:
+                if isinstance(st, dict) and st.get("context") == BATCH_NAX_CONTEXT:
+                    nax_state = st.get("state")
+                    break
+            if nax_state != "success":
+                continue
         return True, f"identical tree {head_tree[:12]} already verified green by {branch} ({batch_sha[:12]}, run {run_id})"
     return False, f"no green ci-batch run matching tree {head_tree[:12]}"
 
@@ -1598,9 +1792,14 @@ def verify_green_batch_for_tree(
     ref: str,
     head_sha: str = "",
 ) -> tuple[bool, str]:
-    """Fail-closed check on `push` to `refs/heads/main`: did a `ci-batch/*` push already pass full CI + NAX on this exact tree?"""
-    if ref != "refs/heads/main":
-        return False, f"ref={ref or '<unset>'} is not refs/heads/main"
+    """Fail-closed check on `push` to `refs/heads/main` or `refs/heads/ci-batch/*`:
+    - `refs/heads/main`: requires a green `ci-batch/*` push run AND `quicksilver/gpu-nax-batch=success` on `head_tree`.
+    - `refs/heads/ci-batch/*`: accepts either a green `ci-batch/*` run OR a green full-scope same-repo PR run
+      on `head_tree` (so Mac/Linux builds skip while `gpu-nax-trigger.yml` still queues `gpu-nax-batch`)."""
+    is_main = ref == "refs/heads/main"
+    is_batch = ref.startswith(f"refs/heads/{BATCH_BRANCH_PREFIX}")
+    if not is_main and not is_batch:
+        return False, f"ref={ref or '<unset>'} is neither refs/heads/main nor refs/heads/ci-batch/*"
     if not REPO_RE.match(repo_name) or not token:
         return False, "missing repository name or GITHUB_TOKEN"
     target = head_sha if SHA40_RE.match(head_sha) else "HEAD"
@@ -1613,12 +1812,25 @@ def verify_green_batch_for_tree(
     head_tree = proc.stdout.strip()
     if proc.returncode != 0 or not SHA40_RE.match(head_tree):
         return False, "could not resolve HEAD tree SHA"
+    fetch_jobs = lambda rid: _gh_api_json(api_url, f"repos/{repo_name}/actions/runs/{rid}/jobs?per_page=100", token)
+    fetch_statuses = lambda sha: _gh_api_json(api_url, f"repos/{repo_name}/commits/{sha}/statuses?per_page=100", token)
     runs_payload = _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=push&status=success&per_page=30", token)
-    return match_verified_batch_run(
+    ok, reason = match_verified_batch_run(
         head_tree,
         runs_payload,
-        lambda rid: _gh_api_json(api_url, f"repos/{repo_name}/actions/runs/{rid}/jobs?per_page=100", token),
-        lambda sha: _gh_api_json(api_url, f"repos/{repo_name}/commits/{sha}/statuses?per_page=100", token),
+        fetch_jobs,
+        fetch_statuses,
+        require_nax=is_main,
+    )
+    if ok or is_main:
+        return ok, reason
+    pr_runs_payload = _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=20", token)
+    return match_verified_full_pr_run(
+        head_tree,
+        repo_name,
+        pr_runs_payload,
+        fetch_jobs,
+        lambda jid: _gh_api_get_text(api_url, f"repos/{repo_name}/actions/jobs/{jid}/logs", token),
     )
 
 
@@ -1669,6 +1881,9 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "src/mlx_compat/array_format.zig",
     "src/mlx_compat/exports.zig",
     "scripts/abi/parity*",
+    "scripts/abi/cases/*.tsv",
+    "scripts/abi/known-red/*.tsv",
+    "scripts/abi/forms/*.c",
     "scripts/abi/values.h",
     "scripts/abi/callscan.py",
     "scripts/abi/opdiff.py",
@@ -1930,6 +2145,24 @@ def main(argv: list[str] | None = None) -> int:
         with pathlib.Path(args.github_output).open("a", encoding="utf-8") as fh:
             for k, v in plan["outputs"].items():  # type: ignore[union-attr]
                 fh.write(f"{k}={v}\n")
+    if not args.json:
+        tree_proc = subprocess.run(
+            ["git", "-C", str(args.repo), "rev-parse", "HEAD^{tree}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        tested_tree = tree_proc.stdout.strip()
+        if tree_proc.returncode == 0 and SHA40_RE.match(tested_tree):
+            print(
+                format_plan_receipt(
+                    args.event,
+                    tested_tree,
+                    str(plan["parity_scope"]),
+                    str(plan["gpu_test_scope"]),
+                    bool(plan["run_builds"]),
+                )
+            )
     print(
         json.dumps(plan, sort_keys=True)
         if args.json
