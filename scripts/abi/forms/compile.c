@@ -473,6 +473,95 @@ CLOSURE(roll_all)
     YIELD(o);
 CLOSURE_END
 
+// Bodies for which MLX builds no primitive, or only ones that a shapeless function takes.
+static mlx_array first_of(pool *pp,mlx_vector_array v) {
+    mlx_array o=mlx_array_new();
+    OK(mlx_vector_array_get(&o,v,0));
+    OK(mlx_vector_array_free(v));
+    keep(pp,o);
+    return o;
+}
+
+CLOSURE(slice_whole)
+    ARG(x,0);
+    int n[2]={mlx_array_dim(x,0),mlx_array_dim(x,1)};
+    OP(o,mlx_slice,x,(int[]){0,0},2,n,2,(int[]){1,1},2);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(view_same)
+    ARG(x,0);
+    OP(o,mlx_view,x,mlx_array_dtype(x));
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(topk_whole)
+    ARG(x,0);
+    OP(o,mlx_topk_axis,x,mlx_array_dim(x,1),1);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(flip_nothing)
+    ARG(x,0);
+    OP(o,mlx_flip_axes,x,NULL,0);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(roll_nothing)
+    ARG(x,0);
+    OP(o,mlx_roll_axes,x,NULL,0,NULL,0);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(pad_nothing)
+    ARG(x,0);
+    mlx_array zero=scalar_of(mlx_array_dtype(x),0); keep(&p,zero);
+    OP(o,mlx_pad,x,NULL,0,NULL,0,NULL,0,zero,"edge");
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(diag_of_matrix)
+    ARG(x,0);
+    OP(o,mlx_diag,x,0);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(split_in_one)
+    ARG(x,0);
+    mlx_vector_array v=mlx_vector_array_new();
+    OK(mlx_split(&v,x,1,0,s));
+    mlx_array o=first_of(&p,v);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(unstack_one)
+    ARG(x,0);
+    OP(e,mlx_expand_dims,x,0);
+    mlx_vector_array v=mlx_vector_array_new();
+    OK(mlx_unstack_axis(&v,e,0,s));
+    mlx_array o=first_of(&p,v);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(meshgrid_dense)
+    ARG(x,0);
+    OP(f,mlx_flatten,x,0,-1);
+    mlx_vector_array both=mlx_vector_array_new_data((mlx_array[]){f,f},2),v=mlx_vector_array_new();
+    OK(mlx_meshgrid(&v,both,false,"ij",s));
+    OK(mlx_vector_array_free(both));
+    mlx_array o=first_of(&p,v);
+    YIELD(o);
+CLOSURE_END
+
+// A broadcast that is a result and is read by another operation of the function.
+CLOSURE(broadcast_and_reader)
+    ARG(x,0);
+    int to[3]={3,mlx_array_dim(x,0),mlx_array_dim(x,1)};
+    OP(b,mlx_broadcast_to,x,to,3);
+    OP(o,mlx_negative,b);
+    YIELD(b); YIELD(o);
+CLOSURE_END
+
 // payload: an array that is no argument.
 static int adds_captured(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
     pool p={0}; mlx_array outs[2]; size_t count=0;
@@ -1012,6 +1101,28 @@ static void f_compile_shapeless(const row *r) {
         OK(mlx_closure_free(compiled)); OK(mlx_closure_free(eager));
         release(a);
     }
+}
+
+// param: whole slice (0), view as the same dtype (1), topk of everything (2), flip (3) and roll (4) without axes, edge pad
+// without widths (5), diag of a matrix (6), split in one part (7), unstack of one (8), dense meshgrid (9).
+// FORM: compile_shapeless_accepts seeds=2 rank=2..2 param=0..9
+static void f_compile_shapeless_accepts(const row *r) {
+    if(r->param==0) run_shapeless(r,slice_whole);
+    else if(r->param==1) run_shapeless(r,view_same);
+    else if(r->param==2) run_shapeless(r,topk_whole);
+    else if(r->param==3) run_shapeless(r,flip_nothing);
+    else if(r->param==4) run_shapeless(r,roll_nothing);
+    else if(r->param==5) run_shapeless(r,pad_nothing);
+    else if(r->param==6) run_shapeless(r,diag_of_matrix);
+    else if(r->param==7) run_shapeless(r,split_in_one);
+    else if(r->param==8) run_shapeless(r,unstack_one);
+    else run_shapeless(r,meshgrid_dense);
+}
+
+// param: the result to emit, the broadcast (0) or what reads it (1).
+// FORM: compile_broadcast_result seeds=1 rank=2..2 param=0,1
+static void f_compile_broadcast_result(const row *r) {
+    run_compiled(r,broadcast_and_reader,false,(mlx_array[]){signed_in(r,0)},1,r->param);
 }
 
 // b = a + 1 is captured. param: b is not evaluated, which MLX refuses (0); what was made from b is evaluated (1).
