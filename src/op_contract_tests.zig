@@ -4520,6 +4520,46 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaF16F32Plan).refuse_force_fused, std.meta.activeTag(p_refuse_ff));
     try std.testing.expect(std.mem.indexOf(u8, p_refuse_ff.refuse_force_fused, "supports head dims") != null);
 
+    // Large B*H*qL*kL (> u32 max) MUST still route to `.unfused` (never `.unavailable`) whenever
+    // Stock MLX `has_fused_kernel()` is false: MLA prefill (D=192, V_D=128), non-NAX D=512 with
+    // array mask, f32 D=512 without TF32, and odd head dims.
+    const mla_prefill = mk(1, 128, 128, 8192, 8192, 192, 128, .bfloat16);
+    for ([_]qs.device.DeviceInfo{ m5_max, m3_max }) |dev_i| {
+        try std.testing.expectEqual(
+            qs.ops.SdpaMlxBf16MapResult{ .available = .unfused },
+            qs.ops.sdpaMlxMap(dev_i, mla_prefill, true, false, false).?,
+        );
+        try std.testing.expectEqual(
+            qs.mlx_sdpa_stock.StockSdpaF16F32Plan.unfused,
+            qs.mlx_sdpa_stock.planStockSdpaF16F32(dev_i, mla_prefill, true, false, false, -1, false, false),
+        );
+        const odd_d = mk(1, 128, 128, 8192, 8192, 48, 48, .bfloat16);
+        try std.testing.expectEqual(
+            qs.ops.SdpaMlxBf16MapResult{ .available = .unfused },
+            qs.ops.sdpaMlxMap(dev_i, odd_d, true, false, false).?,
+        );
+    }
+    const d512_masked = mk(1, 128, 128, 8192, 8192, 512, 512, .bfloat16);
+    try std.testing.expectEqual(
+        qs.ops.SdpaMlxBf16MapResult{ .available = .unfused },
+        qs.ops.sdpaMlxMap(m3_max, d512_masked, false, true, false).?,
+    );
+    const d512_f32_notf32 = mk(1, 128, 128, 8192, 8192, 512, 512, .float32);
+    try std.testing.expectEqual(
+        qs.ops.SdpaMlxBf16MapResult{ .available = .unfused },
+        qs.ops.sdpaMlxMap(m5_max, d512_f32_notf32, true, false, false).?,
+    );
+    // Positive control: valid fused large prefill (D=128, B*H*qL*kL > u32 max) keeps fused route.
+    const d128_large = mk(1, 128, 128, 8192, 8192, 128, 128, .bfloat16);
+    try std.testing.expectEqual(
+        std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaF16F32Plan).full_nax,
+        std.meta.activeTag(qs.mlx_sdpa_stock.planStockSdpaF16F32(m5_max, d128_large, true, false, false, -1, false, false)),
+    );
+    try std.testing.expectEqual(
+        std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaF16F32Plan).full_steel,
+        std.meta.activeTag(qs.mlx_sdpa_stock.planStockSdpaF16F32(m3_max, d128_large, true, false, false, -1, false, false)),
+    );
+
     // Direct `steel_matmul` caller (`allow_m1 = true`) accepts M=1 trailing blocked_d512 tiles,
     // while default `routeMatmul` (`allow_m1 = false`) keeps refusing M <= 1 (#1395).
     const m1_call: qs.mlx.stock_route.MatmulCall = .{

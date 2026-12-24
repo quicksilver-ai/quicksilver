@@ -6894,7 +6894,19 @@ pub fn stockSdpaChoice(
         const total = std.math.mul(u64, bh, sq_sk) catch break :blk false;
         break :blk total <= std.math.maxInt(u32);
     };
-    if (!force_fused and scores_elems_fits and use_fallback(
+    const fused_ok = has_fused_kernel(
+        info,
+        shape,
+        has_mask,
+        has_arr_mask,
+        do_causal,
+        has_sinks,
+        window_size,
+        output_logsumexp,
+        enable_tf32,
+    );
+    const must_fuse_large_scores = !scores_elems_fits and fused_ok;
+    if (!force_fused and !must_fuse_large_scores and use_fallback(
         info,
         shape,
         has_mask,
