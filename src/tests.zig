@@ -15924,24 +15924,24 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_t_nax, std.meta.activeTag(sr.chooseQmm(c)));
         const pn = sr.routeQmm(c).stock;
         try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pn.unit);
-        try std.testing.expectEqualStrings("mxfp4_qmm_t_nax_bfloat16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pn.kernel_name.slice());
+        try std.testing.expectEqualStrings("mxfp8_qmm_t_nax_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pn.kernel_name.slice());
 
         c.m = 1;
         c.n = 64;
         c.k = 64;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_quad, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqualStrings("mxfp4_qmv_quad_bfloat16_t_gs_32_b_4_d_64_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
+        try std.testing.expectEqualStrings("mxfp8_qmv_quad_bfloat16_t_gs_32_b_8_d_64_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
 
         c.m = 4;
         c.k = 256;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_wide, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqualStrings("mxfp4_qmv_wide_bfloat16_t_gs_32_b_4_hgs_0_nv_4_kl_16_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
+        try std.testing.expectEqualStrings("mxfp8_qmv_wide_bfloat16_t_gs_32_b_8_hgs_0_nv_4_kl_16_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
 
         c.transpose = false;
         c.m = 8;
         c.k = 64;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_n, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqualStrings("mxfp4_qmm_n_bfloat16_t_gs_32_b_4_hgs_0_alN_0_batch_0_bm_32_bn_32", sr.routeQmm(c).stock.kernel_name.slice());
+        try std.testing.expectEqualStrings("mxfp8_qmm_n_bfloat16_t_gs_32_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32", sr.routeQmm(c).stock.kernel_name.slice());
     }
 }
 
@@ -17620,22 +17620,22 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM and asymmetric SDPA V_D !
         @memcpy(dev_nax.arch_name_buf[0..arch.len], arch);
         dev_nax.arch_name_len = arch.len;
 
-        const r_96_64_vec = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 1, .kL = 16, .D = 96, .V_D = 64, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        const r_96_64_vec = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 1, .kL = 16, .D = 96, .V_D = 64, .dtype = .bfloat16 }, false, false, false, -1, false, true).?;
         try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, r_96_64_vec.available);
 
-        const r_96_64_full = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 16, .kL = 16, .D = 96, .V_D = 64, .dtype = .bfloat16 }, true, false, false, -1, false).?;
+        const r_96_64_full = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 16, .kL = 16, .D = 96, .V_D = 64, .dtype = .bfloat16 }, true, false, false, -1, false, true).?;
         try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax_stock, r_96_64_full.available);
 
-        const r_192_128_vec = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 1, .kL = 16, .D = 192, .V_D = 128, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        const r_192_128_vec = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 1, .kL = 16, .D = 192, .V_D = 128, .dtype = .bfloat16 }, false, false, false, -1, false, true).?;
         try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, r_192_128_vec.available);
 
-        const r_192_128_full = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 16, .kL = 16, .D = 192, .V_D = 128, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        const r_192_128_full = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 16, .kL = 16, .D = 192, .V_D = 128, .dtype = .bfloat16 }, false, false, false, -1, false, true).?;
         try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, r_192_128_full.available);
 
-        const r_63_64 = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 4, .kL = 8, .D = 63, .V_D = 64, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        const r_63_64 = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 4, .kL = 8, .D = 63, .V_D = 64, .dtype = .bfloat16 }, false, false, false, -1, false, true).?;
         try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, r_63_64.available);
 
-        const r_256_128 = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 4, .kL = 8, .D = 256, .V_D = 128, .dtype = .bfloat16 }, true, false, false, -1, false).?;
+        const r_256_128 = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 4, .kL = 8, .D = 256, .V_D = 128, .dtype = .bfloat16 }, true, false, false, -1, false, true).?;
         try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, r_256_128.available);
     }
 }

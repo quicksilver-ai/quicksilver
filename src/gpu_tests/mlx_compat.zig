@@ -9359,6 +9359,17 @@ test "gpu: #1468 class D2 complex64 binary ops and unary negative (GPU and CPU)"
         try std.testing.expect(m.mlx_array_data_bool(aeq).?[0]);
     }
 }
+fn readC64F32(arr: qs.mlx.mlx_array, n_c64: usize, out_buf: []f32) !void {
+    const m = qs.mlx;
+    try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(arr));
+    var c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(c);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&c, arr, false, m.gpuStream()));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(c));
+    const raw = m.mlx_array_data_uint8(c).?;
+    @memcpy(std.mem.sliceAsBytes(out_buf[0 .. n_c64 * 2]), raw[0 .. n_c64 * 8]);
+}
+
 test "gpu: complex64 shape, view, creation, negative, and stop_gradient ops (#1468)" {
     const m = qs.mlx;
     const gpu = m.gpuStream();

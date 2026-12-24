@@ -4890,6 +4890,16 @@ fn makeLazyInitBox(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Er
     return box;
 }
 
+fn makeLazyInitBoxWithLayout(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec, layout_opt: ?TensorLayout) ext.Error!*ArrayBox {
+    const box = try makeLazyInitBox(dims, dt, spec);
+    if (layout_opt) |l| {
+        if (l.flags.contiguous and l.data_size == box.meta().elemCount()) {
+            box.setOutputLayout(l);
+        }
+    }
+    return box;
+}
+
 fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Error!*ArrayBox {
     return switch (spec.op) {
         .fill => |f| allocFillBoxScalar(dims, f.src_dt, dt, f.bits),
@@ -9740,7 +9750,7 @@ fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array)
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileUnary", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dt, spec) catch {
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dt, spec, ab.layout()) catch {
         spec.deinit();
         return failOp("tryRecordCompileUnary", "invalid argument", &.{a});
     };
@@ -9775,7 +9785,7 @@ fn tryRecordCompileAstype(res: *mlx_array, a: mlx_array, dst_dt: ext.DType) ?c_i
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dst_dt, spec) catch |err_val| {
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dst_dt, spec, ab.layout()) catch |err_val| {
         spec.deinit();
         return failOpErr("mlx_astype", err_val, &.{a});
     };
@@ -9822,7 +9832,10 @@ fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileBinary", err_val, &.{ a, b });
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(bc.shape[0..bc.ndim], dt, spec) catch {
+    const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
+    const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
+    const bopt = stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
+    const out_box = makeLazyInitBoxWithLayout(bc.shape[0..bc.ndim], dt, spec, binaryOutputLayout(bopt, la, lb)) catch {
         spec.deinit();
         return failOp("tryRecordCompileBinary", "invalid argument", &.{ a, b });
     };
@@ -22406,7 +22419,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             .D = D,
             .V_D = VD,
             .dtype = .bfloat16,
-        }, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused)) |mapped| switch (mapped) {
+        }, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused, mlxEnableTf32())) |mapped| switch (mapped) {
             .available => |k| k,
             .unavailable => |u| u.fallback,
         } else null;
