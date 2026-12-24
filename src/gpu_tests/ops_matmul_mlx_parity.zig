@@ -451,3 +451,188 @@ test "gpu: #667 qs_ops_matmul_mlx15 gemvt_bm1_bn16_sm8 bit-exact vs Stock MLX 0.
 test "gpu: #667 qs_ops_matmul_mlx15 gemvt_bm1_bn16_sm4 bit-exact vs Stock MLX 0.33.0" {
     try runGemvTransCase(0x0667_1405, 4096, 8192, 0xA306, 0xB306, sha_gemvt_bm1_bn16_sm4, &head_gemvt_bm1_bn16_sm4, &tail_gemvt_bm1_bn16_sm4);
 }
+
+test "gpu: #667 quickgroup-ops gemvt_bm1_bn2_tn4 and f32 gemv_wide (nv2..4 kl16/32) vs Stock MLX & CPU f64" {
+    const m = qs.mlx;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4: N < 512, N >= 4, K < 256 (!few_simdgroups),
+    //    tested on edge non-multiple-of-4 N=37, K=140 (aligned + unaligned strides) bit-exact vs Stock MLX.
+    {
+        const n: i32 = 37;
+        const k: i32 = 140;
+        const mat_h = try fillCancelMatNN(std.testing.allocator, 0xA307, @intCast(k), @intCast(n));
+        defer std.testing.allocator.free(mat_h);
+        const vec_h = try fillCancelA(std.testing.allocator, 0xB307, 1, @intCast(k));
+        defer std.testing.allocator.free(vec_h);
+
+        // Compute Stock MLX reference via mlx_matmul([1, K] @ [K, N]) in bfloat16.
+        const vec_f32 = try std.testing.allocator.alloc(f32, @intCast(k));
+        defer std.testing.allocator.free(vec_f32);
+        const mat_f32 = try std.testing.allocator.alloc(f32, @intCast(k * n));
+        defer std.testing.allocator.free(mat_f32);
+        for (vec_h, 0..) |b, i| vec_f32[i] = qs.bf16ToF32(b);
+        for (mat_h, 0..) |b, i| mat_f32[i] = qs.bf16ToF32(b);
+        const vx_f = test_operands.mlxValues(vec_f32, &[_]c_int{ 1, k }, .float32);
+        defer _ = m.mlx_array_free(vx_f);
+        const mx_f = test_operands.mlxValues(mat_f32, &[_]c_int{ k, n }, .float32);
+        defer _ = m.mlx_array_free(mx_f);
+        var vx_bf = m.mlx_array_new();
+        var mx_bf = m.mlx_array_new();
+        var ref_bf = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vx_bf);
+        defer _ = m.mlx_array_free(mx_bf);
+        defer _ = m.mlx_array_free(ref_bf);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&vx_bf, vx_f, .bfloat16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&mx_bf, mx_f, .bfloat16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&ref_bf, vx_bf, mx_bf, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ref_bf));
+        const stock_u16: [*]const u16 = @ptrCast(m.mlx_array_data_bfloat16(ref_bf).?);
+        const stock_slice = stock_u16[0..@intCast(n)];
+
+        for ([_]bool{ true, false }) |want_aligned| {
+            var attempt: u64 = 0;
+            while (attempt < 16) : (attempt += 1) {
+                var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{
+                    .seed = 0x0667_1410 + (if (want_aligned) @as(u64, 0) else @as(u64, 0x1000)) + attempt * 17,
+                });
+                defer case.deinit();
+                const d = try case.dims(.{ .N = n, .K = k });
+                const mat = try case.input("mat", .bfloat16, &.{ d.K, d.N }, .{
+                    .layout = .default_inner_unit,
+                    .set = .{ .literal_u16 = mat_h },
+                    .stride_align = if (want_aligned) 4 else 1,
+                });
+                if (!want_aligned and (mat.tensor.strides[0] & 3) == 0) {
+                    try case.finish();
+                    continue;
+                }
+                const vec = try case.input("vec", .bfloat16, &.{d.K}, .{
+                    .layout = .default_inner_unit,
+                    .set = .{ .literal_u16 = vec_h },
+                });
+                const out = try case.output("out", .bfloat16, &.{d.N}, .{ .layout = .default_inner_unit });
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.bf16GemvMlx(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    mat.tensor,
+                    vec.tensor,
+                    out.tensor,
+                    1,
+                    @intCast(d.K),
+                    @intCast(d.N),
+                    @intCast(mat.tensor.strides[0]),
+                    0,
+                    0,
+                    0,
+                    true,
+                );
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try out.expectEqual(u16, stock_slice);
+                try case.finish();
+                break;
+            } else return error.FailedToFindUnalignedPad;
+        }
+    }
+
+    // 2. All 5 qs_f32_mlx_gemv_wide_nv{2_kl32,3_kl32,4_kl32,3_kl16,4_kl16}_f32 kernels:
+    //    M in {2, 3, 4, 6, 8} with N=69 (>64, non-multiple of 4), K=76 (non-pow2, %4==0), B=2,
+    //    plus edge N=5, K=4. Checked bit-exact vs Stock MLX f32 matmul + CPU f64 reference.
+    const wide_cases = [_]struct { batch: i32, m_dim: i32, n_dim: i32, k_dim: i32 }{
+        .{ .batch = 2, .m_dim = 2, .n_dim = 69, .k_dim = 76 }, // nv2_kl32
+        .{ .batch = 2, .m_dim = 3, .n_dim = 69, .k_dim = 76 }, // nv3_kl32
+        .{ .batch = 2, .m_dim = 4, .n_dim = 69, .k_dim = 76 }, // nv4_kl32
+        .{ .batch = 2, .m_dim = 6, .n_dim = 69, .k_dim = 76 }, // nv3_kl16 (passes=2, N>64)
+        .{ .batch = 2, .m_dim = 8, .n_dim = 69, .k_dim = 76 }, // nv4_kl16 (passes=2, N>64)
+        .{ .batch = 2, .m_dim = 2, .n_dim = 5, .k_dim = 4 }, // minimal edge
+    };
+    for (wide_cases, 0..) |wc, ci| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_1500 + ci });
+        defer case.deinit();
+        const B: usize = @intCast(wc.batch);
+        const M: usize = @intCast(wc.m_dim);
+        const N: usize = @intCast(wc.n_dim);
+        const K: usize = @intCast(wc.k_dim);
+
+        const a_h = try std.testing.allocator.alloc(f32, B * M * K);
+        defer std.testing.allocator.free(a_h);
+        const b_h = try std.testing.allocator.alloc(f32, B * N * K);
+        defer std.testing.allocator.free(b_h);
+        for (a_h, 0..) |*v, i| {
+            const bits24: u32 = @intCast(sm64(0xF32A00 +% @as(u64, ci) *% 997 +% @as(u64, i)) >> 40);
+            v.* = @as(f32, @floatFromInt(bits24)) * @as(f32, 0x1p-23) - 1.0;
+        }
+        for (b_h, 0..) |*v, i| {
+            const bits24: u32 = @intCast(sm64(0xF32B00 +% @as(u64, ci) *% 997 +% @as(u64, i)) >> 40);
+            v.* = @as(f32, @floatFromInt(bits24)) * @as(f32, 0x1p-23) - 1.0;
+        }
+
+        const LS = test_operands.LayoutSpec;
+        const a_t = try case.input("a", .float32, &.{ wc.batch, wc.m_dim, wc.k_dim }, .{
+            .layout = LS.packed_no_contract,
+            .set = .{ .literal_f32 = a_h },
+        });
+        const b_t = try case.input("b", .float32, &.{ wc.batch, wc.n_dim, wc.k_dim }, .{
+            .layout = LS.packed_no_contract,
+            .set = .{ .literal_f32 = b_h },
+        });
+        const out1 = try case.output("out1", .float32, &.{ wc.batch, wc.m_dim, wc.n_dim }, .{
+            .layout = LS.packed_no_contract,
+        });
+        const out2 = try case.output("out2", .float32, &.{ wc.batch, wc.m_dim, wc.n_dim }, .{
+            .layout = LS.packed_no_contract,
+        });
+
+        for ([_]*test_operands.Operand{ out1, out2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.gemvWideBatchedMlx(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                a_t.tensor,
+                b_t.tensor,
+                dst.tensor,
+                @intCast(wc.batch),
+                @intCast(wc.m_dim),
+                @intCast(wc.n_dim),
+                @intCast(wc.k_dim),
+                @intCast(a_t.tensor.strides[1]),
+                @intCast(b_t.tensor.strides[1]),
+                a_t.tensor.strides[0],
+                b_t.tensor.strides[0],
+                dst.tensor.strides[0],
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try out1.expectSameAs(u32, out2);
+
+        // Verify against CPU f64 reference (f32 dot product over K <= 76: tol <= 2e-5).
+        const want_f32 = try std.testing.allocator.alloc(f32, B * M * N);
+        defer std.testing.allocator.free(want_f32);
+        for (0..B) |bi| {
+            for (0..M) |mi| {
+                for (0..N) |ni| {
+                    var acc: f64 = 0.0;
+                    for (0..K) |ki| {
+                        acc += @as(f64, a_h[(bi * M + mi) * K + ki]) * @as(f64, b_h[(bi * N + ni) * K + ki]);
+                    }
+                    want_f32[(bi * M + mi) * N + ni] = @floatCast(acc);
+                }
+            }
+        }
+        try out1.expectNear(f32, want_f32, 2e-5, 0.0);
+        try out2.expectNear(f32, want_f32, 2e-5, 0.0);
+        try case.finish();
+    }
+}

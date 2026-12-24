@@ -4939,3 +4939,138 @@ test "gpu: #1512 SDPA vector 1-pass and 2-pass zero-copy negative-stride mask (D
 
     try case.finish();
 }
+
+test "gpu: #667 quickgroup-nax splitSdpaMlxNax D=64 and D=128 (causal + non-causal, GQA, ragged SK) vs CPU f64" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const LS = test_operands.LayoutSpec;
+    const alloc = std.testing.allocator;
+    const B: i32 = 1;
+    const HQ: i32 = 8;
+    const HKV: i32 = 2;
+    const SQ: i32 = 3;
+    const SK: i32 = 521; // ragged non-multiple of tile, multi-block split-KV
+
+    for ([_]i32{ 64, 128 }) |D| {
+        for ([_]bool{ false, true }) |is_causal| {
+            var case = try test_operands.Case.init(&ctx, alloc, .{
+                .seed = 0x0667_4100 +% @as(u64, @intCast(D)) *% 17 +% @intFromBool(is_causal),
+            });
+            defer case.deinit();
+            _ = try case.dimsAllow(.{ .B = B, .HQ = HQ, .HKV = HKV, .SQ = SQ, .SK = SK, .D = D }, .{ .one = &.{.B} });
+
+            const sp = qs.mlx_nax_sdpa.splitNaxBlocks(ctx.dev, @intCast(B), @intCast(HQ), @intCast(HKV), @intCast(SQ), @intCast(SK));
+            const blocks: i32 = @intCast(sp.blocks);
+
+            const q = try case.input("q", .bfloat16, &.{ B, HQ, SQ, D }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .q, .metal_nax),
+            });
+            const k = try case.input("k", .bfloat16, &.{ B, HKV, SK, D }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .k, .metal_nax),
+            });
+            const v = try case.input("v", .bfloat16, &.{ B, HKV, SK, D }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .v, .metal_nax),
+            });
+            const partials = try case.scratch("partials", .float32, &.{ B, HQ, SQ, blocks, D }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .partials, .metal_nax),
+            });
+            const sums = try case.scratch("sums", .float32, &.{ B, HQ, SQ, blocks }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .sums, .metal_nax),
+            });
+            const maxs = try case.scratch("maxs", .float32, &.{ B, HQ, SQ, blocks }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .maxs, .metal_nax),
+            });
+            const o1 = try case.output("o1", .bfloat16, &.{ B, HQ, SQ, D }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .o, .metal_nax),
+            });
+            const o2 = try case.output("o2", .bfloat16, &.{ B, HQ, SQ, D }, .{
+                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .o, .metal_nax),
+            });
+
+            const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
+            for ([_]*test_operands.Operand{ o1, o2 }) |dst| {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.mlx_nax_sdpa.splitSdpaMlxNax(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    q.tensor,
+                    k.tensor,
+                    v.tensor,
+                    partials.tensor,
+                    sums.tensor,
+                    maxs.tensor,
+                    dst.tensor,
+                    scale,
+                    is_causal,
+                    .fast_lossless,
+                );
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try o1.expectSameAs(u16, o2);
+
+            const qs_h = try q.logical(u16);
+            const ks_h = try k.logical(u16);
+            const vs_h = try v.logical(u16);
+            const hq_u: usize = @intCast(HQ);
+            const hkv_u: usize = @intCast(HKV);
+            const sq_u: usize = @intCast(SQ);
+            const sk_u: usize = @intCast(SK);
+            const d_u: usize = @intCast(D);
+            const gqa: usize = hq_u / hkv_u;
+            const want = try alloc.alloc(u16, hq_u * sq_u * d_u);
+            defer alloc.free(want);
+            const floors = try alloc.alloc(f32, hq_u * sq_u * d_u);
+            defer alloc.free(floors);
+            const scores = try alloc.alloc(f64, sk_u);
+            defer alloc.free(scores);
+            const weights = try alloc.alloc(f64, sk_u);
+            defer alloc.free(weights);
+
+            const q_off: usize = sk_u - sq_u;
+            for (0..hq_u) |hi| {
+                const kvh = hi / gqa;
+                for (0..sq_u) |qi| {
+                    const max_k = if (is_causal) q_off + qi + 1 else sk_u;
+                    var mval: f64 = -std.math.inf(f64);
+                    for (0..max_k) |ki| {
+                        var dot: f64 = 0.0;
+                        const qrow = qs_h[(hi * sq_u + qi) * d_u ..][0..d_u];
+                        const krow = ks_h[(kvh * sk_u + ki) * d_u ..][0..d_u];
+                        for (0..d_u) |di| dot += @as(f64, qs.bf16ToF32(qrow[di])) * @as(f64, qs.bf16ToF32(krow[di]));
+                        const sc_v = dot * @as(f64, scale);
+                        scores[ki] = sc_v;
+                        if (sc_v > mval) mval = sc_v;
+                    }
+                    var denom: f64 = 0.0;
+                    for (0..max_k) |ki| {
+                        const w = @exp(scores[ki] - mval);
+                        weights[ki] = w;
+                        denom += w;
+                    }
+                    const inv_d = 1.0 / denom;
+                    for (0..d_u) |di| {
+                        var acc: f64 = 0.0;
+                        var abs_acc: f64 = 0.0;
+                        for (0..max_k) |ki| {
+                            const p = weights[ki] * inv_d;
+                            const vv: f64 = qs.bf16ToF32(vs_h[(kvh * sk_u + ki) * d_u + di]);
+                            acc += p * vv;
+                            abs_acc += p * @abs(vv);
+                        }
+                        const idx = (hi * sq_u + qi) * d_u + di;
+                        want[idx] = qs.f32ToBf16(@floatCast(acc));
+                        floors[idx] = @floatCast(@max(0.02, 4.0 * @as(f64, test_operands.BF16_1ULP_REL) * abs_acc));
+                    }
+                }
+            }
+            try o1.expectBf16Floors(want, floors, test_operands.BF16_2ULP_REL);
+            try o2.expectBf16Floors(want, floors, test_operands.BF16_2ULP_REL);
+            try case.finish();
+        }
+    }
+}
