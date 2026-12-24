@@ -5609,14 +5609,7 @@ pub fn hostViewOf(box: *const LogicalBox) ext.Error!HostView {
 
 /// Copies `src`'s elements into the block of `dst` at `origin` with `src`'s shape (#1457).
 pub fn copyIntoWindow(dst: HostView, origin: []const i64, src: *const LogicalBox) ext.Error!void {
-    var sv = try hostViewOf(src);
-    var acc: i64 = 1; // MUTANT #1457: read the view as dense row-major from element 0
-    var d = sv.ndim;
-    while (d > 0) {
-        d -= 1;
-        sv.strides[d] = acc;
-        acc *= sv.shape[d];
-    }
+    const sv = try hostViewOf(src);
     try HostView.copy(try dst.window(origin, sv.shapeSlice()), sv);
 }
 
@@ -5659,6 +5652,21 @@ fn hostConvertToF64(dst: HostView, src: HostView, src_dt: mlx_dtype, comptime ne
         const v = readElemAsF64(p, src_dt);
         dst.set(f64, i, if (negate) -v else v);
     }
+}
+
+fn readHostIndex(p: [*]const u8, dt: ext.DType) ext.Error!i64 {
+    return switch (dt) {
+        .bool_ => @intCast(p[0]),
+        .uint8 => @intCast(p[0]),
+        .int8 => @as(i8, @bitCast(p[0])),
+        .uint16 => @intCast(std.mem.readInt(u16, p[0..2], .little)),
+        .int16 => std.mem.readInt(i16, p[0..2], .little),
+        .uint32 => @intCast(std.mem.readInt(u32, p[0..4], .little)),
+        .int32 => std.mem.readInt(i32, p[0..4], .little),
+        .uint64 => @bitCast(std.mem.readInt(u64, p[0..8], .little)),
+        .int64 => std.mem.readInt(i64, p[0..8], .little),
+        else => ext.Error.InvalidDType,
+    };
 }
 
 fn readElemAsF64(p: [*]const u8, dt: mlx_dtype) f64 {
@@ -16993,28 +17001,31 @@ fn runHostF64Unary(comptime op_key: []const u8, comptime uop: HostF64UnaryOp, re
     if (!isCpuStream(s)) return failErr("[" ++ op_key ++ "] float64 is not supported on the GPU");
     if (ab.meta().flags.contiguous) {
         const out = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr(op_key, err_val, &.{a});
-        const ds = ab.meta().data_size;
-        if (ds > 0) {
-            const src_p: [*]const f64 = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
-            const dst_p: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+        errdefer out.release();
+        if (ab.meta().data_size > 0) {
+            const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr(op_key, err_val, &.{a});
+            const dv = hostDataBlockOf(out) catch |err_val| return failOpErr(op_key, err_val, &.{a});
+            const src_s = sv.contiguous(f64).?;
+            const dst_s = dv.contiguous(f64).?;
             if (uop == .erfinv) {
-                linalg.cpuErfinvF64Slice(dst_p[0..ds], src_p[0..ds]);
+                linalg.cpuErfinvF64Slice(dst_s, src_s);
             } else {
-                for (0..ds) |i| dst_p[i] = evalHostF64Unary(uop, src_p[i]);
+                for (src_s, dst_s) |v, *d| d.* = evalHostF64Unary(uop, v);
             }
         }
         assignLogicalResult(res, out);
         return 0;
     }
     const shp = ab.meta().shapeSlice();
-    const str = ab.meta().stridesSlice();
     const out = allocHostF64Box(shp) catch |err_val| return failOpErr(op_key, err_val, &.{a});
-    const total = ab.meta().elemCount();
-    if (total > 0) {
-        const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-        for (0..total) |i| {
-            const off = stridedElemOffset(shp, str, i);
-            dst[i] = evalHostF64Unary(uop, readElemAsF64(ab, off));
+    errdefer out.release();
+    if (ab.meta().elemCount() > 0) {
+        const sv = hostViewOf(ab) catch |err_val| return failOpErr(op_key, err_val, &.{a});
+        const dv = hostViewOf(out) catch |err_val| return failOpErr(op_key, err_val, &.{a});
+        var it = sv.iter();
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) {
+            dv.set(f64, i, evalHostF64Unary(uop, readElemAsF64(p, .float64)));
         }
     }
     assignLogicalResult(res, out);
@@ -17903,18 +17914,19 @@ fn runCompareOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *L
     const b_bc = broadcastLayout(bb.layout(), out_shape);
     const total = a_bc.elemCount();
     const out = allocHostBox(out_shape, .bool_) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+    errdefer out.release();
     if (total > 0) {
-        const dst: [*]u8 = out.hostPtrAfterEnsure().?;
-        const a_ptr: [*]const f64 = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
-        const b_ptr: [*]const f64 = @ptrCast(@alignCast(bb.hostPtrAfterEnsure().?));
-        const a_str = a_bc.stridesSlice();
-        const b_str = b_bc.stridesSlice();
-        for (0..total) |i| {
-            const ao = stridedElemOffset(out_shape, a_str, i);
-            const bo = stridedElemOffset(out_shape, b_str, i);
-            const va = offsetF64Ptr(a_ptr, ao)[0];
-            const vb = offsetF64Ptr(b_ptr, bo)[0];
-            dst[i] = if (evalCompareF64(op, va, vb)) 1 else 0;
+        const av = hostViewWithLayout(ab, out_shape, a_bc.stridesSlice()) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+        const bv = hostViewWithLayout(bb, out_shape, b_bc.stridesSlice()) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+        const dv = hostViewOf(out.toLogical()) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+        var it_a = av.iter();
+        var it_b = bv.iter();
+        var i: usize = 0;
+        while (it_a.next()) |pa| : (i += 1) {
+            const pb = it_b.next().?;
+            const va = readElemAsF64(pa, .float64);
+            const vb = readElemAsF64(pb, .float64);
+            dv.set(u8, i, if (evalCompareF64(op, va, vb)) 1 else 0);
         }
     }
     assignResult(res, out);
@@ -18196,19 +18208,19 @@ fn runWhereComplex64(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx
             ensureHostReadable(cb) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
             xb_l.ensureHostReadable() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
             yb_l.ensureHostReadable() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
-            const cp: [*]const bool = @ptrCast(@alignCast(cb.toLogical().hostPtrAfterEnsure().?));
-            const xp: [*]const linalg.C64 = @ptrCast(@alignCast(xb_l.hostPtrAfterEnsure().?));
-            const yp: [*]const linalg.C64 = @ptrCast(@alignCast(yb_l.hostPtrAfterEnsure().?));
-            const dp: [*]linalg.C64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-            for (0..total) |i| {
-                const co = stridedElemOffset(shape, cl.strides[0..shape.len], i);
-                const xo = stridedElemOffset(shape, xl.strides[0..shape.len], i);
-                const yo = stridedElemOffset(shape, yl.strides[0..shape.len], i);
-                const cond_val = (if (co >= 0) cp + @as(usize, @intCast(co)) else cp - @as(usize, @intCast(-co)))[0];
-                dp[i] = if (cond_val)
-                    (if (xo >= 0) xp + @as(usize, @intCast(xo)) else xp - @as(usize, @intCast(-xo)))[0]
-                else
-                    (if (yo >= 0) yp + @as(usize, @intCast(yo)) else yp - @as(usize, @intCast(-yo)))[0];
+            const cv = hostViewWithLayout(cb.toLogical(), shape, cl.stridesSlice()) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            const xv = hostViewWithLayout(xb_l, shape, xl.stridesSlice()) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            const yv = hostViewWithLayout(yb_l, shape, yl.stridesSlice()) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            const dv = hostViewOf(out) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            var it_c = cv.iter();
+            var it_x = xv.iter();
+            var it_y = yv.iter();
+            var i: usize = 0;
+            while (it_c.next()) |pc| : (i += 1) {
+                const px = it_x.next().?;
+                const py = it_y.next().?;
+                const chosen = if (pc[0] != 0) px else py;
+                dv.set(linalg.C64, i, @as(*const linalg.C64, @ptrCast(@alignCast(chosen))).*);
             }
         }
         assignLogicalResult(res, out);
@@ -18296,22 +18308,20 @@ pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_arr
             defer yb_f.release();
             const x_bc = broadcastLayout(xb_f.layout(), shape);
             const y_bc = broadcastLayout(yb_f.layout(), shape);
-            const xp: [*]const f64 = @ptrCast(@alignCast(xb_f.hostPtrAfterEnsure().?));
-            const yp: [*]const f64 = @ptrCast(@alignCast(yb_f.hostPtrAfterEnsure().?));
-            const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-            const cs = cl.stridesSlice();
-            const xs = x_bc.stridesSlice();
-            const ys = y_bc.stridesSlice();
-            for (0..total) |i| {
-                const co = stridedElemOffset(shape, cs, i);
-                const cond_true = readElemAsF64(cb_l, co) != 0.0;
-                if (cond_true) {
-                    const xo = stridedElemOffset(shape, xs, i);
-                    dst[i] = offsetF64Ptr(xp, xo)[0];
-                } else {
-                    const yo = stridedElemOffset(shape, ys, i);
-                    dst[i] = offsetF64Ptr(yp, yo)[0];
-                }
+            const cv = hostViewWithLayout(cb_l, shape, cl.stridesSlice()) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            const xv = hostViewWithLayout(xb_f, shape, x_bc.stridesSlice()) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            const yv = hostViewWithLayout(yb_f, shape, y_bc.stridesSlice()) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            const dv = hostViewOf(out) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            const c_dt = cb_l.meta().dtype;
+            var it_c = cv.iter();
+            var it_x = xv.iter();
+            var it_y = yv.iter();
+            var i: usize = 0;
+            while (it_c.next()) |pc| : (i += 1) {
+                const px = it_x.next().?;
+                const py = it_y.next().?;
+                const chosen = if (readElemAsF64(pc, c_dt) != 0.0) px else py;
+                dv.set(f64, i, readElemAsF64(chosen, .float64));
             }
         }
         out_ok = true;
@@ -19544,15 +19554,10 @@ fn runScanComplex64(
         src.ensureHostReadable() catch |e| return failOpErr(op_name, e, &.{a});
         const out = allocHostComplex64Box(sm.shapeSlice()) catch |e| return failOpErr(op_name, e, &.{a});
         errdefer out.release();
-        const sp: [*]const linalg.C64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
-        const dp: [*]linalg.C64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-        const nd = sm.ndim;
+        const sv = hostViewOf(src) catch |e| return failOpErr(op_name, e, &.{a});
+        const dv = hostViewOf(out) catch |e| return failOpErr(op_name, e, &.{a});
         const ax_len: usize = @intCast(sm.shape[ax]);
-        const out_strides = out.meta().stridesSlice();
-        var outer_total: usize = 1;
-        for (0..nd) |d| if (d != ax) {
-            outer_total *= @intCast(sm.shape[d]);
-        };
+        const n_lines = sv.lineCount(ax);
         const init_v: linalg.C64 = switch (op) {
             .sum => .{ .re = 0.0, .im = 0.0 },
             .prod => .{ .re = 1.0, .im = 0.0 },
@@ -19560,28 +19565,14 @@ fn runScanComplex64(
             .min => .{ .re = std.math.inf(f32), .im = std.math.inf(f32) },
             .logaddexp => .{ .re = -std.math.inf(f32), .im = -std.math.inf(f32) },
         };
-        for (0..outer_total) |oi| {
-            var rem = oi;
-            var base_in: i64 = 0;
-            var base_out: usize = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                if (d == ax) continue;
-                const dim: usize = @intCast(sm.shape[d]);
-                const coord = rem % dim;
-                rem /= dim;
-                base_in += @as(i64, @intCast(coord)) * sm.strides[d];
-                base_out += coord * @as(usize, @intCast(out_strides[d]));
-            }
+        for (0..n_lines) |oi| {
+            const sl = sv.lineAt(ax, oi);
+            const dl = dv.lineAt(ax, oi);
             var acc = init_v;
-            const out_ax_st: usize = @intCast(out_strides[ax]);
             for (0..ax_len) |step| {
                 const idx = if (reverse) (ax_len - 1 - step) else step;
-                const in_off = base_in + @as(i64, @intCast(idx)) * sm.strides[ax];
-                const v = (if (in_off >= 0) sp + @as(usize, @intCast(in_off)) else sp - @as(usize, @intCast(-in_off)))[0];
-                const out_i = base_out + idx * out_ax_st;
-                if (!inclusive) dp[out_i] = acc;
+                const v = sl.get(linalg.C64, idx);
+                if (!inclusive) dl.set(linalg.C64, idx, acc);
                 acc = switch (op) {
                     .sum => .{ .re = acc.re + v.re, .im = acc.im + v.im },
                     .prod => linalg.complexMul(acc, v),
@@ -19589,7 +19580,7 @@ fn runScanComplex64(
                     .min => linalg.complexMin(acc, v),
                     .logaddexp => linalg.complexLogAddExp(acc, v),
                 };
-                if (inclusive) dp[out_i] = acc;
+                if (inclusive) dl.set(linalg.C64, idx, acc);
             }
         }
         assignLogicalResult(res, out);
@@ -19810,45 +19801,25 @@ fn runHostF64TakeAxis(
 
     t_l.ensureHostReadable() catch |e| return failOpErr("mlx_take_axis", e, &.{});
     ensureHostReadable(id_raw) catch |e| return failOpErr("mlx_take_axis", e, &.{});
-    const t_ptr: [*]const f64 = @ptrCast(@alignCast(t_l.hostPtrAfterEnsure() orelse return failOp("mlx_take_axis", "host data unavailable", &.{})));
-    const id_bytes = id_raw.hostPtrAfterEnsure() orelse return failOp("mlx_take_axis", "host data unavailable", &.{});
-    const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+    const tv = hostViewOf(t_l) catch |e| return failOpErr("mlx_take_axis", e, &.{});
+    const iv = hostViewOf(id_raw.toLogical()) catch |e| return failOpErr("mlx_take_axis", e, &.{});
+    const dv = hostViewOf(out) catch |e| return failOpErr("mlx_take_axis", e, &.{});
     const ax_len: i64 = tm.shape[ax];
     const is_signed_idx = (id_dt == .int8 or id_dt == .int16 or id_dt == .int32 or id_dt == .int64);
+    var out_coords: [ext.types.MAX_DIMS]i64 = @splat(0);
+    var t_coords: [ext.types.MAX_DIMS]i64 = @splat(0);
+    var id_coords: [ext.types.MAX_DIMS]i64 = @splat(0);
 
     for (0..total) |flat| {
-        var rem = flat;
-        var t_off: i64 = 0;
-        var id_off: i64 = 0;
-        var d: usize = out_nd;
-        while (d > 0) {
-            d -= 1;
-            const dim: usize = @intCast(out_dims[d]);
-            const coord: i64 = @intCast(rem % dim);
-            rem /= dim;
-            if (d < ax) {
-                t_off += coord * tm.strides[d];
-            } else if (d < ax + id_nd) {
-                id_off += coord * im.strides[d - ax];
-            } else {
-                t_off += coord * tm.strides[d - id_nd + 1];
-            }
-        }
-        const raw_idx: i64 = switch (id_dt) {
-            .bool_ => @intCast(id_bytes[@intCast(id_off)]),
-            .uint8 => @intCast(id_bytes[@intCast(id_off)]),
-            .int8 => @as(i8, @bitCast(id_bytes[@intCast(id_off)])),
-            .uint16 => @intCast(std.mem.readInt(u16, id_bytes[@intCast(id_off * 2)..][0..2], .little)),
-            .int16 => std.mem.readInt(i16, id_bytes[@intCast(id_off * 2)..][0..2], .little),
-            .uint32 => @intCast(std.mem.readInt(u32, id_bytes[@intCast(id_off * 4)..][0..4], .little)),
-            .int32 => std.mem.readInt(i32, id_bytes[@intCast(id_off * 4)..][0..4], .little),
-            .uint64 => @bitCast(std.mem.readInt(u64, id_bytes[@intCast(id_off * 8)..][0..8], .little)),
-            .int64 => std.mem.readInt(i64, id_bytes[@intCast(id_off * 8)..][0..8], .little),
-            else => unreachable,
-        };
+        dv.coordsOf(flat, out_coords[0..out_nd]);
+        for (0..ax) |d| t_coords[d] = out_coords[d];
+        for (0..id_nd) |d| id_coords[d] = out_coords[ax + d];
+        for (ax + 1..nd) |d| t_coords[d] = out_coords[id_nd + d - 1];
+        const raw_idx = readHostIndex(iv.bytesAt(id_coords[0..id_nd]), id_dt) catch unreachable;
         var idx = if (is_signed_idx and raw_idx < 0) raw_idx + ax_len else raw_idx;
         if (idx < 0) idx = 0 else if (idx >= ax_len) idx = ax_len - 1;
-        dst[flat] = offsetF64Ptr(t_ptr, t_off + idx * tm.strides[ax])[0];
+        t_coords[ax] = idx;
+        dv.set(f64, flat, tv.getAt(f64, t_coords[0..nd]));
     }
     out_ok = true;
     assignLogicalResult(res, out);
@@ -20116,25 +20087,20 @@ fn runGatherComplex64(
 
     if (isCpuStream(s)) {
         src.ensureHostReadable() catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
-        const sp_u64: [*]const u64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure() orelse return failOp("mlx_gather", "unreadable buffer", &.{a})));
+        const src_v = hostViewOf(src) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
         var cpu_idxs: [ext.types.MAX_DIMS]linalg.CpuIndexView = undefined;
         for (0..n_idx) |k| {
             const ib = idx_boxes[k];
             ensureHostReadable(ib) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
-            const im = ib.meta();
             cpu_idxs[k] = .{
-                .data = ib.toLogical().hostPtrAfterEnsure() orelse return failOp("mlx_gather", "unreadable buffer", &.{a}),
-                .dtype = fromQsDType(im.dtype),
-                .ndim = im.ndim,
-                .shape = im.shape,
-                .strides = im.strides,
+                .view = hostViewOf(ib.toLogical()) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a}),
+                .dtype = fromQsDType(ib.meta().dtype),
             };
         }
         const out_box = allocHostComplex64Box(out_dims[0..out_nd]) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
         errdefer out_box.release();
-        const dp_u64: [*]u64 = @ptrCast(@alignCast(out_box.hostPtrAfterEnsure() orelse return failOp("mlx_gather", "unreadable buffer", &.{a})));
-        const sm = src.meta();
-        linalg.evalGatherComplex64Cpu(sp_u64, sm.shape[0..sm.ndim], sm.strides[0..sm.ndim], cpu_idxs[0..n_idx], axes_i32[0..n_idx], slice_i32[0..nd], dp_u64, b_size, slice_total);
+        const dst_v = hostViewOf(out_box) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
+        linalg.evalGatherComplex64Cpu(src_v, cpu_idxs[0..n_idx], axes_i32[0..n_idx], slice_i32[0..nd], dst_v, b_size, slice_total);
         assignLogicalResult(res, out_box);
         return 0;
     }
@@ -20298,53 +20264,38 @@ fn runGatherHostF64(
     }
 
     src_l.ensureHostReadable() catch |e| return failOpErr("mlx_gather", e, &.{a});
-    const src_p: [*]const f64 = @ptrCast(@alignCast(src_l.hostPtrAfterEnsure() orelse return failOp("mlx_gather", "host data unavailable", &.{a})));
-    const dst_p: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+    const sv = hostViewOf(src_l) catch |e| return failOpErr("mlx_gather", e, &.{a});
+    const dv = hostViewOf(out) catch |e| return failOpErr("mlx_gather", e, &.{a});
 
-    var idx_ptrs: [ext.types.MAX_DIMS][*]const u8 = undefined;
-    var idx_bc: [ext.types.MAX_DIMS]TensorLayout = undefined;
+    var idx_views: [ext.types.MAX_DIMS]HostView = undefined;
     for (0..n_idx) |k| {
         ensureHostReadable(idx_boxes[k]) catch |e| return failOpErr("mlx_gather", e, &.{a});
-        idx_ptrs[k] = idx_boxes[k].hostPtrAfterEnsure() orelse return failOp("mlx_gather", "host data unavailable", &.{a});
-        idx_bc[k] = broadcastLayout(idx_boxes[k].layout(), b_dims[0..b_nd]);
+        const ibc = broadcastLayout(idx_boxes[k].layout(), b_dims[0..b_nd]);
+        idx_views[k] = hostViewWithLayout(idx_boxes[k].toLogical(), b_dims[0..b_nd], ibc.stridesSlice()) catch |e| return failOpErr("mlx_gather", e, &.{a});
     }
+    var slice_i64: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (0..nd) |d| slice_i64[d] = slice_i32[d];
 
     for (0..b_size) |bi| {
-        var base_off: i64 = 0;
+        var origin: [ext.types.MAX_DIMS]i64 = @splat(0);
         for (0..n_idx) |k| {
-            const ioff = stridedElemOffset(b_dims[0..b_nd], idx_bc[k].stridesSlice(), bi);
             const dt = idx_boxes[k].meta().dtype;
-            const raw_v: i64 = switch (dt) {
-                .uint8 => @intCast(idx_ptrs[k][@intCast(ioff)]),
-                .int8 => @as(i8, @bitCast(idx_ptrs[k][@intCast(ioff)])),
-                .uint16 => @intCast(std.mem.readInt(u16, idx_ptrs[k][@intCast(ioff * 2)..][0..2], .little)),
-                .int16 => std.mem.readInt(i16, idx_ptrs[k][@intCast(ioff * 2)..][0..2], .little),
-                .uint32 => @intCast(std.mem.readInt(u32, idx_ptrs[k][@intCast(ioff * 4)..][0..4], .little)),
-                .int32 => std.mem.readInt(i32, idx_ptrs[k][@intCast(ioff * 4)..][0..4], .little),
-                .uint64 => @bitCast(std.mem.readInt(u64, idx_ptrs[k][@intCast(ioff * 8)..][0..8], .little)),
-                .int64 => std.mem.readInt(i64, idx_ptrs[k][@intCast(ioff * 8)..][0..8], .little),
-                else => return failErr("[gather] Got indices with invalid dtype. Indices must be integral."),
-            };
+            if (dt == .bool_) return failErr("[gather] Got indices with invalid dtype. Indices must be integral.");
+            const raw_v = readHostIndex(idx_views[k].bytes(bi), dt) catch
+                return failErr("[gather] Got indices with invalid dtype. Indices must be integral.");
             const ax = axes_u[k];
             const dim: i64 = sm.shape[ax];
             const max_idx: i64 = dim - slice_i32[ax];
             const is_signed = (dt == .int8 or dt == .int16 or dt == .int32 or dt == .int64);
             var iv: i64 = if (is_signed and raw_v < 0) raw_v + dim else raw_v;
             if (iv < 0) iv = 0 else if (iv > max_idx) iv = max_idx;
-            base_off += iv * sm.strides[ax];
+            origin[ax] = iv;
         }
-        for (0..slice_total) |si| {
-            var rem = si;
-            var s_off: i64 = 0;
-            var d: usize = nd;
-            while (d > 0) {
-                d -= 1;
-                const sd: usize = @intCast(slice_i32[d]);
-                const coord: i64 = @intCast(rem % sd);
-                rem /= sd;
-                s_off += coord * sm.strides[d];
-            }
-            dst_p[bi * slice_total + si] = offsetF64Ptr(src_p, base_off + s_off)[0];
+        const win = sv.window(origin[0..nd], slice_i64[0..nd]) catch |e| return failOpErr("mlx_gather", e, &.{a});
+        var it = win.iter();
+        var si: usize = 0;
+        while (it.next()) |p| : (si += 1) {
+            dv.set(f64, bi * slice_total + si, readElemAsF64(p, .float64));
         }
     }
     out_ok = true;
@@ -20586,20 +20537,16 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
     if (isCpuStream(s)) {
         src_box.ensureHostReadable() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         ensureHostReadable(idx_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
-        const sp_u64: [*]const u64 = @ptrCast(@alignCast(src_box.hostPtrAfterEnsure() orelse return failOp("mlx_take_along_axis", "unreadable buffer", &.{ a, indices })));
+        const src_v = hostViewOf(src_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         const im = idx_box.meta();
         const iv = linalg.CpuIndexView{
-            .data = idx_box.toLogical().hostPtrAfterEnsure() orelse return failOp("mlx_take_along_axis", "unreadable buffer", &.{ a, indices }),
+            .view = hostViewOf(idx_box.toLogical()) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices }),
             .dtype = fromQsDType(im.dtype),
-            .ndim = im.ndim,
-            .shape = im.shape,
-            .strides = im.strides,
         };
         const out_box = allocHostComplex64Box(im.shapeSlice()) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         errdefer out_box.release();
-        const dp_u64: [*]u64 = @ptrCast(@alignCast(out_box.hostPtrAfterEnsure() orelse return failOp("mlx_take_along_axis", "unreadable buffer", &.{ a, indices })));
-        const sm = src_box.meta();
-        linalg.evalGatherAxisComplex64Cpu(sp_u64, sm.shape[0..sm.ndim], sm.strides[0..sm.ndim], iv, ax, dp_u64, im.elemCount());
+        const dst_v = hostViewOf(out_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
+        linalg.evalGatherAxisComplex64Cpu(src_v, iv, ax, dst_v, im.elemCount());
         assignLogicalResult(res, out_box);
         return 0;
     }
@@ -20822,19 +20769,13 @@ fn runScatterAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, va
         out_l.ensureHostReadable() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         upd_box.ensureHostReadable() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         ensureHostReadable(idx_box) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
-        const op_u64: [*]u64 = @ptrCast(@alignCast(out_l.hostPtrAfterEnsure() orelse return failOp("runStockScatterAxis", "unreadable buffer", &.{ a, indices, values })));
-        const up_u64: [*]const u64 = @ptrCast(@alignCast(upd_box.hostPtrAfterEnsure() orelse return failOp("runStockScatterAxis", "unreadable buffer", &.{ a, indices, values })));
-        const im = idx_box.meta();
+        const out_v = hostViewOf(out_l) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
+        const upd_v = hostViewOf(upd_box) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         const iv = linalg.CpuIndexView{
-            .data = idx_box.toLogical().hostPtrAfterEnsure() orelse return failOp("runStockScatterAxis", "unreadable buffer", &.{ a, indices, values }),
-            .dtype = fromQsDType(im.dtype),
-            .ndim = im.ndim,
-            .shape = im.shape,
-            .strides = im.strides,
+            .view = hostViewOf(idx_box.toLogical()) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values }),
+            .dtype = fromQsDType(idx_box.meta().dtype),
         };
-        const om = out_l.meta();
-        const um = upd_box.meta();
-        linalg.evalScatterAxisComplex64Cpu(up_u64, um.strides[0..um.ndim], iv, op_u64, om.shape[0..om.ndim], om.strides[0..om.ndim], ax, um.elemCount(), toCpuScatterOp(op));
+        linalg.evalScatterAxisComplex64Cpu(upd_v, iv, out_v, ax, upd_box.meta().elemCount(), toCpuScatterOp(op));
         return mlx_array_set(res, out_arr);
     }
 
@@ -20896,84 +20837,59 @@ fn scatterAxisCpu64(
     const total = um.elemCount();
     if (total == 0) return;
 
-    const out_bytes = out.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const idx_bytes = idx_box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const upd_bytes = upd_box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const out_u64: [*]u64 = @ptrCast(@alignCast(out_bytes));
-    const upd_u64: [*]const u64 = @ptrCast(@alignCast(upd_bytes));
+    const ov = try hostViewOf(out.toLogical());
+    const iv = try hostViewOf(idx_box.toLogical());
+    const uv = try hostViewOf(upd_box.toLogical());
     const ax_len: i64 = om.shape[ax];
-    const ax_stride: i64 = om.strides[ax];
     const idx_dt = im.dtype;
     const out_dt = om.dtype;
+    const is_signed_idx = (idx_dt == .int8 or idx_dt == .int16 or idx_dt == .int32 or idx_dt == .int64);
+    var coords: [ext.types.MAX_DIMS]i64 = @splat(0);
 
     for (0..total) |flat| {
-        var rem = flat;
-        var out_base: i64 = 0;
-        var idx_off: i64 = 0;
-        var upd_off: i64 = 0;
-        var d: usize = nd;
-        while (d > 0) {
-            d -= 1;
-            const dim: usize = @intCast(um.shape[d]);
-            const coord: i64 = @intCast(rem % dim);
-            rem /= dim;
-            if (d != ax) out_base += coord * om.strides[d];
-            idx_off += coord * im.strides[d];
-            upd_off += coord * um.strides[d];
-        }
-        const raw_idx: i64 = switch (idx_dt) {
-            .bool_ => @intCast(idx_bytes[@intCast(idx_off)]),
-            .uint8 => @intCast(idx_bytes[@intCast(idx_off)]),
-            .int8 => @as(i8, @bitCast(idx_bytes[@intCast(idx_off)])),
-            .uint16 => @intCast(std.mem.readInt(u16, idx_bytes[@intCast(idx_off * 2)..][0..2], .little)),
-            .int16 => std.mem.readInt(i16, idx_bytes[@intCast(idx_off * 2)..][0..2], .little),
-            .uint32 => @intCast(std.mem.readInt(u32, idx_bytes[@intCast(idx_off * 4)..][0..4], .little)),
-            .int32 => std.mem.readInt(i32, idx_bytes[@intCast(idx_off * 4)..][0..4], .little),
-            .uint64 => @bitCast(std.mem.readInt(u64, idx_bytes[@intCast(idx_off * 8)..][0..8], .little)),
-            .int64 => std.mem.readInt(i64, idx_bytes[@intCast(idx_off * 8)..][0..8], .little),
-            else => return ext.Error.InvalidDType,
-        };
-        const is_signed_idx = (idx_dt == .int8 or idx_dt == .int16 or idx_dt == .int32 or idx_dt == .int64);
+        uv.coordsOf(flat, coords[0..nd]);
+        const raw_idx = try readHostIndex(iv.bytesAt(coords[0..nd]), idx_dt);
         const norm_idx: i64 = if (is_signed_idx and raw_idx < 0) raw_idx + ax_len else raw_idx;
         if (norm_idx < 0 or norm_idx >= ax_len) continue;
-        const dst_off: usize = @intCast(out_base + norm_idx * ax_stride);
-        const src_bits = upd_u64[@intCast(upd_off)];
+        const src_bits = uv.getAt(u64, coords[0..nd]);
+        coords[ax] = norm_idx;
+        const dst_cell: *u64 = @ptrCast(@alignCast(ov.bytesAt(coords[0..nd])));
         switch (op) {
-            .none => out_u64[dst_off] = src_bits,
+            .none => dst_cell.* = src_bits,
             .sum => switch (out_dt) {
                 .int64 => {
-                    const a_i: i64 = @bitCast(out_u64[dst_off]);
+                    const a_i: i64 = @bitCast(dst_cell.*);
                     const b_i: i64 = @bitCast(src_bits);
-                    out_u64[dst_off] = @bitCast(a_i +% b_i);
+                    dst_cell.* = @bitCast(a_i +% b_i);
                 },
-                .uint64 => out_u64[dst_off] = out_u64[dst_off] +% src_bits,
+                .uint64 => dst_cell.* = dst_cell.* +% src_bits,
                 else => return ext.Error.InvalidDType,
             },
             .prod => switch (out_dt) {
                 .int64 => {
-                    const a_i: i64 = @bitCast(out_u64[dst_off]);
+                    const a_i: i64 = @bitCast(dst_cell.*);
                     const b_i: i64 = @bitCast(src_bits);
-                    out_u64[dst_off] = @bitCast(a_i *% b_i);
+                    dst_cell.* = @bitCast(a_i *% b_i);
                 },
-                .uint64 => out_u64[dst_off] = out_u64[dst_off] *% src_bits,
+                .uint64 => dst_cell.* = dst_cell.* *% src_bits,
                 else => return ext.Error.InvalidDType,
             },
             .max => switch (out_dt) {
                 .int64 => {
-                    const a_i: i64 = @bitCast(out_u64[dst_off]);
+                    const a_i: i64 = @bitCast(dst_cell.*);
                     const b_i: i64 = @bitCast(src_bits);
-                    out_u64[dst_off] = @bitCast(@max(a_i, b_i));
+                    dst_cell.* = @bitCast(@max(a_i, b_i));
                 },
-                .uint64 => out_u64[dst_off] = @max(out_u64[dst_off], src_bits),
+                .uint64 => dst_cell.* = @max(dst_cell.*, src_bits),
                 else => return ext.Error.InvalidDType,
             },
             .min => switch (out_dt) {
                 .int64 => {
-                    const a_i: i64 = @bitCast(out_u64[dst_off]);
+                    const a_i: i64 = @bitCast(dst_cell.*);
                     const b_i: i64 = @bitCast(src_bits);
-                    out_u64[dst_off] = @bitCast(@min(a_i, b_i));
+                    dst_cell.* = @bitCast(@min(a_i, b_i));
                 },
-                .uint64 => out_u64[dst_off] = @min(out_u64[dst_off], src_bits),
+                .uint64 => dst_cell.* = @min(dst_cell.*, src_bits),
                 else => return ext.Error.InvalidDType,
             },
         }
@@ -21267,24 +21183,18 @@ fn runScatterComplex64(
     if (isCpuStream(s)) {
         out_l.ensureHostReadable() catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
         upd_l.ensureHostReadable() catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
-        const op_u64: [*]u64 = @ptrCast(@alignCast(out_l.hostPtrAfterEnsure() orelse return failOp("runStockScatter", "unreadable buffer", &.{ a, updates })));
-        const up_u64: [*]const u64 = @ptrCast(@alignCast(upd_l.hostPtrAfterEnsure() orelse return failOp("runStockScatter", "unreadable buffer", &.{ a, updates })));
+        const out_v = hostViewOf(out_l) catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
+        const upd_v = hostViewOf(upd_l) catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
         var cpu_idxs: [ext.types.MAX_DIMS]linalg.CpuIndexView = undefined;
         for (0..n_idx) |k| {
             const ib = idx_boxes[k];
             ensureHostReadable(ib) catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates });
-            const im = ib.meta();
             cpu_idxs[k] = .{
-                .data = ib.toLogical().hostPtrAfterEnsure() orelse return failOp("runStockScatter", "unreadable buffer", &.{ a, updates }),
-                .dtype = fromQsDType(im.dtype),
-                .ndim = im.ndim,
-                .shape = im.shape,
-                .strides = im.strides,
+                .view = hostViewOf(ib.toLogical()) catch |err_val| return failOpErr("runStockScatter", err_val, &.{ a, updates }),
+                .dtype = fromQsDType(ib.meta().dtype),
             };
         }
-        const om = out_l.meta();
-        const um = upd_l.meta();
-        linalg.evalScatterComplex64Cpu(up_u64, um.shape[0..um.ndim], um.strides[0..um.ndim], cpu_idxs[0..n_idx], axes_i32[0..n_idx], op_u64, om.shape[0..om.ndim], om.strides[0..om.ndim], idx_nd, toCpuScatterOp(op));
+        linalg.evalScatterComplex64Cpu(upd_v, cpu_idxs[0..n_idx], axes_i32[0..n_idx], out_v, idx_nd, toCpuScatterOp(op));
         return mlx_array_set(res, out_arr);
     }
 
@@ -21739,92 +21649,44 @@ fn runStockSortAxisComplex64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt
 
     if (isCpuStream(s)) {
         src_raw.ensureHostReadable() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-        const sp: [*]const linalg.C64 = @ptrCast(@alignCast(src_raw.hostPtrAfterEnsure().?));
+        const sv = hostViewOf(src_raw) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
         const ax_len: usize = @intCast(sm.shape[ax]);
-        var outer_total: usize = 1;
-        for (0..nd) |d| if (d != ax) {
-            outer_total *= @intCast(sm.shape[d]);
-        };
+        const n_lines = sv.lineCount(ax);
         const alloc = std.heap.c_allocator;
         const Pair = struct { val: linalg.C64, idx: u32 };
         const buf = alloc.alloc(Pair, ax_len) catch return failErr("OutOfMemory");
         defer alloc.free(buf);
-
-        var out_strides_buf: [ext.types.MAX_DIMS]i64 = @splat(0);
-        var st_acc: i64 = 1;
-        var dd = nd;
-        while (dd > 0) {
-            dd -= 1;
-            out_strides_buf[dd] = st_acc;
-            st_acc *= sm.shape[dd];
-        }
-        const out_ax_st: usize = @intCast(out_strides_buf[ax]);
+        const pairLess = struct {
+            fn less(_: void, lhs: Pair, rhs: Pair) bool {
+                if (linalg.complexSortLess(lhs.val, rhs.val)) return true;
+                if (linalg.complexSortLess(rhs.val, lhs.val)) return false;
+                return lhs.idx < rhs.idx;
+            }
+        }.less;
 
         if (argsort) {
             const out_b = allocOutputBox(sm.shapeSlice(), .uint32) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
             errdefer out_b.release();
-            const dp: [*]u32 = @ptrCast(@alignCast(out_b.hostPtrAfterEnsure().?));
-            for (0..outer_total) |oi| {
-                var rem = oi;
-                var base_in: i64 = 0;
-                var base_out: usize = 0;
-                var d = nd;
-                while (d > 0) {
-                    d -= 1;
-                    if (d == ax) continue;
-                    const dim: usize = @intCast(sm.shape[d]);
-                    const coord = rem % dim;
-                    rem /= dim;
-                    base_in += @as(i64, @intCast(coord)) * sm.strides[d];
-                    base_out += coord * @as(usize, @intCast(out_strides_buf[d]));
-                }
-                for (0..ax_len) |i| {
-                    const in_off = base_in + @as(i64, @intCast(i)) * sm.strides[ax];
-                    const v = (if (in_off >= 0) sp + @as(usize, @intCast(in_off)) else sp - @as(usize, @intCast(-in_off)))[0];
-                    buf[i] = .{ .val = v, .idx = @intCast(i) };
-                }
-                std.sort.insertion(Pair, buf, {}, struct {
-                    fn less(_: void, lhs: Pair, rhs: Pair) bool {
-                        if (linalg.complexSortLess(lhs.val, rhs.val)) return true;
-                        if (linalg.complexSortLess(rhs.val, lhs.val)) return false;
-                        return lhs.idx < rhs.idx;
-                    }
-                }.less);
-                for (0..ax_len) |i| dp[base_out + i * out_ax_st] = buf[i].idx;
+            const dv = hostViewOf(out_b.toLogical()) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
+            for (0..n_lines) |oi| {
+                const sl = sv.lineAt(ax, oi);
+                const dl = dv.lineAt(ax, oi);
+                for (0..ax_len) |i| buf[i] = .{ .val = sl.get(linalg.C64, i), .idx = @intCast(i) };
+                std.sort.insertion(Pair, buf, {}, pairLess);
+                for (0..ax_len) |i| dl.set(u32, i, buf[i].idx);
             }
             assignResult(res, out_b);
             return 0;
         }
         const out_l = allocHostComplex64Box(sm.shapeSlice()) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
         errdefer out_l.release();
-        const dp: [*]linalg.C64 = @ptrCast(@alignCast(out_l.hostPtrAfterEnsure().?));
-        for (0..outer_total) |oi| {
-            var rem = oi;
-            var base_in: i64 = 0;
-            var base_out: usize = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                if (d == ax) continue;
-                const dim: usize = @intCast(sm.shape[d]);
-                const coord = rem % dim;
-                rem /= dim;
-                base_in += @as(i64, @intCast(coord)) * sm.strides[d];
-                base_out += coord * @as(usize, @intCast(out_strides_buf[d]));
-            }
-            for (0..ax_len) |i| {
-                const in_off = base_in + @as(i64, @intCast(i)) * sm.strides[ax];
-                const v = (if (in_off >= 0) sp + @as(usize, @intCast(in_off)) else sp - @as(usize, @intCast(-in_off)))[0];
-                buf[i] = .{ .val = v, .idx = @intCast(i) };
-            }
-            std.sort.insertion(Pair, buf, {}, struct {
-                fn less(_: void, lhs: Pair, rhs: Pair) bool {
-                    if (linalg.complexSortLess(lhs.val, rhs.val)) return true;
-                    if (linalg.complexSortLess(rhs.val, lhs.val)) return false;
-                    return lhs.idx < rhs.idx;
-                }
-            }.less);
-            for (0..ax_len) |i| dp[base_out + i * out_ax_st] = buf[i].val;
+        const dv = hostViewOf(out_l) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
+        for (0..n_lines) |oi| {
+            const sl = sv.lineAt(ax, oi);
+            const dl = dv.lineAt(ax, oi);
+            for (0..ax_len) |i| buf[i] = .{ .val = sl.get(linalg.C64, i), .idx = @intCast(i) };
+            std.sort.insertion(Pair, buf, {}, pairLess);
+            for (0..ax_len) |i| dl.set(linalg.C64, i, buf[i].val);
         }
         assignLogicalResult(res, out_l);
         return 0;
@@ -23282,20 +23144,20 @@ const ComplexMatmulOperand = struct {
     }
 
     fn copyContiguous(self: *ComplexMatmulOperand, s: mlx_stream) ext.Error!void {
-        var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
-        for (0..self.nd) |i| sh[i] = self.shape[i];
-        var view = mlx_array_new();
-        defer _ = mlx_array_free(view);
-        if (mlx_as_strided(&view, arrFromLogical(self.box), &sh, self.nd, &self.strides, self.nd, 0, s) != 0)
-            return ext.Error.InvalidShape;
-        var cont = mlx_array_new();
-        defer _ = mlx_array_free(cont);
-        if (mlx_contiguous(&cont, view, false, s) != 0) return ext.Error.InvalidShape;
-        const cb = complexOrDeviceBoxFromArr(cont) orelse return ext.Error.InvalidShape;
-        const next = if (isCpuStream(s)) blk: {
-            cb.retain();
-            break :blk cb;
-        } else try ensureGpuComplex64Box(cb);
+        const next: *LogicalBox = if (isCpuStream(s)) blk: {
+            try self.box.ensureHostReadable();
+            const out = try allocHostComplex64Box(self.shape[0..self.nd]);
+            errdefer out.release();
+            if (out.meta().elemCount() > 0) {
+                try HostView.copy(try hostViewOf(out), try hostViewWithLayout(self.box, self.shape[0..self.nd], self.strides[0..self.nd]));
+            }
+            break :blk out;
+        } else blk: {
+            const view_l = asStridedViewLayout(self.box.layout(), self.shape[0..self.nd], self.strides[0..self.nd]);
+            const view = try makeLogicalView(self.box, view_l);
+            defer view.release();
+            break :blk try stock_fft.copyComplex64ContiguousGpu(view);
+        };
         self.box.release();
         self.box = next;
         self.setContiguousStrides();
@@ -23479,8 +23341,6 @@ fn matmulCpuComplex64(
     const bt = try b.checkTransposeCpu(s);
     try a.box.ensureHostReadable();
     try b.box.ensureHostReadable();
-    const ap: [*]const u64 = @ptrCast(@alignCast(a.box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape));
-    const bp: [*]const u64 = @ptrCast(@alignCast(b.box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape));
 
     const nb = a.nd - 2;
     const batch = stock_route.BatchDims.collapse(a.shape[0..nb], a.strides[0..nb], b.strides[0..nb], if (c_opt) |c| c.strides[0..nb] else null);
@@ -23490,44 +23350,49 @@ fn matmulCpuComplex64(
     errdefer out_box.release();
     const op: [*]u64 = @ptrCast(@alignCast(out_box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape));
 
+    const b_nd = batch.ndim;
+    const full_nd = b_nd + 2;
+    var a_sh: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var a_st: [ext.types.MAX_DIMS]i64 = @splat(0);
+    var b_sh: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var b_st: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (0..b_nd) |d| {
+        a_sh[d] = batch.shape[d];
+        a_st[d] = batch.a[d];
+        b_sh[d] = batch.shape[d];
+        b_st[d] = batch.b[d];
+    }
+    a_sh[b_nd] = a.row();
+    a_sh[b_nd + 1] = a.col();
+    a_st[b_nd] = a.strides[a.nd - 2];
+    a_st[b_nd + 1] = a.strides[a.nd - 1];
+    b_sh[b_nd] = b.row();
+    b_sh[b_nd + 1] = b.col();
+    b_st[b_nd] = b.strides[b.nd - 2];
+    b_st[b_nd + 1] = b.strides[b.nd - 1];
+    const av = try hostViewWithLayout(a.box, a_sh[0..full_nd], a_st[0..full_nd]);
+    const bv = try hostViewWithLayout(b.box, b_sh[0..full_nd], b_st[0..full_nd]);
+
     if (c_opt) |c| {
         try c.box.ensureHostReadable();
-        const cp: [*]const u64 = @ptrCast(@alignCast(c.box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape));
-        const ldc = c.strides[c.nd - 2];
-        const fdc = c.strides[c.nd - 1];
-        for (0..batch_size) |bi| {
-            var rem = bi;
-            var c_base: i64 = 0;
-            var d: usize = batch.ndim;
-            while (d > 0) {
-                d -= 1;
-                const dim: usize = @intCast(batch.shape[d]);
-                const coord = rem % dim;
-                rem /= dim;
-                c_base += @as(i64, @intCast(coord)) * batch.c[d];
-            }
-            for (0..m) |r| {
-                for (0..n) |col_i| {
-                    const c_off = c_base + @as(i64, @intCast(r)) * ldc + @as(i64, @intCast(col_i)) * fdc;
-                    op[(bi * m + r) * n + col_i] = cp[@intCast(c_off)];
-                }
-            }
+        var c_sh: [ext.types.MAX_DIMS]i32 = @splat(0);
+        var c_st: [ext.types.MAX_DIMS]i64 = @splat(0);
+        for (0..b_nd) |d| {
+            c_sh[d] = batch.shape[d];
+            c_st[d] = batch.c[d];
         }
+        c_sh[b_nd] = a.row();
+        c_sh[b_nd + 1] = b.col();
+        c_st[b_nd] = c.strides[c.nd - 2];
+        c_st[b_nd + 1] = c.strides[c.nd - 1];
+        const cv = try hostViewWithLayout(c.box, c_sh[0..full_nd], c_st[0..full_nd]);
+        const ov = try HostView.dense(out_box.hostPtrAfterEnsure().?, 8, c_sh[0..full_nd]);
+        try HostView.copy(ov, cv);
     }
 
     for (0..batch_size) |bi| {
-        var rem = bi;
-        var a_off: i64 = 0;
-        var b_off: i64 = 0;
-        var d: usize = batch.ndim;
-        while (d > 0) {
-            d -= 1;
-            const dim: usize = @intCast(batch.shape[d]);
-            const coord = rem % dim;
-            rem /= dim;
-            a_off += @as(i64, @intCast(coord)) * batch.a[d];
-            b_off += @as(i64, @intCast(coord)) * batch.b[d];
-        }
+        const a_mat: [*]const u64 = @ptrCast(@alignCast(av.outerBytes(b_nd, bi)));
+        const b_mat: [*]const u64 = @ptrCast(@alignCast(bv.outerBytes(b_nd, bi)));
         linalg.cblasCgemmRowMajorPtr(
             at.transposed,
             bt.transposed,
@@ -23535,9 +23400,9 @@ fn matmulCpuComplex64(
             n,
             k,
             alpha,
-            ap + @as(usize, @intCast(a_off)),
+            a_mat,
             @intCast(at.ld),
-            bp + @as(usize, @intCast(b_off)),
+            b_mat,
             @intCast(bt.ld),
             if (c_opt != null) beta else 0.0,
             op + bi * m * n,
@@ -24040,26 +23905,34 @@ fn runMatmulHostF64(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) 
     const b_op = prepareF64GemmOperand(b_f64, k_u, n_u, b_b_nd, batch.len) catch |e| return failOpErr("mlx_matmul", e, &.{ a, b });
     defer b_op.release();
 
-    const a_ptr: [*]const f64 = @ptrCast(@alignCast(a_op.box.hostPtrAfterEnsure().?));
-    const b_ptr: [*]const f64 = @ptrCast(@alignCast(b_op.box.hostPtrAfterEnsure().?));
     const a_len = if (a_op.trans) k_u * a_op.ld else m_u * a_op.ld;
     const b_len = if (b_op.trans) n_u * b_op.ld else k_u * b_op.ld;
+    const batch_nd_u = batch.len;
+    const full_nd = batch_nd_u + 2;
+    var a_sh: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var a_st: [ext.types.MAX_DIMS]i64 = @splat(0);
+    var b_sh: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var b_st: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (0..batch_nd_u) |d| {
+        a_sh[d] = batch[d];
+        a_st[d] = a_op.b_strides[d];
+        b_sh[d] = batch[d];
+        b_st[d] = b_op.b_strides[d];
+    }
+    a_sh[batch_nd_u] = a_m;
+    a_sh[batch_nd_u + 1] = a_k;
+    a_st[batch_nd_u] = if (a_op.trans) 1 else @intCast(a_op.ld);
+    a_st[batch_nd_u + 1] = if (a_op.trans) @intCast(a_op.ld) else 1;
+    b_sh[batch_nd_u] = b_k;
+    b_sh[batch_nd_u + 1] = b_n;
+    b_st[batch_nd_u] = if (b_op.trans) 1 else @intCast(b_op.ld);
+    b_st[batch_nd_u + 1] = if (b_op.trans) @intCast(b_op.ld) else 1;
+    const av = hostViewWithLayout(a_op.box, a_sh[0..full_nd], a_st[0..full_nd]) catch |e| return failOpErr("mlx_matmul", e, &.{ a, b });
+    const bv = hostViewWithLayout(b_op.box, b_sh[0..full_nd], b_st[0..full_nd]) catch |e| return failOpErr("mlx_matmul", e, &.{ a, b });
 
     for (0..n_batches) |bi| {
-        var rem = bi;
-        var a_off: i64 = 0;
-        var b_off: i64 = 0;
-        var d = batch.len;
-        while (d > 0) {
-            d -= 1;
-            const dim: usize = @intCast(batch[d]);
-            const coord: i64 = @intCast(rem % dim);
-            rem /= dim;
-            a_off += coord * a_op.b_strides[d];
-            b_off += coord * b_op.b_strides[d];
-        }
-        const a_mat = offsetF64Ptr(a_ptr, a_off);
-        const b_mat = offsetF64Ptr(b_ptr, b_off);
+        const a_mat: [*]const f64 = @ptrCast(@alignCast(av.outerBytes(batch_nd_u, bi)));
+        const b_mat: [*]const f64 = @ptrCast(@alignCast(bv.outerBytes(batch_nd_u, bi)));
         const c_mat = dst + bi * c_mat_elems;
         linalg.cblasGemmRowMajor(
             f64,
@@ -25463,10 +25336,10 @@ fn runConvGeneralHostF64(
         idil_sp[i] = args.idil[i];
     }
 
-    const in_s_n: usize = @intCast(im.strides[0]);
-    const in_s0: usize = @intCast(im.strides[1]);
-    const in_s1: usize = if (spatial >= 2) @intCast(im.strides[2]) else 0;
-    const in_s2: usize = if (spatial >= 3) @intCast(im.strides[3]) else 0;
+    const in_s_n = std.math.cast(usize, im.strides[0]) orelse return failOp("runConvGeneral", "invalid stride", &.{});
+    const in_s0 = std.math.cast(usize, im.strides[1]) orelse return failOp("runConvGeneral", "invalid stride", &.{});
+    const in_s1 = if (spatial >= 2) (std.math.cast(usize, im.strides[2]) orelse return failOp("runConvGeneral", "invalid stride", &.{})) else 0;
+    const in_s2 = if (spatial >= 3) (std.math.cast(usize, im.strides[3]) orelse return failOp("runConvGeneral", "invalid stride", &.{})) else 0;
 
     const o0_u: usize = @intCast(out_sp[0]);
     const o1_u: usize = @intCast(out_sp[1]);
@@ -28233,22 +28106,24 @@ pub fn mlx_random_uniform(
         defer hi_f.release();
         const lo_bc = broadcastLayout(lo_f.layout(), dims.slice());
         const hi_bc = broadcastLayout(hi_f.layout(), dims.slice());
-        const lo_p: [*]const f64 = @ptrCast(@alignCast(lo_f.hostPtrAfterEnsure().?));
-        const hi_p: [*]const f64 = @ptrCast(@alignCast(hi_f.hostPtrAfterEnsure().?));
-        const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+        const lo_view = hostViewWithLayout(lo_f, dims.slice(), lo_bc.stridesSlice()) catch |e| return failOpErr("mlx_random_uniform", e, &.{ low, high, key });
+        const hi_view = hostViewWithLayout(hi_f, dims.slice(), hi_bc.stridesSlice()) catch |e| return failOpErr("mlx_random_uniform", e, &.{ low, high, key });
+        const dst_view = hostViewOf(out) catch |e| return failOpErr("mlx_random_uniform", e, &.{ low, high, key });
 
         // Exact Stock `random.cpp:141-156`: divide u32 by float(UINT32_MAX), min with nextafter(1.0f, 0.0f),
         // cast to float64, then `range * out + lo` in float64.
         const maxval: f32 = @floatFromInt(std.math.maxInt(u32));
         const upper: f32 = @bitCast(@as(u32, 0x3f7fffff));
-        const lo_str = lo_bc.stridesSlice();
-        const hi_str = hi_bc.stridesSlice();
-        for (0..total) |i| {
+        var it_lo = lo_view.iter();
+        var it_hi = hi_view.iter();
+        var i: usize = 0;
+        while (it_lo.next()) |plo| : (i += 1) {
+            const phi = it_hi.next().?;
             const u_f32: f32 = @min(@as(f32, @floatFromInt(bits_u32[i])) / maxval, upper);
             const u_f64: f64 = @floatCast(u_f32);
-            const lo_v = offsetF64Ptr(lo_p, stridedElemOffset(dims.slice(), lo_str, i))[0];
-            const hi_v = offsetF64Ptr(hi_p, stridedElemOffset(dims.slice(), hi_str, i))[0];
-            dst[i] = (hi_v - lo_v) * u_f64 + lo_v;
+            const lo_v = readElemAsF64(plo, .float64);
+            const hi_v = readElemAsF64(phi, .float64);
+            dst_view.set(f64, i, (hi_v - lo_v) * u_f64 + lo_v);
         }
         out_ok = true;
         assignLogicalResult(res, out);
@@ -30025,27 +29900,30 @@ fn runToFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
     const m = ab.meta();
     if (m.flags.contiguous) {
         const res_box = allocGpuDeviceBoxWithLayout(ab.layout(), .uint8, false) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
-        const ds = m.data_size;
-        if (ds > 0) {
-            const dst = res_box.hostPtrAfterEnsure() orelse {
-                res_box.release();
-                return failOp("mlx_to_fp8", "unreadable buffer", &.{a});
-            };
-            for (0..ds) |i| dst[i] = toFp8FromF32Bits(narrowRoundToOddF64(readElemAsF64(ab, @intCast(i))));
+        errdefer res_box.release();
+        if (m.data_size > 0) {
+            const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
+            const dv = hostDataBlockOf(res_box) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
+            var it = sv.iter();
+            var i: usize = 0;
+            while (it.next()) |p| : (i += 1) {
+                dv.set(u8, i, toFp8FromF32Bits(narrowRoundToOddF64(readElemAsF64(p, .float64))));
+            }
         }
         assignLogicalResult(out, res_box);
         return 0;
     }
     const shp = m.shapeSlice();
-    const str = m.stridesSlice();
     const res_box = allocHostBox(shp, .uint8) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
-    const total = m.elemCount();
-    if (total > 0) {
-        const dst = res_box.hostPtrAfterEnsure() orelse {
-            res_box.release();
-            return failOp("mlx_to_fp8", "unreadable buffer", &.{a});
-        };
-        for (0..total) |i| dst[i] = toFp8FromF32Bits(narrowRoundToOddF64(readElemAsF64(ab, stridedElemOffset(shp, str, i))));
+    errdefer res_box.release();
+    if (m.elemCount() > 0) {
+        const sv = hostViewOf(ab) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
+        const dv = hostViewOf(res_box.toLogical()) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
+        var it = sv.iter();
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) {
+            dv.set(u8, i, toFp8FromF32Bits(narrowRoundToOddF64(readElemAsF64(p, .float64))));
+        }
     }
     assignLogicalResult(out, res_box.toLogical());
     return 0;
@@ -30061,21 +29939,26 @@ fn runFromFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
     ab.ensureHostReadable() catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
     if (m.flags.contiguous) {
         const res_box = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
-        const ds = m.data_size;
-        if (ds > 0) {
-            const dst: [*]f64 = @ptrCast(@alignCast(res_box.hostPtrAfterEnsure().?));
-            for (0..ds) |i| dst[i] = fromFp8ToF64(@intFromFloat(readElemAsF64(ab, @intCast(i))));
+        errdefer res_box.release();
+        if (m.data_size > 0) {
+            const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
+            const dv = hostDataBlockOf(res_box) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
+            var it = sv.iter();
+            var i: usize = 0;
+            while (it.next()) |p| : (i += 1) dv.set(f64, i, fromFp8ToF64(p[0]));
         }
         assignLogicalResult(out, res_box);
         return 0;
     }
     const shp = m.shapeSlice();
-    const str = m.stridesSlice();
     const res_box = allocHostF64Box(shp) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
-    const total = m.elemCount();
-    if (total > 0) {
-        const dst: [*]f64 = @ptrCast(@alignCast(res_box.hostPtrAfterEnsure().?));
-        for (0..total) |i| dst[i] = fromFp8ToF64(@intFromFloat(readElemAsF64(ab, stridedElemOffset(shp, str, i))));
+    errdefer res_box.release();
+    if (m.elemCount() > 0) {
+        const sv = hostViewOf(ab) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
+        const dv = hostViewOf(res_box) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
+        var it = sv.iter();
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) dv.set(f64, i, fromFp8ToF64(p[0]));
     }
     assignLogicalResult(out, res_box);
     return 0;

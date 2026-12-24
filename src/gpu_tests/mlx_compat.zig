@@ -13576,108 +13576,108 @@ test "gpu: #1484 hadamard CPU f32 accumulation, put_along empty/i64, f64 CPU ops
 
     // 4. f64 isclose f32-rounded tolerance, erfinv strided & -NaN, empty take_axis float index refusal.
     {
-            const z = m.mlx_array_new_double(0.0);
-            defer _ = m.mlx_array_free(z);
-            const eps10 = m.mlx_array_new_double(1.0000000001e-10);
-            defer _ = m.mlx_array_free(eps10);
-            var ic = m.mlx_array_new();
-            defer _ = m.mlx_array_free(ic);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_isclose(&ic, z, eps10, 0.0, 1e-10, false, cpu_s));
-            try std.testing.expect(m.mlx_array_data_bool(ic).?[0]);
+        const z = m.mlx_array_new_double(0.0);
+        defer _ = m.mlx_array_free(z);
+        const eps10 = m.mlx_array_new_double(1.0000000001e-10);
+        defer _ = m.mlx_array_free(eps10);
+        var ic = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ic);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isclose(&ic, z, eps10, 0.0, 1e-10, false, cpu_s));
+        try std.testing.expect(m.mlx_array_data_bool(ic).?[0]);
 
-            const neg_nan: f64 = @bitCast(@as(u64, 0xfff8000000000000));
-            const nn_scalar = m.mlx_array_new_double(neg_nan);
-            defer _ = m.mlx_array_free(nn_scalar);
-            var nn1_bc = m.mlx_array_new();
-            defer _ = m.mlx_array_free(nn1_bc);
-            var nn1 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(nn1);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&nn1_bc, nn_scalar, &[_]c_int{1}, 1, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&nn1, nn1_bc, cpu_s));
-            var er1 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(er1);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_erfinv(&er1, nn1, cpu_s));
-            try std.testing.expectEqual(@as(u64, 0xfff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er1).?[0])));
+        const neg_nan: f64 = @bitCast(@as(u64, 0xfff8000000000000));
+        const nn_scalar = m.mlx_array_new_double(neg_nan);
+        defer _ = m.mlx_array_free(nn_scalar);
+        var nn1_bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn1_bc);
+        var nn1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&nn1_bc, nn_scalar, &[_]c_int{1}, 1, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&nn1, nn1_bc, cpu_s));
+        var er1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(er1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_erfinv(&er1, nn1, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0xfff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er1).?[0])));
 
-            var nn9_bc = m.mlx_array_new();
-            defer _ = m.mlx_array_free(nn9_bc);
-            var nn9 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(nn9);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&nn9_bc, nn_scalar, &[_]c_int{9}, 1, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&nn9, nn9_bc, false, cpu_s));
-            var er9 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(er9);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_erfinv(&er9, nn9, cpu_s));
-            try std.testing.expectEqual(@as(u64, 0x7ff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er9).?[0])));
-            try std.testing.expectEqual(@as(u64, 0xfff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er9).?[8])));
+        var nn9_bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn9_bc);
+        var nn9 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn9);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&nn9_bc, nn_scalar, &[_]c_int{9}, 1, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&nn9, nn9_bc, false, cpu_s));
+        var er9 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(er9);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_erfinv(&er9, nn9, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0x7ff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er9).?[0])));
+        try std.testing.expectEqual(@as(u64, 0xfff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er9).?[8])));
 
-            // Empty f64 take_axis with float index must still refuse.
-            var emp_tbl = m.mlx_array_new();
-            defer _ = m.mlx_array_free(emp_tbl);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&emp_tbl, &[_]c_int{ 2, 3 }, 2, .float64, cpu_s));
-            var fidx = m.mlx_array_new();
-            defer _ = m.mlx_array_free(fidx);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&fidx, &[_]c_int{0}, 1, .float32, s));
-            var take_out = m.mlx_array_new();
-            defer _ = m.mlx_array_free(take_out);
-            try std.testing.expect(m.mlx_take_axis(&take_out, emp_tbl, fidx, 0, cpu_s) != 0);
+        // Empty f64 take_axis with float index must still refuse.
+        var emp_tbl = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp_tbl);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&emp_tbl, &[_]c_int{ 2, 3 }, 2, .float64, cpu_s));
+        var fidx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fidx);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&fidx, &[_]c_int{0}, 1, .float32, s));
+        var take_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(take_out);
+        try std.testing.expect(m.mlx_take_axis(&take_out, emp_tbl, fidx, 0, cpu_s) != 0);
 
-            // slow_conv_1D/2D/3D FMA discriminator: (-1)*1 + (1+2^-27)*(1+2^-27) == 2^-26 + 2^-54 (0x3e50000010000000),
-            // whereas unfused mul+add gives 2^-26 (0x3e50000000000000).
-            const fma_a: f64 = 1.0 + 0x1p-27;
-            const want_fma_bits: u64 = @bitCast(@mulAdd(f64, fma_a, fma_a, -1.0));
-            const s_m1 = m.mlx_array_new_double(-1.0);
-            defer _ = m.mlx_array_free(s_m1);
-            const s_0 = m.mlx_array_new_double(0.0);
-            defer _ = m.mlx_array_free(s_0);
-            const s_1 = m.mlx_array_new_double(1.0);
-            defer _ = m.mlx_array_free(s_1);
-            const s_fa = m.mlx_array_new_double(fma_a);
-            defer _ = m.mlx_array_free(s_fa);
-            const x_vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ s_m1, s_0, s_fa }, 3);
-            defer _ = m.mlx_vector_array_free(x_vec);
-            const w_vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ s_1, s_fa }, 2);
-            defer _ = m.mlx_vector_array_free(w_vec);
-            var x_1d_raw = m.mlx_array_new();
-            defer _ = m.mlx_array_free(x_1d_raw);
-            var w_1d_raw = m.mlx_array_new();
-            defer _ = m.mlx_array_free(w_1d_raw);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&x_1d_raw, x_vec, 0, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&w_1d_raw, w_vec, 0, cpu_s));
+        // slow_conv_1D/2D/3D FMA discriminator: (-1)*1 + (1+2^-27)*(1+2^-27) == 2^-26 + 2^-54 (0x3e50000010000000),
+        // whereas unfused mul+add gives 2^-26 (0x3e50000000000000).
+        const fma_a: f64 = 1.0 + 0x1p-27;
+        const want_fma_bits: u64 = @bitCast(@mulAdd(f64, fma_a, fma_a, -1.0));
+        const s_m1 = m.mlx_array_new_double(-1.0);
+        defer _ = m.mlx_array_free(s_m1);
+        const s_0 = m.mlx_array_new_double(0.0);
+        defer _ = m.mlx_array_free(s_0);
+        const s_1 = m.mlx_array_new_double(1.0);
+        defer _ = m.mlx_array_free(s_1);
+        const s_fa = m.mlx_array_new_double(fma_a);
+        defer _ = m.mlx_array_free(s_fa);
+        const x_vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ s_m1, s_0, s_fa }, 3);
+        defer _ = m.mlx_vector_array_free(x_vec);
+        const w_vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ s_1, s_fa }, 2);
+        defer _ = m.mlx_vector_array_free(w_vec);
+        var x_1d_raw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_1d_raw);
+        var w_1d_raw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w_1d_raw);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&x_1d_raw, x_vec, 0, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&w_1d_raw, w_vec, 0, cpu_s));
 
-            var x1 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(x1);
-            var w1 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(w1);
-            var y1 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(y1);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x1, x_1d_raw, &[_]c_int{ 1, 3, 1 }, 3, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w1, w_1d_raw, &[_]c_int{ 1, 2, 1 }, 3, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y1, x1, w1, &[_]c_int{1}, 1, &[_]c_int{0}, 1, &[_]c_int{0}, 1, &[_]c_int{2}, 1, &[_]c_int{1}, 1, 1, false, cpu_s));
-            try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y1).?[0])));
+        var x1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x1);
+        var w1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w1);
+        var y1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x1, x_1d_raw, &[_]c_int{ 1, 3, 1 }, 3, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w1, w_1d_raw, &[_]c_int{ 1, 2, 1 }, 3, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y1, x1, w1, &[_]c_int{1}, 1, &[_]c_int{0}, 1, &[_]c_int{0}, 1, &[_]c_int{2}, 1, &[_]c_int{1}, 1, 1, false, cpu_s));
+        try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y1).?[0])));
 
-            var x2 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(x2);
-            var w2 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(w2);
-            var y2 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(y2);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x2, x_1d_raw, &[_]c_int{ 1, 3, 1, 1 }, 4, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w2, w_1d_raw, &[_]c_int{ 1, 2, 1, 1 }, 4, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y2, x2, w2, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 1 }, 2, &[_]c_int{ 1, 1 }, 2, 1, false, cpu_s));
-            try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y2).?[0])));
+        var x2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x2);
+        var w2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w2);
+        var y2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x2, x_1d_raw, &[_]c_int{ 1, 3, 1, 1 }, 4, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w2, w_1d_raw, &[_]c_int{ 1, 2, 1, 1 }, 4, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y2, x2, w2, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 1 }, 2, &[_]c_int{ 1, 1 }, 2, 1, false, cpu_s));
+        try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y2).?[0])));
 
-            var x3 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(x3);
-            var w3 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(w3);
-            var y3 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(y3);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x3, x_1d_raw, &[_]c_int{ 1, 3, 1, 1, 1 }, 5, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w3, w_1d_raw, &[_]c_int{ 1, 2, 1, 1, 1 }, 5, cpu_s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y3, x3, w3, &[_]c_int{ 1, 1, 1 }, 3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 2, 1, 1 }, 3, &[_]c_int{ 1, 1, 1 }, 3, 1, false, cpu_s));
-            try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y3).?[0])));
-        }
+        var x3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x3);
+        var w3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w3);
+        var y3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y3);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x3, x_1d_raw, &[_]c_int{ 1, 3, 1, 1, 1 }, 5, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w3, w_1d_raw, &[_]c_int{ 1, 2, 1, 1, 1 }, 5, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y3, x3, w3, &[_]c_int{ 1, 1, 1 }, 3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 2, 1, 1 }, 3, &[_]c_int{ 1, 1, 1 }, 3, 1, false, cpu_s));
+        try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y3).?[0])));
+    }
 
     try case.finish();
 }
@@ -14155,7 +14155,7 @@ test "gpu: #1457 MLX port follow-ups (copy isolation, unary bool/int, slice, sli
 // dim, and a reversed view of a reversed view) and on a contiguous array holding the same values in
 // the same order, and requires bit-identical results.
 
-const HvDt = enum { f32, f64, c64 };
+const HvDt = enum { f32, f64, c64, bool_, uint8, int32, int64 };
 const HvRev = enum { dim0, last, rev_of_rev };
 const HvOp = enum {
     pad_constant,
@@ -14165,6 +14165,11 @@ const HvOp = enum {
     copy,
     contiguous,
     negative,
+    exp,
+    greater,
+    where_val,
+    where_cond_c64,
+    where_cond_f64,
     add,
     subtract,
     add_gpu,
@@ -14175,6 +14180,28 @@ const HvOp = enum {
     astype_f64,
     astype_c64,
     sum_axis0,
+    cumsum_axis0,
+    cumsum_axis1_rev_excl,
+    sort_axis1,
+    argsort_axis1,
+    take_axis1,
+    take_axis1_f64_idx,
+    gather_f64,
+    gather_f64_idx,
+    gather_c64,
+    gather_c64_s1,
+    gather_c64_idx,
+    take_along_axis1,
+    take_along_axis1_c64_idx,
+    put_along_axis1,
+    put_along_axis1_c64_idx,
+    put_along_axis1_i64_idx,
+    scatter_c64,
+    scatter_c64_idx,
+    matmul,
+    random_uniform,
+    to_fp8,
+    from_fp8,
     fftn,
     fftn_pad,
     rfftn,
@@ -14193,8 +14220,20 @@ const hv_cases = [_]HvCase{
     .{ .op = .copy, .dt = .f64, .site = "mlx.zig copyHostF64PreserveLayout -> copyHostF64Contiguous" },
     .{ .op = .contiguous, .dt = .f64, .site = "mlx.zig mlx_contiguous f64" },
     .{ .op = .negative, .dt = .f64, .site = "mlx.zig mlx_negative f64" },
+    .{ .op = .exp, .dt = .f64, .site = "mlx.zig runHostF64Unary" },
+    .{ .op = .greater, .dt = .f64, .site = "mlx.zig runCompareOpHostF64" },
+    .{ .op = .where_val, .dt = .f64, .site = "mlx.zig mlx_where f64 (reversed data)" },
+    .{ .op = .where_cond_f64, .dt = .bool_, .site = "mlx.zig mlx_where f64 (reversed cond)" },
     .{ .op = .add, .dt = .f64, .site = "mlx.zig runBinaryOpHostF64 general" },
     .{ .op = .astype_f32, .dt = .f64, .site = "mlx.zig mlx_astype f64 -> f32" },
+    .{ .op = .take_axis1, .dt = .f64, .site = "mlx.zig runHostF64TakeAxis (reversed table)" },
+    .{ .op = .take_axis1_f64_idx, .dt = .int32, .site = "mlx.zig runHostF64TakeAxis (reversed indices)" },
+    .{ .op = .gather_f64, .dt = .f64, .site = "mlx.zig runGatherHostF64 (reversed src)" },
+    .{ .op = .gather_f64_idx, .dt = .int32, .site = "mlx.zig runGatherHostF64 (reversed indices)" },
+    .{ .op = .matmul, .dt = .f64, .site = "mlx.zig runMatmulHostF64" },
+    .{ .op = .random_uniform, .dt = .f64, .site = "mlx.zig mlx_random_uniform f64" },
+    .{ .op = .to_fp8, .dt = .f64, .site = "mlx.zig runToFp8HostF64" },
+    .{ .op = .from_fp8, .dt = .uint8, .site = "mlx.zig runFromFp8HostF64" },
     .{ .op = .tostring, .dt = .f64, .site = "mlx.zig mlx_array_tostring / array_format.zig" },
     .{ .op = .add_f64_scalar, .dt = .f32, .site = "mlx.zig ensureHostF64Box strided" },
     .{ .op = .astype_f64, .dt = .f32, .site = "mlx.zig mlx_astype -> f64 (ensureHostF64Box)" },
@@ -14211,9 +14250,27 @@ const hv_cases = [_]HvCase{
     .{ .op = .add_gpu, .dt = .c64, .site = "mlx.zig ensureGpuComplex64Box" },
     .{ .op = .real, .dt = .c64, .site = "stock_fft.zig unaryComplex64 CPU (real)" },
     .{ .op = .conjugate, .dt = .c64, .site = "stock_fft.zig unaryComplex64 CPU (conjugate)" },
+    .{ .op = .where_val, .dt = .c64, .site = "mlx.zig runWhereComplex64 CPU (reversed data)" },
+    .{ .op = .where_cond_c64, .dt = .bool_, .site = "mlx.zig runWhereComplex64 CPU (reversed cond)" },
     .{ .op = .astype_f32, .dt = .c64, .site = "stock_fft.zig astypeComplex64Cpu c64 -> f32" },
     .{ .op = .astype_f64, .dt = .c64, .site = "stock_fft.zig astypeComplex64Cpu c64 -> f64" },
-    .{ .op = .sum_axis0, .dt = .c64, .site = "mlx.zig runStockReduceComplex64SumAxes CPU" },
+    .{ .op = .sum_axis0, .dt = .c64, .site = "mlx.zig runStockReduceComplex64Axes CPU" },
+    .{ .op = .cumsum_axis0, .dt = .c64, .site = "mlx.zig runScanComplex64 CPU (axis 0)" },
+    .{ .op = .cumsum_axis1_rev_excl, .dt = .c64, .site = "mlx.zig runScanComplex64 CPU (axis 1 rev excl)" },
+    .{ .op = .sort_axis1, .dt = .c64, .site = "mlx.zig runStockSortAxisComplex64 CPU (sort)" },
+    .{ .op = .argsort_axis1, .dt = .c64, .site = "mlx.zig runStockSortAxisComplex64 CPU (argsort)" },
+    .{ .op = .gather_c64, .dt = .c64, .site = "linalg.zig evalGatherComplex64Cpu (reversed src, slice>1)" },
+    .{ .op = .gather_c64_s1, .dt = .c64, .site = "linalg.zig evalGatherComplex64Cpu (reversed src, slice=1)" },
+    .{ .op = .gather_c64_idx, .dt = .int32, .site = "linalg.zig evalGatherComplex64Cpu (reversed indices)" },
+    .{ .op = .take_along_axis1, .dt = .c64, .site = "linalg.zig evalGatherAxisComplex64Cpu (reversed src)" },
+    .{ .op = .take_along_axis1_c64_idx, .dt = .int32, .site = "linalg.zig evalGatherAxisComplex64Cpu (reversed indices)" },
+    .{ .op = .put_along_axis1, .dt = .c64, .site = "linalg.zig evalScatterAxisComplex64Cpu (reversed upd)" },
+    .{ .op = .put_along_axis1_c64_idx, .dt = .int32, .site = "linalg.zig evalScatterAxisComplex64Cpu (reversed indices)" },
+    .{ .op = .scatter_c64, .dt = .c64, .site = "linalg.zig evalScatterComplex64Cpu (reversed upd)" },
+    .{ .op = .scatter_c64_idx, .dt = .int32, .site = "linalg.zig evalScatterComplex64Cpu (reversed indices)" },
+    .{ .op = .put_along_axis1, .dt = .int64, .site = "mlx.zig scatterAxisCpu64 (reversed upd)" },
+    .{ .op = .put_along_axis1_i64_idx, .dt = .int32, .site = "mlx.zig scatterAxisCpu64 (reversed indices)" },
+    .{ .op = .matmul, .dt = .c64, .site = "mlx.zig matmulCpuComplex64" },
     .{ .op = .fftn, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2C" },
     .{ .op = .fftn_pad, .dt = .c64, .site = "stock_fft.zig fftImpl CPU zero-pad" },
     .{ .op = .irfftn, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2R1D" },
@@ -14230,14 +14287,23 @@ fn hvOk(rc: c_int) !void {
 /// A [3, 4] array of `dt` holding `vals` (two floats per complex64 element).
 fn hvArray(dt: HvDt, vals: []const f32) !qs.mlx.mlx_array {
     const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
     return switch (dt) {
         .f32 => test_operands.mlxValues(vals, &hv_shape, .float32),
         .c64 => test_operands.mlxValues(vals, &hv_shape, .complex64),
-        .f64 => blk: {
+        .f64, .bool_, .uint8, .int32, .int64 => blk: {
+            const target: m.mlx_dtype = switch (dt) {
+                .f64 => .float64,
+                .bool_ => .bool_,
+                .uint8 => .uint8,
+                .int32 => .int32,
+                .int64 => .int64,
+                else => unreachable,
+            };
             const f = test_operands.mlxValues(vals, &hv_shape, .float32);
             defer _ = m.mlx_array_free(f);
             var o = m.mlx_array_new();
-            try hvOk(m.mlx_astype(&o, f, .float64, m.mlx_default_cpu_stream_new()));
+            try hvOk(m.mlx_astype(&o, f, target, cpu));
             break :blk o;
         },
     };
@@ -14281,6 +14347,40 @@ fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: qs.mlx.mlx_array, out: *qs.mlx
         .copy => try hvOk(m.mlx_copy(out, x, cpu)),
         .contiguous => try hvOk(m.mlx_contiguous(out, x, false, cpu)),
         .negative => try hvOk(m.mlx_negative(out, x, cpu)),
+        .exp => try hvOk(m.mlx_exp(out, x, cpu)),
+        .greater => {
+            const rhs_vals = [_]f32{ -3.0, -1.0, 0.5, 2.0, -2.5, 0.0, 1.5, 3.0, -0.5, 1.0, 2.5, 4.0 };
+            const rhs = try hvArray(.f64, &rhs_vals);
+            defer _ = m.mlx_array_free(rhs);
+            try hvOk(m.mlx_greater(out, x, rhs, cpu));
+        },
+        .where_val => {
+            const mask_vals = [_]f32{ 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0 };
+            const cond = try hvArray(.bool_, &mask_vals);
+            defer _ = m.mlx_array_free(cond);
+            const alt_raw = [_]f32{
+                9, -1, 8, -2, 7, -3, 6, -4, 5,  -5, 4,  -6,
+                3, -7, 2, -8, 1, -9, 0, 10, -1, 11, -2, 12,
+            };
+            const alt = try hvArray(dt, alt_raw[0..if (dt == .c64) 24 else 12]);
+            defer _ = m.mlx_array_free(alt);
+            try hvOk(m.mlx_where(out, cond, x, alt, cpu));
+        },
+        .where_cond_c64, .where_cond_f64 => {
+            const val_dt: HvDt = if (op == .where_cond_c64) .c64 else .f64;
+            const per: usize = if (val_dt == .c64) 2 else 1;
+            var a_raw: [24]f32 = undefined;
+            var b_raw: [24]f32 = undefined;
+            for (0..24) |i| {
+                a_raw[i] = @as(f32, @floatFromInt(i)) + 1.0;
+                b_raw[i] = -@as(f32, @floatFromInt(i)) - 10.0;
+            }
+            const a_arr = try hvArray(val_dt, a_raw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(a_arr);
+            const b_arr = try hvArray(val_dt, b_raw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(b_arr);
+            try hvOk(m.mlx_where(out, x, a_arr, b_arr, cpu));
+        },
         .add => try hvOk(m.mlx_add(out, x, x, cpu)),
         .subtract => {
             const quarter: [24]f32 = @splat(0.25);
@@ -14303,6 +14403,137 @@ fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: qs.mlx.mlx_array, out: *qs.mlx
         .astype_f64 => try hvOk(m.mlx_astype(out, x, .float64, cpu)),
         .astype_c64 => try hvOk(m.mlx_astype(out, x, .complex64, cpu)),
         .sum_axis0 => try hvOk(m.mlx_sum_axes(out, x, &[_]c_int{0}, 1, false, cpu)),
+        .cumsum_axis0 => try hvOk(m.mlx_cumsum_axis(out, x, 0, false, true, m.mlx_optional_dtype.none(), cpu)),
+        .cumsum_axis1_rev_excl => try hvOk(m.mlx_cumsum_axis(out, x, 1, true, false, m.mlx_optional_dtype.none(), cpu)),
+        .sort_axis1 => try hvOk(m.mlx_sort_axis(out, x, 1, cpu)),
+        .argsort_axis1 => try hvOk(m.mlx_argsort_axis(out, x, 1, cpu)),
+        .take_axis1 => {
+            const idx_f = test_operands.mlxValues(&[_]f32{ 3, 0, 2, -1 }, &[_]c_int{ 2, 2 }, .float32);
+            defer _ = m.mlx_array_free(idx_f);
+            var idx_i = m.mlx_array_new();
+            defer _ = m.mlx_array_free(idx_i);
+            try hvOk(m.mlx_astype(&idx_i, idx_f, .int32, cpu));
+            try hvOk(m.mlx_take_axis(out, x, idx_i, 1, cpu));
+        },
+        .take_axis1_f64_idx => {
+            var tbl_raw: [12]f32 = undefined;
+            for (&tbl_raw, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 1.25 - 3.0;
+            const tbl = try hvArray(.f64, &tbl_raw);
+            defer _ = m.mlx_array_free(tbl);
+            try hvOk(m.mlx_take_axis(out, tbl, x, 1, cpu));
+        },
+        .gather_f64, .gather_c64, .gather_c64_s1 => {
+            const idx_f = test_operands.mlxValues(&[_]f32{ 2, 0, -1 }, &[_]c_int{3}, .float32);
+            defer _ = m.mlx_array_free(idx_f);
+            var idx_i = m.mlx_array_new();
+            defer _ = m.mlx_array_free(idx_i);
+            try hvOk(m.mlx_astype(&idx_i, idx_f, .int32, cpu));
+            const ivec = m.mlx_vector_array_new_value(idx_i);
+            defer _ = m.mlx_vector_array_free(ivec);
+            const slice_sz = if (op == .gather_c64_s1) [_]c_int{ 1, 1 } else [_]c_int{ 1, 2 };
+            try hvOk(m.mlx_gather(out, x, ivec, &[_]c_int{0}, 1, &slice_sz, 2, cpu));
+        },
+        .gather_f64_idx, .gather_c64_idx => {
+            const src_dt: HvDt = if (op == .gather_f64_idx) .f64 else .c64;
+            const per: usize = if (src_dt == .c64) 2 else 1;
+            var sraw: [24]f32 = undefined;
+            for (0..24) |i| sraw[i] = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+            const src_arr = try hvArray(src_dt, sraw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(src_arr);
+            const ivec = m.mlx_vector_array_new_value(x);
+            defer _ = m.mlx_vector_array_free(ivec);
+            try hvOk(m.mlx_gather(out, src_arr, ivec, &[_]c_int{0}, 1, &[_]c_int{ 1, 2 }, 2, cpu));
+        },
+        .take_along_axis1 => {
+            const idx_vals = [_]f32{ 3, 1, 0, 2, 2, 0, 3, 1, 1, 3, 2, 0 };
+            const idx = try hvArray(.int32, &idx_vals);
+            defer _ = m.mlx_array_free(idx);
+            try hvOk(m.mlx_take_along_axis(out, x, idx, 1, cpu));
+        },
+        .take_along_axis1_c64_idx => {
+            var sraw: [24]f32 = undefined;
+            for (0..24) |i| sraw[i] = @as(f32, @floatFromInt(i)) * 0.5 - 2.0;
+            const src_arr = try hvArray(.c64, &sraw);
+            defer _ = m.mlx_array_free(src_arr);
+            try hvOk(m.mlx_take_along_axis(out, src_arr, x, 1, cpu));
+        },
+        .put_along_axis1 => {
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            const target_dt: m.mlx_dtype = if (dt == .c64) .complex64 else .int64;
+            try hvOk(m.mlx_zeros(&base_arr, &hv_shape, 2, target_dt, cpu));
+            const idx_vals = [_]f32{ 3, 1, 0, 2, 2, 0, 3, 1, 1, 3, 2, 0 };
+            const idx = try hvArray(.int32, &idx_vals);
+            defer _ = m.mlx_array_free(idx);
+            try hvOk(m.mlx_put_along_axis(out, base_arr, idx, x, 1, cpu));
+        },
+        .put_along_axis1_c64_idx, .put_along_axis1_i64_idx => {
+            const val_dt: HvDt = if (op == .put_along_axis1_c64_idx) .c64 else .int64;
+            const target_dt: m.mlx_dtype = if (val_dt == .c64) .complex64 else .int64;
+            const per: usize = if (val_dt == .c64) 2 else 1;
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            try hvOk(m.mlx_zeros(&base_arr, &hv_shape, 2, target_dt, cpu));
+            var uraw: [24]f32 = undefined;
+            for (0..24) |i| uraw[i] = @as(f32, @floatFromInt(i)) + 2.0;
+            const upd = try hvArray(val_dt, uraw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(upd);
+            try hvOk(m.mlx_put_along_axis(out, base_arr, x, upd, 1, cpu));
+        },
+        .scatter_c64 => {
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            try hvOk(m.mlx_zeros(&base_arr, &[_]c_int{ 4, 4 }, 2, .complex64, cpu));
+            const idx_f = test_operands.mlxValues(&[_]f32{ 3, 0, 2 }, &[_]c_int{3}, .float32);
+            defer _ = m.mlx_array_free(idx_f);
+            var idx_i = m.mlx_array_new();
+            defer _ = m.mlx_array_free(idx_i);
+            try hvOk(m.mlx_astype(&idx_i, idx_f, .int32, cpu));
+            // Reshape reversed [3, 4] view to [3, 1, 4] update slices (preserves negative strides via expand_dims).
+            var upd = m.mlx_array_new();
+            defer _ = m.mlx_array_free(upd);
+            try hvOk(m.mlx_expand_dims(&upd, x, 1, cpu));
+            const ivec = m.mlx_vector_array_new_value(idx_i);
+            defer _ = m.mlx_vector_array_free(ivec);
+            try hvOk(m.mlx_scatter_add(out, base_arr, ivec, upd, &[_]c_int{0}, 1, cpu));
+        },
+        .scatter_c64_idx => {
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            try hvOk(m.mlx_zeros(&base_arr, &[_]c_int{ 3, 4 }, 2, .complex64, cpu));
+            var uraw: [24]f32 = undefined;
+            for (0..24) |i| uraw[i] = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+            const upd2 = try hvArray(.c64, &uraw);
+            defer _ = m.mlx_array_free(upd2);
+            var upd4 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(upd4);
+            try hvOk(m.mlx_reshape(&upd4, upd2, &[_]c_int{ 3, 4, 1, 1 }, 4, cpu));
+            const ivec = m.mlx_vector_array_new_value(x);
+            defer _ = m.mlx_vector_array_free(ivec);
+            try hvOk(m.mlx_scatter_add(out, base_arr, ivec, upd4, &[_]c_int{0}, 1, cpu));
+        },
+        .matmul => {
+            var xt = m.mlx_array_new();
+            defer _ = m.mlx_array_free(xt);
+            try hvOk(m.mlx_transpose(&xt, x, cpu));
+            try hvOk(m.mlx_matmul(out, x, xt, cpu));
+        },
+        .random_uniform => {
+            var key = m.mlx_array_new();
+            defer _ = m.mlx_array_free(key);
+            try hvOk(m.mlx_random_key(&key, 7));
+            var hi_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(hi_arr);
+            const ten_f = test_operands.mlxValues(&[_]f32{10.0}, &.{}, .float32);
+            defer _ = m.mlx_array_free(ten_f);
+            var ten64 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ten64);
+            try hvOk(m.mlx_astype(&ten64, ten_f, .float64, cpu));
+            try hvOk(m.mlx_add(&hi_arr, x, ten64, cpu));
+            try hvOk(m.mlx_random_uniform(out, x, hi_arr, &hv_shape, 2, .float64, key, cpu));
+        },
+        .to_fp8 => try hvOk(m.mlx_to_fp8(out, x, cpu)),
+        .from_fp8 => try hvOk(m.mlx_from_fp8(out, x, .float64, cpu)),
         .fftn => try hvOk(m.mlx_fft_fftn(out, x, &hv_shape, 2, &both, 2, .backward, cpu)),
         .fftn_pad => try hvOk(m.mlx_fft_fftn(out, x, &[_]c_int{7}, 1, &last, 1, .backward, cpu)),
         .rfftn => try hvOk(m.mlx_fft_rfftn(out, x, &[_]c_int{4}, 1, &last, 1, .backward, cpu)),
@@ -14341,8 +14572,27 @@ fn hvExpectSame(a: qs.mlx.mlx_array, b: qs.mlx.mlx_array) !void {
 fn hvCheck(comptime c: HvCase, comptime rev: HvRev) !void {
     const m = qs.mlx;
     const per: usize = if (c.dt == .c64) 2 else 1;
-    var vals: [24]f32 = undefined;
-    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.75 - 4.0;
+    var vals: [24]f32 = @splat(0);
+    switch (c.dt) {
+        .bool_ => {
+            const b = [_]f32{ 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1 };
+            @memcpy(vals[0..12], &b);
+        },
+        .int32 => {
+            // Valid indices for axis len 3 or 4, including negative wrap-around, non-symmetric.
+            const idx = [_]f32{ 0, 1, 2, -1, 2, -1, 0, 1, 1, 2, -1, 0 };
+            @memcpy(vals[0..12], &idx);
+        },
+        .uint8 => {
+            for (0..12) |i| vals[i] = @floatFromInt(16 + i * 8);
+        },
+        .int64 => {
+            for (0..12) |i| vals[i] = @as(f32, @floatFromInt(i)) - 5.0;
+        },
+        .f32, .f64, .c64 => {
+            for (0..12 * per) |i| vals[i] = @as(f32, @floatFromInt(i)) * 0.75 - 4.0;
+        },
+    }
     // The values in the reversed view's row-major order.
     var rvals: [24]f32 = undefined;
     for (0..3) |r| {
@@ -14399,6 +14649,81 @@ fn hvCheck(comptime c: HvCase, comptime rev: HvRev) !void {
 test "gpu: #1457 HostView reversed-view matrix: every migrated host path matches a contiguous copy" {
     inline for (hv_cases) |c| {
         inline for (.{ HvRev.dim0, HvRev.last, HvRev.rev_of_rev }) |rev| try hvCheck(c, rev);
+    }
+
+    // 3-D batched matmul & addmm with reversed batch dim 0 (and rev-of-rev along dims 0 & 2)
+    // for both float64 (`runMatmulHostF64`) and complex64 (`matmulCpuComplex64` incl. `c_opt`).
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    const sh3 = [_]c_int{ 3, 2, 2 };
+    inline for (.{ HvDt.f64, HvDt.c64 }) |dt| {
+        const per: usize = if (dt == .c64) 2 else 1;
+        var a_vals: [24]f32 = undefined;
+        var b_vals: [24]f32 = undefined;
+        var c_vals: [24]f32 = undefined;
+        for (0..12 * per) |i| {
+            a_vals[i] = @as(f32, @floatFromInt(i)) * 0.5 - 2.0;
+            b_vals[i] = @as(f32, @floatFromInt(i)) * 0.25 + 0.5;
+            c_vals[i] = @as(f32, @floatFromInt(i)) * 0.125 - 1.0;
+        }
+        const make3 = struct {
+            fn f(d: HvDt, raw: []const f32, s: m.mlx_stream) !m.mlx_array {
+                if (d == .c64) return test_operands.mlxValues(raw, &sh3, .complex64);
+                const tmp = test_operands.mlxValues(raw, &sh3, .float32);
+                defer _ = m.mlx_array_free(tmp);
+                var o = m.mlx_array_new();
+                try hvOk(m.mlx_astype(&o, tmp, .float64, s));
+                return o;
+            }
+        }.f;
+        const a3 = try make3(dt, a_vals[0 .. 12 * per], cpu);
+        defer _ = m.mlx_array_free(a3);
+        const b3 = try make3(dt, b_vals[0 .. 12 * per], cpu);
+        defer _ = m.mlx_array_free(b3);
+        const c3 = try make3(dt, c_vals[0 .. 12 * per], cpu);
+        defer _ = m.mlx_array_free(c3);
+
+        // Reverse batch axis 0 via step -1 slice; confirm negative batch stride is preserved.
+        var a_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_rev);
+        var b_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_rev);
+        var c_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c_rev);
+        try hvOk(m.mlx_slice(&a_rev, a3, &[_]c_int{ 2, 0, 0 }, 3, &[_]c_int{ -4, 2, 2 }, 3, &[_]c_int{ -1, 1, 1 }, 3, cpu));
+        try hvOk(m.mlx_slice(&b_rev, b3, &[_]c_int{ 2, 0, 0 }, 3, &[_]c_int{ -4, 2, 2 }, 3, &[_]c_int{ -1, 1, 1 }, 3, cpu));
+        try hvOk(m.mlx_slice(&c_rev, c3, &[_]c_int{ 2, 0, 0 }, 3, &[_]c_int{ -4, 2, 2 }, 3, &[_]c_int{ -1, 1, 1 }, 3, cpu));
+        var st: [8]i64 = undefined;
+        try std.testing.expectEqual(@as(usize, 3), m.arrayLogicalStridesForTest(a_rev, &st));
+        try std.testing.expect(st[0] < 0);
+
+        var a_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_ref);
+        var b_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_ref);
+        var c_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c_ref);
+        try hvOk(m.mlx_contiguous(&a_ref, a_rev, false, cpu));
+        try hvOk(m.mlx_contiguous(&b_ref, b_rev, false, cpu));
+        try hvOk(m.mlx_contiguous(&c_ref, c_rev, false, cpu));
+
+        var got_mm = m.mlx_array_new();
+        defer _ = m.mlx_array_free(got_mm);
+        var want_mm = m.mlx_array_new();
+        defer _ = m.mlx_array_free(want_mm);
+        try hvOk(m.mlx_matmul(&got_mm, a_rev, b_rev, cpu));
+        try hvOk(m.mlx_matmul(&want_mm, a_ref, b_ref, cpu));
+        try hvExpectSame(got_mm, want_mm);
+
+        if (dt == .c64) {
+            var got_am = m.mlx_array_new();
+            defer _ = m.mlx_array_free(got_am);
+            var want_am = m.mlx_array_new();
+            defer _ = m.mlx_array_free(want_am);
+            try hvOk(m.mlx_addmm(&got_am, c_rev, a_rev, b_rev, 1.5, 0.5, cpu));
+            try hvOk(m.mlx_addmm(&want_am, c_ref, a_ref, b_ref, 1.5, 0.5, cpu));
+            try hvExpectSame(got_am, want_am);
+        }
     }
 }
 
