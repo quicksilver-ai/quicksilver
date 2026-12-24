@@ -1535,9 +1535,9 @@ fn runProbeMode(
 
     if (!r_fmetal.accepted) {
         const m32_fmath: []const []const u8 = if (metal32_needs_min_os)
-            &.{ m32_std, m32_min_os, "-O2", "-fmath-mode=safe" }
+            &.{ m32_std, m32_min_os, "-O2", prec_opts.legacy_math_mode_flag }
         else
-            &.{ m32_std, "-O2", "-fmath-mode=safe" };
+            &.{ m32_std, "-O2", prec_opts.legacy_math_mode_flag };
         const r_fmath = try runClassifiedProbe(
             gpa,
             io,
@@ -1557,9 +1557,9 @@ fn runProbeMode(
             math_flag_kind = .fmath_mode;
         } else {
             const m32_legacy: []const []const u8 = if (metal32_needs_min_os)
-                &.{ m32_std, m32_min_os, "-O2", "-fno-fast-math" }
+                &.{ m32_std, m32_min_os, "-O2", prec_opts.fallback_fast_math_flag }
             else
-                &.{ m32_std, "-O2", "-fno-fast-math" };
+                &.{ m32_std, "-O2", prec_opts.fallback_fast_math_flag };
             const r_legacy = try runClassifiedProbe(
                 gpa,
                 io,

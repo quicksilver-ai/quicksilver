@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
+const mm_args = @import("math_mode_args.zig");
 
 /// Build options locating the single-owner Metal toolchain verifier (`scripts/ci/fetch-pinned.sh`).
 /// Must be an absolute path; empty or relative values fail closed at runtime before any spawn.
@@ -20,6 +21,11 @@ fn addValidateCli(
     metal_verify_mod: *std.Build.Module,
     val_opts: *std.Build.Step.Options,
 ) *std.Build.Step.Compile {
+    const math_mode_args_host_mod = b.createModule(.{
+        .root_source_file = b.path("math_mode_args.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
     const cli_mod = b.createModule(.{
         .root_source_file = root_source,
         .target = b.graph.host,
@@ -27,6 +33,7 @@ fn addValidateCli(
         .imports = &.{
             .{ .name = "quickgroup_common_smoke_msl", .module = cli_smoke_msl_mod },
             .{ .name = "metal_verify_record", .module = metal_verify_mod },
+            .{ .name = "math_mode_args", .module = math_mode_args_host_mod },
         },
     });
     cli_mod.addOptions("kg_val_opts", val_opts);
@@ -52,13 +59,20 @@ pub fn build(b: *std.Build) void {
 
     const ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     ptx_cmd.setName("quickgroup-common-smoke-ptx");
-    ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2", "-fno-fast-math", "-ffp-contract=off", "-fdenormal-fp-math=ieee", "-DQS_REQUIRE_PRECISE=1", "-Wno-unused-command-line-argument", "-S", "-I" });
+    ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2" });
+    ptx_cmd.addArgs(mm_args.cliFlags("zig_nvptx", "precise"));
+    ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
     ptx_cmd.addDirectoryArg(b.path("include"));
     ptx_cmd.addFileArg(b.path("include/qs_smoke_kernel.qk.hpp"));
     ptx_cmd.addArg("-o");
     const ptx_out = ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
     const val_opts = addValidatorOptions(b, fetch_pinned_opt);
+    const math_mode_args_mod = b.addModule("math_mode_args", .{
+        .root_source_file = b.path("math_mode_args.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const hdr_mod = b.addModule("quickgroup_common_header", .{
         .root_source_file = b.path("header.zig"),
@@ -82,6 +96,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = hdr_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = smoke_msl_mod },
             .{ .name = "metal_verify_record", .module = metal_verify_mod },
+            .{ .name = "math_mode_args", .module = math_mode_args_mod },
         },
     });
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });
@@ -108,6 +123,8 @@ pub fn build(b: *std.Build) void {
     const run_metal_verify_tests = b.addRunArtifact(metal_verify_tests);
 
     // Compile and run the REAL `qs_kernel.h` HIP/AMDGCN branch in both precise and fast modes for Wave32 & Wave64.
+    const nvptx_prec = mm_args.cliFlags("zig_nvptx", "precise");
+    const nvptx_fast = mm_args.cliFlags("zig_nvptx", "fast");
     const w64_precise_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -116,7 +133,7 @@ pub fn build(b: *std.Build) void {
     w64_precise_mod.addIncludePath(b.path("include"));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_REQUIRE_PRECISE=1" },
+        .flags = &.{ "-std=c++14", nvptx_prec[nvptx_prec.len - 1] },
     });
     const w64_precise_exe = b.addExecutable(.{
         .name = "qs-wave64-precise-test",
@@ -131,7 +148,7 @@ pub fn build(b: *std.Build) void {
     w64_fast_mod.addIncludePath(b.path("include"));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_FAST_MATH=1" },
+        .flags = &.{ "-std=c++14", nvptx_fast[nvptx_fast.len - 1] },
     });
     const w64_fast_exe = b.addExecutable(.{
         .name = "qs-wave64-fast-test",

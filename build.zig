@@ -12,6 +12,7 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
+const math_mode = @import("src/backend/math_mode.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
@@ -2249,6 +2250,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const c_ext_h = b.addTranslateC(.{
+        .root_source_file = b.path("include/quicksilver_ext.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const c_umbrella_h = b.addTranslateC(.{
         .root_source_file = b.path("include/quicksilver.h"),
         .target = target,
@@ -2279,6 +2285,11 @@ pub fn build(b: *std.Build) void {
     });
     const c_quickengine_h = b.addTranslateC(.{
         .root_source_file = b.path("packages/quickengine/include/quickengine.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_quickdevice_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickdevice/include/quickdevice.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -2326,14 +2337,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "c_abi", .module = abi_facts_cabi_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_serve_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "c_backend_h", .module = c_backend_h.createModule() },
+            .{ .name = "c_ext_h", .module = c_ext_h.createModule() },
             .{ .name = "c_umbrella_h", .module = c_umbrella_h.createModule() },
             .{ .name = "c_quickbatch_h", .module = c_quickbatch_h.createModule() },
+            .{ .name = "c_quickdevice_h", .module = c_quickdevice_h.createModule() },
             .{ .name = "c_quickdraft_h", .module = c_quickdraft_h.createModule() },
             .{ .name = "c_quickengine_h", .module = c_quickengine_h.createModule() },
             .{ .name = "quickquant_version", .module = quickquant_ver_mod },
@@ -2995,9 +3009,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(qf_containers_test_step);
 
     // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
+    const mm_nvptx_prec = math_mode.spec(.precise, .zig_nvptx) catch unreachable;
+    const mm_nvptx_fast = math_mode.spec(.fast, .zig_nvptx) catch unreachable;
     const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     kg_ptx_cmd.setName("quickgroup-common-smoke-ptx");
-    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2", "-fno-fast-math", "-ffp-contract=off", "-fdenormal-fp-math=ieee", "-DQS_REQUIRE_PRECISE=1", "-Wno-unused-command-line-argument", "-S", "-I" });
+    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2" });
+    kg_ptx_cmd.addArgs(mm_nvptx_prec.cli_flags);
+    kg_ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
     kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
     kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
     kg_ptx_cmd.addArg("-o");
@@ -3011,6 +3029,16 @@ pub fn build(b: *std.Build) void {
     ) catch "";
     const kg_val_opts = b.addOptions();
     kg_val_opts.addOption([]const u8, "fetch_pinned_path", kg_fetch_pinned_abs);
+    const kg_mm_args_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/math_mode_args.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const kg_mm_args_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/math_mode_args.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const kg_val_cli_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/common/src/validate_cli.zig"),
         .target = b.graph.host,
@@ -3018,6 +3046,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core_host.metal_verify_record },
+            .{ .name = "math_mode_args", .module = kg_mm_args_host_mod },
         },
     });
     kg_val_cli_mod.addOptions("kg_val_opts", kg_val_opts);
@@ -3036,6 +3065,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = core.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core.metal_verify_record },
+            .{ .name = "math_mode_args", .module = kg_mm_args_mod },
         },
     });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
@@ -3059,7 +3089,7 @@ pub fn build(b: *std.Build) void {
     w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_REQUIRE_PRECISE=1" },
+        .flags = &.{ "-std=c++14", mm_nvptx_prec.macros[0] },
     });
     const run_w64_precise = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-wave64-precise-test",
@@ -3074,7 +3104,7 @@ pub fn build(b: *std.Build) void {
     w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_FAST_MATH=1" },
+        .flags = &.{ "-std=c++14", mm_nvptx_fast.macros[0] },
     });
     const run_w64_fast = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-wave64-fast-test",
@@ -3383,7 +3413,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
     kg_fusion_rq_w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_REQUIRE_PRECISE=1" },
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", mm_nvptx_prec.macros[0] },
     });
     const run_kg_fusion_rq_w64_precise = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-fusion-row-quant-wave64-precise",
@@ -3400,7 +3430,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
     kg_fusion_rq_w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_FAST_MATH=1" },
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", mm_nvptx_fast.macros[0] },
     });
     const run_kg_fusion_rq_w64_fast = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-fusion-row-quant-wave64-fast",
@@ -4246,10 +4276,48 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit.addDirectoryArg(b.path("src/ext"));
     run_mlx_cabi_audit.addArg("--mlx-abi");
     test_step.dependOn(&run_mlx_cabi_audit.step);
-    const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) exported symbols");
+    const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) and libquickengine exported symbols");
     cabi_audit_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);
+
+    // #339 Test 5: audit `libquickengine` shared library via `nm` so `qs_engine_unregister_model`
+    // (or any unaudited symbol) can never be re-exported.
+    const quickengine_audit_lib = b.addLibrary(.{
+        .name = "quickengine_audit",
+        .linkage = .dynamic,
+        .root_module = qe_mod,
+    });
+    const run_qe_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
+    run_qe_cabi_audit.addArg("--quickengine");
+    run_qe_cabi_audit.addArtifactArg(quickengine_audit_lib);
+    test_step.dependOn(&run_qe_cabi_audit.step);
+    cabi_audit_step.dependOn(&run_qe_cabi_audit.step);
+
+    // Negative fixture (#339 Test 5): a shared library exporting `qs_engine_unregister_model`
+    // must fail `ext-cabi-audit --quickengine` with exit code 1.
+    const qe_rogue_wf = b.addWriteFiles();
+    const qe_rogue_src = qe_rogue_wf.add(
+        "qe_rogue_unregister.zig",
+        \\pub export fn qs_engine_unregister_model() callconv(.c) c_int { return 0; }
+        \\
+    );
+    const qe_rogue_lib = b.addLibrary(.{
+        .name = "quickengine_rogue_unregister_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = qe_rogue_src,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_qe_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
+    run_qe_cabi_audit_neg.addArg("--quickengine");
+    run_qe_cabi_audit_neg.addArtifactArg(qe_rogue_lib);
+    run_qe_cabi_audit_neg.expectExitCode(1);
+    run_qe_cabi_audit_neg.expectStdErrMatch("qs_engine_unregister_model");
+    test_step.dependOn(&run_qe_cabi_audit_neg.step);
+    cabi_audit_step.dependOn(&run_qe_cabi_audit_neg.step);
 
     // Negative fixtures proving `ext-cabi-audit` executes its `nm` symbol-table check on both
     // rogue text symbols (kills c5) and rogue data symbols such as `___dso_handle` (#863).

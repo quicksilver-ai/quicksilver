@@ -215,17 +215,19 @@ pub fn main(init: std.process.Init) !void {
 
     const args = arg_list.items;
     const math_audit_only = (args.len == 3 and std.mem.eql(u8, args[1], "--math-audit-only"));
-    if (!math_audit_only and args.len != 7 and !(args.len == 8 and std.mem.eql(u8, args[7], "--mlx-abi"))) {
+    const quickengine_audit = (args.len == 3 and std.mem.eql(u8, args[1], "--quickengine"));
+    if (!math_audit_only and !quickengine_audit and args.len != 7 and !(args.len == 8 and std.mem.eql(u8, args[7], "--mlx-abi"))) {
         std.debug.print(
             "usage: ext-cabi-audit <lib_path> <c_abi_zig> <quicksilver_h> <quicksilver_ext_h> <quicksilver_backend_h> <ext_src_dir> [--mlx-abi]\n" ++
-                "       ext-cabi-audit --math-audit-only <lib_path>\n",
+                "       ext-cabi-audit --math-audit-only <lib_path>\n" ++
+                "       ext-cabi-audit --quickengine <libquickengine_path>\n",
             .{},
         );
         std.process.exit(1);
     }
-    const lib_path = if (math_audit_only) args[2] else args[1];
+    const lib_path = if (math_audit_only or quickengine_audit) args[2] else args[1];
 
-    if (!math_audit_only) {
+    if (!math_audit_only and !quickengine_audit) {
         const c_abi_path = args[2];
         const umbrella_h = args[3];
         const ext_h = args[4];
@@ -316,16 +318,18 @@ pub fn main(init: std.process.Init) !void {
     else
         &.{ "nm", "-gP", lib_path };
     const all_nm_argv: []const []const u8 = &.{ "nm", "-P", lib_path };
-    const Pass = struct { check_math: bool, cmd: []const []const u8 };
-    const passes: []const Pass = if (math_audit_only)
-        &.{.{ .check_math = true, .cmd = all_nm_argv }}
+    const Pass = struct { check_math: bool, check_quickengine: bool, cmd: []const []const u8 };
+    const passes: []const Pass = if (quickengine_audit)
+        &.{.{ .check_math = false, .check_quickengine = true, .cmd = global_nm_argv }}
+    else if (math_audit_only)
+        &.{.{ .check_math = true, .check_quickengine = false, .cmd = all_nm_argv }}
     else if (builtin.os.tag == .macos)
         &.{
-            .{ .check_math = false, .cmd = global_nm_argv },
-            .{ .check_math = true, .cmd = all_nm_argv },
+            .{ .check_math = false, .check_quickengine = false, .cmd = global_nm_argv },
+            .{ .check_math = true, .check_quickengine = false, .cmd = all_nm_argv },
         }
     else
-        &.{.{ .check_math = false, .cmd = global_nm_argv }};
+        &.{.{ .check_math = false, .check_quickengine = false, .cmd = global_nm_argv }};
 
     for (passes) |pass| {
         const nm_res = std.process.run(gpa, io, .{
@@ -348,7 +352,17 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             },
         }
-        if (pass.check_math) {
+        if (pass.check_quickengine) {
+            var qe_offending: []const u8 = "";
+            auditQuickengineSymbols(nm_res.stdout, builtin.os.tag == .macos, &qe_offending) catch |err| {
+                std.debug.print("ext-cabi-audit FAIL ({s}): quickengine export audit failed ({s}: '{s}')\n", .{
+                    lib_path,
+                    @errorName(err),
+                    qe_offending,
+                });
+                std.process.exit(1);
+            };
+        } else if (pass.check_math) {
             var math_offending: []const u8 = "";
             auditNoDefinedMathSymbols(nm_res.stdout, &math_offending) catch |err| {
                 std.debug.print("ext-cabi-audit FAIL ({s}): {s}: '{s}'\n", .{
@@ -541,4 +555,112 @@ test "cabi_audit_tool: abiTypesMatch rejects width, signedness, const, field-ord
     };
     try std.testing.expect(comptime abiTypesMatch(*NodeA, *NodeB_ok));
     try std.testing.expect(!comptime abiTypesMatch(*NodeA, *NodeB_bad_arg));
+}
+
+/// Closed export surface of `libquickengine` (#339 Test 5): append-only model registry
+/// (`qs_engine_unregister_model` is permanently absent).
+const quickengine_expected_symbols = [_][]const u8{
+    "mlx_serve_engine_v1",
+    "qs_engine_v1",
+    "qs_engine_get_v1",
+    "qs_engine_register_model",
+    "qs_engine_registered_model_count",
+};
+
+fn isQuickengineLinkerMetadata(name: []const u8) bool {
+    const ignored = [_][]const u8{
+        "_mh_dylib_header",
+        "__dso_handle",
+        "_edata",
+        "_end",
+        "__bss_start",
+        "_init",
+        "_fini",
+        "__gmon_start__",
+        "_ITM_deregisterTMCloneTable",
+        "_ITM_registerTMCloneTable",
+        "__cxa_finalize",
+    };
+    for (ignored) |ign| {
+        if (std.mem.eql(u8, name, ign)) return true;
+    }
+    return false;
+}
+
+/// Audits POSIX `nm -gP` / `nm -D -gP` output for `libquickengine.{dylib,so}` (#339 Test 5).
+/// Fails closed if any unexpected symbol (including `qs_engine_unregister_model`) is exported
+/// or if any expected `quickengine` C-ABI symbol is missing.
+fn auditQuickengineSymbols(nm_portable_output: []const u8, strip_leading_underscore: bool, offending_out: *[]const u8) !void {
+    var seen: [quickengine_expected_symbols.len]bool = @splat(false);
+    var lines = std.mem.splitScalar(u8, nm_portable_output, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const raw_sym = toks.next() orelse continue;
+        const kind = toks.next() orelse continue;
+        if (kind.len == 0) continue;
+        // Skip undefined imports and weak/local non-exported entries.
+        if (kind[0] == 'U' or kind[0] == 'u' or kind[0] == 'w' or std.ascii.isLower(kind[0])) continue;
+        const sym = if (strip_leading_underscore and raw_sym.len > 0 and raw_sym[0] == '_') raw_sym[1..] else raw_sym;
+        if (sym.len == 0 or isQuickengineLinkerMetadata(sym)) continue;
+        var matched = false;
+        for (quickengine_expected_symbols, 0..) |exp, i| {
+            if (std.mem.eql(u8, sym, exp)) {
+                seen[i] = true;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            offending_out.* = sym;
+            return error.UnexpectedQuickengineSymbol;
+        }
+    }
+    for (quickengine_expected_symbols, 0..) |exp, i| {
+        if (!seen[i]) {
+            offending_out.* = exp;
+            return error.MissingQuickengineSymbol;
+        }
+    }
+}
+
+test "cabi_audit_tool (#339 Test 5): auditQuickengineSymbols enforces closed export set and rejects qs_engine_unregister_model" {
+    var off: []const u8 = "";
+    const clean_macos =
+        \\___dso_handle D 1eefa0 0
+        \\__mh_dylib_header D 1eefa0 0
+        \\_mlx_serve_engine_v1 S 1eeea0 0
+        \\_qs_engine_get_v1 T 134598 0
+        \\_qs_engine_register_model T 133904 0
+        \\_qs_engine_registered_model_count T 133818 0
+        \\_qs_engine_v1 S 1edee0 0
+        \\_malloc U 0 0
+        \\
+    ;
+    try auditQuickengineSymbols(clean_macos, true, &off);
+
+    const with_unregister =
+        \\_mlx_serve_engine_v1 S 1eeea0 0
+        \\_qs_engine_get_v1 T 134598 0
+        \\_qs_engine_register_model T 133904 0
+        \\_qs_engine_registered_model_count T 133818 0
+        \\_qs_engine_unregister_model T 134000 0
+        \\_qs_engine_v1 S 1edee0 0
+        \\
+    ;
+    off = "";
+    try std.testing.expectError(error.UnexpectedQuickengineSymbol, auditQuickengineSymbols(with_unregister, true, &off));
+    try std.testing.expectEqualStrings("qs_engine_unregister_model", off);
+
+    const missing_count =
+        \\mlx_serve_engine_v1 D 100 0
+        \\qs_engine_get_v1 T 200 0
+        \\qs_engine_register_model T 300 0
+        \\qs_engine_v1 D 400 0
+        \\
+    ;
+    off = "";
+    try std.testing.expectError(error.MissingQuickengineSymbol, auditQuickengineSymbols(missing_count, false, &off));
+    try std.testing.expectEqualStrings("qs_engine_registered_model_count", off);
 }

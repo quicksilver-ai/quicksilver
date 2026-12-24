@@ -51,7 +51,7 @@ test "ext_cabi: 01 qs_abi_version clears stale error" {
 
 test "ext_cabi: 02 qs_version_string clears stale error" {
     seedStale();
-    try std.testing.expectEqualStrings("0.1.0", std.mem.span(c_abi.qs_version_string()));
+    try std.testing.expectEqualStrings(c_abi.QUICKSILVER_VERSION_STRING, std.mem.span(c_abi.qs_version_string()));
     try expectCleared();
 }
 

@@ -8834,6 +8834,45 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
 
+    // #520 MM-3: committed `packages/groups/common/math-mode-args.tsv` matches `math_mode.spec` byte-for-byte.
+    {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, "packages/groups/common/math-mode-args.tsv", a, .limited(64 * 1024));
+        defer a.free(on_disk);
+
+        var expected: std.ArrayListUnmanaged(u8) = .empty;
+        defer expected.deinit(a);
+        try expected.appendSlice(
+            a,
+            "# Single-owner compiler flags derived from src/backend/math_mode.zig (#520 MM-3).\n" ++
+                "# Verified byte-for-byte against math_mode.spec(mode, target).cli_flags by qs-test.\n",
+        );
+        const rows = [_]struct { target: qs.math_mode.Target, mode: qs.MathMode }{
+            .{ .target = .metal_cli, .mode = .fast },
+            .{ .target = .metal_cli, .mode = .precise },
+            .{ .target = .metal_cli, .mode = .mlx_safe },
+            .{ .target = .metal_cli, .mode = .mlx_stock },
+            .{ .target = .nvrtc, .mode = .fast },
+            .{ .target = .nvrtc, .mode = .precise },
+            .{ .target = .zig_nvptx, .mode = .fast },
+            .{ .target = .zig_nvptx, .mode = .precise },
+        };
+        for (rows) |r| {
+            const sp = try qs.math_mode.spec(r.mode, r.target);
+            try expected.appendSlice(a, @tagName(r.target));
+            try expected.append(a, '\t');
+            try expected.appendSlice(a, r.mode.name());
+            try expected.append(a, '\t');
+            for (sp.cli_flags, 0..) |fl, i| {
+                if (i > 0) try expected.append(a, ' ');
+                try expected.appendSlice(a, fl);
+            }
+            try expected.append(a, '\n');
+        }
+        try std.testing.expectEqualStrings(expected.items, on_disk);
+    }
+
     // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials, fusion standalone).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
