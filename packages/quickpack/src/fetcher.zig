@@ -89,9 +89,12 @@ fn mapGlobalStoreErr(err: global_store.Error) FetchError {
     };
 }
 
-/// Fixed project-level partial download root owned by `installTransactional` & `gc.collect`
-/// (outside random `.qpk-history/qpk-XXXXXX` transaction slots so interrupted downloads resume).
-pub const HF_PARTIAL_ROOT = ".qpk-history/.partial";
+/// Fixed project-level history and partial download directory names owned by
+/// `installTransactional` & `gc.collect` (outside per-run `.qpk-history/qpk-XXXXXX`
+/// transaction slots so interrupted downloads resume).
+pub const HISTORY_DIR = ".qpk-history";
+pub const HF_PARTIAL_DIR_NAME = ".partial";
+pub const HF_PARTIAL_ROOT = HISTORY_DIR ++ "/" ++ HF_PARTIAL_DIR_NAME;
 
 /// Upper size cap for extra files overlaid from another commit-pinned HF repository
 /// (e.g. `tokenizer.json`), preventing a rogue redirect from filling disk before SHA-256 verification.
@@ -1750,18 +1753,21 @@ fn scanPackage(
     };
     defer rep.deinit();
 
+    var exempt_idx: ?usize = null;
     if (built_library) |expected| {
-        for (rep.findings.items) |f| {
+        for (rep.findings.items, 0..) |f, i| {
             if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
                 std.mem.eql(u8, f.path, expected))
             {
                 rep.high_count -= 1;
+                exempt_idx = i;
                 break;
             }
         }
     }
     if (rep.high_count > 0) {
-        for (rep.findings.items) |f| {
+        for (rep.findings.items, 0..) |f, i| {
+            if (exempt_idx != null and i == exempt_idx.?) continue;
             if (f.severity == .high) {
                 if (f.line > 0) {
                     std.debug.print("qpk: [HIGH] {s}:{d} ({s}): {s}\n", .{ f.path, f.line, f.rule, f.detail });
@@ -4281,6 +4287,23 @@ fn serializeCommitMapAlloc(a: Allocator, map: *const CommitMap) Allocator.Error!
     return out.toOwnedSlice(a);
 }
 
+fn commitListsEqual(a_opt: ?CommitList, b_opt: ?CommitList) bool {
+    const a_items: []const []u8 = if (a_opt) |l| l.items else &.{};
+    const b_items: []const []u8 = if (b_opt) |l| l.items else &.{};
+    if (a_items.len != b_items.len) return false;
+    for (a_items) |ca| {
+        var found = false;
+        for (b_items) |cb| {
+            if (std.ascii.eqlIgnoreCase(ca, cb)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 fn commitMapsEqual(a: Allocator, lhs: *const CommitMap, rhs: *const CommitMap) Allocator.Error!bool {
     const ls = try serializeCommitMapAlloc(a, lhs);
     defer a.free(ls);
@@ -4385,6 +4408,7 @@ const GraphResolver = struct {
     /// Cache of staged trees keyed by `slot_key_hex`, reused across restart walks.
     staged_cache_root: ?[]u8 = null,
     staged_cache: std.StringHashMapUnmanaged(CachedSlot) = .empty,
+    walks_run: usize = 0,
 
     // Per-walk mutable state (cleared on each restart walk):
     walk_lock: manifest.Lockfile,
@@ -5255,7 +5279,7 @@ const GraphResolver = struct {
             // can still run a fixed-point restart walk after Walk 1 records a pinned commit
             // in `tier_a`. Cache already-installed direct slots for this exact `(slot_key, key)`
             // in `stage` so restart walks never re-download multi-GiB weight packs twice.
-            const use_direct_cache = allow_res and self.options.request == null and (dep.kind == .weight or !self.options.run_builds);
+            const use_direct_cache = allow_res and self.options.request == null and dep.kind == .weight;
             const direct_cache_key: ?[]u8 = if (use_direct_cache)
                 try std.fmt.allocPrint(a, "{s}\x00{s}", .{ slot_key_hex, key })
             else
@@ -5442,6 +5466,7 @@ const GraphResolver = struct {
 
     fn runSingleWalk(self: *GraphResolver) FetchError!void {
         const a = self.allocator;
+        self.walks_run += 1;
         self.clearWalkState();
         const is_partial_weight = self.options.install_weight != null and !self.options.install_weight_full_walk;
         if (self.walk_filter.len > 0 or is_partial_weight) try self.retainOthers();
@@ -5802,6 +5827,26 @@ const GraphResolver = struct {
             if (!changed) {
                 freeCommitMap(a, &next_tier_a);
                 break;
+            }
+
+            // Pinned-only edges ignore tier (a) during `bindEdge`; a restart walk can only change
+            // edge bindings when there is a conflict or at least one live SemVer range edge belongs
+            // to a group whose tier (a) changed. Still adopt `next_tier_a` before breaking so
+            // `checkKeptEdgesRebind` evaluates kept snapshot edges against the final pinned commits.
+            if (self.conflicts.items.len == 0 and self.conflict_groups.count() == 0) {
+                var any_range_affected = false;
+                for (self.live_edges.items) |*le| {
+                    if (le.range == null) continue;
+                    if (!commitListsEqual(self.tier_a.get(le.group), next_tier_a.get(le.group))) {
+                        any_range_affected = true;
+                        break;
+                    }
+                }
+                if (!any_range_affected) {
+                    freeCommitMap(a, &self.tier_a);
+                    self.tier_a = next_tier_a;
+                    break;
+                }
             }
 
             // Step 5: check whether the next tier (a) vector repeats an earlier walk.
@@ -6486,7 +6531,7 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
 }
 
 const activation = @import("activation.zig");
-const history = ".qpk-history";
+const history = HISTORY_DIR;
 
 pub const pkg_journal_cfg: activation.JournalConfig = .{
     .anchor_fd = fsopen.CWD,
@@ -9848,4 +9893,113 @@ test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, 
         }
     }.runCheck, .{ io, tmp.dir, partial_parent_rel, partial_rel, partial_dir_handle.fd, &repo_tag, &payload_sha, &files, &pinned });
     try std.testing.expect(runs >= 2);
+}
+
+test "quickpack.fetcher: Bug 4 single walk for pinned weight with 0 range edges and 0 conflicts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const commit_pin = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const cfg_bytes = "{\"ok\":true}\n";
+    var cfg_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(cfg_bytes, &cfg_raw, .{});
+    const cfg_sha = std.fmt.bytesToHex(cfg_raw, .lower);
+
+    const port_file = try std.fmt.allocPrint(a, "{s}/port.txt", .{root_abs});
+    defer a.free(port_file);
+    const srv_py = try std.fmt.allocPrint(a, "{s}/bug4_srv.py", .{root_abs});
+    defer a.free(srv_py);
+    const py = try std.fmt.allocPrint(a,
+        \\import http.server, json, sys
+        \\COMMIT = "{s}"
+        \\CFG = b'{s}'
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *a): pass
+        \\    def do_GET(self):
+        \\        if self.path == f"/api/models/org/w/tree/{{COMMIT}}?recursive=true":
+        \\            body = json.dumps([{{"type":"file","path":"config.json","size":len(CFG)}}]).encode()
+        \\            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        \\        elif self.path == f"/org/w/resolve/{{COMMIT}}/config.json":
+        \\            self.send_response(200); self.send_header("Content-Length", str(len(CFG))); self.end_headers(); self.wfile.write(CFG)
+        \\        else:
+        \\            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+        \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\s.serve_forever()
+    , .{ commit_pin, "{\"ok\":true}\\n" });
+    defer a.free(py);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "python3", srv_py, port_file },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+
+    var port_str: ?[]u8 = null;
+    defer if (port_str) |ps| a.free(ps);
+    var tries: usize = 0;
+    while (tries < 400) : (tries += 1) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
+            port_str = s;
+            break;
+        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(port_str != null);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    defer a.free(base_url);
+
+    const yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: bug4-demo
+        \\  version: 0.1.0
+        \\weights:
+        \\  w:
+        \\    source: hf://org/w@{s}
+        \\    optional: true
+        \\    files:
+        \\      config.json: {s}
+        \\
+    , .{ commit_pin, cfg_sha });
+    defer a.free(yaml);
+
+    var m = try manifest.Manifest.parseFromYaml(a, yaml);
+    defer m.deinit();
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    const store_dir = try std.fmt.allocPrint(a, "{s}/store", .{root_abs});
+    defer a.free(store_dir);
+
+    const snap = try lf.clone(a);
+    var resolver: GraphResolver = .{
+        .allocator = a,
+        .io = io,
+        .root_manifest = &m,
+        .active_endpoint = "metal",
+        .options = .{
+            .target_triple = .{ .backend = "metal", .os = "macos", .arch = "arm64" },
+            .store_root = store_dir,
+            .hf_api_base = base_url,
+            .allow_resolution = true,
+            .install_weight = .{
+                .dep = &m.deps.items[0],
+                .requester_from = "root:bug4-demo",
+            },
+        },
+        .snapshot = snap,
+        .walk_filter = &.{},
+        .update_filter = &.{},
+        .walk_lock = manifest.Lockfile.init(a),
+    };
+    defer resolver.deinit();
+    const res = try resolver.execute(&lf);
+    try std.testing.expect(!res.escalate);
+    try std.testing.expectEqual(@as(usize, 1), res.installed_count);
+    try std.testing.expectEqual(@as(usize, 1), resolver.walks_run);
 }

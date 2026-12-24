@@ -4,10 +4,11 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
+const fetcher = @import("fetcher.zig");
 const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
-const history = ".qpk-history";
-const hf_partial_dir_name = ".partial";
+const history = fetcher.HISTORY_DIR;
+const hf_partial_dir_name = fetcher.HF_PARTIAL_DIR_NAME;
 
 pub const Report = struct {
     eligible: usize = 0,
@@ -116,7 +117,7 @@ fn sweepTrashNonFatal(a: Allocator, dir_fd: fsopen.Fd) void {
 }
 
 pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
-    var gen = try @import("fetcher.zig").openGeneration(allocator, io);
+    var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
