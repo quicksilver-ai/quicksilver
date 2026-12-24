@@ -1689,6 +1689,21 @@ static void f_pad(const row *r) {
     RUN(mlx_pad(&y,x,axis1,1,(int[]){1},1,(int[]){2},1,low,"constant",s));
     release(x); release(low);
 }
+// param: 0=2D multi-axis edge pad, 1=3D negative-axis edge pad, 2=transposed 2D edge pad.
+static void f_pad_edge(const row *r) {
+    mlx_array x=in(r,0),low=mlx_array_new_float(.25f);
+    if(r->param==0){
+        RUN(mlx_pad(&y,x,(int[]){0,1},2,(int[]){1,2},2,(int[]){1,1},2,low,"edge",s));
+    }else if(r->param==1){
+        RUN(mlx_pad(&y,x,(int[]){-1,0},2,(int[]){2,1},2,(int[]){1,2},2,low,"edge",s));
+    }else{
+        mlx_array xt=mlx_array_new();
+        OK(mlx_transpose_axes(&xt,x,(int[]){1,0},2,s));
+        RUN(mlx_pad(&y,xt,(int[]){0,1},2,(int[]){2,1},2,(int[]){1,3},2,low,"edge",s));
+        release(xt);
+    }
+    release(x); release(low);
+}
 // Unique indices per row, so scatter results don't depend on the GPU's atomic order.
 static void scatter_form(const row *r,int which) {
     mlx_array x=in(r,0),updates=RAMP(r->dt,r->seeds[1],2,2);
@@ -3314,12 +3329,17 @@ static void f_rope_dynamic(const row *r) {
     RUN(mlx_fast_rope_dynamic(&y,x,r->dims[3],false,rope_base,1,offset,none,s));
     release(x); release(offset);
 }
-// Partial RoPE with dims = D - 8 (odd half_d for D = 22 -> dims = 14, half_d = 7) and non-unit scale 0.75.
-// param: 0 = NeoX, 1 = traditional.
+// Partial RoPE:
+// param 0: dims = D - 8, NeoX, scale 0.75; param 1: dims = D - 8, traditional, scale 0.75;
+// param 2: partial_rotary_factor 0.75 (dims = 3*D/4), NeoX, scale 1.0;
+// param 3: partial_rotary_factor 0.50 (dims = D/2), NeoX, scale 1.0.
 static void f_rope_partial(const row *r) {
     mlx_array x=in(r,0);
-    int dims=r->dims[3]-8;
-    RUN(mlx_fast_rope(&y,x,dims,r->param!=0,rope_base,0.75f,13,none,s));
+    int d=r->dims[3];
+    int dims=(r->param==2)?(3*d/4):(r->param==3)?(d/2):(d-8);
+    bool trad=(r->param==1);
+    float sc=(r->param<=1)?0.75f:1.f;
+    RUN(mlx_fast_rope(&y,x,dims,trad,rope_base,sc,13,none,s));
     release(x);
 }
 // Partial dynamic RoPE: param bit 0 = traditional, bit 1 = per-batch offsets (else broadcast scalar).
@@ -3354,12 +3374,18 @@ static mlx_array make_rope_freqs(int half_d) {
 }
 // Explicit-freqs static RoPE:
 // param 0: full dims, NeoX; param 1: partial dims (D-8), traditional, scale 0.75;
-// param 2: strided input ([B,S,H,D] swapaxes(1,2) -> [B,H,S,D]), full dims, NeoX.
+// param 2: strided input ([B,S,H,D] swapaxes(1,2) -> [B,H,S,D]), full dims, NeoX;
+// param 3: partial_rotary_factor 0.75 (dims = 3*D/4), contiguous, NeoX;
+// param 4: partial_rotary_factor 0.75 (dims = 3*D/4), strided swapaxes(1,2), NeoX;
+// param 5: partial_rotary_factor 0.50 (dims = D/2), contiguous, NeoX;
+// param 6: partial_rotary_factor 0.50 (dims = D/2), strided swapaxes(1,2), NeoX.
 static void f_rope_freqs(const row *r) {
-    int dims=(r->param==1)?(r->dims[3]-8):r->dims[3];
+    int d=r->dims[3];
+    int dims=(r->param==1)?(d-8):(r->param==3||r->param==4)?(3*d/4):(r->param==5||r->param==6)?(d/2):d;
+    bool strided=(r->param==2||r->param==4||r->param==6);
     mlx_array freqs=make_rope_freqs(dims/2);
     mlx_optional_float no_base={0,false};
-    if(r->param==2) {
+    if(strided) {
         note_input(r,r->dt);
         int raw_d[4]={r->dims[0],r->dims[2],r->dims[1],r->dims[3]};
         mlx_array x_raw=make(r->dt,raw_d,4,r->seeds[0]), x=mlx_array_new();
@@ -4287,6 +4313,26 @@ static void f_tile_reps(const row *r) {
     reps[r->rank-1]=r->param;
     mlx_array x=in(r,0);
     RUN(mlx_tile(&y,x,reps,(size_t)r->rank,s));
+    release(x);
+}
+// param: 0=2D multi-axis (2,3), 1=rank-expanding reps>ndim (2,1,3), 2=reps<ndim (3,),
+// 3=5D all-5-axes tiled (2,2,2,2,2) (>MAX_DIMS expansion), 4=strided transposed 2D tiled (2,3).
+static void f_tile_ext(const row *r) {
+    mlx_array x=in(r,0);
+    if(r->param==0){
+        RUN(mlx_tile(&y,x,(int[]){2,3},2,s));
+    }else if(r->param==1){
+        RUN(mlx_tile(&y,x,(int[]){2,1,3},3,s));
+    }else if(r->param==2){
+        RUN(mlx_tile(&y,x,(int[]){3},1,s));
+    }else if(r->param==3){
+        RUN(mlx_tile(&y,x,(int[]){2,2,2,2,2},5,s));
+    }else{
+        mlx_array xt=mlx_array_new();
+        OK(mlx_transpose_axes(&xt,x,(int[]){1,0},2,s));
+        RUN(mlx_tile(&y,xt,(int[]){2,3},2,s));
+        release(xt);
+    }
     release(x);
 }
 // The (N,K) weight split into 2 experts; a: (2,1,K) seeds[1].
@@ -7155,6 +7201,16 @@ static void f_slice_update_op_tr(const row *r) {
     RUN(call_slice_update_op(r->param%4,&y,src,upd,(int[]){0,0,0,0},4,ud,4,(int[]){1,1,1,1},4));
     release(upd); release(src); release(x);
 }
+// #1369 part2 #9: src [2,1,3,8], update [1,1,1,4], stop {2,1,3,4}.
+// param: 0=add, 1=max, 2=min, 3=prod, 4=plain slice_update.
+static void f_slice_update_unit_bcast(const row *r) {
+    mlx_array src=signed_in(r,0);
+    mlx_array upd=make_with(r->dt,(int[]){1,1,1,4},4,r->seeds[1],signed_value);
+    int st[4]={0,0,0,0}, sp[4]={2,1,3,4}, sd[4]={1,1,1,1};
+    if(r->param==4) RUN(mlx_slice_update(&y,src,upd,st,4,sp,4,sd,4,s));
+    else RUN(call_slice_update_op(r->param,&y,src,upd,st,4,sp,4,sd,4));
+    release(upd); release(src);
+}
 static void f_slice_update_op_special(const row *r) {
     static const float svals[8]={-0.0f, 0.0f, NAN, 1.5f, -2.0f, INFINITY, -0.0f, 3.0f};
     static const float uvals[4]={0.0f, -0.0f, 2.0f, NAN};
@@ -8906,6 +8962,15 @@ static void f_fft_1369(const row *r) {
     else if(p==23) { int ns[2]={r->dims[0],(r->dims[1]-1)*2}; RUN(mlx_fft_irfftn(&y,x,ns,2,(int[]){0,1},2,MLX_FFT_NORM_ORTHO,s)); }
     else if(p==24) { int ns[3]={r->dims[0],r->dims[1],(r->dims[2]-1)*2+1}; RUN(mlx_fft_irfftn(&y,x,ns,3,(int[]){0,1,2},3,MLX_FFT_NORM_FORWARD,s)); }
     else if(p==25) RUN(mlx_fft_irfftn(&y,x,(int[]){4,24},2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,s));
+    else if(p==33) RUN(mlx_fft_rfftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_ORTHO,s));
+    else if(p>=27 && p<=32) {
+        if(p==27) RUN(mlx_fft_rfftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s));
+        else if(p==28) { int n=(last-1)*2; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s)); }
+        else if(p==29) { int n=(last-1)*2+1; RUN(mlx_fft_irfftn(&y,x,&n,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s)); }
+        else if(p==30) RUN(mlx_fft_fftn(&y,x,&last,1,(int[]){-1},1,MLX_FFT_NORM_BACKWARD,cpu_s));
+        else if(p==31) RUN(mlx_fft_ifftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cpu_s));
+        else if(p==32) RUN(mlx_fft_rfftn(&y,x,r->dims,2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cpu_s));
+    }
     release(x);
 }
 

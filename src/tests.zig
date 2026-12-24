@@ -17312,6 +17312,171 @@ test "#1369 stock_slicing: normalizeDynamicSliceInputs, validateDynamicSliceSize
     try std.testing.expectEqualStrings("ggn4large_dynamic_copyfloat16float16", p4l.fnNameZ());
 }
 
+test "port-1369-part2 #2: CPU-stream FFT matches MLX pocketfft r2c/c2r/c2c/fftblue bit-for-bit" {
+    const m = qs.mlx;
+    const cpu_s = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu_s);
+
+    const genVal = struct {
+        fn f(i: usize) f32 {
+            const k: i32 = @as(i32, @intCast((i * 37 + 13) % 29)) - 14;
+            return @as(f32, @floatFromInt(k)) * 0.25 + 0.0625 * @as(f32, @floatFromInt(i % 7));
+        }
+    }.f;
+    const hashF32 = struct {
+        fn f(vals: []const f32) u64 {
+            var h: u64 = 14695981039346656037;
+            for (vals) |v| {
+                h ^= @as(u32, @bitCast(v));
+                h *%= 1099511628211;
+            }
+            return h;
+        }
+    }.f;
+    const hashComplex = struct {
+        fn f(arr: m.mlx_array, n: usize, s: m.mlx_stream) !u64 {
+            var re = m.mlx_array_new();
+            defer _ = m.mlx_array_free(re);
+            var im = m.mlx_array_new();
+            defer _ = m.mlx_array_free(im);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_real(&re, arr, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_imag(&im, arr, s));
+            const rp = m.mlx_array_data_float32(re).?[0..n];
+            const ip = m.mlx_array_data_float32(im).?[0..n];
+            var h: u64 = 14695981039346656037;
+            for (0..n) |i| {
+                h ^= @as(u32, @bitCast(rp[i]));
+                h *%= 1099511628211;
+                h ^= @as(u32, @bitCast(ip[i]));
+                h *%= 1099511628211;
+            }
+            return h;
+        }
+    }.f;
+
+    // 1D r2c & c2r across radf4 (16), radf3+5 (15), radf2+radfg prime 7 (14), and fftblue (521).
+    const R1dCase = struct { n: usize, r2c_hash: u64, c2r_hash: u64 };
+    const r1d_cases = [_]R1dCase{
+        .{ .n = 16, .r2c_hash = 0xde0b5c80c12bcfa4, .c2r_hash = 0xf6882a24235a493f },
+        .{ .n = 15, .r2c_hash = 0x11f55b8331badf97, .c2r_hash = 0x42a7b598eaf3652a },
+        .{ .n = 14, .r2c_hash = 0xc3fd2be6c784ad5b, .c2r_hash = 0x5a7eba362628694e },
+        .{ .n = 521, .r2c_hash = 0x99ab5e4a0f437064, .c2r_hash = 0xaa620976a3260c6f },
+    };
+    for (r1d_cases) |c| {
+        const buf = try std.testing.allocator.alloc(f32, c.n);
+        defer std.testing.allocator.free(buf);
+        for (0..c.n) |i| buf[i] = genVal(i);
+        const sh = [_]c_int{@intCast(c.n)};
+        const ax = [_]c_int{0};
+        const a = m.mlx_array_new_data(buf.ptr, &sh, 1, .float32);
+        defer _ = m.mlx_array_free(a);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_rfftn(&out, a, &sh, 1, &ax, 1, .backward, cpu_s));
+        try std.testing.expectEqual(c.r2c_hash, try hashComplex(out, c.n / 2 + 1, cpu_s));
+
+        var back = m.mlx_array_new();
+        defer _ = m.mlx_array_free(back);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_irfftn(&back, out, &sh, 1, &ax, 1, .backward, cpu_s));
+        try std.testing.expectEqual(c.c2r_hash, hashF32(m.mlx_array_data_float32(back).?[0..c.n]));
+    }
+
+    // 1D c2c Bluestein (prime 101 and 521).
+    const C1dCase = struct { n: usize, hash: u64 };
+    for ([_]C1dCase{
+        .{ .n = 101, .hash = 0x56664677093f95b9 },
+        .{ .n = 521, .hash = 0x9bc9975d3beebb2d },
+    }) |c| {
+        const buf = try std.testing.allocator.alloc([2]f32, c.n);
+        defer std.testing.allocator.free(buf);
+        for (0..c.n) |i| buf[i] = .{ genVal(2 * i), genVal(2 * i + 1) };
+        const sh = [_]c_int{@intCast(c.n)};
+        const ax = [_]c_int{0};
+        const a = m.mlx_array_new_data(buf.ptr, &sh, 1, .complex64);
+        defer _ = m.mlx_array_free(a);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftn(&out, a, &sh, 1, &ax, 1, .backward, cpu_s));
+        try std.testing.expectEqual(c.hash, try hashComplex(out, c.n, cpu_s));
+    }
+
+    // 2D c2c inverse (3, 16) axes={0, 1}: pins first-axis scaling (1/48 on axis 0, 1.0 on axis 1).
+    {
+        const H = 3;
+        const W = 16;
+        var buf: [H * W][2]f32 = undefined;
+        for (0..H * W) |i| buf[i] = .{ genVal(2 * i), genVal(2 * i + 1) };
+        const sh = [_]c_int{ H, W };
+        const ax = [_]c_int{ 0, 1 };
+        const a = m.mlx_array_new_data(&buf, &sh, 2, .complex64);
+        defer _ = m.mlx_array_free(a);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_ifftn(&out, a, &sh, 2, &ax, 2, .backward, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0x3186ca3e6e24335c), try hashComplex(out, H * W, cpu_s));
+    }
+
+    // 2D r2c & c2r (3, 14) axes={0, 1}: exercises multi-axis r2c + c2r + radfg prime 7.
+    {
+        const H = 3;
+        const W = 14;
+        const HW = W / 2 + 1;
+        var buf: [H * W]f32 = undefined;
+        for (0..H * W) |i| buf[i] = genVal(i);
+        const sh = [_]c_int{ H, W };
+        const ax = [_]c_int{ 0, 1 };
+        const a = m.mlx_array_new_data(&buf, &sh, 2, .float32);
+        defer _ = m.mlx_array_free(a);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_rfftn(&out, a, &sh, 2, &ax, 2, .backward, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0xf7eb8419eb61b80c), try hashComplex(out, H * HW, cpu_s));
+
+        var back = m.mlx_array_new();
+        defer _ = m.mlx_array_free(back);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_irfftn(&back, out, &sh, 2, &ax, 2, .backward, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0x0adb74231b6f6bc4), hashF32(m.mlx_array_data_float32(back).?[0 .. H * W]));
+    }
+}
+
+test "mlx_compat: #1369 single-owner MLX_ENABLE_TF32 and MLX_DISABLE_COMPILE follow qsenv and runtime overrides" {
+    const m = qs.mlx;
+    defer {
+        m.setEnableTf32Override(null);
+        m.setCompileEnabledOverride(null);
+        qs.config.resetForTest();
+    }
+
+    // Default qsenv: TF32 enabled, compile enabled.
+    try qs.config.setForTest(qs.EnvConfig{});
+    m.setEnableTf32Override(null);
+    m.setCompileEnabledOverride(null);
+    try std.testing.expectEqual(true, try m.effectiveEnableTf32());
+    try std.testing.expectEqual(true, try m.effectiveCompileEnabled());
+
+    // qsenv MLX_ENABLE_TF32=0 and MLX_DISABLE_COMPILE=1 take effect through the single owner.
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.mlx_enable_tf32, false).withOverride(.mlx_disable_compile, true));
+    try std.testing.expectEqual(false, try m.effectiveEnableTf32());
+    try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
+
+    // Runtime overrides take precedence over env and null restores env.
+    m.setEnableTf32Override(true);
+    try std.testing.expectEqual(true, try m.effectiveEnableTf32());
+    m.setEnableTf32Override(null);
+    try std.testing.expectEqual(false, try m.effectiveEnableTf32());
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_enable_compile());
+    try std.testing.expectEqual(true, try m.effectiveCompileEnabled());
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_disable_compile());
+    try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
+    m.setCompileEnabledOverride(null);
+    try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
+}
+
 test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_shapes" {
     const sr = qs.mlx.stock_route;
 

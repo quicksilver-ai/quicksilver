@@ -125,6 +125,8 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         try std.testing.expectEqual(qsenv.Config.defaults.get(.trace_cuda), cfg.get(.trace_cuda));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.unretained_cb), cfg.get(.unretained_cb));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.strict_cow), cfg.get(.strict_cow));
+        try std.testing.expectEqual(true, cfg.get(.mlx_enable_tf32));
+        try std.testing.expectEqual(false, cfg.get(.mlx_disable_compile));
         try std.testing.expect(cfg.get(.backend_path) == null);
         try std.testing.expectEqualStrings("max:256", cfg.get(.cuda_rms_threads));
         try std.testing.expectEqualStrings("/usr/bin:/bin", cfg.get(.path));
@@ -160,8 +162,15 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         try std.testing.expectEqualStrings(bad, diag.raw_value);
     }
 
-    // V2: bool_01 rows (QS_EAGER_V2, QS_TRACE_CUDA, QUICKSILVER_UNRETAINED_CB, QUICKSILVER_STRICT_COW) reject "true", " 1", "2".
-    for ([_][]const u8{ "QS_EAGER_V2", "QS_TRACE_CUDA", "QUICKSILVER_UNRETAINED_CB", "QUICKSILVER_STRICT_COW" }) |key| {
+    // V2: bool_01 rows reject "true", " 1", "2".
+    for ([_][]const u8{
+        "QS_EAGER_V2",
+        "QS_TRACE_CUDA",
+        "QUICKSILVER_UNRETAINED_CB",
+        "QUICKSILVER_STRICT_COW",
+        "MLX_ENABLE_TF32",
+        "MLX_DISABLE_COMPILE",
+    }) |key| {
         for ([_][]const u8{ "true", " 1", "2", "1 ", "1\r", "01", "1x" }) |bad| {
             diag = .{};
             try std.testing.expectError(
@@ -187,6 +196,8 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     cl.set(.eager_v2, "1");
     cl.set(.unretained_cb, "1");
     cl.set(.strict_cow, "1");
+    cl.set(.mlx_enable_tf32, "0");
+    cl.set(.mlx_disable_compile, "1");
     cl.set(.backend_path, "/tmp/b1:/tmp/b2");
     cl.set(.cuda_rms_threads, "128:64,max:256");
 
@@ -197,6 +208,8 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     try std.testing.expectEqual(true, cfg.get(.eager_v2));
     try std.testing.expectEqual(true, cfg.get(.unretained_cb));
     try std.testing.expectEqual(true, cfg.get(.strict_cow));
+    try std.testing.expectEqual(false, cfg.get(.mlx_enable_tf32));
+    try std.testing.expectEqual(true, cfg.get(.mlx_disable_compile));
     try std.testing.expectEqualStrings("/tmp/b1:/tmp/b2", cfg.get(.backend_path).?);
     // Non-qpk / deleted names (such as QPK_ENDPOINT or QUICKSILVER_BACKEND) are never read by `.qpk`.
     const QpkOnlyLookup = struct {

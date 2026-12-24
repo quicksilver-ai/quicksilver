@@ -6940,6 +6940,7 @@ pub fn sdpaMlxMapWithOpts(
     has_sinks: bool,
     window_size: i32,
     force_fused: bool,
+    enable_tf32: bool,
 ) ?SdpaMlxBf16MapResult {
     const B = shape.B;
     const HQ = shape.H;
@@ -6951,7 +6952,7 @@ pub fn sdpaMlxMapWithOpts(
 
     const has_mask = is_causal or has_mask_arr;
     const has_extra = has_mask_arr or has_sinks or window_size > 0;
-    const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, has_sinks, window_size, false, force_fused, false);
+    const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, has_sinks, window_size, false, force_fused, enable_tf32);
     if (info.backend != .metal and choice != .unfused) return null;
 
     if (shape.dtype != .bfloat16) {
@@ -6971,12 +6972,12 @@ pub fn sdpaMlxMapWithOpts(
         .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) }
     else
         .vector;
-    const split_fallback: SdpaMlxBf16Kernel = if (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32)
+    const vec_extra_ok = if (has_extra) (supportsStockSdpaVectorBf16(D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
+    const split_fallback: SdpaMlxBf16Kernel = if (vec_extra_ok and (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32))
         vector_fallback
     else
         .unfused;
-    const vec_extra_ok = if (has_extra) (supportsStockSdpaVectorBf16(D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
-    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256) .unfused else if (has_extra) null else .generic;
+    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256 or has_extra) .unfused else .generic;
 
     return switch (choice) {
         .unfused => .{ .available = .unfused },
@@ -6991,11 +6992,11 @@ pub fn sdpaMlxMapWithOpts(
         .vector_2pass => if (vec_extra_ok)
             .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) } }
         else
-            recordUnavailableSdpaChoice(.vector_2pass, if (D > 256) .unfused else if (has_extra) null else .unfused),
+            recordUnavailableSdpaChoice(.vector_2pass, .unfused),
         .vector => if (vec_extra_ok)
             .{ .available = .vector }
         else
-            recordUnavailableSdpaChoice(.vector, if (D > 256) .unfused else if (has_extra) null else .unfused),
+            recordUnavailableSdpaChoice(.vector, .unfused),
         .full_nax => blk_fn: {
             if (is_causal and !has_mask_arr and SQ > SK) {
                 break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);
@@ -7027,7 +7028,7 @@ pub fn sdpaMlxMap(
     has_mask_arr: bool,
     force_fused: bool,
 ) ?SdpaMlxBf16MapResult {
-    return sdpaMlxMapWithOpts(info, shape, is_causal, has_mask_arr, false, -1, force_fused);
+    return sdpaMlxMapWithOpts(info, shape, is_causal, has_mask_arr, false, -1, force_fused, false);
 }
 
 /// Single dtype-aware SDPA kernel selector delegating to `sdpaMlxMap` (#1395).
@@ -7070,7 +7071,7 @@ pub fn sdpaMlxBf16MapWithOpts(
         .D = D,
         .V_D = D,
         .dtype = .bfloat16,
-    }, is_causal, has_mask_arr, has_sinks, window_size, force_fused);
+    }, is_causal, has_mask_arr, has_sinks, window_size, force_fused, false);
 }
 
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (including sinks and sliding window).

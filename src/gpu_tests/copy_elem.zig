@@ -4287,3 +4287,239 @@ test "gpu: #1445 cross-dtype mlx_full and mlx_pad convert scalars in Stock GPU c
     }
     try case.finish();
 }
+
+test "gpu: #1369 part2 #9 slice_update_add broadcasts size-1 axes as stride 0 (nd2)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1369_2009 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .u0 = 1, .u1 = 1, .u2 = 1 }, .{
+        .one = &.{ .u0, .u1, .u2 },
+        .equal = &.{ .{ .u0, .u1 }, .{ .u0, .u2 }, .{ .u1, .u2 } },
+    });
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // #9: slice_update_add on src [2,1,3,8], update [1,1,1,4], stop {2,1,3,4}.
+    // MLX zeroes update strides on size-1 axes -> collapses to nd2 [6,4] (not nd3 [2,3,4]).
+    var src_h: [2 * 1 * 3 * 8]f32 = undefined;
+    for (&src_h, 0..) |*v, i| v.* = @floatFromInt(i);
+    const upd_h = [_]f32{ 10, 20, 30, 40 };
+    const src_arr = try mlxLiteral(&case, "s9_src", f32, .float32, &.{ 2, 1, 3, 8 }, &src_h, .default_inner_unit);
+    const upd_arr = try mlxLiteral(&case, "s9_upd", f32, .float32, &.{ 1, 1, 1, 4 }, &upd_h, .default_inner_unit);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_add(
+        &out,
+        src_arr,
+        upd_arr,
+        &[_]c_int{ 0, 0, 0, 0 },
+        4,
+        &[_]c_int{ 2, 1, 3, 4 },
+        4,
+        &[_]c_int{ 1, 1, 1, 1 },
+        4,
+        s,
+    ));
+    try std.testing.expectEqual(@as(u8, 2), m.lastSliceUpdateOpPlanNdimForTest());
+    const got = try elemSlice2EvalAndRead(f32, out, src_h.len);
+    for (0..2) |n| for (0..3) |r| for (0..8) |c| {
+        const idx = (n * 3 + r) * 8 + c;
+        const want: f32 = if (c < 4) src_h[idx] + upd_h[c] else src_h[idx];
+        try std.testing.expectEqual(want, got[idx]);
+    };
+    try case.finish();
+}
+
+test "gpu: #1369 part2 #10a conv_transpose3d stride-2 writes 8 phases directly" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1369_2010 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .u0 = 1 }, .{ .one = &.{.u0} });
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var in_h: [1 * 2 * 2 * 2 * 4]f32 = undefined;
+    for (&in_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.5;
+    var wt_h: [4 * 2 * 2 * 2 * 4]f32 = undefined;
+    for (&wt_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 5)) - 2)) * 0.25;
+    const in_arr = try mlxLiteral(&case, "c10a_in", f32, .float32, &.{ 1, 2, 2, 2, 4 }, &in_h, .default_inner_unit);
+    const wt_arr = try mlxLiteral(&case, "c10a_wt", f32, .float32, &.{ 4, 2, 2, 2, 4 }, &wt_h, .default_inner_unit);
+    const before_concat = m.concatRowsDispatchCountForTest();
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_transpose3d(&out, in_arr, wt_arr, 2, 2, 2, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, s));
+    try std.testing.expectEqual(before_concat, m.concatRowsDispatchCountForTest());
+    const got = try elemSlice2EvalAndRead(f32, out, 1 * 4 * 4 * 4 * 4);
+    for (0..2) |id| for (0..2) |ih| for (0..2) |iw| {
+        for (0..2) |kd| for (0..2) |kh| for (0..2) |kw| {
+            const od = id * 2 + kd;
+            const oh = ih * 2 + kh;
+            const ow = iw * 2 + kw;
+            for (0..4) |oc| {
+                var acc: f32 = 0.0;
+                for (0..4) |ic| {
+                    const xv = in_h[(((id * 2 + ih) * 2 + iw) * 4) + ic];
+                    const wv = wt_h[((((oc * 2 + kd) * 2 + kh) * 2 + kw) * 4) + ic];
+                    acc += xv * wv;
+                }
+                const oidx = (((od * 4 + oh) * 4 + ow) * 4) + oc;
+                try std.testing.expectEqual(acc, got[oidx]);
+            }
+        };
+    };
+    try case.finish();
+}
+
+test "gpu: #1369 part2 #10b conv3d pad_and_slice pads directly from strided input/weight" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1369_2011 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .u0 = 1 }, .{ .one = &.{.u0} });
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var in_h: [1 * 3 * 3 * 3 * 4]f32 = undefined;
+    for (&in_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.25;
+    var wt_h: [4 * 2 * 2 * 2 * 4]f32 = undefined;
+    for (&wt_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 7)) - 3)) * 0.25;
+    const in_arr = try mlxLiteral(&case, "c10b_in", f32, .float32, &.{ 1, 3, 3, 3, 4 }, &in_h, .default_inner_unit);
+    const wt_arr = try mlxLiteral(&case, "c10b_wt", f32, .float32, &.{ 4, 2, 2, 2, 4 }, &wt_h, .default_inner_unit);
+    const perm = [_]c_int{ 0, 2, 1, 3, 4 };
+    var in_tr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(in_tr);
+    var wt_tr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(wt_tr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&in_tr, in_arr, &perm, 5, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&wt_tr, wt_arr, &perm, 5, s));
+    const before_copy = m.copyContigDispatchCountForTest();
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv3d(&out, in_tr, wt_tr, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, s));
+    try std.testing.expectEqual(before_copy, m.copyContigDispatchCountForTest());
+    var out_c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_c);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&out_c, out, false, s));
+    const got = try elemSlice2EvalAndRead(f32, out_c, 1 * 2 * 2 * 2 * 4);
+    for (0..2) |od| for (0..2) |oh| for (0..2) |ow| for (0..4) |oc| {
+        var acc: f32 = 0.0;
+        for (0..2) |kd| for (0..2) |kh| for (0..2) |kw| for (0..4) |ic| {
+            const xv = in_h[((((oh + kh) * 3 + (od + kd)) * 3 + (ow + kw)) * 4) + ic];
+            const wv = wt_h[((((oc * 2 + kh) * 2 + kd) * 2 + kw) * 4) + ic];
+            acc += xv * wv;
+        };
+        try std.testing.expectEqual(acc, got[(((od * 2 + oh) * 2 + ow) * 4) + oc]);
+    };
+    try case.finish();
+}
+
+test "gpu: #1369 part2 #14 isfinite/pad-edge/tile/sdpa-d48 dispatch 0 quickgroup-elem PSOs" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1369_2014 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .u0 = 1 }, .{ .one = &.{.u0} });
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // #14a: mlx_isfinite (f32)
+    {
+        const elem_before = m.elemPsoDispatchCountForTest();
+        const x_h = [_]f32{ 0.0, -0.0, 1.5, -42.0, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), 1e-38 };
+        const x_arr = try mlxLiteral(&case, "f14_in", f32, .float32, &.{8}, &x_h, .default_inner_unit);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isfinite(&out, x_arr, s));
+        const got = try elemTailRead(bool, out, 8);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, true, true, false, false, false, true }, got);
+        try std.testing.expectEqual(elem_before, m.elemPsoDispatchCountForTest());
+    }
+
+    // #14b: mlx_pad edge mode (2D multi-axis)
+    {
+        const elem_before = m.elemPsoDispatchCountForTest();
+        const x_h = [_]f32{ 1, 2, 3, 4, 5, 6 };
+        const x_arr = try mlxLiteral(&case, "p14_in", f32, .float32, &.{ 2, 3 }, &x_h, .default_inner_unit);
+        const pv_h = [_]f32{0.0};
+        const pv = try mlxLiteral(&case, "p14_pv", f32, .float32, &.{}, &pv_h, .default_inner_unit);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&out, x_arr, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 1, 1 }, 2, pv, "edge", s));
+        const got = try elemSlice2EvalAndRead(f32, out, 4 * 6);
+        const want = [_]f32{
+            1, 1, 1, 2, 3, 3,
+            1, 1, 1, 2, 3, 3,
+            4, 4, 4, 5, 6, 6,
+            4, 4, 4, 5, 6, 6,
+        };
+        try std.testing.expectEqualSlices(f32, &want, got);
+        try std.testing.expectEqual(elem_before, m.elemPsoDispatchCountForTest());
+    }
+
+    // #14c: mlx_tile (16B-aligned inner + general u8)
+    {
+        const elem_before = m.elemPsoDispatchCountForTest();
+        const x16_h = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const x16 = try mlxLiteral(&case, "t14_v16", f32, .float32, &.{ 1, 2, 4 }, &x16_h, .default_inner_unit);
+        var out16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_tile(&out16, x16, &[_]c_int{ 1, 1, 3 }, 3, s));
+        const got16 = try elemSlice2EvalAndRead(f32, out16, 24);
+        const want16 = [_]f32{
+            1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4,
+            5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8,
+        };
+        try std.testing.expectEqualSlices(f32, &want16, got16);
+
+        const xu8_h = [_]u8{ 10, 20, 30, 40, 50, 60 };
+        const xu8 = try mlxLiteral(&case, "t14_u8", u8, .uint8, &.{ 2, 3 }, &xu8_h, .default_inner_unit);
+        var out8 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out8);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_tile(&out8, xu8, &[_]c_int{ 2, 2 }, 2, s));
+        const got8 = try elemSlice2EvalAndRead(u8, out8, 24);
+        const want8 = [_]u8{
+            10, 20, 30, 10, 20, 30,
+            40, 50, 60, 40, 50, 60,
+            10, 20, 30, 10, 20, 30,
+            40, 50, 60, 40, 50, 60,
+        };
+        try std.testing.expectEqualSlices(u8, &want8, got8);
+        try std.testing.expectEqual(elem_before, m.elemPsoDispatchCountForTest());
+    }
+
+    // #14e: bf16 SDPA D=48 with sinks + causal mask (previously fell through to qs_sdpa_masked_mlx_bf16 / 2pass).
+    {
+        const elem_before = m.elemPsoDispatchCountForTest();
+        var q_h: [1 * 4 * 2 * 48]u16 = undefined;
+        var k_h: [1 * 2 * 16 * 48]u16 = undefined;
+        var v_h: [1 * 2 * 16 * 48]u16 = undefined;
+        for (&q_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25);
+        for (&k_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 7)) - 3)) * 0.25);
+        for (&v_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 9)) - 4)) * 0.25);
+        const sinks_h = [_]u16{ qs.f32ToBf16(0.5), qs.f32ToBf16(-0.5), qs.f32ToBf16(0.25), qs.f32ToBf16(-0.25) };
+        const q_arr = try mlxLiteral(&case, "sdpa14_q", u16, .bfloat16, &.{ 1, 4, 2, 48 }, &q_h, .default_inner_unit);
+        const k_arr = try mlxLiteral(&case, "sdpa14_k", u16, .bfloat16, &.{ 1, 2, 16, 48 }, &k_h, .default_inner_unit);
+        const v_arr = try mlxLiteral(&case, "sdpa14_v", u16, .bfloat16, &.{ 1, 2, 16, 48 }, &v_h, .default_inner_unit);
+        const s_arr = try mlxLiteral(&case, "sdpa14_s", u16, .bfloat16, &.{4}, &sinks_h, .default_inner_unit);
+        const none = m.mlx_array_new();
+        defer _ = m.mlx_array_free(none);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_arr, k_arr, v_arr, 0.14433757, "causal", none, s_arr, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqual(@as(usize, 1 * 4 * 2 * 48), m.mlx_array_size(out));
+        try std.testing.expectEqual(elem_before, m.elemPsoDispatchCountForTest());
+    }
+
+    try case.finish();
+}

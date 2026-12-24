@@ -1392,6 +1392,23 @@ fn bindAndLaunchScatterAxisWithTicket(
 
 /// Encode `ScatterAxis::eval_gpu` (`mlx_put_along_axis` / `mlx_scatter_add_axis`).
 /// Caller must have already copied `src` into `out_t`.
+var g_scatter_dispatches_for_test: std.atomic.Value(u64) = .init(0);
+var g_scatter_axis_dispatches_for_test: std.atomic.Value(u64) = .init(0);
+
+pub fn scatterDispatchCountForTest() u64 {
+    comptime {
+        if (!@import("builtin").is_test) @compileError("scatterDispatchCountForTest is test-only");
+    }
+    return g_scatter_dispatches_for_test.load(.monotonic);
+}
+
+pub fn scatterAxisDispatchCountForTest() u64 {
+    comptime {
+        if (!@import("builtin").is_test) @compileError("scatterAxisDispatchCountForTest is test-only");
+    }
+    return g_scatter_axis_dispatches_for_test.load(.monotonic);
+}
+
 pub fn encodeScatterAxis(
     ctx: *root.Context,
     enc: *ext.Encoder,
@@ -1404,6 +1421,9 @@ pub fn encodeScatterAxis(
     out_axis_size: i32,
     plan: *const ScatterAxisPlan,
 ) ext.Error!void {
+    if (comptime @import("builtin").is_test) {
+        _ = g_scatter_axis_dispatches_for_test.fetchAdd(1, .monotonic);
+    }
     if (plan.backing == .jit_tail) {
         recordJitTail(plan.kernel_name.slice());
         const src_msl = buildScatterAxisJitSource(ctx.allocator, plan) catch return ext.Error.OutOfMemory;
@@ -1533,6 +1553,9 @@ pub fn encodeScatter(
     axes: []const i32,
     plan: *const ScatterPlan,
 ) ext.Error!void {
+    if (comptime @import("builtin").is_test) {
+        _ = g_scatter_dispatches_for_test.fetchAdd(1, .monotonic);
+    }
     if (plan.backing == .jit_tail) {
         recordJitTail(plan.kernel_name.slice());
         const src_msl = buildScatterJitSource(ctx.allocator, plan) catch return ext.Error.OutOfMemory;

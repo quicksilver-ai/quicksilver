@@ -1,0 +1,21 @@
+# Host-computed ground-truth sha256 digests (`sha256(meta + "\0" + bytes)`) for parity rows
+# where stock MLX itself can produce wrong bytes on some Apple Silicon chips (e.g. #1471).
+# Rules:
+#   - No device list and no tolerance.
+#   - When stock matches `ref_sha256`, the row is compared bit-exact as usual.
+#   - When stock differs from `ref_sha256`, stock is broken on this chip for that row:
+#     parity.py prints chip, row and both hashes and counts the row as "stock wrong here",
+#     never as passed/identical. Any row not listed stays strict.
+#   - Every entry must carry a `host:...` reference proving its digest was computed on the host.
+id	issue	ref_sha256	host_ref
+scan.cumsum.dense.axis1.all.uint8.3x133	#1471	0e3b6fdc59bd1f3e85caa467afdfcacc54840db94f4be195ddfa071db4a260de	host:f_scan(op=sum,dtype=uint8,shape=3x133,seed=101,variants=4)
+scan.cumsum.dense.axis1.all.int8.3x133	#1471	921d80317b6b442dc74fdcbf2b5a9ae027af81ebcf607f79a8ede7d02d3331b8	host:f_scan(op=sum,dtype=int8,shape=3x133,seed=101,variants=4)
+scan.cumprod.dense.axis1.all.bool.3x133	#1471	a2f11b3f96507d1fbdf141b51e4b6a4b2948ac9a0a029da33cc98ce98b49214a	host:f_scan(op=prod,dtype=bool,shape=3x133,seed=101,variants=4)
+scan.cumprod.dense.axis1.all.uint8.3x133	#1471	6c8fa1a5203438e6ba9fe4be0ffa3dcebaba5d8c3a65293c7339c08279ae89a1	host:f_scan(op=prod,dtype=uint8,shape=3x133,seed=101,variants=4)
+scan.cumprod.dense.axis1.all.int8.3x133	#1471	d5eb4cfb2a85bb06dc1f90339c21fbaa24f6bd2f4addaa8bb4eb37f45b9f06a7	host:f_scan(op=prod,dtype=int8,shape=3x133,seed=101,variants=4)
+scan.cummax.dense.axis1.all.bool.3x133	#1471	1957ac80ff7de1ee9b3458397a63aecb7a754635b35f85b099169b316c50893d	host:f_scan(op=max,dtype=bool,shape=3x133,seed=101,variants=4)
+scan.cummax.dense.axis1.all.uint8.3x133	#1471	2ebc1a47c9264064bd61cc754530b2a3f8eff37d271306f9584acc300db1ad27	host:f_scan(op=max,dtype=uint8,shape=3x133,seed=101,variants=4)
+scan.cummax.dense.axis1.all.int8.3x133	#1471	240e328bc2792403e93d0b98f2998fe3b1e8324c1792305ac3ddc43baabaaea2	host:f_scan(op=max,dtype=int8,shape=3x133,seed=101,variants=4)
+scan.cummin.dense.axis1.all.bool.3x133	#1471	a2f11b3f96507d1fbdf141b51e4b6a4b2948ac9a0a029da33cc98ce98b49214a	host:f_scan(op=min,dtype=bool,shape=3x133,seed=101,variants=4)
+scan.cummin.dense.axis1.all.uint8.3x133	#1471	b6bf52306cce110e0088d7083de58180117a839727e014391b2993cab5ea1ada	host:f_scan(op=min,dtype=uint8,shape=3x133,seed=101,variants=4)
+scan.cummin.dense.axis1.all.int8.3x133	#1471	4f493a0aefab6f4ae45c7996cd5b2f470f5cd19bc2705ea887d35afaacac6fbd	host:f_scan(op=min,dtype=int8,shape=3x133,seed=101,variants=4)
