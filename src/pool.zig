@@ -923,10 +923,7 @@ pub const SlabPool = struct {
         var target: usize = if (class_opt) |cidx|
             self.max_pool_bytes -| CLASS_SIZES[cidx]
         else if (is_exact)
-            if (miss_bytes <= MAX_POOLED_BYTES)
-                self.max_pool_bytes -| miss_bytes
-            else
-                self.max_pool_bytes // > 1 GiB exact buffers never enter `exact_idle`.
+            self.max_pool_bytes // Release evicts down to `max_pool_bytes - capacity` only if an exact buffer actually parks.
         else
             @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
         if (self.memory_limit_ptr) |ml| {

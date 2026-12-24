@@ -18639,7 +18639,7 @@ test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2
     }
 }
 
-test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and free-on-release" {
+test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and first-free release" {
     const FakeExact = struct {
         var dev_raw: u8 = 0;
         var queue_raw: u8 = 0;
@@ -19092,6 +19092,10 @@ test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated
         }
         if (req_idx >= 3) {
             try std.testing.expectEqual(allocs_s1_before, FakeReuse.alloc_count.load(.acquire));
+            // Exact parked check: all 72 S1 were popped; only 72 S2 remain (0 bytes of B_{k-1}).
+            try std.testing.expectEqual(BUFS_PER_STEP * s2, pool.pooledBytes());
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
         }
 
         // Stage B: extend S1 -> S2 (frees S1)
@@ -19105,6 +19109,8 @@ test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated
         if (req_idx >= 3) {
             try std.testing.expectEqual(allocs_s2_before, FakeReuse.alloc_count.load(.acquire));
         }
+        // Req 1 frees S1 for the first time (0 parked); Req 2..8 park exactly 72 S1 (0 bytes of S2 or B_{k-1}).
+        try std.testing.expectEqual(if (req_idx == 1) @as(usize, 0) else BUFS_PER_STEP * s1, pool.pooledBytes());
 
         // Stage C: merge into growing batch B_k (frees B_{k-1} and S2)
         const bk_size: usize = (req_idx + 1) * s2;
@@ -19116,8 +19122,8 @@ test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated
             req_kv[i] = null;
             batch_kv[i] = pb;
         }
-        // Growing B_{k-1} buffers must never park: pooled bytes <= 72*s1 + 72*s2.
-        try std.testing.expect(pool.pooledBytes() <= BUFS_PER_STEP * (s1 + s2));
+        // Exact byte proof: growing B_{k-1} buffers park 0 bytes (Req 1: 0; Req 2..8: exactly 72*(s1+s2)).
+        try std.testing.expectEqual(if (req_idx == 1) @as(usize, 0) else BUFS_PER_STEP * (s1 + s2), pool.pooledBytes());
     }
     for (&batch_kv) |*slot| {
         pool.release(slot.*.?);
@@ -19187,6 +19193,22 @@ test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated
     pool.release(e_nolim2);
     try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
     _ = pool.setCacheLimit(prev_lim);
+
+    // 6b. B1 regression (#1514): an exact miss of a never-freed size must NOT evict regular
+    //     size-class slabs when the pool is full at `setCacheLimit(X)` (release evicts only if
+    //     a buffer actually parks; a growing cache miss must leave size-class buckets untouched).
+    const prev_lim_b1 = pool.setCacheLimit(256 * 1024);
+    var b1_regs: [4]qs.pool.PooledBuf = undefined;
+    for (0..4) |i| b1_regs[i] = try pool.acquireForGpu(64 * 1024);
+    for (b1_regs) |r| pool.release(r);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), pool.pooledBytes());
+    const b1_exact = try pool.acquireExact(128 * 1024, .idle);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), pool.pooledBytes());
+    pool.release(b1_exact);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), pool.pooledBytes());
+    _ = pool.setCacheLimit(prev_lim_b1);
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
 
     // 7. Residency hold safety: an exact buffer parked while foreign-GPU-held (`acquireOpen` +
     //    `promoteOpenToGpu` => `gpu_holds == 1, foreign_holds == 1`) must NOT be popped by

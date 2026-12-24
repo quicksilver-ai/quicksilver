@@ -14992,7 +14992,8 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
 
 /// Explicit page-exact GPU array allocation (`#1514`): allocates an uninitialized GPU array
 /// backed by `SlabPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
-/// 16 KiB page-rounded, full ledger admission + backpressure + residency, freed on release).
+/// 16 KiB page-rounded, full ledger admission + backpressure + residency, demand-bounded same-size
+/// reuse on release).
 /// Refuses calls inside an active `NativeDirectSession` / capture session (`UnsupportedOperation`).
 pub fn qs_mlx_empty_exact(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype) callconv(.c) c_int {
     if (tls_session != null) return failOpErr("qs_mlx_empty_exact", ext.Error.UnsupportedOperation, &.{});
