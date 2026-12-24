@@ -23319,7 +23319,8 @@ pub fn mlx_fast_metal_kernel_config_free(c: mlx_fast_metal_kernel_config) callco
 
 pub fn mlx_fast_metal_kernel_config_set_grid(c: mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_set_grid", "null handle", &.{})));
-    if (x <= 0 or y <= 0 or z <= 0) return failOp("mlx_fast_metal_kernel_config_set_grid", "invalid argument", &.{});
+    // A 0 is valid: an empty input gives an empty grid, and MLX dispatches no threads.
+    if (x < 0 or y < 0 or z < 0) return failOp("mlx_fast_metal_kernel_config_set_grid", "negative grid size", &.{});
     cfg.grid = .{ @intCast(x), @intCast(y), @intCast(z) };
     return 0;
 }
@@ -23585,6 +23586,12 @@ pub fn mlx_fast_metal_kernel_apply(
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.outputTensor();
             const outs = out_ts[0..out_bs.len];
+            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) {
+                if (init_v) |v| for (outs) |o| {
+                    if (o.elemCount() > 0) try root.ops.fillAny(ctx.dev, &ctx.pipelines, enc, o, v);
+                };
+                return;
+            }
             return ext.custom_kernel.dispatchPsoRwNamed(
                 ctx.dev,
                 &ctx.pipelines,
