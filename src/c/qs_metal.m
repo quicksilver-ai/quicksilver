@@ -546,7 +546,7 @@ static long resolve_residency_refresh_ms(void) {
     return 1000;
 }
 
-QS_HIDDEN void* qs_queue_create(void* dev) {
+QS_HIDDEN void* qs_queue_create(void* dev, int enable_residency_sets) {
     if (dev == NULL) {
         set_err("qs_queue_create: null device");
         return NULL;
@@ -570,6 +570,10 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
         // of GPU idle, causing a 330-650 ms kernel re-wire stall on the next 18K prefill.
         // Mirror MLX's 1000 ms periodic `[rs requestResidency]` renewal so wired weights
         // stay resident across idle gaps.
+        // `enable_residency_sets` comes from single owner `quickdevice` (`qd_observe.m`);
+        // calling `newResidencySetWithDescriptor:` on non-Metal3 / paravirtual devices
+        // aborts under `MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert`.
+        if (enable_residency_sets != 0) {
         if (@available(macOS 15, *)) {
             MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
             rdesc.initialCapacity = 4096;
@@ -623,6 +627,7 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
                     st->rs = rs;
                 }
             }
+        }
         }
         return (void*)st;
     }

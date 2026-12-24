@@ -101,7 +101,7 @@ test "gpu: objc_pool HOT zero-autorelease measurement (primed bare thread, contr
             fn init() !@This() {
                 const dev = C.call(.qs_device_default, .{}) orelse return error.NoMetalDevice;
                 errdefer C.call(.qs_device_release, .{dev});
-                const queue = C.call(.qs_queue_create, .{dev}) orelse return error.QueueCreateFailed;
+                const queue = C.call(.qs_queue_create, .{ dev, @as(c_int, 0) }) orelse return error.QueueCreateFailed;
                 errdefer C.call(.qs_queue_release, .{queue});
                 var max_tg: u32 = 0;
                 var simd_w: u32 = 0;

@@ -85,7 +85,7 @@ test "bench: objc_pool set_bytes and barrier_buffers pooled vs unpooled" {
 
     const dev = S.C.call(.qs_device_default, .{}) orelse return error.NoMetalDevice;
     defer S.C.call(.qs_device_release, .{dev});
-    const queue = S.C.call(.qs_queue_create, .{dev}) orelse return error.QueueCreateFailed;
+    const queue = S.C.call(.qs_queue_create, .{ dev, @as(c_int, 0) }) orelse return error.QueueCreateFailed;
     defer S.C.call(.qs_queue_release, .{queue});
 
     var payload: [4096]u8 = undefined;
