@@ -27,7 +27,7 @@ Both models are in memory at the same time.
 the two runs are equal in every recorded call. If the inputs differ and no recorded operation explains it, `cmp` says so:
 the cause is then a function that the script does not record yet. Add it to the lists at the top.
 
-Before you fix the operation, add a red row for it to `parity-cases.tsv`, and its entry to `parity-known-red.tsv`.
+Before you fix the operation, add a red row for it to `scripts/abi/cases/<op>.tsv`, and its entry to `scripts/abi/known-red/<op>.tsv`.
 
 **What it does not show**
 

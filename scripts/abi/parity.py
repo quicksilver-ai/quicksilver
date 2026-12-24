@@ -1,9 +1,11 @@
 """Bit-exact parity of libquicksilver's mlx_* exports against stock MLX.
 
-scripts/abi/parity-cases.tsv is the one case table. Each row is one compared output. This script
-renders the table into cases.inc for parity.c, compiles parity.c once per provider against that
-provider's headers, runs each in its own process and compares every row's bytes.
-scripts/abi/parity-known-red.tsv lists the rows known red on main, each with its owning issue and
+scripts/abi/cases/*.tsv is the case table (one file per op area). Each row is one compared output.
+scripts/abi/forms/*.c holds the C form definitions and their `// FORM:` row-schema headers. This
+script renders cases/*.tsv into cases.inc and forms/*.c into forms.inc for parity.c, compiles
+parity.c once per provider against that provider's headers, runs each in its own process and
+compares every row's bytes.
+scripts/abi/known-red/*.tsv lists the rows known red on main, each with its owning issue and
 quicksilver's output digest: the run fails if any other row differs, or if a listed row passes or
 changes bytes.
 
@@ -17,6 +19,7 @@ changes bytes.
   parity.py --print                          print the per-symbol test map TSV to stdout
 """
 import argparse
+import ast
 import ctypes
 import hashlib
 import io
@@ -33,7 +36,9 @@ import tempfile
 here = Path(__file__).resolve().parent
 root = here.parents[1]
 native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_text()))
-TABLE = here/'parity-cases.tsv'
+CASES_DIR = here/'cases'
+FORMS_DIR = here/'forms'
+TABLE = CASES_DIR
 SMOKE = here/'parity-smoke.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
@@ -63,353 +68,166 @@ def scaffold(name):
 
 # What each form reads from its row: (seeds, (min rank, max rank), param). param is None for '-',
 # 'dtype' for a dtype make() builds, 'int' for a decimal int below 2^31, or the tuple of integers
-# the form accepts. Rows with dtype '-' have rank 0.
+# the form accepts. Rows with dtype '-' have rank 0. Non-generic forms declare this directly in
+# scripts/abi/forms/*.c via `// FORM: <name> seeds=<n> rank=<lo>..<hi> param=<spec>`.
 ANY = (1, 6)
-# quantize_bits and dequantize_bits: param = bits*10000 + group_size*10 + part (0 packed, 1 scales,
-# 2 biases; dequantize_bits takes part 0).
-QUANT_BITS = tuple(b*10000 + g*10 + p for b in (2, 3, 4, 5, 6, 8) for g in (32, 64, 128) for p in (0, 1, 2))
-FORMS = {
+GENERIC_FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
+    'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'unary_hashed': (1, ANY, None), 'binary_hashed': (2, ANY, None),
     'unary_special': (1, (1, 1), None), 'binary_special': (2, (1, 1), None),
-    'unary_all16': (1, (1, 1), None), 'round_all16': (0, (1, 1), (0, 1, 2)),
-    'round_decimals': (1, ANY, (0, 1, -1)),
-    'unary_strided_1d': (1, (1, 1), (0, 1, 2, 3)), 'unary_strided_2d': (1, (2, 2), (0, 1, 2, 3)),
-    'unary_strided_3d': (1, (3, 3), (0, 1, 2, 3)), 'unary_strided_4d': (1, (4, 4), (0, 1, 2, 3)),
-    'zeros_like': (1, ANY, None), 'zeros_like_dtype': (1, ANY, 'dtype'),
-    'ones_like': (1, ANY, None), 'ones_like_dtype': (1, ANY, 'dtype'),
-    'ones_like_edge': (0, (2, 2), (0, 1, 2)),
-    'cumsum_flat': (1, ANY, tuple(range(10))),
-    'outer_1d': (2, (1, 1), tuple(range(6))),
-    'outer_refusals': (1, (2, 2), None),
-    'meshgrid_op': (2, (1, 1), tuple(range(13))),
-    'repeat_flat': (1, ANY, tuple(range(7))),
-    'tril_op': (1, (2, 4), (0, 8, 9, 10, 11, 12, 20)),
-    'triu_op': (1, (2, 4), (0, 8, 9, 10, 11, 12, 20)),
-    'tri_edge': (0, (2, 2), (0, 1, 2, 3, 4)),
-    'eye_op': (0, (2, 2), (0, 8, 9, 10, 11, 12, 20, 30, 31)),
-    'eye_refusals': (0, (0, 0), None),
-    'roll_op': (1, ANY, tuple(range(14))),
-    'roll_refusals': (1, (2, 2), None),
-    'argmax_flat': (1, ANY, tuple(range(6))),
-    'linspace': (0, (1, 1), (0, 1, 2, 3, 4)), 'thread_local_stream': (1, ANY, None),
-    'sum_axes': (1, (3, 3), tuple(range(8))), 'split_sections': (1, (3, 3), tuple(range(8))),
-    'split_sections_shapes': (1, (3, 3), tuple(range(8))), 'axes_refusals': (1, (3, 3), None),
-    'max_axes': (1, (3, 3), tuple(range(8))), 'min_axes': (1, (3, 3), tuple(range(8))),
-    'minmax_special': (0, (2, 2), (0, 1, 2)),
-    'all_axis': (1, (2, 3), (0, 1, 2)), 'all_axes': (1, (3, 3), tuple(range(8))),
-    'any_all': (1, ANY, (0, 1)), 'any_axis': (1, (2, 3), (0, 1, 2)),
-    'any_axes_3d': (1, (3, 3), tuple(range(8))),
-    'var_all': (1, ANY, tuple(range(5))), 'std_all': (1, ANY, tuple(range(5))),
-    'var_axis': (1, (2, 3), tuple(range(5))), 'std_axis': (1, (2, 3), tuple(range(5))),
-    'var_axes': (1, (3, 3), tuple(range(8))), 'std_axes': (1, (3, 3), tuple(range(9))),
-    'var_empty': (0, (0, 0), (0, 1, 2, 3)), 'all_any_empty': (0, (0, 0), (0, 1, 2, 3)),
-    'prod_all': (1, ANY, (0, 1)), 'prod_axis': (1, (2, 3), (0, 1, 2, 3)),
-    'prod_axes': (1, (3, 3), tuple(range(8))), 'prod_empty': (0, (0, 0), 'dtype'),
-    'prod_special': (0, (2, 2), (0, 1)), 'stock_red': (1, (2, 4), tuple(range(15))),
-    'reduce_new_refusals': (1, (3, 3), None),
-    'slice_update_op': (2, (2, 2), tuple(range(24))),
-    'slice_update_op_tr': (2, (4, 4), tuple(range(8))),
-    'slice_update_unit_bcast': (2, (4, 4), (0, 1, 2, 3, 4)),
-    'slice_update_neg': (2, (2, 2), (0, 1)),
-    'slice_update_op_special': (0, (2, 2), (0, 1, 2, 3)),
-    'slice_update_op_nan_bits': (0, (2, 2), (0, 1, 2, 3)),
-    'slice_update_op_refusals': (2, (2, 2), None),
-    'slice_update_refusals': (2, (2, 2), None),
-    'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(17))), 'gather_refusals': (1, (3, 3), None),
-    'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
-    'unflatten': (1, (3, 3), tuple(range(7))), 'unflatten_refusals': (1, (3, 3), None),
-    'random_split_num': (1, (2, 2), (1, 3)), 'clear_streams': (1, ANY, None),
-    'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
-    'logsumexp_axes': (1, (3, 3), tuple(range(7))), 'logsumexp': (1, ANY, (0, 1)),
-    'logsumexp_special': (0, (2, 2), (0, 1)), 'logsumexp_refusals': (1, (3, 3), None),
-    'logsumexp_raw_axes': (1, (2, 2), None), 'logsumexp_order': (0, (2, 2), None),
-    'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
-    'cumprod_refusals': (1, (3, 3), None),
-    'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
-    'hadamard': (1, ANY, tuple(range(7))), 'fftshift': (1, (2, 2), (0, 1, 2, 3, 10, 11, 12, 13)),
-    'fftfreq': (0, (1, 1), (0, 1, 2)), 'fft_hadamard_refusals': (1, (2, 2), None),
-    'fft_1369': (0, (1, 3), (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33)),
-    'conv': (2, (3, 5), 'int'), 'conv_refusals': (1, (4, 4), None),
-    'scan': (1, ANY, 'int'), 'scan_special': (1, (1, 1), (0, 1, 2, 3, 4)), 'scan_refusals': (1, (3, 3), None),
-    'f64_binary': (2, (2, 2), tuple(range(7))), 'f64_binary_bcast': (2, (2, 2), None),
-    'f64_binary_mixed': (2, (2, 2), (0, 1)), 'f64_binary_special': (0, (1, 1), (0, 1, 2)),
-    'f64_negative': (1, (2, 2), None), 'f64_linspace': (0, (1, 1), (0, 1, 2)),
-    'f64_zeros_like': (1, (2, 2), (0, 1, 2, 3)), 'f64_astype_from': (1, (2, 2), 'dtype'),
-    'f64_astype_to': (1, (2, 2), None), 'f64_gpu_to_f64': (1, (2, 2), None),
-    'f64_views': (2, (2, 2), tuple(range(28))), 'f64_scalars': (0, (0, 0), None),
-    'inf_preds': (1, (2, 2), (0, 1, 2, 3, 4, 5)),
-    'nan_to_num_op': (1, (2, 2), (0, 1, 2, 3)),
-    'diff_op': (1, (2, 3), tuple(range(8))),
-    'flip_op': (1, (1, 3), tuple(range(9))),
-    'median_op': (1, (1, 3), tuple(range(7))),
-    'matrix_transpose_op': (1, (2, 4), (0, 1)),
-    'atleast_op': (1, (1, 3), tuple(range(9))),
-    'tri_op': (0, (2, 2), (0, 8, 9, 10, 11, 12, 20, 30, 31)),
-    'diag_op': (1, (1, 2), (8, 9, 10, 11, 12, 30, 31, 32, 33)),
-    'diagonal_op': (1, (2, 3), tuple(range(7))),
-    'trace_op': (1, (2, 3), tuple(range(6))),
-    'f64_load': (1, (2, 2), None),
-    'f64_gpu_refusals': (1, (2, 2), None), 'f64_device_refusals': (1, (2, 2), None),
-    'f64_full_pad': (1, (1, 1), (0, 1, 2)), 'f64_item_raw': (0, (0, 0), None),
-    'f64_meta': (1, (2, 2), None),
-    'f64_astype_oor': (0, (1, 1), 'dtype'), 'f64_astype_bf16_round': (0, (1, 1), None),
-    'f64_maxmin_tail': (0, (1, 1), (0, 1, 2, 3)),
-    'f64_power_layout': (2, (2, 3), tuple(range(7))), 'f64_tostring': (0, (0, 0), None),
-    'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
-    'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
-    'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'metal_capture': (0, (0, 0), None), 'limits': (0, (0, 0), None),
-    'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None), 'custom_kernel_exp': (1, (1, 1), None),
-    'custom_bf16_precise_exp': (0, (1, 1), None), 'custom_bf16_math': (0, (1, 1), None),
-    'compile_clear_cache_refusal': (0, (0, 0), None),
-    'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
-    'save_safetensors_suffix': (1, ANY, None),
-    'layout_strides': (1, (3, 3), tuple(range(9))), 'layout_sum': (1, (3, 3), tuple(range(9))),
-    'layout_value': (1, (3, 3), tuple(range(9))),
-    'save_npy': (1, ANY, (0, 1, 2)), 'save_npy_writer': (1, ANY, (0, 1, 2)), 'load_npy_reader': (1, ANY, (0, 1, 2)),
-    'safetensors_stream': (1, ANY, (0, 1, 2)), 'runtime_text': (0, (0, 0), None),
-    'save_safetensors_empty_path': (1, ANY, None),
-    'save_safetensors_header_key_order': (1, ANY, None),
-    'save_safetensors_entry_field_order': (1, ANY, None),
-    'save_safetensors_empty_metadata': (1, ANY, None),
-    'save_safetensors_null_metadata': (1, ANY, None),
-    'save_safetensors_float64': (0, (0, 0), None),
-    'save_safetensors_data_order': (1, ANY, None),
-    'save_safetensors_invalid_utf8': (1, ANY, None),
-    'save_safetensors_metadata_tensor_name': (1, ANY, None),
-    'save_safetensors_empty_map': (0, (0, 0), None),
-    'save_safetensors_error_handler_current': (1, ANY, None),
-    'any_axes': (2, (2, 2), None), 'mean_axes': (1, (2, 2), None), 'where': (2, (2, 2), None),
-    'where_layout': (1, ANY, tuple(range(13)) + tuple(range(20, 33)) + tuple(range(40, 53))),
-    'where_strides': (1, ANY, tuple(range(13)) + tuple(range(20, 33)) + tuple(range(40, 53))),
-    'where_sum': (1, (2, 2), (0, 1)),
-    'where_edge': (0, (0, 0), (0, 1, 2)),
-    'arange_edge': (0, (0, 1), (0, 1, 2, 3)),
-    'logsumexp_layout': (1, (3, 3), tuple(range(8)) + tuple(range(10, 18)) + tuple(range(20, 28))),
-    'random_bits_key': (1, ANY, tuple(k*10 + w for k in range(3) for w in (1, 2, 4))),
-    'random_split_default': (1, ANY, (0, 1)), 'random_uniform_bounds': (1, (2, 2), (0, 1)),
-    'random_uniform_refusals': (0, (0, 0), None), 'random_randint_bounds': (1, ANY, tuple(range(5))),
-    'random_bernoulli': (1, (2, 2), tuple(range(5))), 'random_truncated_normal': (1, (2, 2), (0, 1)),
-    'random_gumbel': (1, ANY, None), 'random_laplace': (1, ANY, (0, 1, 2, 3)),
-    'random_permutation': (1, ANY, (0, 1, 2)),
-    'random_categorical_case': (2, ANY, tuple(range(6)) + tuple(range(10, 16))),
-    'searchsorted': (2, (1, 1), tuple(range(8)) + tuple(range(10, 18))),
-    'searchsorted_nan': (0, (1, 1), (0, 1)), 'searchsorted_refusals': (0, (0, 0), None),
-    'divmod': (2, ANY, tuple(k*20 + i for k in range(3) for i in range(11))),
-    'divmod_edge': (0, (0, 0), (0, 1, 2)), 'cross_entropy': (1, (0, 2), tuple(range(7))),
-    'cross_entropy_refusals': (0, (0, 0), None),
-    'take': (2, (2, 2), None), 'take_axis': (2, (2, 2), None), 'take_along_axis': (2, (2, 2), None),
-    'swapaxes': (1, (2, 2), None), 'transpose_axes': (1, (2, 2), None), 'expand_dims': (1, ANY, None),
-    'expand_dims_axes': (1, (2, 3), (0, 1)), 'expand_dims_axes_strides': (1, (2, 3), (0, 1, 2)),
-    'squeeze_axes': (1, (4, 4), (0, 1, 2)), 'squeeze_axes_strides': (1, (4, 4), (0, 1)),
-    'squeeze_axis': (1, (4, 4), (0, 1)), 'broadcast_arrays': (4, (4, 4), tuple(range(10))),
-    'tostring': (1, ANY, (0, 1, 2)), 'tostring_scalar': (1, (0, 0), 'dtype'),
-    'tostring_empty': (0, (0, 0), (0, 1, 2)), 'default_stream': (0, (0, 0), None),
-    'reshape': (1, (2, 2), None), 'broadcast_to': (0, ANY, None), 'as_strided': (1, (2, 2), None),
-    'slice': (1, (2, 2), None), 'slice_update': (2, (2, 2), None), 'repeat_axis': (1, ANY, None),
-    'tile': (1, (2, 2), None), 'tile_ext': (1, (2, 5), (0, 1, 2, 3, 4)), 'arange': (0, (1, 1), None), 'arange_step': (0, (1, 1), tuple(range(10))),
-    'full': (0, ANY, None),
-    'ones': (0, ANY, None), 'zeros': (0, ANY, None), 'cummax_axis': (1, (2, 2), None),
-    'cumsum_axis': (1, (2, 2), None), 'softmax_axes': (1, (2, 2), None),
-    'transpose_add': (1, (2, 2), None), 'transpose_contiguous': (1, (2, 2), None),
-    'astype': (1, ANY, 'dtype'), 'copy_ext1': (1, (2, 4), (0, 1, 6)), 'copy_ext2': (2, (2, 4), (2, 3, 4, 5, 7)), 'layer_norm': (1, ANY, None),
-    'layer_norm_affine': (3, (2, 2), None), 'layer_norm_ext': (3, (2, 2), (0, 1, 2, 3, 4, 5)), 'topk': (1, ANY, None),
-    'topk_axis': (1, (2, 2), None), 'topk_full': (1, (2, 2), (0, 1)), 'sort_stock': (1, (1, 3), (0, 1, 2, 3, 4, 5, 6, 7)), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
-    'concat_mixed': (2, ANY, 'dtype'),
-    **{f'mixed_{op}': (2, ANY, 'dtype') for op in ('add', 'multiply', 'floor_divide', 'remainder', 'power',
-                                                  'left_shift', 'right_shift')},
-    **{f'edges_{op}': (0, (1, 1), None) for op in ('floor_divide', 'remainder', 'power', 'left_shift',
-                                                  'right_shift')},
-    'fedges_floor_divide': (0, (1, 1), None), 'fedges_remainder': (0, (1, 1), None),
-    'fedges_sin': (0, (1, 1), None), 'fedges_cos': (0, (1, 1), None),
-    'edges_sin': (0, (1, 1), None), 'edges_cos': (0, (1, 1), None),
-    'order_maximum': (0, (1, 1), None), 'order_minimum': (0, (1, 1), None),
-    'order_clip': (0, (1, 1), None),
-    'order_reduce_minmax': (0, (2, 2), (0, 1)),
-    'order_cummax': (0, (2, 2), (0, 1, 2, 3)),
-    'order_argmax': (0, (2, 2), None),
-    'argmax_stock': (1, (1, 4), (0, 1, 2, 3, 4, 5)),
-    'order_sort_op': (0, (2, 2), (0, 1, 2)),
-    'order_categorical_nan': (0, (2, 2), None),
-    'order_softmax': (0, (2, 2), (0, 1, 2, 3)),
-    'bf16_edge_fill': (0, (1, 1), tuple(range(6))),
-    'bf16_edge_cast_i32': (0, (1, 1), None),
-    'bf16_edge_binary': (0, (1, 1), (0, 2)),
-    'bf16_edge_reduce': (0, (2, 2), (2, 3)),
-    'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'pad_edge': (1, (2, 3), (0, 1, 2)), 'argpartition_axis': (1, ANY, None), 'partition_axis': (1, ANY, None),
-    'partition_flat': (1, ANY, None), 'argpartition_flat': (1, ANY, None),
-    'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
-    'slice_update_dynamic': (2, (2, 2), None),
-    'slice_dynamic': (1, (1, 4), tuple(range(10))),
-    'slice_update_dynamic_ext': (2, (1, 4), tuple(range(10))),
-    'slice_dynamic_refusals': (2, (2, 2), None),
-    'random_bits_default': (1, ANY, (1, 2, 4)), 'random_split': (1, (1, 1), (0, 1)),
-    'random_bits': (1, ANY, (1, 2, 4)), 'random_uniform': (1, ANY, None), 'random_normal': (1, ANY, None),
-    'random_normal_affine': (1, ANY, None),
-    'random_normal_loc_scale': (1, ANY, (0, 1, 2)), 'random_normal_broadcast': (2, (2, 2), (0, 1, 2, 3, 4)),
-    'random_normal_refusals': (1, (2, 2), None),
-    'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
-    'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
-    'random_ext_1369': (2, (1, 2), tuple(range(8))),
-    'ops_misc_1369': (2, (1, 3), tuple(range(18))),
-    'windows_1369': (0, (0, 1), tuple(range(5))),
-    'tensor_ops_1369': (2, (2, 3), tuple(range(11))),
-    'unique_1369': (0, (2, 2), tuple(range(6))),
-    'linalg_cpu_1369': (0, (0, 2), tuple(range(45))),
-    'linalg_gpu_1369': (2, (1, 3), tuple(range(18))),
-    'linalg_refuse_1369': (1, (0, 0), (0,)),
-    'mvnormal_1369': (1, (0, 0), (0, 1)),
-    'stock_edges_1369': (0, (0, 0), tuple(range(16))),
-    'c64_vecdot_flip': (0, (0, 0), tuple(range(16))),
-    'pad_reflect_taa_1468': (1, (1, 2), tuple(range(13))),
-    'gather_mm': (2, (3, 3), None), 'gather_mm_ext': (2, (4, 4), tuple(range(10))),
-    'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)), 'gated_delta_stock': (4, (4, 4), 'int'),
-    'segmented_mm': (2, (2, 2), None), 'segmented_mm_ext': (2, (3, 3), tuple(range(6))),
-    'block_masked_mm': (2, (2, 2), 'int'), 'block_masked_mm_ext': (2, (4, 4), tuple(range(10))),
-    'qqmm': (2, (2, 2), None),
-    'gather_qqmm': (2, (3, 3), None), 'gemv': (2, (2, 2), None),
-    'matmul_mlx_nt': (2, (2, 2), (3, 7, 17, 37, 64, 128, 256, 4103)),
-    'matmul_wide': (2, (3, 3), (37, 515, 4461, 65540)),
-    'matmul_mn': (2, (4, 4), tuple(range(10))),
-    'addmm_mn': (3, (2, 4), 'int'),
-    'addmm_refusal': (3, (2, 2), 'int'),
-    'matmul_mlx_nn': (2, (2, 2), (1, 3, 37, 67, 515, 2048, 2051, 4096)),
-    'matmul_1d': (2, (4, 4), tuple(range(9))),
-    'addmm': (2, (2, 2), None),
-    'addmm_1d': (3, (4, 4), tuple(range(11))),
-    'matmul_1d_refusals': (1, (1, 1), None),
-    'rms_norm': (2, (4, 4), None), 'rms_norm_mlx_w': (2, (2, 4), (5, 6)),
-    'rms_norm_mlx_nw': (1, (2, 4), (5, 6)), 'rms_norm_w32': (2, (2, 4), (5, 6)),
-    'rms_norm_ext': (2, (2, 2), (0, 1, 2)),
-    'compile_hc_act': (1, (2, 2), None), 'compile_hc_tail': (2, (2, 2), None),
-    'compile_gdn_g': (3, (3, 3), (0, 1)), 'compile_gdn_g_beta': (4, (3, 3), (0, 1, 2, 3)),
-    'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
-    'compile_gelu': (1, ANY, None), 'compile_gelu_approx': (1, ANY, None), 'compile_gelu_fast': (1, ANY, None),
-    'compile_geglu': (2, ANY, None),
-    'compile_relu': (1, (1, 1), None), 'compile_relu2': (1, ANY, None), 'compile_relu6': (1, ANY, None),
-    'compile_log_sigmoid': (1, ANY, None), 'compile_softsign': (1, ANY, None),
-    'compile_mish': (1, ANY, None), 'compile_hardswish': (1, ANY, None),
-    'compile_hard_tanh': (1, ANY, None), 'compile_celu1': (1, ANY, None), 'compile_swiglu_f32': (2, ANY, None),
-    'compile_swiglu_oai': (2, ANY, (0, 1, 2)), 'compile_swiglu_oai_edges': (0, (1, 1), (0, 1)),
-    'compile_trace_once': (1, ANY, (0, 1, 2)),
-    'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
-    'rope_partial': (1, (4, 4), (0, 1, 2, 3)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
-    'rope_freqs': (1, (4, 4), (0, 1, 2, 3, 4, 5, 6)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
-    'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
-    'stock_binary_1362': (2, (0, 4), tuple(range(18))),
-    'stock_indexing_1369': (2, (1, 4), tuple(range(16))),
-    'stock_indexing_refusals': (1, (2, 3), None),
-    'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
-    'softmax_multi': (1, (1, 4), (0, 1, 2, 3, 4, 5)),
-    'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),
-    'sdpa_causal_sinks': (4, (4, 4), None), 'sdpa_gqa': (3, (4, 4), 'int'),
-    'sdpa_prefill': (3, (4, 4), 'int'), 'sdpa_window': (3, (4, 4), 'int'),
-    'sdpa_masked_vec': (4, (4, 4), (0, 1, 2, 3, 4)), 'sdpa_window_vec': (3, (4, 4), 'int'),
-    'sdpa_sinks_gqa': (4, (4, 4), 'int'), 'sdpa_window_sinks': (4, (4, 4), 'int'),
-    'sdpa_prefill_masked': (4, (4, 4), 'int'), 'sdpa_unfused_edge': (4, (4, 4), (0, 1)),
-    'sdpa_asym': (4, (4, 4), 'int'),
-    'quantize': (1, (2, 2), (0, 1, 2)),
-    'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
-    'gather_qmm_sorted': (2, (3, 3), tuple(range(16))),
-    'gather_qmv': (2, (3, 3), tuple(range(13))),
-    'qmm_b6': (2, (2, 2), (256064, 512064, 2048064, 2048128, 4096064, 10001064)),
-    'qmm_b8': (2, (2, 2), (1064, 1128, 32064, 32128, 256064, 256128, 512064, 512128, 544064, 640064, 1000064, 2048064, 2048128, 3584064, 4096064, 8192064, 10001064, 12352064)),
-    'qmm_b8_offset': (2, (2, 2), (256064, 2048064, 12352064)),
-    'qmm_bf16_t': (2, (2, 2), 'int'),
-    'qmm_bf16_t_offset': (2, (2, 2), 'int'),
-    'qmm_bf16_n': (2, (2, 2), 'int'),
-    'qmm_f32_t': (2, (2, 2), 'int'),
-    'qmm_f32_n': (2, (2, 2), 'int'),
-    'qmm_f16_t': (2, (2, 2), 'int'),
-    'qmm_f16_t_offset': (2, (2, 2), 'int'),
-    'qmm_f16_n': (2, (2, 2), 'int'),
-    'quantize_bits': (1, (2, 2), QUANT_BITS),
-    'dequantize_bits': (1, (2, 2), tuple(q for q in QUANT_BITS if q % 10 == 0)),
-    'mxfp_quantize': (1, (2, 2), (0, 1, 2, 3, 4, 5)),
-    'mxfp_dequantize': (1, (2, 2), (0, 1, 2, 3, 4, 5, 6)),
-    'mxfp_qmm': (2, (2, 2), tuple(range(14))),
-    'mxfp_gather_qmm': (2, (2, 2), (0, 1, 2, 3)),
-    'mxfp8_gather_qmm_sorted': (2, (3, 3), tuple(range(12))),
-    'mxfp4_gather_qmm_sorted': (2, (3, 5), tuple(range(14))),
-    'mxfp_refusals': (1, (2, 2), None),
-    'moveaxis': (1, (3, 3), (0, 1, 2)),
-    # param: the fixture tensor (st_tensors in parity.c) or the .npy case (npy_cases).
-    'load_safetensors': (0, (0, 0), tuple(range(14))), 'load_safetensors_maps': (0, (0, 0), None),
-    'load_npy': (0, (0, 0), tuple(range(19))),
+    'unary_all16': (1, (1, 1), None),
 }
-# The oMLX path's quantized projections: x (M,K) is the row, param is the weight's N.
-QMM_N = (1, 32, 64, 256, 512, 640, 2048, 4096, 8192, 12352, 248320)
-FORMS.update({f'qmm_{layout}': (2, (2, 2), QMM_N) for layout in ('b8g64', 'b8g128', 'b6g64', 'b3g128')})
-FORMS.update({f'dequantize_{layout}': (1, (2, 2), None) for layout in ('b8g64', 'b4g32', 'b6g64')})
-FORMS.update({
-    'quantize_b3g128': (1, (2, 2), (0, 1, 2)), 'qmm_b4g64': (2, (2, 2), QMM_N),
-    'qlinear_b8g64': (3, (2, 2), (8,)), 'linear_bias': (3, (2, 2), (8,)),
-    'gather_qmm_canary': (2, (3, 3), (128,)), 'gather_qmm_routes': (2, (3, 3), (1024, 2048)),
-    'sdpa_gqa8_causal': (3, (4, 4), (1, 2, 4, 6, 12, 64, 512)),
-    'sdpa_gqa4_causal': (3, (4, 4), (1, 12, 1024, 1025, 2048)),
-    'sdpa_gqa1_causal': (3, (4, 4), (1025,)),
-    'sdpa_gqa8_nocausal': (3, (4, 4), (4, 6, 12)),
-    'sdpa_gqa8_masked': (4, (4, 4), (1, 6, 12)),
-    'conv1d_dw_k4': (2, (3, 3), (1, 3)),
-    'conv1d_spec': (2, (3, 3), tuple(range(14))),
-    'sdpa_gqa8_fused_refusal': (3, (4, 4), (32,)),
-    'argpartition_last': (1, ANY, (8, 512)), 'put_along_axis_perm': (1, (1, 1), None),
-    'take_along_axis_k8': (2, (2, 2), None), 'take_rows': (2, (2, 2), (1, 4, 8192)),
-    'subtract_rows': (2, (2, 2), None), 'tile_reps': (1, ANY, (4,)),
-    # param: the op, in parity.c's PLE_* order.
-    'ple_i64': (0, (1, 3), tuple(range(11))), 'argsort_ties': (1, (1, 1), None),
-})
+FORM_TAG_RE = re.compile(r'^// FORM: ([a-z][a-z0-9_]*) seeds=(\d+) rank=(\d+)\.\.(\d+) param=(\S+)$')
+FORM_DEF_FN_RE = re.compile(r'^static void f_(\w+)\(const row \*r\)', re.M)
+FORM_DEF_MACRO_RE = re.compile(r'^(?:X?B?|MIXED|EDGE)_FORM\(f_(\w+),', re.M)
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d != 'complex64']
 DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would read 023 as octal
+SIGNED_INT = re.compile(r'-?(?:0|[1-9][0-9]*)')
 MAX_SEED, MAX_ELEMENTS = 2**31 - 1, 2**26
 
 
-def load_table(path=TABLE):
-    text = Path(path).read_bytes().decode()  # not read_text(), which turns \r\n into \n
-    fail = lambda msg: sys.exit(f'{Path(path).name}: {msg}')
-    if '\r' in text or not text.endswith('\n') or '\n\n' in text:
-        fail('lines end in \\n, with no \\r and no blank line')
-    lines = text[:-1].split('\n')
-    if lines[0].split('\t') != COLUMNS:
-        fail('the header must be: ' + '\t'.join(COLUMNS))
-    source = (here/'parity.c').read_text()
-    defined = set(re.findall(r'^static void f_(\w+)\(const row \*r\)', source, re.M))
-    defined |= set(re.findall(r'^(?:X?B?|MIXED|EDGE)_FORM\(f_(\w+),', source, re.M))
-    if defined | set(GENERIC) != set(FORMS):
-        fail(f'FORMS and the forms of parity.c differ: {sorted(set(FORMS) ^ (defined | set(GENERIC)))}')
+def _parse_param_spec(spec, fail):
+    if spec == '-':
+        return None
+    if spec in ('dtype', 'int'):
+        return spec
+    vals = []
+    for tok in spec.split(','):
+        if '..' in tok:
+            parts = tok.split('..')
+            if len(parts) != 2 or not all(SIGNED_INT.fullmatch(p) for p in parts):
+                fail(f'invalid param range {tok!r} in {spec!r}')
+            lo, hi = int(parts[0]), int(parts[1])
+            if lo > hi:
+                fail(f'reversed param range {tok!r} in {spec!r}')
+            vals.extend(range(lo, hi + 1))
+        else:
+            if not SIGNED_INT.fullmatch(tok):
+                fail(f'invalid param token {tok!r} in {spec!r}')
+            vals.append(int(tok))
+    if not vals:
+        fail(f'empty param spec {spec!r}')
+    return tuple(vals)
+
+
+def _c_form_defs(text):
+    return set(FORM_DEF_FN_RE.findall(text)) | set(FORM_DEF_MACRO_RE.findall(text))
+
+
+def load_forms(forms_dir=FORMS_DIR):
+    """Load form schemas from `// FORM:` headers across scripts/abi/forms/*.c (merged with GENERIC)."""
+    forms_dir = Path(forms_dir)
+    fail = lambda msg: sys.exit(f'{forms_dir.name}: {msg}')
+    if forms_dir.is_symlink() or not forms_dir.is_dir():
+        fail('must be a directory, not a symlink or missing')
+    harness_defs = _c_form_defs((here/'parity.c').read_text(encoding='utf-8'))
+    if harness_defs:
+        fail(f'parity.c must not define f_<form> functions (move to scripts/abi/forms/*.c): {sorted(harness_defs)}')
+    entries = sorted(forms_dir.iterdir())
+    files = []
+    for p in entries:
+        if p.is_symlink() or not p.is_file() or p.suffix != '.c':
+            fail(f'expected only regular .c files in {forms_dir.name}/, found {p.name!r}')
+        files.append(p)
+    if not files:
+        fail('no .c form files found')
+    forms = dict(GENERIC_FORMS)
+    for p in files:
+        text = p.read_text(encoding='utf-8')
+        file_fail = lambda msg, _p=p: sys.exit(f'{_p.name}: {msg}')
+        declared = set()
+        for line in text.splitlines():
+            if not line.startswith('// FORM:'):
+                continue
+            m = FORM_TAG_RE.fullmatch(line)
+            if not m:
+                file_fail(f'malformed FORM header: {line!r}')
+            fname, seeds_s, lo_s, hi_s, spec = m.groups()
+            lo, hi = int(lo_s), int(hi_s)
+            if lo > hi or hi > 6:
+                file_fail(f'invalid rank range {lo}..{hi} for form {fname}')
+            if fname in forms:
+                file_fail(f'duplicate form declaration: {fname}')
+            forms[fname] = (int(seeds_s), (lo, hi), _parse_param_spec(spec, file_fail))
+            declared.add(fname)
+        defined = _c_form_defs(text)
+        if declared != defined:
+            file_fail(f'// FORM: headers and C form definitions differ: {sorted(declared ^ defined)}')
+    return forms
+
+
+def render_forms_inc(forms_dir=FORMS_DIR):
+    """Render forms.inc with one #include per sorted scripts/abi/forms/*.c file."""
+    files = sorted(Path(forms_dir).glob('*.c'))
+    return ''.join(f'#include "forms/{p.name}"\n' for p in files)
+
+
+FORMS = load_forms()
+
+
+def load_table(path=CASES_DIR):
+    path = Path(path)
+    if path == CASES_DIR and (here/'parity-cases.tsv').exists():
+        sys.exit('parity-cases.tsv was replaced by scripts/abi/cases/*.tsv; delete the old file')
+    fail = lambda msg: sys.exit(f'{path.name}: {msg}')
+    if path.is_symlink():
+        fail('must not be a symlink')
+    if path.is_dir():
+        files = []
+        for p in sorted(path.iterdir()):
+            if p.is_symlink() or not p.is_file() or p.suffix != '.tsv':
+                fail(f'expected only regular .tsv files in {path.name}/, found {p.name!r}')
+            files.append(p)
+        if not files:
+            fail('no .tsv case files found')
+    elif path.is_file():
+        files = [path]
+    else:
+        fail('must be a regular file or directory, not missing')
     rows = []
-    for line in lines[1:]:
-        row = dict(zip(COLUMNS, line.split('\t')))
-        if len(line.split('\t')) != len(COLUMNS) or not all(row.values()):
-            fail(f'expected {len(COLUMNS)} non-empty columns: {line!r}')
-        rid, form, param = row['id'], row['form'], row['param']
-        exports = row['exports'].split('+')
-        seeds = [] if row['seeds'] == '-' else row['seeds'].split(',')
-        dims = [] if row['shape'] == '-' else row['shape'].split('x')
-        if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z0-9_]+)*', rid) or any(r['id'] == rid for r in rows):
-            fail(f'{rid}: ids are unique, lowercase, dot-separated words')
-        if not set(exports) <= native or len(set(exports)) != len(exports):
-            fail(f'{rid}: exports are distinct native exports')
-        if form not in FORMS:
-            fail(f'{rid}: no form {form} (generic, or f_{form} in parity.c)')
-        if not all(DECIMAL.fullmatch(n) for n in seeds + dims) or any(int(s) > MAX_SEED for s in seeds):
-            fail(f'{rid}: seeds and dims are decimal integers, seeds at most {MAX_SEED}')
-        built = BUILT + ['complex64'] if form == 'fft_1369' else BUILT  # make_fft_input builds complex64 itself
-        if row['dtype'] != '-' and row['dtype'] not in built or (row['dtype'] == '-') != (not dims):
-            fail(f'{rid}: dtype is one of {BUILT}, and dtype and shape are both - or both set')
-        if 0 in map(int, dims) or math.prod(map(int, dims)) > MAX_ELEMENTS:
-            fail(f'{rid}: dims are positive, at most {MAX_ELEMENTS} elements')
-        count, (low, high), kind = FORMS[form]
-        if len(seeds) != count or not low <= len(dims) <= high:
-            fail(f'{rid}: form {form} takes {count} seeds and rank {low} to {high}')
-        if not (param == '-' if kind is None else param in BUILT if kind == 'dtype'
-                else DECIMAL.fullmatch(param) and int(param) <= MAX_SEED if kind == 'int'
-                else DECIMAL.fullmatch(param) and int(param) in kind):
-            fail(f'{rid}: form {form} takes param {kind or "-"}')
-        if form in GENERIC and len(exports) != 1:
-            fail(f'{rid}: a {form} row calls one export')
-        rows.append(dict(row, exports=exports, seeds=seeds, dims=dims))
+    seen_ids = set()
+    for fpath in files:
+        ffail = lambda msg, _p=fpath: sys.exit(f'{_p.name}: {msg}')
+        text = fpath.read_bytes().decode()  # not read_text(), which turns \r\n into \n
+        if '\r' in text or not text.endswith('\n') or '\n\n' in text:
+            ffail('lines end in \\n, with no \\r and no blank line')
+        lines = text[:-1].split('\n')
+        if lines[0].split('\t') != COLUMNS:
+            ffail('the header must be: ' + '\t'.join(COLUMNS))
+        for line in lines[1:]:
+            row = dict(zip(COLUMNS, line.split('\t')))
+            if len(line.split('\t')) != len(COLUMNS) or not all(row.values()):
+                ffail(f'expected {len(COLUMNS)} non-empty columns: {line!r}')
+            rid, form, param = row['id'], row['form'], row['param']
+            exports = row['exports'].split('+')
+            seeds = [] if row['seeds'] == '-' else row['seeds'].split(',')
+            dims = [] if row['shape'] == '-' else row['shape'].split('x')
+            if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z0-9_]+)*', rid) or rid in seen_ids:
+                ffail(f'{rid}: ids are unique, lowercase, dot-separated words')
+            seen_ids.add(rid)
+            if not set(exports) <= native or len(set(exports)) != len(exports):
+                ffail(f'{rid}: exports are distinct native exports')
+            if form not in FORMS:
+                ffail(f'{rid}: no form {form} (generic, or f_{form} in scripts/abi/forms/*.c)')
+            if not all(DECIMAL.fullmatch(n) for n in seeds + dims) or any(int(s) > MAX_SEED for s in seeds):
+                ffail(f'{rid}: seeds and dims are decimal integers, seeds at most {MAX_SEED}')
+            built = BUILT + ['complex64'] if form == 'fft_1369' else BUILT  # make_fft_input builds complex64 itself
+            if row['dtype'] != '-' and row['dtype'] not in built or (row['dtype'] == '-') != (not dims):
+                ffail(f'{rid}: dtype is one of {BUILT}, and dtype and shape are both - or both set')
+            if 0 in map(int, dims) or math.prod(map(int, dims)) > MAX_ELEMENTS:
+                ffail(f'{rid}: dims are positive, at most {MAX_ELEMENTS} elements')
+            count, (low, high), kind = FORMS[form]
+            if len(seeds) != count or not low <= len(dims) <= high:
+                ffail(f'{rid}: form {form} takes {count} seeds and rank {low} to {high}')
+            if not (param == '-' if kind is None else param in BUILT if kind == 'dtype'
+                    else DECIMAL.fullmatch(param) and int(param) <= MAX_SEED if kind == 'int'
+                    else SIGNED_INT.fullmatch(param) and int(param) in kind):
+                ffail(f'{rid}: form {form} takes param {kind or "-"}')
+            if form in GENERIC and len(exports) != 1:
+                ffail(f'{rid}: a {form} row calls one export')
+            rows.append(dict(row, exports=exports, seeds=seeds, dims=dims))
     if not rows:
         fail('no cases')
     return rows
@@ -444,7 +262,8 @@ def require_coverage(covered, total):
 
 def inventory(rows):
     shared = (here/'values.h').read_text()
-    sources = {'stock comparison': shared+(here/'parity.c').read_text()+'\n'+render(rows),
+    forms_text = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(FORMS_DIR.glob('*.c')))
+    sources = {'stock comparison': shared+(here/'parity.c').read_text()+'\n'+forms_text+'\n'+render(rows),
                'ABI smoke': shared+(here.parent/'mlx-abi-smoke.c').read_text(),
                'Metal checks': (here.parent/'metal-inference.c').read_text()}
     lines = ['symbol\ttest_sources\tparity_cases']
@@ -507,45 +326,69 @@ def load_host_dependent(path=HOST_DEPENDENT):
     return gpu_test_ids
 
 
-LEDGER = here/'parity-known-red.tsv'
+KNOWN_RED_DIR = here/'known-red'
+LEDGER = KNOWN_RED_DIR
 LEDGER_COLUMNS = ['id', 'issue', 'quicksilver_sha256']
 STOCK_REF = here/'parity-stock-reference.tsv'
 STOCK_REF_COLUMNS = ['id', 'issue', 'ref_sha256', 'host_ref']
 
 
-def parse_ledger(lines, ids):
+def parse_ledger(lines, ids, label=None):
     """The rows known red on main: id -> (owning issue, quicksilver's output digest). Exactly one
     digest per row: a row whose quicksilver bytes differ by host is not deterministic, so it stays
     a real failure and cannot be listed. Lines starting with '#' are comments. This is the one
-    parser of the ledger; load_ledger() adds the file rules."""
+    parser of the ledger; load_ledger() adds the file/directory rules."""
+    tag = label or LEDGER.name
     for line in lines:
         if '\r' in line or not line:
-            sys.exit(f'{LEDGER.name}: lines end in \\n, with no \\r and no blank line')
+            sys.exit(f'{tag}: lines end in \\n, with no \\r and no blank line')
     lines = [line for line in lines if not line.startswith('#')]
     if not lines or lines[0].split('\t') != LEDGER_COLUMNS:
-        sys.exit(f'{LEDGER.name}: the header must be: ' + '\t'.join(LEDGER_COLUMNS))
+        sys.exit(f'{tag}: the header must be: ' + '\t'.join(LEDGER_COLUMNS))
     ledger = {}
     for line in lines[1:]:
         cols = line.split('\t')
         if len(cols) == 3 and ',' in cols[2]:
-            sys.exit(f'{LEDGER.name}: one digest per row; a host-dependent row cannot be listed: {line!r}')
+            sys.exit(f'{tag}: one digest per row; a host-dependent row cannot be listed: {line!r}')
         if (len(cols) != 3 or cols[0] in ledger or not re.fullmatch(r'#[1-9][0-9]*', cols[1])
                 or not re.fullmatch(r'[0-9a-f]{64}', cols[2])):
-            sys.exit(f'{LEDGER.name}: expected a new id, an issue #N and one sha256 digest: {line!r}')
+            sys.exit(f'{tag}: expected a new id, an issue #N and one sha256 digest: {line!r}')
         ledger[cols[0]] = (cols[1], cols[2])
     if set(ledger) - set(ids):
-        sys.exit(f'{LEDGER.name}: ids not in the table: {sorted(set(ledger) - set(ids))}')
+        sys.exit(f'{tag}: ids not in the table: {sorted(set(ledger) - set(ids))}')
     return ledger
 
 
-def load_ledger(ids, path=LEDGER):
-    """parse_ledger() on the ledger file: a regular file (not a symlink), every line ending in \\n."""
-    if path.is_symlink() or not path.is_file():
+def load_ledger(ids, path=KNOWN_RED_DIR):
+    """parse_ledger() on the known-red directory (or a single ledger file): regular files only,
+    no symlinks, every line ending in \\n, unique row ids across all files."""
+    path = Path(path)
+    if path == KNOWN_RED_DIR and (here/'parity-known-red.tsv').exists():
+        sys.exit('parity-known-red.tsv was replaced by scripts/abi/known-red/*.tsv; delete the old file')
+    if path.is_symlink():
+        sys.exit(f'{path.name}: must be a regular file or directory, not a symlink or missing')
+    if path.is_dir():
+        combined = {}
+        for p in sorted(path.iterdir()):
+            if p.name == '.gitkeep':
+                continue
+            if p.is_symlink() or not p.is_file() or p.suffix != '.tsv':
+                sys.exit(f'{path.name}: expected only regular .tsv files, found {p.name!r}')
+            text = p.read_bytes().decode()
+            if not text.endswith('\n'):
+                sys.exit(f'{p.name}: lines end in \\n, with no \\r and no blank line')
+            part = parse_ledger(text[:-1].split('\n'), ids, label=p.name)
+            dup = set(combined) & set(part)
+            if dup:
+                sys.exit(f'{p.name}: duplicate known-red ids across files: {sorted(dup)}')
+            combined.update(part)
+        return combined
+    if not path.is_file():
         sys.exit(f'{path.name}: must be a regular file, not a symlink or missing')
     text = path.read_bytes().decode()
     if not text.endswith('\n'):
         sys.exit(f'{path.name}: lines end in \\n, with no \\r and no blank line')
-    return parse_ledger(text[:-1].split('\n'), ids)
+    return parse_ledger(text[:-1].split('\n'), ids, label=path.name)
 
 
 def parse_stock_reference(lines, ids, ledger_ids=()):
@@ -553,7 +396,7 @@ def parse_stock_reference(lines, ids, ledger_ids=()):
     some chips: id -> (issue, ref_sha256, host_ref). No device list and no tolerance: if stock
     equals ref_sha256 the row is compared strictly as usual; if stock differs from ref_sha256,
     stock is broken on this chip and the row is reported as 'stock wrong here' (never as passed).
-    Every entry must name a `host:...` computation and cannot overlap parity-known-red.tsv."""
+    Every entry must name a `host:...` computation and cannot overlap scripts/abi/known-red/*.tsv."""
     for line in lines:
         if '\r' in line or not line:
             sys.exit(f'{STOCK_REF.name}: lines end in \\n, with no \\r and no blank line')
@@ -660,7 +503,7 @@ def load_smoke(ids, path=SMOKE):
         if line in seen:
             fail(f'duplicate smoke row id: {line}')
         if line not in id_set:
-            fail(f'smoke row id not in parity-cases.tsv: {line}')
+            fail(f'smoke row id not in parity cases: {line}')
         seen.add(line)
         smoke.append(line)
     if not smoke:
@@ -886,11 +729,490 @@ def records(stream):
         yield name, meta, data
 
 
+_DTYPE_ENUM = {f'MLX_{d.upper()}': i for i, d in enumerate(DTYPES)}
+_C_TOK_RE = re.compile(r'->|<=|>=|==|!=|&&|\|\||[A-Za-z_]\w*|\d+|[{}();,:?+\-*/%<>!&|^=[\]]')
+_C_FN_SIG_RE = re.compile(r'(?m)^static\b[^;{}()=]*?\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{')
+_C_MACRO_SKIP = frozenset({
+    'OK', 'RUN', 'RUN_EMPTY', 'REFUSAL', 'BEGIN', 'END', 'RAMP',
+    'X_FORM', 'XB_FORM', 'MIXED_FORM', 'EDGE_FORM', 'HOST', 'DATA',
+    'ARG', 'OP', 'YIELD', 'CLOSURE', 'CLOSURE_END', 'PY_SCALAR', 'PUT',
+})
+
+
+def _strip_c_comments_and_strings(src):
+    out, i, n = [], 0, len(src)
+    while i < n:
+        c = src[i]
+        if c == '/' and i + 1 < n and src[i + 1] == '/':
+            j = src.find('\n', i)
+            i = n if j == -1 else j
+        elif c == '/' and i + 1 < n and src[i + 1] == '*':
+            j = src.find('*/', i + 2)
+            out.append(' ')
+            i = n if j == -1 else j + 2
+        elif c in ('"', "'"):
+            q = c
+            out.append(q)
+            i += 1
+            while i < n:
+                if src[i] == '\\':
+                    i += 2
+                elif src[i] == q:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(q)
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
+def _skip_c_parens(toks, i):
+    d, start = 0, i
+    while i < len(toks):
+        if toks[i] == '(':
+            d += 1
+        elif toks[i] == ')':
+            d -= 1
+            if d == 0:
+                return toks[start + 1:i], i + 1
+        i += 1
+    return toks[start + 1:], i
+
+
+def _parse_c_stmts(toks, i=0, stop=()):
+    stmts, n = [], len(toks)
+    while i < n and toks[i] not in stop:
+        s, j = _parse_c_stmt(toks, i)
+        if j <= i:
+            j = i + 1
+        if s is not None:
+            stmts.append(s)
+        i = j
+    return stmts, i
+
+
+def _parse_c_stmt(toks, i):
+    n = len(toks)
+    if i >= n:
+        return None, i
+    t = toks[i]
+    if t in (';', '}'):
+        return None, i + 1
+    if t == '{':
+        body, j = _parse_c_stmts(toks, i + 1, stop=('}',))
+        return ('block', body), (j + 1 if j < n and toks[j] == '}' else j)
+    if t == 'if' and i + 1 < n and toks[i + 1] == '(':
+        cond, j = _skip_c_parens(toks, i + 1)
+        then_s, j = _parse_c_stmt(toks, j)
+        else_s = None
+        if j < n and toks[j] == 'else':
+            else_s, j = _parse_c_stmt(toks, j + 1)
+        return ('if', cond, then_s, else_s), j
+    if t in ('for', 'while') and i + 1 < n and toks[i + 1] == '(':
+        hdr, j = _skip_c_parens(toks, i + 1)
+        body, j = _parse_c_stmt(toks, j)
+        return ('loop', hdr, body), j
+    if t == 'do':
+        body, j = _parse_c_stmt(toks, i + 1)
+        if j < n and toks[j] == 'while' and j + 1 < n and toks[j + 1] == '(':
+            hdr, j = _skip_c_parens(toks, j + 1)
+            if j < n and toks[j] == ';':
+                j += 1
+            return ('do', hdr, body), j
+        return body, j
+    if t == 'switch' and i + 1 < n and toks[i + 1] == '(':
+        expr, j = _skip_c_parens(toks, i + 1)
+        if j < n and toks[j] == '{':
+            j += 1
+            cases, cur_labels, cur_stmts = [], None, []
+            while j < n and toks[j] != '}':
+                if toks[j] == 'case':
+                    if cur_labels is not None and cur_stmts:
+                        cases.append((cur_labels, cur_stmts))
+                        cur_labels, cur_stmts = [], []
+                    elif cur_labels is None:
+                        cur_labels = []
+                    j += 1
+                    val = []
+                    while j < n and toks[j] != ':':
+                        val.append(toks[j])
+                        j += 1
+                    if j < n:
+                        j += 1
+                    cur_labels.append(val)
+                elif toks[j] == 'default':
+                    if cur_labels is not None and cur_stmts:
+                        cases.append((cur_labels, cur_stmts))
+                        cur_labels, cur_stmts = [], []
+                    elif cur_labels is None:
+                        cur_labels = []
+                    j += 1
+                    if j < n and toks[j] == ':':
+                        j += 1
+                    cur_labels.append(None)
+                else:
+                    s, j2 = _parse_c_stmt(toks, j)
+                    j = j2 if j2 > j else j + 1
+                    if s is not None:
+                        cur_stmts.append(s)
+            if cur_labels is not None:
+                cases.append((cur_labels, cur_stmts))
+            if j < n and toks[j] == '}':
+                j += 1
+            return ('switch', expr, cases), j
+        return ('stmt', expr), j
+    start, p, b = i, 0, 0
+    while i < n:
+        tk = toks[i]
+        if tk == '(':
+            p += 1
+        elif tk == ')':
+            p = max(0, p - 1)
+        elif tk == '{':
+            b += 1
+        elif tk == '}':
+            if b == 0:
+                break
+            b -= 1
+        elif tk == ';' and p == 0 and b == 0:
+            i += 1
+            break
+        i += 1
+    return ('stmt', toks[start:i]), i
+
+
+def _safe_eval_int_ast(node):
+    if isinstance(node, ast.Expression):
+        return _safe_eval_int_ast(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (bool, int)):
+        return int(node.value)
+    if isinstance(node, ast.UnaryOp):
+        v = _safe_eval_int_ast(node.operand)
+        if v is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.Not):
+            return int(not v)
+        return None
+    if isinstance(node, ast.BinOp):
+        a, b = _safe_eval_int_ast(node.left), _safe_eval_int_ast(node.right)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return a + b
+        if isinstance(node.op, ast.Sub):
+            return a - b
+        if isinstance(node.op, ast.Mult):
+            return a * b
+        if isinstance(node.op, ast.FloorDiv):
+            return None if b == 0 else a // b
+        if isinstance(node.op, ast.Mod):
+            return None if b == 0 else a % b
+        if isinstance(node.op, ast.BitAnd):
+            return a & b
+        if isinstance(node.op, ast.BitOr):
+            return a | b
+        if isinstance(node.op, ast.BitXor):
+            return a ^ b
+        return None
+    if isinstance(node, ast.BoolOp):
+        vals = [_safe_eval_int_ast(v) for v in node.values]
+        if any(v is None for v in vals):
+            return None
+        return int(all(vals) if isinstance(node.op, ast.And) else any(vals))
+    if isinstance(node, ast.Compare):
+        left = _safe_eval_int_ast(node.left)
+        if left is None:
+            return None
+        for op, comp in zip(node.ops, node.comparators):
+            right = _safe_eval_int_ast(comp)
+            if right is None:
+                return None
+            ok = (left == right if isinstance(op, ast.Eq) else
+                  left != right if isinstance(op, ast.NotEq) else
+                  left < right if isinstance(op, ast.Lt) else
+                  left <= right if isinstance(op, ast.LtE) else
+                  left > right if isinstance(op, ast.Gt) else
+                  left >= right if isinstance(op, ast.GtE) else None)
+            if ok is None:
+                return None
+            if not ok:
+                return 0
+            left = right
+        return 1
+    return None
+
+
+def _eval_c_int_expr(toks, env):
+    if not toks:
+        return None
+    py, i, n = [], 0, len(toks)
+    while i < n:
+        t = toks[i]
+        if t == 'r' and i + 2 < n and toks[i + 1] == '->':
+            field = toks[i + 2]
+            if field in ('param', 'dt', 'rank') and f'r->{field}' in env:
+                py.append(str(env[f'r->{field}']))
+                i += 3
+                continue
+            if field == 'dims' and i + 5 < n and toks[i + 3] == '[' and toks[i + 5] == ']':
+                idx_s = toks[i + 4]
+                if idx_s.isdigit() and f'r->dims[{idx_s}]' in env:
+                    py.append(str(env[f'r->dims[{idx_s}]']))
+                    i += 6
+                    continue
+            return None
+        if t in _DTYPE_ENUM:
+            py.append(str(_DTYPE_ENUM[t]))
+        elif t in env and env[t] is not None:
+            py.append(str(env[t]))
+        elif t.isdigit():
+            py.append(t)
+        elif t in ('==', '!=', '<', '<=', '>', '>=', '+', '-', '*', '%', '(', ')', '&', '|', '^'):
+            py.append(t)
+        elif t == '/':
+            py.append('//')
+        elif t == '&&':
+            py.append(' and ')
+        elif t == '||':
+            py.append(' or ')
+        elif t == '!':
+            py.append(' not ')
+        else:
+            return None
+        i += 1
+    try:
+        return _safe_eval_int_ast(ast.parse(''.join(py), mode='eval'))
+    except SyntaxError:
+        return None
+
+
+def check_static_exports(table_rows, forms_dir=FORMS_DIR):
+    """Static call-scan of parity.c + scripts/abi/forms/*.c against every row's exports column.
+    Collects ALL mismatches (missing unconditional calls or impossible listed exports) and returns
+    them as a list of human-readable diagnostic strings (no GPU, no oracle)."""
+    non_scaffold_native = {n for n in native if not scaffold(n)}
+    all_c = ((here/'parity.c').read_text(encoding='utf-8') + '\n'
+             + '\n'.join(p.read_text(encoding='utf-8') for p in sorted(Path(forms_dir).glob('*.c'))))
+    clean_c = _strip_c_comments_and_strings(all_c)
+    macro_bodies = {}
+    for m in re.finditer(r'(?m)^\s*#define\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*(.+)$', clean_c):
+        if m.group(1) not in _C_MACRO_SKIP:
+            macro_bodies[m.group(1)] = m.group(2)
+    clean_nopp = re.sub(r'(?m)^\s*#.*(?:\\\n.*)*$', '', clean_c)
+    fn_bodies = {}
+    for m in re.finditer(r'(?m)^X_FORM\(f_(\w+),\s*(.+)\)\s*$', clean_nopp):
+        fn_bodies['f_' + m.group(1)] = f'mlx_array x=in(r,0); RUN({m.group(2)}); release(x);'
+    for m in re.finditer(r'(?m)^XB_FORM\(f_(\w+),\s*(.+)\)\s*$', clean_nopp):
+        fn_bodies['f_' + m.group(1)] = f'mlx_array x=in(r,0),b=in(r,1); RUN({m.group(2)}); release(x); release(b);'
+    for m in re.finditer(r'(?m)^MIXED_FORM\(f_(\w+),\s*(.+)\)\s*$', clean_nopp):
+        fn_bodies['f_' + m.group(1)] = f'mlx_array x=make_hashed_int(r),b=make_hashed_int(r); RUN({m.group(2)});'
+    for m in re.finditer(r'(?m)^EDGE_FORM\(f_(\w+),\s*(\w+),\s*(.+)\)\s*$', clean_nopp):
+        fn_bodies['f_' + m.group(1)] = f'mlx_array x={m.group(2)}(r,0),b={m.group(2)}(r,1); RUN({m.group(3)});'
+    for m in re.finditer(r'(?m)^CLOSURE\((\w+)\)(.*?)^CLOSURE_END\b', clean_nopp, re.S):
+        fn_bodies[m.group(1)] = m.group(2)
+    for m in _C_FN_SIG_RE.finditer(clean_nopp):
+        name, start, depth, i, n = m.group(1), m.end(), 1, m.end(), len(clean_nopp)
+        while i < n and depth > 0:
+            if clean_nopp[i] == '{':
+                depth += 1
+            elif clean_nopp[i] == '}':
+                depth -= 1
+            i += 1
+        fn_bodies[name] = clean_nopp[start:i - 1]
+    for mname, mbody in macro_bodies.items():
+        fn_bodies[mname] = mbody + ';'
+    parsed = {k: ('block', _parse_c_stmts(_C_TOK_RE.findall(v))[0]) for k, v in fn_bodies.items()}
+
+    def stmt_calls(toks):
+        assigned = {}
+        if toks and toks[0] in ('int', 'const'):
+            j = 1 + (1 if len(toks) > 1 and toks[1] == 'int' else 0)
+            cur, pd, parts = [], 0, []
+            for tk in toks[j:]:
+                if tk == '(':
+                    pd += 1
+                elif tk == ')':
+                    pd -= 1
+                if tk in (',', ';') and pd == 0:
+                    parts.append(cur)
+                    cur = []
+                else:
+                    cur.append(tk)
+            for p in parts:
+                if len(p) >= 3 and re.fullmatch(r'[A-Za-z_]\w*', p[0]) and p[1] == '=':
+                    assigned[p[0]] = p[2:]
+        has_cond = '?' in toks or '&&' in toks or '||' in toks
+        may, must = set(), set()
+        for k in range(len(toks) - 1):
+            if toks[k + 1] == '(' and re.fullmatch(r'[A-Za-z_]\w*', toks[k]):
+                fn = toks[k]
+                may.add(fn)
+                if not has_cond:
+                    must.add(fn)
+        for tk in toks:
+            if tk in parsed and not tk.startswith('f_'):
+                may.add(tk)
+                if 'run_compiled' in may and not has_cond:
+                    must.add(tk)
+        if 'OP' in may:
+            for tk in toks:
+                if tk in non_scaffold_native:
+                    may.add(tk)
+                    if not has_cond:
+                        must.add(tk)
+        may_refuse = 'REFUSAL' in may or 'ignore_error' in toks
+        is_ret = bool(toks and toks[0] == 'return')
+        is_brk = bool(toks and toks[0] == 'break')
+        return must, may, may_refuse, is_ret, is_brk, assigned
+
+    helper_cache = {}
+
+    def eval_helper(fn, depth):
+        if fn in helper_cache:
+            return helper_cache[fn]
+        helper_cache[fn] = (set(), set())
+        m, y, _, _, _ = analyze(parsed[fn], {}, depth)
+        helper_cache[fn] = (m, y)
+        return m, y
+
+    def analyze(node, env, depth=0):
+        if node is None or depth > 6:
+            return set(), set(), False, False, False
+        kind = node[0]
+        if kind == 'block':
+            must_a, may_a, env, stop_m, any_r, any_b = set(), set(), dict(env), False, False, False
+            for s in node[1]:
+                sm, sy, mret, mbrk, mstop = analyze(s, env, depth)
+                may_a |= sy
+                if not stop_m:
+                    must_a |= sm
+                if mstop or mret or mbrk:
+                    stop_m = True
+                any_r |= mret
+                any_b |= mbrk
+            return must_a, may_a, any_r, any_b, stop_m
+        if kind == 'stmt':
+            toks = node[1]
+            m_fns, y_fns, may_ref, is_ret, is_brk, assigned = stmt_calls(toks)
+            for var, expr_toks in assigned.items():
+                val = _eval_c_int_expr(expr_toks, env)
+                if val is not None:
+                    env[var] = val
+            for k in range(len(toks) - 1):
+                if toks[k] in env and toks[k + 1] == '=' and (k == 0 or toks[k - 1] not in ('int', 'const')):
+                    env.pop(toks[k], None)
+            must_n = m_fns & non_scaffold_native
+            may_n = y_fns & non_scaffold_native
+            for fn in y_fns:
+                if fn in parsed and not fn.startswith('f_'):
+                    hm, hy = eval_helper(fn, depth + 1)
+                    may_n |= hy
+                    if fn in m_fns:
+                        must_n |= hm
+            return must_n, may_n, is_ret, is_brk, (may_ref or is_ret or is_brk)
+        if kind == 'if':
+            cond, then_s, else_s = node[1], node[2], node[3]
+            cm, cy, cref, _, _, _ = stmt_calls(cond)
+            cond_must, cond_may = cm & non_scaffold_native, cy & non_scaffold_native
+            for fn in cy:
+                if fn in parsed and not fn.startswith('f_'):
+                    hm, hy = eval_helper(fn, depth + 1)
+                    cond_may |= hy
+                    if fn in cm:
+                        cond_must |= hm
+            val = _eval_c_int_expr(cond, env)
+            if val is not None:
+                bm, by, bret, bbrk, bstop = analyze(then_s if val else else_s, dict(env), depth)
+                return cond_must | (set() if cref else bm), cond_may | by, bret, bbrk, (cref or bstop)
+            tm, ty, tret, tbrk, tstop = analyze(then_s, dict(env), depth)
+            em, ey, eret, ebrk, estop = analyze(else_s, dict(env), depth)
+            both_must = (tm & em) if else_s is not None else set()
+            return (cond_must | (set() if cref else both_must), cond_may | ty | ey,
+                    (tret or eret), (tbrk or ebrk), (cref or tstop or estop))
+        if kind == 'switch':
+            expr, cases = node[1], node[2]
+            val = _eval_c_int_expr(expr, env)
+            if val is not None:
+                matched_idx = default_idx = None
+                for ci, (labels, _) in enumerate(cases):
+                    for lb in labels:
+                        if lb is None:
+                            default_idx = ci
+                        elif _eval_c_int_expr(lb, env) == val:
+                            matched_idx = ci
+                idx = matched_idx if matched_idx is not None else default_idx
+                if idx is not None:
+                    must_a, may_a, stop_m, any_r, cenv = set(), set(), False, False, dict(env)
+                    for ci in range(idx, len(cases)):
+                        sm, sy, mret, mbrk, mstop = analyze(('block', cases[ci][1]), cenv, depth)
+                        may_a |= sy
+                        if not stop_m:
+                            must_a |= sm
+                        if mstop or mret:
+                            stop_m = True
+                        any_r |= mret
+                        if mbrk or mret:
+                            break
+                    return must_a, may_a, any_r, False, stop_m
+            may_a, any_r, stop_m = set(), False, False
+            for _, cstmts in cases:
+                _, sy, mret, _, mstop = analyze(('block', cstmts), dict(env), depth)
+                may_a |= sy
+                any_r |= mret
+                stop_m |= mstop
+            return set(), may_a, any_r, False, stop_m
+        if kind in ('loop', 'do'):
+            hdr, body = node[1], node[2]
+            _, hy, _, _, _ = analyze(('stmt', hdr), dict(env), depth)
+            bm, by, mret, _, mstop = analyze(body, dict(env), depth)
+            return (bm if kind == 'do' else set()), hy | by, mret, False, mstop
+        return set(), set(), False, False, False
+
+    problems = []
+    for r in table_rows:
+        form = r['form']
+        if form in GENERIC:
+            continue
+        fn_key = 'f_' + form
+        if fn_key not in parsed:
+            problems.append(f'{r["id"]}: form f_{form} not found in parity.c or scripts/abi/forms/*.c')
+            continue
+        env = {'r->rank': len(r['dims'])}
+        param = r['param']
+        if param in DTYPES:
+            env['r->param'] = DTYPES.index(param)
+        elif SIGNED_INT.fullmatch(param):
+            env['r->param'] = int(param)
+        if r['dtype'] in DTYPES:
+            env['r->dt'] = DTYPES.index(r['dtype'])
+        for di, dv in enumerate(r['dims']):
+            env[f'r->dims[{di}]'] = int(dv)
+        must_n, may_n, _, _, _ = analyze(parsed[fn_key], env)
+        listed = set(r['exports'])
+        miss = sorted(must_n - listed)
+        extra = sorted((listed & non_scaffold_native) - may_n)
+        if miss or extra:
+            parts = []
+            if miss:
+                parts.append(f'missing {"+".join(miss)}')
+            if extra:
+                parts.append(f'unreachable {"+".join(extra)}')
+            problems.append(f'{r["id"]} (form={form}, param={param}): {"; ".join(parts)}')
+    return problems
+
+
 def parse(provider, stdout, stderr, active_rows=None):
-    """One provider's run: its output per row, the exports it reached and its device. stdout is
-    its records(). Exits on a broken run: other than one device, rows missing, extra or out of
-    table order, a row that reaches other exports than it lists, or a row whose cells differ from
-    what it used."""
+    """One provider's run: its output per row, the exports it reached, its device, and any per-row
+    bookkeeping mismatches (export-list or dtype/shape cell mismatches). Structural failures exit
+    immediately; bookkeeping mismatches are ALL collected so the caller can still compare every row
+    and report every mismatch together at the end."""
     check_rows = rows if active_rows is None else active_rows
     check_ids = [r['id'] for r in check_rows]
     outputs={}
@@ -919,30 +1241,33 @@ def parse(provider, stdout, stderr, active_rows=None):
         missing = [i for i in check_ids if i not in outputs]
         sys.exit(f'{provider}: rows without output {missing}, outputs not in the table '
                  f'{sorted(set(outputs) - set(check_ids))}, case order {list(traced) == check_ids}')
+    bookkeeping = []
     for r in check_rows:
         got = traced[r['id']] & native
         listed = set(r['exports'])
         # A refused call ends its row early, so the row may not reach every export it lists.
         refused = outputs[r['id']][0] == 'error'
         if not (listed <= got or refused) or {n for n in got - listed if not scaffold(n)}:
-            sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
-                     f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
+            bookkeeping.append(
+                f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
+                f'{"+".join(sorted(n for n in got if not scaffold(n)))}'
+            )
         # The dtype and shape cells name the row's first table input, or the output of a form
         # that takes none; '-' means the form uses neither. A refused row has no output to check,
         # so only its INPUT lines are.
-        listed = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
+        listed_meta = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
         used = inputs[r['id']][0] if inputs[r['id']] else outputs[r['id']][0]
         if refused and not inputs[r['id']]:
             continue
-        if listed != '-' and listed != used or listed == '-' and inputs[r['id']]:
-            sys.exit(f'{provider}: {r["id"]} lists dtype,shape {listed} but uses {used}')
-    return outputs, reached & native, devices[0]
+        if listed_meta != '-' and listed_meta != used or listed_meta == '-' and inputs[r['id']]:
+            bookkeeping.append(f'{provider}: {r["id"]} lists dtype,shape {listed_meta} but uses {used}')
+    return outputs, reached & native, devices[0], bookkeeping
 
 
 def build(tmp,inc,lib,provider,defines=(),tag=''):
     binary=tmp/(provider+tag+''.join(defines))
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
-    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),*defines,'-I'+str(inc),'-I'+str(tmp),
+    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),*defines,'-I'+str(inc),'-I'+str(here),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
     return binary
 
@@ -1056,10 +1381,11 @@ def selftest():
         return io.BytesIO(out)
     def verdict(native, base=good):
         try:
-            ref, _, ref_device = parse('mlxc', records(stream(base[0])), '\n'.join(base[1]))
-            got, _, got_device = parse('quicksilver', records(stream(native[0])), '\n'.join(native[1]))
+            ref, _, ref_device, ref_bk = parse('mlxc', records(stream(base[0])), '\n'.join(base[1]))
+            got, _, got_device, got_bk = parse('quicksilver', records(stream(native[0])), '\n'.join(native[1]))
             failed = compare(ref, got, ref_device, got_device)
-            return ' '.join(message for _, message in failed)
+            msgs = list(ref_bk) + list(got_bk) + [message for _, message in failed]
+            return ' '.join(msgs)
         except SystemExit as exit:
             return str(exit)
         except Exception as error:  # a guard that crashes instead of failing with its message
@@ -1103,6 +1429,29 @@ def selftest():
     if len(hw) != 3 or not all(isinstance(x, str) and x for x in hw):
         sys.exit(f'selftest host_hw_info: invalid result {hw!r}')
     print(f'selftest host_hw_info: pass ({hw[0]}, {hw[1]}, {hw[2]})')
+
+    # Verify parse() collects ALL export-list mismatches AND compare() still runs on every row.
+    second_id, third_id = rows[1]['id'], rows[2]['id']
+    line2 = good[0][2]
+    meta2 = line2.split()[1]
+    extra1 = next(n for n in sorted(native) if not scaffold(n) and n not in rows[1]['exports'])
+    multi_err = swap(swap(good[1], f'CASE {first}', f'CASE {first}\nTRACE {extra}'),
+                     f'CASE {second_id}', f'CASE {second_id}\nTRACE {extra1}')
+    multi_out = swap(good[0], line2, f'{third_id} {meta2} 00 02')
+    multi_res = verdict((multi_out, multi_err))
+    for want in (first, second_id, '1 of 2 bytes differ'):
+        if want not in multi_res:
+            sys.exit(f'selftest multi bookkeeping + byte diff missed {want!r} in {multi_res!r}')
+    print('selftest multi bookkeeping + byte diff collected together: pass')
+
+    # Verify check_static_exports() catches missing and unreachable exports together without a GPU.
+    sample = next(r for r in rows if r['form'] == 'copy_ext1' and r['param'] == '0')
+    bad_miss = dict(sample, id='selftest.missing', exports=['mlx_astype'])
+    bad_extra = dict(sample, id='selftest.extra', exports=sample['exports'] + ['mlx_sin'])
+    static_hits = check_static_exports([bad_miss, bad_extra])
+    if len(static_hits) != 2 or 'mlx_transpose' not in static_hits[0] or 'unreachable mlx_sin' not in static_hits[1]:
+        sys.exit(f'selftest check_static_exports unexpected hits: {static_hits!r}')
+    print('selftest check_static_exports: pass')
 
     # Parser guards for load_host_dependent(): kind=gpu_test stays validated; kind=parity is refused.
     if not load_host_dependent():
@@ -1290,7 +1639,7 @@ def scoped_selftest():
             ('smoke symlink', link, None, 'not a symlink'),
             ('smoke bad header', td/'hdr.tsv', f'row\n{ids[0]}\n', 'the header must be: id'),
             ('smoke duplicate', td/'dup.tsv', f'id\n{ids[0]}\n{ids[0]}\n', 'duplicate smoke row'),
-            ('smoke unknown id', td/'unk.tsv', 'id\nno.such.row\n', 'not in parity-cases.tsv'),
+            ('smoke unknown id', td/'unk.tsv', 'id\nno.such.row\n', 'not in parity cases'),
         ]:
             if content is not None:
                 p.write_text(content)
@@ -1469,9 +1818,14 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--check']:
         check_host_f64_ops(rows)
         load_smoke(ids, SMOKE)
+        static_export_problems = check_static_exports(rows)
+        if static_export_problems:
+            for msg in static_export_problems:
+                print(f'static export-list mismatch: {msg}', file=sys.stderr)
+            sys.exit(f'parity --check: {len(static_export_problems)} row(s) have static export-list mismatches')
         missing_tf32 = sorted(TF32_OFF_ROW_SET - set(ids))
         if missing_tf32:
-            sys.exit(f'TF32_OFF_ROW_IDS not found in parity-cases.tsv: {missing_tf32}')
+            sys.exit(f'TF32_OFF_ROW_IDS not found in cases/*.tsv: {missing_tf32}')
         # Exercise boundary conditions even in jobs without a GPU.
         require_coverage(244, 256)
         require_coverage(247, 260)
@@ -1481,7 +1835,7 @@ if __name__ == '__main__':
             except SystemExit:
                 continue
             sys.exit(f'Coverage gate accepted regression {count}/{total}')
-        print(f'{len(rows)} static parity test-map rows checked ({len(smoke_ids)} smoke rows; no device parity run). All native exports have test call sites. Static coverage guard passed.')
+        print(f'{len(rows)} static parity test-map rows checked ({len(smoke_ids)} smoke rows; no device parity run). All native exports have test call sites. Static coverage and export-list guards passed.')
         sys.exit(0)
     if sys.argv[1:] == ['--selftest']:
         selftest()
@@ -1495,10 +1849,11 @@ if __name__ == '__main__':
             (tmp/'trace.inc').write_text('\n'.join(
                 f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
                 for name in sorted(native))+'\n')
+            (tmp/'forms.inc').write_text(render_forms_inc())
             (tmp/'cases.inc').write_text(render(rows))
             for defines in ((), ('-DPARITY_NATIVE_ORDER=0',)):
                 subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only',*defines,'-I'+sys.argv[2],
-                                '-I'+str(tmp),str(here/'parity.c')],check=True)
+                                '-I'+str(here),'-I'+str(tmp),str(here/'parity.c')],check=True)
         sys.exit(0)
 
     ap = argparse.ArgumentParser(add_help=False)
@@ -1548,7 +1903,9 @@ if __name__ == '__main__':
         trace_inc = '\n'.join(
             f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
             for name in sorted(native))+'\n'
+        forms_inc = render_forms_inc()
         (tmp/'trace.inc').write_text(trace_inc)
+        (tmp/'forms.inc').write_text(forms_inc)
         (tmp/'cases.inc').write_text(render(active_rows))
         stock=Path(cli.pos[1]).resolve()
         # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
@@ -1563,8 +1920,10 @@ if __name__ == '__main__':
         tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
         print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
         clean = {k: v for k, v in os.environ.items() if k not in tuning}
-        ref,stock_calls,stock_device=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean,active_rows=active_rows)
+        ref,stock_calls,stock_device,stock_bookkeeping=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean,active_rows=active_rows)
         print(f'mlxc device: {stock_device}')
+        for msg in stock_bookkeeping:
+            print(f'mlxc bookkeeping mismatch: {msg}')
         headers = Path(cli.pos[0]).resolve()
         libs = {'on': root/'zig-out/lib', 'off': Path(cli.pos[2]).resolve()}
         dylib = lambda d: (d/'libquicksilver.dylib').read_bytes()
@@ -1576,6 +1935,7 @@ if __name__ == '__main__':
             ctmp = tmp/'canary'
             ctmp.mkdir()
             (ctmp/'trace.inc').write_text(trace_inc)
+            (ctmp/'forms.inc').write_text(forms_inc)
             (ctmp/'cases.inc').write_text(render(canary_rows))
             canary_binaries = {(aot, native_set): build(ctmp,headers,lib,'quicksilver',
                                                         ('-DPARITY_NATIVE_ORDER=0',) if native_set else (),
@@ -1594,7 +1954,7 @@ if __name__ == '__main__':
                 ('QUICKSILVER_MATH_ORDER=mlx', False, {'QUICKSILVER_MATH_ORDER': 'mlx'}),
                 ('QUICKSILVER_MATH_ORDER=fast_lossless', False, {'QUICKSILVER_MATH_ORDER': 'fast_lossless'}),
                 ('qs_ext_set_math_order(0)', True, {})]
-        any_failed = False
+        any_failed = bool(stock_bookkeeping)
         for (name, native_set, order_env), aot in itertools.product(arms, libs):
             arm_is_canary = use_canary_arms and (name != 'QUICKSILVER_MATH_ORDER=unset')
             if arm_is_canary:
@@ -1603,9 +1963,11 @@ if __name__ == '__main__':
             else:
                 arm_rows, arm_ids, arm_ledger, arm_stock_ref = active_rows, active_ids, active_ledger, active_stock_ref
                 arm_bin = ns_binaries[aot] if native_set else primary_binaries[aot]
-            actual,native_calls,native_device=run(arm_bin,'quicksilver',dict(clean, **order_env),active_rows=arm_rows)
+            actual,native_calls,native_device,native_bookkeeping=run(arm_bin,'quicksilver',dict(clean, **order_env),active_rows=arm_rows)
             label = f'{name}, AOT {aot}' + (f' (canary {len(arm_rows)}/{len(active_rows)} rows)' if arm_is_canary else '')
             print(f'{label}: quicksilver device: {native_device}')
+            for msg in native_bookkeeping:
+                print(f'{label}: bookkeeping mismatch: {msg}')
             failed = compare(ref, actual, stock_device, native_device, active_ids=arm_ids)
             both = stock_calls & native_calls
             if cli.scoped or arm_is_canary:
@@ -1616,52 +1978,68 @@ if __name__ == '__main__':
                 required_arm = {e for r in arm_rows if r['id'] not in refused_ids for e in r['exports'] if not scaffold(e)} & native
                 missing_req = sorted(required_arm - both)
                 if missing_req:
-                    sys.exit(f'{mode_tag.capitalize()} parity missed declared exports: {missing_req}')
+                    print(f'{label}: {mode_tag.capitalize()} parity missed declared exports: {missing_req}')
+                    any_failed = True
             else:
                 print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
                 print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
                 if native - both != set(UNCALLABLE):
-                    sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
-                             f'unreached: {sorted(native - both)}')
+                    print(f'{label}: every export must run on both providers except {sorted(UNCALLABLE)}; '
+                          f'unreached: {sorted(native - both)}')
+                    any_failed = True
                 mapped = {line.split('\t')[0] for line in test_map_text.splitlines()[1:]
                           if 'stock comparison' in line.split('\t')[1]} & native
                 if mapped != both:
-                    sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
+                    print(f'{label}: execution and coverage map disagree: {sorted(mapped ^ both)}')
+                    any_failed = True
             lines_out, arm_failed = run_verdict(
                 failed, actual, arm_ledger, total_cases=len(arm_rows),
                 ref=ref, stock_ref=arm_stock_ref, chip=chip,
             )
             for line in lines_out:
                 print(f'{label}: {line}')
-            any_failed |= arm_failed
+            any_failed |= arm_failed or bool(native_bookkeeping)
+        if stock_bookkeeping:
+            print(f'mlxc: {len(stock_bookkeeping)} bookkeeping mismatch(es) recorded above')
         # Verify MLX_ENABLE_TF32=0 matches Stock MLX bit-for-bit on NAX-routed float32 rows.
         tf32_rows = [r for r in active_rows if r['id'] in TF32_OFF_ROW_SET]
         if tf32_rows:
             tf32_ids = [r['id'] for r in tf32_rows]
-            tf32_ledger = {k: v for k, v in active_ledger.items() if k in set(tf32_ids)}
+            tf32_id_set = set(tf32_ids)
+            tf32_ledger = {k: v for k, v in active_ledger.items() if k in tf32_id_set}
+            tf32_stock_ref = {k: v for k, v in active_stock_ref.items() if k in tf32_id_set}
             tmp_tf32 = tmp / 'tf32'
             tmp_tf32.mkdir()
-            (tmp_tf32 / 'trace.inc').write_text((tmp / 'trace.inc').read_text())
+            (tmp_tf32 / 'trace.inc').write_text(trace_inc)
+            (tmp_tf32 / 'forms.inc').write_text(forms_inc)
             (tmp_tf32 / 'cases.inc').write_text(render(tf32_rows))
             tf32_env = dict(clean, MLX_ENABLE_TF32='0')
-            tf32_ref, _, tf32_stock_device = run(
+            tf32_ref, _, tf32_stock_device, tf32_stock_bk = run(
                 build(tmp_tf32, stock / 'include', stock / 'lib', 'mlxc', tag='-tf32'),
                 'mlxc',
                 tf32_env,
                 active_rows=tf32_rows,
             )
+            for msg in tf32_stock_bk:
+                print(f'MLX_ENABLE_TF32=0 mlxc bookkeeping mismatch: {msg}')
+            any_failed |= bool(tf32_stock_bk)
             for aot, lib in libs.items():
                 tf32_bin = build(tmp_tf32, headers, lib, 'quicksilver', tag=f'-tf32-aot-{aot}')
-                tf32_actual, _, tf32_native_device = run(
+                tf32_actual, _, tf32_native_device, tf32_native_bk = run(
                     tf32_bin,
                     'quicksilver',
                     tf32_env,
                     active_rows=tf32_rows,
                 )
                 label = f'MLX_ENABLE_TF32=0, AOT {aot}'
+                for msg in tf32_native_bk:
+                    print(f'{label}: bookkeeping mismatch: {msg}')
                 tf32_failed = compare(tf32_ref, tf32_actual, tf32_stock_device, tf32_native_device, active_ids=tf32_ids)
-                lines_out, arm_failed = run_verdict(tf32_failed, tf32_actual, tf32_ledger, total_cases=len(tf32_rows))
+                lines_out, arm_failed = run_verdict(
+                    tf32_failed, tf32_actual, tf32_ledger, total_cases=len(tf32_rows),
+                    ref=tf32_ref, stock_ref=tf32_stock_ref, chip=chip,
+                )
                 for line in lines_out:
                     print(f'{label}: {line}')
-                any_failed |= arm_failed
+                any_failed |= arm_failed or bool(tf32_native_bk)
         sys.exit(any_failed)
