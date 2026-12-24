@@ -1013,9 +1013,11 @@ fn writeSpecLine(w: anytype, parent: ?*const Spec, spec: *const Spec) !void {
     }
     if (spec.passthrough == .after_script) {
         for (spec.flags) |f| try writeFlagSynopsis(w, f);
-        for (spec.positionals.names) |pn| {
-            try w.writeByte(' ');
-            try w.writeAll(pn);
+        if (spec.id != .script_shorthand) {
+            for (spec.positionals.names) |pn| {
+                try w.writeByte(' ');
+                try w.writeAll(pn);
+            }
         }
         try w.writeAll(" [-- args...]");
     } else {
@@ -1404,5 +1406,6 @@ test "cli_args: generated global usage contains every command and --flag=-value 
     try std.testing.expect(std.mem.indexOf(u8, txt, "qpk clean") != null);
     try std.testing.expect(std.mem.indexOf(u8, txt, "qpk scan") != null);
     try std.testing.expect(std.mem.indexOf(u8, txt, "qpk licenses") != null);
-    try std.testing.expect(std.mem.indexOf(u8, txt, "qpk <script>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "  qpk <script> [-- args...]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "qpk <script> <script>") == null);
 }

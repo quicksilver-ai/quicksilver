@@ -27,10 +27,12 @@ const golden_tests = @import("golden_tests.zig");
 const store_tests = @import("store_tests.zig");
 const receipt_tests = @import("receipt.zig");
 const global_store_tests = @import("global_store.zig");
+const resolution_mod = @import("resolution.zig");
 
 comptime {
     _ = receipt_tests;
     _ = global_store_tests;
+    _ = resolution_mod;
 }
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
@@ -14638,4 +14640,259 @@ test "quickpack.fetcher: transactional qpk install --weight resumes across delet
     try std.testing.expectEqual(@as(usize, 1), gc_rep.partials_removed);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, other_repo_dir ++ "/abandoned.part", .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ".qpk-history/.partial", .{}));
+}
+
+test "E2E Bug 1: HF README.md YAML frontmatter license detection, precedence, and fail-closed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    // 1. Model card with `license: apache-2.0` in YAML frontmatter and NO `LICENSE` file.
+    const hf_dir = try std.fmt.allocPrint(a, "{s}/.quickpack/weights/oq4e", .{root_abs});
+    defer a.free(hf_dir);
+    try std.Io.Dir.cwd().createDirPath(io, hf_dir);
+    const hf_readme = try std.fmt.allocPrint(a, "{s}/README.md", .{hf_dir});
+    defer a.free(hf_readme);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = hf_readme,
+        .data =
+        \\---
+        \\library_name: mlx
+        \\license: apache-2.0
+        \\base_model: Qwen/Qwen4-35B-A3B
+        \\---
+        \\
+        \\# Model Card
+        \\
+        ,
+    });
+
+    var dir_h = try store_mod.Dir.openPath(a, hf_dir);
+    defer dir_h.close();
+
+    var rep = try license.checkPackageTree(a, &dir_h, null, .{
+        .package_name = "oq4e",
+        .is_dependency = true,
+    });
+    defer rep.deinit();
+    try std.testing.expect(!rep.blocked);
+    try std.testing.expectEqualStrings("Apache-2.0", rep.primary_license orelse "");
+    try std.testing.expect(rep.primary_from_readme);
+    try std.testing.expectEqual(license.LicenseCategory.permissive, rep.primary_category);
+    try std.testing.expect(rep.requires_attribution);
+
+    var decl = try license.declaredLicense(a, &dir_h);
+    defer decl.deinit();
+    try std.testing.expectEqualStrings("Apache-2.0", decl.primary orelse "");
+    try std.testing.expect(decl.primary_from_readme);
+
+    // Notices must clearly mark the license as `(from README.md)`.
+    var opened_st = try store_mod.Store.open(a, root_abs, .live);
+    defer opened_st.deinit(a);
+    const st = &opened_st.ok;
+    const entries = [_]license.NoticeEntryInput{.{
+        .name = "oq4e",
+        .kind = "weights",
+        .source = "hf",
+        .resolved = "hf://org/oq4e",
+        .sha256 = manifest.TREE_DIGEST_PREFIX ++ "0000000000000000000000000000000000000000000000000000000000000000",
+    }};
+    const notices = try license.generateNotices(a, io, st, "demo", "0.1.0", &entries);
+    defer a.free(notices);
+    try std.testing.expect(std.mem.indexOf(u8, notices, "`Apache-2.0 (from README.md)`") != null);
+
+    // Adapter synthesis must NOT launder a README.md frontmatter license into `package.license`,
+    // otherwise `.quickpack-adapted.yaml` would mask `primary_from_readme` on installed weights.
+    var adapted_hf = try adapter.detectAndSynthesize(a, io, hf_dir, "oq4e", .weight, null);
+    defer adapted_hf.deinit(a);
+    try std.testing.expect(adapted_hf.manifest.?.license == null);
+
+    // 2. Explicit LICENSE file wins over README.md (`primary_from_readme == false`),
+    //    and notices do NOT append `(from README.md)`.
+    const both_dir = try std.fmt.allocPrint(a, "{s}/.quickpack/weights/both", .{root_abs});
+    defer a.free(both_dir);
+    try std.Io.Dir.cwd().createDirPath(io, both_dir);
+    const both_readme = try std.fmt.allocPrint(a, "{s}/README.md", .{both_dir});
+    defer a.free(both_readme);
+    const both_lic = try std.fmt.allocPrint(a, "{s}/LICENSE", .{both_dir});
+    defer a.free(both_lic);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = both_readme, .data = "---\nlicense: apache-2.0\n---\n# Card\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = both_lic,
+        .data = "MIT License\n\nCopyright (c) 2026 Example\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software.\n",
+    });
+    var both_h = try store_mod.Dir.openPath(a, both_dir);
+    defer both_h.close();
+    var both_rep = try license.checkPackageTree(a, &both_h, null, .{ .package_name = "both", .is_dependency = true });
+    defer both_rep.deinit();
+    try std.testing.expect(!both_rep.blocked);
+    try std.testing.expectEqualStrings("MIT", both_rep.primary_license orelse "");
+    try std.testing.expect(!both_rep.primary_from_readme);
+
+    var both_decl = try license.declaredLicense(a, &both_h);
+    defer both_decl.deinit();
+    try std.testing.expectEqualStrings("MIT", both_decl.primary orelse "");
+    try std.testing.expect(!both_decl.primary_from_readme);
+
+    // 3. Large (>64 KiB) root README.md must NOT fail with TextTooLarge/UnreadableRootLicense,
+    //    AND must still scan SPDX headers after the 64 KiB prefix.
+    const big_dir = try std.fmt.allocPrint(a, "{s}/.quickpack/weights/big", .{root_abs});
+    defer a.free(big_dir);
+    try std.Io.Dir.cwd().createDirPath(io, big_dir);
+    const big_readme = try std.fmt.allocPrint(a, "{s}/README.md", .{big_dir});
+    defer a.free(big_readme);
+    {
+        var big_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer big_buf.deinit(a);
+        try big_buf.appendSlice(a, "---\nlicense: mit\n---\n# Large Model Card\n");
+        try big_buf.appendNTimes(a, 'x', license.README_FRONTMATTER_MAX_BYTES + 4096);
+        try big_buf.appendSlice(a, "\n");
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = big_readme, .data = big_buf.items });
+    }
+    var big_h = try store_mod.Dir.openPath(a, big_dir);
+    defer big_h.close();
+    var big_rep = try license.checkPackageTree(a, &big_h, null, .{ .package_name = "big", .is_dependency = true });
+    defer big_rep.deinit();
+    try std.testing.expect(!big_rep.blocked);
+    try std.testing.expectEqualStrings("MIT", big_rep.primary_license orelse "");
+    try std.testing.expect(big_rep.primary_from_readme);
+    var big_decl = try license.declaredLicense(a, &big_h);
+    defer big_decl.deinit();
+    try std.testing.expectEqualStrings("MIT", big_decl.primary orelse "");
+    try std.testing.expect(big_decl.primary_from_readme);
+
+    // 4. Fail-closed cases: copyleft, non-commercial, `other`, custom/unknown, multi-license list,
+    //    duplicate key, unclosed frontmatter, and nested `docs/README.md` MUST all block!
+    const blocked_cases = [_]struct { name: []const u8, body: []const u8, want_spdx: ?[]const u8 }{
+        .{ .name = "gpl", .body = "---\nlicense: gpl-3.0\n---\n", .want_spdx = "GPL-3.0-only" },
+        .{ .name = "nc", .body = "---\nlicense: cc-by-nc-4.0\n---\n", .want_spdx = "CC-BY-NC-4.0" },
+        .{ .name = "other", .body = "---\nlicense: other\nlicense_name: qwen\n---\n", .want_spdx = "UNKNOWN" },
+        .{ .name = "custom", .body = "---\nlicense: llama3\n---\n", .want_spdx = "llama3" },
+        .{ .name = "list", .body = "---\nlicense:\n  - apache-2.0\n  - gpl-3.0\n---\n", .want_spdx = "UNKNOWN" },
+        .{ .name = "dup", .body = "---\nlicense: apache-2.0\nlicense: gpl-3.0\n---\n", .want_spdx = "UNKNOWN" },
+        .{ .name = "unclosed", .body = "---\nlicense: apache-2.0\n", .want_spdx = "MISSING" },
+    };
+    for (blocked_cases) |tc| {
+        const cdir = try std.fmt.allocPrint(a, "{s}/blocked_{s}", .{ root_abs, tc.name });
+        defer a.free(cdir);
+        try std.Io.Dir.cwd().createDirPath(io, cdir);
+        const crm = try std.fmt.allocPrint(a, "{s}/README.md", .{cdir});
+        defer a.free(crm);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = crm, .data = tc.body });
+        var ch = try store_mod.Dir.openPath(a, cdir);
+        defer ch.close();
+        var crep = try license.checkPackageTree(a, &ch, null, .{ .package_name = tc.name, .is_dependency = true });
+        defer crep.deinit();
+        try std.testing.expect(crep.blocked);
+        if (tc.want_spdx) |ws| {
+            try std.testing.expectEqualStrings(ws, crep.block_spdx orelse "");
+        }
+    }
+
+    // 5. Nested `docs/README.md` with frontmatter is NOT a root package license -> blocks as MISSING.
+    const nested_dir = try std.fmt.allocPrint(a, "{s}/nested_rm", .{root_abs});
+    defer a.free(nested_dir);
+    const nested_docs = try std.fmt.allocPrint(a, "{s}/docs", .{nested_dir});
+    defer a.free(nested_docs);
+    try std.Io.Dir.cwd().createDirPath(io, nested_docs);
+    const nested_rm = try std.fmt.allocPrint(a, "{s}/README.md", .{nested_docs});
+    defer a.free(nested_rm);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = nested_rm, .data = "---\nlicense: apache-2.0\n---\n" });
+    var nh = try store_mod.Dir.openPath(a, nested_dir);
+    defer nh.close();
+    var nrep = try license.checkPackageTree(a, &nh, null, .{ .package_name = "nested", .is_dependency = true });
+    defer nrep.deinit();
+    try std.testing.expect(nrep.blocked);
+    try std.testing.expectEqualStrings("MISSING", nrep.block_spdx orelse "");
+
+    // 6. Explicit MIT LICENSE + copyleft `license: gpl-3.0` in README.md MUST still block!
+    const conflict_dir = try std.fmt.allocPrint(a, "{s}/conflict_rm", .{root_abs});
+    defer a.free(conflict_dir);
+    try std.Io.Dir.cwd().createDirPath(io, conflict_dir);
+    const cf_lic = try std.fmt.allocPrint(a, "{s}/LICENSE", .{conflict_dir});
+    defer a.free(cf_lic);
+    const cf_rm = try std.fmt.allocPrint(a, "{s}/README.md", .{conflict_dir});
+    defer a.free(cf_rm);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cf_lic,
+        .data = "MIT License\n\nCopyright (c) 2026 Example\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software.\n",
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cf_rm, .data = "---\nlicense: gpl-3.0\n---\n" });
+    var cfh = try store_mod.Dir.openPath(a, conflict_dir);
+    defer cfh.close();
+    var cfrep = try license.checkPackageTree(a, &cfh, null, .{ .package_name = "conflict", .is_dependency = true });
+    defer cfrep.deinit();
+    try std.testing.expect(cfrep.blocked);
+    try std.testing.expectEqualStrings("GPL-3.0-only", cfrep.block_spdx orelse "");
+}
+
+test "E2E Bug 2: allowEmptyVerifiedSection permits empty global lock while keeping local 0-dep EmptyLockfile" {
+    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, 0, true));
+    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(true, 0, false));
+    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, 1, false));
+    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, 0, true));
+    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, 1, false));
+}
+
+test "E2E Bug 4: publishLicenseGate skip_project_root applies only in report mode and still audits deps strictly" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    // Global container dir has NO LICENSE file (just `quickpack.yaml` with no `license:`).
+    const qyaml_p = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{root_abs});
+    defer a.free(qyaml_p);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = qyaml_p, .data = "package:\n  name: global\n" });
+
+    var proj_dir = try store_mod.Dir.openPath(a, root_abs);
+    defer proj_dir.close();
+
+    // 1. Report mode with `skip_project_root = true` and 0 deps -> unblocked (`skipped_project_root == true`).
+    var g_ok = try publish_gate.publishLicenseGate(a, io, .{
+        .project_name = "global",
+        .project_version = null,
+        .project_dir = &proj_dir,
+        .store_opt = null,
+        .entries = &.{},
+        .policy = null,
+        .mode = .report,
+        .skip_project_root = true,
+    });
+    defer g_ok.deinit();
+    try std.testing.expect(g_ok.skipped_project_root);
+    try std.testing.expect(!g_ok.isBlocked());
+
+    // 2. Publish mode MUST IGNORE `skip_project_root = true` and STILL block on missing root LICENSE!
+    var g_pub = try publish_gate.publishLicenseGate(a, io, .{
+        .project_name = "global",
+        .project_version = null,
+        .project_dir = &proj_dir,
+        .store_opt = null,
+        .entries = &.{},
+        .policy = null,
+        .mode = .publish,
+        .skip_project_root = true,
+    });
+    defer g_pub.deinit();
+    try std.testing.expect(!g_pub.skipped_project_root);
+    try std.testing.expect(g_pub.isBlocked());
+    try std.testing.expect(g_pub.project_report.blocked);
+}
+
+test "E2E Bug 5: HashMismatch preflight diagnostic names package and recovery commands" {
+    const a = std.testing.allocator;
+    const msg = try resolution_mod.formatHashMismatchDiagAlloc(a, "my-weights");
+    defer a.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "'my-weights'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "HashMismatch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "qpk verify") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "qpk clean && qpk install --frozen") != null);
 }
