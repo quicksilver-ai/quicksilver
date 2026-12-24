@@ -110,6 +110,39 @@ pub const rows = [_]Row{
             },
         } },
     },
+    // #520 MM-3: math-mode compiler flags and preprocessor macros belong exclusively to
+    // `src/backend/math_mode.zig` (scripts and standalone packages consume the byte-checked
+    // `packages/groups/common/math-mode-args.tsv` table).
+    .{
+        .id = "MM-3",
+        .added_by = "math-mode-mm3",
+        .scope = &.{ "src/", "packages/", "scripts/", "build.zig" },
+        .owners = &.{
+            .{ .path = "src/backend/math_mode.zig" },
+            .{ .path = "src/zigcheck/rows/mo.zig", .decl = "rows" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{ .strings_match_only_in_owners = .{
+            .prefixes = &.{
+                "-fmetal-math-mode",
+                "-fmetal-math-fp32-functions",
+                "-fmath-mode",
+                "-fno-fast-math",
+                "-ffast-math",
+                "-ffp-contract",
+                "-fdenormal-fp-math",
+                "--use_fast_math",
+                "--fmad=false",
+                "--prec-div=true",
+                "--prec-sqrt=true",
+                "--ftz=false",
+                "-DQS_REQUIRE_PRECISE",
+                "-DQS_FAST_MATH",
+                "-DQS_FP_CONTRACT_ON",
+            },
+        } },
+    },
 };
 
 test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default order or pick fast" {
@@ -335,5 +368,65 @@ test "live row MO-3 (#919): mlx.zig must call .mlx_abi twins instead of native o
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", "fn ok() void {}\n", &single3, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single3, NO_ALLOW, &rep);
         try std.testing.expect(hasFindingId(&rep, "ZC-SCOPE"));
+    }
+}
+
+test "live row MM-3 (#520): math-mode compiler flag literals are confined to src/backend/math_mode.zig" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectCleanParse = th.expectCleanParse;
+    const hasFindingId = th.hasFindingId;
+    const findLiveRow = th.findLiveRow;
+    const a = std.testing.allocator;
+
+    const row = findLiveRow("MM-3") orelse return error.MissingMm3Row;
+    const single = [_]zc.Row{row};
+
+    const bad_flags = [_][]const u8{
+        "pub const f = \"-fmetal-math-mode=safe\";\n",
+        "pub const f = \"-fmetal-math-fp32-functions=precise\";\n",
+        "pub const f = \"-fmath-mode=safe\";\n",
+        "pub const f = \"-fno-fast-math\";\n",
+        "pub const f = \"-ffast-math\";\n",
+        "pub const f = \"-ffp-contract=off\";\n",
+        "pub const f = \"-fdenormal-fp-math=ieee\";\n",
+        "pub const f = \"--use_fast_math\";\n",
+        "pub const f = \"--fmad=false\";\n",
+        "pub const f = \"--prec-div=true\";\n",
+        "pub const f = \"--prec-sqrt=true\";\n",
+        "pub const f = \"--ftz=false\";\n",
+        "pub const f = \"-DQS_REQUIRE_PRECISE=1\";\n",
+        "pub const f = \"-DQS_FAST_MATH=1\";\n",
+        "pub const f = \"-DQS_FP_CONTRACT_ON=1\";\n",
+    };
+    for ([_][]const u8{ "build.zig", "scripts/qs_aot.zig", "packages/groups/common/src/validators.zig", "src/backend/metal.zig" }) |path| {
+        for (bad_flags) |src| {
+            try expectCleanParse(a, src);
+            var rep = try zc.checkSource(a, path, src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "MM-3"));
+        }
+    }
+
+    // Owner `src/backend/math_mode.zig` is permitted; test blocks outside owner are exempt.
+    {
+        const owner_src = "pub const f = \"-fmetal-math-mode=safe\";\n";
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/math_mode.zig", owner_src, &single, NO_ALLOW, &st, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+    {
+        const test_src = "test \"t\" { const f = \"-DQS_FAST_MATH=1\"; _ = f; }\n";
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/tests.zig", test_src, &single, NO_ALLOW, &st, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 }

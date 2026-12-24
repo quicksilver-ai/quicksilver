@@ -12,6 +12,7 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
+const math_mode = @import("src/backend/math_mode.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
@@ -3008,9 +3009,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(qf_containers_test_step);
 
     // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
+    const mm_nvptx_prec = math_mode.spec(.precise, .zig_nvptx) catch unreachable;
+    const mm_nvptx_fast = math_mode.spec(.fast, .zig_nvptx) catch unreachable;
     const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     kg_ptx_cmd.setName("quickgroup-common-smoke-ptx");
-    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2", "-fno-fast-math", "-ffp-contract=off", "-fdenormal-fp-math=ieee", "-DQS_REQUIRE_PRECISE=1", "-Wno-unused-command-line-argument", "-S", "-I" });
+    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2" });
+    kg_ptx_cmd.addArgs(mm_nvptx_prec.cli_flags);
+    kg_ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
     kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
     kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
     kg_ptx_cmd.addArg("-o");
@@ -3024,6 +3029,16 @@ pub fn build(b: *std.Build) void {
     ) catch "";
     const kg_val_opts = b.addOptions();
     kg_val_opts.addOption([]const u8, "fetch_pinned_path", kg_fetch_pinned_abs);
+    const kg_mm_args_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/math_mode_args.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const kg_mm_args_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/math_mode_args.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const kg_val_cli_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/common/src/validate_cli.zig"),
         .target = b.graph.host,
@@ -3031,6 +3046,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core_host.metal_verify_record },
+            .{ .name = "math_mode_args", .module = kg_mm_args_host_mod },
         },
     });
     kg_val_cli_mod.addOptions("kg_val_opts", kg_val_opts);
@@ -3049,6 +3065,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = core.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core.metal_verify_record },
+            .{ .name = "math_mode_args", .module = kg_mm_args_mod },
         },
     });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
@@ -3072,7 +3089,7 @@ pub fn build(b: *std.Build) void {
     w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_REQUIRE_PRECISE=1" },
+        .flags = &.{ "-std=c++14", mm_nvptx_prec.macros[0] },
     });
     const run_w64_precise = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-wave64-precise-test",
@@ -3087,7 +3104,7 @@ pub fn build(b: *std.Build) void {
     w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_FAST_MATH=1" },
+        .flags = &.{ "-std=c++14", mm_nvptx_fast.macros[0] },
     });
     const run_w64_fast = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-wave64-fast-test",
@@ -3396,7 +3413,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
     kg_fusion_rq_w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_REQUIRE_PRECISE=1" },
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", mm_nvptx_prec.macros[0] },
     });
     const run_kg_fusion_rq_w64_precise = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-fusion-row-quant-wave64-precise",
@@ -3413,7 +3430,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
     kg_fusion_rq_w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_FAST_MATH=1" },
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", mm_nvptx_fast.macros[0] },
     });
     const run_kg_fusion_rq_w64_fast = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-fusion-row-quant-wave64-fast",
