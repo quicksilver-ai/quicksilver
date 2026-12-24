@@ -33,6 +33,134 @@ EXPECTED_HEADER = "script\trunners\twhen\towner\treason"
 NON_GATE_LIBRARIES = frozenset({"scripts/ci/test-lib.sh"})
 VALID_WHEN = frozenset({"always", "push", "pull_request"})
 EXPR_WRAP_RE = re.compile(r"^\$\{\{(.*)\}\}$", re.S)
+STEP_OUTCOME_CLAUSE_RE = re.compile(r"^steps\.([A-Za-z0-9_-]+)\.outcome\s*==\s*'success'$")
+PKG_GRAPH_TRIGGER_CLAUSE = "(github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true')"
+
+
+def normalize_ws(expr: str) -> str:
+    return re.sub(r"\s+", " ", expr.strip())
+
+
+def split_top_level_and(expr: str) -> list[str] | None:
+    """Split a GitHub Actions `if:` expression into top-level `&&` clauses.
+    Returns None if parentheses are unbalanced or a top-level `||` appears outside parens."""
+    s = unwrap_expr(expr)
+    if not s:
+        return None
+    clauses: list[str] = []
+    depth = 0
+    in_quote = False
+    start = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "'":
+            in_quote = not in_quote
+            i += 1
+            continue
+        if in_quote:
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+            i += 1
+            continue
+        if depth == 0 and s[i : i + 2] == "||":
+            return None
+        if depth == 0 and s[i : i + 2] == "&&":
+            part = normalize_ws(s[start:i])
+            if not part:
+                return None
+            clauses.append(part)
+            i += 2
+            start = i
+            continue
+        i += 1
+    if depth != 0 or in_quote:
+        return None
+    tail = normalize_ws(s[start:])
+    if not tail:
+        return None
+    clauses.append(tail)
+    return clauses
+
+
+def validate_scoped_if_expr(
+    if_val: object,
+    *,
+    earlier_step_ids: dict[str, dict],
+    allow_pkg_graph_trigger: bool,
+    ctx: str,
+    errs: list[str],
+    visited_ids: set[str] | None = None,
+) -> bool:
+    """Strict allowlist for scoped group verifier `if:` expressions:
+    Only `!cancelled()`, `steps.<id>.outcome == 'success'` (for an earlier, non-COE step in
+    the same job whose own `if:` is also allowlisted), and (only when every script step in the
+    group carries the exact same trigger) the package-graph `run_e_checks` trigger clause."""
+    if if_val is None:
+        return True
+    if not isinstance(if_val, str):
+        errs.append(f"{ctx}: scoped verifier if: must be a string expression, got {if_val!r}")
+        return False
+    if is_disabled_by_if(if_val):
+        errs.append(f"{ctx}: receipt-verification step is disabled by constant-false if:")
+        return False
+    clauses = split_top_level_and(if_val)
+    if clauses is None:
+        errs.append(f"{ctx}: scoped verifier if: has disallowed top-level '||' or unbalanced syntax: {if_val!r}")
+        return False
+    seen = set() if visited_ids is None else visited_ids
+    ok = True
+    for clause in clauses:
+        if clause == "!cancelled()":
+            continue
+        if clause == PKG_GRAPH_TRIGGER_CLAUSE:
+            if not allow_pkg_graph_trigger:
+                errs.append(
+                    f"{ctx}: scoped verifier if: uses package-graph trigger clause not shared by all group script steps"
+                )
+                ok = False
+            continue
+        m = STEP_OUTCOME_CLAUSE_RE.match(clause)
+        if m:
+            dep_id = m.group(1)
+            dep_step = earlier_step_ids.get(dep_id)
+            if dep_step is None:
+                errs.append(
+                    f"{ctx}: scoped verifier if: references unknown or later step id {dep_id!r} in {clause!r}"
+                )
+                ok = False
+                continue
+            if is_continue_on_error(dep_step.get("continue-on-error")):
+                errs.append(f"{ctx}: prerequisite step {dep_id!r} must not set continue-on-error")
+                ok = False
+                continue
+            if dep_id not in seen:
+                seen.add(dep_id)
+                if not validate_scoped_if_expr(
+                    dep_step.get("if"),
+                    earlier_step_ids=earlier_step_ids,
+                    allow_pkg_graph_trigger=False,
+                    ctx=f"{ctx} (via step {dep_id!r})",
+                    errs=errs,
+                    visited_ids=seen,
+                ):
+                    ok = False
+            continue
+        errs.append(
+            f"{ctx}: disallowed clause {clause!r} in scoped verifier if: "
+            "(only !cancelled(), steps.<earlier_id>.outcome == 'success', or matching group trigger allowed)"
+        )
+        ok = False
+    return ok
 
 QSYAML_SOURCES = (
     "packages/qsyaml/src/qsyaml.zig",
@@ -344,16 +472,54 @@ def check_static(
             check_final_verifier_step(steps[-1], runner, ctx, errs)
         else:
             expected_file = f"${{QS_GATE_RECEIPT_FILE}}.{group_id}"
-            matched = False
-            for step in steps:
-                if check_verifier_step_cmd(step, runner, expected_file, ctx, errs, require_unconditional=False):
-                    matched = True
-                    break
-            if not matched:
+            expected_step_env = f"${{{{ env.QS_GATE_RECEIPT_FILE }}}}.{group_id}"
+            group_script_indices: list[int] = []
+            group_script_has_pkg_trigger: list[bool] = []
+            verifier_indices: list[int] = []
+            earlier_ids_at: list[dict[str, dict]] = []
+            seen_ids: dict[str, dict] = {}
+            for idx, step in enumerate(steps):
+                earlier_ids_at.append(dict(seen_ids))
+                if isinstance(step, dict):
+                    step_env = step.get("env")
+                    if isinstance(step_env, dict) and step_env.get("QS_GATE_RECEIPT_FILE") == expected_step_env:
+                        group_script_indices.append(idx)
+                        st_clauses = split_top_level_and(step["if"]) if isinstance(step.get("if"), str) else []
+                        group_script_has_pkg_trigger.append(
+                            st_clauses is not None and PKG_GRAPH_TRIGGER_CLAUSE in st_clauses
+                        )
+                    if check_verifier_step_cmd(step, runner, expected_file, ctx, errs, require_unconditional=False):
+                        verifier_indices.append(idx)
+                    sid = step.get("id")
+                    if isinstance(sid, str) and sid.strip():
+                        seen_ids[sid.strip()] = step
+
+            if not verifier_indices:
                 errs.append(
                     f"{ctx}: job {job_id!r} missing verifier step invoking "
                     f"`python3 scripts/check-gate-runners.py --verify-receipts \"{expected_file}\" "
                     f"--runner {runner} --event \"${{{{ github.event_name }}}}\"`"
+                )
+            else:
+                if len(verifier_indices) != 1:
+                    errs.append(f"{ctx}: job {job_id!r} must have exactly one verifier step for {runner}, found {len(verifier_indices)}")
+                v_idx = verifier_indices[0]
+                if not group_script_indices:
+                    errs.append(
+                        f"{ctx}: job {job_id!r} has no steps setting env.QS_GATE_RECEIPT_FILE={expected_step_env!r}"
+                    )
+                elif v_idx <= max(group_script_indices):
+                    errs.append(
+                        f"{ctx}: verifier step (index {v_idx}) must appear after all group script steps "
+                        f"(last script step index {max(group_script_indices)})"
+                    )
+                allow_pkg_trigger = bool(group_script_has_pkg_trigger) and all(group_script_has_pkg_trigger)
+                validate_scoped_if_expr(
+                    steps[v_idx].get("if"),
+                    earlier_step_ids=earlier_ids_at[v_idx],
+                    allow_pkg_graph_trigger=allow_pkg_trigger,
+                    ctx=ctx,
+                    errs=errs,
                 )
 
     return errs, len(by_script)

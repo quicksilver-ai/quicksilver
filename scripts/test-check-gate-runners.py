@@ -500,13 +500,38 @@ class GateRunnersTests(unittest.TestCase):
             '    env:\n'
             '      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-ci.tsv\n'
             '    steps:\n'
+            '      - name: Setup\n'
+            '        id: setup\n'
+            '        run: echo ok\n'
             '      - env:\n'
             '          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu\n'
+            '        if: ${{ !cancelled() && steps.setup.outcome == \'success\' }}\n'
             '        run: scripts/ci/run-test scripts/test-a.sh\n'
             '      - name: Verify CPU receipts\n'
-            '        if: ${{ !cancelled() }}\n'
+            '        if: ${{ !cancelled() && steps.setup.outcome == \'success\' }}\n'
             '        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.cpu" '
             '--runner ci:ci.yml:macos-ci:cpu --event "${{ github.event_name }}"\n'
+        )
+        scoped_pkg_wf = (
+            'name: CI\n'
+            '"on": push\n'
+            'jobs:\n'
+            '  macos-ci:\n'
+            '    runs-on: ubuntu-24.04\n'
+            '    env:\n'
+            '      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-ci.tsv\n'
+            '    steps:\n'
+            '      - name: Setup\n'
+            '        id: setup\n'
+            '        run: echo ok\n'
+            '      - env:\n'
+            '          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.package-graph\n'
+            '        if: ${{ !cancelled() && steps.setup.outcome == \'success\' && (github.event_name != \'pull_request\' || needs.pr-fast-gate.outputs.run_e_checks == \'true\') }}\n'
+            '        run: scripts/ci/run-test scripts/test-a.sh\n'
+            '      - name: Verify package-graph receipts\n'
+            '        if: ${{ !cancelled() && steps.setup.outcome == \'success\' && (github.event_name != \'pull_request\' || needs.pr-fast-gate.outputs.run_e_checks == \'true\') }}\n'
+            '        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.package-graph" '
+            '--runner ci:ci.yml:macos-ci:package-graph --event "${{ github.event_name }}"\n'
         )
         with tempfile.TemporaryDirectory() as td:
             r_good = make_fixture(
@@ -518,6 +543,15 @@ class GateRunnersTests(unittest.TestCase):
             res = self.run_static(r_good)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
+            r_pkg = make_fixture(
+                pathlib.Path(td) / "good_pkg",
+                workflow_text=scoped_pkg_wf,
+                table_rows=["scripts/test-a.sh\tci:ci.yml:macos-ci:package-graph\talways\tci\t-"],
+                scripts={"scripts/test-a.sh": "#!/usr/bin/env bash\n"},
+            )
+            res_pkg = self.run_static(r_pkg)
+            self.assertEqual(res_pkg.returncode, 0, res_pkg.stdout + res_pkg.stderr)
+
             for name, bad_wf, needle in (
                 (
                     "missing_group_verifier",
@@ -526,13 +560,60 @@ class GateRunnersTests(unittest.TestCase):
                 ),
                 (
                     "group_verifier_disabled",
-                    scoped_wf.replace("if: ${{ !cancelled() }}", "if: false"),
+                    scoped_wf.replace(
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                        "- name: Verify CPU receipts\n        if: false",
+                    ),
                     "disabled by constant-false if:",
                 ),
                 (
                     "group_verifier_coe",
-                    scoped_wf.replace("if: ${{ !cancelled() }}", "continue-on-error: true"),
+                    scoped_wf.replace(
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                        "- name: Verify CPU receipts\n        continue-on-error: true",
+                    ),
                     "must not set continue-on-error",
+                ),
+                (
+                    "group_verifier_event_schedule",
+                    scoped_wf.replace(
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                        "- name: Verify CPU receipts\n        if: ${{ github.event_name == 'schedule' }}",
+                    ),
+                    "disallowed clause",
+                ),
+                (
+                    "group_verifier_event_push",
+                    scoped_wf.replace(
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && github.event_name == 'push' }}",
+                    ),
+                    "disallowed clause",
+                ),
+                (
+                    "group_verifier_unmatched_pkg_trigger",
+                    scoped_wf.replace(
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true') }}",
+                    ),
+                    "not shared by all group script steps",
+                ),
+                (
+                    "group_verifier_unknown_step_id",
+                    scoped_wf.replace(
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                        "- name: Verify CPU receipts\n        if: ${{ !cancelled() && steps.missing_id.outcome == 'success' }}",
+                    ),
+                    "unknown or later step id",
+                ),
+                (
+                    "group_verifier_before_script",
+                    scoped_wf + (
+                        '      - env:\n'
+                        '          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu\n'
+                        '        run: scripts/ci/run-test scripts/test-a.sh\n'
+                    ),
+                    "must appear after all group script steps",
                 ),
             ):
                 r_bad = make_fixture(

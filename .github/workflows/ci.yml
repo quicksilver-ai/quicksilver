@@ -203,7 +203,7 @@ jobs:
     name: macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)
     needs: [ci-plan, route, seed-mlx-wheel, pr-fast-gate]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || needs.pr-fast-gate.result == 'success') }}
-    timeout-minutes: 90
+    timeout-minutes: 105
     runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-ci']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-ci.tsv
@@ -271,6 +271,7 @@ jobs:
 
       - name: Materialize pinned quicktok vendor adapter via qpk
         id: build-qpk
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build qpk quickdevice -Doptimize=ReleaseFast -Dtarget=aarch64-macos.15.0
@@ -279,6 +280,7 @@ jobs:
       # ---- Phase 1: Shared AOT libquicksilver, bindings, backends, toolchain & Metal GPU tests ----
       - name: Build MLX ABI `libquicksilver` (AOT and precompiled metallibs)
         id: build-lib-mlx
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true
@@ -287,10 +289,12 @@ jobs:
 
       - name: Build `libquicksilver` (ext-only C ABI, reuses precompiled metallibs)
         id: build-lib-ext
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: zig build lib -Doptimize=ReleaseFast
 
       - name: Verify C ABI header, Python & SwiftPM bindings (`quicksilver.h`, `bindings/python`, `bindings/swift`)
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.build-lib-ext.outcome == 'success' }}
         run: |
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c - <<< '#include "quicksilver.h"'
@@ -298,6 +302,7 @@ jobs:
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" swift test --package-path bindings/swift
 
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build backends -Doptimize=ReleaseFast
@@ -307,6 +312,7 @@ jobs:
           done
 
       - name: Build and smoke-test Quickquant (`qquant`) CLI (reuses ReleaseFast runtime cache)
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build qquant -Doptimize=ReleaseFast
@@ -316,6 +322,7 @@ jobs:
           ./zig-out/bin/qquant bench
 
       - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`, `scripts/test-toolchain-identity.sh`)
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
@@ -329,6 +336,7 @@ jobs:
           fi
 
       - name: Darwin pinned-toolchain & bash-3.2 run-test checks
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
@@ -337,6 +345,7 @@ jobs:
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
       - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
@@ -349,6 +358,7 @@ jobs:
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         id: build-gpu-tests
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -372,6 +382,7 @@ jobs:
           zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true "${filter_args[@]+"${filter_args[@]}"}"
 
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.build-gpu-tests.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
@@ -386,6 +397,7 @@ jobs:
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
       - name: Run Metal GPU read-only input verification tests (`-Dverify-readonly-inputs=true`, #1066)
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build gpu-test-build \
@@ -425,6 +437,7 @@ jobs:
             ${{ runner.temp }}/gpu-verify-readonly.log
 
       - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build metal-plugin-gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
@@ -439,6 +452,7 @@ jobs:
       # ---- Phase 2: MLX ABI & parity (reuses built MLX-ABI libquicksilver) ----
       # Overlap the JIT `libquicksilver` build behind ABI checks, oracle build, and AIR disassembly.
       - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
+        timeout-minutes: 30
         if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.parity
@@ -546,6 +560,7 @@ jobs:
 
       # ---- Phase 3: macOS headless CPU unit tests & macOS Quickpack ----
       - name: Headless unit tests (`-Dprecompile-metal=false`, `QS_EAGER_V2=0` and `QS_EAGER_V2=1`)
+        timeout-minutes: 20
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
@@ -554,16 +569,19 @@ jobs:
           QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test -Dprecompile-metal=false
 
       - name: Core headless read-only input verification tests (`verify-readonly-headless-test`, `-Dverify-readonly-inputs=true`, #1066)
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true
 
       - name: MG-1 macOS-only checker self-tests (C4b/C9; full suites run in mg1-selftests on Linux)
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
         run: scripts/ci/run-test scripts/test-mg1-core-graph.sh --macos-only
 
       - name: macOS/Metal Quickpack checks
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
@@ -584,6 +602,7 @@ jobs:
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
 
       - name: Heavy macOS `.dylib` Quickpack suites (push or full-scope PR; full Linux suites run on every PR)
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name == 'push' || (needs.ci-plan.outputs.parity_scope == 'full' && needs.ci-plan.outputs.gpu_test_scope == 'full' && needs.ci-plan.outputs.run_linux_quickpack == 'true')) }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
@@ -597,6 +616,7 @@ jobs:
 
       # ---- Phase 4: macOS package-graph E1-E4 ----
       - name: Run package-graph E1-E4 checks (`scripts/check-package-graph.sh --e-only`)
+        timeout-minutes: 20
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true') }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.package-graph
