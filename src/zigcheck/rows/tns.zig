@@ -111,6 +111,50 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        // No silent fallback routes in MLX compat (#1484 item 3): stock routers must fail closed
+        // naming the missing stock kernel rather than returning a silent "use our own path"
+        // `*_fallback` variant/helper or routing SDPA through legacy non-stock wrappers.
+        // Zero allowlist entries: every MLX compat router (SDPA, quantized_matmul, gather_qmm)
+        // routes strictly to Stock MLX kernels or fails closed naming the missing kernel.
+        .id = "MLX-FALLBACK-1",
+        .added_by = "no-silent-fallback-1484",
+        .scope = &.{ "src/mlx_compat/", "src/mlx_sdpa_stock.zig", "src/ops.zig" },
+        .owners = &.{
+            .{ .path = "src/ops.zig", .decl = "Bf16GemmNtRoute" },
+            .{ .path = "src/ops.zig", .decl = "bf16_gemm_nt_contract" },
+            .{ .path = "src/ops.zig", .decl = "bf16GemmNtRoute" },
+            .{ .path = "src/ops.zig", .decl = "bf16GemmNtWithCaller" },
+            .{ .path = "src/ops.zig", .decl = "dispatchBf16GemmNtDirect" },
+            .{ .path = "src/ops.zig", .decl = "Bf16GemmNnRoute" },
+            .{ .path = "src/ops.zig", .decl = "bf16_gemm_nn_contract" },
+            .{ .path = "src/ops.zig", .decl = "bf16GemmNnRoute" },
+            .{ .path = "src/ops.zig", .decl = "bf16GemmNnWithCaller" },
+            .{ .path = "src/ops.zig", .decl = "dispatchBf16GemmNnDirect" },
+            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16" },
+            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16Masked" },
+            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16Kernel" },
+            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16KernelWithOpts" },
+            .{ .path = "src/ops.zig", .decl = "mlx_abi" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .suffix = "_fallback" },
+                    .{ .exact = "gatherDequantizeSelected" },
+                    .{ .exact = "sdpaMlxBf16" },
+                    .{ .exact = "sdpaMlxBf16Kernel" },
+                    .{ .exact = "sdpaMlxBf16KernelWithOpts" },
+                },
+                .exclude = &.{
+                    .{ .exact = "use_fallback" },
+                    .{ .exact = "env_fallback" },
+                },
+            },
+        },
+    },
 };
 
 test "TNS-LOC-1 confines TensorLoc and tensor_loc to src/types.zig outside test blocks" {
@@ -225,5 +269,53 @@ test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, rawBoxFromArr, and raw()/r
     defer st.deinit(a);
     try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", green_owner, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "src/replay.zig", green_test, &single, NO_ALLOW, &st, &rep);
+    try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+}
+
+test "MLX-FALLBACK-1 rejects silent *_fallback routes and legacy SDPA wrappers in MLX compat" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectCleanParse = th.expectCleanParse;
+    const hasFindingId = th.hasFindingId;
+    const findLiveRow = th.findLiveRow;
+
+    const a = std.testing.allocator;
+    const row = findLiveRow("MLX-FALLBACK-1") orelse return error.MissingMlxFallback1Row;
+    try std.testing.expect(!row.include_tests);
+    try std.testing.expectEqual(@as(usize, 0), row.allow.len);
+    const single = [_]zc.Row{row};
+
+    // Negative fixtures: any new *_fallback route variant/helper or legacy SDPA wrapper in MLX compat must fail.
+    const reds = [_]struct { path: []const u8, src: []const u8 }{
+        .{ .path = "src/mlx_compat/stock_route.zig", .src = "pub const R = enum { fused, custom_fallback };\n" },
+        .{ .path = "src/mlx_sdpa_stock.zig", .src = "pub const Plan = enum { full_nax, portable_fallback };\n" },
+        .{ .path = "src/ops.zig", .src = "pub fn sdpaMlxMapWithOpts() u8 { const wide_fallback: u8 = 1; return wide_fallback; }\n" },
+        .{ .path = "src/mlx_compat/mlx.zig", .src = "fn sdpa() void { _ = sdpaMlxBf16KernelWithOpts(); }\n" },
+        .{ .path = "src/mlx_compat/mlx.zig", .src = "fn qmm() void { _ = gatherDequantizeSelected(); }\n" },
+    };
+    for (reds) |c| {
+        try expectCleanParse(a, c.src);
+        var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expect(hasFindingId(&rep, "MLX-FALLBACK-1"));
+    }
+
+    // Positive fixtures: Stock's own `use_fallback` / `env_fallback` predicates and test blocks pass.
+    const green_stock =
+        \\pub fn use_fallback() bool { return false; }
+        \\pub fn plan(env_fallback: bool) bool { return env_fallback or use_fallback(); }
+        \\
+    ;
+    const green_test = "test \"ok\" { const x = .legacy_fallback; _ = x; }\n";
+    try expectCleanParse(a, green_stock);
+    try expectCleanParse(a, green_test);
+    var rep: zc.Report = .{};
+    defer rep.deinit(a);
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    try zc.rules.checkBytes(a, "src/mlx_sdpa_stock.zig", green_stock, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/mlx_compat/stock_route.zig", green_test, &single, NO_ALLOW, &st, &rep);
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }

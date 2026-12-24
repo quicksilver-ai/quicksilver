@@ -4144,3 +4144,492 @@ test "gpu: #1468 SDPA head sizes 72/80/192 and asymmetric (96,64)/(192,128) acro
     }
     try case.finish();
 }
+
+test "gpu: #1484 SDPA D=512 stock vector/2pass/full_nax across bf16/f16/f32 and fail-closed refusal" {
+    const m = qs.mlx;
+    const alloc = std.testing.allocator;
+    const ctx = try m.getContext();
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    var case = try test_operands.Case.init(ctx, alloc, .{ .seed = 0x1484_5120 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .B = 1, .SQ = 1 }, .{ .one = &.{ .B, .SQ }, .equal = &.{.{ .B, .SQ }} });
+
+    const CaseSpec = struct {
+        name: []const u8,
+        hq: usize,
+        hkv: usize,
+        sq: usize,
+        sk: usize,
+        causal: bool,
+        f32_ok: bool,
+    };
+    const specs = [_]CaseSpec{
+        // Stock D=512 decode (SQ=1, GQA=8, SK>=1024): routes to sdpa_vector / sdpa_vector_2pass across bf16/f16/f32.
+        .{ .name = "d512_vec_1024", .hq = 16, .hkv = 2, .sq = 1, .sk = 1024, .causal = false, .f32_ok = true },
+        .{ .name = "d512_vec2p_4096", .hq = 16, .hkv = 2, .sq = 1, .sk = 4096, .causal = false, .f32_ok = true },
+        // Stock D=512 causal prefill (query_blocks = 32 * 32 = 1024): routes to steel_attention_dsplit on NAX (bf16/f16)
+        // and sdpa_blocked_d512 on non-NAX.
+        .{ .name = "d512_prefill_1024", .hq = 32, .hkv = 4, .sq = 1024, .sk = 1024, .causal = true, .f32_ok = false },
+    };
+    const dtypes = [_]struct { qs_dt: qs.DType, mlx_dt: m.mlx_dtype, tol: f32 }{
+        .{ .qs_dt = .bfloat16, .mlx_dt = .bfloat16, .tol = 2.5e-2 },
+        .{ .qs_dt = .float16, .mlx_dt = .float16, .tol = 8e-3 },
+        .{ .qs_dt = .float32, .mlx_dt = .float32, .tol = 5e-4 },
+    };
+
+    const scores_buf = try alloc.alloc(f64, 4096);
+    defer alloc.free(scores_buf);
+
+    for (specs, 0..) |sp, si| {
+        for (dtypes, 0..) |dt_info, di| {
+            if (!sp.f32_ok and dt_info.qs_dt == .float32) continue;
+            const d: usize = 512;
+            const q_n = sp.hq * sp.sq * d;
+            const k_n = sp.hkv * sp.sk * d;
+            const q_f32 = try alloc.alloc(f32, q_n);
+            defer alloc.free(q_f32);
+            const k_f32 = try alloc.alloc(f32, k_n);
+            defer alloc.free(k_f32);
+            const v_f32 = try alloc.alloc(f32, k_n);
+            defer alloc.free(v_f32);
+
+            for (0..q_n) |i| {
+                const raw = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + si * 7 + di * 3) % 29)) - 14))) * 0.03125;
+                q_f32[i] = switch (dt_info.qs_dt) {
+                    .bfloat16 => qs.bf16ToF32(qs.f32ToBf16(raw)),
+                    .float16 => @as(f32, @as(f16, @floatCast(raw))),
+                    else => raw,
+                };
+            }
+            for (0..k_n) |i| {
+                const raw = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + si * 11 + di * 5 + 3) % 29)) - 14))) * 0.03125;
+                k_f32[i] = switch (dt_info.qs_dt) {
+                    .bfloat16 => qs.bf16ToF32(qs.f32ToBf16(raw)),
+                    .float16 => @as(f32, @as(f16, @floatCast(raw))),
+                    else => raw,
+                };
+            }
+            for (0..k_n) |i| {
+                const raw = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 19 + si * 5 + di * 7 + 9) % 29)) - 14))) * 0.03125;
+                v_f32[i] = switch (dt_info.qs_dt) {
+                    .bfloat16 => qs.bf16ToF32(qs.f32ToBf16(raw)),
+                    .float16 => @as(f32, @as(f16, @floatCast(raw))),
+                    else => raw,
+                };
+            }
+
+            var name_buf: [64]u8 = undefined;
+            const q_nm = std.fmt.bufPrint(&name_buf, "q_{s}_{d}", .{ sp.name, di }) catch unreachable;
+            const qa_f32 = (try case.mlxInput(q_nm, .float32, &.{ 1, @intCast(sp.hq), @intCast(sp.sq), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = q_f32 } })).mlx_arr.?;
+            const k_nm = std.fmt.bufPrint(&name_buf, "k_{s}_{d}", .{ sp.name, di }) catch unreachable;
+            const ka_f32 = (try case.mlxInput(k_nm, .float32, &.{ 1, @intCast(sp.hkv), @intCast(sp.sk), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = k_f32 } })).mlx_arr.?;
+            const v_nm = std.fmt.bufPrint(&name_buf, "v_{s}_{d}", .{ sp.name, di }) catch unreachable;
+            const va_f32 = (try case.mlxInput(v_nm, .float32, &.{ 1, @intCast(sp.hkv), @intCast(sp.sk), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = v_f32 } })).mlx_arr.?;
+
+            var qa = m.mlx_array_new();
+            defer _ = m.mlx_array_free(qa);
+            var ka = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ka);
+            var va = m.mlx_array_new();
+            defer _ = m.mlx_array_free(va);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&qa, qa_f32, dt_info.mlx_dt, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ka, ka_f32, dt_info.mlx_dt, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&va, va_f32, dt_info.mlx_dt, s));
+
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+            const mask_mode: [*:0]const u8 = if (sp.causal) "causal" else "";
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(
+                &out,
+                qa,
+                ka,
+                va,
+                scale,
+                -1,
+                mask_mode,
+                none,
+                none,
+                false,
+                s,
+            ));
+            var out_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&out_c, out, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_c));
+
+            const out_n = sp.hq * sp.sq * d;
+            for (0..out_n) |idx| {
+                const got = readFloatAt(dt_info.mlx_dt, out_c, idx);
+                try std.testing.expect(std.math.isFinite(got));
+            }
+            const head_step: usize = if (sp.sq > 32) 7 else 1;
+            const row_step: usize = if (sp.sq > 32) 127 else 1;
+            const col_step: usize = if (sp.sq > 32) 31 else 17;
+            var hi: usize = 0;
+            while (hi < sp.hq) : (hi = if (hi + head_step >= sp.hq and hi + 1 < sp.hq) sp.hq - 1 else hi + head_step) {
+                var qi: usize = 0;
+                while (qi < sp.sq) : (qi = if (qi + row_step >= sp.sq and qi + 1 < sp.sq) sp.sq - 1 else qi + row_step) {
+                    var vi: usize = 0;
+                    while (vi < d) : (vi = if (vi + col_step >= d and vi + 1 < d) d - 1 else vi + col_step) {
+                        const idx = (hi * sp.sq + qi) * d + vi;
+                        const got = readFloatAt(dt_info.mlx_dt, out_c, idx);
+                        const want = computeAsymSdpaRefSample(
+                            q_f32,
+                            k_f32,
+                            v_f32,
+                            null,
+                            1,
+                            sp.hq,
+                            sp.hkv,
+                            sp.sq,
+                            sp.sk,
+                            d,
+                            d,
+                            0,
+                            hi,
+                            qi,
+                            vi,
+                            scale,
+                            sp.causal,
+                            -1,
+                            null,
+                            scores_buf,
+                        );
+                        try std.testing.expectApproxEqAbs(want, got, dt_info.tol);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail-closed check: causal SQ > SK with force_fused=true must return non-zero (never silently fall back).
+    const q_ref = (try case.mlxInput("q_ref", .bfloat16, &.{ 1, 8, 16, 128 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+    const k_ref = (try case.mlxInput("k_ref", .bfloat16, &.{ 1, 2, 8, 128 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+    const v_ref = (try case.mlxInput("v_ref", .bfloat16, &.{ 1, 2, 8, 128 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+    var y_ref = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y_ref);
+    try std.testing.expect(m.mlx_fast_scaled_dot_product_attention_window(&y_ref, q_ref, k_ref, v_ref, 0.08838835, -1, "causal", none, none, true, s) != 0);
+
+    // Mixed-dtype Q/K/V promotion (#1468/#1484): Q float16, K/V float32, float32 mask -> succeeds with float32 output.
+    {
+        const q_h16 = (try case.mlxInput("q_mix_f16", .float16, &.{ 1, 4, 2, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const k_f32 = (try case.mlxInput("k_mix_f32", .float32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const v_f32 = (try case.mlxInput("v_mix_f32", .float32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const m_f32 = (try case.mlxInput("m_mix_f32", .float32, &.{ 1, 4, 2, 16 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        var y_mix = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_mix);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&y_mix, q_h16, k_f32, v_f32, 0.125, -1, "array", m_f32, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_mix));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(y_mix));
+        try std.testing.expectEqual(@as(c_int, 64), m.mlx_array_dim(y_mix, 3));
+
+        // Empty SQ=0 with Q float16 [1,4,0,96], K float32 [1,2,16,96], V float32 [1,2,16,64] -> float32 [1,4,0,64].
+        const k_e = (try case.mlxInput("k_empty_f32", .float32, &.{ 1, 2, 16, 96 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const v_e = (try case.mlxInput("v_empty_f32", .float32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const q_e_dims = [_]c_int{ 1, 4, 0, 96 };
+        var q_e = m.mlx_array_new();
+        defer _ = m.mlx_array_free(q_e);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&q_e, &q_e_dims, 4, .float16, s));
+        var y_e = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_e);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&y_e, q_e, k_e, v_e, 0.10206207, -1, "", none, none, false, s));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(y_e));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(y_e, 2));
+        try std.testing.expectEqual(@as(c_int, 64), m.mlx_array_dim(y_e, 3));
+
+        // Non-floating Q/K/V refused (Stock MLX fast.cpp:816).
+        const q_i32 = (try case.mlxInput("q_i32_ref", .int32, &.{ 1, 2, 2, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const k_i32 = (try case.mlxInput("k_i32_ref", .int32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const v_i32 = (try case.mlxInput("v_i32_ref", .int32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        var y_i32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_i32);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention_window(&y_i32, q_i32, k_i32, v_i32, 0.125, -1, "", none, none, false, s) != 0);
+
+        // 0-D scalar bool mask on unfused SDPA (`test_sdpa_few_query`): True matches unmasked, False returns all zeros.
+        const q_sb = (try case.mlxInput("q_sb", .float32, &.{ 1, 2, 2, 16 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const k_sb = (try case.mlxInput("k_sb", .float32, &.{ 1, 2, 8, 16 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const v_sb = (try case.mlxInput("v_sb", .float32, &.{ 1, 2, 8, 16 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const m_true = (try case.mlxInput("m_sb_t", .bool_, &.{}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &.{1} } })).mlx_arr.?;
+        const m_false = (try case.mlxInput("m_sb_f", .bool_, &.{}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &.{0} } })).mlx_arr.?;
+        var y_nomask = m.mlx_array_new();
+        var y_true = m.mlx_array_new();
+        var y_false = m.mlx_array_new();
+        defer {
+            _ = m.mlx_array_free(y_nomask);
+            _ = m.mlx_array_free(y_true);
+            _ = m.mlx_array_free(y_false);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&y_nomask, q_sb, k_sb, v_sb, 0.25, -1, "", none, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&y_true, q_sb, k_sb, v_sb, 0.25, -1, "array", m_true, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&y_false, q_sb, k_sb, v_sb, 0.25, -1, "array", m_false, none, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_nomask));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_true));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_false));
+        const sb_n: usize = 1 * 2 * 2 * 16;
+        try std.testing.expectEqualSlices(f32, m.mlx_array_data_float32(y_nomask).?[0..sb_n], m.mlx_array_data_float32(y_true).?[0..sb_n]);
+        for (m.mlx_array_data_float32(y_false).?[0..sb_n]) |val| {
+            try std.testing.expectEqual(@as(f32, 0.0), val);
+        }
+
+        // `force_fused=True` on CPU stream is refused.
+        const cpu_s = m.mlx_default_cpu_stream_new();
+        defer _ = m.mlx_stream_free(cpu_s);
+        var y_cpu_ff = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_cpu_ff);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention_window(&y_cpu_ff, q_sb, k_sb, v_sb, 0.25, -1, "", none, none, true, cpu_s) != 0);
+    }
+
+    try case.finish();
+}
+
+test "gpu: #1484 SDPA unfused preserves non-contiguous Q/K/V strides (sliced, transposed, reversed; direct + compiled)" {
+    const m = qs.mlx;
+    const alloc = std.testing.allocator;
+    const ctx = try m.getContext();
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    var case = try test_operands.Case.init(ctx, alloc, .{ .seed = 0x1484_0016 });
+    defer case.deinit();
+
+    const Helpers = struct {
+        fn signedVal(i: usize, seed: i64) f32 {
+            const v: i64 = @rem(@as(i64, @intCast(i)) * seed + 13, 97) - 48;
+            return @as(f32, @floatFromInt(v)) / 24.0;
+        }
+
+        fn sdpaClosure(out: *m.mlx_vector_array, in: m.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+            const st = m.mlx_default_gpu_stream_new();
+            defer _ = m.mlx_stream_free(st);
+            const nil = m.mlx_array_new();
+            defer _ = m.mlx_array_free(nil);
+            var qa = m.mlx_array_new();
+            var ka = m.mlx_array_new();
+            var va = m.mlx_array_new();
+            defer {
+                _ = m.mlx_array_free(qa);
+                _ = m.mlx_array_free(ka);
+                _ = m.mlx_array_free(va);
+            }
+            if (m.mlx_vector_array_get(&qa, in, 0) != 0) return -1;
+            if (m.mlx_vector_array_get(&ka, in, 1) != 0) return -1;
+            if (m.mlx_vector_array_get(&va, in, 2) != 0) return -1;
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_fast_scaled_dot_product_attention_window(&y, qa, ka, va, 0.25, -1, "", nil, nil, false, st) != 0) return -1;
+            if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+            out.* = m.mlx_vector_array_new_data(&.{y}, 1);
+            return 0;
+        }
+
+        fn buildView(
+            cs: *test_operands.Case,
+            name: []const u8,
+            seed: i64,
+            layout: usize,
+            stream: m.mlx_stream,
+        ) !m.mlx_array {
+            var v = m.mlx_array_new();
+            switch (layout) {
+                0 => {
+                    // sliced: base [2,2,4,32], step 2 on last axis -> [2,2,4,16]
+                    var buf: [2 * 2 * 4 * 32]f32 = undefined;
+                    for (0..buf.len) |i| buf[i] = signedVal(i, seed);
+                    const base = (try cs.mlxInput(name, .float32, &.{ 2, 2, 4, 32 }, .{
+                        .layout = .packed_no_contract,
+                        .set = .{ .literal_f32 = &buf },
+                    })).mlx_arr.?;
+                    const lo = [_]c_int{ 0, 0, 0, 0 };
+                    const hi = [_]c_int{ 2, 2, 4, 32 };
+                    const st = [_]c_int{ 1, 1, 1, 2 };
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v, base, &lo, 4, &hi, 4, &st, 4, stream));
+                },
+                1 => {
+                    // transposed: base [16,4,2,2] -> transpose -> [2,2,4,16]
+                    var buf: [16 * 4 * 2 * 2]f32 = undefined;
+                    for (0..buf.len) |i| buf[i] = signedVal(i, seed);
+                    const base = (try cs.mlxInput(name, .float32, &.{ 16, 4, 2, 2 }, .{
+                        .layout = .packed_no_contract,
+                        .set = .{ .literal_f32 = &buf },
+                    })).mlx_arr.?;
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&v, base, stream));
+                },
+                2 => {
+                    // reversed: base [2,2,4,16] -> as_strided(strides={128,64,16,-1}, offset=15)
+                    var buf: [2 * 2 * 4 * 16]f32 = undefined;
+                    for (0..buf.len) |i| buf[i] = signedVal(i, seed);
+                    const base = (try cs.mlxInput(name, .float32, &.{ 2, 2, 4, 16 }, .{
+                        .layout = .packed_no_contract,
+                        .set = .{ .literal_f32 = &buf },
+                    })).mlx_arr.?;
+                    const sh = [_]c_int{ 2, 2, 4, 16 };
+                    const strides = [_]i64{ 128, 64, 16, -1 };
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&v, base, &sh, 4, &strides, 4, 15, stream));
+                },
+                else => unreachable,
+            }
+            return v;
+        }
+    };
+
+    const seeds = [_]i64{ 11, 23, 37 };
+    const layout_names = [_][]const u8{ "sliced", "transposed", "reversed" };
+    const scale: f32 = 0.25;
+    const scale_arr = (try case.mlxInput("scale_025", .float32, &.{}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &.{scale} },
+    })).mlx_arr.?;
+
+    var scores_buf: [16]f64 = undefined;
+
+    for (layout_names, 0..) |lname, layout| {
+        var nb_q: [32]u8 = undefined;
+        var nb_k: [32]u8 = undefined;
+        var nb_v: [32]u8 = undefined;
+        const q = try Helpers.buildView(&case, std.fmt.bufPrint(&nb_q, "q_{s}", .{lname}) catch unreachable, seeds[0], layout, s);
+        defer _ = m.mlx_array_free(q);
+        const k = try Helpers.buildView(&case, std.fmt.bufPrint(&nb_k, "k_{s}", .{lname}) catch unreachable, seeds[1], layout, s);
+        defer _ = m.mlx_array_free(k);
+        const v = try Helpers.buildView(&case, std.fmt.bufPrint(&nb_v, "v_{s}", .{lname}) catch unreachable, seeds[2], layout, s);
+        defer _ = m.mlx_array_free(v);
+
+        // 1. Direct SDPA call.
+        var out_direct = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_direct);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(&out_direct, q, k, v, scale, -1, "", none, none, false, s));
+        var direct_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(direct_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&direct_c, out_direct, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(direct_c));
+
+        // 2. Compiled SDPA call via mlx_compile.
+        const eager = m.mlx_closure_new_func_payload(Helpers.sdpaClosure, null, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{ .ctx = null };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, false));
+        defer _ = m.mlx_closure_free(comp);
+        const ins = m.mlx_vector_array_new_data(&.{ q, k, v }, 3);
+        defer _ = m.mlx_vector_array_free(ins);
+        var outs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs, comp, ins));
+        var out_comp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_comp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&out_comp, outs, 0));
+        var comp_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(comp_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&comp_c, out_comp, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(comp_c));
+
+        // 3. Stock MLX unfused fallback graph directly on the strided Q, K, V views.
+        var q_s = m.mlx_array_new();
+        var k_t = m.mlx_array_new();
+        var sc = m.mlx_array_new();
+        var pr = m.mlx_array_new();
+        var ref_out = m.mlx_array_new();
+        var ref_c = m.mlx_array_new();
+        defer {
+            _ = m.mlx_array_free(q_s);
+            _ = m.mlx_array_free(k_t);
+            _ = m.mlx_array_free(sc);
+            _ = m.mlx_array_free(pr);
+            _ = m.mlx_array_free(ref_out);
+            _ = m.mlx_array_free(ref_c);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&q_s, scale_arr, q, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&k_t, k, -1, -2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&sc, q_s, k_t, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&pr, sc, -1, true, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&ref_out, pr, v, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&ref_c, ref_out, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ref_c));
+
+        const n_elems: usize = 2 * 2 * 4 * 16;
+        const got_d = m.mlx_array_data_float32(direct_c).?[0..n_elems];
+        const got_c = m.mlx_array_data_float32(comp_c).?[0..n_elems];
+        const want_r = m.mlx_array_data_float32(ref_c).?[0..n_elems];
+
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_r), std.mem.sliceAsBytes(got_d));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_r), std.mem.sliceAsBytes(got_c));
+
+        // 3b. Compiled elementwise binary op on transposed input preserves col-contiguous strides
+        // when binding the materialized lazy compile node back to its real buffer.
+        if (layout == 1) {
+            const MulClosure = struct {
+                fn call(out: *m.mlx_vector_array, in: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+                    const st = m.mlx_default_gpu_stream_new();
+                    defer _ = m.mlx_stream_free(st);
+                    const sc_ptr: *const m.mlx_array = @ptrCast(@alignCast(payload.?));
+                    var xa = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(xa);
+                    if (m.mlx_vector_array_get(&xa, in, 0) != 0) return -1;
+                    var y = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(y);
+                    if (m.mlx_multiply(&y, sc_ptr.*, xa, st) != 0) return -1;
+                    if (out.ctx != null) _ = m.mlx_vector_array_free(out.*);
+                    out.* = m.mlx_vector_array_new_data(&.{y}, 1);
+                    return 0;
+                }
+            };
+            const mul_eager = m.mlx_closure_new_func_payload(MulClosure.call, @constCast(&scale_arr), null);
+            defer _ = m.mlx_closure_free(mul_eager);
+            var mul_comp: m.mlx_closure = .{ .ctx = null };
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&mul_comp, mul_eager, false));
+            defer _ = m.mlx_closure_free(mul_comp);
+            const m_ins = m.mlx_vector_array_new_data(&.{q}, 1);
+            defer _ = m.mlx_vector_array_free(m_ins);
+            var m_outs = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(m_outs);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&m_outs, mul_comp, m_ins));
+            var m_y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(m_y);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&m_y, m_outs, 0));
+            var m_yc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(m_yc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&m_yc, m_y, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(m_yc));
+            var q_sc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(q_sc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&q_sc, q_s, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(q_sc));
+            try std.testing.expectEqualSlices(
+                u8,
+                std.mem.sliceAsBytes(m.mlx_array_data_float32(q_sc).?[0..n_elems]),
+                std.mem.sliceAsBytes(m.mlx_array_data_float32(m_yc).?[0..n_elems]),
+            );
+        }
+
+        // 4. Independent CPU reference against the logical materialized values of q, k, v.
+        var qc = m.mlx_array_new();
+        var kc = m.mlx_array_new();
+        var vc = m.mlx_array_new();
+        defer {
+            _ = m.mlx_array_free(qc);
+            _ = m.mlx_array_free(kc);
+            _ = m.mlx_array_free(vc);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&qc, q, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&kc, k, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&vc, v, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(qc));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(kc));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(vc));
+        const q_cpu = m.mlx_array_data_float32(qc).?[0..n_elems];
+        const k_cpu = m.mlx_array_data_float32(kc).?[0..n_elems];
+        const v_cpu = m.mlx_array_data_float32(vc).?[0..n_elems];
+        for (0..2) |bi| for (0..2) |hi| for (0..4) |qi| for (0..16) |vi| {
+            const idx = ((bi * 2 + hi) * 4 + qi) * 16 + vi;
+            const ref_cpu = computeAsymSdpaRefSample(q_cpu, k_cpu, v_cpu, null, 2, 2, 2, 4, 4, 16, 16, bi, hi, qi, vi, scale, false, -1, null, &scores_buf);
+            try std.testing.expectApproxEqAbs(ref_cpu, got_d[idx], 2e-3);
+        };
+    }
+
+    try case.finish();
+}

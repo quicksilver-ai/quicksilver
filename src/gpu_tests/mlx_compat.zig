@@ -9657,6 +9657,7 @@ test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float in
     // 1. mlx_pad reflect & symmetric (1D multi-period, 2D asymmetric, n==1, pad_symmetric, empty refusal).
     {
         const x1 = (try case.mlxInput("pad_x1", .float32, &.{3}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{ 10, 20, 30 } } })).mlx_arr.?;
+        const pv = (try case.mlxInput("pad_pv", .float32, &.{}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{0} } })).mlx_arr.?;
         const ax0 = [_]c_int{0};
         const lo1 = [_]c_int{1};
         const hi1 = [_]c_int{1};
@@ -9666,28 +9667,28 @@ test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float in
         // reflect (1, 1) on [10, 20, 30] -> [20, 10, 20, 30, 20]
         var r1 = m.mlx_array_new();
         defer _ = m.mlx_array_free(r1);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&r1, x1, &ax0, 1, &lo1, 1, &hi1, 1, none, "reflect", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&r1, x1, &ax0, 1, &lo1, 1, &hi1, 1, pv, "reflect", s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r1));
         try std.testing.expectEqualSlices(f32, &.{ 20, 10, 20, 30, 20 }, m.mlx_array_data_float32(r1).?[0..5]);
 
         // symmetric (1, 1) on [10, 20, 30] -> [10, 10, 20, 30, 30]
         var sy1 = m.mlx_array_new();
         defer _ = m.mlx_array_free(sy1);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&sy1, x1, &ax0, 1, &lo1, 1, &hi1, 1, none, "symmetric", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&sy1, x1, &ax0, 1, &lo1, 1, &hi1, 1, pv, "symmetric", s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sy1));
         try std.testing.expectEqualSlices(f32, &.{ 10, 10, 20, 30, 30 }, m.mlx_array_data_float32(sy1).?[0..5]);
 
         // multi-period reflect (5, 4) on [10, 20, 30] (period 4: ...,20,30,20,10,20,30,20,10,20,30,20,10)
         var r5 = m.mlx_array_new();
         defer _ = m.mlx_array_free(r5);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&r5, x1, &ax0, 1, &lo5, 1, &hi4, 1, none, "reflect", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&r5, x1, &ax0, 1, &lo5, 1, &hi4, 1, pv, "reflect", s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r5));
         try std.testing.expectEqualSlices(f32, &.{ 20, 10, 20, 30, 20, 10, 20, 30, 20, 10, 20, 30 }, m.mlx_array_data_float32(r5).?[0..12]);
 
         // multi-period symmetric (5, 4) on [10, 20, 30] (period 6: 20,30,30,20,10, 10,20,30, 30,20,10,10)
         var sy5 = m.mlx_array_new();
         defer _ = m.mlx_array_free(sy5);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&sy5, x1, &ax0, 1, &lo5, 1, &hi4, 1, none, "symmetric", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&sy5, x1, &ax0, 1, &lo5, 1, &hi4, 1, pv, "symmetric", s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sy5));
         try std.testing.expectEqualSlices(f32, &.{ 20, 30, 30, 20, 10, 10, 20, 30, 30, 20, 10, 10 }, m.mlx_array_data_float32(sy5).?[0..12]);
 
@@ -9695,7 +9696,7 @@ test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float in
         const x2 = (try case.mlxInput("pad_x2", .float32, &.{ 2, 3 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{ 1, 2, 3, 4, 5, 6 } } })).mlx_arr.?;
         var ps_ref = m.mlx_array_new();
         defer _ = m.mlx_array_free(ps_ref);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad_symmetric(&ps_ref, x2, 1, none, "reflect", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad_symmetric(&ps_ref, x2, 1, pv, "reflect", s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ps_ref));
         try std.testing.expectEqualSlices(f32, &.{
             5, 4, 5, 6, 5,
@@ -9706,7 +9707,7 @@ test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float in
 
         var ps_sym = m.mlx_array_new();
         defer _ = m.mlx_array_free(ps_sym);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad_symmetric(&ps_sym, x2, 1, none, "symmetric", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad_symmetric(&ps_sym, x2, 1, pv, "symmetric", s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ps_sym));
         try std.testing.expectEqualSlices(f32, &.{
             1, 1, 2, 3, 3,
@@ -9719,7 +9720,7 @@ test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float in
         const x_one = (try case.mlxInput("pad_x_one", .float32, &.{1}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{42} } })).mlx_arr.?;
         var r_one = m.mlx_array_new();
         defer _ = m.mlx_array_free(r_one);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&r_one, x_one, &ax0, 1, &lo1, 1, &hi1, 1, none, "reflect", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&r_one, x_one, &ax0, 1, &lo1, 1, &hi1, 1, pv, "reflect", s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_one));
         try std.testing.expectEqualSlices(f32, &.{ 42, 42, 42 }, m.mlx_array_data_float32(r_one).?[0..3]);
 
@@ -9729,8 +9730,14 @@ test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float in
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&empty_a, &[_]c_int{ 0, 3 }, 2, .float32, s));
         var bad_out = m.mlx_array_new();
         defer _ = m.mlx_array_free(bad_out);
-        try std.testing.expect(m.mlx_pad(&bad_out, empty_a, &ax0, 1, &lo1, 1, &hi1, 1, none, "reflect", s) != 0);
-        try std.testing.expect(m.mlx_pad(&bad_out, empty_a, &ax0, 1, &lo1, 1, &hi1, 1, none, "symmetric", s) != 0);
+        try std.testing.expect(m.mlx_pad(&bad_out, empty_a, &ax0, 1, &lo1, 1, &hi1, 1, pv, "reflect", s) != 0);
+        try std.testing.expect(m.mlx_pad(&bad_out, empty_a, &ax0, 1, &lo1, 1, &hi1, 1, pv, "symmetric", s) != 0);
+
+        // Empty pad_value handle (`mlx_array_new()`) is refused in every mode, matching mlx-c (#1484).
+        for ([_][*:0]const u8{ "constant", "edge", "reflect", "symmetric" }) |pm| {
+            try std.testing.expect(m.mlx_pad(&bad_out, x1, &ax0, 1, &lo1, 1, &hi1, 1, none, pm, s) != 0);
+            try std.testing.expect(m.mlx_pad_symmetric(&bad_out, x1, 1, none, pm, s) != 0);
+        }
     }
 
     // 2. mlx_take_along_axis with bool, float32, float16, and bfloat16 indices (including negative float wrap + broadcast).
@@ -11642,9 +11649,7 @@ test "gpu: complex64 shape, view, creation, negative, and stop_gradient ops (#14
 
         var pe = m.mlx_array_new();
         defer _ = m.mlx_array_free(pe);
-        const no_pv = m.mlx_array_new();
-        defer _ = m.mlx_array_free(no_pv);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&pe, c23, &[_]c_int{1}, 1, &[_]c_int{1}, 1, &[_]c_int{0}, 1, no_pv, "edge", gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&pe, c23, &[_]c_int{1}, 1, &[_]c_int{1}, 1, &[_]c_int{0}, 1, sc, "edge", gpu));
         try readC64F32(pe, 8, &pbuf);
         try std.testing.expectEqualSlices(f32, &.{ 1.0, -2.0, 1.0, -2.0, 3.5, 0.25, -4.0, 5.0, 0.0, -0.0, 0.0, -0.0, 6.25, -7.5, -1.0, 2.0 }, pbuf[0..16]);
     }

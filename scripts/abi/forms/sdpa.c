@@ -432,3 +432,72 @@ static void f_sdpa_asym(const row *r) {
     if(mode==2) release(mask_arr);
     if(mode==3) release(sinks);
 }
+
+// Mixed-dtype Q/K/V promotion for mask check and empty result (#1484):
+// param 0: q float16, k/v float32, float32 mask -> float32 output.
+// param 1: empty SQ=0, q float16 [1,4,0,96], k float32 [1,2,16,96], v float32 [1,2,16,64] -> float32 [1,4,0,64].
+// FORM: sdpa_promoted_1484 seeds=4 rank=4..4 param=0..1
+static void f_sdpa_promoted_1484(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2, sk=d[2];
+    mlx_array k=signed_in(r,0);
+    if(r->param==0) {
+        int sq=4;
+        mlx_array q=make_with(MLX_FLOAT16,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+        mlx_array v=make_with(MLX_FLOAT32,(int[]){d[0],d[1],sk,d[3]},4,r->seeds[2],signed_value);
+        mlx_array mask=make_with(MLX_FLOAT32,(int[]){d[0],hq,sq,sk},4,r->seeds[3],signed_value);
+        float scale=(float)(1.0/sqrt((double)d[3]));
+        RUN(sdpa_call(q,k,v,scale,"array",mask,none,false));
+        release(q); release(v); release(mask);
+    } else {
+        mlx_array v=make_with(MLX_FLOAT32,(int[]){d[0],d[1],sk,64},4,r->seeds[2],signed_value);
+        mlx_array q=mlx_array_new_data(NULL,(int[]){d[0],hq,0,96},4,MLX_FLOAT16);
+        float scale=(float)(1.0/sqrt(96.0));
+        RUN_EMPTY(sdpa_call(q,k,v,scale,"",none,none,false));
+        release(q); release(v);
+    }
+    release(k);
+}
+
+// Unfused SDPA on non-contiguous Q/K/V views (#1484):
+// param 0: sliced (step 2 on last axis); param 1: transposed; param 2: reversed (stride -1 on last axis).
+// FORM: sdpa_noncontig_1484 seeds=3 rank=4..4 param=0..2
+static void f_sdpa_noncontig_1484(const row *r) {
+    const int *d=r->dims;
+    mlx_array views[3];
+    for(int a=0;a<3;a++) {
+        mlx_array base, v=mlx_array_new();
+        if(r->param==0) {
+            int bd[4]={d[0],d[1],d[2],d[3]*2};
+            int lo[4]={0,0,0,0}, hi[4]={d[0],d[1],d[2],d[3]*2}, st[4]={1,1,1,2};
+            base=make_with(r->dt,bd,4,r->seeds[a],signed_value);
+            OK(mlx_slice(&v,base,lo,4,hi,4,st,4,s));
+        } else if(r->param==1) {
+            int bd[4]={d[3],d[2],d[1],d[0]};
+            base=make_with(r->dt,bd,4,r->seeds[a],signed_value);
+            OK(mlx_transpose(&v,base,s));
+        } else {
+            base=make_with(r->dt,d,4,r->seeds[a],signed_value);
+            OK(reverse_last(&v,base,d,4));
+        }
+        release(base);
+        views[a]=v;
+    }
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(views[0],views[1],views[2],scale,"",none,none,false));
+    for(int a=0;a<3;a++) release(views[a]);
+}
+
+// Unfused SDPA with a 0-D scalar bool mask (#1484): param 0 = false (all zeros), param 1 = true (all visible).
+// FORM: sdpa_scalar_bool_1484 seeds=3 rank=4..4 param=0..1
+static void f_sdpa_scalar_bool_1484(const row *r) {
+    const int *d=r->dims;
+    mlx_array q=signed_in(r,0);
+    mlx_array k=make_with(r->dt,d,4,r->seeds[1],signed_value);
+    mlx_array v=make_with(r->dt,d,4,r->seeds[2],signed_value);
+    bool bval=(r->param!=0);
+    mlx_array mask=mlx_array_new_data(&bval,NULL,0,MLX_BOOL);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,"array",mask,none,false));
+    release(q); release(k); release(v); release(mask);
+}

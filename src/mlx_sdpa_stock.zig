@@ -68,6 +68,32 @@ pub fn supportsSteelFullDims(D: u32, V_D: u32) bool {
     return (D == 96 and V_D == 64) or (D == V_D and supportsSteelHeadDim(D));
 }
 
+pub fn supportsVectorDims(D: u32, V_D: u32) bool {
+    if ((D == 96 and V_D == 64) or (D == 192 and V_D == 128)) return true;
+    if (D != V_D) return false;
+    return switch (D) {
+        64, 96, 128, 192, 256, 512 => true,
+        else => false,
+    };
+}
+
+pub fn supportsNaxFullDims(D: u32, V_D: u32) bool {
+    if (D == 96 and V_D == 64) return true;
+    if (D != V_D) return false;
+    return switch (D) {
+        64, 96, 128, 256, 512 => true,
+        else => false,
+    };
+}
+
+pub fn supportsSplitNaxDims(D: u32, V_D: u32) bool {
+    if (D != V_D) return false;
+    return switch (D) {
+        64, 96, 128, 192, 256 => true,
+        else => false,
+    };
+}
+
 /// Single owner of non-NAX Stock MLX 0.33.0 `attention` (`full_steel`) tile parameters.
 pub fn planFullSteel(info: device.DeviceInfo, dt: types.DType, D: u32, V_D: u32) ?FullSteelParams {
     if (!supportsSteelFullDims(D, V_D)) return null;
@@ -134,8 +160,10 @@ pub fn planSplitSteel(info: device.DeviceInfo, shape: ops.StockSdpaShape) ?Split
 }
 
 pub const StockSdpaF16F32Plan = union(enum) {
-    refuse_force_fused,
+    refuse_force_fused: []const u8,
+    /// Intended: Stock MLX's own `ScaledDotProductAttention::use_fallback` selected unfused attention.
     unfused,
+    full_blocked_d512,
     split_nax: struct {
         blocks: u32,
         split_blocks: u32,
@@ -162,10 +190,13 @@ pub const StockSdpaF16F32Plan = union(enum) {
     },
     full_nax_pad96,
     full_steel: FullSteelParams,
+    /// Fail-closed: Stock MLX chose a kernel that is not available; caller must fail naming it.
+    unavailable: ops.StockSdpaChoice,
 };
 
-/// Maps the single-owner Layer-1 `ops.stockSdpaChoice` (`#1374`) to concrete `float16`/`float32`
-/// Stock MLX 0.33.0 tile/block launch parameters.
+/// Maps the single-owner Layer-1 `ops.stockSdpaChoice` (`#1374`) to concrete Stock MLX 0.33.0
+/// tile/block launch parameters across all three float dtypes (`float16`, `bfloat16`, `float32`).
+/// Never silently falls back to `.unfused` or a custom kernel when a stock choice is unavailable.
 pub fn planStockSdpaF16F32(
     info: device.DeviceInfo,
     shape: ops.StockSdpaShape,
@@ -177,18 +208,21 @@ pub fn planStockSdpaF16F32(
     enable_tf32: bool,
 ) StockSdpaF16F32Plan {
     const has_mask = is_causal or has_arr_mask;
-    const has_fused = ops.has_fused_kernel(
-        info,
-        shape,
-        has_mask,
-        has_arr_mask,
-        is_causal,
-        has_sinks,
-        window_size,
-        false,
-        enable_tf32,
-    );
-    if (force_fused and !has_fused) return .refuse_force_fused;
+    if (force_fused) {
+        if (ops.forceFusedRefusalReason(
+            info,
+            shape,
+            has_mask,
+            has_arr_mask,
+            is_causal,
+            has_sinks,
+            window_size,
+            false,
+            enable_tf32,
+        )) |reason| {
+            return .{ .refuse_force_fused = reason };
+        }
+    }
     if (shape.B == 0 or shape.H == 0 or shape.kvH == 0 or shape.qL == 0 or shape.kL == 0 or (shape.H % shape.kvH) != 0) {
         return .unfused;
     }
@@ -210,8 +244,14 @@ pub fn planStockSdpaF16F32(
     const arch_size = mlx_nax_sdpa.stockArchChar(info);
 
     return switch (choice) {
-        .unfused, .full_blocked_d512 => .unfused,
+        // Intended: Stock MLX itself uses its unfused fallback graph (`use_fallback == true`).
+        .unfused => .unfused,
+        .full_blocked_d512 => if (shape.dtype == .float16 or shape.dtype == .bfloat16)
+            .full_blocked_d512
+        else
+            .{ .unavailable = .full_blocked_d512 },
         .split_nax => blk_sn: {
+            if (!supportsSplitNaxDims(shape.D, shape.V_D)) break :blk_sn .{ .unavailable = .split_nax };
             const bq: u32 = 16;
             const bk: u32 = 32;
             const wn: u32 = if (shape.D == 256) 2 else 1;
@@ -231,8 +271,9 @@ pub fn planStockSdpaF16F32(
                 .wn = wn,
             } };
         },
-        .split_metal => if (planSplitSteel(info, shape)) |sp| .{ .split_steel = sp } else .unfused,
+        .split_metal => if (planSplitSteel(info, shape)) |sp| .{ .split_steel = sp } else .{ .unavailable = .split_metal },
         .vector_2pass => blk_v2: {
+            if (!supportsVectorDims(shape.D, shape.V_D)) break :blk_v2 .{ .unavailable = .vector_2pass };
             const csl = is_causal and shape.qL > 1;
             const blocks = mlx_nax_sdpa.stockSdpa2PassBlocks(mlx_nax_sdpa.stockArchChar(info), gqa, shape.qL, shape.kL, window_size, is_causal);
             const gqa_dims = (shape.D == shape.V_D) and
@@ -247,6 +288,7 @@ pub fn planStockSdpaF16F32(
             } };
         },
         .vector => blk_v1: {
+            if (!supportsVectorDims(shape.D, shape.V_D)) break :blk_v1 .{ .unavailable = .vector };
             const csl = is_causal and shape.qL > 1;
             const blocks = mlx_nax_sdpa.stockSdpa2PassBlocks(mlx_nax_sdpa.stockArchChar(info), gqa, shape.qL, shape.kL, window_size, is_causal);
             break :blk_v1 .{ .vector_1pass = .{
@@ -255,18 +297,34 @@ pub fn planStockSdpaF16F32(
             } };
         },
         .full_nax => blk_fn: {
-            if (shape.D == 512) break :blk_fn .unfused;
-            const dsplit = (shape.D == 256);
+            if ((is_causal and !has_arr_mask and shape.qL > shape.kL) or !supportsNaxFullDims(shape.D, shape.V_D)) {
+                break :blk_fn .{ .unavailable = .full_nax };
+            }
+            const dsplit = (shape.D == 256 or shape.D == 512);
+            const bq: u32 = if (shape.D == 512) 32 else 64;
+            const wm: u32 = if (shape.D == 512) 2 else 4;
+            const wn: u32 = if (dsplit) shape.D / 128 else 1;
             break :blk_fn .{ .full_nax = .{
-                .bq = 64,
+                .bq = bq,
                 .bk = 32,
-                .wm = 4,
-                .wn = if (dsplit) 2 else 1,
+                .wm = wm,
+                .wn = wn,
                 .dsplit = dsplit,
             } };
         },
-        .full_nax_pad96 => .full_nax_pad96,
-        .full_steel => if (planFullSteel(info, shape.dtype, shape.D, shape.V_D)) |fs| .{ .full_steel = fs } else .unfused,
+        .full_nax_pad96 => if (shape.D == shape.V_D and (shape.D == 72 or shape.D == 80) and (shape.dtype == .float16 or shape.dtype == .bfloat16))
+            .full_nax_pad96
+        else
+            .{ .unavailable = .full_nax_pad96 },
+        .full_steel => blk_fs: {
+            if (is_causal and !has_arr_mask and shape.qL > shape.kL) {
+                break :blk_fs .{ .unavailable = .full_steel };
+            }
+            if (planFullSteel(info, shape.dtype, shape.D, shape.V_D)) |fs| {
+                break :blk_fs .{ .full_steel = fs };
+            }
+            break :blk_fs .{ .unavailable = .full_steel };
+        },
     };
 }
 
@@ -395,6 +453,7 @@ fn vector1PassName(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_bfloat16_t_128_128",
             192 => "sdpa_vector_bfloat16_t_192_192",
             256 => "sdpa_vector_bfloat16_t_256_256",
+            512 => "sdpa_vector_bfloat16_t_512_512",
             else => Error.UnsupportedOperation,
         },
         .float16 => switch (D) {
@@ -403,6 +462,7 @@ fn vector1PassName(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_float16_t_128_128",
             192 => "sdpa_vector_float16_t_192_192",
             256 => "sdpa_vector_float16_t_256_256",
+            512 => "sdpa_vector_float16_t_512_512",
             else => Error.UnsupportedOperation,
         },
         .float32 => switch (D) {
@@ -411,6 +471,7 @@ fn vector1PassName(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_float_128_128",
             192 => "sdpa_vector_float_192_192",
             256 => "sdpa_vector_float_256_256",
+            512 => "sdpa_vector_float_512_512",
             else => Error.UnsupportedOperation,
         },
         else => Error.UnsupportedDType,
@@ -442,6 +503,7 @@ fn vector2Pass1Name(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_2pass_1_bfloat16_t_128_128",
             192 => "sdpa_vector_2pass_1_bfloat16_t_192_192",
             256 => "sdpa_vector_2pass_1_bfloat16_t_256_256",
+            512 => "sdpa_vector_2pass_1_bfloat16_t_512_512",
             else => Error.UnsupportedOperation,
         },
         .float16 => switch (D) {
@@ -450,6 +512,7 @@ fn vector2Pass1Name(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_2pass_1_float16_t_128_128",
             192 => "sdpa_vector_2pass_1_float16_t_192_192",
             256 => "sdpa_vector_2pass_1_float16_t_256_256",
+            512 => "sdpa_vector_2pass_1_float16_t_512_512",
             else => Error.UnsupportedOperation,
         },
         .float32 => switch (D) {
@@ -458,6 +521,7 @@ fn vector2Pass1Name(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_2pass_1_float_128_128",
             192 => "sdpa_vector_2pass_1_float_192_192",
             256 => "sdpa_vector_2pass_1_float_256_256",
+            512 => "sdpa_vector_2pass_1_float_512_512",
             else => Error.UnsupportedOperation,
         },
         else => Error.UnsupportedDType,
@@ -523,6 +587,7 @@ fn vector2Pass2Name(dt: types.DType, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_2pass_2_bfloat16_t_128",
             192 => "sdpa_vector_2pass_2_bfloat16_t_192",
             256 => "sdpa_vector_2pass_2_bfloat16_t_256",
+            512 => "sdpa_vector_2pass_2_bfloat16_t_512",
             else => Error.UnsupportedOperation,
         },
         .float16 => switch (V_D) {
@@ -531,6 +596,7 @@ fn vector2Pass2Name(dt: types.DType, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_2pass_2_float16_t_128",
             192 => "sdpa_vector_2pass_2_float16_t_192",
             256 => "sdpa_vector_2pass_2_float16_t_256",
+            512 => "sdpa_vector_2pass_2_float16_t_512",
             else => Error.UnsupportedOperation,
         },
         .float32 => switch (V_D) {
@@ -539,6 +605,7 @@ fn vector2Pass2Name(dt: types.DType, V_D: u32) Error![:0]const u8 {
             128 => "sdpa_vector_2pass_2_float_128",
             192 => "sdpa_vector_2pass_2_float_192",
             256 => "sdpa_vector_2pass_2_float_256",
+            512 => "sdpa_vector_2pass_2_float_512",
             else => Error.UnsupportedOperation,
         },
         else => Error.UnsupportedDType,
@@ -675,6 +742,7 @@ fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]con
             96 => if (bool_mask) "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
             128 => if (bool_mask) "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
             256 => if (bool_mask) "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_" else "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
+            512 => if (bool_mask) "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_" else "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbfloat16",
             else => Error.UnsupportedOperation,
         },
         .float16 => switch (D) {
@@ -682,6 +750,7 @@ fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]con
             96 => if (bool_mask) "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_" else "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskfloat16",
             128 => if (bool_mask) "steel_attention_float16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_" else "steel_attention_float16_bq64_bk32_bd128_bv128_wm4_wn1_maskfloat16",
             256 => if (bool_mask) "steel_attention_dsplit_float16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_" else "steel_attention_dsplit_float16_bq64_bk32_bd256_bv256_wm4_wn2_maskfloat16",
+            512 => if (bool_mask) "steel_attention_dsplit_float16_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_" else "steel_attention_dsplit_float16_bq32_bk32_bd512_bv512_wm2_wn4_maskfloat16",
             else => Error.UnsupportedOperation,
         },
         .float32 => switch (D) {
@@ -689,6 +758,7 @@ fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]con
             96 => if (bool_mask) "steel_attention_float32_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_" else "steel_attention_float32_bq64_bk32_bd96_bv96_wm4_wn1_maskfloat32",
             128 => if (bool_mask) "steel_attention_float32_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_" else "steel_attention_float32_bq64_bk32_bd128_bv128_wm4_wn1_maskfloat32",
             256 => if (bool_mask) "steel_attention_dsplit_float32_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_" else "steel_attention_dsplit_float32_bq64_bk32_bd256_bv256_wm4_wn2_maskfloat32",
+            512 => if (bool_mask) "steel_attention_dsplit_float32_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_" else "steel_attention_dsplit_float32_bq32_bk32_bd512_bv512_wm2_wn4_maskfloat32",
             else => Error.UnsupportedOperation,
         },
         else => Error.UnsupportedDType,
@@ -826,6 +896,7 @@ pub const sdpa_stock_vec1p_contract: op_contract.OpContract(
             "sdpa_vector_bfloat16_t_192_128",
             "sdpa_vector_bfloat16_t_192_192",
             "sdpa_vector_bfloat16_t_256_256",
+            "sdpa_vector_bfloat16_t_512_512",
             "sdpa_vector_float16_t_64_64",
             "sdpa_vector_float16_t_96_64",
             "sdpa_vector_float16_t_96_96",
@@ -833,6 +904,7 @@ pub const sdpa_stock_vec1p_contract: op_contract.OpContract(
             "sdpa_vector_float16_t_192_128",
             "sdpa_vector_float16_t_192_192",
             "sdpa_vector_float16_t_256_256",
+            "sdpa_vector_float16_t_512_512",
             "sdpa_vector_float_64_64",
             "sdpa_vector_float_96_64",
             "sdpa_vector_float_96_96",
@@ -840,6 +912,7 @@ pub const sdpa_stock_vec1p_contract: op_contract.OpContract(
             "sdpa_vector_float_192_128",
             "sdpa_vector_float_192_192",
             "sdpa_vector_float_256_256",
+            "sdpa_vector_float_512_512",
         },
     }),
     .dims = vec1PDims,
@@ -907,6 +980,7 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_1_bfloat16_t_192_192",
             "sdpa_vector_2pass_1_bfloat16_t_256_256",
             "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1",
+            "sdpa_vector_2pass_1_bfloat16_t_512_512",
             "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
             "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128",
             "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128",
@@ -916,6 +990,7 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_2_bfloat16_t_128",
             "sdpa_vector_2pass_2_bfloat16_t_192",
             "sdpa_vector_2pass_2_bfloat16_t_256",
+            "sdpa_vector_2pass_2_bfloat16_t_512",
             "sdpa_vector_2pass_1_float16_t_64_64",
             "sdpa_vector_2pass_1_float16_t_96_64",
             "sdpa_vector_2pass_1_float16_t_96_96",
@@ -924,6 +999,7 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_1_float16_t_192_192",
             "sdpa_vector_2pass_1_float16_t_256_256",
             "sdpa_vector_2pass_1_float16_t_256_256_tk1",
+            "sdpa_vector_2pass_1_float16_t_512_512",
             "sdpa_vector_2pass_1_gqa_8_float16_t_64_64",
             "sdpa_vector_2pass_1_gqa_8_float16_t_128_128",
             "sdpa_vector_2pass_1_gqa_12_float16_t_128_128",
@@ -933,6 +1009,7 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_2_float16_t_128",
             "sdpa_vector_2pass_2_float16_t_192",
             "sdpa_vector_2pass_2_float16_t_256",
+            "sdpa_vector_2pass_2_float16_t_512",
             "sdpa_vector_2pass_1_float_64_64",
             "sdpa_vector_2pass_1_float_96_64",
             "sdpa_vector_2pass_1_float_96_96",
@@ -942,6 +1019,7 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_1_float_256_256",
             "sdpa_vector_2pass_1_float_192_192_tk1",
             "sdpa_vector_2pass_1_float_256_256_tk1",
+            "sdpa_vector_2pass_1_float_512_512",
             "sdpa_vector_2pass_1_gqa_8_float_64_64",
             "sdpa_vector_2pass_1_gqa_8_float_128_128",
             "sdpa_vector_2pass_1_gqa_12_float_128_128",
@@ -951,6 +1029,7 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_2_float_128",
             "sdpa_vector_2pass_2_float_192",
             "sdpa_vector_2pass_2_float_256",
+            "sdpa_vector_2pass_2_float_512",
         },
     }),
     .dims = vec2PDims,
@@ -1160,6 +1239,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
+            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbfloat16",
+            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_",
             "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
             "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat16",
@@ -1170,6 +1251,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_dsplit_float16_bq64_bk32_bd256_bv256_wm4_wn2_maskfloat16",
             "steel_attention_dsplit_float16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
+            "steel_attention_dsplit_float16_bq32_bk32_bd512_bv512_wm2_wn4_maskfloat16",
+            "steel_attention_dsplit_float16_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_",
             "steel_attention_float32_bq64_bk32_bd64_bv64_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
             "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat32",
@@ -1180,6 +1263,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float32_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_dsplit_float32_bq64_bk32_bd256_bv256_wm4_wn2_maskfloat32",
             "steel_attention_dsplit_float32_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
+            "steel_attention_dsplit_float32_bq32_bk32_bd512_bv512_wm2_wn4_maskfloat32",
+            "steel_attention_dsplit_float32_bq32_bk32_bd512_bv512_wm2_wn4_maskbool_",
         },
         .metal_steel = &(BF16_FULL_STEEL_KERNELS ++ .{
             "steel_attention_float16_bq32_bk32_bd64_bv64_wm4_wn1_maskfloat16",
@@ -1606,6 +1691,32 @@ pub fn dispatchFull(
     wn: u32,
     caller: MathCaller,
 ) Error!void {
+    return dispatchFullWithBacking(dev, cache, enc, q, k, v, mask_opt, mask_strides, sinks_opt, o, scale, is_causal, window_size, is_nax, bq, bk, wm, wn, 0, 0, caller);
+}
+
+pub fn dispatchFullWithBacking(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    mask_opt: ?Tensor,
+    mask_strides: [3]i64,
+    sinks_opt: ?Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    window_size: i32,
+    is_nax: bool,
+    bq: u32,
+    bk: u32,
+    wm: u32,
+    wn: u32,
+    k_avail_bytes: u64,
+    v_avail_bytes: u64,
+    caller: MathCaller,
+) Error!void {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     if (is_nax and !dev.info.supportsNax()) return Error.UnsupportedOperation;
     const route: StockFullRoute = if (is_nax) .metal_nax else .metal_steel;
@@ -1632,7 +1743,22 @@ pub fn dispatchFull(
     const nk_aligned: u32 = d.SK / bk;
     const ql_rem: u32 = d.SQ - nq_aligned * bq;
     const kl_rem: u32 = d.SK - nk_aligned * bk;
+
+    // Stock MLX `scaled_dot_product_attention.cpp:276-298`: for causal unmasked split-d NAX
+    // (D == 256 or 512), widen kL to a multiple of bk (`align_K = true`) when K and V have
+    // backing rows past kL (e.g. a sliced chunked KV cache buffer).
+    const is_dsplit = is_nax and (d.D == 256 or d.D == 512);
+    const padded_sk: u32 = std.math.mul(u32, nk, bk) catch return Error.InvalidShape;
+    const has_backing_rows = is_dsplit and is_causal and !has_mask and window_size <= 0 and
+        kl_rem != 0 and
+        mlx_nax_sdpa.tensorHasBackingRows(k, k_avail_bytes, padded_sk) and
+        mlx_nax_sdpa.tensorHasBackingRows(v, v_avail_bytes, padded_sk);
+    const eff_sk: u32 = if (has_backing_rows) padded_sk else d.SK;
+    const eff_nk_aligned: u32 = if (has_backing_rows) nk else nk_aligned;
+    const eff_kl_rem: u32 = if (has_backing_rows) 0 else kl_rem;
+
     const sk_i32 = std.math.cast(i32, d.SK) orelse return Error.InvalidShape;
+    const eff_sk_i32 = std.math.cast(i32, eff_sk) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, d.SQ) orelse return Error.InvalidShape;
 
     const params: SteelAttnParams = .{
@@ -1640,15 +1766,15 @@ pub fn dispatchFull(
         .H = std.math.cast(i32, d.HQ) orelse return Error.InvalidShape,
         .D = @intCast(d.D),
         .qL = sq_i32,
-        .kL = sk_i32,
+        .kL = eff_sk_i32,
         .gqa_factor = @intCast(d.HQ / d.HKV),
         .scale = scale,
         .NQ = @intCast(nq),
         .NK = @intCast(nk),
         .NQ_aligned = @intCast(nq_aligned),
-        .NK_aligned = @intCast(nk_aligned),
+        .NK_aligned = @intCast(eff_nk_aligned),
         .qL_rem = @intCast(ql_rem),
-        .kL_rem = @intCast(kl_rem),
+        .kL_rem = @intCast(eff_kl_rem),
         .qL_off = sk_i32 - sq_i32,
         .Q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
         .K_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
@@ -1658,7 +1784,7 @@ pub fn dispatchFull(
 
     var fc: device.FnConstants = .{};
     fc.putBool(200, ql_rem == 0) catch unreachable;
-    fc.putBool(201, kl_rem == 0) catch unreachable;
+    fc.putBool(201, eff_kl_rem == 0) catch unreachable;
     fc.putBool(300, has_mask) catch unreachable;
     fc.putBool(301, is_causal) catch unreachable;
     fc.putBool(302, has_sinks) catch unreachable;
