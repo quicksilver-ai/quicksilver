@@ -20655,6 +20655,8 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
     }
 
     if (isCpuStream(s)) {
+        if (!stock_indexing.isIntegralIndexDType(idx_box.meta().dtype))
+            return failErr("[GatherAxis::eval_cpu] Cannot gather with indices type.");
         src_box.ensureHostReadable() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         ensureHostReadable(idx_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         const src_v = hostViewOf(src_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
@@ -20747,6 +20749,10 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
         assignResult(res, out_empty);
         return 0;
     }
+    // ops.cpp:4019-4050 takes indices of any type; Stock's GPU kernel instantiates the index type
+    // (indexing.cpp:428-507) while its CPU path accepts only integer indices (cpu/indexing.cpp:288).
+    if (!stock_indexing.isIntegralIndexDType(idx_box.meta().dtype) and isCpuStream(s))
+        return failErr("[GatherAxis::eval_cpu] Cannot gather with indices type.");
 
     const src_meta = buildStockIndexingMeta(src_box.meta());
     const idx_meta = buildStockIndexingMeta(idx_box.meta());
@@ -20798,8 +20804,6 @@ fn runScatterAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, va
     const nd: usize = src_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[scatter_axis] axis out of bounds");
     if (idx_raw.meta().ndim != nd) return failErr("[scatter_axis] Indices dimension does not match array dimension.");
-    if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype))
-        return failErr("[scatter_axis] Indices must be integral.");
     if (!isCpuStream(s) and op != .sum)
         return failErr("[ScatterAxis::eval_gpu] Does not support complex64");
 
@@ -20886,6 +20890,8 @@ fn runScatterAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, va
     const out_l = complexOrDeviceBoxFromArr(out_arr) orelse return failDeviceBox("runStockScatterAxis", out_arr);
 
     if (isCpuStream(s)) {
+        if (!stock_indexing.isIntegralIndexDType(idx_box.meta().dtype))
+            return failErr("[ScatterAxis::eval_cpu] Cannot scatter with indices type.");
         out_l.ensureHostReadable() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         upd_box.ensureHostReadable() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         ensureHostReadable(idx_box) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
@@ -21107,8 +21113,8 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
         return 0;
     }
 
-    if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype))
-        return failErr("[scatter_axis] Indices must be integral.");
+    if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype) and isCpuStream(s))
+        return failErr("[ScatterAxis::eval_cpu] Cannot scatter with indices type.");
     if (src_raw.meta().dtype.byteSize() == 8) {
         if (!isCpuStream(s))
             return failErr("[scatter_axis] Does not support 64-bit output dtype on GPU.");

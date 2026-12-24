@@ -14807,3 +14807,65 @@ test "gpu: 0-D slice_update and slice_update_add/prod/max/min return the update 
     }
     try case.finish();
 }
+
+test "gpu: take/put_along_axis and scatter_add_axis take float indices on the GPU stream and refuse them on the CPU stream, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1d0f_10a7_0001 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+    const m = qs.mlx;
+    const gpu = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(gpu);
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    const a_data = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const a = (try case.mlxInput("a", .float32, &.{ 4, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_data },
+    })).mlx_arr.?;
+    const idx_data = [_]f32{ 1.0, 2.0, 0.0 };
+    const idx = (try case.mlxInput("idx", .float32, &.{ 1, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &idx_data },
+    })).mlx_arr.?;
+    const v_data = [_]f32{ 70, 80, 90 };
+    const vals = (try case.mlxInput("vals", .float32, &.{ 1, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &v_data },
+    })).mlx_arr.?;
+
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_along_axis(&out, a, idx, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 4, 8, 3 }, got[0..3]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&out, a, idx, vals, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 90, 70, 5, 6, 7, 80, 9, 10, 11, 12 }, got[0..12]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out, a, idx, vals, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 93, 74, 5, 6, 7, 88, 9, 10, 11, 12 }, got[0..12]);
+    }
+    // Stock's CPU kernels take integer indices only (cpu/indexing.cpp GatherAxis/ScatterAxis eval_cpu).
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expect(m.mlx_take_along_axis(&out, a, idx, 0, cpu) != 0);
+    try std.testing.expect(m.mlx_put_along_axis(&out, a, idx, vals, 0, cpu) != 0);
+    try std.testing.expect(m.mlx_scatter_add_axis(&out, a, idx, vals, 0, cpu) != 0);
+    try case.finish();
+}
