@@ -1148,8 +1148,8 @@ fn pinvTyped(comptime T: type, a: mlx_array, s: mlx_stream) !mlx_array {
     defer alloc.free(out_buf);
     const v_scaled = try alloc.alloc(T, n * k);
     defer alloc.free(v_scaled);
-    const ut_buf = try alloc.alloc(T, k * m);
-    defer alloc.free(ut_buf);
+    const ut_buf: []T = if (k < m) try alloc.alloc(T, k * m) else &.{};
+    defer if (k < m) alloc.free(ut_buf);
 
     const eps: f64 = if (T == f32) @floatCast(std.math.floatEps(f32)) else std.math.floatEps(f64);
     const rcond: T = @floatCast(10.0 * @as(f64, @floatFromInt(@max(m, n))) * eps);
@@ -1173,13 +1173,20 @@ fn pinvTyped(comptime T: type, a: mlx_array, s: mlx_stream) !mlx_array {
                 v_scaled[i * k + j] = vt_mat[j * n + i] * rs;
             }
         }
-        // U^T = U[:, :k]^T (K x M)
-        for (0..k) |i| {
-            for (0..m) |j| {
-                ut_buf[i * m + j] = u_mat[j * m + i];
+        // Match Stock MLX mlx/linalg.cpp:426-444 + mlx/backend/cpu/matmul.cpp:83:
+        // when k == m (square or wide), swapaxes(U, -1, -2) passes trans_b=true directly to
+        // cblas_sgemm without copying U; when k < m (tall), Stock copies U[:, :k]^T row-major.
+        if (k == m) {
+            cblasGemmRowMajor(T, false, true, n, m, k, v_scaled, k, u_mat, m, out_buf[b * n * m ..][0 .. n * m], m);
+        } else {
+            // U^T = U[:, :k]^T (K x M)
+            for (0..k) |i| {
+                for (0..m) |j| {
+                    ut_buf[i * m + j] = u_mat[j * m + i];
+                }
             }
+            cblasGemmRowMajor(T, false, false, n, m, k, v_scaled, k, ut_buf, m, out_buf[b * n * m ..][0 .. n * m], m);
         }
-        cblasGemmRowMajor(T, false, false, n, m, k, v_scaled, k, ut_buf, m, out_buf[b * n * m ..][0 .. n * m], m);
     }
     return newRowContiguousArray(T, out_buf, out_dims[0..nd], dt);
 }
