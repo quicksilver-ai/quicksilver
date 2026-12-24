@@ -4,9 +4,14 @@
 #include <nanobind/stl/string.h>
 
 #include <algorithm>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <tuple>
+#include <vector>
 
 #include "python/src/convert.h"
 #include "python/src/utils.h"
@@ -134,53 +139,137 @@ nb::dlpack::dtype mlx_dtype_to_dl_dtype(mx::Dtype dtype) {
   return result;
 }
 
+bool is_row_contiguous(const mx::Shape& shape, const mx::Strides& strides) {
+  int64_t expect = 1;
+  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+    if (shape[i] != 1 && strides[i] != expect) {
+      return false;
+    }
+    expect *= shape[i];
+  }
+  return true;
+}
+
+// `storage` elements of `data`, seen through `shape` and `strides`. With an owner the memory
+// is adopted, not copied, and the owner is released when nothing uses it.
+mx::array with_layout(
+    void* data,
+    const mx::Shape& shape,
+    const mx::Strides& strides,
+    size_t storage,
+    mx::Dtype dtype,
+    const std::function<void(void*)>& deleter = nullptr) {
+  if (storage == 0 || is_row_contiguous(shape, strides)) {
+    return mx::array(data, shape, dtype, deleter);
+  }
+  mx::array flat(
+      data, mx::Shape{check_shape_dim(storage)}, dtype, deleter);
+  return mx::as_strided(flat, shape, strides, 0);
+}
+
+// An adopted array's last user can be a GPU completion thread. Dropping a Python object there
+// would wait for the GIL, which a thread waiting for the GPU may hold, so the object is dropped
+// later by a thread that holds the GIL.
+struct DeferredOwners {
+  std::mutex mu;
+  std::vector<nb::ndarray<nb::ro>*> owners;
+
+  static DeferredOwners& get() {
+    static auto* self = new DeferredOwners(); // never destroyed: completions can outlive exit
+    return *self;
+  }
+
+  void drain() {
+    std::vector<nb::ndarray<nb::ro>*> take;
+    {
+      std::lock_guard lk(mu);
+      take.swap(owners);
+    }
+    for (auto* owner : take) {
+      delete owner;
+    }
+  }
+
+  void drop(nb::ndarray<nb::ro>* owner) {
+    if (!Py_IsInitialized()) {
+      return;
+    }
+    if (PyGILState_Check()) {
+      delete owner;
+      return;
+    }
+    {
+      std::lock_guard lk(mu);
+      owners.push_back(owner);
+    }
+    // When Python's queue is full, the next import drains.
+    Py_AddPendingCall(
+        [](void*) {
+          get().drain();
+          return 0;
+        },
+        nullptr);
+  }
+};
+
 // mlx-c binding: an mlx array is created from host data with mlx_array_new_data, which
-// copies. The source is gathered into a row-major buffer of the destination type (the same
-// element conversion MLX's std::copy does) and handed to the array constructor.
+// copies. The source's elements are converted in their own layout, as MLX does, and the
+// result is a strided view of them.
 template <typename SrcT>
 mx::array cpu_nd_array_to_mlx(
     nb::ndarray<nb::ro> nd_array,
     const mx::Shape& shape,
     mx::Dtype dst_dtype) {
   auto strides = get_strides(nd_array);
-  strided_storage_size(shape, strides); // rejects negative strides as MLX does
-  size_t n = 1;
-  for (auto d : shape) {
-    n *= d;
-  }
+  auto storage_size = strided_storage_size(shape, strides);
   std::optional<mx::array> out;
   dispatch_all_types(dst_dtype, [&](auto type_tag) {
     using DstT = MLX_GET_TYPE(type_tag);
-    std::unique_ptr<DstT[]> dst(new DstT[n > 0 ? n : 1]);
+    std::unique_ptr<DstT[]> dst(new DstT[storage_size > 0 ? storage_size : 1]);
     auto src = static_cast<const SrcT*>(nd_array.data());
-    std::vector<int64_t> idx(shape.size(), 0);
-    for (size_t k = 0; k < n; ++k) {
-      int64_t off = 0;
-      for (size_t d = 0; d < shape.size(); ++d) {
-        off += idx[d] * strides[d];
-      }
-      dst[k] = src[off];
-      for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
-        if (++idx[d] < shape[d]) {
-          break;
-        }
-        idx[d] = 0;
-      }
-    }
-    out.emplace(dst.get(), shape, dst_dtype);
+    std::copy(src, src + storage_size, dst.get());
+    out.emplace(
+        with_layout(dst.get(), shape, strides, storage_size, dst_dtype));
   });
   return *out;
 }
 
-// mlx-c binding: the ABI cannot adopt caller memory or a Metal buffer, so these imports
-// always copy (copy=False raises).
+// Try to adopt a CPU host buffer as an mlx array without copying. The bytes are
+// reinterpreted rather than converted, so the source dtype must already match the
+// destination dtype. The source ndarray is kept alive as long as the array uses it.
+//
+// Returns std::nullopt when the buffer cannot be adopted, so the caller can fall back to a
+// copy or raise.
 std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
-    nb::ndarray<nb::ro>,
-    const mx::Shape&,
-    mx::Dtype,
-    mx::Dtype) {
-  return std::nullopt;
+    nb::ndarray<nb::ro> nd_array,
+    const mx::Shape& shape,
+    mx::Dtype src_dtype,
+    mx::Dtype dst_dtype) {
+  DeferredOwners::get().drain();
+  // GPU kernels need aligned data
+  auto ptr = reinterpret_cast<uintptr_t>(nd_array.data());
+  if (!mx::metal::is_available() || src_dtype != dst_dtype ||
+      nd_array.itemsize() != mx::size_of(dst_dtype) ||
+      ptr % nd_array.itemsize() != 0 ||
+      dst_dtype == mx::complex64) { // the ABI cannot adopt complex64 yet
+    return std::nullopt;
+  }
+  auto strides = get_strides(nd_array);
+  auto storage_size = strided_storage_size(shape, strides);
+  if (storage_size == 0) {
+    return std::nullopt;
+  }
+  auto* owner = new nb::ndarray<nb::ro>(nd_array);
+  return with_layout(
+      const_cast<void*>(static_cast<const void*>(nd_array.data())),
+      shape,
+      strides,
+      storage_size,
+      dst_dtype,
+      [owner](void*) { DeferredOwners::get().drop(owner); });
 }
+
+// mlx-c binding: the ABI cannot adopt a Metal buffer, so this import is refused.
 
 mx::array metal_nd_array_to_mlx(
     nb::ndarray<nb::ro>,

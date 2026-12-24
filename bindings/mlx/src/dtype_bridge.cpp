@@ -1,16 +1,17 @@
 // Dtype, shape and printing helpers that MLX's headers declare and python/src calls, and that
-// mlx-c has no function for. The binding compiles no MLX source except python/src.
+// mlx-c has no function for. The binding compiles no MLX source except python/src and the printing below.
 // Where each answer comes from:
 //   promote_types, result_type, issubdtype, kindof, finfo, iinfo: Quicksilver's committed
 //     dtype facts, turned into dtype_rules.h at build time (tools/gen_dtype_rules.py);
 //   broadcast_shapes: mlx_broadcast_arrays over zero-stride mlx_as_strided views;
-//   printing arrays, devices and streams: mlx_array_tostring, mlx_device_tostring,
-//     mlx_stream_tostring;
+//   printing arrays and the print options: MLX 0.33.0's code (mlx/utils.cpp), copied below;
+//   printing devices and streams: mlx_device_tostring, mlx_stream_tostring;
 //   glue written here: to_stream, dtype_to_string, normalize_axis_index (and TypeToDtype in
 //     src/type_to_dtype.cpp).
 #include "bridge.h"
 
-#include <cctype>
+#include <cmath>
+#include <iomanip>
 
 #include "dtype_rules.h"
 #include "mlx/dtype_utils.h"
@@ -229,52 +230,141 @@ Shape broadcast_shapes(const Shape& s1, const Shape& s2) {
   return broadcast_arrays({view(s1), view(s2)})[0].shape();
 }
 
+// Array printing, MLX 0.33.0's own code (mlx/utils.cpp): mlx-c has no print options.
+void PrintFormatter::print(std::ostream& os, bool val) {
+  if (capitalize_bool) {
+    os << (val ? "True" : "False");
+  } else {
+    os << val;
+  }
+}
+inline void PrintFormatter::print(std::ostream& os, int16_t val) {
+  os << val;
+}
+inline void PrintFormatter::print(std::ostream& os, uint16_t val) {
+  os << val;
+}
+inline void PrintFormatter::print(std::ostream& os, int32_t val) {
+  os << val;
+}
+inline void PrintFormatter::print(std::ostream& os, uint32_t val) {
+  os << val;
+}
+inline void PrintFormatter::print(std::ostream& os, int64_t val) {
+  os << val;
+}
+inline void PrintFormatter::print(std::ostream& os, uint64_t val) {
+  os << val;
+}
+inline void PrintFormatter::print(std::ostream& os, float16_t val) {
+  if (format_options.precision == -1) {
+    os << val;
+  } else {
+    os << std::fixed << std::setprecision(format_options.precision) << val;
+  }
+}
+inline void PrintFormatter::print(std::ostream& os, bfloat16_t val) {
+  if (format_options.precision == -1) {
+    os << val;
+  } else {
+    os << std::fixed << std::setprecision(format_options.precision) << val;
+  }
+}
+inline void PrintFormatter::print(std::ostream& os, float val) {
+  if (format_options.precision == -1) {
+    os << val;
+  } else {
+    os << std::fixed << std::setprecision(format_options.precision) << val;
+  }
+}
+inline void PrintFormatter::print(std::ostream& os, double val) {
+  if (format_options.precision == -1) {
+    os << val;
+  } else {
+    os << std::fixed << std::setprecision(format_options.precision) << val;
+  }
+}
+inline void PrintFormatter::print(std::ostream& os, complex64_t val) {
+  if (format_options.precision == -1) {
+    os << val.real();
+    if (val.imag() >= 0 || std::isnan(val.imag())) {
+      os << "+" << val.imag() << "j";
+    } else {
+      os << "-" << -val.imag() << "j";
+    }
+  } else {
+    os << std::fixed << std::setprecision(format_options.precision)
+       << val.real();
+    if (val.imag() >= 0 || std::isnan(val.imag())) {
+      os << "+" << std::fixed << std::setprecision(format_options.precision)
+         << val.imag() << "j";
+    } else {
+      os << "-" << std::fixed << std::setprecision(format_options.precision)
+         << -val.imag() << "j";
+    }
+  }
+}
+
 PrintFormatter& get_global_formatter() {
-  // python/src sets capitalize_bool here at import and reads the print options. Printing runs
-  // in the ABI library (mlx_array_tostring), whose formatter mlx-c does not expose; the
-  // array printer above applies capitalize_bool to the text, and nothing else reaches it.
   static PrintFormatter formatter;
   return formatter;
 }
 
-void set_printoptions(PrintOptions) {
-  bridge::refuse("[set_printoptions] Changing the library's print options");
+void set_printoptions(PrintOptions options) {
+  auto& formatter = get_global_formatter();
+  formatter.format_options = options;
 }
 
-void PrintFormatter::print(std::ostream&, bool) {
-  bridge::refuse("[print] The binding's own formatter");
+namespace {
+
+template <typename T>
+void print_subarray(std::ostream& os, const array& a, size_t index, int dim) {
+  int num_print = 3;
+  int n = a.shape(dim);
+  size_t s = a.strides()[dim];
+  bool is_last = dim == a.ndim() - 1;
+  auto prefix = is_last ? "" : std::string(7 + dim, ' ');
+  auto postfix = is_last ? ", " : ",\n";
+  os << "[";
+  for (int i = 0; i < n; ++i) {
+    os << (i == 0 ? "" : prefix);
+    if (i == num_print && n > 2 * num_print) {
+      os << "...";
+      i = n - num_print - 1;
+      index += s * (n - 2 * num_print - 1);
+    } else if (is_last) {
+      get_global_formatter().print(os, a.data<T>()[index]);
+    } else {
+      print_subarray<T>(os, a, index, dim + 1);
+    }
+    os << (i == n - 1 ? "" : postfix);
+    index += s;
+  }
+  os << "]";
 }
+
+template <typename T>
+void print_array(std::ostream& os, const array& a) {
+  os << std::boolalpha;
+  os << "array(";
+  if (a.ndim() == 0) {
+    auto data = a.data<T>();
+    get_global_formatter().print(os, data[0]);
+  } else {
+    print_subarray<T>(os, a, 0, 0);
+  }
+  os << ", dtype=" << a.dtype() << ")";
+  os << std::noboolalpha;
+}
+
+} // namespace
 
 std::ostream& operator<<(std::ostream& os, array a) {
-  mlx_string s = MLXC_FN(mlx_string_new)();
-  int rc = MLXC_FN(mlx_array_tostring)(&s, bridge::H(a));
-  auto text = from_mlx_string(s, rc, "mlx_array_tostring");
-  // python/src asks for Python-style booleans (capitalize_bool, set at import). The
-  // library's formatter is out of mlx-c's reach and prints true/false; rewrite those words
-  // of a bool array's text, which holds no other letters but "array" and "dtype=bool".
-  if (a.dtype() == bool_ && get_global_formatter().capitalize_bool) {
-    std::string out;
-    out.reserve(text.size());
-    for (size_t i = 0; i < text.size();) {
-      auto word = [&](const char* w, size_t n) {
-        return text.compare(i, n, w) == 0 &&
-            (i == 0 || !std::isalnum(static_cast<unsigned char>(text[i - 1]))) &&
-            (i + n == text.size() ||
-             !std::isalnum(static_cast<unsigned char>(text[i + n])));
-      };
-      if (word("true", 4)) {
-        out += "True";
-        i += 4;
-      } else if (word("false", 5)) {
-        out += "False";
-        i += 5;
-      } else {
-        out += text[i++];
-      }
-    }
-    text = std::move(out);
-  }
-  return os << text;
+  a.eval();
+  dispatch_all_types(a.dtype(), [&](auto type_tag) {
+    print_array<MLX_GET_TYPE(type_tag)>(os, a);
+  });
+  return os;
 }
 
 std::ostream& operator<<(std::ostream& os, const Device& d) {
