@@ -39,7 +39,7 @@ pub const operations = .{
     .{ .ExpandDims, .{ "mlx_expand_dims", "mlx_expand_dims_axes" } },
     .{ .FFT, .{ "mlx_fft_fftn", "mlx_fft_ifftn", "mlx_fft_rfftn", "mlx_fft_irfftn" } },
     .{ .Flatten, .{"mlx_flatten"} },
-    .{ .Full, .{ "mlx_ones", "mlx_ones_like", "mlx_ones_like_dtype", "mlx_zeros", "mlx_zeros_like", "mlx_zeros_like_dtype" } },
+    .{ .Full, .{ "mlx_ones", "mlx_ones_like", "mlx_ones_like_dtype", "mlx_zeros", "mlx_zeros_like", "mlx_zeros_like_dtype", "qs_mlx_empty_exact" } },
     .{ .Gather, .{"mlx_gather"} },
     .{ .GatherAxis, .{"mlx_take_along_axis"} },
     .{ .GatherQQMM, .{"mlx_gather_qqmm"} },
