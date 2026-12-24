@@ -26,7 +26,7 @@ comptime {
 // ── Versioned C ABI Metadata ─────────────────────────────────────────────────
 
 pub const QUICKSILVER_ABI_VERSION: u32 = 2;
-pub const QUICKSILVER_VERSION_STRING: [:0]const u8 = "0.1.0";
+pub const QUICKSILVER_VERSION_STRING: [:0]const u8 = qs.version.VERSION;
 
 const AbiError = error{
     InvalidArg,

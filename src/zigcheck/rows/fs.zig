@@ -1379,7 +1379,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost.openDynamic" },
+                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost.openDynamicWithTiming" },
                 .name = "typed",
                 .count = 1,
                 .reason = "CLI / host explicit dynamic engine plugin library path",
@@ -2685,6 +2685,13 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem libc process exit hook",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "darwin_qos.pthread_set_qos_class_self_np" },
+                .name = "pthread_set_qos_class_self_np",
+                .count = 1,
+                .reason = "sets QOS_CLASS_UTILITY on the #1477 background pre-warm worker thread on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS setter",
+            },
+            .{
                 .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "macos_ffi.sysctlbyname" },
                 .name = "sysctlbyname",
                 .count = 1,
@@ -2697,27 +2704,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "macOS process physical memory footprint (RUSAGE_INFO_V4) for qsrv diagnostics",
                 .remover = "none: non-filesystem macOS process rusage query",
-            },
-            .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "libm.pow" },
-                .name = "pow",
-                .count = 1,
-                .reason = "Apple libm pow(double, double) for 0-ULP IEEE float64 power parity with stock MLX",
-                .remover = "none: non-filesystem libm math call",
-            },
-            .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "libm._simd_pow_d2" },
-                .name = "_simd_pow_d2",
-                .count = 1,
-                .reason = "Apple libSystem SIMD pow(simd_double2) matching stock MLX accelerate_simd.h 4-wide power loop",
-                .remover = "none: non-filesystem libm math call",
-            },
-            .{
-                .site = .{ .path = "src/mlx_compat/stock_fft.zig", .decl = "libm.hypotf" },
-                .name = "hypotf",
-                .count = 1,
-                .reason = "Apple libm hypotf, which std::abs(std::complex<float>) in stock MLX's CPU abs calls",
-                .remover = "none: non-filesystem libm math call",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/golden_tests.zig", .decl = "posix_c.symlink" },
@@ -2854,8 +2840,22 @@ pub const rows = [_]Row{
                             "sgesdd$", "dgesdd$", "cgesdd$",
                             "ssyevd$", "dsyevd$", "cheevd$",
                             "sgeev$", "dgeev$", "cgeev$",
-                            "cblas_sgemm$", "cblas_dgemm$",
-                            "_simd_log_f4", "_simd_log_d2", "_simd_exp_d2",
+                            "cblas_sgemm$", "cblas_dgemm$", "cblas_cgemm$",
+                        },
+                        .allow_pub = false,
+                        .forbid_pub_container = true,
+                    },
+                    .{
+                        .path = "src/mlx_compat/host_libm.zig",
+                        .decl = "sys",
+                        .prefixes = &.{
+                            "sinf", "cosf", "sinhf", "coshf",
+                            "expf", "logf", "log2f", "log1pf", "logbf", "scalbnf",
+                            "hypotf", "atan2f", "rintf",
+                            "sin", "cos", "exp", "log", "pow", "erf",
+                            "__sincosf_stret",
+                            "_simd_log_f4", "_simd_log_d2", "_simd_pow_d2",
+                            "__mulsc3",
                         },
                         .allow_pub = false,
                         .forbid_pub_container = true,
@@ -2954,12 +2954,14 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
     try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (22 allow rows: 19 prior + libm.{pow,_simd_pow_d2} for host float64 power parity + libm.hypotf, 0 follow-up rows, 5 owner rows).
+    // FS-N5 whole-repo extern gate invariants (20 allow rows, 0 follow-up rows, 6 owner rows:
+    // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
+    // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
-    try std.testing.expectEqual(@as(usize, 5), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 22), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
+    try std.testing.expectEqual(@as(usize, 20), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

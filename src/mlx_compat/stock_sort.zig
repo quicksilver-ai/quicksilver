@@ -16,12 +16,14 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_binary = @import("stock_binary.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 pub const TN: u32 = 4;
 
 pub const SortPlan = struct {
     in_dt: ext.DType,
     out_dt: ext.DType,
+    is_complex64: bool = false,
     argsort: bool,
     multi_block: bool,
     contiguous: bool,
@@ -68,22 +70,45 @@ pub const SortPlan = struct {
 /// Stock MLX v0.33.0 `single_dim` helper (`mlx/backend/metal/sort.cpp:45-54`).
 fn singleDimStride(nc_shape: []const i32, nc_str: []const i64) ?i32 {
     if (nc_shape.len == 0) return 0;
-    const c = stock_binary.collapse_contiguous_dims(
+    const c = stock_kernel.collapse_contiguous_dims_1(
         nc_shape,
-        nc_str,
-        nc_str,
         nc_str,
         std.math.maxInt(i32),
     );
-    if (c.ndim > 1) return null;
-    if (c.ndim == 0) return 0;
-    return std.math.cast(i32, c.a_strides[0]);
+    if (c.len > 1) return null;
+    if (c.len == 0) return 0;
+    return std.math.cast(i32, c.strides[0]);
 }
 
 /// Stock MLX v0.33.0 `gpu_merge_sort` + `single_block_sort` + `multi_block_sort` planning
 /// (`mlx/backend/metal/sort.cpp:15-60, 290-335`).
 pub fn planSort(
     in_dt: ext.DType,
+    shape: []const i32,
+    in_strides: []const i64,
+    out_strides: []const i64,
+    in_contiguous: bool,
+    axis: usize,
+    argsort: bool,
+) ext.Error!SortPlan {
+    return planSortImpl(in_dt, false, shape, in_strides, out_strides, in_contiguous, axis, argsort);
+}
+
+/// Complex64 variant of `planSort` (8-byte `.uint64` carrier, `"complex64"` kernel).
+pub fn planSortComplex64(
+    shape: []const i32,
+    in_strides: []const i64,
+    out_strides: []const i64,
+    in_contiguous: bool,
+    axis: usize,
+    argsort: bool,
+) ext.Error!SortPlan {
+    return planSortImpl(.uint64, true, shape, in_strides, out_strides, in_contiguous, axis, argsort);
+}
+
+fn planSortImpl(
+    in_dt: ext.DType,
+    is_complex64: bool,
     shape: []const i32,
     in_strides: []const i64,
     out_strides: []const i64,
@@ -144,6 +169,7 @@ pub fn planSort(
     var plan: SortPlan = .{
         .in_dt = in_dt,
         .out_dt = out_dt,
+        .is_complex64 = is_complex64,
         .argsort = argsort,
         .multi_block = multi_block,
         .contiguous = false,
@@ -159,8 +185,8 @@ pub fn planSort(
         .out_nc_strides = out_nc_str,
     };
 
-    const in_name = stock_binary.type_to_name(in_dt);
-    const out_name = stock_binary.type_to_name(out_dt);
+    const in_name = if (is_complex64) "complex64" else stock_binary.type_to_name(in_dt);
+    const out_name = if (argsort) "uint32" else in_name;
 
     if (multi_block) {
         // Count merge loop iterations (`sort.cpp:200`: for merge_tiles = 2; merge_tiles/2 < n_blocks; merge_tiles *= 2).
@@ -234,7 +260,7 @@ fn comptimeConcatZ(comptime parts: []const []const u8) [:0]const u8 {
     comptime {
         var total: usize = 0;
         for (parts) |p| total += p.len;
-        var buf: [total :0]u8 = undefined;
+        var buf: [total:0]u8 = undefined;
         var off: usize = 0;
         for (parts) |p| {
             @memcpy(buf[off .. off + p.len], p);
@@ -246,11 +272,10 @@ fn comptimeConcatZ(comptime parts: []const []const u8) [:0]const u8 {
     }
 }
 
-fn comptimeSingleSortKernels(comptime in_dt: ext.DType, comptime argsort: bool) []const [:0]const u8 {
+fn comptimeSingleSortKernelsNamed(comptime in_dt: ext.DType, comptime in_s: []const u8, comptime argsort: bool) []const [:0]const u8 {
     comptime {
         @setEvalBranchQuota(100_000);
-        const in_s = stock_binary.type_to_name(in_dt);
-        const out_s = stock_binary.type_to_name(if (argsort) .uint32 else in_dt);
+        const out_s = if (argsort) "uint32" else in_s;
         const a_pfx: []const u8 = if (argsort) "arg" else "";
         const bns = if (in_dt.byteSize() > 4)
             &[_][]const u8{ "32", "64", "128", "256" }
@@ -267,7 +292,7 @@ fn comptimeSingleSortKernels(comptime in_dt: ext.DType, comptime argsort: bool) 
     }
 }
 
-fn singleBlockSortContract(comptime in_dt: ext.DType, comptime argsort: bool) op_contract.OpContract(
+fn singleBlockSortContractNamed(comptime in_dt: ext.DType, comptime in_s: []const u8, comptime argsort: bool) op_contract.OpContract(
     SingleSortArg,
     SortRoute,
     SortDims,
@@ -298,9 +323,18 @@ fn singleBlockSortContract(comptime in_dt: ext.DType, comptime argsort: bool) op
                 .in_place_with = null,
             },
         }),
-        .kernels = .init(.{ .stock = comptimeSingleSortKernels(in_dt, argsort) }),
+        .kernels = .init(.{ .stock = comptimeSingleSortKernelsNamed(in_dt, in_s, argsort) }),
         .dims = sortDimsCheck,
     };
+}
+
+fn singleBlockSortContract(comptime in_dt: ext.DType, comptime argsort: bool) op_contract.OpContract(
+    SingleSortArg,
+    SortRoute,
+    SortDims,
+    SortDims,
+) {
+    return singleBlockSortContractNamed(in_dt, stock_binary.type_to_name(in_dt), argsort);
 }
 
 const MultiSortArg = enum { src, vals0, vals1, idxs0, idxs1, parts };
@@ -327,9 +361,8 @@ fn multiSortDimsCheck(
     };
 }
 
-fn comptimeMultiSortKernels(comptime in_dt: ext.DType) []const [:0]const u8 {
+fn comptimeMultiSortKernelsNamed(comptime in_dt: ext.DType, comptime in_s: []const u8) []const [:0]const u8 {
     comptime {
-        const in_s = stock_binary.type_to_name(in_dt);
         const bn_s: []const u8 = if (in_dt.byteSize() > 4) "256" else "512";
         return &[_][:0]const u8{
             comptimeConcatZ(&.{ "sort_mbsort_", in_s, "_uint32_bn", bn_s, "_tn4" }),
@@ -339,7 +372,7 @@ fn comptimeMultiSortKernels(comptime in_dt: ext.DType) []const [:0]const u8 {
     }
 }
 
-fn multiBlockSortContract(comptime in_dt: ext.DType) op_contract.OpContract(
+fn multiBlockSortContractNamed(comptime in_dt: ext.DType, comptime in_s: []const u8) op_contract.OpContract(
     MultiSortArg,
     SortRoute,
     MultiSortDims,
@@ -409,9 +442,18 @@ fn multiBlockSortContract(comptime in_dt: ext.DType) op_contract.OpContract(
                 .in_place_with = null,
             },
         }),
-        .kernels = .init(.{ .stock = comptimeMultiSortKernels(in_dt) }),
+        .kernels = .init(.{ .stock = comptimeMultiSortKernelsNamed(in_dt, in_s) }),
         .dims = multiSortDimsCheck,
     };
+}
+
+fn multiBlockSortContract(comptime in_dt: ext.DType) op_contract.OpContract(
+    MultiSortArg,
+    SortRoute,
+    MultiSortDims,
+    MultiSortDims,
+) {
+    return multiBlockSortContractNamed(in_dt, stock_binary.type_to_name(in_dt));
 }
 
 /// Encodes Stock MLX `single_block_sort` (`mlx/backend/metal/sort.cpp:15-109`).
@@ -428,6 +470,17 @@ pub fn encodeSingleBlockSort(
         .dst = dst_t.facts(),
     });
     const d: SortDims = .{ .n_rows = plan.n_rows, .size_sorted_axis = @intCast(plan.size_sorted_axis) };
+    if (plan.is_complex64) {
+        if (plan.argsort) {
+            const contract = comptime singleBlockSortContractNamed(.uint64, "complex64", true);
+            const v = try op_contract.validate(&contract, .stock, &facts, d);
+            return dispatchSingleBlockAuthorized(ctx, enc, src_t, dst_t, plan, v.ticket());
+        } else {
+            const contract = comptime singleBlockSortContractNamed(.uint64, "complex64", false);
+            const v = try op_contract.validate(&contract, .stock, &facts, d);
+            return dispatchSingleBlockAuthorized(ctx, enc, src_t, dst_t, plan, v.ticket());
+        }
+    }
     switch (plan.in_dt) {
         inline else => |c_in| {
             if (plan.argsort) {
@@ -522,6 +575,22 @@ pub fn encodeMultiBlockSort(
         .size_sorted_axis = @intCast(plan.size_sorted_axis),
         .n_blocks = plan.n_blocks,
     };
+    if (plan.is_complex64) {
+        const contract = comptime multiBlockSortContractNamed(.uint64, "complex64");
+        const v = try op_contract.validate(&contract, .stock, &facts, d);
+        return dispatchMultiBlockAuthorized(
+            ctx,
+            enc,
+            src_t,
+            vals0_t,
+            vals1_t,
+            idxs0_t,
+            idxs1_t,
+            parts_t,
+            plan,
+            v.ticket(),
+        );
+    }
     switch (plan.in_dt) {
         inline else => |c_in| {
             const contract = comptime multiBlockSortContract(c_in);

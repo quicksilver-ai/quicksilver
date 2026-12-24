@@ -316,3 +316,10 @@ fft1369.cpu.irfftn.bluestein.521	mlx_fft_irfftn	fft_1369	29	complex64	261	-
 fft1369.cpu.fftn.bluestein.101	mlx_fft_fftn	fft_1369	30	complex64	101	-
 fft1369.cpu.ifftn.2d.3x16	mlx_fft_ifftn	fft_1369	31	complex64	3x16	-
 fft1369.cpu.rfftn.2d.3x14	mlx_fft_rfftn	fft_1369	32	float32	3x14	-
+hadamard.cpu_accum.float16.24	mlx_astype+mlx_hadamard_transform	hadamard_cpu_1484	0	float16	24	7
+hadamard.cpu_accum.bfloat16.24	mlx_astype+mlx_hadamard_transform	hadamard_cpu_1484	0	bfloat16	24	7
+hadamard.cpu_accum.float32.24	mlx_astype+mlx_hadamard_transform	hadamard_cpu_1484	0	float32	24	7
+hadamard.cpu_pow2.float16.3x64	mlx_hadamard_transform	hadamard_cpu_1484	1	float16	3x64	7
+hadamard.cpu_m20.bfloat16.2x40	mlx_hadamard_transform	hadamard_cpu_1484	1	bfloat16	2x40	7
+hadamard.cpu_m28.float16.2x56	mlx_hadamard_transform	hadamard_cpu_1484	2	float16	2x56	7
+hadamard.cpu_transposed.bfloat16.24x3	mlx_transpose+mlx_hadamard_transform	hadamard_cpu_1484	3	bfloat16	24x3	7

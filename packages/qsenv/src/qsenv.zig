@@ -99,42 +99,44 @@ pub const VarId = enum(usize) {
     backend_path = 2,
     cuda_rms_threads = 3,
     trace_cuda = 4,
-    eager_v2 = 5,
-    unretained_cb = 6,
-    strict_cow = 7,
+    unretained_cb = 5,
+    strict_cow = 6,
 
     // ── libquickdevice / quickdevice CLI / qpk CLI ───────────────────────────
-    home = 8,
-    quickdevice_file = 9,
-    qpk_device = 10,
-    endpoint = 11,
-    quickpack_home = 12,
-    hf_token = 13,
-    path = 14,
+    home = 7,
+    quickdevice_file = 8,
+    qpk_device = 9,
+    endpoint = 10,
+    quickpack_home = 11,
+    hf_token = 12,
+    path = 13,
 
     // ── Host Python binding (documented in TABLE; read by host binding only) ─
-    quicksilver_lib = 15,
+    quicksilver_lib = 14,
 
     // ── Export-only child process outputs (qpk run) ──────────────────────────
-    qpk_device_id = 16,
-    qpk_endpoint = 17,
-    quickpack_root = 18,
-    qpk_runtime_lib = 19,
-    qpk_output_keys = 20,
+    qpk_device_id = 15,
+    qpk_endpoint = 16,
+    quickpack_root = 17,
+    qpk_runtime_lib = 18,
+    qpk_output_keys = 19,
 
     // ── qsrv CLI ─────────────────────────────────────────────────────────────
-    qsrv_recipe = 21,
+    qsrv_recipe = 20,
 
     // ── Ephemeral child-env target OS/arch carry-through (qpk run) ───────────
-    qpk_target_os = 22,
-    qpk_target_arch = 23,
+    qpk_target_os = 21,
+    qpk_target_arch = 22,
 
     // ── qsrv CLI memory budget (#1028) ───────────────────────────────────────
-    qsrv_memory_budget_mb = 24,
+    qsrv_memory_budget_mb = 23,
 
     // ── libquicksilver MLX compatibility toggles (#1369) ─────────────────────
-    mlx_enable_tf32 = 25,
-    mlx_disable_compile = 26,
+    mlx_enable_tf32 = 24,
+    mlx_disable_compile = 25,
+
+    // ── libquicksilver Metal background pre-warm opt-out (#1477) ─────────────
+    no_prewarm = 26,
 };
 
 pub const VarSpec = struct {
@@ -222,16 +224,6 @@ pub const TABLE = [_]VarSpec{
         .grammar_hint = "`0` \\| `1`",
         .consumer = "src/ops.zig (rmsNorm CUDA trace)",
         .doc = "Log CUDA RMSNorm kernel width and thread selection once enabled.",
-    },
-    .{
-        .id = .eager_v2,
-        .name = "QS_EAGER_V2",
-        .kind = .bool_01,
-        .images = .{ .libquicksilver = true },
-        .default_bool = false,
-        .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/encoder.zig + src/c/qs_metal.m (qs_eager_v2_enabled)",
-        .doc = "Enable eager runtime v2 hot-path optimizations (temporary rollout toggle tracked for removal in #464).",
     },
     .{
         .id = .unretained_cb,
@@ -457,6 +449,16 @@ pub const TABLE = [_]VarSpec{
         .consumer = "src/mlx_compat/mlx.zig (mlxCompileEnabled)",
         .doc = "Disable `mlx_compile` graph capture and fusion in the `mlx_*` ABI (`1` = disabled, `0` = enabled). Runtime `mlx_enable_compile` / `mlx_disable_compile` calls take precedence.",
     },
+    .{
+        .id = .no_prewarm,
+        .name = "QS_NO_PREWARM",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/mlx_compat/prewarm.zig (background Metal library and hot-PSO pre-warm)",
+        .doc = "Disable background pre-warming of precompiled Metal libraries and hot LLM pipelines on first MLX GPU runtime init (`1` = disabled, `0` = enabled).",
+    },
 };
 
 comptime {
@@ -617,7 +619,6 @@ pub const Config = struct {
     backend_path: ?[]const u8 = defaultValue(.backend_path),
     cuda_rms_threads: []const u8 = defaultValue(.cuda_rms_threads),
     trace_cuda: bool = defaultValue(.trace_cuda),
-    eager_v2: bool = defaultValue(.eager_v2),
     unretained_cb: bool = defaultValue(.unretained_cb),
     strict_cow: bool = defaultValue(.strict_cow),
     home: ?[]const u8 = defaultValue(.home),
@@ -634,6 +635,7 @@ pub const Config = struct {
     qsrv_memory_budget_mb: u64 = defaultValue(.qsrv_memory_budget_mb),
     mlx_enable_tf32: bool = defaultValue(.mlx_enable_tf32),
     mlx_disable_compile: bool = defaultValue(.mlx_disable_compile),
+    no_prewarm: bool = defaultValue(.no_prewarm),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -725,7 +727,6 @@ pub const Config = struct {
             .backend_path => cfg.backend_path = parsed,
             .cuda_rms_threads => cfg.cuda_rms_threads = parsed,
             .trace_cuda => cfg.trace_cuda = parsed,
-            .eager_v2 => cfg.eager_v2 = parsed,
             .unretained_cb => cfg.unretained_cb = parsed,
             .strict_cow => cfg.strict_cow = parsed,
             .home => cfg.home = parsed,
@@ -743,6 +744,7 @@ pub const Config = struct {
             .qsrv_memory_budget_mb => cfg.qsrv_memory_budget_mb = parsed,
             .mlx_enable_tf32 => cfg.mlx_enable_tf32 = parsed,
             .mlx_disable_compile => cfg.mlx_disable_compile = parsed,
+            .no_prewarm => cfg.no_prewarm = parsed,
         }
     }
 
@@ -759,7 +761,6 @@ pub const Config = struct {
             .backend_path => self.backend_path,
             .cuda_rms_threads => self.cuda_rms_threads,
             .trace_cuda => self.trace_cuda,
-            .eager_v2 => self.eager_v2,
             .unretained_cb => self.unretained_cb,
             .strict_cow => self.strict_cow,
             .home => self.home,
@@ -777,6 +778,7 @@ pub const Config = struct {
             .qsrv_memory_budget_mb => self.qsrv_memory_budget_mb,
             .mlx_enable_tf32 => self.mlx_enable_tf32,
             .mlx_disable_compile => self.mlx_disable_compile,
+            .no_prewarm => self.no_prewarm,
         };
     }
 
@@ -794,7 +796,6 @@ pub const Config = struct {
             .backend_path => next.backend_path = val,
             .cuda_rms_threads => next.cuda_rms_threads = val,
             .trace_cuda => next.trace_cuda = val,
-            .eager_v2 => next.eager_v2 = val,
             .unretained_cb => next.unretained_cb = val,
             .strict_cow => next.strict_cow = val,
             .home => next.home = val,
@@ -812,6 +813,7 @@ pub const Config = struct {
             .qsrv_memory_budget_mb => next.qsrv_memory_budget_mb = val,
             .mlx_enable_tf32 => next.mlx_enable_tf32 = val,
             .mlx_disable_compile => next.mlx_disable_compile = val,
+            .no_prewarm => next.no_prewarm = val,
         }
         return next;
     }

@@ -21,13 +21,6 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "makeTestFacts" },
-                .name = "recommended_working_set_bytes",
-                .count = 1,
-                .reason = "headless test profile fixture helper",
-                .remover = "none: test harness fixture",
-            },
-            .{
                 .site = .{ .path = "src/memory_budget_owner_tests.zig", .decl = "makeUnifiedProfile" },
                 .name = "recommended_working_set_bytes",
                 .count = 1,

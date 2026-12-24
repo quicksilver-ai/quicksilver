@@ -230,14 +230,54 @@ fn WrapCheck(comptime name: []const u8, comptime is_err: anytype, comptime requi
     };
 }
 
+fn WrapErrorUnion(comptime name: []const u8, comptime f: anytype) type {
+    const info = @typeInfo(@TypeOf(f)).@"fn";
+    const P = info.param_types;
+    const R = info.return_type.?;
+    const cc = info.attrs.@"callconv";
+    return switch (P.len) {
+        0 => struct {
+            pub fn call() callconv(cc) R {
+                return raw.runApiErrorUnion(name, f, .{});
+            }
+        },
+        1 => struct {
+            pub fn call(a0: P[0].?) callconv(cc) R {
+                return raw.runApiErrorUnion(name, f, .{a0});
+            }
+        },
+        2 => struct {
+            pub fn call(a0: P[0].?, a1: P[1].?) callconv(cc) R {
+                return raw.runApiErrorUnion(name, f, .{ a0, a1 });
+            }
+        },
+        3 => struct {
+            pub fn call(a0: P[0].?, a1: P[1].?, a2: P[2].?) callconv(cc) R {
+                return raw.runApiErrorUnion(name, f, .{ a0, a1, a2 });
+            }
+        },
+        4 => struct {
+            pub fn call(a0: P[0].?, a1: P[1].?, a2: P[2].?, a3: P[3].?) callconv(cc) R {
+                return raw.runApiErrorUnion(name, f, .{ a0, a1, a2, a3 });
+            }
+        },
+        else => @compileError("unsupported arity for " ++ name),
+    };
+}
+
 pub const dtype_rules = raw.dtype_rules;
 pub const array_format = raw.array_format;
+pub const host_view = raw.host_view;
+pub const hostViewOf = raw.hostViewOf;
+pub const hostViewWithLayout = raw.hostViewWithLayout;
+pub const copyIntoWindow = raw.copyIntoWindow;
 pub const host_f64_ops = raw.host_f64_ops;
 pub const stock_route = raw.stock_route;
 pub const stock_binary = raw.stock_binary;
 pub const stock_copy = raw.stock_copy;
 pub const stock_reduce = raw.stock_reduce;
 pub const stock_sort = raw.stock_sort;
+pub const prewarm = raw.prewarm;
 pub const compile_fuse = raw.compile_fuse;
 pub const order_window = raw.order_window;
 pub const abi_order = raw.abi_order;
@@ -292,8 +332,8 @@ pub const ActiveSession = raw.ActiveSession;
 pub const beginSession = raw.beginSession;
 pub const endSession = raw.endSession;
 pub const currentSession = raw.currentSession;
-pub const waitForEpoch = raw.waitForEpoch;
-pub const syncAll = raw.syncAll;
+pub const waitForEpoch = WrapErrorUnion("waitForEpoch", raw.waitForEpoch).call;
+pub const syncAll = WrapErrorUnion("syncAll", raw.syncAll).call;
 pub const arrayWriteEpoch = raw.arrayWriteEpoch;
 pub const getContext = raw.getContext;
 pub const createArenaInActiveContext = raw.createArenaInActiveContext;
@@ -316,7 +356,7 @@ pub const mlx_device_is_available = Wrap("mlx_device_is_available", raw.mlx_devi
 pub const mlx_device_get_type = raw.mlx_device_get_type;
 pub const mlx_get_default_device = raw.mlx_get_default_device;
 pub const mlx_set_default_device = Wrap("mlx_set_default_device", raw.mlx_set_default_device).call;
-pub const mlx_device_info_new = raw.mlx_device_info_new;
+pub const mlx_device_info_new = WrapCheck("mlx_device_info_new", isNullHandle, true, raw.mlx_device_info_new).call;
 pub const mlx_device_info_free = raw.mlx_device_info_free;
 pub const mlx_device_info_get = Wrap("mlx_device_info_get", raw.mlx_device_info_get).call;
 pub const mlx_device_info_get_string = Wrap("mlx_device_info_get_string", raw.mlx_device_info_get_string).call;
@@ -369,25 +409,25 @@ pub const effectiveEnableTf32 = raw.effectiveEnableTf32;
 pub const setEnableTf32Override = raw.setEnableTf32Override;
 pub const effectiveCompileEnabled = raw.effectiveCompileEnabled;
 pub const setCompileEnabledOverride = raw.setCompileEnabledOverride;
-pub const mlx_string_new = raw.mlx_string_new;
-pub const mlx_string_new_data = raw.mlx_string_new_data;
+pub const mlx_string_new = WrapCheck("mlx_string_new", isNullHandle, true, raw.mlx_string_new).call;
+pub const mlx_string_new_data = WrapCheck("mlx_string_new_data", isNullHandle, true, raw.mlx_string_new_data).call;
 pub const mlx_string_data = raw.mlx_string_data;
 pub const mlx_string_free = raw.mlx_string_free;
 pub const mlx_string_set = Wrap("mlx_string_set", raw.mlx_string_set).call;
 pub const mlx_version = raw.mlx_version;
 pub const mlx_array_tostring = Wrap("mlx_array_tostring", raw.mlx_array_tostring).call;
-pub const mlx_array_new = raw.mlx_array_new;
+pub const mlx_array_new = WrapCheck("mlx_array_new", isNullHandle, true, raw.mlx_array_new).call;
 pub const mlx_array_free = raw.mlx_array_free;
 pub const mlx_array_set = Wrap("mlx_array_set", raw.mlx_array_set).call;
-pub const mlx_array_new_data = raw.mlx_array_new_data;
-pub const mlx_array_new_float = raw.mlx_array_new_float;
-pub const mlx_array_new_double = raw.mlx_array_new_double;
-pub const mlx_array_new_float64 = raw.mlx_array_new_float64;
-pub const mlx_array_new_int = raw.mlx_array_new_int;
-pub const mlx_array_new_bool = raw.mlx_array_new_bool;
-pub const mlx_array_new_data_managed_payload = raw.mlx_array_new_data_managed_payload;
-pub const qsArrayFromHostMmap = raw.qsArrayFromHostMmap;
-pub const qsArrayAllocUninitialized = raw.qsArrayAllocUninitialized;
+pub const mlx_array_new_data = WrapCheck("mlx_array_new_data", isNullHandle, true, raw.mlx_array_new_data).call;
+pub const mlx_array_new_float = WrapCheck("mlx_array_new_float", isNullHandle, true, raw.mlx_array_new_float).call;
+pub const mlx_array_new_double = WrapCheck("mlx_array_new_double", isNullHandle, true, raw.mlx_array_new_double).call;
+pub const mlx_array_new_float64 = WrapCheck("mlx_array_new_float64", isNullHandle, true, raw.mlx_array_new_float64).call;
+pub const mlx_array_new_int = WrapCheck("mlx_array_new_int", isNullHandle, true, raw.mlx_array_new_int).call;
+pub const mlx_array_new_bool = WrapCheck("mlx_array_new_bool", isNullHandle, true, raw.mlx_array_new_bool).call;
+pub const mlx_array_new_data_managed_payload = WrapCheck("mlx_array_new_data_managed_payload", isNullHandle, true, raw.mlx_array_new_data_managed_payload).call;
+pub const qsArrayFromHostMmap = WrapCheck("qsArrayFromHostMmap", isNullHandle, true, raw.qsArrayFromHostMmap).call;
+pub const qsArrayAllocUninitialized = WrapCheck("qsArrayAllocUninitialized", isNullHandle, true, raw.qsArrayAllocUninitialized).call;
 pub const mlx_array_dtype = raw.mlx_array_dtype;
 pub const mlx_array_ndim = raw.mlx_array_ndim;
 pub const mlx_array_size = raw.mlx_array_size;
@@ -422,32 +462,32 @@ pub const mlx_array_item_bool = Wrap("mlx_array_item_bool", raw.mlx_array_item_b
 pub const asTensor = raw.asTensor;
 pub const wrapBorrowedTensor = raw.wrapBorrowedTensor;
 pub const fromArenaTensor = raw.fromArenaTensor;
-pub const mlx_vector_array_new = raw.mlx_vector_array_new;
-pub const mlx_vector_array_new_data = raw.mlx_vector_array_new_data;
-pub const mlx_vector_array_new_value = raw.mlx_vector_array_new_value;
+pub const mlx_vector_array_new = WrapCheck("mlx_vector_array_new", isNullHandle, true, raw.mlx_vector_array_new).call;
+pub const mlx_vector_array_new_data = WrapCheck("mlx_vector_array_new_data", isNullHandle, true, raw.mlx_vector_array_new_data).call;
+pub const mlx_vector_array_new_value = WrapCheck("mlx_vector_array_new_value", isNullHandle, true, raw.mlx_vector_array_new_value).call;
 pub const mlx_vector_array_append_value = Wrap("mlx_vector_array_append_value", raw.mlx_vector_array_append_value).call;
 pub const mlx_vector_array_size = raw.mlx_vector_array_size;
 pub const mlx_vector_array_get = Wrap("mlx_vector_array_get", raw.mlx_vector_array_get).call;
 pub const mlx_vector_array_free = raw.mlx_vector_array_free;
 pub const mlx_depends = Wrap("mlx_depends", raw.mlx_depends).call;
-pub const mlx_vector_string_new = raw.mlx_vector_string_new;
-pub const mlx_vector_string_new_data = raw.mlx_vector_string_new_data;
+pub const mlx_vector_string_new = WrapCheck("mlx_vector_string_new", isNullHandle, true, raw.mlx_vector_string_new).call;
+pub const mlx_vector_string_new_data = WrapCheck("mlx_vector_string_new_data", isNullHandle, true, raw.mlx_vector_string_new_data).call;
 pub const mlx_vector_string_free = raw.mlx_vector_string_free;
-pub const mlx_closure_new_func_payload = raw.mlx_closure_new_func_payload;
+pub const mlx_closure_new_func_payload = WrapCheck("mlx_closure_new_func_payload", isNullHandle, true, raw.mlx_closure_new_func_payload).call;
 pub const mlx_closure_free = raw.mlx_closure_free;
 pub const mlx_closure_apply = WrapCheck("mlx_closure_apply", isNonZeroCInt, false, raw.mlx_closure_apply).call;
 pub const mlx_disable_compile = Wrap("mlx_disable_compile", raw.mlx_disable_compile).call;
 pub const mlx_enable_compile = Wrap("mlx_enable_compile", raw.mlx_enable_compile).call;
 pub const mlx_compile = Wrap("mlx_compile", raw.mlx_compile).call;
 pub const mlx_detail_compile_clear_cache = Wrap("mlx_detail_compile_clear_cache", raw.mlx_detail_compile_clear_cache).call;
-pub const mlx_map_string_to_array_new = raw.mlx_map_string_to_array_new;
+pub const mlx_map_string_to_array_new = WrapCheck("mlx_map_string_to_array_new", isNullHandle, true, raw.mlx_map_string_to_array_new).call;
 pub const mlx_map_string_to_array_free = raw.mlx_map_string_to_array_free;
 pub const mlx_map_string_to_array_insert = Wrap("mlx_map_string_to_array_insert", raw.mlx_map_string_to_array_insert).call;
-pub const mlx_map_string_to_array_get = Wrap("mlx_map_string_to_array_get", raw.mlx_map_string_to_array_get).call;
-pub const mlx_map_string_to_string_new = raw.mlx_map_string_to_string_new;
+pub const mlx_map_string_to_array_get = WrapCheck("mlx_map_string_to_array_get", isIterErr, true, raw.mlx_map_string_to_array_get).call;
+pub const mlx_map_string_to_string_new = WrapCheck("mlx_map_string_to_string_new", isNullHandle, true, raw.mlx_map_string_to_string_new).call;
 pub const mlx_map_string_to_string_free = raw.mlx_map_string_to_string_free;
 pub const mlx_map_string_to_string_insert = Wrap("mlx_map_string_to_string_insert", raw.mlx_map_string_to_string_insert).call;
-pub const mlx_map_string_to_string_get = Wrap("mlx_map_string_to_string_get", raw.mlx_map_string_to_string_get).call;
+pub const mlx_map_string_to_string_get = WrapCheck("mlx_map_string_to_string_get", isIterErr, true, raw.mlx_map_string_to_string_get).call;
 pub const mlx_save_safetensors = Wrap("mlx_save_safetensors", raw.mlx_save_safetensors).call;
 pub const mlx_map_string_to_array_iterator_new = WrapCheck("mlx_map_string_to_array_iterator_new", isNullHandle, false, raw.mlx_map_string_to_array_iterator_new).call;
 pub const mlx_map_string_to_array_iterator_next = WrapCheck("mlx_map_string_to_array_iterator_next", isIterErr, true, raw.mlx_map_string_to_array_iterator_next).call;
@@ -655,14 +695,14 @@ pub const mlx_random_normal_broadcast = Wrap("mlx_random_normal_broadcast", raw.
 pub const mlx_random_normal = Wrap("mlx_random_normal", raw.mlx_random_normal).call;
 pub const mlx_random_randint = Wrap("mlx_random_randint", raw.mlx_random_randint).call;
 pub const mlx_random_categorical = Wrap("mlx_random_categorical", raw.mlx_random_categorical).call;
-pub const mlx_fast_metal_kernel_new = raw.mlx_fast_metal_kernel_new;
+pub const mlx_fast_metal_kernel_new = WrapCheck("mlx_fast_metal_kernel_new", isNullHandle, true, raw.mlx_fast_metal_kernel_new).call;
 pub const setFastMetalKernelWriteMask = raw.setFastMetalKernelWriteMask;
 pub const setFastMetalKernelMathMode = raw.setFastMetalKernelMathMode;
 pub const getFastMetalKernelWriteMask = raw.getFastMetalKernelWriteMask;
 pub const getFastMetalKernelDeclaredWriteInputs = raw.getFastMetalKernelDeclaredWriteInputs;
 pub const markFastMetalKernelAppliedForTest = raw.markFastMetalKernelAppliedForTest;
 pub const mlx_fast_metal_kernel_free = raw.mlx_fast_metal_kernel_free;
-pub const mlx_fast_metal_kernel_config_new = raw.mlx_fast_metal_kernel_config_new;
+pub const mlx_fast_metal_kernel_config_new = WrapCheck("mlx_fast_metal_kernel_config_new", isNullHandle, true, raw.mlx_fast_metal_kernel_config_new).call;
 pub const mlx_fast_metal_kernel_config_free = raw.mlx_fast_metal_kernel_config_free;
 pub const mlx_fast_metal_kernel_config_set_grid = Wrap("mlx_fast_metal_kernel_config_set_grid", raw.mlx_fast_metal_kernel_config_set_grid).call;
 pub const mlx_fast_metal_kernel_config_set_thread_group = Wrap("mlx_fast_metal_kernel_config_set_thread_group", raw.mlx_fast_metal_kernel_config_set_thread_group).call;
@@ -673,11 +713,11 @@ pub const mlx_fast_metal_kernel_config_add_template_arg_int = Wrap("mlx_fast_met
 pub const mlx_fast_metal_kernel_config_add_template_arg_bool = Wrap("mlx_fast_metal_kernel_config_add_template_arg_bool", raw.mlx_fast_metal_kernel_config_add_template_arg_bool).call;
 pub const mlx_fast_metal_kernel_config_add_template_arg_dtype = Wrap("mlx_fast_metal_kernel_config_add_template_arg_dtype", raw.mlx_fast_metal_kernel_config_add_template_arg_dtype).call;
 pub const mlx_fast_metal_kernel_apply = Wrap("mlx_fast_metal_kernel_apply", raw.mlx_fast_metal_kernel_apply).call;
-pub const mlx_array_new_data_managed = raw.mlx_array_new_data_managed;
+pub const mlx_array_new_data_managed = WrapCheck("mlx_array_new_data_managed", isNullHandle, true, raw.mlx_array_new_data_managed).call;
 pub const mlx_array_dim = raw.mlx_array_dim;
 pub const mlx_dtype_size = raw.mlx_dtype_size;
 pub const mlx_array_set_data = Wrap("mlx_array_set_data", raw.mlx_array_set_data).call;
-pub const mlx_array_new_float32 = raw.mlx_array_new_float32;
+pub const mlx_array_new_float32 = WrapCheck("mlx_array_new_float32", isNullHandle, true, raw.mlx_array_new_float32).call;
 pub const mlx_array_data_int16 = WrapCheck("mlx_array_data_int16", isNullPtr, false, raw.mlx_array_data_int16).call;
 pub const mlx_device_equal = raw.mlx_device_equal;
 pub const mlx_device_set = Wrap("mlx_device_set", raw.mlx_device_set).call;
@@ -719,6 +759,7 @@ pub const slice_a_test = raw.slice_a_test;
 pub const streamSubmittedEpochForTest = raw.streamSubmittedEpochForTest;
 pub const arrayWritesTerminalForTest = raw.arrayWritesTerminalForTest;
 pub const arrayTensorForTest = raw.arrayTensorForTest;
+pub const arrayLogicalStridesForTest = raw.arrayLogicalStridesForTest;
 pub const arrayIsResidentForTest = raw.arrayIsResidentForTest;
 pub const runtimeResidentBytesForTest = raw.runtimeResidentBytesForTest;
 pub const runtimeResidencyBudgetForTest = raw.runtimeResidencyBudgetForTest;
@@ -847,7 +888,7 @@ pub const mlx_cuda_get_arch_list = Wrap("mlx_cuda_get_arch_list", raw.mlx_cuda_g
 pub const mlx_fast_cuda_kernel_new = WrapCheck("mlx_fast_cuda_kernel_new", isNullHandle, false, raw.mlx_fast_cuda_kernel_new).call;
 pub const mlx_fast_cuda_kernel_free = raw.mlx_fast_cuda_kernel_free;
 pub const mlx_fast_cuda_kernel_apply = Wrap("mlx_fast_cuda_kernel_apply", raw.mlx_fast_cuda_kernel_apply).call;
-pub const mlx_fast_cuda_kernel_config_new = raw.mlx_fast_cuda_kernel_config_new;
+pub const mlx_fast_cuda_kernel_config_new = WrapCheck("mlx_fast_cuda_kernel_config_new", isNullHandle, true, raw.mlx_fast_cuda_kernel_config_new).call;
 pub const mlx_fast_cuda_kernel_config_free = raw.mlx_fast_cuda_kernel_config_free;
 pub const mlx_fast_cuda_kernel_config_set_grid = Wrap("mlx_fast_cuda_kernel_config_set_grid", raw.mlx_fast_cuda_kernel_config_set_grid).call;
 pub const mlx_fast_cuda_kernel_config_set_thread_group = Wrap("mlx_fast_cuda_kernel_config_set_thread_group", raw.mlx_fast_cuda_kernel_config_set_thread_group).call;
@@ -862,9 +903,9 @@ pub const mlx_get_array_buffer_size = Wrap("mlx_get_array_buffer_size", raw.mlx_
 pub const mlx_vector_array_set = Wrap("mlx_vector_array_set", raw.mlx_vector_array_set).call;
 pub const mlx_vector_string_size = raw.mlx_vector_string_size;
 pub const mlx_vector_string_get = Wrap("mlx_vector_string_get", raw.mlx_vector_string_get).call;
-pub const mlx_io_reader_new = raw.mlx_io_reader_new;
+pub const mlx_io_reader_new = WrapCheck("mlx_io_reader_new", isNullHandle, true, raw.mlx_io_reader_new).call;
 pub const mlx_io_reader_free = raw.mlx_io_reader_free;
-pub const mlx_io_writer_new = raw.mlx_io_writer_new;
+pub const mlx_io_writer_new = WrapCheck("mlx_io_writer_new", isNullHandle, true, raw.mlx_io_writer_new).call;
 pub const mlx_io_writer_free = raw.mlx_io_writer_free;
 pub const mlx_save = Wrap("mlx_save", raw.mlx_save).call;
 pub const mlx_save_writer = Wrap("mlx_save_writer", raw.mlx_save_writer).call;
@@ -992,6 +1033,68 @@ const infallible_cint_decls = [_][]const u8{
     "mlx_version",
 };
 
+const infallible_handle_decls = [_][]const u8{
+    "arrFromLogicalPub",
+    "gpuStream",
+    "mlx_default_cpu_stream_new",
+    "mlx_default_gpu_stream_new",
+    "mlx_device_new",
+    "mlx_device_new_type",
+    "mlx_stream_new",
+    "mlx_stream_new_device",
+    "mlx_stream_new_thread_unsafe",
+    "mlx_stream_thread_local_new",
+};
+
+const infallible_opt_ptr_decls = [_][]const u8{
+    "arrayDataReadOnly",
+    "arrayStridesIfAvailable",
+    "beginSession",
+    "currentSession",
+    "logicalBoxFromArrPub",
+    "takeError",
+};
+
+const non_api_error_union_decls = [_][]const u8{
+    "allocGpuComplex64Box",
+    "allocGpuComplex64BoxWithLayout",
+    "allocGpuDeviceBoxWithLayout",
+    "allocHostComplex64BoxPub",
+    "asTensor",
+    "check",
+    "checkBinaryOpDType",
+    "chooseStockLayerNorm",
+    "chooseStockRmsNorm",
+    "copyIntoWindow",
+    "createArenaInActiveContext",
+    "createSharedEventForTest",
+    "effectiveCompileEnabled",
+    "effectiveEnableTf32",
+    "elemBundle",
+    "elemBundleForTest",
+    "encodeComplexOp",
+    "ensureGpuComplex64Box",
+    "fromArenaTensor",
+    "getContext",
+    "getElemPsoForTest",
+    "getFastMetalKernelDeclaredWriteInputs",
+    "getFastMetalKernelWriteMask",
+    "hostViewOf",
+    "hostViewWithLayout",
+    "initBackend",
+    "makeComplexOrLogicalViewWithOffset",
+    "makeHostComplex64Array",
+    "markFastMetalKernelAppliedForTest",
+    "qs_mlx_prewarm_pool",
+    "qs_mlx_set_stream_cb_dispatches",
+    "setFastMetalKernelMathMode",
+    "setFastMetalKernelWriteMask",
+    "shutdownWithGlobalRegistry",
+    "toQsDType",
+    "validateCustomWriteInputsForTest",
+    "wrapBorrowedTensor",
+};
+
 const internal_helper_decls = [_][]const u8{
     "ErrFrame",
     "clearRecoveredError",
@@ -1004,6 +1107,7 @@ const internal_helper_decls = [_][]const u8{
     "failShapeDim",
     "runApiCInt",
     "runApiCheck",
+    "runApiErrorUnion",
 };
 
 const test_only_cint_decls = [_][]const u8{
@@ -1018,20 +1122,43 @@ fn inList(list: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+fn isHandleStruct(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasField(T, "ctx") and @FieldType(T, "ctx") == ?*anyopaque,
+        else => false,
+    };
+}
+
+fn isOptionalPtr(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |opt| @typeInfo(opt.child) == .pointer,
+        else => false,
+    };
+}
+
 comptime {
-    @setEvalBranchQuota(100000);
-    for (@typeInfo(raw).@"struct".decl_names) |dname| {
+    @setEvalBranchQuota(500000);
+    const raw_decls = @typeInfo(raw).@"struct".decl_names;
+    for (infallible_cint_decls) |name| if (!inList(raw_decls, name)) @compileError("stale infallible_cint_decls entry: " ++ name);
+    for (infallible_handle_decls) |name| if (!inList(raw_decls, name)) @compileError("stale infallible_handle_decls entry: " ++ name);
+    for (infallible_opt_ptr_decls) |name| if (!inList(raw_decls, name)) @compileError("stale infallible_opt_ptr_decls entry: " ++ name);
+    for (non_api_error_union_decls) |name| if (!inList(raw_decls, name)) @compileError("stale non_api_error_union_decls entry: " ++ name);
+
+    for (raw_decls) |dname| {
         if (inList(&internal_helper_decls, dname)) continue;
         if (!@hasDecl(@This(), dname)) {
             @compileError("src/mlx_compat/api.zig missing re-export for raw." ++ dname);
         }
         switch (@typeInfo(@TypeOf(@field(raw, dname)))) {
             .@"fn" => |finfo| {
-                if (finfo.return_type == c_int and !inList(&infallible_cint_decls, dname)) {
-                    if (!builtin.is_test and inList(&test_only_cint_decls, dname)) continue;
-                    if (&@field(@This(), dname) == &@field(raw, dname)) {
-                        @compileError("fallible c_int export raw." ++ dname ++ " must be wrapped via Wrap/WrapCheck in api.zig");
-                    }
+                const R = finfo.return_type orelse continue;
+                const must_wrap =
+                    (R == c_int and !inList(&infallible_cint_decls, dname) and (builtin.is_test or !inList(&test_only_cint_decls, dname))) or
+                    (isHandleStruct(R) and !inList(&infallible_handle_decls, dname)) or
+                    (isOptionalPtr(R) and !inList(&infallible_opt_ptr_decls, dname)) or
+                    (@typeInfo(R) == .error_union and !inList(&non_api_error_union_decls, dname));
+                if (must_wrap and &@field(@This(), dname) == &@field(raw, dname)) {
+                    @compileError("fallible export raw." ++ dname ++ " must be wrapped via Wrap/WrapCheck/WrapErrorUnion in api.zig");
                 }
             },
             else => {},

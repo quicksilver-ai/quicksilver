@@ -3,11 +3,12 @@
 //! `quickdraft` — Production Deterministic Speculative Decoding & Tree-Drafting Library
 //! for the Quicksilver Ecosystem (`quicksilver-ai/quicksilver`).
 //!
-//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI v2 (`include/quickdraft.h`):
+//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI v3 (`include/quickdraft.h`):
 //! - `tree`: 512-node `TreeDraft`, topological & preorder flattening, causal attention masks (`u8`/`bool`/bitset/`f32`),
 //!   ancestor path tables, path extraction, and longest-accepted-path + bonus-token resolution
-//! - `verify`: Greedy & exact Leviathan/SpecInfer stochastic rejection sampling with `Philox4x32` (4x32-10) PRNG,
-//!   exact `f64` residual distribution `norm(max(0, p - q))`, and batched `B=1..64` verification carrying `(Handle, round)`
+//! - `verify`: Target-match (`verifyGreedy`) & exact Leviathan/SpecInfer stochastic rejection sampling with `Philox4x32`
+//!   (4x32-10) PRNG, explicit `ProposalKind` (`.point_mass` / `.q_rows`), one shared EOS rule, and batched `B=1..64`
+//!   verification deriving stochastic seeds from `(Handle, round)`
 //! - `planner`: Online EMA `AcceptanceTracker` (keyed by full `Handle`), IRLS `VerifyBudget`, exact-shape `StepCosts`,
 //!   compute-knee guard, `AdaptiveWidthPlan`, `SplashGroupPlanner`, and best-first marginal-EV `allocateSplashTreeBudget`
 //! - `drafters`: `Drafter` interface + `DFlash2Controller`, `MtpController`, O(1) rolling-hash `NgramDrafter`,
@@ -45,23 +46,19 @@ pub const SpecTree = tree.TreeDraft;
 pub const ResolvedPath = tree.ResolvedPath;
 
 pub const VerifyError = verify.VerifyError;
+pub const ProposalKind = verify.ProposalKind;
 pub const VerifySeed = verify.VerifySeed;
 pub const Philox4x32 = verify.Philox4x32;
 pub const VerifyOptions = verify.VerifyOptions;
 pub const VerifyResult = verify.VerifyResult;
 pub const BatchVerifySlot = verify.BatchVerifySlot;
 pub const BatchVerifyResult = verify.BatchVerifyResult;
-pub const computeResidualProbs = verify.computeResidualProbs;
 pub const sampleCategorical = verify.sampleCategorical;
-pub const sampleResidual = verify.sampleResidual;
 pub const capAcceptedForTokenBudget = verify.capAcceptedForTokenBudget;
 pub const verifyGreedy = verify.verifyGreedy;
 pub const verifyGreedyWithOptions = verify.verifyGreedyWithOptions;
-pub const verifyStochasticPrecomputed = verify.verifyStochasticPrecomputed;
 pub const verifyStochasticFullVocab = verify.verifyStochasticFullVocab;
-pub const verifySpeculative = tree_draft.verifySpeculative;
 pub const verifyBatchGreedy = verify.verifyBatchGreedy;
-pub const verifyBatchStochasticPrecomputed = verify.verifyBatchStochasticPrecomputed;
 pub const verifyBatchStochasticFullVocab = verify.verifyBatchStochasticFullVocab;
 
 pub const PlannerError = planner.PlannerError;

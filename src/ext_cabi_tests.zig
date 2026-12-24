@@ -51,7 +51,7 @@ test "ext_cabi: 01 qs_abi_version clears stale error" {
 
 test "ext_cabi: 02 qs_version_string clears stale error" {
     seedStale();
-    try std.testing.expectEqualStrings("0.1.0", std.mem.span(c_abi.qs_version_string()));
+    try std.testing.expectEqualStrings(c_abi.QUICKSILVER_VERSION_STRING, std.mem.span(c_abi.qs_version_string()));
     try expectCleared();
 }
 
@@ -446,6 +446,9 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
         );
         ctx_before = ctx;
         queue_before = ctx.queue.raw;
+        // Runtime init + direct pipeline compile without GPU stream commit must never start
+        // `#1477` background pre-warm, keeping `ctx.pipelines.count()` deterministic.
+        try std.testing.expectEqual(@as(u32, 0), qs.mlx.prewarm.activeWorkerCount());
         cache_count_before = ctx.pipelines.count();
         try std.testing.expect(cache_count_before >= 1);
     }

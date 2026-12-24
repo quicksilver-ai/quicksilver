@@ -473,6 +473,7 @@ const Walker = struct {
     has_no_raw_mul_in_len_guard_rule: bool = false,
     has_no_literal_launch_size_rule: bool = false,
     has_no_unrecorded_neg_one_return_rule: bool = false,
+    has_no_offset_to_unsigned_index_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -485,7 +486,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule or self.has_no_offset_to_unsigned_index_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -2674,6 +2675,138 @@ const Walker = struct {
         }
     }
 
+    /// True when `name` names a signed element offset, stride or base (`off`, `s_off`, `offset`,
+    /// `stride`, `in_str`, `s_base`, `stridedOff`, `strides`, ...), the operands of HV-1 (#1457).
+    fn isOffsetName(name: []const u8) bool {
+        const exact = [_][]const u8{ "off", "offset", "stride", "strides", "str", "base" };
+        const suffixes = [_][]const u8{ "_off", "_offset", "_stride", "_strides", "_str", "_base", "Off", "Offset", "Stride", "Strides" };
+        const prefixes = [_][]const u8{ "off_", "offset_", "stride_", "strides_" };
+        for (exact) |e| if (std.mem.eql(u8, name, e)) return true;
+        for (suffixes) |s| if (std.mem.endsWith(u8, name, s)) return true;
+        for (prefixes) |p| if (std.mem.startsWith(u8, name, p)) return true;
+        return false;
+    }
+
+    /// HV-1 (#1457): an `@intCast` / `@bitCast` whose operand names an offset or stride, used as a
+    /// slice or array index, as `@as(usize, ...)`, as the init of a `usize` local, or as an argument
+    /// of a call whose first argument is `usize` (`std.math.mul(usize, ...)`). Only the owner turns
+    /// a signed offset into a host address; a negative stride otherwise panics or reads out of bounds.
+    fn evalNoOffsetToUnsignedIndexRules(self: *Walker) !void {
+        if (!self.has_no_offset_to_unsigned_index_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            switch (row.rule) {
+                .no_offset_to_unsigned_index => {},
+                else => continue,
+            }
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+
+                fn isUsizeIdent(tree: *const Ast, node: Ast.Node.Index) bool {
+                    return tree.nodeTag(node) == .identifier and
+                        std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "usize");
+                }
+
+                /// The first offset-like name in `expr`'s identifiers and field names, if any.
+                fn offsetNameTok(ctx: *const @This(), expr: Ast.Node.Index) !?Ast.TokenIndex {
+                    const tree = ctx.walker.tree;
+                    const scratch = ctx.walker.scratch;
+                    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer stack.deinit(scratch);
+                    try stack.append(scratch, expr);
+                    var kids: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer kids.deinit(scratch);
+                    while (stack.pop()) |cur| {
+                        switch (tree.nodeTag(cur)) {
+                            .identifier => {
+                                const tok = tree.nodeMainToken(cur);
+                                if (isOffsetName(tree.tokenSlice(tok))) return tok;
+                            },
+                            .field_access => {
+                                const tok = tree.nodeData(cur).node_and_token[1];
+                                if (isOffsetName(tree.tokenSlice(tok))) return tok;
+                            },
+                            else => {},
+                        }
+                        const sub = try ast.children(tree, cur, &kids, scratch);
+                        for (sub) |k| try stack.append(scratch, k);
+                    }
+                    return null;
+                }
+
+                /// Reports `expr` when it is (a grouped) `@intCast` / `@bitCast` of an offset name.
+                fn checkCast(ctx: *const @This(), expr_in: Ast.Node.Index, where: []const u8) !void {
+                    const tree = ctx.walker.tree;
+                    var expr = expr_in;
+                    while (tree.nodeTag(expr) == .grouped_expression) expr = tree.nodeData(expr).node_and_token[0];
+                    switch (tree.nodeTag(expr)) {
+                        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
+                        else => return,
+                    }
+                    const btok = tree.nodeMainToken(expr);
+                    const bname = tree.tokenSlice(btok);
+                    if (!std.mem.eql(u8, bname, "@intCast") and !std.mem.eql(u8, bname, "@bitCast")) return;
+                    var pbuf: [2]Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&pbuf, expr) orelse return;
+                    if (params.len != 1) return;
+                    const name_tok = (try ctx.offsetNameTok(params[0])) orelse return;
+                    const name = tree.tokenSlice(name_tok);
+                    const msg = try std.fmt.allocPrint(
+                        ctx.walker.allocator,
+                        "{s} of offset/stride '{s}' into {s}; a negative stride panics or reads out of bounds. Address host elements through host_view.HostView (#1457), or convert a non-host value with std.math.cast",
+                        .{ bname, name, where },
+                    );
+                    defer ctx.walker.allocator.free(msg);
+                    try ctx.walker.emitRowHitAtDecl(ctx.row_i, btok, ctx.walker.tokDecl(btok), bname, msg);
+                }
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    if (!ctx.include_tests and ctx.walker.tokInTest(tree.nodeMainToken(node))) return true;
+                    switch (tree.nodeTag(node)) {
+                        .array_access => try ctx.checkCast(tree.nodeData(node).node_and_node[1], "an index"),
+                        .slice, .slice_open, .slice_sentinel => {
+                            const sl = tree.fullSlice(node) orelse return true;
+                            try ctx.checkCast(sl.ast.start, "a slice bound");
+                            if (sl.ast.end.unwrap()) |e| try ctx.checkCast(e, "a slice bound");
+                        },
+                        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@as")) return true;
+                            var pbuf: [2]Ast.Node.Index = undefined;
+                            const params = tree.builtinCallParams(&pbuf, node) orelse return true;
+                            if (params.len == 2 and Ctx.isUsizeIdent(tree, params[0])) try ctx.checkCast(params[1], "usize");
+                        },
+                        .simple_var_decl, .local_var_decl, .aligned_var_decl => {
+                            const vd = tree.fullVarDecl(node) orelse return true;
+                            const ty = vd.ast.type_node.unwrap() orelse return true;
+                            if (!Ctx.isUsizeIdent(tree, ty)) return true;
+                            if (vd.ast.init_node.unwrap()) |init_n| try ctx.checkCast(init_n, "a usize local");
+                        },
+                        .call, .call_comma, .call_one, .call_one_comma => {
+                            var cbuf: [1]Ast.Node.Index = undefined;
+                            const call = tree.fullCall(&cbuf, node) orelse return true;
+                            if (call.ast.params.len < 2 or !Ctx.isUsizeIdent(tree, call.ast.params[0])) return true;
+                            for (call.ast.params[1..]) |p| try ctx.checkCast(p, "a usize argument");
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
     fn evalNoMethodOnCallResultRules(self: *Walker) !void {
         if (!self.has_no_method_on_call_result_rule) return;
 
@@ -4522,6 +4655,7 @@ pub fn checkBytes(
     var has_no_raw_mul_in_len_guard_rule = false;
     var has_no_literal_launch_size_rule = false;
     var has_no_unrecorded_neg_one_return_rule = false;
+    var has_no_offset_to_unsigned_index_rule = false;
     var has_ep1_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
@@ -4564,6 +4698,7 @@ pub fn checkBytes(
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
             .no_literal_launch_size => has_no_literal_launch_size_rule = true,
             .no_unrecorded_neg_one_return => has_no_unrecorded_neg_one_return_rule = true,
+            .no_offset_to_unsigned_index => has_no_offset_to_unsigned_index_rule = true,
             .require_twin_namespace => {},
             .error_path_coverage => has_ep1_rule = true,
         }
@@ -4596,6 +4731,7 @@ pub fn checkBytes(
         .has_no_raw_mul_in_len_guard_rule = has_no_raw_mul_in_len_guard_rule,
         .has_no_literal_launch_size_rule = has_no_literal_launch_size_rule,
         .has_no_unrecorded_neg_one_return_rule = has_no_unrecorded_neg_one_return_rule,
+        .has_no_offset_to_unsigned_index_rule = has_no_offset_to_unsigned_index_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -4622,6 +4758,7 @@ pub fn checkBytes(
     try walker.evalNoUnrecordedNegOneReturnRules();
     try walker.evalNoLiteralLaunchSizeRules();
     try walker.evalNoRawMulInLenGuardRules();
+    try walker.evalNoOffsetToUnsignedIndexRules();
     try walker.evalNoMethodOnCallResultRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
@@ -5452,6 +5589,54 @@ test "error-path: Walker.evalNoRawMulInLenGuardRules" {
             };
             defer walker.deinit();
             try walker.evalNoRawMulInLenGuardRules();
+            try std.testing.expect(rep.findings.items.len >= 2);
+        }
+    }.runCheck, .{ &tree, &rows, &st });
+    try std.testing.expect(runs >= 3);
+}
+
+test "error-path: Walker.evalNoOffsetToUnsignedIndexRules" {
+    const qsgate = @import("qsgate");
+    const src_z: [:0]const u8 =
+        \\pub fn f(sp: [*]const f64, s_off: i64, strides: []const i64) f64 {
+        \\    const st: usize = @intCast(strides[0]);
+        \\    return sp[@intCast(s_off)] + @as(f64, @floatFromInt(st));
+        \\}
+        \\
+    ;
+    const rows = [_]root.Row{.{
+        .id = "HV-1",
+        .added_by = "host-view-1457",
+        .scope = &.{"src/mlx_compat/"},
+        .owners = &.{.{ .path = "src/mlx_compat/host_view.zig" }},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .no_offset_to_unsigned_index,
+    }};
+    var tree = try Ast.parse(std.testing.allocator, src_z, .{ .mode = .zig });
+    defer tree.deinit(std.testing.allocator);
+    var st = try RunState.init(std.testing.allocator, &rows, &.{});
+    defer st.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, t: *const Ast, rs: []const root.Row, s: *RunState) !void {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var walker: Walker = .{
+                .allocator = a,
+                .scratch = scratch_arena.allocator(),
+                .rel_path = "src/mlx_compat/mlx.zig",
+                .tree = t,
+                .rows = rs,
+                .computed_allow = &.{},
+                .state = s,
+                .report = &rep,
+                .has_no_offset_to_unsigned_index_rule = true,
+            };
+            defer walker.deinit();
+            try walker.evalNoOffsetToUnsignedIndexRules();
             try std.testing.expect(rep.findings.items.len >= 2);
         }
     }.runCheck, .{ &tree, &rows, &st });

@@ -123,6 +123,7 @@ const ParsedUnit = struct {
     id: ?[]const u8 = null,
     backends: []const u8 = "",
     modes: std.ArrayListUnmanaged([]const u8) = .empty,
+    prewarm_modes: std.ArrayListUnmanaged([]const u8) = .empty,
     metal_std: ?[]const u8 = null,
     source: ?[]const u8 = null,
     entries: ?[]const u8 = null,
@@ -294,6 +295,22 @@ fn parseUnitFile(
                 }
                 try u.modes.append(gpa, m);
             }
+        } else if (std.mem.eql(u8, key, "prewarm")) {
+            var pit = std.mem.splitScalar(u8, val, ',');
+            while (pit.next()) |raw_m| {
+                const m = std.mem.trim(u8, raw_m, " \t");
+                if (!isValidMode(m)) {
+                    std.debug.print("[metal-flatten] ERROR: {s}:{d}: invalid prewarm mode '{s}'\n", .{ unit_path, line_no, m });
+                    return error.ReportedFailure;
+                }
+                for (u.prewarm_modes.items) |prev| {
+                    if (std.mem.eql(u8, prev, m)) {
+                        std.debug.print("[metal-flatten] ERROR: {s}:{d}: duplicate prewarm mode '{s}'\n", .{ unit_path, line_no, m });
+                        return error.ReportedFailure;
+                    }
+                }
+                try u.prewarm_modes.append(gpa, m);
+            }
         } else if (std.mem.eql(u8, key, "metal_std")) {
             if (!isValidMetalStd(val)) {
                 std.debug.print("[metal-flatten] ERROR: {s}:{d}: invalid metal_std '{s}'\n", .{ unit_path, line_no, val });
@@ -340,7 +357,20 @@ fn parseUnitFile(
             std.debug.print("[metal-flatten] ERROR: {s}: unit with 'id' requires 'metal_std' and 'source'\n", .{unit_path});
             return error.ReportedFailure;
         }
-    } else if (u.metal_std != null or u.source != null or u.entries != null or u.headers != null) {
+        for (u.prewarm_modes.items) |pm| {
+            var declared = false;
+            for (u.modes.items) |dm| {
+                if (std.mem.eql(u8, pm, dm)) {
+                    declared = true;
+                    break;
+                }
+            }
+            if (!declared) {
+                std.debug.print("[metal-flatten] ERROR: {s}: prewarm mode '{s}' is not declared in 'modes'\n", .{ unit_path, pm });
+                return error.ReportedFailure;
+            }
+        }
+    } else if (u.metal_std != null or u.source != null or u.entries != null or u.headers != null or u.prewarm_modes.items.len > 0) {
         std.debug.print("[metal-flatten] ERROR: {s}: Metal unit fields require 'id'\n", .{unit_path});
         return error.ReportedFailure;
     }
@@ -506,7 +536,7 @@ fn run(init: std.process.Init) !void {
         if (std.mem.eql(u8, u.source.?, "flatten")) {
             try gen.appendSlice(gpa, "@embedFile(\"");
             try gen.appendSlice(gpa, u.basename);
-            try gen.appendSlice(gpa, "\")");
+            try gen.appendSlice(gpa, "\"),\n            .is_stock_mlx = true");
         } else {
             try appendDepsPrefixed(gpa, &gen, u.source.?);
         }
@@ -518,6 +548,15 @@ fn run(init: std.process.Init) !void {
         }
         try gen.appendSlice(gpa, "},\n            .metal_std = .");
         try gen.appendSlice(gpa, u.metal_std.?);
+        if (u.prewarm_modes.items.len > 0) {
+            try gen.appendSlice(gpa, ",\n            .prewarm_modes = &.{");
+            for (u.prewarm_modes.items, 0..) |pm, pmi| {
+                if (pmi > 0) try gen.appendSlice(gpa, ", ");
+                try gen.append(gpa, '.');
+                try gen.appendSlice(gpa, pm);
+            }
+            try gen.appendSlice(gpa, "}");
+        }
         try gen.appendSlice(gpa, ",\n        },\n");
     }
     try gen.appendSlice(gpa, "    };\n}\n");

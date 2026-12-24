@@ -81,11 +81,14 @@ pub fn attachMacosSdkPaths(b: *std.Build, mod: *std.Build.Module, target: std.Bu
 
 /// Single owner for export-controlled shared library linking (#863, Part of #562).
 ///
-/// - Native macOS: compiles a private static archive (with `compiler_rt`, plus `ubsan_rt` in
-///   `.debug`/`.safe`) and links `lib<name>.dylib` via `/usr/bin/clang -dynamiclib` with
-///   `-target <arch>-apple-macos<min>` from `target.result.os.version_range.semver.min` and
-///   `-Wl,-exported_symbols_list`, so Zig's Mach-O linker never exports `___dso_handle` or
-///   `__mh_dylib_header` and `-Dtarget=aarch64-macos.15.0` preserves `minos 15.0`.
+/// - Native macOS: compiles a private static archive with `bundle_compiler_rt = false` (so
+///   Apple `libSystem` supplies all math / compiler-rt builtins without Zig's private
+///   `compiler_rt` shadowing `libm` or `__mulsc3`), plus `ubsan_rt` and the two non-math
+///   `__extend*tf2` helpers in `.debug`/`.safe`, and links `lib<name>.dylib` via
+///   `/usr/bin/clang -dynamiclib` with `-target <arch>-apple-macos<min>` from
+///   `target.result.os.version_range.semver.min` and `-Wl,-exported_symbols_list`, so Zig's
+///   Mach-O linker never exports `___dso_handle` or `__mh_dylib_header` and
+///   `-Dtarget=aarch64-macos.15.0` preserves `minos 15.0`.
 ///   All `-framework`/`-weak_framework`/`-Wl,-needed_framework,...`, `-L<lib_path>`,
 ///   `-l<syslib>`/`-Wl,-weak-l...`/`-Wl,-needed-l...`, `-lobjc`, and `-lc++` linker flags
 ///   are derived directly from `mod` and its transitive module graph (single owner; zero
@@ -109,7 +112,7 @@ pub fn buildExportControlledSharedLib(
             .linkage = .static,
             .root_module = mod,
         });
-        archive.bundle_compiler_rt = true;
+        archive.bundle_compiler_rt = false;
         if (optimize == .debug or optimize == .safe) archive.bundle_ubsan_rt = true;
 
         var exp_buf: std.ArrayList(u8) = .empty;
@@ -144,6 +147,20 @@ pub fn buildExportControlledSharedLib(
             dylib_version,
         });
         link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", archive);
+        if (optimize == .debug or optimize == .safe) {
+            const ubsan_wf = b.addWriteFiles();
+            const ubsan_src = ubsan_wf.add("ubsan_float_ext.zig", @embedFile("link/ubsan_float_ext.zig"));
+            const ubsan_obj = b.addObject(.{
+                .name = "qs_ubsan_float_ext",
+                .root_module = b.createModule(.{
+                    .root_source_file = ubsan_src,
+                    .target = target,
+                    .optimize = .fast,
+                }),
+            });
+            ubsan_obj.bundle_compiler_rt = false;
+            link_cmd.addArtifactArg(ubsan_obj);
+        }
         link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_file);
         link_cmd.addArgs(&.{ "-install_name", b.fmt("@rpath/lib{s}.dylib", .{name}) });
 
@@ -540,6 +557,11 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    const c_quickdevice_h = b.addTranslateC(.{
+        .root_source_file = b.path("include/quickdevice.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const suite_mod = b.addModule("quickdevice_tests", .{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -549,6 +571,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickdevice", .module = qd_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "qsgate", .module = qsgate_mod },
+            .{ .name = "c_quickdevice_h", .module = c_quickdevice_h.createModule() },
         },
     });
     const suite_tests = b.addTest(.{

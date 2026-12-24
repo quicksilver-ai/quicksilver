@@ -265,6 +265,7 @@ pub const HttpServer = struct {
 
     fn handleRequest(self: *HttpServer, req: *std.http.Server.Request) void {
         const t_start_ns = self.config.diag_clock.nowNs(self.io);
+        const t_start_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
         var arena_impl = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -379,6 +380,7 @@ pub const HttpServer = struct {
 
         const diag_ctx: openai.DiagContext = .{
             .t_start_ns = t_start_ns,
+            .t_start_wall_ns = t_start_wall_ns,
             .clock = self.config.diag_clock,
             .footprint = self.config.diag_footprint,
             .sink = self.config.diag_sink orelse &self.default_diag_sink,
@@ -395,7 +397,9 @@ pub const HttpServer = struct {
                 return;
             }
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(), diag_ctx);
+            var comp_diag = diag_ctx;
+            comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(), comp_diag);
             return;
         }
 
@@ -422,7 +426,9 @@ pub const HttpServer = struct {
                 },
             };
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(), diag_ctx);
+            var chat_diag = diag_ctx;
+            chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(), chat_diag);
             return;
         }
 

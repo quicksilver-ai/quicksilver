@@ -596,6 +596,20 @@ fn collectTestReachManifest(
                         break :blk true;
                     };
 
+                    // Also recognize runtime `--qs-test-filter <name>` arguments passed to
+                    // `scripts/ci/filtered_test_runner.zig` so single-binary fresh-process suites
+                    // keep exact per-case T-REACH proof coverage (failing closed if a case is dropped).
+                    var runner_filters: std.ArrayListUnmanaged([]const u8) = .empty;
+                    var ri: usize = 0;
+                    while (ri + 1 < run.argv.items.len) : (ri += 1) {
+                        const a = run.argv.items[ri];
+                        const b_arg = run.argv.items[ri + 1];
+                        if (a == .bytes and std.mem.eql(u8, a.bytes, "--qs-test-filter") and b_arg == .bytes) {
+                            runner_filters.append(b.allocator, b_arg.bytes) catch @panic("OOM");
+                            ri += 1;
+                        }
+                    }
+
                     var row_buf: std.ArrayListUnmanaged(u8) = .empty;
                     row_buf.appendSlice(b.allocator, "TEST_ROOT\t") catch @panic("OOM");
                     row_buf.appendSlice(b.allocator, gate_name) catch @panic("OOM");
@@ -603,7 +617,17 @@ fn collectTestReachManifest(
                     row_buf.appendSlice(b.allocator, mod_label) catch @panic("OOM");
                     row_buf.append(b.allocator, '\t') catch @panic("OOM");
                     row_buf.appendSlice(b.allocator, root_real) catch @panic("OOM");
-                    if (c.filters.len == 0 or is_cli_filter) {
+                    if (runner_filters.items.len > 0) {
+                        row_buf.appendSlice(b.allocator, "\tfixed") catch @panic("OOM");
+                        for (runner_filters.items) |flt| {
+                            if (flt.len == 0 or std.mem.indexOfAny(u8, flt, "\t\r\n") != null) {
+                                col.failf("INCOMPLETE: T-REACH test step '{s}' has invalid --qs-test-filter string", .{c.name});
+                                continue;
+                            }
+                            row_buf.append(b.allocator, '\t') catch @panic("OOM");
+                            row_buf.appendSlice(b.allocator, flt) catch @panic("OOM");
+                        }
+                    } else if (c.filters.len == 0 or is_cli_filter) {
                         row_buf.appendSlice(b.allocator, "\tunfiltered") catch @panic("OOM");
                     } else {
                         row_buf.appendSlice(b.allocator, "\tfixed") catch @panic("OOM");

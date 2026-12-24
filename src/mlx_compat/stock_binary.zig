@@ -18,6 +18,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 pub const BinaryOp = enum {
     add,
@@ -401,7 +402,8 @@ pub const BinaryPlan = struct {
     bopt: BinaryOpType,
     large: bool,
     wpt: u32,
-    total: u32,
+    total: u64,
+    grid_2d: [2]u32 = .{ 0, 0 },
     extra_params: BinaryExtraParams = .{},
     fn_buf: [64]u8 = undefined,
     fn_len: usize = 0,
@@ -448,15 +450,15 @@ pub fn planBinary(
     b_strides: []const i64,
     a_layout: ArrayLayout,
     b_layout: ArrayLayout,
-    out_size: u32,
+    out_size: u64,
 ) ?BinaryPlan {
     if (!hasStockKernel(op, dt)) return null;
 
     const bopt = get_binary_op_type(a_layout, b_layout);
     // Elements the kernel writes: the output's data_size.
-    const total: u32 = switch (outputLayoutFrom(bopt)) {
-        .a => std.math.cast(u32, a_layout.data_size) orelse return null,
-        .b => std.math.cast(u32, b_layout.data_size) orelse return null,
+    const total: u64 = switch (outputLayoutFrom(bopt)) {
+        .a => a_layout.data_size,
+        .b => b_layout.data_size,
         .row_contiguous => out_size,
     };
 
@@ -501,8 +503,13 @@ pub fn planBinary(
             (max_b > std.math.maxInt(i32));
         plan.wpt = if (plan.large) 4 else 2;
     } else {
-        plan.large = false; // `total` is u32 <= UINT32_MAX
+        plan.large = total > std.math.maxInt(u32);
         plan.wpt = get_work_per_thread(dt, total);
+        if (plan.large and bopt != .ScalarScalar) {
+            if (op.isFusedCompiled()) return null;
+            const out_st = if (outputLayoutFrom(bopt) == .b) b_strides[0..ndim] else a_strides[0..ndim];
+            plan.grid_2d = stock_kernel.get_2d_grid_dims_divisor(shape[0..ndim], out_st, plan.wpt) catch return null;
+        }
     }
 
     const name_z = get_kernel_name(
@@ -524,7 +531,7 @@ pub fn planBinary(
 
 const StockBinaryArg = enum { a, b, out };
 const StockBinaryRoute = enum { stock };
-const StockBinaryDims = struct { total: u32 };
+const StockBinaryDims = struct { total: u64 };
 
 fn stockBinaryDims(
     facts: *const op_contract.Facts(StockBinaryArg),
@@ -557,12 +564,18 @@ fn comptimeKernelList(comptime op: BinaryOp, comptime dt: ext.DType) []const [:0
             "g1_", "g1large_", "g2_",  "g2large_",
             "g3_", "g3large_", "gn2_", "gn4large_",
         };
+        const large_vec_prefixes = [_][]const u8{ "sv2_", "vs2_", "vv2_" };
         const wpt_prefixes = [_][]const u8{ "svn_", "vsn_", "vvn_" };
         const op_s = op.stockName();
         const tn = type_to_name(dt);
         var list: []const [:0]const u8 = &.{};
         for (base_prefixes) |pfx| {
             list = list ++ &[_][:0]const u8{comptimeConcat3Z(pfx, op_s, tn)};
+        }
+        if (!op.isFusedCompiled()) {
+            for (large_vec_prefixes) |pfx| {
+                list = list ++ &[_][:0]const u8{comptimeConcat3Z(pfx, op_s, tn)};
+            }
         }
         if (dt.byteSize() < 8) {
             for (wpt_prefixes) |pfx| {
@@ -655,9 +668,12 @@ fn encodeBinaryWithContract(
 
     if (plan.bopt == .General) {
         const nd = plan.collapsed.ndim;
-        var dim0: u32 = if (nd > 0) @intCast(plan.collapsed.shape[nd - 1]) else 1;
-        const dim1: u32 = if (nd > 1) @intCast(plan.collapsed.shape[nd - 2]) else 1;
-        const rest: u32 = plan.total / (dim0 * dim1);
+        const dim0_u64: u64 = if (nd > 0) @intCast(plan.collapsed.shape[nd - 1]) else 1;
+        const dim1_u64: u64 = if (nd > 1) @intCast(plan.collapsed.shape[nd - 2]) else 1;
+        const rest_u64: u64 = plan.total / (dim0_u64 * dim1_u64);
+        var dim0: u32 = std.math.cast(u32, dim0_u64) orelse return ext.Error.InvalidShape;
+        const dim1: u32 = std.math.cast(u32, dim1_u64) orelse return ext.Error.InvalidShape;
+        const rest: u32 = std.math.cast(u32, rest_u64) orelse return ext.Error.InvalidShape;
 
         if (nd > 3) {
             var shp: [8]i32 = plan.collapsed.shape;
@@ -709,11 +725,21 @@ fn encodeBinaryWithContract(
             var ep = plan.extra_params;
             try enc.setValue(BinaryExtraParams, &ep, 3);
         }
-        const tg: u32 = @min(plan.total, 1024);
-        try enc.launchThreads(ticket, .{ plan.total, 1, 1 }, .{ tg, 1, 1 });
+        const total32: u32 = std.math.cast(u32, plan.total) orelse return ext.Error.InvalidShape;
+        const tg: u32 = @min(total32, 1024);
+        try enc.launchThreads(ticket, .{ total32, 1, 1 }, .{ tg, 1, 1 });
+    } else if (plan.large) {
+        var sz64: i64 = std.math.cast(i64, plan.total) orelse return ext.Error.InvalidShape;
+        try enc.setValue(i64, &sz64, 3);
+        if (comptime op.hasExtraParams()) {
+            var ep = plan.extra_params;
+            try enc.setValue(BinaryExtraParams, &ep, 4);
+        }
+        const tg_x: u32 = @min(plan.grid_2d[0], pso.maxTotalThreadsPerThreadgroup());
+        try enc.launchThreads(ticket, .{ plan.grid_2d[0], plan.grid_2d[1], 1 }, .{ tg_x, 1, 1 });
     } else {
-        var sz: u32 = plan.total;
-        const nthreads: u32 = (plan.total + plan.wpt - 1) / plan.wpt;
+        var sz: u32 = @intCast(plan.total);
+        const nthreads: u32 = @intCast((plan.total + plan.wpt - 1) / plan.wpt);
         const tg: u32 = @min(nthreads, 1024);
         try enc.setValue(u32, &sz, 3);
         if (comptime op.hasExtraParams()) {

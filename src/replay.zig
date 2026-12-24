@@ -347,6 +347,14 @@ pub const KvCaptureMeta = struct {
     seq_lens_patch_id: u16,
 };
 
+/// Zero-allocation recorded dispatch graph.
+///
+/// Lifetime contract (#265): `ReplayGraph` stores raw non-retaining `hal.Pipeline` and buffer
+/// handles; callers must keep every recorded pipeline, buffer, arena, and plugin op alive until
+/// `clear()` or `deinit()`. Any standalone `ReplayGraph` that recorded a plugin op (via
+/// `Registry.invokeTensors`, `ctx.replay_graph_raw`, or an attached `Encoder` recorder) must be
+/// cleared or destroyed before `Registry.shutdown()` / `qs_ext_shutdown()`. (`NativeGraph` under
+/// `mlx_compat` enforces shutdown refusal via `RuntimeOwner`.)
 pub const ReplayGraph = struct {
     allocator: std.mem.Allocator,
     cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,
@@ -437,13 +445,23 @@ pub const ReplayGraph = struct {
                 .{ @min(cmd.tg[0], cmd.grid[0]), @min(cmd.tg[1], cmd.grid[1]), @min(cmd.tg[2], cmd.grid[2]) };
             const tg_total: u64 = @as(u64, tg[0]) *| @as(u64, tg[1]) *| @as(u64, tg[2]);
             if (tg_total == 0 or tg_total > cmd.pso.max_tg_threads) return;
+            // Promote divisible `dispatchThreads` -> `dispatchThreadgroups` at bake time (#484),
+            // matching `qs_encoder_dispatch_threads` so replay batches avoid non-uniform threadgroup overhead.
+            const promote_to_tg = !cmd.use_threadgroups and
+                (cmd.grid[0] % tg[0] == 0) and
+                (cmd.grid[1] % tg[1] == 0) and
+                (cmd.grid[2] % tg[2] == 0);
+            const baked_grid: [3]u32 = if (promote_to_tg)
+                .{ cmd.grid[0] / tg[0], cmd.grid[1] / tg[1], cmd.grid[2] / tg[2] }
+            else
+                cmd.grid;
             self.baked_cmds.appendAssumeCapacity(.{
                 .pso = cmd.pso.raw,
                 .binding_start = cmd.binding_start,
                 .binding_count = cmd.binding_count,
                 .barrier_before = if (cmd.barrier_before) 1 else 0,
-                .use_threadgroups = if (cmd.use_threadgroups) 1 else 0,
-                .grid = cmd.grid,
+                .use_threadgroups = if (cmd.use_threadgroups or promote_to_tg) 1 else 0,
+                .grid = baked_grid,
                 .tg = tg,
                 .tgmem_len = cmd.tgmem_len,
                 .tgmem_idx = cmd.tgmem_idx,
@@ -457,10 +475,15 @@ pub const ReplayGraph = struct {
                 if (@as(usize, b.bytes_pool_off) > self.bytes_pool.items.len or
                     b.offset_or_len > self.bytes_pool.items.len - @as(usize, b.bytes_pool_off)) return;
             }
+            const pool_off_or_span: u32 = switch (b.kind) {
+                .inline_bytes => b.bytes_pool_off,
+                .patch_tensor => @intCast(@min(b.span_len, std.math.maxInt(u32))),
+                .buffer => 0,
+            };
             self.baked_binds.appendAssumeCapacity(.{
                 .mtl_buf = b.bind_buf,
                 .offset_or_len = b.offset_or_len,
-                .bytes_pool_off = b.bytes_pool_off,
+                .bytes_pool_off = pool_off_or_span,
                 .patch_id = b.patch_id,
                 .slot = b.slot,
                 .kind = @intFromEnum(b.kind),
@@ -857,15 +880,28 @@ pub const ReplayGraph = struct {
                 patch_tensors.len <= 512)
             {
                 var c_patches: [512]hal.ReplayPatchTensor = undefined;
-                var all_buf_patches = true;
+                var all_supported_patches = true;
                 for (patch_tensors, 0..) |pt, i| {
-                    const mb = pt.mtlBuf() orelse {
-                        all_buf_patches = false;
+                    if (pt.mtlBuf()) |mb| {
+                        c_patches[i] = .{
+                            .mtl_buf = mb,
+                            .byte_offset = pt.byteOffset(),
+                            .inline_ptr = null,
+                            .inline_len = 0,
+                        };
+                    } else if (pt.inlineBytes()) |ib| {
+                        c_patches[i] = .{
+                            .mtl_buf = null,
+                            .byte_offset = 0,
+                            .inline_ptr = ib.ptr,
+                            .inline_len = ib.len,
+                        };
+                    } else {
+                        all_supported_patches = false;
                         break;
-                    };
-                    c_patches[i] = .{ .mtl_buf = mb, .byte_offset = pt.byteOffset() };
+                    }
                 }
-                if (all_buf_patches) {
+                if (all_supported_patches) {
                     enc.prepareDirectRawEncode();
                     defer enc.invalidateCachedState();
                     const replay_batch_fn = enc.vt.encReplayBatch.?;

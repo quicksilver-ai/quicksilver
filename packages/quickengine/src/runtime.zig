@@ -12,6 +12,7 @@
 //! - Guaranteed `finished` delivery for every admitted and queued request on `close()`
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const abi = @import("engine_abi.zig");
 const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
@@ -443,9 +444,17 @@ const RequestInbox = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         self.closing = true;
+        self.deferred_trim_bytes = 0;
         for (self.reqs.items) |r| {
             r.cancelled.store(true, .release);
         }
+        var woke_trim = false;
+        while (self.popTrimLocked()) |t| {
+            t.freed_bytes = 0;
+            t.done = true;
+            woke_trim = true;
+        }
+        if (woke_trim) self.trim_cond.broadcast(io);
         self.cond.broadcast(io);
     }
 
@@ -535,6 +544,7 @@ pub const EngineRuntime = struct {
     startup_len: usize = 0,
 
     inbox: RequestInbox,
+    gate: lifecycle.KillableRef = .{},
     memory_snap: AtomicTriple = .{},
     worker_tid: std.Thread.Id = undefined,
     worker: std.Thread = undefined,
@@ -754,7 +764,12 @@ pub const EngineRuntime = struct {
         self.finishOpenHandshake(handshake, true, abi.Verdict.ok);
 
         defer bufs.deinit(self.gpa);
-        defer self.vtable.close(self.model_handle);
+        defer {
+            // Drain all concurrent external readers (tokenize, token_bytes, chat_template,
+            // report_json, trim, submit, etc.) before closing `model_handle` (#409 E01).
+            self.gate.waitDrained(io);
+            self.vtable.close(self.model_handle);
+        }
         self.workerMain(&bufs);
     }
 
@@ -774,8 +789,14 @@ pub const EngineRuntime = struct {
     }
 
     pub fn close(self: *EngineRuntime) void {
+        if (!self.gate.beginClose()) return;
+        self.finishClose();
+    }
+
+    fn finishClose(self: *EngineRuntime) void {
         self.inbox.markClosing();
         self.worker.join();
+        self.gate.waitDrained(io);
         self.inbox.deinit();
         if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
         self.gpa.destroy(self);
@@ -1483,9 +1504,59 @@ pub const EngineRuntime = struct {
 
 // ── C-ABI `mlx_serve_engine_v1` / `qs_engine_v1` Dispatch Table ──────────────
 
-fn castRuntime(e: *anyopaque) *EngineRuntime {
-    return @ptrCast(@alignCast(e));
-}
+/// Single owner of live C-ABI engine handles (`#409 E01`):
+/// maps opaque `?*anyopaque` handles through `qslifecycle.SlotTable` (generation-checked)
+/// and gates every concurrent entry on `EngineRuntime.gate` (`qslifecycle.KillableRef`).
+const EngineHandles = struct {
+    var table: lifecycle.SlotTable(*EngineRuntime) = .{};
+
+    fn register(rt: *EngineRuntime) error{OutOfMemory}!*anyopaque {
+        const h = try table.acquire(std.heap.smp_allocator, rt);
+        std.debug.assert(h.toU64() != 0);
+        return @ptrFromInt(h.toU64());
+    }
+
+    fn decode(e: *anyopaque) lifecycle.Handle {
+        return lifecycle.Handle.fromU64(@intFromPtr(e));
+    }
+
+    fn acquireCb(slot_rt: **EngineRuntime, _: void) ?*EngineRuntime {
+        const rt = slot_rt.*;
+        return if (rt.gate.tryAcquire()) rt else null;
+    }
+
+    fn acquireLive(e: *anyopaque) ?*EngineRuntime {
+        return (table.withLocked(decode(e), {}, acquireCb) orelse return null);
+    }
+
+    fn releaseLive(rt: *EngineRuntime) void {
+        rt.gate.release(io);
+    }
+
+    fn beginCloseCb(slot_rt: **EngineRuntime, _: void) ?*EngineRuntime {
+        const rt = slot_rt.*;
+        if (std.Thread.getCurrentId() == rt.worker_tid) {
+            std.debug.assert(false);
+            return null;
+        }
+        return if (rt.gate.beginClose()) rt else null;
+    }
+
+    fn closeHandle(e: *anyopaque) void {
+        const h = decode(e);
+        const rt = (table.withLocked(h, {}, beginCloseCb) orelse return) orelse return;
+        // Sole closer: cancel pending work & wake any blocked `trim()` readers, wait for the
+        // worker (which drains all active readers before calling `vtable.close`), retire the
+        // handle generation so stale handles never alias a future engine, then destroy `rt`.
+        rt.inbox.markClosing();
+        rt.worker.join();
+        rt.gate.waitDrained(io);
+        _ = table.retire(h);
+        rt.inbox.deinit();
+        if (rt.eos_owned.len > 0) rt.gpa.free(rt.eos_owned);
+        rt.gpa.destroy(rt);
+    }
+};
 
 fn cProbe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callconv(.c) bool {
     return mv.global_registry.findForProbe(model_dir, config_json, out) != null;
@@ -1515,47 +1586,78 @@ fn cContextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
 fn cOpen(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, out) orelse return null;
     const rt = EngineRuntime.openWithVtable(std.heap.smp_allocator, vt, o, info, out) orelse return null;
-    return @ptrCast(rt);
+    return EngineHandles.register(rt) catch {
+        rt.close();
+        out.* = abi.Verdict.refuse(.failed, "out of memory");
+        return null;
+    };
 }
 
 fn cClose(e: *anyopaque) callconv(.c) void {
-    castRuntime(e).close();
+    EngineHandles.closeHandle(e);
 }
 
 fn cSubmit(e: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callconv(.c) abi.Verdict {
-    return castRuntime(e).submit(id, r, sink);
+    const rt = EngineHandles.acquireLive(e) orelse return abi.Verdict.refuse(.failed, "the engine is closed");
+    defer EngineHandles.releaseLive(rt);
+    return rt.submit(id, r, sink);
 }
 
 fn cCancel(e: *anyopaque, id: u64) callconv(.c) void {
-    castRuntime(e).cancel(id);
+    const rt = EngineHandles.acquireLive(e) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.cancel(id);
 }
 
 fn cStatus(e: *anyopaque, out: *abi.Status) callconv(.c) void {
-    castRuntime(e).status(out);
+    const rt = EngineHandles.acquireLive(e) orelse {
+        out.* = .{};
+        return;
+    };
+    defer EngineHandles.releaseLive(rt);
+    rt.status(out);
 }
 
 fn cMemory(e: *anyopaque, out: *abi.Memory) callconv(.c) void {
-    castRuntime(e).memory(out);
+    const rt = EngineHandles.acquireLive(e) orelse {
+        out.* = .{};
+        return;
+    };
+    defer EngineHandles.releaseLive(rt);
+    rt.memory(out);
 }
 
 fn cReportJson(e: *anyopaque, what: abi.Report, out: *abi.Str) callconv(.c) void {
-    castRuntime(e).reportJson(what, out);
+    const rt = EngineHandles.acquireLive(e) orelse {
+        out.* = .{};
+        return;
+    };
+    defer EngineHandles.releaseLive(rt);
+    rt.reportJson(what, out);
 }
 
 fn cTrim(e: *anyopaque, want_bytes: u64) callconv(.c) u64 {
-    return castRuntime(e).trim(want_bytes);
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.trim(want_bytes);
 }
 
 fn cTokenize(e: *anyopaque, text: abi.Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize {
-    return castRuntime(e).tokenize(text, specials, out, cap);
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.tokenize(text, specials, out, cap);
 }
 
 fn cTokenBytes(e: *anyopaque, token: u32) callconv(.c) abi.Str {
-    return castRuntime(e).tokenBytes(token);
+    const rt = EngineHandles.acquireLive(e) orelse return .{};
+    defer EngineHandles.releaseLive(rt);
+    return rt.tokenBytes(token);
 }
 
 fn cChatTemplate(e: *anyopaque) callconv(.c) abi.Str {
-    return castRuntime(e).chatTemplate();
+    const rt = EngineHandles.acquireLive(e) orelse return .{};
+    defer EngineHandles.releaseLive(rt);
+    return rt.chatTemplate();
 }
 
 pub fn makeEngineTable() abi.Engine {

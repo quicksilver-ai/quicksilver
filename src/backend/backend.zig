@@ -363,19 +363,15 @@ pub const CMD_STATUS_NOT_TERMINAL: c_int = -2;
 /// unproven completion (context lost); any other non-zero value indicates a terminal GPU fault.
 pub const CmdCompletedFn = *const fn (ctx: ?*anyopaque, status: c_int) callconv(.c) void;
 
-pub const BACKEND_CONFIG_FLAG_EAGER_V2: u32 = 1 << 0;
-
 pub const BackendConfig = extern struct {
     flags: u32 = 0,
     metal_language_version: u32 = 0,
 };
 
 /// Single validator for `BackendConfig.flags` across all built-in backends.
-/// Refuses any unknown/reserved flag bit with `Error.InvalidEnvValue` and returns whether
-/// `BACKEND_CONFIG_FLAG_EAGER_V2` is set.
-pub fn backendConfigEagerV2(cfg: BackendConfig) Error!bool {
-    if ((cfg.flags & ~BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return Error.InvalidEnvValue;
-    return (cfg.flags & BACKEND_CONFIG_FLAG_EAGER_V2) != 0;
+/// Refuses any unknown/reserved flag bit with `Error.InvalidEnvValue`.
+pub fn validateBackendConfig(cfg: BackendConfig) Error!void {
+    if (cfg.flags != 0) return Error.InvalidEnvValue;
 }
 
 /// Flat C-ABI replay descriptors for single-call backend batch encoding (`VTable.encReplayBatch`).
@@ -403,8 +399,10 @@ pub const ReplayBind = extern struct {
 };
 
 pub const ReplayPatchTensor = extern struct {
-    mtl_buf: ?*anyopaque,
-    byte_offset: usize,
+    mtl_buf: ?*anyopaque = null,
+    byte_offset: usize = 0,
+    inline_ptr: ?[*]const u8 = null,
+    inline_len: usize = 0,
 };
 
 /// Backend VTable: 1-to-1 portable abstraction over Apple Metal, NVIDIA CUDA, and AMD ROCm/HIP.
@@ -813,22 +811,22 @@ pub fn stubVTable(kind: BackendKind) VTable {
         var stream_sentinel: u8 = 0;
 
         fn deviceInitDefaultMetal(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
-            _ = try backendConfigEagerV2(cfg);
+            try validateBackendConfig(cfg);
             out_info.* = .{ .backend = .metal, .has_unified_memory = true };
             return @ptrCast(&dev_sentinel);
         }
         fn deviceInitDefaultCuda(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
-            _ = try backendConfigEagerV2(cfg);
+            try validateBackendConfig(cfg);
             out_info.* = .{ .backend = .cuda, .has_unified_memory = true };
             return @ptrCast(&dev_sentinel);
         }
         fn deviceInitDefaultHip(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
-            _ = try backendConfigEagerV2(cfg);
+            try validateBackendConfig(cfg);
             out_info.* = .{ .backend = .hip, .has_unified_memory = true };
             return @ptrCast(&dev_sentinel);
         }
         fn deviceInitDefaultRdna4(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
-            _ = try backendConfigEagerV2(cfg);
+            try validateBackendConfig(cfg);
             out_info.* = .{ .backend = .rdna4_hsa, .has_unified_memory = true };
             return @ptrCast(&dev_sentinel);
         }

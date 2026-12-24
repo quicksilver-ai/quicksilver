@@ -1,0 +1,10 @@
+# Single-owner compiler flags derived from src/backend/math_mode.zig (#520 MM-3).
+# Verified byte-for-byte against math_mode.spec(mode, target).cli_flags by qs-test.
+metal_cli	fast	-fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1
+metal_cli	precise	-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1
+metal_cli	mlx_safe	-fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1
+metal_cli	mlx_stock	-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1
+nvrtc	fast	--use_fast_math -DQS_FAST_MATH=1
+nvrtc	precise	--fmad=false --prec-div=true --prec-sqrt=true --ftz=false -DQS_REQUIRE_PRECISE=1
+zig_nvptx	fast	-DQS_FAST_MATH=1
+zig_nvptx	precise	-fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1

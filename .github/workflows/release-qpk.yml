@@ -52,6 +52,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || matrix.runner }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-stage-${{ matrix.target }}.tsv
+      QS_AOT_CACHE_DIR: "off"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

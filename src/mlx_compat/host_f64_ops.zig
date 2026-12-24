@@ -52,11 +52,16 @@ test "host_f64_ops: table parses and gates listed vs unlisted ops" {
     try std.testing.expect(comptime contains("mlx_array_tostring"));
     try std.testing.expect(comptime contains("mlx_pad_scalar"));
     try std.testing.expect(comptime !contains("mlx_isfinite"));
-    try std.testing.expect(comptime !contains("mlx_isnan"));
+    try std.testing.expect(comptime contains("mlx_isnan"));
     try std.testing.expect(comptime !contains("mlx_bitwise_invert"));
-    try std.testing.expect(comptime !contains("mlx_sum"));
-    try std.testing.expect(comptime !contains("mlx_matmul"));
-    try std.testing.expect(comptime !contains("mlx_gather"));
+    try std.testing.expect(comptime contains("mlx_sum"));
+    try std.testing.expect(comptime contains("mlx_max_axes"));
+    try std.testing.expect(comptime contains("mlx_logsumexp_axes"));
+    try std.testing.expect(comptime contains("mlx_cumsum_axis"));
+    try std.testing.expect(comptime contains("mlx_sort_axis"));
+    try std.testing.expect(comptime contains("mlx_median_axes"));
+    try std.testing.expect(comptime contains("mlx_matmul"));
+    try std.testing.expect(comptime contains("mlx_gather"));
     try std.testing.expect(comptime contains("mlx_concatenate_axis"));
     try std.testing.expect(comptime contains("mlx_roll"));
     try std.testing.expect(comptime contains("mlx_roll_axis"));
@@ -110,20 +115,11 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
     try std.testing.expect(ErrState.saw_f64_msg);
 
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_isnan(&out, f64_arr, cpu) != 0);
-    try std.testing.expect(ErrState.saw_f64_msg);
-
-    ErrState.reset();
-    try std.testing.expect(mlx.mlx_isnan(&out, empty_f64, cpu) != 0);
-    try std.testing.expect(ErrState.saw_f64_msg);
-
-    ErrState.reset();
     try std.testing.expect(mlx.mlx_bitwise_invert(&out, f64_arr, cpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
-    ErrState.reset();
+    // mlx_gather refuses float64 indices on CPU (indices must be integral) and refuses float64 on GPU.
     try std.testing.expect(mlx.mlx_gather(&out, empty_f64, gidx_f64, &[_]c_int{0}, 1, &[_]c_int{ 1, 2 }, 2, cpu) != 0);
-    try std.testing.expect(ErrState.saw_f64_msg);
 
     ErrState.reset();
     try std.testing.expect(mlx.mlx_slice_update(&out, f64_arr, f64_arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, cpu) != 0);
@@ -179,15 +175,42 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
     try std.testing.expect(ErrState.saw_f64_msg);
 
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_sum(&out, f64_arr, false, cpu) != 0);
+    try std.testing.expect(mlx.mlx_bitwise_invert(&out, empty_f64, cpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
+    // Newly admitted CPU-stream float64 reductions succeed on CPU and refuse on GPU.
+    var sum_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_sum(&sum_out, f64_arr, false, cpu));
+    try std.testing.expectEqual(mlx.mlx_dtype.float64, mlx.mlx_array_dtype(sum_out));
+    try std.testing.expectEqual(@as(f64, 12.0), mlx.mlx_array_data_float64(sum_out).?[0]);
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_sum(&out, empty_f64, false, cpu) != 0);
+    try std.testing.expect(mlx.mlx_sum(&out, f64_arr, false, gpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
+    var sum_empty = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_empty);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_sum(&sum_empty, empty_f64, false, cpu));
+    try std.testing.expectEqual(@as(f64, 0.0), mlx.mlx_array_data_float64(sum_empty).?[0]);
 
+    // Newly admitted CPU-stream float64 ops succeed on CPU and refuse GPU: matmul, exp, sin, cos, erf, where, conv2d.
+    var mm_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mm_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_matmul(&mm_out, f64_arr, f64_arr, cpu));
+    try std.testing.expectEqual(mlx.mlx_dtype.float64, mlx.mlx_array_dtype(mm_out));
+    try std.testing.expectEqualSlices(f64, &.{ 11.0, 15.0, 21.0, 29.0 }, mlx.mlx_array_data_float64(mm_out).?[0..4]);
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_matmul(&out, f64_arr, f64_arr, cpu) != 0);
+    try std.testing.expect(mlx.mlx_matmul(&out, f64_arr, f64_arr, gpu) != 0);
+    try std.testing.expect(ErrState.saw_f64_msg);
+    const i32_idx = mlx.mlx_array_new_data(&[_]i32{ 1, 0 }, &[_]c_int{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(i32_idx);
+    const gidx_i32 = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{i32_idx}, 1);
+    defer _ = mlx.mlx_vector_array_free(gidx_i32);
+    var g_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_gather(&g_out, f64_arr, gidx_i32, &[_]c_int{0}, 1, &[_]c_int{ 1, 2 }, 2, cpu));
+    try std.testing.expectEqualSlices(f64, &.{ 3.5, 4.5, 1.5, 2.5 }, mlx.mlx_array_data_float64(g_out).?[0..4]);
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_gather(&out, f64_arr, gidx_i32, &[_]c_int{0}, 1, &[_]c_int{ 1, 2 }, 2, gpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
     // Typed data readers: float64 + uint8 (raw byte view) succeed; unlisted typed readers fail closed.

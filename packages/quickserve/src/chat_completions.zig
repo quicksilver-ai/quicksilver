@@ -15,6 +15,7 @@ const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const tokenizer = @import("tokenizer.zig");
 const reasoning = @import("reasoning.zig");
+const diag = @import("diag.zig");
 const openai = @import("openai.zig");
 
 const Allocator = std.mem.Allocator;
@@ -337,6 +338,9 @@ pub const PreparedChat = struct {
     created: i64,
     prompt_tokens: []const u32,
     max_tokens: u32,
+    parse_ms: f64 = 0.0,
+    template_ms: f64 = 0.0,
+    tok_ms: f64 = 0.0,
 };
 
 pub const PrepareChatResult = union(enum) {
@@ -356,6 +360,20 @@ pub fn prepareChat(
     body: []const u8,
     defaults: qe.Sampling,
 ) PrepareChatResult {
+    return prepareChatWithClock(io, arena, host, tok, chat_template, body, defaults, diag.Clock.monotonic());
+}
+
+pub fn prepareChatWithClock(
+    io: std.Io,
+    arena: Allocator,
+    host: *const engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
+    chat_template: *const tokenizer.ChatTemplate,
+    body: []const u8,
+    defaults: qe.Sampling,
+    clock: diag.Clock,
+) PrepareChatResult {
+    const t0 = clock.nowNs(io);
     const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
         return .{ .err = .{
             .status = .internal_server_error,
@@ -363,6 +381,7 @@ pub fn prepareChat(
             .err_type = "server_error",
         } };
     };
+    const t_after_parse = clock.nowNs(io);
     const chat_req = switch (parsed_res) {
         .ok => |r| r,
         .err => |e| return .{ .err = e },
@@ -407,6 +426,7 @@ pub fn prepareChat(
             },
         } };
     };
+    const t_after_template = clock.nowNs(io);
 
     // Encode rendered chat prompt with explicit D5/D6 policy:
     // add_special_tokens=false (prevent double-BOS), encode_special_tokens=false (match control tokens).
@@ -431,6 +451,7 @@ pub fn prepareChat(
             },
         } };
     };
+    const t_after_tok = clock.nowNs(io);
 
     if (prompt_tokens.len == 0) {
         return .{ .err = .{
@@ -461,6 +482,9 @@ pub fn prepareChat(
         .created = created,
         .prompt_tokens = prompt_tokens,
         .max_tokens = max_tokens,
+        .parse_ms = diag.elapsedMsNs(t0, t_after_parse),
+        .template_ms = diag.elapsedMsNs(t_after_parse, t_after_template),
+        .tok_ms = diag.elapsedMsNs(t_after_template, t_after_tok),
     } };
 }
 
@@ -504,6 +528,15 @@ pub fn handleChatCompletions(
     var req_diag = diag_ctx;
     req_diag.route = .chat;
     req_diag.stream = chat_req.stream;
+    req_diag.timing = .{
+        .body_ms = if (diag_ctx.t_start_wall_ns) |tsw|
+            (if (diag_ctx.t_after_body_wall_ns) |tbw| diag.elapsedMsNs(tsw, tbw) else 0.0)
+        else
+            0.0,
+        .parse_ms = prepared.parse_ms,
+        .template_ms = prepared.template_ms,
+        .tok_ms = prepared.tok_ms,
+    };
     var gen = switch (openai.ActiveGeneration.start(
         io,
         gpa,

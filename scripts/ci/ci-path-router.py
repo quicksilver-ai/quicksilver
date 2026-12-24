@@ -40,12 +40,10 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BATCH_BRANCH_PREFIX = "ci-batch/"
 BATCH_NAX_CONTEXT = "quicksilver/gpu-nax-batch"
 BATCH_REQUIRED_JOBS = ("build-and-test-macos", "fsopen Linux tests")
-PR_FULL_COMMON_JOBS = (
+PR_FULL_SHARED_JOBS = (
     "Plan CI parts from changed paths",
     "Fast host gate (Linux)",
     "Host static checks (Linux)",
-    "macOS CPU tests & macOS Quickpack",
-    "Package graph E1-E4 (macOS)",
     "TSan & ReleaseSafe race tests (Linux)",
     "fsopen & ShellCheck (Linux)",
     "Quickpack core & recovery (Linux)",
@@ -54,10 +52,20 @@ PR_FULL_COMMON_JOBS = (
     "build-and-test-macos",
     "fsopen Linux tests",
 )
+# Legacy 4-Mac-job / 3-Mac-job layouts (in-flight PRs before #1427 single-Mac consolidation).
+PR_FULL_COMMON_JOBS = PR_FULL_SHARED_JOBS + (
+    "macOS CPU tests & macOS Quickpack",
+    "Package graph E1-E4 (macOS)",
+)
 PR_FULL_GPU_JOB_SETS = (
     ("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
     ("macOS library, GPU & parity",),
 )
+# Consolidated single-Mac-job (+ portable-Linux) layout (#1427).
+MACOS_CI_JOB_NAME = "macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)"
+PORTABLE_LINUX_JOB_NAME = "Portable Zig & package tests (Linux)"
+MACOS_PKG_GRAPH_STEP_PREFIX = "Run package-graph E1-E4 checks"
+PORTABLE_PKG_GRAPH_STEP_PREFIX = "Run portable package-graph E1/E2 checks"
 CI_PLAN_JOB_NAME = "Plan CI parts from changed paths"
 MACOS_CPU_JOB_NAME = "macOS CPU tests & macOS Quickpack"
 MACOS_HEAVY_DYLIB_STEP_PREFIX = "Heavy macOS `.dylib` Quickpack suites"
@@ -393,7 +401,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/attn/kernels/shared/attn_score_hooks.h": ("sdpa",),
     "packages/groups/attn/kernels/shared/attn_tiles.h": ("sdpa",),
     "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp": ("sdpa",),
-    "packages/groups/elem/kernels/qs_elem_nn_sdpa.qk.hpp": ("sdpa", "norm", "llm_conv"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/sdpa_vector.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/nax.h": ("sdpa",),
@@ -435,7 +442,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.h": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.metal": ("norm",),
     # Reduce / ArgReduce
-    "packages/groups/elem/kernels/qs_elem_reduce_tile.qk.hpp": ("reduce", "norm"),
     "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp": ("reduce", "llm_conv"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/arg_reduce.metal": ("reduce",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/atomic.h": ("reduce",),
@@ -450,7 +456,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/common/include/qs_rope_math.h": ("rope",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rope.metal": ("rope",),
     # Unary / Binary
-    "packages/groups/elem/kernels/qs_elem_unary_binary.qk.hpp": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/binary.h": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/binary_ops.h": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/erf.h": ("elem_unary_binary",),
@@ -458,7 +463,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/unary.h": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/unary_ops.h": ("elem_unary_binary",),
     # Movement / Layout
-    "packages/groups/elem/kernels/qs_elem_movement.qk.hpp": ("movement",),
     "packages/groups/ops/kernels/qs_ops_copy.qk.hpp": ("movement",),
     "packages/groups/ops/kernels/qs_ops_layout.qk.hpp": ("movement",),
     # Index / Sort / Scan / Random / Quant
@@ -609,7 +613,6 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "src/abi_facts_tests.zig",
     "src/ext_cabi_tests.zig",
     "src/env_load_order_test.zig",
-    "src/eager_v2_toggle_test.zig",
     "src/memory_budget_owner_tests.zig",
     "src/pagesize_slice_b_tests.zig",
     "src/registry_lifecycle_tests.zig",
@@ -1710,18 +1713,47 @@ def match_verified_full_pr_run(
             continue
         jobs = [j for j in jobs_payload["jobs"] if isinstance(j, dict)]
         conclusions = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs}
-        if not all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS):
+        if not all(conclusions.get(req) == "success" for req in PR_FULL_SHARED_JOBS):
             continue
-        if not any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS):
-            continue
-        cpu_job = next((j for j in jobs if j.get("name") == MACOS_CPU_JOB_NAME), None)
-        cpu_steps = cpu_job.get("steps") if isinstance(cpu_job, dict) else None
-        if not isinstance(cpu_steps, list) or not any(
-            isinstance(st, dict)
-            and str(st.get("name") or "").startswith(MACOS_HEAVY_DYLIB_STEP_PREFIX)
-            and st.get("conclusion") == "success"
-            for st in cpu_steps
-        ):
+
+        def has_green_step(job_name: str, prefix: str) -> bool:
+            job = next((j for j in jobs if j.get("name") == job_name), None)
+            steps = job.get("steps") if isinstance(job, dict) else None
+            return isinstance(steps, list) and any(
+                isinstance(st, dict)
+                and str(st.get("name") or "").startswith(prefix)
+                and st.get("conclusion") == "success"
+                for st in steps
+            )
+
+        # Accept:
+        # 1. Consolidated single-Mac + portable-Linux layout (#1427 Commit 2):
+        #    macos-ci + portable-tests-linux green, including Heavy dylib, Mac E1-E4, and portable E1/E2 steps.
+        # 2. Consolidated single-Mac-only layout (#1427 Commit 1, in-flight PRs without portable-tests-linux job):
+        #    macos-ci green with Heavy dylib + full `--e-only` package-graph step.
+        # 3. Legacy split Mac job layouts (in-flight PRs before merge).
+        has_portable_job = PORTABLE_LINUX_JOB_NAME in conclusions
+        consolidated_with_portable_ok = (
+            has_portable_job
+            and conclusions.get(MACOS_CI_JOB_NAME) == "success"
+            and conclusions.get(PORTABLE_LINUX_JOB_NAME) == "success"
+            and has_green_step(MACOS_CI_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
+            and has_green_step(MACOS_CI_JOB_NAME, MACOS_PKG_GRAPH_STEP_PREFIX)
+            and has_green_step(PORTABLE_LINUX_JOB_NAME, PORTABLE_PKG_GRAPH_STEP_PREFIX)
+        )
+        consolidated_mac_only_ok = (
+            (not has_portable_job)
+            and conclusions.get(MACOS_CI_JOB_NAME) == "success"
+            and has_green_step(MACOS_CI_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
+            and has_green_step(MACOS_CI_JOB_NAME, f"{MACOS_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh --e-only`)")
+        )
+        consolidated_ok = consolidated_with_portable_ok or consolidated_mac_only_ok
+        legacy_ok = (
+            all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS)
+            and any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS)
+            and has_green_step(MACOS_CPU_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
+        )
+        if not (consolidated_ok or legacy_ok):
             continue
         plan_job_id = next((j.get("id") for j in jobs if j.get("name") == CI_PLAN_JOB_NAME and isinstance(j.get("id"), int)), None)
         if plan_job_id is None:

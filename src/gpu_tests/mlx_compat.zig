@@ -530,7 +530,17 @@ test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vector
         var full_upd = m.mlx_array_new();
         defer _ = m.mlx_array_free(full_upd);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&full_upd, a_raw, b_raw, &st2, 2, &sp2, 2, &sr2, 2, s));
-        try std.testing.expectEqualSlices(u16, &h_b, m.mlx_array_data_bfloat16(full_upd).?[0 .. 4 * 8]);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(full_upd));
+        // Stock `ops.cpp:910-913`: whole-array slice_update returns `upd` itself (preserving its strides).
+        const fu_st = m.mlx_array_strides(full_upd);
+        const b_st = m.mlx_array_strides(b_raw);
+        try std.testing.expectEqualSlices(usize, b_st[0..2], fu_st[0..2]);
+        const fu_ptr = m.mlx_array_data_bfloat16(full_upd).?;
+        for (0..4) |r| {
+            for (0..8) |c| {
+                try std.testing.expectEqual(h_b[r * 8 + c], fu_ptr[r * fu_st[0] + c * fu_st[1]]);
+            }
+        }
         try case_c.finish();
     }
 
@@ -3613,6 +3623,41 @@ test "gpu: #1468 a new stream and each thread's default stream have their own id
     try std.testing.expect(m.mlx_stream_equal(m.mlx_default_gpu_stream_new(), main_default));
 }
 
+// Stock refuses this at the eval ("There is no Stream(gpu, N) in current thread."). Our streams accept every thread.
+test "gpu: #1484 two threads that work on one stream at once both get right values" {
+    const m = qs.mlx;
+    const Worker = struct {
+        fn run(s: m.mlx_stream, seed: f32, right: *usize) void {
+            for (0..200) |i| {
+                const v = seed + @as(f32, @floatFromInt(i));
+                const x = test_operands.mlxValues(&.{ v, 2 * v, 3 * v }, &.{3}, .float32);
+                defer _ = m.mlx_array_free(x);
+                var y = m.mlx_array_new();
+                defer _ = m.mlx_array_free(y);
+                var z = m.mlx_array_new();
+                defer _ = m.mlx_array_free(z);
+                if (m.mlx_add(&y, x, x, s) != 0 or m.mlx_multiply(&z, y, x, s) != 0 or m.mlx_array_eval(z) != 0) return;
+                const got = m.mlx_array_data_float32(z) orelse return;
+                for (0..3) |j| {
+                    const want = v * @as(f32, @floatFromInt(j + 1));
+                    if (got[j] != 2 * want * want) return;
+                }
+                right.* += 1;
+            }
+        }
+    };
+    const s = m.mlx_stream_new_device(m.mlx_device_new_type(.gpu, 0));
+    var right: [2]usize = @splat(0);
+    const a = try std.Thread.spawn(.{}, Worker.run, .{ s, 1, &right[0] });
+    const b = std.Thread.spawn(.{}, Worker.run, .{ s, 1000, &right[1] }) catch |e| {
+        a.join();
+        return e;
+    };
+    a.join();
+    b.join();
+    try std.testing.expectEqual([2]usize{ 200, 200 }, right);
+}
+
 test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, padding, overwrite, and empty/zero-byte refusal" {
     const m = qs.mlx;
     {
@@ -4268,8 +4313,6 @@ test "gpu: mlx_load_safetensors refusals and map set semantics" {
         .{ .name = "past_end", .json = "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}", .payload = 3 },
         .{ .name = "f8_e5m2", .json = "{\"a\":{\"dtype\":\"F8_E5M2\",\"shape\":[1],\"data_offsets\":[0,1]}}", .payload = 1 },
         .{ .name = "f64", .json = "{\"a\":{\"dtype\":\"F64\",\"shape\":[1],\"data_offsets\":[0,8]}}", .payload = 8 },
-        // Stock loads C64; Quicksilver has no complex64 (a stated gap).
-        .{ .name = "c64", .json = "{\"a\":{\"dtype\":\"C64\",\"shape\":[1],\"data_offsets\":[0,8]}}", .payload = 8 },
         .{ .name = "unknown_dtype", .json = "{\"a\":{\"dtype\":\"X9\",\"shape\":[1],\"data_offsets\":[0,1]}}", .payload = 1 },
         .{ .name = "missing_dtype", .json = "{\"a\":{\"shape\":[1],\"data_offsets\":[0,1]}}", .payload = 1 },
         .{ .name = "metadata_number", .json = "{\"__metadata__\":{\"k\":1}}" },
@@ -4341,9 +4384,8 @@ test "gpu: mlx_load npy refusals with byte swap and fortran order" {
     const bads = [_]Bad{
         .{ .name = "version3", .version = 3, .dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (2,), }" },
         .{ .name = "short_header", .dict = "{'descr': '<f4'}" },
-        // Stock loads float64 and complex64; Quicksilver cannot store them (a stated gap).
+        // Stock refuses float64 on GPU; complex64 loads on both GPU and CPU (#1484).
         .{ .name = "f8", .dict = "{'descr': '<f8', 'fortran_order': False, 'shape': (2,), }" },
-        .{ .name = "c8", .dict = "{'descr': '<c8', 'fortran_order': False, 'shape': (2,), }" },
         .{ .name = "unknown_kind", .dict = "{'descr': '<x4', 'fortran_order': False, 'shape': (2,), }" },
         .{ .name = "unknown_size", .dict = "{'descr': '<f3', 'fortran_order': False, 'shape': (2,), }" },
         .{ .name = "negative_dim", .dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (-1,), }" },
@@ -5609,14 +5651,17 @@ test "gpu: #1059 PR B lazy init ops allocate zero active memory until read and p
             }
         }
 
-        // Check sibling `v_trans` via GPU copy.
+        // Check sibling `v_trans` via GPU copy (preserves transposed strides [1, 8], #1441).
         var trans_copy = m.mlx_array_new();
         defer _ = m.mlx_array_free(trans_copy);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&trans_copy, v_trans, gs));
+        const ts = m.mlx_array_strides(trans_copy);
+        try std.testing.expectEqual(@as(usize, 1), ts[0]);
+        try std.testing.expectEqual(@as(usize, 8), ts[1]);
         const tp = m.mlx_array_data_float32(trans_copy).?;
         for (0..8) |r| {
             for (0..8) |c| {
-                try std.testing.expectEqual(@as(f32, @floatFromInt(c * 8 + r)), tp[r * 8 + c]);
+                try std.testing.expectEqual(@as(f32, @floatFromInt(c * 8 + r)), tp[r * ts[0] + c * ts[1]]);
             }
         }
     }
@@ -8311,8 +8356,12 @@ test "gpu: complex64 reversed slice, abs and norm, and no -0.0 in L" {
     var out = m.mlx_array_new();
     defer _ = m.mlx_array_free(out);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&out, c, &[_]c_int{3}, 1, &[_]c_int{-5}, 1, &[_]c_int{-1}, 1, cpu));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
-    const rev: [*]align(1) const f32 = @ptrCast(m.mlx_array_data_uint8(out).?);
+    try std.testing.expectEqual(@as(i64, -1), m.arrayTensorForTest(out).?.strides[0]);
+    var out_c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_c);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&out_c, out, false, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_c));
+    const rev: [*]align(1) const f32 = @ptrCast(m.mlx_array_data_uint8(out_c).?);
     try std.testing.expectEqualSlices(f32, &.{ -2, 0, 6, 8, 0, 1, 3, -4 }, @as([*]const f32, @alignCast(rev))[0..8]);
 
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_norm_l2(&out, c, null, 0, false, s));
@@ -9375,7 +9424,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
                     try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, oi));
                     var got_c = m.mlx_array_new();
                     defer _ = m.mlx_array_free(got_c);
-                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&got_c, got, stream));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&got_c, got, false, stream));
                     const got_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(got_c).?);
                     try std.testing.expectEqualSlices(u32, ref_bits, got_ptr[0..ref_bits.len]);
                 }
@@ -9404,7 +9453,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v, y, &[_]c_int{ 0, 0, 1, 0 }, 4, &[_]c_int{ 1, 20, 5, 32 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
         var ref_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(ref_c);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&ref_c, v, false, s));
         const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
         const ref_bits = ref_ptr[0 .. 1 * 20 * 4 * 32];
         for (all_ops) |op| try checkCompiled(s, op, v, ref_bits);
@@ -9415,7 +9464,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
         var esc_ref_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(esc_ref_c);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&esc_ref, ref_c, &[_]c_int{ 0, 0, 1, 0 }, 4, &[_]c_int{ 1, 20, 4, 32 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&esc_ref_c, esc_ref, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&esc_ref_c, esc_ref, false, s));
         const esc_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(esc_ref_c).?);
         try checkCompiled(s, .escaped_slice_after_astype, v, esc_ptr[0 .. 1 * 20 * 3 * 32]);
 
@@ -9440,7 +9489,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&v, y, 1, 2, s));
         var ref_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(ref_c);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&ref_c, v, false, s));
         const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
         for (all_ops) |op| try checkCompiled(s, op, v, ref_ptr[0..n_base]);
 
@@ -9465,7 +9514,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&v, y, &[_]c_int{ 2, 4, 5, 16 }, 4, s));
         var ref_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(ref_c);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&ref_c, v, false, s));
         const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
         for (all_ops) |op| try checkCompiled(s, op, v, ref_ptr[0..n_out]);
     }
@@ -9483,7 +9532,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v, y, &[_]c_int{ 0, 0, 0, 15 }, 4, &[_]c_int{ 2, 4, 5, -17 }, 4, &[_]c_int{ 1, 1, 1, -1 }, 4, s));
         var ref_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(ref_c);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&ref_c, v, false, s));
         const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
         for (all_ops) |op| try checkCompiled(s, op, v, ref_ptr[0..n_base]);
     }
@@ -9504,7 +9553,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
         var ref_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(ref_c);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_abs(&ref_abs, v, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, ref_abs, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&ref_c, ref_abs, false, s));
         const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
         try checkCompiled(s, .abs_on_col_contig, v, ref_ptr[0..n_base]);
     }
@@ -9616,7 +9665,7 @@ test "gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copie
         // Snapshot contiguous input bits before calling mlx_fast_rope so we prove input is never mutated.
         var x_before = m.mlx_array_new();
         defer _ = m.mlx_array_free(x_before);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x_before, x_in, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&x_before, x_in, false, s));
         const before_ptr: [*]const u16 = @ptrCast(m.mlx_array_data_float16(x_before).?);
         const before_bits = try std.testing.allocator.dupe(u16, before_ptr[0..total]);
         defer std.testing.allocator.free(before_bits);
@@ -9660,7 +9709,7 @@ test "gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copie
         // Verify input x_in was NOT mutated in place.
         var x_after = m.mlx_array_new();
         defer _ = m.mlx_array_free(x_after);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x_after, x_in, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&x_after, x_in, false, s));
         const after_ptr: [*]const u16 = @ptrCast(m.mlx_array_data_float16(x_after).?);
         const after_bits = after_ptr[0..total];
         try std.testing.expectEqualSlices(u16, before_bits, after_bits);
@@ -10251,8 +10300,8 @@ test "gpu: #1484 signed shiftBytes reversed views, lazy/loaded/f64 slices, and c
             defer _ = m.mlx_array_free(ac);
             var bc = m.mlx_array_new();
             defer _ = m.mlx_array_free(bc);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ac, a, st));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&bc, b, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&ac, a, false, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&bc, b, false, st));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ac));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bc));
             const nb = m.mlx_array_nbytes(ac);
@@ -10278,8 +10327,11 @@ test "gpu: #1484 signed shiftBytes reversed views, lazy/loaded/f64 slices, and c
         }
 
         fn makeContigCopy(a: m.mlx_array, st: m.mlx_stream) !m.mlx_array {
+            var tmp = m.mlx_array_new();
+            defer _ = m.mlx_array_free(tmp);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&tmp, a, false, st));
             var out = m.mlx_array_new();
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&out, a, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&out, tmp, st));
             return out;
         }
 
@@ -10302,549 +10354,614 @@ test "gpu: #1484 signed shiftBytes reversed views, lazy/loaded/f64 slices, and c
     const base_3d = test_operands.mlxValues(&vals32, &[_]c_int{ 2, 2, 8 }, .float32);
     defer _ = m.mlx_array_free(base_3d);
 
-    var rev_2d_ax0 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(rev_2d_ax0);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_2d_ax0, base_2d, &[_]c_int{ 4, 8 }, 2, &[_]i64{ -8, 1 }, 2, 24, s));
-    const ref_2d_ax0 = try H.makeContigCopy(rev_2d_ax0, s);
-    defer _ = m.mlx_array_free(ref_2d_ax0);
-
-    var rev_2d_ax1 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(rev_2d_ax1);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_2d_ax1, base_2d, &[_]c_int{ 4, 8 }, 2, &[_]i64{ 8, -1 }, 2, 7, s));
-    const ref_2d_ax1 = try H.makeContigCopy(rev_2d_ax1, s);
-    defer _ = m.mlx_array_free(ref_2d_ax1);
-
-    var rev_2d_both = m.mlx_array_new();
-    defer _ = m.mlx_array_free(rev_2d_both);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_2d_both, base_2d, &[_]c_int{ 4, 8 }, 2, &[_]i64{ -8, -1 }, 2, 31, s));
-    const ref_2d_both = try H.makeContigCopy(rev_2d_both, s);
-    defer _ = m.mlx_array_free(ref_2d_both);
-
-    var rev_1d = m.mlx_array_new();
-    defer _ = m.mlx_array_free(rev_1d);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_1d, base_1d, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
-    const ref_1d = try H.makeContigCopy(rev_1d, s);
-    defer _ = m.mlx_array_free(ref_1d);
-
-    var rev_3d_ax0 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(rev_3d_ax0);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_3d_ax0, base_3d, &[_]c_int{ 2, 2, 8 }, 3, &[_]i64{ -16, 8, 1 }, 3, 16, s));
-    const ref_3d_ax0 = try H.makeContigCopy(rev_3d_ax0, s);
-    defer _ = m.mlx_array_free(ref_3d_ax0);
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // 1. Reversed views into diff, fftshift/ifftshift, flip, roll, slice, split,
-    //    unstack, eager linalg_cross, slice_update_inplace, and chained slices
-    // ═══════════════════════════════════════════════════════════════════════
-    {
-        var r0 = m.mlx_array_new();
-        defer _ = m.mlx_array_free(r0);
-        var r1 = m.mlx_array_new();
-        defer _ = m.mlx_array_free(r1);
-
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r0, ref_1d, 1, 0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r1, rev_1d, 1, 0, s));
-        try H.expectBytesEqual(r0, r1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r0, ref_2d_ax0, 1, 0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r1, rev_2d_ax0, 1, 0, s));
-        try H.expectBytesEqual(r0, r1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r0, ref_2d_ax1, 1, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r1, rev_2d_ax1, 1, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-
-        const ax0 = [_]c_int{0};
-        const ax1 = [_]c_int{1};
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r0, ref_1d, &ax0, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r1, rev_1d, &ax0, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_ifftshift(&r0, ref_1d, &ax0, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_ifftshift(&r1, rev_1d, &ax0, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r0, ref_2d_ax1, &ax1, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r1, rev_2d_ax1, &ax1, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r0, ref_1d, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r1, rev_1d, s));
-        try H.expectBytesEqual(r0, r1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r0, ref_2d_ax0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r1, rev_2d_ax0, s));
-        try H.expectBytesEqual(r0, r1, s);
-
-        const sh2 = [_]c_int{2};
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll(&r0, ref_1d, &sh2, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll(&r1, rev_1d, &sh2, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll_axes(&r0, ref_2d_ax0, &sh2, 1, &ax0, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll_axes(&r1, rev_2d_ax0, &sh2, 1, &ax0, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r0, ref_1d, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r1, rev_1d, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-
-        // Chained slice + elementwise op on negative-stride slice view (verifies sliceViewLayout non-contiguous flag).
-        var c0 = m.mlx_array_new();
-        defer _ = m.mlx_array_free(c0);
-        var c1 = m.mlx_array_new();
-        defer _ = m.mlx_array_free(c1);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&c0, r0, &[_]c_int{1}, 1, &[_]c_int{4}, 1, &[_]c_int{1}, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&c1, r1, &[_]c_int{1}, 1, &[_]c_int{4}, 1, &[_]c_int{1}, 1, s));
-        try H.expectBytesEqual(c0, c1, s);
-        var add0 = m.mlx_array_new();
-        defer _ = m.mlx_array_free(add0);
-        var add1 = m.mlx_array_new();
-        defer _ = m.mlx_array_free(add1);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&add0, c0, c0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&add1, c1, c1, s));
-        try H.expectBytesEqual(add0, add1, s);
-
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r0, ref_1d, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r1, rev_1d, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, s));
-        try H.expectBytesEqual(r0, r1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r0, ref_2d_ax0, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 4, 7 }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r1, rev_2d_ax0, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 4, 7 }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        try H.expectBytesEqual(r0, r1, s);
-
-        var v0 = m.mlx_vector_array_new();
-        defer _ = m.mlx_vector_array_free(v0);
-        var v1 = m.mlx_vector_array_new();
-        defer _ = m.mlx_vector_array_free(v1);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&v0, ref_1d, 2, 0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&v1, rev_1d, 2, 0, s));
-        try H.expectVecEqual(v0, v1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_split_sections(&v0, ref_2d_ax0, &[_]c_int{ 1, 3 }, 2, 0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_split_sections(&v1, rev_2d_ax0, &[_]c_int{ 1, 3 }, 2, 0, s));
-        try H.expectVecEqual(v0, v1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack(&v0, ref_2d_ax0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack(&v1, rev_2d_ax0, s));
-        try H.expectVecEqual(v0, v1, s);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack_axis(&v0, ref_2d_ax1, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack_axis(&v1, rev_2d_ax1, 1, s));
-        try H.expectVecEqual(v0, v1, s);
-
-        // mlx_slice_update_inplace on a mutable reversed view (exercises negative out_byte_off -> ot.shiftBytes).
-        const mut_base = try H.makeContigCopy(base_1d, s);
-        defer _ = m.mlx_array_free(mut_base);
-        var mut_rev = m.mlx_array_new();
-        defer _ = m.mlx_array_free(mut_rev);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&mut_rev, mut_base, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
-        const upd4 = test_operands.mlxValues(&[_]f32{ 10.0, 20.0, 30.0, 40.0 }, &[_]c_int{4}, .float32);
-        defer _ = m.mlx_array_free(upd4);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&r0, ref_1d, upd4, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_rev, upd4, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
-        try H.expectBytesEqual(r0, mut_rev, s);
-        // Verify the underlying base buffer was updated at indices 5, 4, 3, 2.
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(mut_base));
-        const mb = m.mlx_array_data_float32(mut_base).?;
-        try std.testing.expectEqual(@as(f32, 40.0), mb[2]);
-        try std.testing.expectEqual(@as(f32, 30.0), mb[3]);
-        try std.testing.expectEqual(@as(f32, 20.0), mb[4]);
-        try std.testing.expectEqual(@as(f32, 10.0), mb[5]);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // 2. f64 reversed-view mlx_slice on CPU (.host negative shiftBytes)
-    // ═══════════════════════════════════════════════════════════════════════
-    {
-        var f64_base = m.mlx_array_new();
-        defer _ = m.mlx_array_free(f64_base);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&f64_base, base_1d, .float64, cpu_s));
-        var f64_rev = m.mlx_array_new();
-        defer _ = m.mlx_array_free(f64_rev);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&f64_rev, f64_base, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, cpu_s));
-        const f64_ref = try H.makeContigCopy(f64_rev, cpu_s);
-        defer _ = m.mlx_array_free(f64_ref);
-
-        var sl_ref = m.mlx_array_new();
-        defer _ = m.mlx_array_free(sl_ref);
-        var sl_got = m.mlx_array_new();
-        defer _ = m.mlx_array_free(sl_got);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_ref, f64_ref, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, cpu_s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_got, f64_rev, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, cpu_s));
-        try H.expectBytesEqual(sl_ref, sl_got, cpu_s);
-
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_ref, f64_ref, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, cpu_s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_got, f64_rev, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, cpu_s));
-        try H.expectBytesEqual(sl_ref, sl_got, cpu_s);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // 3. Lazy (.lazy_init) & loaded (.npy) reversed views into slice/flip/split
-    // ═══════════════════════════════════════════════════════════════════════
-    {
-        const exp_sl = test_operands.mlxValues(&[_]f32{ 5, 4, 3, 2 }, &[_]c_int{4}, .float32);
-        defer _ = m.mlx_array_free(exp_sl);
-        const exp_flip = test_operands.mlxValues(&[_]f32{ 0, 1, 2, 3, 4, 5, 6, 7 }, &[_]c_int{8}, .float32);
-        defer _ = m.mlx_array_free(exp_flip);
-        const exp_sp0 = test_operands.mlxValues(&[_]f32{ 7, 6, 5, 4 }, &[_]c_int{4}, .float32);
-        defer _ = m.mlx_array_free(exp_sp0);
-        const exp_sp1 = test_operands.mlxValues(&[_]f32{ 3, 2, 1, 0 }, &[_]c_int{4}, .float32);
-        defer _ = m.mlx_array_free(exp_sp1);
-
-        // 3a. Lazy arange root (NOT eval'd before view chain: signed total_rel_offset = +28 - 8 = +20).
-        var lazy_root = m.mlx_array_new();
-        defer _ = m.mlx_array_free(lazy_root);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&lazy_root, 0.0, 8.0, 1.0, .float32, s));
-        var lazy_rev = m.mlx_array_new();
-        defer _ = m.mlx_array_free(lazy_rev);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&lazy_rev, lazy_root, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
-
-        var lazy_sl = m.mlx_array_new();
-        defer _ = m.mlx_array_free(lazy_sl);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&lazy_sl, lazy_rev, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
-        var lazy_flip = m.mlx_array_new();
-        defer _ = m.mlx_array_free(lazy_flip);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&lazy_flip, lazy_rev, s));
-        var lazy_sp = m.mlx_vector_array_new();
-        defer _ = m.mlx_vector_array_free(lazy_sp);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&lazy_sp, lazy_rev, 2, 0, s));
-
-        try H.expectBytesEqual(exp_sl, lazy_sl, s);
-        try H.expectBytesEqual(exp_flip, lazy_flip, s);
-        const exp_sp_pair = [_]m.mlx_array{ exp_sp0, exp_sp1 };
-        const exp_sp_vec = m.mlx_vector_array_new_data(&exp_sp_pair, 2);
-        defer _ = m.mlx_vector_array_free(exp_sp_vec);
-        try H.expectVecEqual(exp_sp_vec, lazy_sp, s);
-
-        // 3b. Loaded .npy array (mlx_save + mlx_load) with reversed view into slice/flip/split.
-        var path_buf: [128]u8 = undefined;
-        const npy_slice = try std.fmt.bufPrint(&path_buf, "/tmp/qs_1484_rev_{d}.npy\x00", .{std.c.getpid()});
-        const npy_path: [*:0]const u8 = @ptrCast(npy_slice.ptr);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_save(npy_path, exp_flip));
-        defer _ = std.c.unlink(npy_path);
-        var loaded = m.mlx_array_new();
-        defer _ = m.mlx_array_free(loaded);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load(&loaded, npy_path, s));
-        var loaded_rev = m.mlx_array_new();
-        defer _ = m.mlx_array_free(loaded_rev);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&loaded_rev, loaded, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
-
-        var ld_sl = m.mlx_array_new();
-        defer _ = m.mlx_array_free(ld_sl);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&ld_sl, loaded_rev, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
-        var ld_flip = m.mlx_array_new();
-        defer _ = m.mlx_array_free(ld_flip);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&ld_flip, loaded_rev, s));
-        var ld_sp = m.mlx_vector_array_new();
-        defer _ = m.mlx_vector_array_free(ld_sp);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&ld_sp, loaded_rev, 2, 0, s));
-        try H.expectBytesEqual(exp_sl, ld_sl, s);
-        try H.expectBytesEqual(exp_flip, ld_flip, s);
-        try H.expectVecEqual(exp_sp_vec, ld_sp, s);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // 4. Reversed inputs in fast_rms_norm, fast_layer_norm, random_split(_num)
-    //    verified against contiguous-copy AND explicit CPU math
-    // ═══════════════════════════════════════════════════════════════════════
     const no_arr = m.mlx_array_new();
     defer _ = m.mlx_array_free(no_arr);
-    {
-        const NormCase = struct { x_rev: m.mlx_array, x_ref: m.mlx_array, w_rev: m.mlx_array, w_ref: m.mlx_array, b_rev: m.mlx_array, b_ref: m.mlx_array };
-        const norm_cases = [_]NormCase{
-            .{ .x_rev = rev_2d_ax0, .x_ref = ref_2d_ax0, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
-            .{ .x_rev = rev_2d_ax1, .x_ref = ref_2d_ax1, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
-            .{ .x_rev = rev_2d_both, .x_ref = ref_2d_both, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
-            .{ .x_rev = base_2d, .x_ref = base_2d, .w_rev = rev_1d, .w_ref = ref_1d, .b_rev = rev_1d, .b_ref = ref_1d },
-            .{ .x_rev = rev_2d_ax1, .x_ref = ref_2d_ax1, .w_rev = rev_1d, .w_ref = ref_1d, .b_rev = rev_1d, .b_ref = ref_1d },
-            .{ .x_rev = rev_3d_ax0, .x_ref = ref_3d_ax0, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
-        };
-        for (norm_cases) |nc| {
-            var r_ref = m.mlx_array_new();
-            defer _ = m.mlx_array_free(r_ref);
-            var r_got = m.mlx_array_new();
-            defer _ = m.mlx_array_free(r_got);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&r_ref, nc.x_ref, nc.w_ref, 1e-5, s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&r_got, nc.x_rev, nc.w_rev, 1e-5, s));
-            try H.expectBytesEqual(r_ref, r_got, s);
 
-            var l_ref = m.mlx_array_new();
-            defer _ = m.mlx_array_free(l_ref);
+    const RevKind = enum { as_strided, neg_step_slice };
+    for ([_]RevKind{ .as_strided, .neg_step_slice }) |rev_kind| {
+        var rev_2d_ax0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev_2d_ax0);
+        if (rev_kind == .as_strided) {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_2d_ax0, base_2d, &[_]c_int{ 4, 8 }, 2, &[_]i64{ -8, 1 }, 2, 24, s));
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev_2d_ax0, base_2d, &[_]c_int{ 3, 0 }, 2, &[_]c_int{ -5, 8 }, 2, &[_]c_int{ -1, 1 }, 2, s));
+            try std.testing.expectEqual(@as(i64, -8), m.arrayTensorForTest(rev_2d_ax0).?.strides[0]);
+        }
+        const ref_2d_ax0 = try H.makeContigCopy(rev_2d_ax0, s);
+        defer _ = m.mlx_array_free(ref_2d_ax0);
+
+        var rev_2d_ax1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev_2d_ax1);
+        if (rev_kind == .as_strided) {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_2d_ax1, base_2d, &[_]c_int{ 4, 8 }, 2, &[_]i64{ 8, -1 }, 2, 7, s));
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev_2d_ax1, base_2d, &[_]c_int{ 0, 7 }, 2, &[_]c_int{ 4, -9 }, 2, &[_]c_int{ 1, -1 }, 2, s));
+            try std.testing.expectEqual(@as(i64, -1), m.arrayTensorForTest(rev_2d_ax1).?.strides[1]);
+        }
+        const ref_2d_ax1 = try H.makeContigCopy(rev_2d_ax1, s);
+        defer _ = m.mlx_array_free(ref_2d_ax1);
+
+        var rev_2d_both = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev_2d_both);
+        if (rev_kind == .as_strided) {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_2d_both, base_2d, &[_]c_int{ 4, 8 }, 2, &[_]i64{ -8, -1 }, 2, 31, s));
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev_2d_both, base_2d, &[_]c_int{ 3, 7 }, 2, &[_]c_int{ -5, -9 }, 2, &[_]c_int{ -1, -1 }, 2, s));
+            try std.testing.expectEqual(@as(i64, -8), m.arrayTensorForTest(rev_2d_both).?.strides[0]);
+            try std.testing.expectEqual(@as(i64, -1), m.arrayTensorForTest(rev_2d_both).?.strides[1]);
+        }
+        const ref_2d_both = try H.makeContigCopy(rev_2d_both, s);
+        defer _ = m.mlx_array_free(ref_2d_both);
+
+        var rev_1d = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev_1d);
+        if (rev_kind == .as_strided) {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_1d, base_1d, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev_1d, base_1d, &[_]c_int{7}, 1, &[_]c_int{-9}, 1, &[_]c_int{-1}, 1, s));
+            try std.testing.expectEqual(@as(i64, -1), m.arrayTensorForTest(rev_1d).?.strides[0]);
+        }
+        const ref_1d = try H.makeContigCopy(rev_1d, s);
+        defer _ = m.mlx_array_free(ref_1d);
+
+        var rev_3d_ax0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev_3d_ax0);
+        if (rev_kind == .as_strided) {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&rev_3d_ax0, base_3d, &[_]c_int{ 2, 2, 8 }, 3, &[_]i64{ -16, 8, 1 }, 3, 16, s));
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev_3d_ax0, base_3d, &[_]c_int{ 1, 0, 0 }, 3, &[_]c_int{ -3, 2, 8 }, 3, &[_]c_int{ -1, 1, 1 }, 3, s));
+            try std.testing.expectEqual(@as(i64, -16), m.arrayTensorForTest(rev_3d_ax0).?.strides[0]);
+        }
+        const ref_3d_ax0 = try H.makeContigCopy(rev_3d_ax0, s);
+        defer _ = m.mlx_array_free(ref_3d_ax0);
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 1. Reversed views into diff, fftshift/ifftshift, flip, roll, slice, split,
+        //    unstack, eager linalg_cross, slice_update_inplace, and chained slices
+        // ═══════════════════════════════════════════════════════════════════════
+        {
+            var r0 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(r0);
+            var r1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(r1);
+
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r0, ref_1d, 1, 0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r1, rev_1d, 1, 0, s));
+            try H.expectBytesEqual(r0, r1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r0, ref_2d_ax0, 1, 0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r1, rev_2d_ax0, 1, 0, s));
+            try H.expectBytesEqual(r0, r1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r0, ref_2d_ax1, 1, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diff(&r1, rev_2d_ax1, 1, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+
+            const ax0 = [_]c_int{0};
+            const ax1 = [_]c_int{1};
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r0, ref_1d, &ax0, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r1, rev_1d, &ax0, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_ifftshift(&r0, ref_1d, &ax0, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_ifftshift(&r1, rev_1d, &ax0, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r0, ref_2d_ax1, &ax1, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_fftshift(&r1, rev_2d_ax1, &ax1, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r0, ref_1d, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r1, rev_1d, s));
+            try H.expectBytesEqual(r0, r1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r0, ref_2d_ax0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&r1, rev_2d_ax0, s));
+            try H.expectBytesEqual(r0, r1, s);
+
+            const sh2 = [_]c_int{2};
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll(&r0, ref_1d, &sh2, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll(&r1, rev_1d, &sh2, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll_axes(&r0, ref_2d_ax0, &sh2, 1, &ax0, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_roll_axes(&r1, rev_2d_ax0, &sh2, 1, &ax0, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r0, ref_1d, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r1, rev_1d, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+
+            // Chained slice + elementwise op on negative-stride slice view (verifies sliceViewLayout non-contiguous flag).
+            var c0 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(c0);
+            var c1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(c1);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&c0, r0, &[_]c_int{1}, 1, &[_]c_int{4}, 1, &[_]c_int{1}, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&c1, r1, &[_]c_int{1}, 1, &[_]c_int{4}, 1, &[_]c_int{1}, 1, s));
+            try H.expectBytesEqual(c0, c1, s);
+            var add0 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(add0);
+            var add1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(add1);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&add0, c0, c0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&add1, c1, c1, s));
+            try H.expectBytesEqual(add0, add1, s);
+
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r0, ref_1d, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r1, rev_1d, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, s));
+            try H.expectBytesEqual(r0, r1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r0, ref_2d_ax0, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 4, 7 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&r1, rev_2d_ax0, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 4, 7 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            try H.expectBytesEqual(r0, r1, s);
+
+            var v0 = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(v0);
+            var v1 = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(v1);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&v0, ref_1d, 2, 0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&v1, rev_1d, 2, 0, s));
+            try H.expectVecEqual(v0, v1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_split_sections(&v0, ref_2d_ax0, &[_]c_int{ 1, 3 }, 2, 0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_split_sections(&v1, rev_2d_ax0, &[_]c_int{ 1, 3 }, 2, 0, s));
+            try H.expectVecEqual(v0, v1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack(&v0, ref_2d_ax0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack(&v1, rev_2d_ax0, s));
+            try H.expectVecEqual(v0, v1, s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack_axis(&v0, ref_2d_ax1, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_unstack_axis(&v1, rev_2d_ax1, 1, s));
+            try H.expectVecEqual(v0, v1, s);
+
+            // mlx_slice_update_inplace on a mutable reversed view (exercises negative out_byte_off -> ot.shiftBytes).
+            const mut_base = try H.makeContigCopy(base_1d, s);
+            defer _ = m.mlx_array_free(mut_base);
+            var mut_rev = m.mlx_array_new();
+            defer _ = m.mlx_array_free(mut_rev);
+            if (rev_kind == .as_strided) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&mut_rev, mut_base, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&mut_rev, mut_base, &[_]c_int{7}, 1, &[_]c_int{-9}, 1, &[_]c_int{-1}, 1, s));
+                try std.testing.expectEqual(@as(i64, -1), m.arrayTensorForTest(mut_rev).?.strides[0]);
+            }
+            const upd4 = test_operands.mlxValues(&[_]f32{ 10.0, 20.0, 30.0, 40.0 }, &[_]c_int{4}, .float32);
+            defer _ = m.mlx_array_free(upd4);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&r0, ref_1d, upd4, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_rev, upd4, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
+            try H.expectBytesEqual(r0, mut_rev, s);
+            // Verify the underlying base buffer was updated at indices 5, 4, 3, 2.
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(mut_base));
+            const mb = m.mlx_array_data_float32(mut_base).?;
+            try std.testing.expectEqual(@as(f32, 40.0), mb[2]);
+            try std.testing.expectEqual(@as(f32, 30.0), mb[3]);
+            try std.testing.expectEqual(@as(f32, 20.0), mb[4]);
+            try std.testing.expectEqual(@as(f32, 10.0), mb[5]);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 2. f64 reversed-view mlx_slice on CPU (.host negative shiftBytes)
+        // ═══════════════════════════════════════════════════════════════════════
+        {
+            var f64_base = m.mlx_array_new();
+            defer _ = m.mlx_array_free(f64_base);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&f64_base, base_1d, .float64, cpu_s));
+            var f64_rev = m.mlx_array_new();
+            defer _ = m.mlx_array_free(f64_rev);
+            if (rev_kind == .as_strided) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&f64_rev, f64_base, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, cpu_s));
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&f64_rev, f64_base, &[_]c_int{7}, 1, &[_]c_int{-9}, 1, &[_]c_int{-1}, 1, cpu_s));
+                try std.testing.expectEqual(@as(i64, -1), m.arrayTensorForTest(f64_rev).?.strides[0]);
+            }
+            const f64_ref = try H.makeContigCopy(f64_rev, cpu_s);
+            defer _ = m.mlx_array_free(f64_ref);
+
+            var sl_ref = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sl_ref);
+            var sl_got = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sl_got);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_ref, f64_ref, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, cpu_s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_got, f64_rev, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, cpu_s));
+            try H.expectBytesEqual(sl_ref, sl_got, cpu_s);
+
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_ref, f64_ref, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, cpu_s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl_got, f64_rev, &[_]c_int{6}, 1, &[_]c_int{1}, 1, &[_]c_int{-1}, 1, cpu_s));
+            try H.expectBytesEqual(sl_ref, sl_got, cpu_s);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 3. Lazy (.lazy_init) & loaded (.npy) reversed views into slice/flip/split
+        // ═══════════════════════════════════════════════════════════════════════
+        {
+            const exp_sl = test_operands.mlxValues(&[_]f32{ 5, 4, 3, 2 }, &[_]c_int{4}, .float32);
+            defer _ = m.mlx_array_free(exp_sl);
+            const exp_flip = test_operands.mlxValues(&[_]f32{ 0, 1, 2, 3, 4, 5, 6, 7 }, &[_]c_int{8}, .float32);
+            defer _ = m.mlx_array_free(exp_flip);
+            const exp_sp0 = test_operands.mlxValues(&[_]f32{ 7, 6, 5, 4 }, &[_]c_int{4}, .float32);
+            defer _ = m.mlx_array_free(exp_sp0);
+            const exp_sp1 = test_operands.mlxValues(&[_]f32{ 3, 2, 1, 0 }, &[_]c_int{4}, .float32);
+            defer _ = m.mlx_array_free(exp_sp1);
+
+            // 3a. Lazy arange root (NOT eval'd before view chain: signed total_rel_offset = +28 - 8 = +20).
+            var lazy_root = m.mlx_array_new();
+            defer _ = m.mlx_array_free(lazy_root);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&lazy_root, 0.0, 8.0, 1.0, .float32, s));
+            var lazy_rev = m.mlx_array_new();
+            defer _ = m.mlx_array_free(lazy_rev);
+            if (rev_kind == .as_strided) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&lazy_rev, lazy_root, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&lazy_rev, lazy_root, &[_]c_int{7}, 1, &[_]c_int{-9}, 1, &[_]c_int{-1}, 1, s));
+            }
+
+            var lazy_sl = m.mlx_array_new();
+            defer _ = m.mlx_array_free(lazy_sl);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&lazy_sl, lazy_rev, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
+            var lazy_flip = m.mlx_array_new();
+            defer _ = m.mlx_array_free(lazy_flip);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&lazy_flip, lazy_rev, s));
+            var lazy_sp = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(lazy_sp);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&lazy_sp, lazy_rev, 2, 0, s));
+
+            try H.expectBytesEqual(exp_sl, lazy_sl, s);
+            try H.expectBytesEqual(exp_flip, lazy_flip, s);
+            const exp_sp_pair = [_]m.mlx_array{ exp_sp0, exp_sp1 };
+            const exp_sp_vec = m.mlx_vector_array_new_data(&exp_sp_pair, 2);
+            defer _ = m.mlx_vector_array_free(exp_sp_vec);
+            try H.expectVecEqual(exp_sp_vec, lazy_sp, s);
+
+            // 3b. Loaded .npy array (mlx_save + mlx_load) with reversed view into slice/flip/split.
+            var path_buf: [128]u8 = undefined;
+            const npy_slice = try std.fmt.bufPrint(&path_buf, "/tmp/qs_1484_rev_{d}.npy\x00", .{std.c.getpid()});
+            const npy_path: [*:0]const u8 = @ptrCast(npy_slice.ptr);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save(npy_path, exp_flip));
+            defer _ = std.c.unlink(npy_path);
+            var loaded = m.mlx_array_new();
+            defer _ = m.mlx_array_free(loaded);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_load(&loaded, npy_path, s));
+            var loaded_rev = m.mlx_array_new();
+            defer _ = m.mlx_array_free(loaded_rev);
+            if (rev_kind == .as_strided) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&loaded_rev, loaded, &[_]c_int{8}, 1, &[_]i64{-1}, 1, 7, s));
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&loaded_rev, loaded, &[_]c_int{7}, 1, &[_]c_int{-9}, 1, &[_]c_int{-1}, 1, s));
+            }
+
+            var ld_sl = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ld_sl);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&ld_sl, loaded_rev, &[_]c_int{2}, 1, &[_]c_int{6}, 1, &[_]c_int{1}, 1, s));
+            var ld_flip = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ld_flip);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_flip(&ld_flip, loaded_rev, s));
+            var ld_sp = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(ld_sp);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&ld_sp, loaded_rev, 2, 0, s));
+            try H.expectBytesEqual(exp_sl, ld_sl, s);
+            try H.expectBytesEqual(exp_flip, ld_flip, s);
+            try H.expectVecEqual(exp_sp_vec, ld_sp, s);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 4. Reversed inputs in fast_rms_norm, fast_layer_norm, random_split(_num)
+        //    verified against contiguous-copy AND explicit CPU math
+        // ═══════════════════════════════════════════════════════════════════════
+        {
+            const NormCase = struct { x_rev: m.mlx_array, x_ref: m.mlx_array, w_rev: m.mlx_array, w_ref: m.mlx_array, b_rev: m.mlx_array, b_ref: m.mlx_array };
+            const norm_cases = [_]NormCase{
+                .{ .x_rev = rev_2d_ax0, .x_ref = ref_2d_ax0, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
+                .{ .x_rev = rev_2d_ax1, .x_ref = ref_2d_ax1, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
+                .{ .x_rev = rev_2d_both, .x_ref = ref_2d_both, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
+                .{ .x_rev = base_2d, .x_ref = base_2d, .w_rev = rev_1d, .w_ref = ref_1d, .b_rev = rev_1d, .b_ref = ref_1d },
+                .{ .x_rev = rev_2d_ax1, .x_ref = ref_2d_ax1, .w_rev = rev_1d, .w_ref = ref_1d, .b_rev = rev_1d, .b_ref = ref_1d },
+                .{ .x_rev = rev_3d_ax0, .x_ref = ref_3d_ax0, .w_rev = base_1d, .w_ref = base_1d, .b_rev = base_1d, .b_ref = base_1d },
+            };
+            for (norm_cases) |nc| {
+                var r_ref = m.mlx_array_new();
+                defer _ = m.mlx_array_free(r_ref);
+                var r_got = m.mlx_array_new();
+                defer _ = m.mlx_array_free(r_got);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&r_ref, nc.x_ref, nc.w_ref, 1e-5, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&r_got, nc.x_rev, nc.w_rev, 1e-5, s));
+                try H.expectBytesEqual(r_ref, r_got, s);
+
+                var l_ref = m.mlx_array_new();
+                defer _ = m.mlx_array_free(l_ref);
+                var l_got = m.mlx_array_new();
+                defer _ = m.mlx_array_free(l_got);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&l_ref, nc.x_ref, nc.w_ref, nc.b_ref, 1e-5, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&l_got, nc.x_rev, nc.w_rev, nc.b_rev, 1e-5, s));
+                try H.expectBytesEqual(l_ref, l_got, s);
+            }
+
+            // Verify fast_layer_norm with reversed x, w, and b against explicit CPU f32 math.
             var l_got = m.mlx_array_new();
             defer _ = m.mlx_array_free(l_got);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&l_ref, nc.x_ref, nc.w_ref, nc.b_ref, 1e-5, s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&l_got, nc.x_rev, nc.w_rev, nc.b_rev, 1e-5, s));
-            try H.expectBytesEqual(l_ref, l_got, s);
-        }
-
-        // Verify fast_layer_norm with reversed x, w, and b against explicit CPU f32 math.
-        var l_got = m.mlx_array_new();
-        defer _ = m.mlx_array_free(l_got);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&l_got, rev_2d_ax1, rev_1d, rev_1d, 1e-5, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(l_got));
-        const lg = m.mlx_array_data_float32(l_got).?;
-        var sum: f64 = 0;
-        for (0..8) |c| sum += @as(f64, vals32[7 - c]);
-        const mean = sum / 8.0;
-        var vsum: f64 = 0;
-        for (0..8) |c| {
-            const d = @as(f64, vals32[7 - c]) - mean;
-            vsum += d * d;
-        }
-        const inv = 1.0 / @sqrt(vsum / 8.0 + 1e-5);
-        for (0..8) |c| {
-            const x_c = @as(f64, vals32[7 - c]);
-            const exp_val: f32 = @floatCast(((x_c - mean) * inv) * x_c + x_c);
-            try std.testing.expectApproxEqAbs(exp_val, lg[c], 1e-4);
-        }
-
-        // Reversed random key into random_split & random_split_num vs explicitly swapped key.
-        const key_f32 = test_operands.mlxValues(&[_]f32{ @bitCast(@as(u32, 0x1234_5678)), @bitCast(@as(u32, 0x9abc_def0)) }, &[_]c_int{2}, .float32);
-        defer _ = m.mlx_array_free(key_f32);
-        const swap_f32 = test_operands.mlxValues(&[_]f32{ @bitCast(@as(u32, 0x9abc_def0)), @bitCast(@as(u32, 0x1234_5678)) }, &[_]c_int{2}, .float32);
-        defer _ = m.mlx_array_free(swap_f32);
-        var k_base = m.mlx_array_new();
-        defer _ = m.mlx_array_free(k_base);
-        var k_swapped = m.mlx_array_new();
-        defer _ = m.mlx_array_free(k_swapped);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&k_base, key_f32, .uint32, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&k_swapped, swap_f32, .uint32, s));
-        var k_rev = m.mlx_array_new();
-        defer _ = m.mlx_array_free(k_rev);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&k_rev, k_base, &[_]c_int{2}, 1, &[_]i64{-1}, 1, 1, s));
-
-        var sn_ref = m.mlx_array_new();
-        defer _ = m.mlx_array_free(sn_ref);
-        var sn_got = m.mlx_array_new();
-        defer _ = m.mlx_array_free(sn_got);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split_num(&sn_ref, k_swapped, 3, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split_num(&sn_got, k_rev, 3, s));
-        try H.expectBytesEqual(sn_ref, sn_got, s);
-
-        var s0_ref = m.mlx_array_new();
-        defer _ = m.mlx_array_free(s0_ref);
-        var s1_ref = m.mlx_array_new();
-        defer _ = m.mlx_array_free(s1_ref);
-        var s0_got = m.mlx_array_new();
-        defer _ = m.mlx_array_free(s0_got);
-        var s1_got = m.mlx_array_new();
-        defer _ = m.mlx_array_free(s1_got);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split(&s0_ref, &s1_ref, k_swapped, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split(&s0_got, &s1_got, k_rev, s));
-        try H.expectBytesEqual(s0_ref, s0_got, s);
-        try H.expectBytesEqual(s1_ref, s1_got, s);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // 5. Compiled non-contiguous views (det, slogdet, median, cross,
-    //    multivariate_normal, randint, truncated_normal) Call 1 & Call 2
-    // ═══════════════════════════════════════════════════════════════════════
-    const B2Op = enum {
-        det_f32,
-        det_bf16,
-        slogdet_f32,
-        slogdet_bf16,
-        median,
-        cross,
-        multivariate_normal,
-        randint,
-        truncated_normal,
-    };
-    const B2Payload = struct {
-        op: B2Op,
-        st: m.mlx_stream,
-        key: m.mlx_array,
-        extra: m.mlx_array,
-    };
-    const b2_fn = struct {
-        fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, raw_p: ?*anyopaque) callconv(.c) c_int {
-            const p: *const B2Payload = @ptrCast(@alignCast(raw_p.?));
-            var a = m.mlx_array_new();
-            defer _ = m.mlx_array_free(a);
-            if (m.mlx_vector_array_get(&a, inp, 0) != 0) return -1;
-            var o0 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(o0);
-            var o1 = m.mlx_array_new();
-            defer _ = m.mlx_array_free(o1);
-            switch (p.op) {
-                .det_f32, .det_bf16 => {
-                    if (m.mlx_linalg_det(&o0, a, p.st) != 0) return -1;
-                },
-                .slogdet_f32, .slogdet_bf16 => {
-                    if (m.mlx_linalg_slogdet(&o0, &o1, a, p.st) != 0) return -1;
-                    const pair = [_]m.mlx_array{ o0, o1 };
-                    if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
-                    res.* = m.mlx_vector_array_new_data(&pair, 2);
-                    return 0;
-                },
-                .median => {
-                    if (m.mlx_median_axis(&o0, a, -1, false, p.st) != 0) return -1;
-                },
-                .cross => {
-                    if (m.mlx_linalg_cross(&o0, a, p.extra, -1, p.st) != 0) return -1;
-                },
-                .multivariate_normal => {
-                    if (m.mlx_random_multivariate_normal(&o0, p.extra, a, &[_]c_int{2}, 1, .float32, p.key, p.st) != 0) return -1;
-                },
-                .randint => {
-                    if (m.mlx_random_randint(&o0, a, p.extra, &[_]c_int{ 2, 4 }, 2, .int32, p.key, p.st) != 0) return -1;
-                },
-                .truncated_normal => {
-                    if (m.mlx_random_truncated_normal(&o0, a, p.extra, &[_]c_int{ 2, 4 }, 2, .float32, p.key, p.st) != 0) return -1;
-                },
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&l_got, rev_2d_ax1, rev_1d, rev_1d, 1e-5, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(l_got));
+            const lg = m.mlx_array_data_float32(l_got).?;
+            var sum: f64 = 0;
+            for (0..8) |c| sum += @as(f64, vals32[7 - c]);
+            const mean = sum / 8.0;
+            var vsum: f64 = 0;
+            for (0..8) |c| {
+                const d = @as(f64, vals32[7 - c]) - mean;
+                vsum += d * d;
             }
-            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
-            res.* = m.mlx_vector_array_new_value(o0);
-            return 0;
+            const inv = 1.0 / @sqrt(vsum / 8.0 + 1e-5);
+            for (0..8) |c| {
+                const x_c = @as(f64, vals32[7 - c]);
+                const exp_val: f32 = @floatCast(((x_c - mean) * inv) * x_c + x_c);
+                try std.testing.expectApproxEqAbs(exp_val, lg[c], 1e-4);
+            }
+
+            // Reversed random key into random_split & random_split_num vs explicitly swapped key.
+            const key_f32 = test_operands.mlxValues(&[_]f32{ @bitCast(@as(u32, 0x1234_5678)), @bitCast(@as(u32, 0x9abc_def0)) }, &[_]c_int{2}, .float32);
+            defer _ = m.mlx_array_free(key_f32);
+            const swap_f32 = test_operands.mlxValues(&[_]f32{ @bitCast(@as(u32, 0x9abc_def0)), @bitCast(@as(u32, 0x1234_5678)) }, &[_]c_int{2}, .float32);
+            defer _ = m.mlx_array_free(swap_f32);
+            var k_base = m.mlx_array_new();
+            defer _ = m.mlx_array_free(k_base);
+            var k_swapped = m.mlx_array_new();
+            defer _ = m.mlx_array_free(k_swapped);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&k_base, key_f32, .uint32, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&k_swapped, swap_f32, .uint32, s));
+            var k_rev = m.mlx_array_new();
+            defer _ = m.mlx_array_free(k_rev);
+            if (rev_kind == .as_strided) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&k_rev, k_base, &[_]c_int{2}, 1, &[_]i64{-1}, 1, 1, s));
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&k_rev, k_base, &[_]c_int{1}, 1, &[_]c_int{-3}, 1, &[_]c_int{-1}, 1, s));
+                try std.testing.expectEqual(@as(i64, -1), m.arrayTensorForTest(k_rev).?.strides[0]);
+            }
+
+            var sn_ref = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sn_ref);
+            var sn_got = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sn_got);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split_num(&sn_ref, k_swapped, 3, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split_num(&sn_got, k_rev, 3, s));
+            try H.expectBytesEqual(sn_ref, sn_got, s);
+
+            var s0_ref = m.mlx_array_new();
+            defer _ = m.mlx_array_free(s0_ref);
+            var s1_ref = m.mlx_array_new();
+            defer _ = m.mlx_array_free(s1_ref);
+            var s0_got = m.mlx_array_new();
+            defer _ = m.mlx_array_free(s0_got);
+            var s1_got = m.mlx_array_new();
+            defer _ = m.mlx_array_free(s1_got);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split(&s0_ref, &s1_ref, k_swapped, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_split(&s0_got, &s1_got, k_rev, s));
+            try H.expectBytesEqual(s0_ref, s0_got, s);
+            try H.expectBytesEqual(s1_ref, s1_got, s);
         }
-    }.call;
 
-    const runB2 = struct {
-        fn check(op: B2Op, inp_arr: m.mlx_array, extra_arr: m.mlx_array, key_arr: m.mlx_array, st: m.mlx_stream) !void {
-            var payload = B2Payload{ .op = op, .st = st, .key = key_arr, .extra = extra_arr };
-            const eager = m.mlx_closure_new_func_payload(b2_fn, &payload, null);
-            defer _ = m.mlx_closure_free(eager);
-            var compiled = m.mlx_closure{ .ctx = null };
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&compiled, eager, false));
-            defer _ = m.mlx_closure_free(compiled);
-            const ins = m.mlx_vector_array_new_value(inp_arr);
-            defer _ = m.mlx_vector_array_free(ins);
+        // ═══════════════════════════════════════════════════════════════════════
+        // 5. Compiled non-contiguous views (det, slogdet, median, cross,
+        //    multivariate_normal, randint, truncated_normal) Call 1 & Call 2
+        // ═══════════════════════════════════════════════════════════════════════
+        const B2Op = enum {
+            det_f32,
+            det_bf16,
+            slogdet_f32,
+            slogdet_bf16,
+            median,
+            cross,
+            multivariate_normal,
+            randint,
+            truncated_normal,
+        };
+        const B2Payload = struct {
+            op: B2Op,
+            st: m.mlx_stream,
+            key: m.mlx_array,
+            extra: m.mlx_array,
+        };
+        const b2_fn = struct {
+            fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, raw_p: ?*anyopaque) callconv(.c) c_int {
+                const p: *const B2Payload = @ptrCast(@alignCast(raw_p.?));
+                var a = m.mlx_array_new();
+                defer _ = m.mlx_array_free(a);
+                if (m.mlx_vector_array_get(&a, inp, 0) != 0) return -1;
+                var o0 = m.mlx_array_new();
+                defer _ = m.mlx_array_free(o0);
+                var o1 = m.mlx_array_new();
+                defer _ = m.mlx_array_free(o1);
+                switch (p.op) {
+                    .det_f32, .det_bf16 => {
+                        if (m.mlx_linalg_det(&o0, a, p.st) != 0) return -1;
+                    },
+                    .slogdet_f32, .slogdet_bf16 => {
+                        if (m.mlx_linalg_slogdet(&o0, &o1, a, p.st) != 0) return -1;
+                        const pair = [_]m.mlx_array{ o0, o1 };
+                        if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+                        res.* = m.mlx_vector_array_new_data(&pair, 2);
+                        return 0;
+                    },
+                    .median => {
+                        if (m.mlx_median_axis(&o0, a, -1, false, p.st) != 0) return -1;
+                    },
+                    .cross => {
+                        if (m.mlx_linalg_cross(&o0, a, p.extra, -1, p.st) != 0) return -1;
+                    },
+                    .multivariate_normal => {
+                        if (m.mlx_random_multivariate_normal(&o0, p.extra, a, &[_]c_int{2}, 1, .float32, p.key, p.st) != 0) return -1;
+                    },
+                    .randint => {
+                        if (m.mlx_random_randint(&o0, a, p.extra, &[_]c_int{ 2, 4 }, 2, .int32, p.key, p.st) != 0) return -1;
+                    },
+                    .truncated_normal => {
+                        if (m.mlx_random_truncated_normal(&o0, a, p.extra, &[_]c_int{ 2, 4 }, 2, .float32, p.key, p.st) != 0) return -1;
+                    },
+                }
+                if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+                res.* = m.mlx_vector_array_new_value(o0);
+                return 0;
+            }
+        }.call;
 
-            var ref_v = m.mlx_vector_array_new();
-            defer _ = m.mlx_vector_array_free(ref_v);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&ref_v, eager, ins));
+        const runB2 = struct {
+            fn check(op: B2Op, inp_arr: m.mlx_array, extra_arr: m.mlx_array, key_arr: m.mlx_array, st: m.mlx_stream) !void {
+                var payload = B2Payload{ .op = op, .st = st, .key = key_arr, .extra = extra_arr };
+                const eager = m.mlx_closure_new_func_payload(b2_fn, &payload, null);
+                defer _ = m.mlx_closure_free(eager);
+                var compiled = m.mlx_closure{ .ctx = null };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&compiled, eager, false));
+                defer _ = m.mlx_closure_free(compiled);
+                const ins = m.mlx_vector_array_new_value(inp_arr);
+                defer _ = m.mlx_vector_array_free(ins);
 
-            var c1_v = m.mlx_vector_array_new();
-            defer _ = m.mlx_vector_array_free(c1_v);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&c1_v, compiled, ins));
-            try H.expectVecEqual(ref_v, c1_v, st);
+                var ref_v = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(ref_v);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&ref_v, eager, ins));
 
-            var c2_v = m.mlx_vector_array_new();
-            defer _ = m.mlx_vector_array_free(c2_v);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&c2_v, compiled, ins));
-            try H.expectVecEqual(ref_v, c2_v, st);
+                var c1_v = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(c1_v);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&c1_v, compiled, ins));
+                try H.expectVecEqual(ref_v, c1_v, st);
+
+                var c2_v = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(c2_v);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&c2_v, compiled, ins));
+                try H.expectVecEqual(ref_v, c2_v, st);
+            }
+        }.check;
+
+        var rand_key = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rand_key);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_key(&rand_key, 42));
+
+        const spd_vals = [_]f32{
+            4, 1,   0.5, 1,   5, 0.2, 0.5, 0.2, 6,
+            3, 0.3, 0.1, 0.3, 4, 0.4, 0.1, 0.4, 5,
+        };
+        const spd_f32 = test_operands.mlxValues(&spd_vals, &[_]c_int{ 2, 3, 3 }, .float32);
+        defer _ = m.mlx_array_free(spd_f32);
+        var spd_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(spd_bf16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&spd_bf16, spd_f32, .bfloat16, s));
+        var spd_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(spd_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&spd_t, spd_f32, 1, 2, s));
+        var spd_bf16_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(spd_bf16_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&spd_bf16_t, spd_bf16, 1, 2, s));
+
+        var spd_big_vals: [2 * 4 * 3]f32 = undefined;
+        @memset(&spd_big_vals, 0.5);
+        for (0..2) |b| for (0..3) |r| for (0..3) |c| {
+            spd_big_vals[b * 12 + (r + 1) * 3 + c] = spd_vals[b * 9 + r * 3 + c];
+        };
+        const spd_big = test_operands.mlxValues(&spd_big_vals, &[_]c_int{ 2, 4, 3 }, .float32);
+        defer _ = m.mlx_array_free(spd_big);
+        var spd_sl = m.mlx_array_new();
+        defer _ = m.mlx_array_free(spd_sl);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&spd_sl, spd_big, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 2, 4, 3 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        var spd_off = m.mlx_array_new();
+        defer _ = m.mlx_array_free(spd_off);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&spd_off, spd_big, &[_]c_int{ 2, 3, 3 }, 3, &[_]i64{ 12, 3, 1 }, 3, 3, s));
+        const spd_1 = test_operands.mlxValues(spd_vals[0..9], &[_]c_int{ 1, 3, 3 }, .float32);
+        defer _ = m.mlx_array_free(spd_1);
+        var spd_bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(spd_bc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&spd_bc, spd_1, &[_]c_int{ 2, 3, 3 }, 3, s));
+
+        try runB2(.det_f32, spd_f32, no_arr, rand_key, cpu_s);
+        try runB2(.det_f32, spd_t, no_arr, rand_key, cpu_s);
+        try runB2(.det_f32, spd_sl, no_arr, rand_key, cpu_s);
+        try runB2(.det_f32, spd_off, no_arr, rand_key, cpu_s);
+        try runB2(.det_f32, spd_bc, no_arr, rand_key, cpu_s);
+        try runB2(.det_bf16, spd_bf16, no_arr, rand_key, cpu_s);
+        try runB2(.det_bf16, spd_bf16_t, no_arr, rand_key, cpu_s);
+
+        try runB2(.slogdet_f32, spd_f32, no_arr, rand_key, cpu_s);
+        try runB2(.slogdet_f32, spd_t, no_arr, rand_key, cpu_s);
+        try runB2(.slogdet_f32, spd_sl, no_arr, rand_key, cpu_s);
+        try runB2(.slogdet_f32, spd_off, no_arr, rand_key, cpu_s);
+        try runB2(.slogdet_f32, spd_bc, no_arr, rand_key, cpu_s);
+        try runB2(.slogdet_bf16, spd_bf16, no_arr, rand_key, cpu_s);
+        try runB2(.slogdet_bf16, spd_bf16_t, no_arr, rand_key, cpu_s);
+
+        var base_2d_sl = m.mlx_array_new();
+        defer _ = m.mlx_array_free(base_2d_sl);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&base_2d_sl, base_2d, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ 4, 7 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var base_2d_tr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(base_2d_tr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&base_2d_tr, base_2d, s));
+        try runB2(.median, base_2d, no_arr, rand_key, s);
+        try runB2(.median, base_2d_sl, no_arr, rand_key, s);
+        try runB2(.median, base_2d_tr, no_arr, rand_key, s);
+        try runB2(.median, rev_2d_ax0, no_arr, rand_key, s);
+        try runB2(.median, rev_2d_ax1, no_arr, rand_key, s);
+
+        const cross_a = test_operands.mlxValues(vals32[0..12], &[_]c_int{ 4, 3 }, .float32);
+        defer _ = m.mlx_array_free(cross_a);
+        const cross_b = test_operands.mlxValues(vals32[12..24], &[_]c_int{ 4, 3 }, .float32);
+        defer _ = m.mlx_array_free(cross_b);
+        var cross_a_rev_ax0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cross_a_rev_ax0);
+        switch (rev_kind) {
+            .as_strided => try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&cross_a_rev_ax0, cross_a, &[_]c_int{ 4, 3 }, 2, &[_]i64{ -3, 1 }, 2, 9, s)),
+            .neg_step_slice => try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&cross_a_rev_ax0, cross_a, &[_]c_int{ 3, 0 }, 2, &[_]c_int{ -5, 3 }, 2, &[_]c_int{ -1, 1 }, 2, s)),
         }
-    }.check;
+        var cross_a_rev_ax1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cross_a_rev_ax1);
+        switch (rev_kind) {
+            .as_strided => try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&cross_a_rev_ax1, cross_a, &[_]c_int{ 4, 3 }, 2, &[_]i64{ 3, -1 }, 2, 2, s)),
+            .neg_step_slice => try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&cross_a_rev_ax1, cross_a, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ 4, -4 }, 2, &[_]c_int{ 1, -1 }, 2, s)),
+        }
+        try runB2(.cross, cross_a, cross_b, rand_key, s);
+        try runB2(.cross, cross_a_rev_ax0, cross_b, rand_key, s);
+        try runB2(.cross, cross_a_rev_ax1, cross_b, rand_key, s);
 
-    var rand_key = m.mlx_array_new();
-    defer _ = m.mlx_array_free(rand_key);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_key(&rand_key, 42));
+        const mvn_mean = test_operands.mlxValues(&[_]f32{ 0.1, -0.2, 0.3 }, &[_]c_int{3}, .float32);
+        defer _ = m.mlx_array_free(mvn_mean);
+        const mvn_cov = test_operands.mlxValues(spd_vals[0..9], &[_]c_int{ 3, 3 }, .float32);
+        defer _ = m.mlx_array_free(mvn_cov);
+        var mvn_cov_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(mvn_cov_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&mvn_cov_t, mvn_cov, s));
+        try runB2(.multivariate_normal, mvn_cov, mvn_mean, rand_key, cpu_s);
+        try runB2(.multivariate_normal, mvn_cov_t, mvn_mean, rand_key, cpu_s);
 
-    const spd_vals = [_]f32{
-        4, 1,   0.5, 1,   5, 0.2, 0.5, 0.2, 6,
-        3, 0.3, 0.1, 0.3, 4, 0.4, 0.1, 0.4, 5,
-    };
-    const spd_f32 = test_operands.mlxValues(&spd_vals, &[_]c_int{ 2, 3, 3 }, .float32);
-    defer _ = m.mlx_array_free(spd_f32);
-    var spd_bf16 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(spd_bf16);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&spd_bf16, spd_f32, .bfloat16, s));
-    var spd_t = m.mlx_array_new();
-    defer _ = m.mlx_array_free(spd_t);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&spd_t, spd_f32, 1, 2, s));
-    var spd_bf16_t = m.mlx_array_new();
-    defer _ = m.mlx_array_free(spd_bf16_t);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&spd_bf16_t, spd_bf16, 1, 2, s));
+        const ri_lo = try H.makeIntArray(&[_]f32{0}, &.{}, s);
+        defer _ = m.mlx_array_free(ri_lo);
+        const ri_hi = try H.makeIntArray(&[_]f32{10}, &.{}, s);
+        defer _ = m.mlx_array_free(ri_hi);
+        const ri_lo_arr = try H.makeIntArray(&[_]f32{ 0, 1, 2, 3 }, &[_]c_int{ 1, 4 }, s);
+        defer _ = m.mlx_array_free(ri_lo_arr);
+        const ri_hi_arr = try H.makeIntArray(&[_]f32{ 10, 11, 12, 13 }, &[_]c_int{ 1, 4 }, s);
+        defer _ = m.mlx_array_free(ri_hi_arr);
+        var ri_lo_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ri_lo_rev);
+        switch (rev_kind) {
+            .as_strided => try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&ri_lo_rev, ri_lo_arr, &[_]c_int{ 1, 4 }, 2, &[_]i64{ 4, -1 }, 2, 3, s)),
+            .neg_step_slice => try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&ri_lo_rev, ri_lo_arr, &[_]c_int{ 0, 3 }, 2, &[_]c_int{ 1, -5 }, 2, &[_]c_int{ 1, -1 }, 2, s)),
+        }
+        var ri_lo_bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ri_lo_bc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&ri_lo_bc, ri_lo_arr, &[_]c_int{ 2, 4 }, 2, s));
+        try runB2(.randint, ri_lo, ri_hi, rand_key, s);
+        try runB2(.randint, ri_lo_arr, ri_hi_arr, rand_key, s);
+        try runB2(.randint, ri_lo_rev, ri_hi_arr, rand_key, s);
+        try runB2(.randint, ri_lo_bc, ri_hi_arr, rand_key, s);
 
-    var spd_big_vals: [2 * 4 * 3]f32 = undefined;
-    @memset(&spd_big_vals, 0.5);
-    for (0..2) |b| for (0..3) |r| for (0..3) |c| {
-        spd_big_vals[b * 12 + (r + 1) * 3 + c] = spd_vals[b * 9 + r * 3 + c];
-    };
-    const spd_big = test_operands.mlxValues(&spd_big_vals, &[_]c_int{ 2, 4, 3 }, .float32);
-    defer _ = m.mlx_array_free(spd_big);
-    var spd_sl = m.mlx_array_new();
-    defer _ = m.mlx_array_free(spd_sl);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&spd_sl, spd_big, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 2, 4, 3 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-    var spd_off = m.mlx_array_new();
-    defer _ = m.mlx_array_free(spd_off);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&spd_off, spd_big, &[_]c_int{ 2, 3, 3 }, 3, &[_]i64{ 12, 3, 1 }, 3, 3, s));
-    const spd_1 = test_operands.mlxValues(spd_vals[0..9], &[_]c_int{ 1, 3, 3 }, .float32);
-    defer _ = m.mlx_array_free(spd_1);
-    var spd_bc = m.mlx_array_new();
-    defer _ = m.mlx_array_free(spd_bc);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&spd_bc, spd_1, &[_]c_int{ 2, 3, 3 }, 3, s));
-
-    try runB2(.det_f32, spd_f32, no_arr, rand_key, cpu_s);
-    try runB2(.det_f32, spd_t, no_arr, rand_key, cpu_s);
-    try runB2(.det_f32, spd_sl, no_arr, rand_key, cpu_s);
-    try runB2(.det_f32, spd_off, no_arr, rand_key, cpu_s);
-    try runB2(.det_f32, spd_bc, no_arr, rand_key, cpu_s);
-    try runB2(.det_bf16, spd_bf16, no_arr, rand_key, cpu_s);
-    try runB2(.det_bf16, spd_bf16_t, no_arr, rand_key, cpu_s);
-
-    try runB2(.slogdet_f32, spd_f32, no_arr, rand_key, cpu_s);
-    try runB2(.slogdet_f32, spd_t, no_arr, rand_key, cpu_s);
-    try runB2(.slogdet_f32, spd_sl, no_arr, rand_key, cpu_s);
-    try runB2(.slogdet_f32, spd_off, no_arr, rand_key, cpu_s);
-    try runB2(.slogdet_f32, spd_bc, no_arr, rand_key, cpu_s);
-    try runB2(.slogdet_bf16, spd_bf16, no_arr, rand_key, cpu_s);
-    try runB2(.slogdet_bf16, spd_bf16_t, no_arr, rand_key, cpu_s);
-
-    var base_2d_sl = m.mlx_array_new();
-    defer _ = m.mlx_array_free(base_2d_sl);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&base_2d_sl, base_2d, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ 4, 7 }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    var base_2d_tr = m.mlx_array_new();
-    defer _ = m.mlx_array_free(base_2d_tr);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&base_2d_tr, base_2d, s));
-    try runB2(.median, base_2d, no_arr, rand_key, s);
-    try runB2(.median, base_2d_sl, no_arr, rand_key, s);
-    try runB2(.median, base_2d_tr, no_arr, rand_key, s);
-    try runB2(.median, rev_2d_ax0, no_arr, rand_key, s);
-    try runB2(.median, rev_2d_ax1, no_arr, rand_key, s);
-
-    const cross_a = test_operands.mlxValues(vals32[0..12], &[_]c_int{ 4, 3 }, .float32);
-    defer _ = m.mlx_array_free(cross_a);
-    const cross_b = test_operands.mlxValues(vals32[12..24], &[_]c_int{ 4, 3 }, .float32);
-    defer _ = m.mlx_array_free(cross_b);
-    var cross_a_rev_ax0 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(cross_a_rev_ax0);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&cross_a_rev_ax0, cross_a, &[_]c_int{ 4, 3 }, 2, &[_]i64{ -3, 1 }, 2, 9, s));
-    var cross_a_rev_ax1 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(cross_a_rev_ax1);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&cross_a_rev_ax1, cross_a, &[_]c_int{ 4, 3 }, 2, &[_]i64{ 3, -1 }, 2, 2, s));
-    try runB2(.cross, cross_a, cross_b, rand_key, s);
-    try runB2(.cross, cross_a_rev_ax0, cross_b, rand_key, s);
-    try runB2(.cross, cross_a_rev_ax1, cross_b, rand_key, s);
-
-    const mvn_mean = test_operands.mlxValues(&[_]f32{ 0.1, -0.2, 0.3 }, &[_]c_int{3}, .float32);
-    defer _ = m.mlx_array_free(mvn_mean);
-    const mvn_cov = test_operands.mlxValues(spd_vals[0..9], &[_]c_int{ 3, 3 }, .float32);
-    defer _ = m.mlx_array_free(mvn_cov);
-    var mvn_cov_t = m.mlx_array_new();
-    defer _ = m.mlx_array_free(mvn_cov_t);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&mvn_cov_t, mvn_cov, s));
-    try runB2(.multivariate_normal, mvn_cov, mvn_mean, rand_key, cpu_s);
-    try runB2(.multivariate_normal, mvn_cov_t, mvn_mean, rand_key, cpu_s);
-
-    const ri_lo = try H.makeIntArray(&[_]f32{0}, &.{}, s);
-    defer _ = m.mlx_array_free(ri_lo);
-    const ri_hi = try H.makeIntArray(&[_]f32{10}, &.{}, s);
-    defer _ = m.mlx_array_free(ri_hi);
-    const ri_lo_arr = try H.makeIntArray(&[_]f32{ 0, 1, 2, 3 }, &[_]c_int{ 1, 4 }, s);
-    defer _ = m.mlx_array_free(ri_lo_arr);
-    const ri_hi_arr = try H.makeIntArray(&[_]f32{ 10, 11, 12, 13 }, &[_]c_int{ 1, 4 }, s);
-    defer _ = m.mlx_array_free(ri_hi_arr);
-    var ri_lo_rev = m.mlx_array_new();
-    defer _ = m.mlx_array_free(ri_lo_rev);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&ri_lo_rev, ri_lo_arr, &[_]c_int{ 1, 4 }, 2, &[_]i64{ 4, -1 }, 2, 3, s));
-    var ri_lo_bc = m.mlx_array_new();
-    defer _ = m.mlx_array_free(ri_lo_bc);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&ri_lo_bc, ri_lo_arr, &[_]c_int{ 2, 4 }, 2, s));
-    try runB2(.randint, ri_lo, ri_hi, rand_key, s);
-    try runB2(.randint, ri_lo_arr, ri_hi_arr, rand_key, s);
-    try runB2(.randint, ri_lo_rev, ri_hi_arr, rand_key, s);
-    try runB2(.randint, ri_lo_bc, ri_hi_arr, rand_key, s);
-
-    const tn_lo = test_operands.mlxValues(&[_]f32{-1.0}, &.{}, .float32);
-    defer _ = m.mlx_array_free(tn_lo);
-    const tn_hi = test_operands.mlxValues(&[_]f32{1.0}, &.{}, .float32);
-    defer _ = m.mlx_array_free(tn_hi);
-    const tn_lo_arr = test_operands.mlxValues(&[_]f32{ -1.0, -0.8, -0.6, -0.4 }, &[_]c_int{ 1, 4 }, .float32);
-    defer _ = m.mlx_array_free(tn_lo_arr);
-    const tn_hi_arr = test_operands.mlxValues(&[_]f32{ 1.0, 0.8, 0.6, 0.4 }, &[_]c_int{ 1, 4 }, .float32);
-    defer _ = m.mlx_array_free(tn_hi_arr);
-    var tn_lo_rev = m.mlx_array_new();
-    defer _ = m.mlx_array_free(tn_lo_rev);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&tn_lo_rev, tn_lo_arr, &[_]c_int{ 1, 4 }, 2, &[_]i64{ 4, -1 }, 2, 3, s));
-    var tn_lo_bc = m.mlx_array_new();
-    defer _ = m.mlx_array_free(tn_lo_bc);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&tn_lo_bc, tn_lo_arr, &[_]c_int{ 2, 4 }, 2, s));
-    try runB2(.truncated_normal, tn_lo, tn_hi, rand_key, s);
-    try runB2(.truncated_normal, tn_lo_arr, tn_hi_arr, rand_key, s);
-    try runB2(.truncated_normal, tn_lo_rev, tn_hi_arr, rand_key, s);
-    try runB2(.truncated_normal, tn_lo_bc, tn_hi_arr, rand_key, s);
+        const tn_lo = test_operands.mlxValues(&[_]f32{-1.0}, &.{}, .float32);
+        defer _ = m.mlx_array_free(tn_lo);
+        const tn_hi = test_operands.mlxValues(&[_]f32{1.0}, &.{}, .float32);
+        defer _ = m.mlx_array_free(tn_hi);
+        const tn_lo_arr = test_operands.mlxValues(&[_]f32{ -1.0, -0.8, -0.6, -0.4 }, &[_]c_int{ 1, 4 }, .float32);
+        defer _ = m.mlx_array_free(tn_lo_arr);
+        const tn_hi_arr = test_operands.mlxValues(&[_]f32{ 1.0, 0.8, 0.6, 0.4 }, &[_]c_int{ 1, 4 }, .float32);
+        defer _ = m.mlx_array_free(tn_hi_arr);
+        var tn_lo_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tn_lo_rev);
+        switch (rev_kind) {
+            .as_strided => try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&tn_lo_rev, tn_lo_arr, &[_]c_int{ 1, 4 }, 2, &[_]i64{ 4, -1 }, 2, 3, s)),
+            .neg_step_slice => try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&tn_lo_rev, tn_lo_arr, &[_]c_int{ 0, 3 }, 2, &[_]c_int{ 1, -5 }, 2, &[_]c_int{ 1, -1 }, 2, s)),
+        }
+        var tn_lo_bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tn_lo_bc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&tn_lo_bc, tn_lo_arr, &[_]c_int{ 2, 4 }, 2, s));
+        try runB2(.truncated_normal, tn_lo, tn_hi, rand_key, s);
+        try runB2(.truncated_normal, tn_lo_arr, tn_hi_arr, rand_key, s);
+        try runB2(.truncated_normal, tn_lo_rev, tn_hi_arr, rand_key, s);
+        try runB2(.truncated_normal, tn_lo_bc, tn_hi_arr, rand_key, s);
+    }
 }
 
 test "gpu: #1494 compiled multi-op elementwise layout matches Stock MLX compiled_check_contiguity" {
@@ -10870,7 +10987,7 @@ test "gpu: #1494 compiled multi-op elementwise layout matches Stock MLX compiled
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&sm_t, sm_base, s));
     var sm_row = m.mlx_array_new();
     defer _ = m.mlx_array_free(sm_row);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&sm_row, sm_t, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&sm_row, sm_t, false, s));
 
     var y_direct = m.mlx_array_new();
     defer _ = m.mlx_array_free(y_direct);
@@ -10911,10 +11028,10 @@ test "gpu: #1494 compiled multi-op elementwise layout matches Stock MLX compiled
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_comp, comp_v, 0));
         var yc_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(yc_c);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&yc_c, y_comp, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&yc_c, y_comp, false, s));
         var yr_c = m.mlx_array_new();
         defer _ = m.mlx_array_free(yr_c);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&yr_c, y_row, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&yr_c, y_row, false, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yc_c));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yr_c));
         const gp = m.mlx_array_data_uint8(yc_c).?;
@@ -11003,6 +11120,392 @@ test "gpu: #1494 compiled multi-op elementwise layout matches Stock MLX compiled
         const st_ptr = m.mlx_array_strides(bo);
         try std.testing.expectEqual(@as(usize, 6), st_ptr[0]);
         try std.testing.expectEqual(@as(usize, 1), st_ptr[1]);
+    }
+}
+
+test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on transposed/broadcast/reversed inputs" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+
+    // 1. Transposed [4, 6] from [6, 4]: mlx_copy keeps strides [1, 4], mlx_sum matches contiguous sum.
+    var raw_vals: [24]f32 = undefined;
+    for (&raw_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 10)) * 0.25;
+    const base = test_operands.mlxValues(&raw_vals, &[_]c_int{ 6, 4 }, .float32);
+    defer _ = m.mlx_array_free(base);
+
+    var trans = m.mlx_array_new();
+    defer _ = m.mlx_array_free(trans);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&trans, base, s));
+
+    var cp_trans = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cp_trans);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp_trans, trans, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp_trans));
+    const ts = m.mlx_array_strides(cp_trans);
+    try std.testing.expectEqual(@as(usize, 1), ts[0]);
+    try std.testing.expectEqual(@as(usize, 4), ts[1]);
+
+    // 2. Broadcast [1, 4] -> [3, 4]: mlx_copy keeps stride-0 [0, 1], mlx_sum matches 3x base sum.
+    const row4 = test_operands.mlxValues(&[_]f32{ 1.0, 2.0, 3.0, 4.0 }, &[_]c_int{ 1, 4 }, .float32);
+    defer _ = m.mlx_array_free(row4);
+    var bcast = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bcast);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&bcast, row4, &[_]c_int{ 3, 4 }, 2, s));
+
+    var cp_bcast = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cp_bcast);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp_bcast, bcast, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp_bcast));
+    const bs = m.mlx_array_strides(cp_bcast);
+    try std.testing.expectEqual(@as(usize, 0), bs[0]);
+    try std.testing.expectEqual(@as(usize, 1), bs[1]);
+
+    var sum_bcast = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sum_bcast);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&sum_bcast, cp_bcast, false, s));
+    var sum_bcast_val: f32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&sum_bcast_val, sum_bcast));
+    try std.testing.expectEqual(@as(f32, 30.0), sum_bcast_val);
+
+    // 3. Reversed [6, 4]: mlx_copy produces row-contiguous [4, 1], mlx_sum matches base sum.
+    var rev = m.mlx_array_new();
+    defer _ = m.mlx_array_free(rev);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev, base, &[_]c_int{ 5, 3 }, 2, &[_]c_int{ -7, -5 }, 2, &[_]c_int{ -1, -1 }, 2, s));
+    var cp_rev = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cp_rev);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp_rev, rev, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp_rev));
+    const rs = m.mlx_array_strides(cp_rev);
+    try std.testing.expectEqual(@as(usize, 4), rs[0]);
+    try std.testing.expectEqual(@as(usize, 1), rs[1]);
+
+    var sum_rev = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sum_rev);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&sum_rev, cp_rev, false, s));
+    var sum_base = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sum_base);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&sum_base, base, false, s));
+    var v_rev: f32 = 0;
+    var v_base: f32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v_rev, sum_rev));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v_base, sum_base));
+    try std.testing.expectEqual(v_base, v_rev);
+
+    // 4. Compare & logical on broadcast input followed by sum.
+    const thr = test_operands.mlxValues(&[_]f32{ 2.0, 2.0, 2.0, 2.0 }, &[_]c_int{ 1, 4 }, .float32);
+    defer _ = m.mlx_array_free(thr);
+    var thr_b = m.mlx_array_new();
+    defer _ = m.mlx_array_free(thr_b);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&thr_b, thr, &[_]c_int{ 3, 4 }, 2, s));
+    var gt = m.mlx_array_new();
+    defer _ = m.mlx_array_free(gt);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_greater(&gt, bcast, thr_b, s));
+    var gt_sum = m.mlx_array_new();
+    defer _ = m.mlx_array_free(gt_sum);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&gt_sum, gt, false, s));
+    var gt_cnt: i32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int32(&gt_cnt, gt_sum));
+    try std.testing.expectEqual(@as(i32, 6), gt_cnt);
+
+    // 5. Out-of-range tril/triu and empty-axes constant pad on transposed input must return row-contiguous
+    //    (matching Stock MLX where tril/triu is a General where and Pad allocates a row-contiguous output).
+    const n64x96: usize = 64 * 96;
+    const vals64 = try std.testing.allocator.alloc(f32, n64x96);
+    defer std.testing.allocator.free(vals64);
+    for (vals64, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13 + 0.5);
+    const x64 = test_operands.mlxValues(vals64, &[_]c_int{ 64, 96 }, .float32);
+    defer _ = m.mlx_array_free(x64);
+    var x64_t = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x64_t);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&x64_t, x64, s));
+    var x64_tc = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x64_tc);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&x64_tc, x64_t, false, s));
+    var sum_ref = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sum_ref);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&sum_ref, x64_tc, false, s));
+    var ref_f: f32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&ref_f, sum_ref));
+
+    var out_tril = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_tril);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_tril(&out_tril, x64_t, 1000, s));
+    var out_triu = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_triu);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_triu(&out_triu, x64_t, -1000, s));
+    const pad_zero = test_operands.mlxValues(&[_]f32{0.0}, &[_]c_int{}, .float32);
+    defer _ = m.mlx_array_free(pad_zero);
+    var out_pad = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_pad);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&out_pad, x64_t, null, 0, null, 0, null, 0, pad_zero, "constant", s));
+
+    for ([_]m.mlx_array{ out_tril, out_triu, out_pad }) |arr| {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+        const st = m.mlx_array_strides(arr);
+        try std.testing.expectEqual(@as(usize, 64), st[0]);
+        try std.testing.expectEqual(@as(usize, 1), st[1]);
+        var arr_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(arr_sum);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&arr_sum, arr, false, s));
+        var got_f: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got_f, arr_sum));
+        try std.testing.expectEqual(@as(u32, @bitCast(ref_f)), @as(u32, @bitCast(got_f)));
+    }
+}
+
+test "gpu: complex64 sign on a CPU stream divides as stock's x / simd::abs(x) does (#1484)" {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const in = [_]f32{ 0.5, -0.25, -0.4, 0.3, 0.6, 0.2, -0.25, -0.5, 1.25, -0.75, -0.75, 0.5, 0.0, 0.0 };
+    const x = test_operands.mlxValues(&in, &.{7}, .complex64);
+    defer _ = m.mlx_array_free(x);
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sign(&y, x, cpu));
+    var bits = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bits);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&bits, y, .uint32, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bits));
+    const got = m.mlx_array_data_uint32(bits) orelse return error.NullData;
+    // MLX 0.33.0 on a CPU stream. A division of each part by the length gives 0x3ea1e89b for the third value.
+    try std.testing.expectEqualSlices(u32, &.{ 0x3f72dce9, 0x3ea1e89c }, got[4..6]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, got[12..14]);
+}
+
+test "gpu: an operation with nothing to do gives its input, with the input's strides (#1484)" {
+    const m = qs.mlx;
+    const gpu = m.gpuStream();
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const n = 7 * 33 * 40;
+    var vals: [n]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 23 + 13) % 97)) - 48)) / 24.0;
+    const base = test_operands.mlxValues(&vals, &.{ 7, 33, 40 }, .float32);
+    defer _ = m.mlx_array_free(base);
+    const zero = test_operands.mlxValues(&.{0.0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(zero);
+    const strides = [_]usize{ 1, 40, 1320 };
+    const dims = [_]c_int{ 40, 33, 7 };
+
+    // `edge_pad` and `reflect_pad` (ops.cpp) write `a` over all of the output, and that slice_update is `a`.
+    for ([_]m.mlx_dtype{ .float32, .int32, .complex64, .float64 }) |dt| {
+        const s = if (dt == .float64) cpu else gpu;
+        var cast = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cast);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&cast, base, dt, s));
+        var x = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&x, cast, s));
+        for ([_][*:0]const u8{ "edge", "reflect", "symmetric" }) |mode| {
+            for ([_]usize{ 0, 1, 3 }) |axes| {
+                const ax = [_]c_int{ 0, 1, 2 };
+                const none = [_]c_int{ 0, 0, 0 };
+                var y = m.mlx_array_new();
+                defer _ = m.mlx_array_free(y);
+                // MLX refuses float64 on the GPU only when a primitive runs, and none does here.
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&y, x, &ax, axes, &none, axes, &none, axes, zero, mode, gpu));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y));
+                try expectLayout(y, &dims, &strides);
+                if (dt != .float32) continue;
+                var sum = m.mlx_array_new();
+                defer _ = m.mlx_array_free(sum);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&sum, y, false, gpu));
+                var v: f32 = 0;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, sum));
+                // MLX 0.33.0; the sum over a row-major copy is 0x3eeaad00.
+                try std.testing.expectEqual(@as(u32, 0x3eeaabac), @as(u32, @bitCast(v)));
+            }
+        }
+        // Constant mode is always a Pad primitive, whose output is row-major.
+        var c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&c, x, null, 0, null, 0, null, 0, zero, "constant", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(c));
+        try expectLayout(c, &dims, &.{ 231, 7, 1 });
+
+        // The other operations that return `a` (or `arrays[0]`) in ops.cpp.
+        const Op = enum { sum, prod, min, max, softmax, nan_to_num, roll, flip, tile, repeat, concatenate, diff, reshape, broadcast_to, flatten, view, conjugate };
+        for (std.enums.values(Op)) |op| {
+            if (op == .conjugate and dt == .complex64) continue;
+            if (op == .nan_to_num and dt != .int32) continue;
+            if (op == .diff and (dt == .complex64 or dt == .float64)) continue;
+            errdefer std.debug.print("{s} {s}\n", .{ @tagName(op), @tagName(dt) });
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            const one = [_]c_int{ 1, 1, 1 };
+            const rc = switch (op) {
+                .sum => m.mlx_sum_axes(&y, x, null, 0, false, s),
+                .prod => m.mlx_prod_axes(&y, x, null, 0, false, s),
+                .min => m.mlx_min_axes(&y, x, null, 0, false, s),
+                .max => m.mlx_max_axes(&y, x, null, 0, false, s),
+                .softmax => m.mlx_softmax_axes(&y, x, null, 0, false, s),
+                .nan_to_num => m.mlx_nan_to_num(&y, x, 0.0, .{ .value = 0, .has_value = false }, .{ .value = 0, .has_value = false }, s),
+                .roll => m.mlx_roll_axes(&y, x, null, 0, null, 0, s),
+                .flip => m.mlx_flip_axes(&y, x, null, 0, s),
+                .tile => m.mlx_tile(&y, x, &one, 3, s),
+                .repeat => m.mlx_repeat_axis(&y, x, 1, 1, s),
+                .concatenate => blk: {
+                    const list = m.mlx_vector_array_new_value(x);
+                    defer _ = m.mlx_vector_array_free(list);
+                    break :blk m.mlx_concatenate_axis(&y, list, 0, s);
+                },
+                .diff => m.mlx_diff(&y, x, 0, 0, s),
+                .reshape => m.mlx_reshape(&y, x, &dims, 3, s),
+                .broadcast_to => m.mlx_broadcast_to(&y, x, &dims, 3, s),
+                .flatten => m.mlx_flatten(&y, x, 1, 1, s),
+                .view => m.mlx_view(&y, x, dt, s),
+                .conjugate => m.mlx_conjugate(&y, x, s),
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y));
+            try std.testing.expectEqual(dt, m.mlx_array_dtype(y));
+            try expectLayout(y, &dims, &strides);
+        }
+    }
+}
+
+test "gpu: #1441 where keeps a transposed layout; slice_update over the whole array is the update itself (ops.cpp:910-913)" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+
+    var raw_vals: [24]f32 = undefined;
+    for (&raw_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 10)) * 0.25;
+    const base = test_operands.mlxValues(&raw_vals, &[_]c_int{ 6, 4 }, .float32);
+    defer _ = m.mlx_array_free(base);
+    var trans = m.mlx_array_new();
+    defer _ = m.mlx_array_free(trans);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&trans, base, s));
+
+    // 1. where(trans > 0, trans, -trans): all three operands share the transposed strides [1, 4], so
+    //    the result keeps them (set_ternary_op_output_data).
+    {
+        const zero = test_operands.mlxValues(&[_]f32{0.0}, &[_]c_int{1}, .float32);
+        defer _ = m.mlx_array_free(zero);
+        var cond = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cond);
+        var neg_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(neg_t);
+        var w = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_greater(&cond, trans, zero, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_negative(&neg_t, trans, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_where(&w, cond, trans, neg_t, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(w));
+        try expectLayout(w, &[_]c_int{ 4, 6 }, &[_]usize{ 1, 4 });
+    }
+
+    // 2. slice_update over all of a pooled row-major [4, 6] source with a transposed update: the result has the
+    //    update's strides and values, and assigning it back to the source handle does not write in place.
+    var src_vals: [24]f32 = undefined;
+    for (&src_vals, 0..) |*v, i| v.* = 100.0 + @as(f32, @floatFromInt(i));
+    {
+        const src_init = test_operands.mlxValues(&src_vals, &[_]c_int{ 4, 6 }, .float32);
+        defer _ = m.mlx_array_free(src_init);
+        var src = m.mlx_array_new();
+        defer _ = m.mlx_array_free(src);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&src, src_init, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+        const st = [_]c_int{ 0, 0 };
+        const sp = [_]c_int{ 4, 6 };
+        const sd = [_]c_int{ 1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&src, src, trans, &st, 2, &sp, 2, &sd, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+        try expectLayout(src, &[_]c_int{ 4, 6 }, &[_]usize{ 1, 4 });
+        var eq = m.mlx_array_new();
+        defer _ = m.mlx_array_free(eq);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&eq, src, trans, false, s));
+        var same = false;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_bool(&same, eq));
+        try std.testing.expect(same);
+    }
+
+    // 3. A step larger than a size-1 axis still covers it (normalize_slice), so the result is the update
+    //    too: [1, 4, 6] with the update's strides [_, 1, 4], not a row-major copy.
+    {
+        const src = test_operands.mlxValues(&src_vals, &[_]c_int{ 1, 4, 6 }, .float32);
+        defer _ = m.mlx_array_free(src);
+        var upd3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(upd3);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_expand_dims(&upd3, trans, 0, s));
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, upd3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, 6 }, 3, &[_]c_int{ 3, 1, 1 }, 3, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const os = m.mlx_array_strides(out);
+        try std.testing.expectEqual(@as(usize, 1), os[1]);
+        try std.testing.expectEqual(@as(usize, 4), os[2]);
+    }
+
+    // 4. A negative step is never "the whole array" in MLX: the result is a SliceUpdate on a copy of the
+    //    row-major source, so it is row-major and holds the update reversed along axis 0.
+    {
+        const src = test_operands.mlxValues(&src_vals, &[_]c_int{ 4, 6 }, .float32);
+        defer _ = m.mlx_array_free(src);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, trans, &[_]c_int{ -1, 0 }, 2, &[_]c_int{ -5, 6 }, 2, &[_]c_int{ -1, 1 }, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try expectLayout(out, &[_]c_int{ 4, 6 }, &[_]usize{ 6, 1 });
+        const got = m.mlx_array_data_float32(out) orelse return error.NullData;
+        // trans[i][j] = base[j][i] = raw_vals[j * 4 + i]; out[3 - i][j] = trans[i][j].
+        for (0..4) |i| for (0..6) |j| {
+            try std.testing.expectEqual(raw_vals[j * 4 + i], got[(3 - i) * 6 + j]);
+        };
+    }
+
+    // 5. 0-d mlx_slice_update matches Stock ops.cpp:910-913 (`broadcast_to(astype(update), {})`):
+    //    accepts null/0 slice specs, casts update to src dtype, preserves aliasing safety, and
+    //    refuses higher-rank updates or mismatched slice length.
+    {
+        const s0_init = test_operands.mlxValues(&[_]f32{1.5}, &.{}, .float32);
+        defer _ = m.mlx_array_free(s0_init);
+        const u0_f = test_operands.mlxValues(&[_]f32{-2.25}, &.{}, .float32);
+        defer _ = m.mlx_array_free(u0_f);
+        const u0_seven = test_operands.mlxValues(&[_]f32{7.0}, &.{}, .float32);
+        defer _ = m.mlx_array_free(u0_seven);
+        var u0_i32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(u0_i32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&u0_i32, u0_seven, .int32, s));
+
+        // 5a. Same dtype, null/0 slice pointers.
+        var out0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out0, s0_init, u0_f, null, 0, null, 0, null, 0, s));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(out0));
+        var v0: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v0, out0));
+        try std.testing.expectEqual(@as(f32, -2.25), v0);
+
+        // 5b. Cross-dtype cast (int32 -> float32) on a pooled 0-d src assigned back to itself.
+        var pooled0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(pooled0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&pooled0, s0_init, s));
+        var alias0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(alias0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&alias0, pooled0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&pooled0, pooled0, u0_i32, null, 0, null, 0, null, 0, s));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(pooled0));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(pooled0));
+        var v_cast: f32 = 0;
+        var v_alias: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v_cast, pooled0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v_alias, alias0));
+        try std.testing.expectEqual(@as(f32, 7.0), v_cast);
+        try std.testing.expectEqual(@as(f32, 1.5), v_alias);
+
+        // 5c. Refusals: 1-d [1] update into 0-d src, and non-zero slice index count on 0-d src.
+        const upd1d = test_operands.mlxValues(&[_]f32{7.0}, &[_]c_int{1}, .float32);
+        defer _ = m.mlx_array_free(upd1d);
+        var bad = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bad);
+        var err_buf: [512]u8 = undefined;
+        try std.testing.expect(m.mlx_slice_update(&bad, s0_init, upd1d, null, 0, null, 0, null, 0, s) != 0);
+        _ = m.takeError(&err_buf);
+        const z1 = [_]c_int{0};
+        const o1 = [_]c_int{1};
+        try std.testing.expect(m.mlx_slice_update(&bad, s0_init, u0_f, &z1, 1, &o1, 1, &o1, 1, s) != 0);
+        _ = m.takeError(&err_buf);
     }
 }
 
@@ -11146,6 +11649,54 @@ test "gpu: #1369 part3 Class B3 take_along_axis and put_along_axis zero-dim broa
     try std.testing.expectEqual(@as(c_int, 1), m.mlx_array_dim(out, 0));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out, 1));
     try std.testing.expectEqual(@as(c_int, 4), m.mlx_array_dim(out, 2));
+}
+
+test "gpu: #1484 batched qvm_splitk quantized_matmul sums each batch entry on its own" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const alloc = std.testing.allocator;
+    const gs = m.mlx_optional_int.some(64);
+    const bits = m.mlx_optional_int.some(4);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    // K = 1024 splits into 8 partitions, K = 8256 into 32. Entry b holds the constant b + 1.
+    for ([_]usize{ 1024, 8256 }) |k| {
+        const host = try alloc.alloc(f32, 6 * k * 64);
+        defer alloc.free(host);
+        for (0..6) |b| @memset(host[b * k * 64 ..][0 .. k * 64], @floatFromInt(b + 1));
+        const wf = test_operands.mlxValues(host, &[_]c_int{ 2, 3, @intCast(k), 64 }, .float32);
+        defer _ = m.mlx_array_free(wf);
+        for ([_]m.mlx_dtype{ .float16, .bfloat16, .float32 }) |dt| {
+            var w = m.mlx_array_new();
+            defer _ = m.mlx_array_free(w);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&w, wf, dt, s));
+            var qv = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(qv);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&qv, w, gs, bits, "affine", none, s));
+            var part: [3]m.mlx_array = .{ m.mlx_array_new(), m.mlx_array_new(), m.mlx_array_new() };
+            defer for (part) |p| {
+                _ = m.mlx_array_free(p);
+            };
+            for (&part, 0..) |*p, i| try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(p, qv, i));
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x, &[_]c_int{ 2, 3, 2, @intCast(k) }, 4, dt, s));
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&y, x, part[0], part[1], part[2], false, gs, bits, "affine", s));
+            for ([_]c_int{ 2, 3, 2, 64 }, 0..) |want, ax| try std.testing.expectEqual(want, m.mlx_array_dim(y, @intCast(ax)));
+            var yf = m.mlx_array_new();
+            defer _ = m.mlx_array_free(yf);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&yf, y, .float32, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yf));
+            const got = m.mlx_array_data_float32(yf).?;
+            for (0..6) |b| {
+                const want: f32 = @floatFromInt(k * (b + 1));
+                for (got[b * 128 ..][0..128]) |v| try std.testing.expectApproxEqRel(want, v, if (dt == .bfloat16) @as(f32, 8e-3) else 1e-6);
+            }
+        }
+    }
 }
 
 test "gpu: #1369 part3 Class B2 quantized_matmul N-D batch broadcast and 1-bit affine" {
@@ -12401,4 +12952,2499 @@ test "gpu: #1484 fast gated_delta_update intermediate_states and state_at" {
 
         try case.finish();
     }
+}
+
+test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sort, random, io, indexing, matmul (GPU + CPU)" {
+    const m = qs.mlx;
+    const gpu = m.gpuStream();
+    const cpu = m.mlx_default_cpu_stream_new();
+    const C64 = extern struct { re: f32, im: f32 };
+    const expectCloseC64 = struct {
+        fn check(got: C64, want: C64, tol: f32) !void {
+            if (std.math.isNan(want.re)) {
+                try std.testing.expect(std.math.isNan(got.re));
+            } else if (got.re != want.re) {
+                try std.testing.expectApproxEqAbs(want.re, got.re, tol);
+            }
+            if (std.math.isNan(want.im)) {
+                try std.testing.expect(std.math.isNan(got.im));
+            } else if (got.im != want.im) {
+                try std.testing.expectApproxEqAbs(want.im, got.im, tol);
+            }
+        }
+    }.check;
+
+    const readC64 = struct {
+        fn slice(arr: m.mlx_array, n: usize) ![]const C64 {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+            const raw: [*]const C64 = @ptrCast(@alignCast(m.mlx_array_data_uint8(arr) orelse return error.NullData));
+            return raw[0..n];
+        }
+    }.slice;
+
+    const makeCast = struct {
+        fn build(vals: []const f32, sh: []const c_int, dt: m.mlx_dtype, st: m.mlx_stream) !m.mlx_array {
+            const f = test_operands.mlxValues(vals, sh, .float32);
+            defer _ = m.mlx_array_free(f);
+            var out = m.mlx_array_new();
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&out, f, dt, st));
+            return out;
+        }
+    }.build;
+
+    // 1. Unary math + predicates + reciprocal + outer + logical_not + round (GPU vs CPU parity)
+    {
+        const vals = [_]f32{ 0.5, -0.25, -0.4, 0.3, 1.25, 0.75, 0.0, 0.0 };
+        const a = test_operands.mlxValues(&vals, &[_]c_int{4}, .complex64);
+        defer _ = m.mlx_array_free(a);
+
+        const UnaryFn = *const fn (*m.mlx_array, m.mlx_array, m.mlx_stream) callconv(.c) c_int;
+        const ops = [_]struct { name: []const u8, f: UnaryFn, tol: f32 }{
+            .{ .name = "exp", .f = m.mlx_exp, .tol = 1e-5 },
+            .{ .name = "log", .f = m.mlx_log, .tol = 1e-5 },
+            .{ .name = "log1p", .f = m.mlx_log1p, .tol = 1e-5 },
+            .{ .name = "log2", .f = m.mlx_log2, .tol = 1e-5 },
+            .{ .name = "log10", .f = m.mlx_log10, .tol = 1e-5 },
+            .{ .name = "tanh", .f = m.mlx_tanh, .tol = 1e-5 },
+            .{ .name = "sqrt", .f = m.mlx_sqrt, .tol = 1e-5 },
+            .{ .name = "rsqrt", .f = m.mlx_rsqrt, .tol = 1e-5 },
+            .{ .name = "sign", .f = m.mlx_sign, .tol = 1e-5 },
+            .{ .name = "cos", .f = m.mlx_cos, .tol = 1e-5 },
+            .{ .name = "sin", .f = m.mlx_sin, .tol = 1e-5 },
+            .{ .name = "square", .f = m.mlx_square, .tol = 1e-5 },
+            .{ .name = "tan", .f = m.mlx_tan, .tol = 1e-4 },
+            .{ .name = "arcsin", .f = m.mlx_arcsin, .tol = 1e-4 },
+            .{ .name = "arccos", .f = m.mlx_arccos, .tol = 1e-4 },
+            .{ .name = "arctan", .f = m.mlx_arctan, .tol = 1e-4 },
+            .{ .name = "sinh", .f = m.mlx_sinh, .tol = 1e-5 },
+            .{ .name = "cosh", .f = m.mlx_cosh, .tol = 1e-5 },
+            .{ .name = "reciprocal", .f = m.mlx_reciprocal, .tol = 1e-5 },
+        };
+        // Use non-zero elements for log/rsqrt/reciprocal so no Inf/NaN mismatches between GPU/CPU.
+        const nz_vals = [_]f32{ 0.5, -0.25, -0.4, 0.3, 0.6, 0.2, -0.25, -0.5 };
+        const a_nz = test_operands.mlxValues(&nz_vals, &[_]c_int{4}, .complex64);
+        defer _ = m.mlx_array_free(a_nz);
+        for (ops) |op| {
+            errdefer std.debug.print("unary op failed: {s}\n", .{op.name});
+            var og = m.mlx_array_new();
+            defer _ = m.mlx_array_free(og);
+            var oc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(oc);
+            try std.testing.expectEqual(@as(c_int, 0), op.f(&og, a_nz, gpu));
+            try std.testing.expectEqual(@as(c_int, 0), op.f(&oc, a_nz, cpu));
+            try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(og));
+            try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(oc));
+            const gs = try readC64(og, 4);
+            const cs = try readC64(oc, 4);
+            for (gs, cs) |g, c| try expectCloseC64(g, c, op.tol);
+        }
+
+        // round with decimals=0 and decimals=1
+        for ([_]c_int{ 0, 1 }) |dec| {
+            var og = m.mlx_array_new();
+            defer _ = m.mlx_array_free(og);
+            var oc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(oc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_round(&og, a, dec, gpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_round(&oc, a, dec, cpu));
+            const gs = try readC64(og, 4);
+            const cs = try readC64(oc, 4);
+            for (gs, cs) |g, c| try expectCloseC64(g, c, 1e-5);
+        }
+
+        // Exact Apple libc++ `std::complex<float>` CPU bit-parity regression checks:
+        // sqrt(0.5-0.25j) = (0x3f3a48cd, 0xbe2fe732), tanh(0.5-0.25j) = (0x3ef891c9, 0xbe4acf0c),
+        // exp(100+0j) = (inf, 0.0) (never (inf, nan)),
+        // reciprocal(0.6+0.2j) = (0x3fbfffff, 0xbeffffff) (Apple FMA-fused divsc3; Zig divc3 gave 0x3fc00000).
+        {
+            const z0_v = [_]f32{ 0.5, -0.25, 100.0, 0.0, 0.6, 0.2 };
+            const z0 = test_operands.mlxValues(&z0_v, &[_]c_int{3}, .complex64);
+            defer _ = m.mlx_array_free(z0);
+            var sq_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sq_c);
+            var th_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(th_c);
+            var ex_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ex_c);
+            var rc_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(rc_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_sqrt(&sq_c, z0, cpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_tanh(&th_c, z0, cpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_exp(&ex_c, z0, cpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reciprocal(&rc_c, z0, cpu));
+            const sqs = try readC64(sq_c, 3);
+            const ths = try readC64(th_c, 3);
+            const exs = try readC64(ex_c, 3);
+            const rcs = try readC64(rc_c, 3);
+            try std.testing.expectEqual(@as(u32, 0x3f3a48cd), @as(u32, @bitCast(sqs[0].re)));
+            try std.testing.expectEqual(@as(u32, 0xbe2fe732), @as(u32, @bitCast(sqs[0].im)));
+            try std.testing.expectEqual(@as(u32, 0x3ef891c9), @as(u32, @bitCast(ths[0].re)));
+            try std.testing.expectEqual(@as(u32, 0xbe4acf0c), @as(u32, @bitCast(ths[0].im)));
+            try std.testing.expectEqual(@as(u32, 0x7f800000), @as(u32, @bitCast(exs[1].re)));
+            try std.testing.expectEqual(@as(u32, 0x00000000), @as(u32, @bitCast(exs[1].im)));
+            try std.testing.expectEqual(@as(u32, 0x3fbfffff), @as(u32, @bitCast(rcs[2].re)));
+            try std.testing.expectEqual(@as(u32, 0xbeffffff), @as(u32, @bitCast(rcs[2].im)));
+        }
+
+        // outer, logical_not, astype(bool), predicates (isnan/isinf/isfinite/isposinf/isneginf/allclose)
+        var out_o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_o);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_outer(&out_o, a, a_nz, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(out_o));
+        try std.testing.expectEqual(@as(usize, 2), m.mlx_array_ndim(out_o));
+
+        var ln = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ln);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logical_not(&ln, a, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ln));
+        const lnp = m.mlx_array_data_bool(ln).?[0..4];
+        try std.testing.expectEqualSlices(bool, &.{ false, false, false, true }, lnp);
+
+        const special = [_]f32{ 1.0, 2.0, std.math.nan(f32), 0.0, std.math.inf(f32), 0.0, -std.math.inf(f32), 0.0, 0.0, -std.math.inf(f32) };
+        const sp = test_operands.mlxValues(&special, &[_]c_int{5}, .complex64);
+        defer _ = m.mlx_array_free(sp);
+        var p_nan = m.mlx_array_new();
+        defer _ = m.mlx_array_free(p_nan);
+        var p_inf = m.mlx_array_new();
+        defer _ = m.mlx_array_free(p_inf);
+        var p_fin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(p_fin);
+        var p_pinf = m.mlx_array_new();
+        defer _ = m.mlx_array_free(p_pinf);
+        var p_ninf = m.mlx_array_new();
+        defer _ = m.mlx_array_free(p_ninf);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isnan(&p_nan, sp, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isinf(&p_inf, sp, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isfinite(&p_fin, sp, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isposinf(&p_pinf, sp, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isneginf(&p_ninf, sp, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(p_nan));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(p_inf));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(p_fin));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(p_pinf));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(p_ninf));
+        try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false }, m.mlx_array_data_bool(p_nan).?[0..5]);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, true, true }, m.mlx_array_data_bool(p_inf).?[0..5]);
+        try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, false }, m.mlx_array_data_bool(p_fin).?[0..5]);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, false, false }, m.mlx_array_data_bool(p_pinf).?[0..5]);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, false, true, false }, m.mlx_array_data_bool(p_ninf).?[0..5]);
+
+        var ac = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ac);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_allclose(&ac, a, a, 1e-5, 1e-8, false, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ac));
+        try std.testing.expect(m.mlx_array_data_bool(ac).?[0]);
+    }
+
+    // 2. Exact Stock refusals on complex64
+    {
+        const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+        const a = test_operands.mlxValues(&vals, &[_]c_int{2}, .complex64);
+        defer _ = m.mlx_array_free(a);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_floor(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_ceil(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_expm1(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_sigmoid(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_erf(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_erfinv(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_arcsinh(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_arccosh(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_arctanh(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_remainder(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_arctan2(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_diag(&out, a, 0, gpu) != 0);
+        m.dropLatchedErrorUnless(false);
+    }
+
+    // 3. Ternary `where` (GPU + CPU)
+    {
+        const cond = try makeCast(&[_]f32{ 1, 0, 1, 0 }, &[_]c_int{ 2, 2 }, .bool_, gpu);
+        defer _ = m.mlx_array_free(cond);
+        const xv = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const yv = [_]f32{ -1, -2, -3, -4 };
+        const x = test_operands.mlxValues(&xv, &[_]c_int{ 2, 2 }, .complex64);
+        defer _ = m.mlx_array_free(x);
+        const y = test_operands.mlxValues(&yv, &[_]c_int{ 2, 2 }, .float32);
+        defer _ = m.mlx_array_free(y);
+        for ([_]m.mlx_stream{ gpu, cpu }) |st| {
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_where(&out, cond, x, y, st));
+            try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(out));
+            const got = try readC64(out, 4);
+            try expectCloseC64(got[0], .{ .re = 1, .im = 2 }, 0);
+            try expectCloseC64(got[1], .{ .re = -2, .im = 0 }, 0);
+            try expectCloseC64(got[2], .{ .re = 5, .im = 6 }, 0);
+            try expectCloseC64(got[3], .{ .re = -4, .im = 0 }, 0);
+        }
+    }
+
+    // 4. Reductions & Stats: any, all, prod, min, max, sum, mean, var, std, median (GPU + CPU)
+    {
+        const vals = [_]f32{ 1, 2, 3, -1, 0, 0, 2, 4, -2, 1, 1, -1 };
+        const a = test_operands.mlxValues(&vals, &[_]c_int{ 2, 3 }, .complex64);
+        defer _ = m.mlx_array_free(a);
+        for ([_]m.mlx_stream{ gpu, cpu }) |st| {
+            var o_any = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_any);
+            var o_all = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_all);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_any(&o_any, a, false, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_all(&o_all, a, false, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(o_any));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(o_all));
+            try std.testing.expect(m.mlx_array_data_bool(o_any).?[0]);
+            try std.testing.expect(!m.mlx_array_data_bool(o_all).?[0]);
+
+            var o_prod = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_prod);
+            var o_min = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_min);
+            var o_max = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_max);
+            var o_mean = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_mean);
+            var o_var = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_var);
+            var o_std = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_std);
+            var o_med = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o_med);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_prod_axis(&o_prod, a, 1, false, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&o_min, a, 1, false, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&o_max, a, 1, false, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&o_mean, a, 1, false, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_var(&o_var, a, false, 0, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_std(&o_std, a, false, 0, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_median_axis(&o_med, a, 1, false, st));
+            try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(o_var));
+            try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(o_std));
+            const p = try readC64(o_prod, 2);
+            // Row 0 has (0,0) -> prod = (0,0); Row 1: (2+4i)*(-2+1i)*(1-1i) = (-8-6i)*(1-1i) = (-14+2i)
+            try expectCloseC64(p[0], .{ .re = 0, .im = 0 }, 1e-5);
+            try expectCloseC64(p[1], .{ .re = -14, .im = 2 }, 1e-4);
+            const mn = try readC64(o_min, 2);
+            const mx = try readC64(o_max, 2);
+            try expectCloseC64(mn[0], .{ .re = 0, .im = 0 }, 0);
+            try expectCloseC64(mn[1], .{ .re = -2, .im = 1 }, 0);
+            try expectCloseC64(mx[0], .{ .re = 3, .im = -1 }, 0);
+            try expectCloseC64(mx[1], .{ .re = 2, .im = 4 }, 0);
+            const med = try readC64(o_med, 2);
+            try expectCloseC64(med[0], .{ .re = 1, .im = 2 }, 1e-5);
+            try expectCloseC64(med[1], .{ .re = 1, .im = -1 }, 1e-5);
+        }
+    }
+
+    // 5. Scans: cumsum, cumprod, cummin, cummax, logcumsumexp (GPU vs CPU parity)
+    {
+        const vals = [_]f32{ 1, 0.5, -0.5, 1.0, 2.0, -1.0, 0.25, 0.75, 1.5, -0.5, -1.0, 0.25 };
+        const a = test_operands.mlxValues(&vals, &[_]c_int{ 2, 3 }, .complex64);
+        defer _ = m.mlx_array_free(a);
+        const no_dt: m.mlx_optional_dtype = .{ .value = .complex64, .has_value = false };
+        for (0..5) |kind| {
+            for ([_]bool{ false, true }) |rev| {
+                for ([_]bool{ false, true }) |incl| {
+                    var og = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(og);
+                    var oc = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(oc);
+                    const rc_g = switch (kind) {
+                        0 => m.mlx_cumsum_axis(&og, a, 1, rev, incl, no_dt, gpu),
+                        1 => m.mlx_cumprod_axis(&og, a, 1, rev, incl, no_dt, gpu),
+                        2 => m.mlx_cummin_axis(&og, a, 1, rev, incl, gpu),
+                        3 => m.mlx_cummax_axis(&og, a, 1, rev, incl, gpu),
+                        else => m.mlx_logcumsumexp_axis(&og, a, 1, rev, incl, gpu),
+                    };
+                    const rc_c = switch (kind) {
+                        0 => m.mlx_cumsum_axis(&oc, a, 1, rev, incl, no_dt, cpu),
+                        1 => m.mlx_cumprod_axis(&oc, a, 1, rev, incl, no_dt, cpu),
+                        2 => m.mlx_cummin_axis(&oc, a, 1, rev, incl, cpu),
+                        3 => m.mlx_cummax_axis(&oc, a, 1, rev, incl, cpu),
+                        else => m.mlx_logcumsumexp_axis(&oc, a, 1, rev, incl, cpu),
+                    };
+                    try std.testing.expectEqual(@as(c_int, 0), rc_g);
+                    try std.testing.expectEqual(@as(c_int, 0), rc_c);
+                    const gs = try readC64(og, 6);
+                    const cs = try readC64(oc, 6);
+                    for (gs, cs) |g, c| try expectCloseC64(g, c, 1e-4);
+                }
+            }
+        }
+    }
+
+    // 6. Sort, Argsort, Partition, TopK, Unique (GPU vs CPU parity, incl. multi-block N=2048)
+    {
+        const vals = [_]f32{ 2, 1, 1, 3, 1, -2, -1, 0, 2, 1, std.math.nan(f32), 0 };
+        const a = test_operands.mlxValues(&vals, &[_]c_int{6}, .complex64);
+        defer _ = m.mlx_array_free(a);
+        var sg = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sg);
+        var sc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sc);
+        var ag = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ag);
+        var ac = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ac);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sort_axis(&sg, a, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sort_axis(&sc, a, 0, cpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&ag, a, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&ac, a, 0, cpu));
+        const sgs = try readC64(sg, 6);
+        const scs = try readC64(sc, 6);
+        for (sgs, scs) |g, c| try expectCloseC64(g, c, 0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ag));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ac));
+        try std.testing.expectEqualSlices(u32, m.mlx_array_data_uint32(ac).?[0..6], m.mlx_array_data_uint32(ag).?[0..6]);
+
+        // topk
+        var tk = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tk);
+        const no_nan = [_]f32{ 2, 1, 1, 3, 1, -2, -1, 0, 5, -1, 0, 2 };
+        const a2 = test_operands.mlxValues(&no_nan, &[_]c_int{6}, .complex64);
+        defer _ = m.mlx_array_free(a2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_topk_axis(&tk, a2, 2, 0, gpu));
+        const tks = try readC64(tk, 2);
+        try expectCloseC64(tks[0], .{ .re = 2, .im = 1 }, 0);
+        try expectCloseC64(tks[1], .{ .re = 5, .im = -1 }, 0);
+
+        // Multi-block sort (N=2048) GPU vs CPU
+        const big_n: usize = 2048;
+        var big_vals: [big_n * 2]f32 = undefined;
+        for (0..big_n) |i| {
+            big_vals[2 * i] = @floatFromInt(@as(i32, @intCast((i * 73) % 199)) - 100);
+            big_vals[2 * i + 1] = @floatFromInt(@as(i32, @intCast((i * 37) % 101)) - 50);
+        }
+        const ab = test_operands.mlxValues(&big_vals, &[_]c_int{@intCast(big_n)}, .complex64);
+        defer _ = m.mlx_array_free(ab);
+        var bsg = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bsg);
+        var bsc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bsc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sort_axis(&bsg, ab, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sort_axis(&bsc, ab, 0, cpu));
+        const bgs = try readC64(bsg, big_n);
+        const bcs = try readC64(bsc, big_n);
+        for (bgs, bcs) |g, c| try expectCloseC64(g, c, 0);
+    }
+
+    // 7. Random normal (complex64)
+    {
+        var key = m.mlx_array_new();
+        defer _ = m.mlx_array_free(key);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_key(&key, 42));
+        var rn = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rn);
+        const sh = [_]c_int{ 4, 8 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&rn, &sh, 2, .complex64, 0.0, 1.0, key, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(rn));
+        const rns = try readC64(rn, 32);
+        var nonzero_re: usize = 0;
+        var nonzero_im: usize = 0;
+        for (rns) |z| {
+            try std.testing.expect(std.math.isFinite(z.re) and std.math.isFinite(z.im));
+            if (z.re != 0) nonzero_re += 1;
+            if (z.im != 0) nonzero_im += 1;
+        }
+        try std.testing.expect(nonzero_re > 20 and nonzero_im > 20);
+    }
+
+    // 8. Save & Load (.npy + .safetensors C64 + big-endian >c8)
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const alloc = std.testing.allocator;
+        const vals = [_]f32{ 1.5, -2.25, 3.0, 4.5, -0.5, 0.25, 7.0, -8.0 };
+        const a = test_operands.mlxValues(&vals, &[_]c_int{ 2, 2 }, .complex64);
+        defer _ = m.mlx_array_free(a);
+
+        // .npy round-trip
+        const npy_p = try loadTmpPath(tmp, "c64_rt.npy");
+        defer alloc.free(npy_p);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_save(npy_p.ptr, a));
+        var loaded = m.mlx_array_new();
+        defer _ = m.mlx_array_free(loaded);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load(&loaded, npy_p.ptr, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(loaded));
+        const ls = try readC64(loaded, 4);
+        for (0..4) |i| try expectCloseC64(ls[i], .{ .re = vals[2 * i], .im = vals[2 * i + 1] }, 0);
+
+        // .safetensors C64 round-trip
+        const st_p = try loadTmpPath(tmp, "c64_rt.safetensors");
+        defer alloc.free(st_p);
+        const smap = m.mlx_map_string_to_array_new();
+        defer _ = m.mlx_map_string_to_array_free(smap);
+        const mmeta = m.mlx_map_string_to_string_new();
+        defer _ = m.mlx_map_string_to_string_free(mmeta);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(smap, "z", a));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(st_p.ptr, smap, mmeta));
+        var lmap = m.mlx_map_string_to_array_new();
+        defer _ = m.mlx_map_string_to_array_free(lmap);
+        var lmeta = m.mlx_map_string_to_string_new();
+        defer _ = m.mlx_map_string_to_string_free(lmeta);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&lmap, &lmeta, st_p.ptr, gpu));
+        var lz = m.mlx_array_new();
+        defer _ = m.mlx_array_free(lz);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&lz, lmap, "z"));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(lz));
+        const lzs = try readC64(lz, 4);
+        for (0..4) |i| try expectCloseC64(lzs[i], .{ .re = vals[2 * i], .im = vals[2 * i + 1] }, 0);
+
+        // Big-endian >c8 npy load (matches Stock MLX `Load::eval_cpu` `swap_endianness<8>`)
+        var be_bytes: [16]u8 = undefined;
+        const raw_le = std.mem.sliceAsBytes(vals[0..4]);
+        @memcpy(&be_bytes, raw_le);
+        std.mem.reverse(u8, be_bytes[0..8]);
+        std.mem.reverse(u8, be_bytes[8..16]);
+        try writeNpy(tmp, "be_c8", 1, "{'descr': '>c8', 'fortran_order': False, 'shape': (2,), }", &be_bytes);
+        const be_p = try loadTmpPath(tmp, "be_c8");
+        defer alloc.free(be_p);
+        var be_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(be_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load(&be_arr, be_p.ptr, gpu));
+        const bes = try readC64(be_arr, 2);
+        try expectCloseC64(bes[0], .{ .re = 1.5, .im = -2.25 }, 0);
+        try expectCloseC64(bes[1], .{ .re = 3.0, .im = 4.5 }, 0);
+
+        // Fortran-order <c8 npy load (shape (2, 2), transposed view matching Stock)
+        try writeNpy(tmp, "f_c8", 1, "{'descr': '<c8', 'fortran_order': True, 'shape': (2, 2), }", std.mem.sliceAsBytes(&vals));
+        const f_p = try loadTmpPath(tmp, "f_c8");
+        defer alloc.free(f_p);
+        var f_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(f_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load(&f_arr, f_p.ptr, gpu));
+        var f_cont = m.mlx_array_new();
+        defer _ = m.mlx_array_free(f_cont);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&f_cont, f_arr, false, gpu));
+        const fs = try readC64(f_cont, 4);
+        // Column-major [(1.5,-2.25), (3.0,4.5), (-0.5,0.25), (7.0,-8.0)] -> row-major [[e0, e2], [e1, e3]]
+        try expectCloseC64(fs[0], .{ .re = 1.5, .im = -2.25 }, 0);
+        try expectCloseC64(fs[1], .{ .re = -0.5, .im = 0.25 }, 0);
+        try expectCloseC64(fs[2], .{ .re = 3.0, .im = 4.5 }, 0);
+        try expectCloseC64(fs[3], .{ .re = 7.0, .im = -8.0 }, 0);
+    }
+
+    // 9. Indexing: take, take_axis, take_along_axis, scatter_add, scatter_add_axis, scatter(CPU), diag
+    {
+        const vals = [_]f32{ 1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60 };
+        const a = test_operands.mlxValues(&vals, &[_]c_int{ 2, 3 }, .complex64);
+        defer _ = m.mlx_array_free(a);
+        const idx = try makeCast(&[_]f32{ 2, 0 }, &[_]c_int{2}, .int32, gpu);
+        defer _ = m.mlx_array_free(idx);
+
+        for ([_]m.mlx_stream{ gpu, cpu }) |st| {
+            var tk = m.mlx_array_new();
+            defer _ = m.mlx_array_free(tk);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&tk, a, idx, 1, st));
+            var tk_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(tk_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&tk_c, tk, false, st));
+            const tks = try readC64(tk_c, 4);
+            try expectCloseC64(tks[0], .{ .re = 3, .im = 30 }, 0);
+            try expectCloseC64(tks[1], .{ .re = 1, .im = 10 }, 0);
+            try expectCloseC64(tks[2], .{ .re = 6, .im = 60 }, 0);
+            try expectCloseC64(tks[3], .{ .re = 4, .im = 40 }, 0);
+
+            const taa_i = try makeCast(&[_]f32{ 2, 1, 0, 2 }, &[_]c_int{ 2, 2 }, .int32, gpu);
+            defer _ = m.mlx_array_free(taa_i);
+            var taa = m.mlx_array_new();
+            defer _ = m.mlx_array_free(taa);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_along_axis(&taa, a, taa_i, 1, st));
+            const taas = try readC64(taa, 4);
+            try expectCloseC64(taas[0], .{ .re = 3, .im = 30 }, 0);
+            try expectCloseC64(taas[1], .{ .re = 2, .im = 20 }, 0);
+
+            // scatter_add & scatter_add_axis (work on both GPU and CPU!)
+            const sc_i = try makeCast(&[_]f32{ 0, 0, 1 }, &[_]c_int{3}, .int32, gpu);
+            defer _ = m.mlx_array_free(sc_i);
+            const sc_u_v = [_]f32{ 1, 2, 3, 4, 5, 6 };
+            const sc_u = test_operands.mlxValues(&sc_u_v, &[_]c_int{ 3, 1 }, .complex64);
+            defer _ = m.mlx_array_free(sc_u);
+            var z3 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(z3);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z3, &[_]c_int{3}, 1, .complex64, st));
+            const sc_vec = m.mlx_vector_array_new_data(&.{sc_i}, 1);
+            defer _ = m.mlx_vector_array_free(sc_vec);
+            var sc_out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sc_out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add(&sc_out, z3, sc_vec, sc_u, &[_]c_int{0}, 1, st));
+            const scs = try readC64(sc_out, 3);
+            try expectCloseC64(scs[0], .{ .re = 4, .im = 6 }, 1e-5);
+            try expectCloseC64(scs[1], .{ .re = 5, .im = 6 }, 1e-5);
+            try expectCloseC64(scs[2], .{ .re = 0, .im = 0 }, 0);
+
+            var saa_out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(saa_out);
+            const saa_u = test_operands.mlxValues(&sc_u_v, &[_]c_int{3}, .complex64);
+            defer _ = m.mlx_array_free(saa_u);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&saa_out, z3, sc_i, saa_u, 0, st));
+            const saas = try readC64(saa_out, 3);
+            try expectCloseC64(saas[0], .{ .re = 4, .im = 6 }, 1e-5);
+            try expectCloseC64(saas[1], .{ .re = 5, .im = 6 }, 1e-5);
+        }
+
+        // Non-Sum scatter refused on GPU, succeeds on CPU; diag(0-size) succeeds GPU+CPU; diag(1D) succeeds CPU.
+        {
+            var z0 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(z0);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z0, &[_]c_int{0}, 1, .complex64, gpu));
+            var d0 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(d0);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diag(&d0, z0, 2, gpu));
+            try std.testing.expectEqual(@as(c_int, 2), m.mlx_array_dim(d0, 0));
+            try std.testing.expectEqual(@as(c_int, 2), m.mlx_array_dim(d0, 1));
+
+            const d1_v = [_]f32{ 1, 2, 3, 4 };
+            const d1 = test_operands.mlxValues(&d1_v, &[_]c_int{2}, .complex64);
+            defer _ = m.mlx_array_free(d1);
+            var d1_cpu = m.mlx_array_new();
+            defer _ = m.mlx_array_free(d1_cpu);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_diag(&d1_cpu, d1, 0, cpu));
+            const d1s = try readC64(d1_cpu, 4);
+            try expectCloseC64(d1s[0], .{ .re = 1, .im = 2 }, 0);
+            try expectCloseC64(d1s[1], .{ .re = 0, .im = 0 }, 0);
+            try expectCloseC64(d1s[2], .{ .re = 0, .im = 0 }, 0);
+            try expectCloseC64(d1s[3], .{ .re = 3, .im = 4 }, 0);
+        }
+    }
+
+    // 10. Matmul & addmm: GEMV, Steel fused, Steel split-K, batched, mixed float32, GPU vs CPU
+    {
+        const shapes = [_][3]usize{
+            .{ 1, 1, 17 }, // M=1, N=1 (GEMV, never dot_product)
+            .{ 1, 13, 29 }, // GEMV M=1
+            .{ 13, 1, 29 }, // GEMV N=1
+            .{ 17, 19, 23 }, // Steel fused
+            .{ 16, 16, 512 }, // Steel split-K (complex64 partials!)
+        };
+        for (shapes) |sh| {
+            const M = sh[0];
+            const N = sh[1];
+            const K = sh[2];
+            const alloc = std.testing.allocator;
+            const av = try alloc.alloc(f32, M * K * 2);
+            defer alloc.free(av);
+            const bv = try alloc.alloc(f32, K * N * 2);
+            defer alloc.free(bv);
+            const cv = try alloc.alloc(f32, M * N * 2);
+            defer alloc.free(cv);
+            for (0..M * K) |i| {
+                av[2 * i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
+                av[2 * i + 1] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 5)) - 2)) * 0.25;
+            }
+            for (0..K * N) |i| {
+                bv[2 * i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 7)) - 3)) * 0.25;
+                bv[2 * i + 1] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 2) % 5)) - 2)) * 0.25;
+            }
+            for (0..M * N) |i| {
+                cv[2 * i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.5;
+                cv[2 * i + 1] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 5)) - 2)) * 0.5;
+            }
+            const a = test_operands.mlxValues(av, &[_]c_int{ @intCast(M), @intCast(K) }, .complex64);
+            defer _ = m.mlx_array_free(a);
+            const b = test_operands.mlxValues(bv, &[_]c_int{ @intCast(K), @intCast(N) }, .complex64);
+            defer _ = m.mlx_array_free(b);
+            const c = test_operands.mlxValues(cv, &[_]c_int{ @intCast(M), @intCast(N) }, .complex64);
+            defer _ = m.mlx_array_free(c);
+
+            var mg = m.mlx_array_new();
+            defer _ = m.mlx_array_free(mg);
+            var mc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(mc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&mg, a, b, gpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&mc, a, b, cpu));
+            const mgs = try readC64(mg, M * N);
+            const mcs = try readC64(mc, M * N);
+            for (mgs, mcs) |g, r| try expectCloseC64(g, r, 1e-3);
+
+            var ag = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ag);
+            var ac = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ac);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&ag, c, a, b, 1.5, -0.5, gpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&ac, c, a, b, 1.5, -0.5, cpu));
+            const ags = try readC64(ag, M * N);
+            const acs = try readC64(ac, M * N);
+            for (ags, acs) |g, r| try expectCloseC64(g, r, 1e-3);
+        }
+    }
+}
+
+test "gpu: #1484 hadamard CPU f32 accumulation, put_along empty/i64, f64 CPU ops + GPU refusals" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const cpu_s = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu_s);
+    const ctx = try m.getContext();
+
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1484_0001 });
+    defer case.deinit();
+
+    // 1. Hadamard CPU stream f16/bf16 accumulates in f32 (no 2048 + 1 cancellation).
+    {
+        var vals: [24]f32 = @splat(0.0);
+        vals[0] = 2048.0;
+        vals[1] = 1.0;
+        vals[2] = 2048.0;
+        const xf = (try case.mlxInput("had24", .float32, &.{24}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &vals } })).mlx_arr.?;
+        for ([_]m.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            var out_f32 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out_f32);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x, xf, dt, cpu_s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_hadamard_transform(&out, x, .{ .value = 1.0, .has_value = true }, cpu_s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&out_f32, out, .float32, cpu_s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_f32));
+            const p = m.mlx_array_data_float32(out_f32).?;
+            try std.testing.expectEqualSlices(f32, &[_]f32{ 1.0, -1.0, -4096.0, -4096.0, 4096.0, 4096.0, 1.0, -1.0 }, p[0..8]);
+        }
+    }
+
+    // 2. put_along_axis: empty float32 indices + int64/uint64 GPU refused & CPU succeeds.
+    {
+        const sh0 = [_]c_int{0};
+        var a0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a0);
+        var idx0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(idx0);
+        var v0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&a0, &sh0, 1, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&idx0, &sh0, 1, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&v0, &sh0, 1, .float32, s));
+        var o0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&o0, a0, idx0, v0, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(o0, 0));
+
+        const a32 = (try case.mlxInput("put_a", .int32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 10, 20, 30, 40 } } })).mlx_arr.?;
+        const i32_idx = (try case.mlxInput("put_i", .int32, &.{2}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 2, 0 } } })).mlx_arr.?;
+        const v32 = (try case.mlxInput("put_v", .int32, &.{2}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 99, -77 } } })).mlx_arr.?;
+        var a64 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a64);
+        var v64 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v64);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&a64, a32, .int64, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&v64, v32, .int64, s));
+        var gpu_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(gpu_out);
+        try std.testing.expect(m.mlx_put_along_axis(&gpu_out, a64, i32_idx, v64, 0, s) != 0);
+        var cpu_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cpu_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&cpu_out, a64, i32_idx, v64, 0, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cpu_out));
+        const cp = m.mlx_array_data_int64(cpu_out).?;
+        try std.testing.expectEqualSlices(i64, &[_]i64{ -77, 20, 99, 40 }, cp[0..4]);
+    }
+
+    // 3. float64 CPU ops: conv2d precision (1 + 2^-30), random.uniform/truncated_normal exact bits, GPU refusals.
+    {
+        const eps: f64 = 1.0 / 1073741824.0;
+        var ones3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ones3);
+        var eye3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(eye3);
+        var eps_eye = m.mlx_array_new();
+        defer _ = m.mlx_array_free(eps_eye);
+        var cx2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cx2);
+        var cx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cx);
+        const s_one = m.mlx_array_new_double(1.0);
+        defer _ = m.mlx_array_free(s_one);
+        const s_eps = m.mlx_array_new_double(eps);
+        defer _ = m.mlx_array_free(s_eps);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&ones3, &[_]c_int{ 3, 3 }, 2, s_one, .float64, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_eye(&eye3, 3, 3, 0, .float64, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&eps_eye, eye3, s_eps, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cx2, ones3, eps_eye, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&cx, cx2, &[_]c_int{ 1, 3, 3, 1 }, 4, cpu_s));
+
+        const w32_2d = (try case.mlxInput("conv_w", .float32, &.{ 2, 2 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{ 1.0, -1.0, -1.0, 1.0 } } })).mlx_arr.?;
+        var cw_2d = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cw_2d);
+        var cw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cw);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&cw_2d, w32_2d, .float64, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&cw, cw_2d, &[_]c_int{ 1, 2, 2, 1 }, 4, cpu_s));
+
+        var cy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cy);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv2d(&cy, cx, cw, 1, 1, 0, 0, 1, 1, 1, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cy));
+        const cp = m.mlx_array_data_float64(cy).?;
+        try std.testing.expectEqual(2.0 * eps, cp[0]);
+        try std.testing.expectEqual(-eps, cp[1]);
+        try std.testing.expectEqual(-eps, cp[2]);
+        try std.testing.expectEqual(2.0 * eps, cp[3]);
+
+        // Exact Stock MLX 0.33.0 bits for key(0) uniform(0,1,(5,),f64) and truncated_normal(-1,1,(5,),f64).
+        var key = m.mlx_array_new();
+        defer _ = m.mlx_array_free(key);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_key(&key, 0));
+        const z0 = m.mlx_array_new_double(0.0);
+        defer _ = m.mlx_array_free(z0);
+        const o1 = m.mlx_array_new_double(1.0);
+        defer _ = m.mlx_array_free(o1);
+        const m1 = m.mlx_array_new_double(-1.0);
+        defer _ = m.mlx_array_free(m1);
+        const sh5 = [_]c_int{5};
+        var u64_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(u64_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_uniform(&u64_arr, z0, o1, &sh5, 1, .float64, key, cpu_s));
+        const expected_u = [_]u64{
+            0x3fe2624f00000000, 0x3fb9850720000000, 0x3fd92989c0000000, 0x3fec9d1c00000000, 0x3fe31712c0000000,
+        };
+        const up = m.mlx_array_data_float64(u64_arr).?;
+        for (expected_u, 0..) |eu, i| try std.testing.expectEqual(eu, @as(u64, @bitCast(up[i])));
+
+        var tn64_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tn64_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_truncated_normal(&tn64_arr, m1, o1, &sh5, 1, .float64, key, cpu_s));
+        const expected_tn = [_]u64{
+            0x3fc05cf0cca68890, 0xbfe7fdc10d133494, 0xbfc788b94a51adbc, 0x3fe78c6b0bae51ca, 0x3fc53fc67575def4,
+        };
+        const tp = m.mlx_array_data_float64(tn64_arr).?;
+        for (expected_tn, 0..) |et, i| try std.testing.expectEqual(et, @as(u64, @bitCast(tp[i])));
+
+        // GPU refusal check with error handler verifying "float64" + "GPU".
+        const GpuErrCheck = struct {
+            var hit: bool = false;
+            fn cb(msg: [*c]const u8, _: ?*anyopaque) callconv(.c) void {
+                if (msg == null) return;
+                const sl = std.mem.span(msg);
+                if (std.mem.indexOf(u8, sl, "float64") != null and
+                    (std.mem.indexOf(u8, sl, "GPU") != null or std.mem.indexOf(u8, sl, "gpu") != null))
+                {
+                    hit = true;
+                }
+            }
+        };
+        m.mlx_set_error_handler(GpuErrCheck.cb, null, null);
+        defer m.mlx_set_error_handler(null, null, null);
+        var dummy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dummy);
+        GpuErrCheck.hit = false;
+        try std.testing.expect(m.mlx_conv2d(&dummy, cx, cw, 1, 1, 0, 0, 1, 1, 1, s) != 0);
+        try std.testing.expect(GpuErrCheck.hit);
+        GpuErrCheck.hit = false;
+        try std.testing.expect(m.mlx_random_uniform(&dummy, z0, o1, &sh5, 1, .float64, key, s) != 0);
+        try std.testing.expect(GpuErrCheck.hit);
+        GpuErrCheck.hit = false;
+        try std.testing.expect(m.mlx_eye(&dummy, 3, 3, 0, .float64, s) != 0);
+        try std.testing.expect(GpuErrCheck.hit);
+    }
+
+    // 4. f64 isclose f32-rounded tolerance, erfinv strided & -NaN, empty take_axis float index refusal.
+    {
+        const z = m.mlx_array_new_double(0.0);
+        defer _ = m.mlx_array_free(z);
+        const eps10 = m.mlx_array_new_double(1.0000000001e-10);
+        defer _ = m.mlx_array_free(eps10);
+        var ic = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ic);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isclose(&ic, z, eps10, 0.0, 1e-10, false, cpu_s));
+        try std.testing.expect(m.mlx_array_data_bool(ic).?[0]);
+
+        const neg_nan: f64 = @bitCast(@as(u64, 0xfff8000000000000));
+        const nn_scalar = m.mlx_array_new_double(neg_nan);
+        defer _ = m.mlx_array_free(nn_scalar);
+        var nn1_bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn1_bc);
+        var nn1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&nn1_bc, nn_scalar, &[_]c_int{1}, 1, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&nn1, nn1_bc, cpu_s));
+        var er1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(er1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_erfinv(&er1, nn1, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0xfff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er1).?[0])));
+
+        var nn9_bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn9_bc);
+        var nn9 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nn9);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&nn9_bc, nn_scalar, &[_]c_int{9}, 1, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&nn9, nn9_bc, false, cpu_s));
+        var er9 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(er9);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_erfinv(&er9, nn9, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0x7ff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er9).?[0])));
+        try std.testing.expectEqual(@as(u64, 0xfff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(er9).?[8])));
+
+        // Empty f64 take_axis with float index must still refuse.
+        var emp_tbl = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp_tbl);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&emp_tbl, &[_]c_int{ 2, 3 }, 2, .float64, cpu_s));
+        var fidx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fidx);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&fidx, &[_]c_int{0}, 1, .float32, s));
+        var take_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(take_out);
+        try std.testing.expect(m.mlx_take_axis(&take_out, emp_tbl, fidx, 0, cpu_s) != 0);
+
+        // slow_conv_1D/2D/3D FMA discriminator: (-1)*1 + (1+2^-27)*(1+2^-27) == 2^-26 + 2^-54 (0x3e50000010000000),
+        // whereas unfused mul+add gives 2^-26 (0x3e50000000000000).
+        const fma_a: f64 = 1.0 + 0x1p-27;
+        const want_fma_bits: u64 = @bitCast(@mulAdd(f64, fma_a, fma_a, -1.0));
+        const s_m1 = m.mlx_array_new_double(-1.0);
+        defer _ = m.mlx_array_free(s_m1);
+        const s_0 = m.mlx_array_new_double(0.0);
+        defer _ = m.mlx_array_free(s_0);
+        const s_1 = m.mlx_array_new_double(1.0);
+        defer _ = m.mlx_array_free(s_1);
+        const s_fa = m.mlx_array_new_double(fma_a);
+        defer _ = m.mlx_array_free(s_fa);
+        const x_vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ s_m1, s_0, s_fa }, 3);
+        defer _ = m.mlx_vector_array_free(x_vec);
+        const w_vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ s_1, s_fa }, 2);
+        defer _ = m.mlx_vector_array_free(w_vec);
+        var x_1d_raw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_1d_raw);
+        var w_1d_raw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w_1d_raw);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&x_1d_raw, x_vec, 0, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&w_1d_raw, w_vec, 0, cpu_s));
+
+        var x1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x1);
+        var w1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w1);
+        var y1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x1, x_1d_raw, &[_]c_int{ 1, 3, 1 }, 3, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w1, w_1d_raw, &[_]c_int{ 1, 2, 1 }, 3, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y1, x1, w1, &[_]c_int{1}, 1, &[_]c_int{0}, 1, &[_]c_int{0}, 1, &[_]c_int{2}, 1, &[_]c_int{1}, 1, 1, false, cpu_s));
+        try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y1).?[0])));
+
+        var x2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x2);
+        var w2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w2);
+        var y2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x2, x_1d_raw, &[_]c_int{ 1, 3, 1, 1 }, 4, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w2, w_1d_raw, &[_]c_int{ 1, 2, 1, 1 }, 4, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y2, x2, w2, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 1 }, 2, &[_]c_int{ 1, 1 }, 2, 1, false, cpu_s));
+        try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y2).?[0])));
+
+        var x3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x3);
+        var w3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w3);
+        var y3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y3);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&x3, x_1d_raw, &[_]c_int{ 1, 3, 1, 1, 1 }, 5, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&w3, w_1d_raw, &[_]c_int{ 1, 2, 1, 1, 1 }, 5, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv_general(&y3, x3, w3, &[_]c_int{ 1, 1, 1 }, 3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 2, 1, 1 }, 3, &[_]c_int{ 1, 1, 1 }, 3, 1, false, cpu_s));
+        try std.testing.expectEqual(want_fma_bits, @as(u64, @bitCast(m.mlx_array_data_float64(y3).?[0])));
+    }
+
+    try case.finish();
+}
+
+test "gpu: #547 complex64 floor_divide, logsumexp, softmax, 27 astype pairs, and dtype refusals" {
+    const m = qs.mlx;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5470_0001 });
+    defer case.deinit();
+
+    const gpu = m.mlx_default_gpu_stream_new();
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(gpu);
+    defer _ = m.mlx_stream_free(cpu);
+
+    const av = [_]f32{ 0.5, -0.25, -0.4, 0.3, 0.6, 0.2, -0.25, -0.5, 1.25, -0.75, -0.75, 0.5 };
+    const bv = [_]f32{ -0.5, 0.75, 0.25, -0.5, 1.0, 0.25, 0.5, 0.5, -0.25, 1.0, 0.75, -0.25 };
+    const a = test_operands.mlxValues(&av, &[_]c_int{ 2, 3 }, .complex64);
+    const b = test_operands.mlxValues(&bv, &[_]c_int{ 2, 3 }, .complex64);
+    defer _ = m.mlx_array_free(a);
+    defer _ = m.mlx_array_free(b);
+
+    // 1. mlx_floor_divide(complex64) matches mlx_divide bit-for-bit on GPU & CPU.
+    for ([_]m.mlx_stream{ gpu, cpu }) |st| {
+        var fd = m.mlx_array_new();
+        var dv = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fd);
+        defer _ = m.mlx_array_free(dv);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_floor_divide(&fd, a, b, st));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_divide(&dv, a, b, st));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(fd));
+        var fd_buf: [12]f32 = undefined;
+        var dv_buf: [12]f32 = undefined;
+        try readC64F32(fd, 6, &fd_buf);
+        try readC64F32(dv, 6, &dv_buf);
+        for (0..12) |i| try std.testing.expectEqual(@as(u32, @bitCast(dv_buf[i])), @as(u32, @bitCast(fd_buf[i])));
+    }
+
+    // 2. mlx_logsumexp_axis (keepdims false/true) and mlx_logsumexp on complex64.
+    {
+        var lse_ax = m.mlx_array_new();
+        var lse_kd = m.mlx_array_new();
+        var lse_all = m.mlx_array_new();
+        defer _ = m.mlx_array_free(lse_ax);
+        defer _ = m.mlx_array_free(lse_kd);
+        defer _ = m.mlx_array_free(lse_all);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp_axis(&lse_ax, a, 1, false, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp_axis(&lse_kd, a, 1, true, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp(&lse_all, a, false, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(lse_ax));
+        try std.testing.expectEqual(@as(usize, 1), m.mlx_array_ndim(lse_ax));
+        try std.testing.expectEqual(@as(usize, 2), m.mlx_array_ndim(lse_kd));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(lse_all));
+        var b_ax: [4]f32 = undefined;
+        var b_kd: [4]f32 = undefined;
+        var b_all: [2]f32 = undefined;
+        try readC64F32(lse_ax, 2, &b_ax);
+        try readC64F32(lse_kd, 2, &b_kd);
+        try readC64F32(lse_all, 1, &b_all);
+        for (0..4) |i| try std.testing.expectEqual(@as(u32, @bitCast(b_ax[i])), @as(u32, @bitCast(b_kd[i])));
+        try std.testing.expect(std.math.isFinite(b_all[0]) and std.math.isFinite(b_all[1]));
+    }
+
+    // 3. mlx_softmax_axis (precise false/true) and mlx_softmax on complex64; rows sum to 1 + 0i.
+    {
+        var sm0 = m.mlx_array_new();
+        var sm1 = m.mlx_array_new();
+        var sm_all = m.mlx_array_new();
+        var sm_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sm0);
+        defer _ = m.mlx_array_free(sm1);
+        defer _ = m.mlx_array_free(sm_all);
+        defer _ = m.mlx_array_free(sm_sum);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&sm0, a, 1, false, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&sm1, a, 1, true, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax(&sm_all, a, false, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(sm0));
+        var s0_buf: [12]f32 = undefined;
+        var s1_buf: [12]f32 = undefined;
+        try readC64F32(sm0, 6, &s0_buf);
+        try readC64F32(sm1, 6, &s1_buf);
+        for (0..12) |i| try std.testing.expectEqual(@as(u32, @bitCast(s0_buf[i])), @as(u32, @bitCast(s1_buf[i])));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&sm_sum, sm0, 1, false, gpu));
+        var sum_buf: [4]f32 = undefined;
+        try readC64F32(sm_sum, 2, &sum_buf);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_buf[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), sum_buf[1], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_buf[2], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), sum_buf[3], 1e-5);
+    }
+
+    // 4. All 27 mlx_astype pairs involving complex64.
+    {
+        const cv = [_]f32{ 0.0, 1.5, 1.0, -2.5, 2.0, 0.0, 3.0, 4.0, 5.0, -0.5, 0.0, 0.0 };
+        const c = test_operands.mlxValues(&cv, &[_]c_int{ 2, 3 }, .complex64);
+        defer _ = m.mlx_array_free(c);
+        const real_dts = [_]m.mlx_dtype{
+            .bool_, .uint8, .uint16, .uint32, .uint64,
+            .int8, .int16, .int32, .int64,
+            .float16, .float32, .bfloat16,
+        };
+        for (real_dts) |dt| {
+            var to_real = m.mlx_array_new();
+            var back_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(to_real);
+            defer _ = m.mlx_array_free(back_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&to_real, c, dt, gpu));
+            try std.testing.expectEqual(dt, m.mlx_array_dtype(to_real));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(to_real));
+            if (dt == .bool_) {
+                const bp = m.mlx_array_data_bool(to_real).?;
+                // (0, 1.5) is truthy; (0, 0) is falsy.
+                try std.testing.expect(bp[0]);
+                try std.testing.expect(!bp[5]);
+            }
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&back_c, to_real, .complex64, gpu));
+            try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(back_c));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(back_c));
+        }
+        var same_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(same_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&same_c, c, .complex64, gpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(same_c));
+
+        var to_f64 = m.mlx_array_new();
+        var from_f64 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(to_f64);
+        defer _ = m.mlx_array_free(from_f64);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&to_f64, c, .float64, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(to_f64));
+        try std.testing.expectEqual(@as(f64, 3.0), m.mlx_array_data_float64(to_f64).?[3]);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&from_f64, to_f64, .complex64, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(from_f64));
+    }
+
+    // 5. #547 refusals: mlx_negative(bool) and the 11 generic ops Stock MLX refuses on complex64 GPU.
+    {
+        const bv_bool = [_]f32{ 1.0, 0.0, 1.0, 0.0, 1.0, 0.0 };
+        const b_f32 = test_operands.mlxValues(&bv_bool, &[_]c_int{ 2, 3 }, .float32);
+        defer _ = m.mlx_array_free(b_f32);
+        var b_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&b_arr, b_f32, .bool_, gpu));
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_negative(&out, b_arr, gpu) != 0);
+        try std.testing.expect(m.mlx_argmax_axis(&out, a, 1, false, gpu) != 0);
+        try std.testing.expect(m.mlx_bitwise_and(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_bitwise_xor(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_ceil(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_erf(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_floor(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_left_shift(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_remainder(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_right_shift(&out, a, a, gpu) != 0);
+        try std.testing.expect(m.mlx_sigmoid(&out, a, gpu) != 0);
+        try std.testing.expect(m.mlx_to_fp8(&out, a, gpu) != 0);
+    }
+
+    try case.finish();
+}
+
+test "gpu: #1295 float64 CPU reductions, scans, sort, logsumexp, and non-last-axis softmax" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const cpu_s = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu_s);
+    const ctx = try m.getContext();
+
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1295_0001 });
+    defer case.deinit();
+
+    const nan64 = std.math.nan(f64);
+    const inf64 = std.math.inf(f64);
+    const ninf64 = -std.math.inf(f64);
+    const nzero64: f64 = @bitCast(@as(u64, 0x8000000000000000));
+    const qnan_bits: u64 = 0x7ff8000000000000;
+    const no_dt = m.mlx_optional_dtype{ .value = .float32, .has_value = false };
+
+    const H = struct {
+        fn makeF64(vals: []const f64, shape: []const c_int, stream: m.mlx_stream) !m.mlx_array {
+            var elems: [32]m.mlx_array = undefined;
+            for (vals, 0..) |v, i| elems[i] = m.mlx_array_new_double(v);
+            defer for (0..vals.len) |i| {
+                _ = m.mlx_array_free(elems[i]);
+            };
+            const vec = m.mlx_vector_array_new_data(&elems, vals.len);
+            defer _ = m.mlx_vector_array_free(vec);
+            var flat = m.mlx_array_new();
+            defer _ = m.mlx_array_free(flat);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&flat, vec, 0, stream));
+            var out = m.mlx_array_new();
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&out, flat, shape.ptr, shape.len, stream));
+            return out;
+        }
+    };
+
+    // 1. Non-last-axis float64 softmax: row-contiguous, transposed, NaN/-inf, all-axes.
+    {
+        const raw = [_]f64{
+            1.0 + 0x1p-30, 2.0, -3.0, 0.5, 4.0, -1.5, 2.5,
+            1.0,           2.0, -1.0, 0.5, 3.0, -1.5, 2.5,
+            1.0 - 0x1p-30, 2.0, 1.0,  0.5, 2.0, -1.5, 2.5,
+        };
+        const a = try H.makeF64(&raw, &[_]c_int{ 3, 7 }, cpu_s);
+        defer _ = m.mlx_array_free(a);
+
+        // axis=0 row-contiguous: col 0 has 1+2^-30, 1, 1-2^-30 so p[0] > p[1] > p[2] in f64!
+        var sm0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sm0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&sm0, a, 0, false, cpu_s));
+        const p0 = m.mlx_array_data_float64(sm0).?;
+        try std.testing.expect(p0[0] > p0[7] and p0[7] > p0[14]);
+        try std.testing.expect(@abs((p0[0] + p0[7] + p0[14]) - 1.0) < 1e-15);
+
+        // axis=0 transposed (7, 3)
+        var at = m.mlx_array_new();
+        defer _ = m.mlx_array_free(at);
+        var sm_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sm_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&at, a, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&sm_t, at, 0, false, cpu_s));
+        const pt = m.mlx_array_data_float64(sm_t).?;
+        var col0_sum: f64 = 0.0;
+        for (0..7) |r| col0_sum += pt[r * 3];
+        try std.testing.expect(@abs(col0_sum - 1.0) < 1e-15);
+
+        // all-axes softmax
+        var sm_all = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sm_all);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax(&sm_all, a, false, cpu_s));
+        const pa = m.mlx_array_data_float64(sm_all).?;
+        var total: f64 = 0.0;
+        for (0..21) |i| total += pa[i];
+        try std.testing.expect(@abs(total - 1.0) < 1e-15);
+
+        // NaN and -inf on axis=0
+        const edge = [_]f64{
+            ninf64, nan64, 1.0,
+            ninf64, 2.0,   1.0,
+        };
+        const ae = try H.makeF64(&edge, &[_]c_int{ 2, 3 }, cpu_s);
+        defer _ = m.mlx_array_free(ae);
+        var sme = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sme);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&sme, ae, 0, false, cpu_s));
+        const pe = m.mlx_array_data_float64(sme).?;
+        try std.testing.expect(std.math.isNan(pe[0]) and std.math.isNan(pe[3]));
+        try std.testing.expect(std.math.isNan(pe[1]) and std.math.isNan(pe[4]));
+        try std.testing.expectEqual(@as(f64, 0.5), pe[2]);
+        try std.testing.expectEqual(@as(f64, 0.5), pe[5]);
+    }
+
+    // 2. Reductions: reversed negative-stride slice, NaN/signed-zero, all/any, empty, mean/var/std/logsumexp.
+    {
+        const vals = [_]f64{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+        const a = try H.makeF64(&vals, &[_]c_int{ 2, 3 }, cpu_s);
+        defer _ = m.mlx_array_free(a);
+
+        // Reversed negative-stride slice sum along axis=1
+        var rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev);
+        var rsum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rsum);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev, a, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ -3, -4 }, 2, &[_]c_int{ -1, -1 }, 2, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&rsum, rev, 1, false, cpu_s));
+        const rsp = m.mlx_array_data_float64(rsum).?;
+        try std.testing.expectEqual(@as(f64, 15.0), rsp[0]);
+        try std.testing.expectEqual(@as(f64, 6.0), rsp[1]);
+
+        // NaN and signed-zero max/min + all/any
+        const zvals = [_]f64{ nzero64, 0.0, nan64, nzero64, nzero64, -1.0 };
+        const az = try H.makeF64(&zvals, &[_]c_int{ 2, 3 }, cpu_s);
+        defer _ = m.mlx_array_free(az);
+        var mx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(mx);
+        var any_a = m.mlx_array_new();
+        defer _ = m.mlx_array_free(any_a);
+        var all_a = m.mlx_array_new();
+        defer _ = m.mlx_array_free(all_a);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&mx, az, 1, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_any_axis(&any_a, az, 1, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_all_axis(&all_a, az, 1, false, cpu_s));
+        try std.testing.expect(std.math.isNan(m.mlx_array_data_float64(mx).?[0]));
+        try std.testing.expectEqual(@as(u64, 0x8000000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(mx).?[1])));
+        try std.testing.expect(m.mlx_array_data_bool(any_a).?[0]);
+        try std.testing.expect(m.mlx_array_data_bool(any_a).?[1]);
+        try std.testing.expect(!m.mlx_array_data_bool(all_a).?[0]);
+        try std.testing.expect(!m.mlx_array_data_bool(all_a).?[1]);
+
+        // Empty sum/prod/all/any
+        var emp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&emp, &[_]c_int{ 2, 0 }, 2, .float64, cpu_s));
+        var es = m.mlx_array_new();
+        defer _ = m.mlx_array_free(es);
+        var ep = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ep);
+        var eall = m.mlx_array_new();
+        defer _ = m.mlx_array_free(eall);
+        var eany = m.mlx_array_new();
+        defer _ = m.mlx_array_free(eany);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&es, emp, 1, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_prod_axis(&ep, emp, 1, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_all_axis(&eall, emp, 1, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_any_axis(&eany, emp, 1, false, cpu_s));
+        try std.testing.expectEqual(@as(f64, 0.0), m.mlx_array_data_float64(es).?[0]);
+        try std.testing.expectEqual(@as(f64, 1.0), m.mlx_array_data_float64(ep).?[0]);
+        try std.testing.expect(m.mlx_array_data_bool(eall).?[0]);
+        try std.testing.expect(!m.mlx_array_data_bool(eany).?[0]);
+
+        // mean, var, std, logsumexp
+        var mn = m.mlx_array_new();
+        defer _ = m.mlx_array_free(mn);
+        var vr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vr);
+        var sd = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sd);
+        var lse0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(lse0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&mn, a, 1, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_var_axis(&vr, a, 1, false, 1, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_std_axis(&sd, a, 1, false, 1, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp_axis(&lse0, a, 0, false, cpu_s));
+        try std.testing.expectEqual(@as(f64, 2.0), m.mlx_array_data_float64(mn).?[0]);
+        try std.testing.expectEqual(@as(f64, 1.0), m.mlx_array_data_float64(vr).?[0]);
+        try std.testing.expectEqual(@as(f64, 1.0), m.mlx_array_data_float64(sd).?[0]);
+        try std.testing.expect(@abs(m.mlx_array_data_float64(lse0).?[0] - (4.0 + std.math.log1p(@exp(@as(f64, -3.0))))) < 1e-15);
+    }
+
+    // 3. Argmax/argmin, scans, sort/argsort/median/topk.
+    {
+        const svals = [_]f64{ 3.0, nan64, 1.0, 3.0, -2.0 };
+        const a = try H.makeF64(&svals, &[_]c_int{5}, cpu_s);
+        defer _ = m.mlx_array_free(a);
+
+        var amx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(amx);
+        var amn = m.mlx_array_new();
+        defer _ = m.mlx_array_free(amn);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&amx, a, 0, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmin_axis(&amn, a, 0, false, cpu_s));
+        // Stock argmax/argmin return the first NaN index when present (index 1).
+        try std.testing.expectEqual(@as(u32, 1), m.mlx_array_data_uint32(amx).?[0]);
+        try std.testing.expectEqual(@as(u32, 1), m.mlx_array_data_uint32(amn).?[0]);
+
+        const fin_ties = [_]f64{ 3.0, 1.0, 3.0, -2.0 };
+        const aft = try H.makeF64(&fin_ties, &[_]c_int{4}, cpu_s);
+        defer _ = m.mlx_array_free(aft);
+        var fmx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fmx);
+        var fmn = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fmn);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&fmx, aft, 0, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmin_axis(&fmn, aft, 0, false, cpu_s));
+        try std.testing.expectEqual(@as(u32, 0), m.mlx_array_data_uint32(fmx).?[0]);
+        try std.testing.expectEqual(@as(u32, 3), m.mlx_array_data_uint32(fmn).?[0]);
+
+        // Scans (cummax propagates canonical qNaN, cumsum reverse exclusive)
+        var cmx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cmx);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&cmx, a, 0, false, true, cpu_s));
+        const cmxp = m.mlx_array_data_float64(cmx).?;
+        try std.testing.expectEqual(@as(f64, 3.0), cmxp[0]);
+        try std.testing.expectEqual(qnan_bits, @as(u64, @bitCast(cmxp[1])));
+        try std.testing.expectEqual(qnan_bits, @as(u64, @bitCast(cmxp[4])));
+
+        const sc = [_]f64{ 1.0, 2.0, 3.0, 4.0 };
+        const asc = try H.makeF64(&sc, &[_]c_int{4}, cpu_s);
+        defer _ = m.mlx_array_free(asc);
+        var cs_re = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cs_re);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cumsum_axis(&cs_re, asc, 0, true, false, no_dt, cpu_s));
+        const csp = m.mlx_array_data_float64(cs_re).?;
+        try std.testing.expectEqualSlices(f64, &[_]f64{ 9.0, 7.0, 4.0, 0.0 }, csp[0..4]);
+
+        // Sort (NaN last) & argsort (stable ties) & median & topk
+        var srt = m.mlx_array_new();
+        defer _ = m.mlx_array_free(srt);
+        var asrt = m.mlx_array_new();
+        defer _ = m.mlx_array_free(asrt);
+        var med = m.mlx_array_new();
+        defer _ = m.mlx_array_free(med);
+        var tk = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tk);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sort_axis(&srt, a, 0, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&asrt, a, 0, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_median_axis(&med, asc, 0, false, cpu_s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_topk_axis(&tk, asc, 1, 0, cpu_s));
+        const sp = m.mlx_array_data_float64(srt).?;
+        try std.testing.expectEqual(@as(f64, -2.0), sp[0]);
+        try std.testing.expectEqual(@as(f64, 1.0), sp[1]);
+        try std.testing.expectEqual(@as(f64, 3.0), sp[2]);
+        try std.testing.expectEqual(@as(f64, 3.0), sp[3]);
+        try std.testing.expect(std.math.isNan(sp[4]));
+        try std.testing.expectEqualSlices(u32, &[_]u32{ 4, 2, 0, 3, 1 }, m.mlx_array_data_uint32(asrt).?[0..5]);
+        try std.testing.expectEqual(@as(f64, 2.5), m.mlx_array_data_float64(med).?[0]);
+        try std.testing.expectEqual(@as(f64, 4.0), m.mlx_array_data_float64(tk).?[0]);
+    }
+
+    // 4. GPU refusal checks for #1295 float64 ops.
+    {
+        const GpuErr = struct {
+            var hit: bool = false;
+            fn cb(msg: [*c]const u8, _: ?*anyopaque) callconv(.c) void {
+                if (msg == null) return;
+                const sl = std.mem.span(msg);
+                if (std.mem.indexOf(u8, sl, "float64") != null and
+                    (std.mem.indexOf(u8, sl, "GPU") != null or std.mem.indexOf(u8, sl, "gpu") != null))
+                {
+                    hit = true;
+                }
+            }
+        };
+        m.mlx_set_error_handler(GpuErr.cb, null, null);
+        defer m.mlx_set_error_handler(null, null, null);
+
+        const gvals = [_]f64{ 1.0, 2.0, 3.0, 4.0 };
+        const ga = try H.makeF64(&gvals, &[_]c_int{ 2, 2 }, cpu_s);
+        defer _ = m.mlx_array_free(ga);
+        var dummy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dummy);
+
+        // Explicit per-call assertions so each call resets `hit`.
+        GpuErr.hit = false;
+        try std.testing.expect(m.mlx_softmax_axis(&dummy, ga, 0, false, s) != 0);
+        try std.testing.expect(GpuErr.hit);
+        GpuErr.hit = false;
+        try std.testing.expect(m.mlx_sum_axis(&dummy, ga, 0, false, s) != 0);
+        try std.testing.expect(GpuErr.hit);
+        GpuErr.hit = false;
+        try std.testing.expect(m.mlx_logsumexp_axis(&dummy, ga, 0, false, s) != 0);
+        try std.testing.expect(GpuErr.hit);
+        GpuErr.hit = false;
+        try std.testing.expect(m.mlx_argmax_axis(&dummy, ga, 0, false, s) != 0);
+        try std.testing.expect(GpuErr.hit);
+        GpuErr.hit = false;
+        try std.testing.expect(m.mlx_cumsum_axis(&dummy, ga, 0, false, true, no_dt, s) != 0);
+        try std.testing.expect(GpuErr.hit);
+        GpuErr.hit = false;
+        try std.testing.expect(m.mlx_sort_axis(&dummy, ga, 0, s) != 0);
+        try std.testing.expect(GpuErr.hit);
+        GpuErr.hit = false;
+        try std.testing.expect(m.mlx_median_axis(&dummy, ga, 0, false, s) != 0);
+        try std.testing.expect(GpuErr.hit);
+    }
+
+    // 5. Exact sign-bit and NaN-bit max/min lane (vmaxnmq/vminnmq) vs scalar (Simd<double,1>) rules.
+    {
+        const nnan64: f64 = @bitCast(@as(u64, 0xfff8000000000000));
+        const pnan2_64: f64 = @bitCast(@as(u64, 0x7ff8000000000042));
+        const pzero_bits: u64 = 0x0000000000000000;
+        const nzero_bits: u64 = 0x8000000000000000;
+
+        // Scalar path: tie keeps x; NaN in acc wins.
+        const a_nz_pz = try H.makeF64(&[_]f64{ nzero64, 0.0 }, &[_]c_int{2}, cpu_s);
+        defer _ = m.mlx_array_free(a_nz_pz);
+        const a_pz_nz = try H.makeF64(&[_]f64{ 0.0, nzero64 }, &[_]c_int{2}, cpu_s);
+        defer _ = m.mlx_array_free(a_pz_nz);
+        const a_nan = try H.makeF64(&[_]f64{ nan64, nnan64 }, &[_]c_int{2}, cpu_s);
+        defer _ = m.mlx_array_free(a_nan);
+        const a_nnan = try H.makeF64(&[_]f64{ nnan64, nan64 }, &[_]c_int{2}, cpu_s);
+        defer _ = m.mlx_array_free(a_nnan);
+
+        var r = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max(&r, a_nz_pz, false, cpu_s));
+        try std.testing.expectEqual(pzero_bits, @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max(&r, a_pz_nz, false, cpu_s));
+        try std.testing.expectEqual(nzero_bits, @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_min(&r, a_nz_pz, false, cpu_s));
+        try std.testing.expectEqual(pzero_bits, @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max(&r, a_nan, false, cpu_s));
+        try std.testing.expectEqual(qnan_bits, @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max(&r, a_nnan, false, cpu_s));
+        try std.testing.expectEqual(@as(u64, 0xfff8000000000000), @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+
+        // 4-lane SIMD path (vmaxnmq/vminnmq): max(+0,-0)=+0, min(-0,+0)=-0.
+        const lane_max_in = try H.makeF64(&[_]f64{ 0.0, ninf64, ninf64, ninf64, nzero64, ninf64, ninf64, ninf64 }, &[_]c_int{8}, cpu_s);
+        defer _ = m.mlx_array_free(lane_max_in);
+        const lane_min_in = try H.makeF64(&[_]f64{ nzero64, inf64, inf64, inf64, 0.0, inf64, inf64, inf64 }, &[_]c_int{8}, cpu_s);
+        defer _ = m.mlx_array_free(lane_min_in);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max(&r, lane_max_in, false, cpu_s));
+        try std.testing.expectEqual(pzero_bits, @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_min(&r, lane_min_in, false, cpu_s));
+        try std.testing.expectEqual(nzero_bits, @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+
+        // Strided [2, 5] axis=0: cols 0-3 use 4-lane vmaxnmq/vminnmq (preserving NaN payload), col 4 uses scalar.
+        const s25 = try H.makeF64(&[_]f64{
+            0.0,     nzero64, pnan2_64, nnan64, nzero64,
+            nzero64, 0.0,     nnan64,   nan64,  0.0,
+        }, &[_]c_int{ 2, 5 }, cpu_s);
+        defer _ = m.mlx_array_free(s25);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&r, s25, 0, false, cpu_s));
+        const mp = m.mlx_array_data_float64(r).?;
+        try std.testing.expectEqualSlices(u64, &[_]u64{ pzero_bits, pzero_bits, 0x7ff8000000000042, 0xfff8000000000000, pzero_bits }, &[_]u64{
+            @bitCast(mp[0]), @bitCast(mp[1]), @bitCast(mp[2]), @bitCast(mp[3]), @bitCast(mp[4]),
+        });
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&r, s25, 0, false, cpu_s));
+        const np = m.mlx_array_data_float64(r).?;
+        try std.testing.expectEqualSlices(u64, &[_]u64{ nzero_bits, nzero_bits, 0x7ff8000000000042, 0xfff8000000000000, pzero_bits }, &[_]u64{
+            @bitCast(np[0]), @bitCast(np[1]), @bitCast(np[2]), @bitCast(np[3]), @bitCast(np[4]),
+        });
+    }
+
+    try case.finish();
+}
+
+test "gpu: #1457 MLX port follow-ups (copy isolation, unary bool/int, slice, slice_update, reduce, slogdet, numel)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    const cpu = m.mlx_default_cpu_stream_new();
+
+    // 1. #3: mlx_copy preserves broadcast strides (stride 0 kept) AND never aliases its source
+    //    under writable host/numpy views (`arrayDataRaw(a, true)` / `qs_mlx_array_writable_data`)
+    //    or `mlx_slice_update` (donated and non-donated) in either direction, before and after eval.
+    {
+        var sc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&sc, &.{}, 0, .float32, s));
+        var bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bc);
+        const bc_sh = [_]c_int{ 64, 5 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&bc, sc, &bc_sh, 2, s));
+        var cp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp, bc, s));
+        const cp_st = m.mlx_array_strides(cp);
+        try std.testing.expectEqual(@as(usize, 0), cp_st[0]);
+        try std.testing.expectEqual(@as(usize, 0), cp_st[1]);
+
+        var sum2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sum2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&sum2, cp, cp, s));
+        // Because cp kept stride 0 (data_size=1), cp+cp takes ScalarScalar -> stride 0 preserved!
+        const s2_st = m.mlx_array_strides(sum2);
+        try std.testing.expectEqual(@as(usize, 0), s2_st[0]);
+        try std.testing.expectEqual(@as(usize, 0), s2_st[1]);
+        var sum2_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sum2_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&sum2_c, sum2, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sum2_c));
+        const p = m.mlx_array_data_float32(sum2_c).?;
+        for (0..320) |i| try std.testing.expectEqual(@as(f32, 2.0), p[i]);
+
+        // Writing through writable pointer of `sc` must NOT mutate `cp`, and vice versa.
+        const sc_wp: [*]f32 = @ptrCast(@alignCast(m.arrayDataRaw(sc, true).?));
+        sc_wp[0] = 77.0;
+        var cp_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cp_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&cp_c, cp, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp_c));
+        try std.testing.expectEqual(@as(f32, 1.0), m.mlx_array_data_float32(cp_c).?[0]);
+
+        const cp_wp: [*]f32 = @ptrCast(@alignCast(m.arrayDataRaw(cp, true).?));
+        cp_wp[0] = 55.0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sc));
+        try std.testing.expectEqual(@as(f32, 77.0), m.mlx_array_data_float32(sc).?[0]);
+    }
+
+    // 1b. #3 full isolation matrix: write through writable host/numpy pointer (`arrayDataRaw(a, true)`),
+    //     `slice_update` on source (donated & out-of-place), `slice_update` on copy (donated & out-of-place),
+    //     each tested BOTH before and after `mlx_array_eval`.
+    {
+        const orig = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+        const patch_src = test_operands.mlxValues(&[_]f32{ 91.0, 92.0 }, &[_]c_int{2}, .float32);
+        defer _ = m.mlx_array_free(patch_src);
+        const patch_cp = test_operands.mlxValues(&[_]f32{ -41.0, -42.0 }, &[_]c_int{2}, .float32);
+        defer _ = m.mlx_array_free(patch_cp);
+        const st1 = [_]c_int{1};
+        const sp1 = [_]c_int{3};
+        const sr1 = [_]c_int{1};
+
+        for ([_]bool{ false, true }) |eval_first| {
+            // (a) Writable view write on source -> copy must NOT see it.
+            {
+                var src = m.mlx_array_new();
+                defer _ = m.mlx_array_free(src);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&src, 1.0, 9.0, 1.0, .float32, s));
+                var cp = m.mlx_array_new();
+                defer _ = m.mlx_array_free(cp);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp, src, s));
+                if (eval_first) {
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp));
+                }
+                const wp: [*]f32 = @ptrCast(@alignCast(m.arrayDataRaw(src, true).?));
+                wp[0] = 999.0;
+                wp[7] = -999.0;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp));
+                try std.testing.expectEqualSlices(f32, &orig, m.mlx_array_data_float32(cp).?[0..8]);
+            }
+            // (b) Writable view write on copy -> source must NOT see it.
+            {
+                var src = m.mlx_array_new();
+                defer _ = m.mlx_array_free(src);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&src, 1.0, 9.0, 1.0, .float32, s));
+                var cp = m.mlx_array_new();
+                defer _ = m.mlx_array_free(cp);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp, src, s));
+                if (eval_first) {
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp));
+                }
+                const wp: [*]f32 = @ptrCast(@alignCast(m.arrayDataRaw(cp, true).?));
+                wp[2] = 777.0;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+                try std.testing.expectEqualSlices(f32, &orig, m.mlx_array_data_float32(src).?[0..8]);
+            }
+            // (c) Donated `src = slice_update(src, ...)` -> copy must NOT see it.
+            {
+                var src = m.mlx_array_new();
+                defer _ = m.mlx_array_free(src);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&src, 1.0, 9.0, 1.0, .float32, s));
+                var cp = m.mlx_array_new();
+                defer _ = m.mlx_array_free(cp);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp, src, s));
+                if (eval_first) {
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp));
+                }
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&src, src, patch_src, &st1, 1, &sp1, 1, &sr1, 1, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp));
+                try std.testing.expectEqual(@as(f32, 91.0), m.mlx_array_data_float32(src).?[1]);
+                try std.testing.expectEqual(@as(f32, 92.0), m.mlx_array_data_float32(src).?[2]);
+                try std.testing.expectEqualSlices(f32, &orig, m.mlx_array_data_float32(cp).?[0..8]);
+            }
+            // (d) Donated `cp = slice_update(cp, ...)` -> source must NOT see it.
+            {
+                var src = m.mlx_array_new();
+                defer _ = m.mlx_array_free(src);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&src, 1.0, 9.0, 1.0, .float32, s));
+                var cp = m.mlx_array_new();
+                defer _ = m.mlx_array_free(cp);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp, src, s));
+                if (eval_first) {
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp));
+                }
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&cp, cp, patch_cp, &st1, 1, &sp1, 1, &sr1, 1, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp));
+                try std.testing.expectEqual(@as(f32, -41.0), m.mlx_array_data_float32(cp).?[1]);
+                try std.testing.expectEqual(@as(f32, -42.0), m.mlx_array_data_float32(cp).?[2]);
+                try std.testing.expectEqualSlices(f32, &orig, m.mlx_array_data_float32(src).?[0..8]);
+            }
+        }
+
+        // (e) float64 CPU copy preserves broadcast layout AND isolates writable host pointers in both directions.
+        {
+            const f64_in = test_operands.mlxValues(&[_]f32{ 1.5, 2.5, 3.5, 4.5 }, &[_]c_int{4}, .float32);
+            defer _ = m.mlx_array_free(f64_in);
+            var src64 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(src64);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&src64, f64_in, .float64, cpu));
+            var cp64 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(cp64);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp64, src64, cpu));
+            const s64_wp: [*]f64 = @ptrCast(@alignCast(m.arrayDataRaw(src64, true).?));
+            s64_wp[0] = 88.0;
+            try std.testing.expectEqual(@as(f64, 1.5), m.mlx_array_data_float64(cp64).?[0]);
+            const c64_wp: [*]f64 = @ptrCast(@alignCast(m.arrayDataRaw(cp64, true).?));
+            c64_wp[1] = -33.0;
+            try std.testing.expectEqual(@as(f64, 2.5), m.mlx_array_data_float64(src64).?[1]);
+        }
+    }
+
+    // 2. #3: bool abs/sign/square and int floor/ceil/round(0) dispatch through Stock unary kernels.
+    {
+        const bvals = [_]bool{ true, false, true, false, true };
+        const bsh = [_]c_int{5};
+        const ba_f = test_operands.mlxValues(&[_]f32{ 1, 0, 1, 0, 1 }, &bsh, .float32);
+        defer _ = m.mlx_array_free(ba_f);
+        var ba = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ba);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ba, ba_f, .bool_, s));
+        var o_abs = m.mlx_array_new();
+        var o_sign = m.mlx_array_new();
+        var o_sq = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o_abs);
+        defer _ = m.mlx_array_free(o_sign);
+        defer _ = m.mlx_array_free(o_sq);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_abs(&o_abs, ba, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sign(&o_sign, ba, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_square(&o_sq, ba, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        try std.testing.expectEqualSlices(bool, &bvals, m.mlx_array_data_bool(o_abs).?[0..5]);
+        try std.testing.expectEqualSlices(bool, &bvals, m.mlx_array_data_bool(o_sign).?[0..5]);
+        try std.testing.expectEqualSlices(bool, &bvals, m.mlx_array_data_bool(o_sq).?[0..5]);
+
+        const ivals = [_]i32{ -7, -1, 0, 3, 42 };
+        const ia_f = test_operands.mlxValues(&[_]f32{ -7, -1, 0, 3, 42 }, &bsh, .float32);
+        defer _ = m.mlx_array_free(ia_f);
+        var ia = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ia);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ia, ia_f, .int32, s));
+        var o_fl = m.mlx_array_new();
+        var o_ce = m.mlx_array_new();
+        var o_rd = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o_fl);
+        defer _ = m.mlx_array_free(o_ce);
+        defer _ = m.mlx_array_free(o_rd);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_floor(&o_fl, ia, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ceil(&o_ce, ia, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_round(&o_rd, ia, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        try std.testing.expectEqualSlices(i32, &ivals, m.mlx_array_data_int32(o_fl).?[0..5]);
+        try std.testing.expectEqualSlices(i32, &ivals, m.mlx_array_data_int32(o_ce).?[0..5]);
+        try std.testing.expectEqualSlices(i32, &ivals, m.mlx_array_data_int32(o_rd).?[0..5]);
+    }
+
+    // 3. #10 & #2: negative-step mlx_slice preserves negative stride view, and sum(axis=1)
+    //    reduces directly over reversed axis 0 without pre-copying.
+    {
+        var ar = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ar);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&ar, 0.0, 64.0 * 128.0, 1.0, .float32, s));
+        var mat = m.mlx_array_new();
+        defer _ = m.mlx_array_free(mat);
+        const msh = [_]c_int{ 64, 128 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&mat, ar, &msh, 2, s));
+
+        var rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev);
+        const st2 = [_]c_int{ 63, 0 };
+        const sp2 = [_]c_int{ -65, 128 };
+        const sr2 = [_]c_int{ -1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rev, mat, &st2, 2, &sp2, 2, &sr2, 2, s));
+        const rev_t = m.arrayTensorForTest(rev).?;
+        try std.testing.expectEqual(@as(i64, -128), rev_t.strides[0]);
+        try std.testing.expectEqual(@as(i64, 1), rev_t.strides[1]);
+
+        var rsum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rsum);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&rsum, rev, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(rsum));
+        const sp = m.mlx_array_data_float32(rsum).?;
+        for (0..64) |row| {
+            const orig_row: f32 = @floatFromInt(63 - row);
+            const expected: f32 = orig_row * 16384.0 + 8128.0;
+            try std.testing.expectEqual(expected, sp[row]);
+        }
+    }
+
+    // 4. #9: mlx_slice_update full-overwrite returns broadcast view (zero stride preserved),
+    //    and size-1 output dim simplifies step > 1 to full-overwrite.
+    {
+        var base = m.mlx_array_new();
+        defer _ = m.mlx_array_free(base);
+        const sh = [_]c_int{ 4, 5 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&base, &sh, 2, .float32, s));
+        const upd_v = [_]f32{3.5};
+        const upd = test_operands.mlxValues(&upd_v, &.{}, .float32);
+        defer _ = m.mlx_array_free(upd);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const st = [_]c_int{ 0, 0 };
+        const sp = [_]c_int{ 4, 5 };
+        const sr = [_]c_int{ 1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, base, upd, &st, 2, &sp, 2, &sr, 2, s));
+        const ost = m.mlx_array_strides(out);
+        try std.testing.expectEqual(@as(usize, 0), ost[0]);
+        try std.testing.expectEqual(@as(usize, 0), ost[1]);
+
+        // Size-1 axis with step=5 simplifies step to 1 -> full overwrite returns broadcast view!
+        var base1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(base1);
+        const sh1 = [_]c_int{ 1, 5 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&base1, &sh1, 2, .float32, s));
+        var out1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out1);
+        const sp1 = [_]c_int{ 1, 5 };
+        const sr1 = [_]c_int{ 5, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out1, base1, upd, &st, 2, &sp1, 2, &sr1, 2, s));
+        const o1st = m.mlx_array_strides(out1);
+        try std.testing.expectEqual(@as(usize, 0), o1st[0]);
+        try std.testing.expectEqual(@as(usize, 0), o1st[1]);
+    }
+
+    // 5. #18: slogdet on small 2x2 matrix with NaN returns sign == 0.0 (matching Stock sign(NaN) == 0).
+    {
+        const mat_nan = [_]f32{ std.math.nan(f32), 1.0, 2.0, 3.0 };
+        const msh = [_]c_int{ 2, 2 };
+        const a = test_operands.mlxValues(&mat_nan, &msh, .float32);
+        defer _ = m.mlx_array_free(a);
+        var sign = m.mlx_array_new();
+        var logabsdet = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sign);
+        defer _ = m.mlx_array_free(logabsdet);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_slogdet(&sign, &logabsdet, a, cpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sign));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(logabsdet));
+        const sign_v = m.mlx_array_data_float32(sign).?[0];
+        const log_v = m.mlx_array_data_float32(logabsdet).?[0];
+        try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(sign_v)));
+        try std.testing.expect(std.math.isNan(log_v));
+    }
+
+    // 6. #21: mlx_number_of_elements float16 inverted=true uses single f64 -> f16 rounding (0x07e9 for N=8283).
+    {
+        var arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(arr);
+        const sh = [_]c_int{8283};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&arr, &sh, 1, .float32, s));
+        var numel = m.mlx_array_new();
+        defer _ = m.mlx_array_free(numel);
+        const ax = [_]c_int{0};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_number_of_elements(&numel, arr, &ax, 1, true, .float16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(numel));
+        const raw_bits: u16 = @as([*]const u16, @ptrCast(m.mlx_array_data_float16(numel).?))[0];
+        try std.testing.expectEqual(@as(u16, 0x07e9), raw_bits);
+    }
+}
+
+// ── #1457 HostView: every host loop over a strided view, on reversed views ──────────────────────
+//
+// Each case runs one host path on a reversed view of a [3, 4] array (reversed in dim 0, in the last
+// dim, and a reversed view of a reversed view) and on a contiguous array holding the same values in
+// the same order, and requires bit-identical results.
+
+const HvDt = enum { f32, f64, c64, bool_, uint8, int32, int64 };
+const HvRev = enum { dim0, last, rev_of_rev };
+const HvOp = enum {
+    pad_constant,
+    pad_reflect,
+    pad_constant_gpu,
+    concatenate,
+    copy,
+    contiguous,
+    negative,
+    exp,
+    greater,
+    where_val,
+    where_cond_c64,
+    where_cond_f64,
+    add,
+    subtract,
+    add_gpu,
+    add_f64_scalar,
+    real,
+    conjugate,
+    astype_f32,
+    astype_f64,
+    astype_c64,
+    sum_axis0,
+    cumsum_axis0,
+    cumsum_axis1_rev_excl,
+    sort_axis1,
+    argsort_axis1,
+    take_axis1,
+    take_axis1_f64_idx,
+    gather_f64,
+    gather_f64_idx,
+    gather_c64,
+    gather_c64_s1,
+    gather_c64_idx,
+    take_along_axis1,
+    take_along_axis1_c64_idx,
+    put_along_axis1,
+    put_along_axis1_c64_idx,
+    put_along_axis1_i64_idx,
+    scatter_c64,
+    scatter_c64_idx,
+    matmul,
+    random_uniform,
+    to_fp8,
+    from_fp8,
+    fftn,
+    fftn_pad,
+    rfftn,
+    rfftn2,
+    irfftn,
+    irfftn2,
+    tostring,
+};
+const HvCase = struct { op: HvOp, dt: HvDt, site: []const u8 };
+
+/// One row per migrated host path (`site` names the function the case reaches).
+const hv_cases = [_]HvCase{
+    .{ .op = .pad_constant, .dt = .f64, .site = "mlx.zig padHostF64 (constant)" },
+    .{ .op = .pad_reflect, .dt = .f64, .site = "mlx.zig padHostF64 (reflect)" },
+    .{ .op = .concatenate, .dt = .f64, .site = "mlx.zig concatenateHostF64" },
+    .{ .op = .copy, .dt = .f64, .site = "mlx.zig copyHostF64PreserveLayout -> copyHostF64Contiguous" },
+    .{ .op = .contiguous, .dt = .f64, .site = "mlx.zig mlx_contiguous f64" },
+    .{ .op = .negative, .dt = .f64, .site = "mlx.zig mlx_negative f64" },
+    .{ .op = .exp, .dt = .f64, .site = "mlx.zig runHostF64Unary" },
+    .{ .op = .greater, .dt = .f64, .site = "mlx.zig runCompareOpHostF64" },
+    .{ .op = .where_val, .dt = .f64, .site = "mlx.zig mlx_where f64 (reversed data)" },
+    .{ .op = .where_cond_f64, .dt = .bool_, .site = "mlx.zig mlx_where f64 (reversed cond)" },
+    .{ .op = .add, .dt = .f64, .site = "mlx.zig runBinaryOpHostF64 general" },
+    .{ .op = .astype_f32, .dt = .f64, .site = "mlx.zig mlx_astype f64 -> f32" },
+    .{ .op = .take_axis1, .dt = .f64, .site = "mlx.zig runHostF64TakeAxis (reversed table)" },
+    .{ .op = .take_axis1_f64_idx, .dt = .int32, .site = "mlx.zig runHostF64TakeAxis (reversed indices)" },
+    .{ .op = .gather_f64, .dt = .f64, .site = "mlx.zig runGatherHostF64 (reversed src)" },
+    .{ .op = .gather_f64_idx, .dt = .int32, .site = "mlx.zig runGatherHostF64 (reversed indices)" },
+    .{ .op = .matmul, .dt = .f64, .site = "mlx.zig runMatmulHostF64" },
+    .{ .op = .random_uniform, .dt = .f64, .site = "mlx.zig mlx_random_uniform f64" },
+    .{ .op = .to_fp8, .dt = .f64, .site = "mlx.zig runToFp8HostF64" },
+    .{ .op = .from_fp8, .dt = .uint8, .site = "mlx.zig runFromFp8HostF64" },
+    .{ .op = .tostring, .dt = .f64, .site = "mlx.zig mlx_array_tostring / array_format.zig" },
+    .{ .op = .add_f64_scalar, .dt = .f32, .site = "mlx.zig ensureHostF64Box strided" },
+    .{ .op = .astype_f64, .dt = .f32, .site = "mlx.zig mlx_astype -> f64 (ensureHostF64Box)" },
+    .{ .op = .astype_c64, .dt = .f32, .site = "stock_fft.zig astypeComplex64Cpu f32 -> c64" },
+    .{ .op = .rfftn, .dt = .f32, .site = "stock_fft.zig cpuPocketfftR2C1D" },
+    .{ .op = .rfftn2, .dt = .f32, .site = "stock_fft.zig cpuPocketfftR2C1D + cpuPocketfftC2C" },
+    .{ .op = .pad_constant, .dt = .c64, .site = "mlx.zig padComplex64 (constant, CPU)" },
+    .{ .op = .pad_reflect, .dt = .c64, .site = "mlx.zig padComplex64 (reflect, CPU)" },
+    .{ .op = .pad_constant_gpu, .dt = .c64, .site = "mlx.zig padComplex64 (constant, GPU stream)" },
+    .{ .op = .concatenate, .dt = .c64, .site = "stock_fft.zig concatenateComplex64 CPU" },
+    .{ .op = .copy, .dt = .c64, .site = "mlx.zig copyHostComplex64Contiguous" },
+    .{ .op = .add, .dt = .c64, .site = "stock_fft.zig binaryComplex64 CPU (add)" },
+    .{ .op = .subtract, .dt = .c64, .site = "stock_fft.zig binaryComplex64 CPU (subtract)" },
+    .{ .op = .add_gpu, .dt = .c64, .site = "mlx.zig ensureGpuComplex64Box" },
+    .{ .op = .real, .dt = .c64, .site = "stock_fft.zig unaryComplex64 CPU (real)" },
+    .{ .op = .conjugate, .dt = .c64, .site = "stock_fft.zig unaryComplex64 CPU (conjugate)" },
+    .{ .op = .where_val, .dt = .c64, .site = "mlx.zig runWhereComplex64 CPU (reversed data)" },
+    .{ .op = .where_cond_c64, .dt = .bool_, .site = "mlx.zig runWhereComplex64 CPU (reversed cond)" },
+    .{ .op = .astype_f32, .dt = .c64, .site = "stock_fft.zig astypeComplex64Cpu c64 -> f32" },
+    .{ .op = .astype_f64, .dt = .c64, .site = "stock_fft.zig astypeComplex64Cpu c64 -> f64" },
+    .{ .op = .sum_axis0, .dt = .c64, .site = "mlx.zig runStockReduceComplex64Axes CPU" },
+    .{ .op = .cumsum_axis0, .dt = .c64, .site = "mlx.zig runScanComplex64 CPU (axis 0)" },
+    .{ .op = .cumsum_axis1_rev_excl, .dt = .c64, .site = "mlx.zig runScanComplex64 CPU (axis 1 rev excl)" },
+    .{ .op = .sort_axis1, .dt = .c64, .site = "mlx.zig runStockSortAxisComplex64 CPU (sort)" },
+    .{ .op = .argsort_axis1, .dt = .c64, .site = "mlx.zig runStockSortAxisComplex64 CPU (argsort)" },
+    .{ .op = .gather_c64, .dt = .c64, .site = "linalg.zig evalGatherComplex64Cpu (reversed src, slice>1)" },
+    .{ .op = .gather_c64_s1, .dt = .c64, .site = "linalg.zig evalGatherComplex64Cpu (reversed src, slice=1)" },
+    .{ .op = .gather_c64_idx, .dt = .int32, .site = "linalg.zig evalGatherComplex64Cpu (reversed indices)" },
+    .{ .op = .take_along_axis1, .dt = .c64, .site = "linalg.zig evalGatherAxisComplex64Cpu (reversed src)" },
+    .{ .op = .take_along_axis1_c64_idx, .dt = .int32, .site = "linalg.zig evalGatherAxisComplex64Cpu (reversed indices)" },
+    .{ .op = .put_along_axis1, .dt = .c64, .site = "linalg.zig evalScatterAxisComplex64Cpu (reversed upd)" },
+    .{ .op = .put_along_axis1_c64_idx, .dt = .int32, .site = "linalg.zig evalScatterAxisComplex64Cpu (reversed indices)" },
+    .{ .op = .scatter_c64, .dt = .c64, .site = "linalg.zig evalScatterComplex64Cpu (reversed upd)" },
+    .{ .op = .scatter_c64_idx, .dt = .int32, .site = "linalg.zig evalScatterComplex64Cpu (reversed indices)" },
+    .{ .op = .put_along_axis1, .dt = .int64, .site = "mlx.zig scatterAxisCpu64 (reversed upd)" },
+    .{ .op = .put_along_axis1_i64_idx, .dt = .int32, .site = "mlx.zig scatterAxisCpu64 (reversed indices)" },
+    .{ .op = .matmul, .dt = .c64, .site = "mlx.zig matmulCpuComplex64" },
+    .{ .op = .fftn, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2C" },
+    .{ .op = .fftn_pad, .dt = .c64, .site = "stock_fft.zig fftImpl CPU zero-pad" },
+    .{ .op = .irfftn, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2R1D" },
+    .{ .op = .irfftn2, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2C + cpuPocketfftC2R1D" },
+    .{ .op = .tostring, .dt = .c64, .site = "mlx.zig mlx_array_tostring complex64" },
+};
+
+const hv_shape = [_]c_int{ 3, 4 };
+
+fn hvOk(rc: c_int) !void {
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+}
+
+/// A [3, 4] array of `dt` holding `vals` (two floats per complex64 element).
+fn hvArray(dt: HvDt, vals: []const f32) !qs.mlx.mlx_array {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    return switch (dt) {
+        .f32 => test_operands.mlxValues(vals, &hv_shape, .float32),
+        .c64 => test_operands.mlxValues(vals, &hv_shape, .complex64),
+        .f64, .bool_, .uint8, .int32, .int64 => blk: {
+            const target: m.mlx_dtype = switch (dt) {
+                .f64 => .float64,
+                .bool_ => .bool_,
+                .uint8 => .uint8,
+                .int32 => .int32,
+                .int64 => .int64,
+                else => unreachable,
+            };
+            const f = test_operands.mlxValues(vals, &hv_shape, .float32);
+            defer _ = m.mlx_array_free(f);
+            var o = m.mlx_array_new();
+            try hvOk(m.mlx_astype(&o, f, target, cpu));
+            break :blk o;
+        },
+    };
+}
+
+/// `x` reversed along `axis` by a step -1 slice (a negative-stride view).
+fn hvReverse(x: qs.mlx.mlx_array, axis: usize) !qs.mlx.mlx_array {
+    const m = qs.mlx;
+    var start: [2]c_int = .{ 0, 0 };
+    var stop: [2]c_int = hv_shape;
+    var step: [2]c_int = .{ 1, 1 };
+    start[axis] = hv_shape[axis] - 1;
+    stop[axis] = -(hv_shape[axis] + 1);
+    step[axis] = -1;
+    var out = m.mlx_array_new();
+    try hvOk(m.mlx_slice(&out, x, &start, 2, &stop, 2, &step, 2, m.mlx_default_cpu_stream_new()));
+    return out;
+}
+
+/// Runs `op` on `x` into `out`, or writes `x`'s text into `text` for `.tostring`.
+fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: qs.mlx.mlx_array, out: *qs.mlx.mlx_array, text: *std.ArrayListUnmanaged(u8)) !void {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    const gpu = m.mlx_default_gpu_stream_new();
+    const both = [_]c_int{ 0, 1 };
+    const last = [_]c_int{1};
+    const lo = [_]c_int{ 1, 2 };
+    const hi = [_]c_int{ 2, 1 };
+    switch (op) {
+        .pad_constant, .pad_reflect, .pad_constant_gpu => {
+            const pv = test_operands.mlxValues(&[_]f32{1.5}, &.{}, .float32);
+            defer _ = m.mlx_array_free(pv);
+            const mode: [*:0]const u8 = if (op == .pad_reflect) "reflect" else "constant";
+            try hvOk(m.mlx_pad(out, x, &both, 2, &lo, 2, &hi, 2, pv, mode, if (op == .pad_constant_gpu) gpu else cpu));
+        },
+        .concatenate => {
+            const vec = m.mlx_vector_array_new_data(&[_]qs.mlx.mlx_array{ x, x }, 2);
+            defer _ = m.mlx_vector_array_free(vec);
+            try hvOk(m.mlx_concatenate_axis(out, vec, 1, cpu));
+        },
+        .copy => try hvOk(m.mlx_copy(out, x, cpu)),
+        .contiguous => try hvOk(m.mlx_contiguous(out, x, false, cpu)),
+        .negative => try hvOk(m.mlx_negative(out, x, cpu)),
+        .exp => try hvOk(m.mlx_exp(out, x, cpu)),
+        .greater => {
+            const rhs_vals = [_]f32{ -3.0, -1.0, 0.5, 2.0, -2.5, 0.0, 1.5, 3.0, -0.5, 1.0, 2.5, 4.0 };
+            const rhs = try hvArray(.f64, &rhs_vals);
+            defer _ = m.mlx_array_free(rhs);
+            try hvOk(m.mlx_greater(out, x, rhs, cpu));
+        },
+        .where_val => {
+            const mask_vals = [_]f32{ 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0 };
+            const cond = try hvArray(.bool_, &mask_vals);
+            defer _ = m.mlx_array_free(cond);
+            const alt_raw = [_]f32{
+                9, -1, 8, -2, 7, -3, 6, -4, 5,  -5, 4,  -6,
+                3, -7, 2, -8, 1, -9, 0, 10, -1, 11, -2, 12,
+            };
+            const alt = try hvArray(dt, alt_raw[0..if (dt == .c64) 24 else 12]);
+            defer _ = m.mlx_array_free(alt);
+            try hvOk(m.mlx_where(out, cond, x, alt, cpu));
+        },
+        .where_cond_c64, .where_cond_f64 => {
+            const val_dt: HvDt = if (op == .where_cond_c64) .c64 else .f64;
+            const per: usize = if (val_dt == .c64) 2 else 1;
+            var a_raw: [24]f32 = undefined;
+            var b_raw: [24]f32 = undefined;
+            for (0..24) |i| {
+                a_raw[i] = @as(f32, @floatFromInt(i)) + 1.0;
+                b_raw[i] = -@as(f32, @floatFromInt(i)) - 10.0;
+            }
+            const a_arr = try hvArray(val_dt, a_raw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(a_arr);
+            const b_arr = try hvArray(val_dt, b_raw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(b_arr);
+            try hvOk(m.mlx_where(out, x, a_arr, b_arr, cpu));
+        },
+        .add => try hvOk(m.mlx_add(out, x, x, cpu)),
+        .subtract => {
+            const quarter: [24]f32 = @splat(0.25);
+            const ones = try hvArray(dt, quarter[0..if (dt == .c64) 24 else 12]);
+            defer _ = m.mlx_array_free(ones);
+            try hvOk(m.mlx_subtract(out, x, ones, cpu));
+        },
+        .add_gpu => try hvOk(m.mlx_add(out, x, x, gpu)),
+        .add_f64_scalar => {
+            const h = test_operands.mlxValues(&[_]f32{0.5}, &.{}, .float32);
+            defer _ = m.mlx_array_free(h);
+            var h64 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(h64);
+            try hvOk(m.mlx_astype(&h64, h, .float64, cpu));
+            try hvOk(m.mlx_add(out, x, h64, cpu));
+        },
+        .real => try hvOk(m.mlx_real(out, x, cpu)),
+        .conjugate => try hvOk(m.mlx_conjugate(out, x, cpu)),
+        .astype_f32 => try hvOk(m.mlx_astype(out, x, .float32, cpu)),
+        .astype_f64 => try hvOk(m.mlx_astype(out, x, .float64, cpu)),
+        .astype_c64 => try hvOk(m.mlx_astype(out, x, .complex64, cpu)),
+        .sum_axis0 => try hvOk(m.mlx_sum_axes(out, x, &[_]c_int{0}, 1, false, cpu)),
+        .cumsum_axis0 => try hvOk(m.mlx_cumsum_axis(out, x, 0, false, true, m.mlx_optional_dtype.none(), cpu)),
+        .cumsum_axis1_rev_excl => try hvOk(m.mlx_cumsum_axis(out, x, 1, true, false, m.mlx_optional_dtype.none(), cpu)),
+        .sort_axis1 => try hvOk(m.mlx_sort_axis(out, x, 1, cpu)),
+        .argsort_axis1 => try hvOk(m.mlx_argsort_axis(out, x, 1, cpu)),
+        .take_axis1 => {
+            const idx_f = test_operands.mlxValues(&[_]f32{ 3, 0, 2, -1 }, &[_]c_int{ 2, 2 }, .float32);
+            defer _ = m.mlx_array_free(idx_f);
+            var idx_i = m.mlx_array_new();
+            defer _ = m.mlx_array_free(idx_i);
+            try hvOk(m.mlx_astype(&idx_i, idx_f, .int32, cpu));
+            try hvOk(m.mlx_take_axis(out, x, idx_i, 1, cpu));
+        },
+        .take_axis1_f64_idx => {
+            var tbl_raw: [12]f32 = undefined;
+            for (&tbl_raw, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 1.25 - 3.0;
+            const tbl = try hvArray(.f64, &tbl_raw);
+            defer _ = m.mlx_array_free(tbl);
+            try hvOk(m.mlx_take_axis(out, tbl, x, 1, cpu));
+        },
+        .gather_f64, .gather_c64, .gather_c64_s1 => {
+            const idx_f = test_operands.mlxValues(&[_]f32{ 2, 0, -1 }, &[_]c_int{3}, .float32);
+            defer _ = m.mlx_array_free(idx_f);
+            var idx_i = m.mlx_array_new();
+            defer _ = m.mlx_array_free(idx_i);
+            try hvOk(m.mlx_astype(&idx_i, idx_f, .int32, cpu));
+            const ivec = m.mlx_vector_array_new_value(idx_i);
+            defer _ = m.mlx_vector_array_free(ivec);
+            const slice_sz = if (op == .gather_c64_s1) [_]c_int{ 1, 1 } else [_]c_int{ 1, 2 };
+            try hvOk(m.mlx_gather(out, x, ivec, &[_]c_int{0}, 1, &slice_sz, 2, cpu));
+        },
+        .gather_f64_idx, .gather_c64_idx => {
+            const src_dt: HvDt = if (op == .gather_f64_idx) .f64 else .c64;
+            const per: usize = if (src_dt == .c64) 2 else 1;
+            var sraw: [24]f32 = undefined;
+            for (0..24) |i| sraw[i] = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+            const src_arr = try hvArray(src_dt, sraw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(src_arr);
+            const ivec = m.mlx_vector_array_new_value(x);
+            defer _ = m.mlx_vector_array_free(ivec);
+            try hvOk(m.mlx_gather(out, src_arr, ivec, &[_]c_int{0}, 1, &[_]c_int{ 1, 2 }, 2, cpu));
+        },
+        .take_along_axis1 => {
+            const idx_vals = [_]f32{ 3, 1, 0, 2, 2, 0, 3, 1, 1, 3, 2, 0 };
+            const idx = try hvArray(.int32, &idx_vals);
+            defer _ = m.mlx_array_free(idx);
+            try hvOk(m.mlx_take_along_axis(out, x, idx, 1, cpu));
+        },
+        .take_along_axis1_c64_idx => {
+            var sraw: [24]f32 = undefined;
+            for (0..24) |i| sraw[i] = @as(f32, @floatFromInt(i)) * 0.5 - 2.0;
+            const src_arr = try hvArray(.c64, &sraw);
+            defer _ = m.mlx_array_free(src_arr);
+            try hvOk(m.mlx_take_along_axis(out, src_arr, x, 1, cpu));
+        },
+        .put_along_axis1 => {
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            const target_dt: m.mlx_dtype = if (dt == .c64) .complex64 else .int64;
+            try hvOk(m.mlx_zeros(&base_arr, &hv_shape, 2, target_dt, cpu));
+            const idx_vals = [_]f32{ 3, 1, 0, 2, 2, 0, 3, 1, 1, 3, 2, 0 };
+            const idx = try hvArray(.int32, &idx_vals);
+            defer _ = m.mlx_array_free(idx);
+            try hvOk(m.mlx_put_along_axis(out, base_arr, idx, x, 1, cpu));
+        },
+        .put_along_axis1_c64_idx, .put_along_axis1_i64_idx => {
+            const val_dt: HvDt = if (op == .put_along_axis1_c64_idx) .c64 else .int64;
+            const target_dt: m.mlx_dtype = if (val_dt == .c64) .complex64 else .int64;
+            const per: usize = if (val_dt == .c64) 2 else 1;
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            try hvOk(m.mlx_zeros(&base_arr, &hv_shape, 2, target_dt, cpu));
+            var uraw: [24]f32 = undefined;
+            for (0..24) |i| uraw[i] = @as(f32, @floatFromInt(i)) + 2.0;
+            const upd = try hvArray(val_dt, uraw[0 .. 12 * per]);
+            defer _ = m.mlx_array_free(upd);
+            try hvOk(m.mlx_put_along_axis(out, base_arr, x, upd, 1, cpu));
+        },
+        .scatter_c64 => {
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            try hvOk(m.mlx_zeros(&base_arr, &[_]c_int{ 4, 4 }, 2, .complex64, cpu));
+            const idx_f = test_operands.mlxValues(&[_]f32{ 3, 0, 2 }, &[_]c_int{3}, .float32);
+            defer _ = m.mlx_array_free(idx_f);
+            var idx_i = m.mlx_array_new();
+            defer _ = m.mlx_array_free(idx_i);
+            try hvOk(m.mlx_astype(&idx_i, idx_f, .int32, cpu));
+            // Reshape reversed [3, 4] view to [3, 1, 4] update slices (preserves negative strides via expand_dims).
+            var upd = m.mlx_array_new();
+            defer _ = m.mlx_array_free(upd);
+            try hvOk(m.mlx_expand_dims(&upd, x, 1, cpu));
+            const ivec = m.mlx_vector_array_new_value(idx_i);
+            defer _ = m.mlx_vector_array_free(ivec);
+            try hvOk(m.mlx_scatter_add(out, base_arr, ivec, upd, &[_]c_int{0}, 1, cpu));
+        },
+        .scatter_c64_idx => {
+            var base_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(base_arr);
+            try hvOk(m.mlx_zeros(&base_arr, &[_]c_int{ 3, 4 }, 2, .complex64, cpu));
+            var uraw: [24]f32 = undefined;
+            for (0..24) |i| uraw[i] = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+            const upd2 = try hvArray(.c64, &uraw);
+            defer _ = m.mlx_array_free(upd2);
+            var upd4 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(upd4);
+            try hvOk(m.mlx_reshape(&upd4, upd2, &[_]c_int{ 3, 4, 1, 1 }, 4, cpu));
+            const ivec = m.mlx_vector_array_new_value(x);
+            defer _ = m.mlx_vector_array_free(ivec);
+            try hvOk(m.mlx_scatter_add(out, base_arr, ivec, upd4, &[_]c_int{0}, 1, cpu));
+        },
+        .matmul => {
+            var xt = m.mlx_array_new();
+            defer _ = m.mlx_array_free(xt);
+            try hvOk(m.mlx_transpose(&xt, x, cpu));
+            try hvOk(m.mlx_matmul(out, x, xt, cpu));
+        },
+        .random_uniform => {
+            var key = m.mlx_array_new();
+            defer _ = m.mlx_array_free(key);
+            try hvOk(m.mlx_random_key(&key, 7));
+            var hi_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(hi_arr);
+            const ten_f = test_operands.mlxValues(&[_]f32{10.0}, &.{}, .float32);
+            defer _ = m.mlx_array_free(ten_f);
+            var ten64 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ten64);
+            try hvOk(m.mlx_astype(&ten64, ten_f, .float64, cpu));
+            try hvOk(m.mlx_add(&hi_arr, x, ten64, cpu));
+            try hvOk(m.mlx_random_uniform(out, x, hi_arr, &hv_shape, 2, .float64, key, cpu));
+        },
+        .to_fp8 => try hvOk(m.mlx_to_fp8(out, x, cpu)),
+        .from_fp8 => try hvOk(m.mlx_from_fp8(out, x, .float64, cpu)),
+        .fftn => try hvOk(m.mlx_fft_fftn(out, x, &hv_shape, 2, &both, 2, .backward, cpu)),
+        .fftn_pad => try hvOk(m.mlx_fft_fftn(out, x, &[_]c_int{7}, 1, &last, 1, .backward, cpu)),
+        .rfftn => try hvOk(m.mlx_fft_rfftn(out, x, &[_]c_int{4}, 1, &last, 1, .backward, cpu)),
+        .rfftn2 => try hvOk(m.mlx_fft_rfftn(out, x, &hv_shape, 2, &both, 2, .backward, cpu)),
+        .irfftn => try hvOk(m.mlx_fft_irfftn(out, x, &[_]c_int{6}, 1, &last, 1, .backward, cpu)),
+        .irfftn2 => try hvOk(m.mlx_fft_irfftn(out, x, &[_]c_int{ 3, 6 }, 2, &both, 2, .backward, cpu)),
+        .tostring => {
+            var str = m.mlx_string_new();
+            defer _ = m.mlx_string_free(str);
+            try hvOk(m.mlx_array_tostring(&str, x));
+            try text.appendSlice(std.testing.allocator, std.mem.span(m.mlx_string_data(str)));
+        },
+    }
+}
+
+/// Requires `a` and `b` to have the same dtype, shape and row-major bytes.
+fn hvExpectSame(a: qs.mlx.mlx_array, b: qs.mlx.mlx_array) !void {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    try std.testing.expectEqual(m.mlx_array_dtype(b), m.mlx_array_dtype(a));
+    try std.testing.expectEqualSlices(c_int, m.getShape(b), m.getShape(a));
+    var ca = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ca);
+    var cb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cb);
+    try hvOk(m.mlx_contiguous(&ca, a, false, cpu));
+    try hvOk(m.mlx_contiguous(&cb, b, false, cpu));
+    try hvOk(m.mlx_array_eval(ca));
+    try hvOk(m.mlx_array_eval(cb));
+    const n = m.mlx_array_nbytes(cb);
+    try std.testing.expectEqual(n, m.mlx_array_nbytes(ca));
+    try std.testing.expect(n > 0);
+    try std.testing.expectEqualSlices(u8, m.mlx_array_data_uint8(cb).?[0..n], m.mlx_array_data_uint8(ca).?[0..n]);
+}
+
+fn hvCheck(comptime c: HvCase, comptime rev: HvRev) !void {
+    const m = qs.mlx;
+    const per: usize = if (c.dt == .c64) 2 else 1;
+    var vals: [24]f32 = @splat(0);
+    switch (c.dt) {
+        .bool_ => {
+            const b = [_]f32{ 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1 };
+            @memcpy(vals[0..12], &b);
+        },
+        .int32 => {
+            // Valid indices for axis len 3 or 4, including negative wrap-around, non-symmetric.
+            const idx = [_]f32{ 0, 1, 2, -1, 2, -1, 0, 1, 1, 2, -1, 0 };
+            @memcpy(vals[0..12], &idx);
+        },
+        .uint8 => {
+            for (0..12) |i| vals[i] = @floatFromInt(16 + i * 8);
+        },
+        .int64 => {
+            for (0..12) |i| vals[i] = @as(f32, @floatFromInt(i)) - 5.0;
+        },
+        .f32, .f64, .c64 => {
+            for (0..12 * per) |i| vals[i] = @as(f32, @floatFromInt(i)) * 0.75 - 4.0;
+        },
+    }
+    // The values in the reversed view's row-major order.
+    var rvals: [24]f32 = undefined;
+    for (0..3) |r| {
+        for (0..4) |col| {
+            const sr = if (rev == .last) r else 2 - r;
+            const sc = if (rev == .dim0) col else 3 - col;
+            for (0..per) |k| rvals[(r * 4 + col) * per + k] = vals[(sr * 4 + sc) * per + k];
+        }
+    }
+
+    const base = try hvArray(c.dt, vals[0 .. 12 * per]);
+    defer _ = m.mlx_array_free(base);
+    const view = switch (rev) {
+        .dim0 => try hvReverse(base, 0),
+        .last => try hvReverse(base, 1),
+        .rev_of_rev => blk: {
+            const v0 = try hvReverse(base, 0);
+            defer _ = m.mlx_array_free(v0);
+            break :blk try hvReverse(v0, 1);
+        },
+    };
+    defer _ = m.mlx_array_free(view);
+    var st: [8]i64 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), m.arrayLogicalStridesForTest(view, &st));
+    try std.testing.expectEqual(rev != .last, st[0] < 0);
+    try std.testing.expectEqual(rev != .dim0, st[1] < 0);
+
+    const ref = try hvArray(c.dt, rvals[0 .. 12 * per]);
+    defer _ = m.mlx_array_free(ref);
+
+    var got = m.mlx_array_new();
+    defer _ = m.mlx_array_free(got);
+    var want = m.mlx_array_new();
+    defer _ = m.mlx_array_free(want);
+    var got_text: std.ArrayListUnmanaged(u8) = .empty;
+    defer got_text.deinit(std.testing.allocator);
+    var want_text: std.ArrayListUnmanaged(u8) = .empty;
+    defer want_text.deinit(std.testing.allocator);
+    hvRun(c.op, c.dt, view, &got, &got_text) catch |e| {
+        std.debug.print("#1457 reversed-view case failed: {s} ({s}, {s})\n", .{ c.site, @tagName(c.dt), @tagName(rev) });
+        return e;
+    };
+    try hvRun(c.op, c.dt, ref, &want, &want_text);
+    if (c.op == .tostring) {
+        try std.testing.expectEqualStrings(want_text.items, got_text.items);
+        return;
+    }
+    hvExpectSame(got, want) catch |e| {
+        std.debug.print("#1457 reversed-view case differs: {s} ({s}, {s})\n", .{ c.site, @tagName(c.dt), @tagName(rev) });
+        return e;
+    };
+}
+
+test "gpu: #1457 HostView reversed-view matrix: every migrated host path matches a contiguous copy" {
+    inline for (hv_cases) |c| {
+        inline for (.{ HvRev.dim0, HvRev.last, HvRev.rev_of_rev }) |rev| try hvCheck(c, rev);
+    }
+
+    // 3-D batched matmul & addmm with reversed batch dim 0 (and rev-of-rev along dims 0 & 2)
+    // for both float64 (`runMatmulHostF64`) and complex64 (`matmulCpuComplex64` incl. `c_opt`).
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    const sh3 = [_]c_int{ 3, 2, 2 };
+    inline for (.{ HvDt.f64, HvDt.c64 }) |dt| {
+        const per: usize = if (dt == .c64) 2 else 1;
+        var a_vals: [24]f32 = undefined;
+        var b_vals: [24]f32 = undefined;
+        var c_vals: [24]f32 = undefined;
+        for (0..12 * per) |i| {
+            a_vals[i] = @as(f32, @floatFromInt(i)) * 0.5 - 2.0;
+            b_vals[i] = @as(f32, @floatFromInt(i)) * 0.25 + 0.5;
+            c_vals[i] = @as(f32, @floatFromInt(i)) * 0.125 - 1.0;
+        }
+        const make3 = struct {
+            fn f(d: HvDt, raw: []const f32, s: m.mlx_stream) !m.mlx_array {
+                if (d == .c64) return test_operands.mlxValues(raw, &sh3, .complex64);
+                const tmp = test_operands.mlxValues(raw, &sh3, .float32);
+                defer _ = m.mlx_array_free(tmp);
+                var o = m.mlx_array_new();
+                try hvOk(m.mlx_astype(&o, tmp, .float64, s));
+                return o;
+            }
+        }.f;
+        const a3 = try make3(dt, a_vals[0 .. 12 * per], cpu);
+        defer _ = m.mlx_array_free(a3);
+        const b3 = try make3(dt, b_vals[0 .. 12 * per], cpu);
+        defer _ = m.mlx_array_free(b3);
+        const c3 = try make3(dt, c_vals[0 .. 12 * per], cpu);
+        defer _ = m.mlx_array_free(c3);
+
+        // Reverse batch axis 0 via step -1 slice; confirm negative batch stride is preserved.
+        var a_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_rev);
+        var b_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_rev);
+        var c_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c_rev);
+        try hvOk(m.mlx_slice(&a_rev, a3, &[_]c_int{ 2, 0, 0 }, 3, &[_]c_int{ -4, 2, 2 }, 3, &[_]c_int{ -1, 1, 1 }, 3, cpu));
+        try hvOk(m.mlx_slice(&b_rev, b3, &[_]c_int{ 2, 0, 0 }, 3, &[_]c_int{ -4, 2, 2 }, 3, &[_]c_int{ -1, 1, 1 }, 3, cpu));
+        try hvOk(m.mlx_slice(&c_rev, c3, &[_]c_int{ 2, 0, 0 }, 3, &[_]c_int{ -4, 2, 2 }, 3, &[_]c_int{ -1, 1, 1 }, 3, cpu));
+        var st: [8]i64 = undefined;
+        try std.testing.expectEqual(@as(usize, 3), m.arrayLogicalStridesForTest(a_rev, &st));
+        try std.testing.expect(st[0] < 0);
+
+        var a_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_ref);
+        var b_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_ref);
+        var c_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c_ref);
+        try hvOk(m.mlx_contiguous(&a_ref, a_rev, false, cpu));
+        try hvOk(m.mlx_contiguous(&b_ref, b_rev, false, cpu));
+        try hvOk(m.mlx_contiguous(&c_ref, c_rev, false, cpu));
+
+        var got_mm = m.mlx_array_new();
+        defer _ = m.mlx_array_free(got_mm);
+        var want_mm = m.mlx_array_new();
+        defer _ = m.mlx_array_free(want_mm);
+        try hvOk(m.mlx_matmul(&got_mm, a_rev, b_rev, cpu));
+        try hvOk(m.mlx_matmul(&want_mm, a_ref, b_ref, cpu));
+        try hvExpectSame(got_mm, want_mm);
+
+        if (dt == .c64) {
+            var got_am = m.mlx_array_new();
+            defer _ = m.mlx_array_free(got_am);
+            var want_am = m.mlx_array_new();
+            defer _ = m.mlx_array_free(want_am);
+            try hvOk(m.mlx_addmm(&got_am, c_rev, a_rev, b_rev, 1.5, 0.5, cpu));
+            try hvOk(m.mlx_addmm(&want_am, c_ref, a_ref, b_ref, 1.5, 0.5, cpu));
+            try hvExpectSame(got_am, want_am);
+        }
+    }
+}
+
+test "gpu: #1457 repro: f64 [1, 2, 3, 4] reversed by a step -1 slice, then mlx_pad 1 + 1" {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    const f = test_operands.mlxValues(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{4}, .float32);
+    defer _ = m.mlx_array_free(f);
+    var x = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x);
+    try hvOk(m.mlx_astype(&x, f, .float64, cpu));
+    var rev = m.mlx_array_new();
+    defer _ = m.mlx_array_free(rev);
+    try hvOk(m.mlx_slice(&rev, x, &[_]c_int{3}, 1, &[_]c_int{-5}, 1, &[_]c_int{-1}, 1, cpu));
+    var st: [8]i64 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), m.arrayLogicalStridesForTest(rev, &st));
+    try std.testing.expectEqual(@as(i64, -1), st[0]);
+    const pv = test_operands.mlxValues(&[_]f32{0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(pv);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try hvOk(m.mlx_pad(&out, rev, &[_]c_int{0}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, pv, "constant", cpu));
+    try hvOk(m.mlx_array_eval(out));
+    try std.testing.expectEqualSlices(f64, &.{ 0, 4, 3, 2, 1, 0 }, m.mlx_array_data_float64(out).?[0..6]);
+}
+
+test "gpu: 0-D slice_update and slice_update_add/prod/max/min return the update or src op update, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x511c_0d00_0001 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const src = (try case.mlxScalar("src", .float32, .{ .literal_f32 = &.{2.0} })).mlx_arr.?;
+    const upd = (try case.mlxScalar("upd", .float32, .{ .literal_f32 = &.{3.0} })).mlx_arr.?;
+    // A valid pointer with count 0, as mlx-c builds the empty Shape for a 0-D slice.
+    const none = [_]c_int{0};
+
+    const cases = .{
+        .{ m.mlx_slice_update, 3.0 },
+        .{ m.mlx_slice_update_add, 5.0 },
+        .{ m.mlx_slice_update_prod, 6.0 },
+        .{ m.mlx_slice_update_max, 3.0 },
+        .{ m.mlx_slice_update_min, 2.0 },
+    };
+    inline for (cases) |c| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), c[0](&out, src, upd, &none, 0, &none, 0, &none, 0, s));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(out));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+        var v: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, out));
+        try std.testing.expectEqual(@as(f32, c[1]), v);
+    }
+
+    // The update is cast to the source dtype; an update that is not 0-D does not broadcast to ().
+    const upd_i = (try case.mlxScalar("upd_i", .int32, .{ .literal_i32 = &.{7} })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, upd_i, &none, 0, &none, 0, &none, 0, s));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+        var v: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, out));
+        try std.testing.expectEqual(@as(f32, 7.0), v);
+    }
+    const upd_1d = (try case.mlxInput("upd_1d", .float32, &.{1}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &.{4.0} },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_slice_update(&out, src, upd_1d, &none, 0, &none, 0, &none, 0, s) != 0);
+        try std.testing.expect(m.mlx_slice_update_add(&out, src, upd_1d, &none, 0, &none, 0, &none, 0, s) != 0);
+    }
+    try case.finish();
+}
+
+test "gpu: take/put_along_axis and scatter_add_axis take float indices on the GPU stream and refuse them on the CPU stream, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1d0f_10a7_0001 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+    const m = qs.mlx;
+    const gpu = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(gpu);
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    const a_data = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const a = (try case.mlxInput("a", .float32, &.{ 4, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_data },
+    })).mlx_arr.?;
+    const idx_data = [_]f32{ 1.0, 2.0, 0.0 };
+    const idx = (try case.mlxInput("idx", .float32, &.{ 1, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &idx_data },
+    })).mlx_arr.?;
+    const v_data = [_]f32{ 70, 80, 90 };
+    const vals = (try case.mlxInput("vals", .float32, &.{ 1, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &v_data },
+    })).mlx_arr.?;
+
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_along_axis(&out, a, idx, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 4, 8, 3 }, got[0..3]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&out, a, idx, vals, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 90, 70, 5, 6, 7, 80, 9, 10, 11, 12 }, got[0..12]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out, a, idx, vals, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 93, 74, 5, 6, 7, 88, 9, 10, 11, 12 }, got[0..12]);
+    }
+    // Stock's CPU kernels take integer indices only (cpu/indexing.cpp GatherAxis/ScatterAxis eval_cpu).
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expect(m.mlx_take_along_axis(&out, a, idx, 0, cpu) != 0);
+    try std.testing.expect(m.mlx_put_along_axis(&out, a, idx, vals, 0, cpu) != 0);
+    try std.testing.expect(m.mlx_scatter_add_axis(&out, a, idx, vals, 0, cpu) != 0);
+    try case.finish();
+}
+
+test "gpu: linalg cholesky of a non positive definite matrix returns rc 0 and solve refuses rank-mismatched b, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xc401_501e_0001 });
+    defer case.deinit();
+
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    // potrf info > 0: Stock keeps what LAPACK left, with the other triangle zeroed (cpu/cholesky.cpp:50-58).
+    const np_data = [_]f32{ 1, 2, 2, 1 };
+    const np = (try case.mlxInput("np", .float32, &.{ 2, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &np_data },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_cholesky(&out, np, false, cpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqual(@as(f32, 0.0), got[1]);
+        try std.testing.expectEqual(@as(f32, 1.0), got[0]);
+    }
+
+    var eye2: [2 * 4 * 4]f32 = @splat(0);
+    for (0..2) |bi| for (0..4) |i| {
+        eye2[bi * 16 + i * 4 + i] = 1;
+    };
+    const a3 = (try case.mlxInput("a3", .float32, &.{ 2, 4, 4 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &eye2 },
+    })).mlx_arr.?;
+    const a2 = (try case.mlxInput("a2", .float32, &.{ 4, 4 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = eye2[0..16] },
+    })).mlx_arr.?;
+    var ones: [2 * 4 * 2]f32 = @splat(1);
+    const b42 = (try case.mlxInput("b42", .float32, &.{ 4, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = ones[0..8] },
+    })).mlx_arr.?;
+    const b242 = (try case.mlxInput("b242", .float32, &.{ 2, 4, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &ones },
+    })).mlx_arr.?;
+    const b4 = (try case.mlxInput("b4", .float32, &.{4}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = ones[0..4] },
+    })).mlx_arr.?;
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    // take_along_axis(b, perm) needs perm.ndim == b.ndim (ops.cpp:4027-4031).
+    try std.testing.expect(m.mlx_linalg_solve(&out, a3, b42, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, a3, b4, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, a2, b242, cpu) != 0);
+    // Matching ranks still solve.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a3, b242, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(@as(usize, 3), m.mlx_array_ndim(out));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a2, b4, cpu));
+    try case.finish();
 }

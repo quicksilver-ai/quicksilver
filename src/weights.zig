@@ -54,7 +54,7 @@ pub fn dtypeTagToDType(tag: DTypeTag) ?DType {
         .float16 => .float16,
         .float32 => .float32,
         .bfloat16 => .bfloat16,
-        .f8_e4m3, .f8_e5m2, .f8_e8m0, .float64 => null,
+        .f8_e4m3, .f8_e5m2, .f8_e8m0, .float64, .complex64 => null,
     };
 }
 

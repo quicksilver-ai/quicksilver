@@ -36,6 +36,7 @@ pub const DTypeTag = enum {
     uint64,
     int64,
     float64,
+    complex64,
 
     pub fn parse(tag: []const u8) ?DTypeTag {
         for (std.enums.values(DTypeTag)) |val| {
@@ -62,6 +63,7 @@ pub const DTypeTag = enum {
             .uint64 => "U64",
             .int64 => "I64",
             .float64 => "F64",
+            .complex64 => "C64",
         };
     }
 
@@ -70,7 +72,7 @@ pub const DTypeTag = enum {
             .bool_, .uint8, .int8, .f8_e4m3, .f8_e5m2, .f8_e8m0 => 1,
             .uint16, .int16, .float16, .bfloat16 => 2,
             .uint32, .int32, .float32 => 4,
-            .uint64, .int64, .float64 => 8,
+            .uint64, .int64, .float64, .complex64 => 8,
         };
     }
 

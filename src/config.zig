@@ -45,9 +45,9 @@ pub const Snapshot = struct {
     warm_pool_bytes: usize,
     cuda_rms_formula: cuda_tuning.RmsFormula,
     trace_cuda: bool,
-    eager_v2: bool,
     unretained_cb: bool,
     strict_cow: bool,
+    no_prewarm: bool,
     mlx_enable_tf32: bool,
     mlx_disable_compile: bool,
 };
@@ -106,9 +106,9 @@ pub const Memo = struct {
             .warm_pool_bytes = @as(usize, @intCast(cfg.get(.warm_pool_mb))) * 1024 * 1024,
             .cuda_rms_formula = self.rms_formula,
             .trace_cuda = cfg.get(.trace_cuda),
-            .eager_v2 = cfg.get(.eager_v2),
             .unretained_cb = cfg.get(.unretained_cb),
             .strict_cow = cfg.get(.strict_cow),
+            .no_prewarm = cfg.get(.no_prewarm),
             .mlx_enable_tf32 = cfg.get(.mlx_enable_tf32),
             .mlx_disable_compile = cfg.get(.mlx_disable_compile),
         };

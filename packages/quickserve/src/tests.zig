@@ -3199,6 +3199,59 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start listening=127.0.0.1:8080\n") != null);
     }
 
+    // 5b. Startup timing breakdown line and per-request timing suffix.
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.diag.formatStartupTimingLine(&aw.writer, .{
+            .device_ms = 12.34,
+            .recipe_ms = 1.50,
+            .model_ms = 0.25,
+            .tok_ms = 45.67,
+            .tpl_ms = 2.10,
+            .dlopen_ms = 9.80,
+            .open_ms = 2710.00,
+            .sha_ms = 18.40,
+            .bind_ms = 0.30,
+            .ready_ms = 2800.36,
+        });
+        try std.testing.expectEqualStrings(
+            "qsrv: start timing device_ms=12.34 recipe_ms=1.50 model_ms=0.25 tok_ms=45.67 tpl_ms=2.10 dlopen_ms=9.80 open_ms=2710.00 sha_ms=18.40 bind_ms=0.30 ready_ms=2800.36\n",
+            aw.written(),
+        );
+    }
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.diag.formatRequestLine(&aw.writer, .{
+            .id = 1,
+            .route = .chat,
+            .stream = true,
+            .prompt_tokens = 131,
+            .cached_tokens = 0,
+            .completion_tokens = 2,
+            .finish = .length,
+            .t_start_ns = 1_000_000_000,
+            .t_first_ns = 1_060_000_000,
+            .t_last_ns = 1_065_000_000,
+            .t_end_ns = 1_066_000_000,
+            .stats = .{},
+            .peak_bytes = 4096,
+            .timing = .{
+                .body_ms = 0.40,
+                .parse_ms = 0.15,
+                .template_ms = 0.85,
+                .tok_ms = 1.20,
+                .submit_ms = 0.10,
+                .engine_ttft_ms = 57.30,
+            },
+        });
+        try std.testing.expectEqualStrings(
+            "qsrv: req id=1 route=chat stream=1 prompt_tokens=131 cached_tokens=0 completion_tokens=2 finish=length ttft_s=0.06 prefill_tok_s=2183.3 decode_tok_s=200.00 wall_s=0.07 spec_mode=none rounds=0 drafted=0 accepted=0 hit_pct=- peak_bytes=4096 body_ms=0.40 parse_ms=0.15 template_ms=0.85 tok_ms=1.20 submit_ms=0.10 engine_ttft_ms=57.30\n",
+            aw.written(),
+        );
+    }
+
     // 6. macOS footprint reader returns live non-zero current & lifetime peak bytes.
     if (builtin.os.tag == .macos) {
         const fp = qs.diag.readFootprint();
@@ -4900,4 +4953,36 @@ test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE tabl
     host.close();
     try std.testing.expectEqual(@as(u64, 0), get_cur());
     try std.testing.expectEqual(@as(u64, 4), get_calls());
+}
+
+test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.lock" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.lock",
+        .data = "version: 4\nsections: {}\n",
+    });
+
+    const proj_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(proj_path);
+
+    var diag_out: qs.recipes.Diagnostic = .{};
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_path,
+            .diag = &diag_out,
+        }),
+    );
+    const msg = diag_out.message();
+    try std.testing.expect(std.mem.indexOf(u8, msg, "quickpack.lock") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "qpk lock") != null);
 }

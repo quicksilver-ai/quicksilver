@@ -12,6 +12,7 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
+const math_mode = @import("src/backend/math_mode.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
@@ -728,9 +729,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             \\    source_sha256: [32]u8,
             \\    lang_ver: u32,
             \\    math_mode: c_int,
+            \\    prewarm: bool = false,
             \\    metallib: []const u8,
             \\};
             \\pub const precompile_enabled: bool = false;
+            \\pub const toolchain_identity_sha256: [64]u8 = @splat('0');
             \\pub const entries: []const Entry = &.{};
             \\
         );
@@ -1333,11 +1336,123 @@ fn addQsTest(
     root_module: *std.Build.Module,
     filters: []const []const u8,
 ) *std.Build.Step.Compile {
-    return b.addTest(.{
+    return addQsTestWithMacosRuntime(b, name, root_module, filters, macosMathRuntimeForModule(b, root_module));
+}
+
+fn addQsTestWithMacosRuntime(
+    b: *std.Build,
+    name: []const u8,
+    root_module: *std.Build.Module,
+    filters: []const []const u8,
+    macos_runtime: MacosMathRuntime,
+) *std.Build.Step.Compile {
+    const t = b.addTest(.{
         .name = name,
         .root_module = root_module,
         .filters = filters,
     });
+    linkQsTestMacosRuntime(b, t, root_module, macos_runtime);
+    return t;
+}
+
+fn addQsFilteredTest(
+    b: *std.Build,
+    name: []const u8,
+    root_module: *std.Build.Module,
+) *std.Build.Step.Compile {
+    const t = b.addTest(.{
+        .name = name,
+        .root_module = root_module,
+        .test_runner = .{
+            .path = b.path("scripts/ci/filtered_test_runner.zig"),
+            .mode = .simple,
+        },
+    });
+    linkQsTestMacosRuntime(b, t, root_module, macosMathRuntimeForModule(b, root_module));
+    return t;
+}
+
+/// macOS `compiler_rt` / `libSystem` math policy for test binaries (#1484).
+///
+/// Zig compiles `compiler_rt` into a single indivisible object whose private-external weak
+/// `_exp*`/`_sin*`/`_log*`/`___mulsc3` symbols shadow Apple's `libSystem` (`libm`).
+/// - `.libsystem_only`: required for any test whose module graph reaches `quicksilver` /
+///   `src/mlx_compat/` so CPU math binds to Apple `libSystem`, identical to `libquicksilver.dylib`
+///   (verified by `ext-cabi-audit --math-audit-only`). Links `qs_ubsan_float_ext` in Debug/Safe.
+/// - `.zig_default`: for non-quicksilver package tests (JSON/YAML, manifests, ABI facts,
+///   engine handles, tokenizer, HTTP server, etc.) that do no `mlx_compat` CPU math and need
+///   Zig's `f128` (`___divtf3`, `_roundf128`, ...) builtins from `compiler_rt`.
+const MacosMathRuntime = enum {
+    libsystem_only,
+    zig_default,
+};
+
+fn macosMathRuntimeForModule(b: *std.Build, root_module: *std.Build.Module) MacosMathRuntime {
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var stack: std.ArrayListUnmanaged(*std.Build.Module) = .empty;
+    seen.put(b.allocator, root_module, {}) catch @panic("OOM");
+    stack.append(b.allocator, root_module) catch @panic("OOM");
+    while (stack.pop()) |mod| {
+        if (mod.root_source_file) |lp| {
+            switch (lp) {
+                .src_path => |sp| {
+                    if (sp.owner == b and
+                        (std.mem.eql(u8, sp.sub_path, "src/root.zig") or
+                            std.mem.startsWith(u8, sp.sub_path, "src/mlx_compat/")))
+                    {
+                        return .libsystem_only;
+                    }
+                },
+                else => {},
+            }
+        }
+        var it = mod.import_table.iterator();
+        while (it.next()) |ent| {
+            if (std.mem.eql(u8, ent.key_ptr.*, "quicksilver") or
+                std.mem.eql(u8, ent.key_ptr.*, "c_abi"))
+            {
+                return .libsystem_only;
+            }
+            const child = ent.value_ptr.*;
+            const gop = seen.getOrPut(b.allocator, child) catch @panic("OOM");
+            if (!gop.found_existing) {
+                stack.append(b.allocator, child) catch @panic("OOM");
+            }
+        }
+    }
+    return .zig_default;
+}
+
+fn linkQsTestMacosRuntime(
+    b: *std.Build,
+    t: *std.Build.Step.Compile,
+    root_module: *std.Build.Module,
+    macos_runtime: MacosMathRuntime,
+) void {
+    if (root_module.resolved_target) |rt| {
+        if (rt.result.os.tag == .macos) {
+            switch (macos_runtime) {
+                .libsystem_only => {
+                    t.bundle_compiler_rt = false;
+                    const opt = root_module.optimize orelse .debug;
+                    if (opt == .debug or opt == .safe) {
+                        const ubsan_lib = b.addLibrary(.{
+                            .name = "qs_ubsan_float_ext",
+                            .linkage = .static,
+                            .root_module = b.createModule(.{
+                                .root_source_file = b.path("packages/quickdevice/link/ubsan_float_ext.zig"),
+                                .target = rt,
+                                .optimize = .fast,
+                            }),
+                        });
+                        ubsan_lib.bundle_compiler_rt = false;
+                        t.root_module.linkLibrary(ubsan_lib);
+                    }
+                },
+                .zig_default => {},
+            }
+        }
+    }
 }
 
 pub fn addZigCheck(
@@ -1741,6 +1856,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+        },
     });
     const quicktok_mlx_serve_dir = b.option(
         []const u8,
@@ -1831,7 +1949,13 @@ pub fn build(b: *std.Build) void {
     };
 
     // Headless CPU unit tests (never call MTLCreateSystemDefaultDevice).
-    const test_step = b.step("test", "Run headless CPU unit tests for core and packages");
+    // `test` is the exact disjoint union of `test-portable` (strictly zero macOS/Metal branches
+    // in either the tests or transitive code under them) and `test-macos` (everything else).
+    const test_all_step = b.step("test", "Run headless CPU unit tests for core and packages");
+    const test_portable_step = b.step("test-portable", "Run strictly OS/backend-independent headless CPU unit tests (zero macOS/Metal branches)");
+    const test_step = b.step("test-macos", "Run macOS/Metal-capable and core headless CPU unit tests (complement of test-portable)");
+    test_all_step.dependOn(test_portable_step);
+    test_all_step.dependOn(test_step);
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -1873,7 +1997,7 @@ pub fn build(b: *std.Build) void {
 
     const qslifecycle_tests = addQsTest(b, "qslifecycle-unit-test", qslifecycle_mod, filters);
     const run_qslifecycle = b.addRunArtifact(qslifecycle_tests);
-    test_step.dependOn(&run_qslifecycle.step);
+    test_portable_step.dependOn(&run_qslifecycle.step);
     b.step("qslifecycle-test", "Run qslifecycle (Handle, SlotTable, Issuer, KillableRef) unit tests").dependOn(&run_qslifecycle.step);
 
     const quickcache_suite_mod = b.createModule(.{
@@ -1887,12 +2011,12 @@ pub fn build(b: *std.Build) void {
     });
     const quickcache_tests = addQsTest(b, "quickcache-test", quickcache_suite_mod, filters);
     const run_quickcache = b.addRunArtifact(quickcache_tests);
-    test_step.dependOn(&run_quickcache.step);
+    test_portable_step.dependOn(&run_quickcache.step);
     b.step("quickcache-test", "Run quickcache (Ledger, RecurrentStateSlot, restorePoint) unit tests").dependOn(&run_quickcache.step);
 
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
-    test_step.dependOn(&run_op_contract_unit.step);
+    test_portable_step.dependOn(&run_op_contract_unit.step);
 
     const math_mode_unit_tests = addQsTest(b, "math-mode-unit-test", core.math_mode, filters);
     const run_math_mode_unit = b.addRunArtifact(math_mode_unit_tests);
@@ -2025,75 +2149,16 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_registry.step);
     b.step("registry-test", "Run Registry lifecycle & backend write-once tests").dependOn(&run_registry.step);
 
-    // Isolated fresh-process tests for the single-owner write-once QS_EAGER_V2 toggle
-    // (T-TOGGLE-1 and T-TOGGLE-2; zero fork(), each case runs in its own exec()ed process).
-    const toggle_test_step = b.step("eager-v2-toggle-test", "Run isolated fresh-process QS_EAGER_V2 write-once toggle tests");
-    const toggle_cases = [_]struct {
-        name: []const u8,
-        filter: []const u8,
-        env_val: ?[]const u8,
-        macos_only: bool,
-    }{
-        .{ .name = "eager-v2-toggle-latch-off", .filter = "T-TOGGLE-1 latch-off", .env_val = "0", .macos_only = false },
-        .{ .name = "eager-v2-toggle-latch-on", .filter = "T-TOGGLE-1 latch-on", .env_val = "1", .macos_only = false },
-        .{ .name = "eager-v2-toggle-failed-init", .filter = "T-TOGGLE-1 failed-init-no-latch", .env_val = "1", .macos_only = false },
-        .{ .name = "eager-v2-toggle-c-latch-off", .filter = "T-TOGGLE-2 c-latch-off", .env_val = "1", .macos_only = true },
-        .{ .name = "eager-v2-toggle-c-latch-on", .filter = "T-TOGGLE-2 c-latch-on", .env_val = "0", .macos_only = true },
-        .{ .name = "pg-v2a-host-latch-decoupled", .filter = "PG-V2a: host latchEagerV2 does not touch Metal C mirror", .env_val = "1", .macos_only = true },
-        .{ .name = "pg-v1-t4-plugin-config-on", .filter = "PG-V1 T4: host latches eager_v2 ON", .env_val = "1", .macos_only = false },
-        .{ .name = "pg-v1-t4-plugin-config-conflict", .filter = "PG-V1 T4: fake C plugin config conflict", .env_val = "1", .macos_only = false },
-    };
-    var unconfigured_toggle_filters: std.ArrayList(build_graph_audit.UnconfiguredTestFilter) = .empty;
-    for (toggle_cases) |tc| {
-        if (tc.macos_only and target.result.os.tag != .macos) {
-            unconfigured_toggle_filters.append(b.allocator, .{
-                .rel_path = "src/eager_v2_toggle_test.zig",
-                .filter = tc.filter,
-            }) catch @panic("OOM");
-            continue;
-        }
-        const tmod = b.createModule(.{
-            .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
-        });
-        const texe = addQsTest(b, tc.name, tmod, &.{tc.filter});
-        const trun = b.addRunArtifact(texe);
-        if (tc.env_val) |ev| {
-            trun.setEnvironmentVariable("QS_EAGER_V2", ev);
-        }
-        trun.has_side_effects = true;
-        toggle_test_step.dependOn(&trun.step);
-        test_step.dependOn(&trun.step);
-    }
-
-    // Fresh-process proof (#740): Device.initBackend(.cuda) as the first call in a new OS process
-    // must load QUICKSILVER_BACKEND_PATH via config.backendSearchPath() before registry discovery scans.
-    {
-        const bad_dir = b.addWriteFiles();
-        const bad_lib = if (target.result.os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
-        _ = bad_dir.add(bad_lib, "not a real shared library");
-        const env_o_mod = b.createModule(.{
-            .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
-        });
-        const env_o_exe = addQsTest(b, "env-o-backend-path-fresh-proc", env_o_mod, &.{"ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH"});
-        const run_env_o = b.addSystemCommand(&.{
-            "sh",
-            "-c",
-            "QUICKSILVER_BACKEND_PATH=\"$1\" exec \"$2\"",
-            "_",
-        });
-        run_env_o.addDirectoryArg(bad_dir.getDirectory());
-        run_env_o.addArtifactArg(env_o_exe);
-        run_env_o.has_side_effects = true;
-        toggle_test_step.dependOn(&run_env_o.step);
-        test_step.dependOn(&run_env_o.step);
+    // Focused headless verification under `-Dverify-readonly-inputs=true` (#1066, #1427):
+    // wired automatically at the end of `build()` by walking the `test` dependency graph and
+    // selecting EVERY step whose transitive build/module graph imports `quicksilver` / `qs_image_opts`
+    // (no hand-picked list; fails closed if invoked without the flag).
+    const verify_ro_headless_step = b.step(
+        "verify-readonly-headless-test",
+        "Run every headless test step importing quicksilver under -Dverify-readonly-inputs=true (fails closed unless flag is enabled)",
+    );
+    if (!verify_readonly_inputs) {
+        verify_ro_headless_step.dependOn(&b.addFail("verify-readonly-headless-test requires -Dverify-readonly-inputs=true").step);
     }
 
     const core_tsan = quicksilverModules(b, .{
@@ -2190,6 +2255,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const c_ext_h = b.addTranslateC(.{
+        .root_source_file = b.path("include/quicksilver_ext.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const c_umbrella_h = b.addTranslateC(.{
         .root_source_file = b.path("include/quicksilver.h"),
         .target = target,
@@ -2220,6 +2290,11 @@ pub fn build(b: *std.Build) void {
     });
     const c_quickengine_h = b.addTranslateC(.{
         .root_source_file = b.path("packages/quickengine/include/quickengine.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_quickdevice_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickdevice/include/quickdevice.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -2267,14 +2342,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "c_abi", .module = abi_facts_cabi_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_serve_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "c_backend_h", .module = c_backend_h.createModule() },
+            .{ .name = "c_ext_h", .module = c_ext_h.createModule() },
             .{ .name = "c_umbrella_h", .module = c_umbrella_h.createModule() },
             .{ .name = "c_quickbatch_h", .module = c_quickbatch_h.createModule() },
+            .{ .name = "c_quickdevice_h", .module = c_quickdevice_h.createModule() },
             .{ .name = "c_quickdraft_h", .module = c_quickdraft_h.createModule() },
             .{ .name = "c_quickengine_h", .module = c_quickengine_h.createModule() },
             .{ .name = "quickquant_version", .module = quickquant_ver_mod },
@@ -2286,7 +2364,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickrdna4_version", .module = quickrdna4_ver_mod },
         },
     });
-    const abi_facts_tests = addQsTest(b, "abi-facts-test", abi_facts_mod, filters);
+    // Imports `quicksilver`/`c_abi` only for comptime enum/layout/version metadata and parses
+    // YAML manifests (`qsyaml` -> `f128` formatting); runs no numeric CPU math.
+    const abi_facts_tests = addQsTestWithMacosRuntime(b, "abi-facts-test", abi_facts_mod, filters, .zig_default);
     const run_abi_facts = b.addRunArtifact(abi_facts_tests);
     run_abi_facts.setCwd(b.path("."));
     run_abi_facts.has_side_effects = true;
@@ -2344,7 +2424,7 @@ pub fn build(b: *std.Build) void {
     qsgate_test_step.dependOn(&b.addRunArtifact(qsgate_unit_tests).step);
     qsgate_test_step.dependOn(&run_qsgate_df.step);
     qsgate_test_step.dependOn(&run_qsgate_cap.step);
-    test_step.dependOn(qsgate_test_step);
+    test_portable_step.dependOn(qsgate_test_step);
 
     const qq_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/tests.zig"),
@@ -2480,7 +2560,11 @@ pub fn build(b: *std.Build) void {
     qsyaml_test_step.dependOn(&run_qsyaml_suite.step);
     qsyaml_test_step.dependOn(&run_qsyaml_doc_parity.step);
     qsyaml_test_step.dependOn(&run_qsyaml_json_cli_tests.step);
-    test_step.dependOn(qsyaml_test_step);
+    // qsyaml core/suite/json_cli have zero OS/Metal branches; doc_parity imports fsopen so it stays on test-macos.
+    test_portable_step.dependOn(&run_qsyaml_unit.step);
+    test_portable_step.dependOn(&run_qsyaml_suite.step);
+    test_portable_step.dependOn(&run_qsyaml_json_cli_tests.step);
+    test_step.dependOn(&run_qsyaml_doc_parity.step);
 
     const qsyaml_oracle_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsyaml/src/oracle_runner.zig"),
@@ -2501,7 +2585,7 @@ pub fn build(b: *std.Build) void {
     const qsyaml_oracle_step = b.step("qsyaml-oracle", "Run 10k-case Ruby Psych event and ScalarScanner oracle against qsyaml");
     qsyaml_oracle_step.dependOn(&run_qsyaml_oracle_self_test.step);
     qsyaml_oracle_step.dependOn(&run_qsyaml_oracle.step);
-    test_step.dependOn(qsyaml_oracle_step);
+    test_portable_step.dependOn(qsyaml_oracle_step);
 
     const qpk_test_step = b.step("quickpack-test", "Run Quickpack headless tests");
     const qpk_lookup_test_step = b.step("quickpack-lookup-test", "Run isolated quickpack_lookup read-only unit tests");
@@ -2567,6 +2651,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
+        },
     });
     const qe_tsan_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickengine/src/tests.zig"),
@@ -2929,9 +3016,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(qf_containers_test_step);
 
     // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
+    const mm_nvptx_prec = math_mode.spec(.precise, .zig_nvptx) catch unreachable;
+    const mm_nvptx_fast = math_mode.spec(.fast, .zig_nvptx) catch unreachable;
     const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     kg_ptx_cmd.setName("quickgroup-common-smoke-ptx");
-    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2", "-fno-fast-math", "-ffp-contract=off", "-fdenormal-fp-math=ieee", "-DQS_REQUIRE_PRECISE=1", "-Wno-unused-command-line-argument", "-S", "-I" });
+    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2" });
+    kg_ptx_cmd.addArgs(mm_nvptx_prec.cli_flags);
+    kg_ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
     kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
     kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
     kg_ptx_cmd.addArg("-o");
@@ -2945,6 +3036,16 @@ pub fn build(b: *std.Build) void {
     ) catch "";
     const kg_val_opts = b.addOptions();
     kg_val_opts.addOption([]const u8, "fetch_pinned_path", kg_fetch_pinned_abs);
+    const kg_mm_args_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/math_mode_args.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const kg_mm_args_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/math_mode_args.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const kg_val_cli_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/common/src/validate_cli.zig"),
         .target = b.graph.host,
@@ -2952,6 +3053,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core_host.metal_verify_record },
+            .{ .name = "math_mode_args", .module = kg_mm_args_host_mod },
         },
     });
     kg_val_cli_mod.addOptions("kg_val_opts", kg_val_opts);
@@ -2970,6 +3072,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = core.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core.metal_verify_record },
+            .{ .name = "math_mode_args", .module = kg_mm_args_mod },
         },
     });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
@@ -2993,7 +3096,7 @@ pub fn build(b: *std.Build) void {
     w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_REQUIRE_PRECISE=1" },
+        .flags = &.{ "-std=c++14", mm_nvptx_prec.macros[0] },
     });
     const run_w64_precise = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-wave64-precise-test",
@@ -3008,7 +3111,7 @@ pub fn build(b: *std.Build) void {
     w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-DQS_FAST_MATH=1" },
+        .flags = &.{ "-std=c++14", mm_nvptx_fast.macros[0] },
     });
     const run_w64_fast = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-wave64-fast-test",
@@ -3317,7 +3420,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
     kg_fusion_rq_w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_REQUIRE_PRECISE=1" },
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", mm_nvptx_prec.macros[0] },
     });
     const run_kg_fusion_rq_w64_precise = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-fusion-row-quant-wave64-precise",
@@ -3334,7 +3437,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
     kg_fusion_rq_w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_FAST_MATH=1" },
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", mm_nvptx_fast.macros[0] },
     });
     const run_kg_fusion_rq_w64_fast = b.addRunArtifact(b.addExecutable(.{
         .name = "qs-fusion-row-quant-wave64-fast",
@@ -3757,9 +3860,9 @@ pub fn build(b: *std.Build) void {
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
 
-    // §6 GPU runtime autorelease-pool measurement test (#906): 4 isolated processes
-    // (QS_EAGER_V2 in {0, 1} × default / MTL_DEBUG_LAYER=1), coalescing disabled.
-    const objc_pool_gpu_step = b.step("objc-pool-gpu-test", "Run 4-process objc_pool HOT zero-autorelease GPU measurement suite (#906)");
+    // §6 GPU runtime autorelease-pool measurement test (#906): 2 isolated processes
+    // (default / MTL_DEBUG_LAYER=1), coalescing disabled.
+    const objc_pool_gpu_step = b.step("objc-pool-gpu-test", "Run 2-process objc_pool HOT zero-autorelease GPU measurement suite (#906)");
     if (target.result.os.tag == .macos) {
         const op_gpu_opts_default = b.addOptions();
         op_gpu_opts_default.addOption(bool, "expect_debug_layer", false);
@@ -3793,22 +3896,13 @@ pub fn build(b: *std.Build) void {
         gpu_build_step.dependOn(&b.addInstallArtifact(op_gpu_exe, .{}).step);
         gpu_build_step.dependOn(&b.addInstallArtifact(op_gpu_dbg_exe, .{}).step);
 
-        const op_gpu_cfgs = [_]struct {
-            eager_v2: []const u8,
-            debug_layer: ?[]const u8,
-        }{
-            .{ .eager_v2 = "0", .debug_layer = null },
-            .{ .eager_v2 = "1", .debug_layer = null },
-            .{ .eager_v2 = "0", .debug_layer = "1" },
-            .{ .eager_v2 = "1", .debug_layer = "1" },
-        };
-        for (op_gpu_cfgs) |cfg| {
-            const exe = if (cfg.debug_layer != null) op_gpu_dbg_exe else op_gpu_exe;
+        const op_gpu_cfgs = [_]?[]const u8{ null, "1" };
+        for (op_gpu_cfgs) |debug_layer| {
+            const exe = if (debug_layer != null) op_gpu_dbg_exe else op_gpu_exe;
             const run = b.addRunArtifact(exe);
             run.setEnvironmentVariable("OBJC_DISABLE_AUTORELEASE_COALESCING", "YES");
             run.setEnvironmentVariable("OBJC_DISABLE_AUTORELEASE_COALESCING_LRU", "YES");
-            run.setEnvironmentVariable("QS_EAGER_V2", cfg.eager_v2);
-            if (cfg.debug_layer) |dl| {
+            if (debug_layer) |dl| {
                 run.setEnvironmentVariable("MTL_DEBUG_LAYER", dl);
             }
             run.has_side_effects = true;
@@ -3829,12 +3923,9 @@ pub fn build(b: *std.Build) void {
             },
         });
         const op_bench_exe = addQsTest(b, "objc-pool-bench", op_bench_mod, filters);
-        for ([_][]const u8{ "0", "1" }) |ev| {
-            const run = b.addRunArtifact(op_bench_exe);
-            run.setEnvironmentVariable("QS_EAGER_V2", ev);
-            run.has_side_effects = true;
-            objc_pool_bench_step.dependOn(&run.step);
-        }
+        const run_bench = b.addRunArtifact(op_bench_exe);
+        run_bench.has_side_effects = true;
+        objc_pool_bench_step.dependOn(&run_bench.step);
     }
 
     // Quantized mlx_* admission rows (#579): one process per row, so a row that panics fails alone.
@@ -4180,10 +4271,48 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit.addDirectoryArg(b.path("src/ext"));
     run_mlx_cabi_audit.addArg("--mlx-abi");
     test_step.dependOn(&run_mlx_cabi_audit.step);
-    const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) exported symbols");
+    const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) and libquickengine exported symbols");
     cabi_audit_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);
+
+    // #339 Test 5: audit `libquickengine` shared library via `nm` so `qs_engine_unregister_model`
+    // (or any unaudited symbol) can never be re-exported.
+    const quickengine_audit_lib = b.addLibrary(.{
+        .name = "quickengine_audit",
+        .linkage = .dynamic,
+        .root_module = qe_mod,
+    });
+    const run_qe_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
+    run_qe_cabi_audit.addArg("--quickengine");
+    run_qe_cabi_audit.addArtifactArg(quickengine_audit_lib);
+    test_step.dependOn(&run_qe_cabi_audit.step);
+    cabi_audit_step.dependOn(&run_qe_cabi_audit.step);
+
+    // Negative fixture (#339 Test 5): a shared library exporting `qs_engine_unregister_model`
+    // must fail `ext-cabi-audit --quickengine` with exit code 1.
+    const qe_rogue_wf = b.addWriteFiles();
+    const qe_rogue_src = qe_rogue_wf.add(
+        "qe_rogue_unregister.zig",
+        \\pub export fn qs_engine_unregister_model() callconv(.c) c_int { return 0; }
+        \\
+    );
+    const qe_rogue_lib = b.addLibrary(.{
+        .name = "quickengine_rogue_unregister_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = qe_rogue_src,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_qe_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
+    run_qe_cabi_audit_neg.addArg("--quickengine");
+    run_qe_cabi_audit_neg.addArtifactArg(qe_rogue_lib);
+    run_qe_cabi_audit_neg.expectExitCode(1);
+    run_qe_cabi_audit_neg.expectStdErrMatch("qs_engine_unregister_model");
+    test_step.dependOn(&run_qe_cabi_audit_neg.step);
+    cabi_audit_step.dependOn(&run_qe_cabi_audit_neg.step);
 
     // Negative fixtures proving `ext-cabi-audit` executes its `nm` symbol-table check on both
     // rogue text symbols (kills c5) and rogue data symbols such as `___dso_handle` (#863).
@@ -4241,6 +4370,67 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit_neg.expectStdErrMatch("UnexpectedArtifactSymbol");
     test_step.dependOn(&run_mlx_cabi_audit_neg.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit_neg.step);
+
+    // Negative fixture (#1484): a macOS dylib that defines a forbidden math symbol (here Zig's
+    // bundled compiler_rt private `_expf` / `___divsc3`) must make `ext-cabi-audit` exit 1.
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const rogue_math_src = rogue_audit_wf.add(
+            "rogue_math_plant.zig",
+            \\pub export fn qs_math_plant(x: f32) callconv(.c) f32 {
+            \\    return @exp(x);
+            \\}
+            \\
+        );
+        const rogue_math_lib = b.addLibrary(.{
+            .name = "quicksilver_rogue_math_audit_fixture",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = rogue_math_src,
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        rogue_math_lib.bundle_compiler_rt = true;
+        const run_math_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
+        run_math_audit_neg.addArg("--math-audit-only");
+        run_math_audit_neg.addArtifactArg(rogue_math_lib);
+        run_math_audit_neg.expectExitCode(1);
+        run_math_audit_neg.expectStdErrMatch("ForbiddenDefinedMathSymbol");
+        test_step.dependOn(&run_math_audit_neg.step);
+        cabi_audit_step.dependOn(&run_math_audit_neg.step);
+
+        // Positive proof (#1484): core quicksilver CPU/C-ABI test binaries must disable
+        // `bundle_compiler_rt` and pass `--math-audit-only` (zero defined libm/complex symbols,
+        // proving exp/sin/log/__mulsc3 resolve to Apple libSystem identically to libquicksilver.dylib).
+        const audited_test_bins = [_]*std.Build.Step.Compile{
+            cpu_tests,
+            core_unit_tests,
+            c_abi_tests,
+            ext_cabi_tests,
+        };
+        for (audited_test_bins) |tb| {
+            if (tb.bundle_compiler_rt != false) {
+                @panic("quicksilver macOS test binary must disable bundle_compiler_rt");
+            }
+            const run_test_math_audit = b.addRunArtifact(ext_cabi_audit_exe);
+            run_test_math_audit.addArg("--math-audit-only");
+            run_test_math_audit.addArtifactArg(tb);
+            test_step.dependOn(&run_test_math_audit.step);
+            if (tb == c_abi_tests) {
+                cabi_audit_step.dependOn(&run_test_math_audit.step);
+            }
+        }
+        if (gpu_tests.bundle_compiler_rt != false) {
+            @panic("quicksilver-gpu-test must disable bundle_compiler_rt on macOS");
+        }
+        if (abi_facts_tests.bundle_compiler_rt != null or
+            qe_unit_tests.bundle_compiler_rt != null or
+            qe_tests.bundle_compiler_rt != null)
+        {
+            @panic("non-quicksilver macOS package tests must keep default compiler_rt");
+        }
+    }
 
     // Header parity negative fixtures (#337): stale `qs_mlx_*` prototype and missing `qs_mlx_*`
     // prototype in `quicksilver_ext.h` must each make `ext-cabi-audit` exit 1.
@@ -4677,7 +4867,7 @@ pub fn build(b: *std.Build) void {
                 .name = "env-load-order-l3-invalid",
                 .filter = "ENV-O L3-invalid: lookupRegistered(.hip) returns InvalidEnvValue on invalid env",
                 .plugin_lib = quickhip_lib,
-                .env_name = "QS_EAGER_V2",
+                .env_name = "QS_TRACE_CUDA",
                 .env_val = "yes",
             },
             .{
@@ -4689,29 +4879,29 @@ pub fn build(b: *std.Build) void {
             .{
                 .name = "env-load-order-l5",
                 .filter = "ENV-O L5: invalid env fails Context.init then defaultOrder returns InvalidEnvValue without panic",
-                .env_name = "QS_EAGER_V2",
+                .env_name = "QS_TRACE_CUDA",
                 .env_val = "yes",
             },
             .{
                 .name = "env-load-order-l6",
-                .filter = "ENV-O L6: Device.initDefault twice with QS_EAGER_V2=1 succeeds with eager-v2 on",
-                .env_name = "QS_EAGER_V2",
+                .filter = "ENV-O L6: Device.initDefault twice succeeds with zero backend config flags",
+                .env_name = "QS_TRACE_CUDA",
                 .env_val = "1",
             },
         };
+        const lo_mod = b.createModule(.{
+            .root_source_file = b.path("src/env_load_order_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+        });
+        const lo_exe = addQsFilteredTest(b, "env-load-order-test", lo_mod);
         for (lo_cases) |lc| {
-            const lmod = b.createModule(.{
-                .root_source_file = b.path("src/env_load_order_test.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
-            });
-            const lexe = addQsTest(b, lc.name, lmod, &.{lc.filter});
             const lrun = b.addSystemCommand(&.{
                 "/usr/bin/env",
                 "-u",
-                "QS_EAGER_V2",
+                "QS_TRACE_CUDA",
                 "-u",
                 "QUICKSILVER_MATH_ORDER",
                 "-u",
@@ -4725,9 +4915,26 @@ pub fn build(b: *std.Build) void {
             if (lc.env_name) |k| {
                 lrun.addArg(b.fmt("{s}={s}", .{ k, lc.env_val.? }));
             }
-            lrun.addArtifactArg(lexe);
+            lrun.addArtifactArg(lo_exe);
+            lrun.addArgs(&.{ "--qs-test-filter", lc.filter });
             env_load_order_step.dependOn(&lrun.step);
             test_step.dependOn(&lrun.step);
+        }
+
+        // Fresh-process proof (#740): Device.initBackend(.cuda) as the first call in a new OS process
+        // must load QUICKSILVER_BACKEND_PATH via config.backendSearchPath() before registry discovery scans.
+        {
+            const bad_dir = b.addWriteFiles();
+            const bad_lib = if (target.result.os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
+            _ = bad_dir.add(bad_lib, "not a real shared library");
+            const run_env_o = b.addSystemCommand(&.{"/usr/bin/env"});
+            run_env_o.setName("run test env-o-backend-path-fresh-proc");
+            run_env_o.addPrefixedDirectoryArg("QUICKSILVER_BACKEND_PATH=", bad_dir.getDirectory());
+            run_env_o.addArtifactArg(lo_exe);
+            run_env_o.addArgs(&.{ "--qs-test-filter", "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH" });
+            run_env_o.has_side_effects = true;
+            env_load_order_step.dependOn(&run_env_o.step);
+            test_step.dependOn(&run_env_o.step);
         }
     }
 
@@ -4834,7 +5041,7 @@ pub fn build(b: *std.Build) void {
             .cli_filters = filters,
             .test_gate_steps = test_gate_steps.items,
             .unconfigured_test_paths = unconfigured_test_paths.items,
-            .unconfigured_test_filters = unconfigured_toggle_filters.items,
+            .unconfigured_test_filters = &.{},
             .skip_root_dir = zc_handles.skip_root_dir,
         }, zc_handles.exe);
         zc_step.dependOn(graph_audit);
@@ -4917,6 +5124,285 @@ pub fn build(b: *std.Build) void {
             run_kg_check.addArg("--imports");
             run_kg_check.addFileArg(pg_imports.imports_tsv);
         }
+    }
+
+    // Automatic build-graph derivation for `verify-readonly-headless-test` (#1427):
+    // walk the entire `test` DAG and attach every execution step (`run`, or `compile` with
+    // `expect_errors`) whose transitive module/dependency graph imports `quicksilver` or
+    // `qs_image_opts` (the single option module carrying `verify_readonly_inputs`).
+    const qs_flag_roots = [_]*std.Build.Module{
+        qs_mod,
+        qs_test_mod,
+        core.qs_image_opts,
+        core_plugin.root,
+        core_plugin.qs_image_opts,
+    };
+    const GraphQuery = struct {
+        fn moduleUsesAny(
+            alloc: std.mem.Allocator,
+            mod: *std.Build.Module,
+            targets: []const *std.Build.Module,
+            seen: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
+        ) bool {
+            for (targets) |t| {
+                if (mod == t) return true;
+            }
+            const gop = seen.getOrPut(alloc, mod) catch @panic("OOM");
+            if (gop.found_existing) return false;
+            var it = mod.import_table.iterator();
+            while (it.next()) |ent| {
+                if (moduleUsesAny(alloc, ent.value_ptr.*, targets, seen)) return true;
+            }
+            return false;
+        }
+
+        fn stepUsesQuicksilver(
+            alloc: std.mem.Allocator,
+            st: *std.Build.Step,
+            targets: []const *std.Build.Module,
+            memo: *std.AutoHashMapUnmanaged(*std.Build.Step, bool),
+            in_stack: *std.AutoHashMapUnmanaged(*std.Build.Step, void),
+        ) bool {
+            if (memo.get(st)) |cached| return cached;
+            if (in_stack.contains(st)) return false;
+            in_stack.put(alloc, st, {}) catch @panic("OOM");
+            defer _ = in_stack.remove(st);
+
+            var uses = false;
+            if (st.tag == .compile) {
+                const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
+                var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+                if (moduleUsesAny(alloc, c.root_module, targets, &seen)) {
+                    uses = true;
+                }
+            }
+            if (!uses and st.tag == .run) {
+                const run: *std.Build.Step.Run = @fieldParentPtr("step", st);
+                for (run.argv.items) |arg| {
+                    if (arg == .artifact) {
+                        if (stepUsesQuicksilver(alloc, &arg.artifact.artifact.step, targets, memo, in_stack)) {
+                            uses = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!uses) {
+                for (st.dependencies.items) |dep| {
+                    if (stepUsesQuicksilver(alloc, dep, targets, memo, in_stack)) {
+                        uses = true;
+                        break;
+                    }
+                }
+            }
+            memo.put(alloc, st, uses) catch @panic("OOM");
+            return uses;
+        }
+
+        fn isLeafExecStep(st: *std.Build.Step) bool {
+            if (st.tag == .run) return true;
+            if (st.tag == .compile) {
+                const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
+                if (c.expect_errors != null) return true;
+            }
+            return false;
+        }
+
+        fn relRootSource(b_root: *std.Build, lp: std.Build.LazyPath) []const u8 {
+            return switch (lp) {
+                .src_path => |sp| blk: {
+                    if (sp.owner == b_root) break :blk sp.sub_path;
+                    if (sp.owner.root.root_dir.path) |owner_root| {
+                        if (b_root.root.root_dir.path) |root_path| {
+                            if (std.mem.startsWith(u8, owner_root, root_path) and owner_root.len > root_path.len and owner_root[root_path.len] == '/') {
+                                break :blk b_root.fmt("{s}/{s}", .{ owner_root[root_path.len + 1 ..], sp.sub_path });
+                            }
+                        }
+                    }
+                    break :blk sp.sub_path;
+                },
+                else => "<generated>",
+            };
+        }
+
+        fn collectImports(
+            alloc: std.mem.Allocator,
+            mod: *std.Build.Module,
+            seen_mods: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
+            names: *std.StringHashMapUnmanaged(void),
+        ) void {
+            const gop = seen_mods.getOrPut(alloc, mod) catch @panic("OOM");
+            if (gop.found_existing) return;
+            var it = mod.import_table.iterator();
+            while (it.next()) |ent| {
+                names.put(alloc, ent.key_ptr.*, {}) catch @panic("OOM");
+                collectImports(alloc, ent.value_ptr.*, seen_mods, names);
+            }
+        }
+
+        fn formatTransitiveImports(alloc: std.mem.Allocator, mod: *std.Build.Module) []const u8 {
+            var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+            var names: std.StringHashMapUnmanaged(void) = .empty;
+            collectImports(alloc, mod, &seen_mods, &names);
+            if (names.count() == 0) return "-";
+            var list: std.ArrayListUnmanaged([]const u8) = .empty;
+            var nit = names.keyIterator();
+            while (nit.next()) |kp| {
+                list.append(alloc, kp.*) catch @panic("OOM");
+            }
+            std.mem.sort([]const u8, list.items, {}, struct {
+                fn less(_: void, a: []const u8, c: []const u8) bool {
+                    return std.mem.lessThan(u8, a, c);
+                }
+            }.less);
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            for (list.items, 0..) |nm, ni| {
+                if (ni > 0) out.append(alloc, ',') catch @panic("OOM");
+                out.appendSlice(alloc, nm) catch @panic("OOM");
+            }
+            return out.items;
+        }
+    };
+
+    var qs_step_memo: std.AutoHashMapUnmanaged(*std.Build.Step, bool) = .empty;
+    var qs_step_stack: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    if (verify_readonly_inputs) {
+        var visited: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+        var queue: std.ArrayListUnmanaged(*std.Build.Step) = .empty;
+        visited.put(b.allocator, test_all_step, {}) catch @panic("OOM");
+        queue.append(b.allocator, test_all_step) catch @panic("OOM");
+        var qi: usize = 0;
+        var attached_count: usize = 0;
+        while (qi < queue.items.len) : (qi += 1) {
+            const st = queue.items[qi];
+            if (GraphQuery.isLeafExecStep(st) and GraphQuery.stepUsesQuicksilver(b.allocator, st, &qs_flag_roots, &qs_step_memo, &qs_step_stack)) {
+                verify_ro_headless_step.dependOn(st);
+                attached_count += 1;
+            }
+            for (st.dependencies.items) |dep| {
+                const gop = visited.getOrPut(b.allocator, dep) catch @panic("OOM");
+                if (!gop.found_existing) {
+                    queue.append(b.allocator, dep) catch @panic("OOM");
+                }
+            }
+        }
+        if (attached_count == 0) {
+            verify_ro_headless_step.dependOn(&b.addFail("verify-readonly-headless-test discovered 0 quicksilver-importing test steps").step);
+        }
+    }
+
+    // Configure-time CI test inventory (`zig build ci-test-inventory -Dprecompile-metal=false [-Dverify-readonly-inputs=true]`):
+    // writes every reachable execution step from CI top-level build targets into
+    // `zig-out/share/ci-test-inventory.tsv` without compiling any test binaries.
+    {
+        const inv_steps = [_][]const u8{
+            "test",
+            "test-portable",
+            "test-macos",
+            "verify-readonly-headless-test",
+            "qs-test",
+            "qsenv-test",
+            "registry-test",
+            "env-load-order-test",
+            "gpu-test-build",
+            "metal-plugin-gpu-test-build",
+        };
+        var inv_buf: std.ArrayListUnmanaged(u8) = .empty;
+        inv_buf.appendSlice(b.allocator, "top_step\tstep_name\tstep_kind\tcompile_name\troot_source\tfilter_mode\tfilters\timports_quicksilver\ttransitive_imports\n") catch @panic("OOM");
+        for (inv_steps) |top_name| {
+            const tls = b.top_level_steps.get(top_name) orelse continue;
+            var vis: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+            var q: std.ArrayListUnmanaged(*std.Build.Step) = .empty;
+            vis.put(b.allocator, &tls.step, {}) catch @panic("OOM");
+            q.append(b.allocator, &tls.step) catch @panic("OOM");
+            var idx: usize = 0;
+            while (idx < q.items.len) : (idx += 1) {
+                const st = q.items[idx];
+                const record = GraphQuery.isLeafExecStep(st) or
+                    ((std.mem.eql(u8, top_name, "gpu-test-build") or std.mem.eql(u8, top_name, "metal-plugin-gpu-test-build")) and st.tag == .compile);
+                if (record) {
+                    var cname: []const u8 = "-";
+                    var rsrc: []const u8 = "-";
+                    var fmode: []const u8 = "none";
+                    var timps: []const u8 = "-";
+                    var fbuf: std.ArrayListUnmanaged(u8) = .empty;
+                    if (st.tag == .compile) {
+                        const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
+                        cname = c.name;
+                        timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
+                        if (c.root_module.root_source_file) |lp| {
+                            rsrc = GraphQuery.relRootSource(b, lp);
+                        }
+                        if (c.filters.len > 0) {
+                            fmode = "compile";
+                            for (c.filters, 0..) |flt, fi| {
+                                if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
+                                fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
+                            }
+                        } else if (c.kind.isTest()) {
+                            fmode = "unfiltered";
+                        }
+                    } else if (st.tag == .run) {
+                        const run: *std.Build.Step.Run = @fieldParentPtr("step", st);
+                        for (run.argv.items) |arg| {
+                            if (arg == .artifact) {
+                                const c = arg.artifact.artifact;
+                                cname = c.name;
+                                timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
+                                if (c.root_module.root_source_file) |lp| {
+                                    rsrc = GraphQuery.relRootSource(b, lp);
+                                }
+                                if (c.filters.len > 0) {
+                                    fmode = "compile";
+                                    for (c.filters, 0..) |flt, fi| {
+                                        if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
+                                        fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
+                                    }
+                                } else if (c.kind.isTest()) {
+                                    fmode = "unfiltered";
+                                }
+                                break;
+                            }
+                        }
+                        var ri: usize = 0;
+                        while (ri + 1 < run.argv.items.len) : (ri += 1) {
+                            const a = run.argv.items[ri];
+                            const ba = run.argv.items[ri + 1];
+                            if (a == .bytes and std.mem.eql(u8, a.bytes, "--qs-test-filter") and ba == .bytes) {
+                                fmode = "runtime";
+                                if (fbuf.items.len > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
+                                fbuf.appendSlice(b.allocator, ba.bytes) catch @panic("OOM");
+                                ri += 1;
+                            }
+                        }
+                    }
+                    const uses_qs = GraphQuery.stepUsesQuicksilver(b.allocator, st, &qs_flag_roots, &qs_step_memo, &qs_step_stack);
+                    const fstr = if (fbuf.items.len > 0) fbuf.items else "-";
+                    const row = b.fmt("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
+                        top_name,
+                        st.name,
+                        @tagName(st.tag),
+                        cname,
+                        rsrc,
+                        fmode,
+                        fstr,
+                        if (uses_qs) "true" else "false",
+                        timps,
+                    });
+                    inv_buf.appendSlice(b.allocator, row) catch @panic("OOM");
+                }
+                for (st.dependencies.items) |dep| {
+                    const gop = vis.getOrPut(b.allocator, dep) catch @panic("OOM");
+                    if (!gop.found_existing) {
+                        q.append(b.allocator, dep) catch @panic("OOM");
+                    }
+                }
+            }
+        }
+        const inv_wf = b.addWriteFiles();
+        const inv_lp = inv_wf.add("ci-test-inventory.tsv", inv_buf.items);
+        const inv_install = b.addInstallFile(inv_lp, "share/ci-test-inventory.tsv");
+        b.step("ci-test-inventory", "Write configure-time CI build-graph test inventory to zig-out/share/ci-test-inventory.tsv").dependOn(&inv_install.step);
     }
 }
 

@@ -1,6 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
+const host_libm = @import("host_libm.zig");
+const host_view = @import("host_view.zig");
+const HostView = host_view.HostView;
 
 const mlx_array = mlx.mlx_array;
 const mlx_vector_array = mlx.mlx_vector_array;
@@ -8,7 +11,7 @@ const mlx_dtype = mlx.mlx_dtype;
 const mlx_stream = mlx.mlx_stream;
 const MAX_DIMS = 8;
 
-const C64 = extern struct { re: f32, im: f32 };
+pub const C64 = host_libm.C64;
 
 // Apple Accelerate NEWLAPACK + CBLAS symbols (exact same routines Stock MLX 0.33.0 links on macOS).
 const accel = if (builtin.os.tag == .macos) struct {
@@ -48,11 +51,7 @@ const accel = if (builtin.os.tag == .macos) struct {
 
     extern "c" fn @"cblas_sgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
     extern "c" fn @"cblas_dgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: f64, a: [*]const f64, lda: c_int, b: [*]const f64, ldb: c_int, beta: f64, c: [*]f64, ldc: c_int) void;
-
-    // Apple libSystem SIMD math (not shadowed by Zig's compiler_rt static logf/expf).
-    extern "c" fn _simd_log_f4(x: @Vector(4, f32)) @Vector(4, f32);
-    extern "c" fn _simd_log_d2(x: @Vector(2, f64)) @Vector(2, f64);
-    extern "c" fn _simd_exp_d2(x: @Vector(2, f64)) @Vector(2, f64);
+    extern "c" fn @"cblas_cgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: *const C64, a: [*]const C64, lda: c_int, b: [*]const C64, ldb: c_int, beta: *const C64, c: [*]C64, ldc: c_int) void;
 } else struct {};
 
 fn checkCpuStream(comptime prefix: []const u8, s: mlx_stream) bool {
@@ -185,6 +184,474 @@ pub fn cblasGemmRowMajor(
     }
 }
 
+/// Row-major CBLAS complex64 GEMM matching Stock MLX CPU `matmul<complex64_t>`
+/// (`mlx/backend/cpu/gemms/cblas.cpp:92-128`).
+pub fn cblasCgemmRowMajorPtr(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: [*]const u64,
+    lda: usize,
+    b: [*]const u64,
+    ldb: usize,
+    beta: f32,
+    c: [*]u64,
+    ldc: usize,
+) void {
+    const a_c: [*]const C64 = @ptrCast(@alignCast(a));
+    const b_c: [*]const C64 = @ptrCast(@alignCast(b));
+    const c_c: [*]C64 = @ptrCast(@alignCast(c));
+    const a_rows = if (trans_a) k else m;
+    const b_rows = if (trans_b) n else k;
+    cblasCgemmRowMajor(
+        trans_a,
+        trans_b,
+        m,
+        n,
+        k,
+        alpha,
+        a_c[0 .. a_rows * lda],
+        lda,
+        b_c[0 .. b_rows * ldb],
+        ldb,
+        beta,
+        c_c[0 .. m * ldc],
+        ldc,
+    );
+}
+
+pub fn cblasCgemmRowMajor(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: []const C64,
+    lda: usize,
+    b: []const C64,
+    ldb: usize,
+    beta: f32,
+    c: []C64,
+    ldc: usize,
+) void {
+    if (m == 0 or n == 0) return;
+    if (k == 0) {
+        for (0..m) |i| {
+            for (0..n) |j| {
+                if (beta == 0.0) {
+                    c[i * ldc + j] = .{ .re = 0, .im = 0 };
+                } else {
+                    c[i * ldc + j] = .{ .re = c[i * ldc + j].re * beta, .im = c[i * ldc + j].im * beta };
+                }
+            }
+        }
+        return;
+    }
+    if (comptime builtin.os.tag == .macos) {
+        const ta = if (trans_a) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
+        const tb = if (trans_b) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
+        const calpha: C64 = .{ .re = alpha, .im = 0 };
+        const cbeta: C64 = .{ .re = beta, .im = 0 };
+        accel.@"cblas_cgemm$NEWLAPACK"(accel.CBLAS_ROW_MAJOR, ta, tb, @intCast(m), @intCast(n), @intCast(k), &calpha, a.ptr, @intCast(lda), b.ptr, @intCast(ldb), &cbeta, c.ptr, @intCast(ldc));
+    } else {
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var ar: f32 = 0;
+                var ai: f32 = 0;
+                for (0..k) |p| {
+                    const av = if (trans_a) a[p * lda + i] else a[i * lda + p];
+                    const bv = if (trans_b) b[j * ldb + p] else b[p * ldb + j];
+                    ar += av.re * bv.re - av.im * bv.im;
+                    ai += av.re * bv.im + av.im * bv.re;
+                }
+                const prev = if (beta == 0.0) C64{ .re = 0, .im = 0 } else c[i * ldc + j];
+                c[i * ldc + j] = .{
+                    .re = alpha * ar + beta * prev.re,
+                    .im = alpha * ai + beta * prev.im,
+                };
+            }
+        }
+    }
+}
+
+inline fn libmExpF32(x: f32) f32 {
+    return host_libm.expF32(x);
+}
+
+inline fn libmLogF32(x: f32) f32 {
+    return host_libm.logF32(x);
+}
+
+inline fn libmSincosF32(x: f32) host_libm.SincosF32 {
+    return host_libm.sincosF32(x);
+}
+
+inline fn libmHypotF32(x: f32, y: f32) f32 {
+    return host_libm.hypotF32(x, y);
+}
+
+inline fn libmAtan2F32(y: f32, x: f32) f32 {
+    return host_libm.atan2F32(y, x);
+}
+
+inline fn libmSinhF32(x: f32) f32 {
+    return host_libm.sinhF32(x);
+}
+
+inline fn libmCoshF32(x: f32) f32 {
+    return host_libm.coshF32(x);
+}
+
+inline fn libmLog1pF32(x: f32) f32 {
+    return host_libm.log1pF32(x);
+}
+
+inline fn rintF32(x: f32) f32 {
+    return host_libm.rintF32(x);
+}
+
+pub const CpuComplexUnaryOp = enum {
+    Abs,
+    ArcCos,
+    ArcSin,
+    ArcTan,
+    Conjugate,
+    Cos,
+    Cosh,
+    Exp,
+    Log,
+    Log1p,
+    Log2,
+    Log10,
+    Negative,
+    Sign,
+    Sin,
+    Sinh,
+    Square,
+    Sqrt,
+    Rsqrt,
+    Tan,
+    Tanh,
+    Round,
+};
+
+inline fn cMul(a: C64, b: C64) C64 {
+    return host_libm.mulComplex64(a, b);
+}
+
+inline fn cDiv(a: C64, b: C64) C64 {
+    return host_libm.divComplex64(a, b);
+}
+
+/// libc++ `std::polar<float>` (`<complex>`).
+inline fn cPolar(rho: f32, theta: f32) C64 {
+    const qnan = std.math.nan(f32);
+    if (std.math.isNan(rho) or std.math.signbit(rho)) return .{ .re = qnan, .im = qnan };
+    if (std.math.isNan(theta)) {
+        if (std.math.isInf(rho)) return .{ .re = rho, .im = theta };
+        return .{ .re = theta, .im = theta };
+    }
+    if (std.math.isInf(theta)) {
+        if (std.math.isInf(rho)) return .{ .re = rho, .im = qnan };
+        return .{ .re = qnan, .im = qnan };
+    }
+    const sc = libmSincosF32(theta);
+    var x = rho * sc.c;
+    if (std.math.isNan(x)) x = 0.0;
+    var y = rho * sc.s;
+    if (std.math.isNan(y)) y = 0.0;
+    return .{ .re = x, .im = y };
+}
+
+/// libc++ `std::log<float>` (`<complex>`).
+inline fn c64Log(z: C64) C64 {
+    return .{ .re = libmLogF32(libmHypotF32(z.re, z.im)), .im = libmAtan2F32(z.im, z.re) };
+}
+
+/// libc++ `std::sqrt<float>` (`<complex>`).
+inline fn cSqrt(z: C64) C64 {
+    if (std.math.isInf(z.im)) return .{ .re = std.math.inf(f32), .im = z.im };
+    if (std.math.isInf(z.re)) {
+        if (z.re > 0.0) {
+            return .{ .re = z.re, .im = if (std.math.isNan(z.im)) z.im else std.math.copysign(@as(f32, 0.0), z.im) };
+        }
+        return .{ .re = if (std.math.isNan(z.im)) z.im else 0.0, .im = std.math.copysign(z.re, z.im) };
+    }
+    return cPolar(@sqrt(libmHypotF32(z.re, z.im)), libmAtan2F32(z.im, z.re) / 2.0);
+}
+
+/// libc++ `std::exp<float>` (`<complex>`).
+inline fn cExp64(z: C64) C64 {
+    var im = z.im;
+    if (im == 0.0) {
+        return .{ .re = libmExpF32(z.re), .im = std.math.copysign(@as(f32, 0.0), z.im) };
+    }
+    if (std.math.isInf(z.re)) {
+        if (z.re < 0.0) {
+            if (!std.math.isFinite(im)) im = 1.0;
+        } else if (im == 0.0 or !std.math.isFinite(im)) {
+            if (std.math.isInf(im)) im = std.math.nan(f32);
+            return .{ .re = z.re, .im = im };
+        }
+    }
+    const e = libmExpF32(z.re);
+    const sc = libmSincosF32(im);
+    return .{ .re = e * sc.c, .im = e * sc.s };
+}
+
+/// libc++ `std::__sqr<float>` (`<complex>`).
+inline fn cSqr(z: C64) C64 {
+    return .{ .re = (z.re - z.im) * (z.re + z.im), .im = 2.0 * z.re * z.im };
+}
+
+/// libc++ `std::sinh<float>` (`<complex>`).
+inline fn cSinh(z: C64) C64 {
+    if (std.math.isInf(z.re) and !std.math.isFinite(z.im)) return .{ .re = z.re, .im = std.math.nan(f32) };
+    if (z.re == 0.0 and !std.math.isFinite(z.im)) return .{ .re = z.re, .im = std.math.nan(f32) };
+    if (z.im == 0.0 and !std.math.isFinite(z.re)) return z;
+    const sc = libmSincosF32(z.im);
+    return .{ .re = libmSinhF32(z.re) * sc.c, .im = libmCoshF32(z.re) * sc.s };
+}
+
+/// libc++ `std::cosh<float>` (`<complex>`).
+inline fn cCosh(z: C64) C64 {
+    if (std.math.isInf(z.re) and !std.math.isFinite(z.im)) return .{ .re = @abs(z.re), .im = std.math.nan(f32) };
+    if (z.re == 0.0 and !std.math.isFinite(z.im)) return .{ .re = std.math.nan(f32), .im = z.re };
+    if (z.re == 0.0 and z.im == 0.0) return .{ .re = 1.0, .im = z.im };
+    if (z.im == 0.0 and !std.math.isFinite(z.re)) return .{ .re = @abs(z.re), .im = z.im };
+    const sc = libmSincosF32(z.im);
+    return .{ .re = libmCoshF32(z.re) * sc.c, .im = libmSinhF32(z.re) * sc.s };
+}
+
+/// libc++ `std::tanh<float>` (`<complex>`).
+/// Note: Apple clang++ `-O3` calls scalar `cosf`/`sinf` here (separated by the inf branch).
+inline fn cTanh(z: C64) C64 {
+    if (std.math.isInf(z.re)) {
+        if (!std.math.isFinite(z.im)) return .{ .re = std.math.copysign(@as(f32, 1.0), z.re), .im = 0.0 };
+        return .{
+            .re = std.math.copysign(@as(f32, 1.0), z.re),
+            .im = std.math.copysign(@as(f32, 0.0), host_libm.sinF32(2.0 * z.im)),
+        };
+    }
+    if (std.math.isNan(z.re) and z.im == 0.0) return z;
+    const re2 = 2.0 * z.re;
+    const im2 = 2.0 * z.im;
+    const d = libmCoshF32(re2) + host_libm.cosF32(im2);
+    const rsh = libmSinhF32(re2);
+    if (std.math.isInf(rsh) and std.math.isInf(d)) {
+        return .{ .re = if (rsh > 0.0) 1.0 else -1.0, .im = if (im2 > 0.0) 0.0 else -0.0 };
+    }
+    return .{ .re = rsh / d, .im = host_libm.sinF32(im2) / d };
+}
+
+/// libc++ `std::asinh<float>` (`<complex>`).
+inline fn cAsinh(z: C64) C64 {
+    const pi: f32 = @floatCast(std.math.pi);
+    if (std.math.isInf(z.re)) {
+        if (std.math.isNan(z.im)) return z;
+        if (std.math.isInf(z.im)) return .{ .re = z.re, .im = std.math.copysign(pi * 0.25, z.im) };
+        return .{ .re = z.re, .im = std.math.copysign(@as(f32, 0.0), z.im) };
+    }
+    if (std.math.isNan(z.re)) {
+        if (std.math.isInf(z.im)) return .{ .re = z.im, .im = z.re };
+        if (z.im == 0.0) return z;
+        return .{ .re = z.re, .im = z.re };
+    }
+    if (std.math.isInf(z.im)) {
+        return .{ .re = std.math.copysign(z.im, z.re), .im = std.math.copysign(pi / 2.0, z.im) };
+    }
+    const sq0 = cSqr(z);
+    const root = cSqrt(.{ .re = sq0.re + 1.0, .im = sq0.im });
+    const w = c64Log(.{ .re = z.re + root.re, .im = z.im + root.im });
+    return .{ .re = std.math.copysign(w.re, z.re), .im = std.math.copysign(w.im, z.im) };
+}
+
+/// libc++ `std::atanh<float>` (`<complex>`).
+inline fn cAtanh(z: C64) C64 {
+    const pi: f32 = @floatCast(std.math.pi);
+    if (std.math.isInf(z.im)) {
+        return .{ .re = std.math.copysign(@as(f32, 0.0), z.re), .im = std.math.copysign(pi / 2.0, z.im) };
+    }
+    if (std.math.isNan(z.im)) {
+        if (std.math.isInf(z.re) or z.re == 0.0) {
+            return .{ .re = std.math.copysign(@as(f32, 0.0), z.re), .im = z.im };
+        }
+        return .{ .re = z.im, .im = z.im };
+    }
+    if (std.math.isNan(z.re)) return .{ .re = z.re, .im = z.re };
+    if (std.math.isInf(z.re)) {
+        return .{ .re = std.math.copysign(@as(f32, 0.0), z.re), .im = std.math.copysign(pi / 2.0, z.im) };
+    }
+    if (@abs(z.re) == 1.0 and z.im == 0.0) {
+        return .{ .re = std.math.copysign(std.math.inf(f32), z.re), .im = std.math.copysign(@as(f32, 0.0), z.im) };
+    }
+    const q = cDiv(.{ .re = 1.0 + z.re, .im = z.im }, .{ .re = 1.0 - z.re, .im = -z.im });
+    const l = c64Log(q);
+    const w: C64 = .{ .re = l.re / 2.0, .im = l.im / 2.0 };
+    return .{ .re = std.math.copysign(w.re, z.re), .im = std.math.copysign(w.im, z.im) };
+}
+
+/// libc++ `std::acos<float>` (`<complex>`).
+inline fn cAcos(z: C64) C64 {
+    const pi: f32 = @floatCast(std.math.pi);
+    if (std.math.isInf(z.re)) {
+        if (std.math.isNan(z.im)) return .{ .re = z.im, .im = z.re };
+        if (std.math.isInf(z.im)) {
+            return .{ .re = (if (z.re < 0.0) @as(f32, 0.75) else @as(f32, 0.25)) * pi, .im = -z.im };
+        }
+        if (z.re < 0.0) {
+            return .{ .re = pi, .im = if (std.math.signbit(z.im)) -z.re else z.re };
+        }
+        return .{ .re = 0.0, .im = if (std.math.signbit(z.im)) z.re else -z.re };
+    }
+    if (std.math.isNan(z.re)) {
+        if (std.math.isInf(z.im)) return .{ .re = z.re, .im = -z.im };
+        return .{ .re = z.re, .im = z.re };
+    }
+    if (std.math.isInf(z.im)) return .{ .re = pi / 2.0, .im = -z.im };
+    if (z.re == 0.0 and (z.im == 0.0 or std.math.isNan(z.im))) return .{ .re = pi / 2.0, .im = -z.im };
+    const sq0 = cSqr(z);
+    const root = cSqrt(.{ .re = sq0.re - 1.0, .im = sq0.im });
+    const w = c64Log(.{ .re = z.re + root.re, .im = z.im + root.im });
+    if (std.math.signbit(z.im)) return .{ .re = @abs(w.im), .im = @abs(w.re) };
+    return .{ .re = @abs(w.im), .im = -@abs(w.re) };
+}
+
+/// Stock MLX `simd::log1p<complex64_t>` (`mlx/backend/cpu/simd/base_simd.h:141-160`).
+inline fn cLog1p(z: C64) C64 {
+    const zabs = libmHypotF32(z.re, z.im);
+    const theta = libmAtan2F32(z.im, z.re + 1.0);
+    if (zabs < 0.5) {
+        const r = z.re * (2.0 + z.re) + z.im * z.im;
+        if (r == 0.0) return .{ .re = z.re, .im = theta };
+        return .{ .re = 0.5 * libmLog1pF32(r), .im = theta };
+    }
+    const z0 = libmHypotF32(z.re + 1.0, z.im);
+    return .{ .re = libmLogF32(z0), .im = theta };
+}
+
+/// CPU complex64 unary math matching Stock MLX `unary_ops.h` + libc++ `std::complex<float>` (`#1484`).
+pub fn evalComplexUnaryCpu(op: CpuComplexUnaryOp, z: C64) C64 {
+    return switch (op) {
+        .Abs => .{ .re = libmHypotF32(z.re, z.im), .im = 0 },
+        .Conjugate => .{ .re = z.re, .im = -z.im },
+        .Negative => .{ .re = -z.re, .im = -z.im },
+        .Square => cMul(z, z),
+        .Sqrt => cSqrt(z),
+        .Rsqrt => cDiv(.{ .re = 1.0, .im = 0.0 }, cSqrt(z)),
+        .Exp => cExp64(z),
+        .Log => c64Log(z),
+        .Log2 => blk: {
+            const y = c64Log(z);
+            const ln2: f32 = @floatCast(std.math.ln2);
+            break :blk .{ .re = y.re / ln2, .im = y.im / ln2 };
+        },
+        .Log10 => blk: {
+            const y = c64Log(z);
+            const ln10 = libmLogF32(10.0);
+            break :blk .{ .re = y.re / ln10, .im = y.im / ln10 };
+        },
+        .Log1p => cLog1p(z),
+        .Sin => blk: {
+            const w = cSinh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
+        },
+        .Cos => cCosh(.{ .re = -z.im, .im = z.re }),
+        .Tan => blk: {
+            const w = cTanh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
+        },
+        .Sinh => cSinh(z),
+        .Cosh => cCosh(z),
+        .Tanh => cTanh(z),
+        .ArcCos => cAcos(z),
+        .ArcSin => blk: {
+            const w = cAsinh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
+        },
+        .ArcTan => blk: {
+            const w = cAtanh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
+        },
+        .Sign => blk: {
+            if (z.re == 0.0 and z.im == 0.0) break :blk z;
+            const r = libmHypotF32(z.re, z.im);
+            // Stock's `x / simd::abs(x)` (cpu/unary_ops.h) divides by the complex number `(r, 0)`.
+            break :blk cDiv(z, .{ .re = r, .im = 0.0 });
+        },
+        .Round => .{ .re = rintF32(z.re), .im = rintF32(z.im) },
+    };
+}
+
+/// Stock MLX `complex64_t` comparison (`a < b`, lexicographic `(re, im)`).
+pub inline fn complexLess(a: C64, b: C64) bool {
+    return a.re < b.re or (a.re == b.re and a.im < b.im);
+}
+
+/// Stock MLX `complex64_t` comparison (`a > b`, lexicographic `(re, im)`).
+pub inline fn complexGreater(a: C64, b: C64) bool {
+    return a.re > b.re or (a.re == b.re and a.im > b.im);
+}
+
+/// Stock MLX `Min<complex64_t>` (`reduction/ops.h:217-232`) with component-wise NaN propagation.
+pub inline fn complexMin(a: C64, b: C64) C64 {
+    const rn = std.math.isNan(a.re) or std.math.isNan(b.re);
+    const in_ = std.math.isNan(a.im) or std.math.isNan(b.im);
+    if (!rn and !in_) return if (complexLess(a, b)) a else b;
+    if (rn and !in_) return .{ .re = std.math.nan(f32), .im = if (a.im < b.im) a.im else b.im };
+    if (!rn and in_) return .{ .re = if (a.re < b.re) a.re else b.re, .im = std.math.nan(f32) };
+    return .{ .re = std.math.nan(f32), .im = std.math.nan(f32) };
+}
+
+/// Stock MLX `Max<complex64_t>` (`reduction/ops.h:277-292`) with component-wise NaN propagation.
+pub inline fn complexMax(a: C64, b: C64) C64 {
+    const rn = std.math.isNan(a.re) or std.math.isNan(b.re);
+    const in_ = std.math.isNan(a.im) or std.math.isNan(b.im);
+    if (!rn and !in_) return if (complexGreater(a, b)) a else b;
+    if (rn and !in_) return .{ .re = std.math.nan(f32), .im = if (a.im > b.im) a.im else b.im };
+    if (!rn and in_) return .{ .re = if (a.re > b.re) a.re else b.re, .im = std.math.nan(f32) };
+    return .{ .re = std.math.nan(f32), .im = std.math.nan(f32) };
+}
+
+/// Stock MLX `detail::LogAddExp<complex64_t>` (`mlx/backend/cpu/binary_ops.h:72-80`).
+pub inline fn complexLogAddExp(x: C64, y: C64) C64 {
+    const x_nan = std.math.isNan(x.re) or std.math.isNan(x.im);
+    const maxval = if (x_nan) x else if (complexGreater(x, y)) x else y;
+    const minval = if (x_nan) x else if (complexLess(x, y)) x else y;
+    const inf = std.math.inf(f32);
+    if ((minval.re == -inf and minval.im == 0.0) or (maxval.re == inf and maxval.im == 0.0)) {
+        return maxval;
+    }
+    const dexp = cExp64(.{ .re = minval.re - maxval.re, .im = minval.im - maxval.im });
+    const lp = cLog1p(dexp);
+    return .{ .re = maxval.re + lp.re, .im = maxval.im + lp.im };
+}
+
+/// Stock MLX `sort.h:49-57` strict weak ordering for `complex64_t` (any NaN component sorts last).
+pub inline fn complexSortLess(a: C64, b: C64) bool {
+    const an = std.math.isNan(a.re) or std.math.isNan(a.im);
+    const bn = std.math.isNan(b.re) or std.math.isNan(b.im);
+    if (an or bn) return (!an) and bn;
+    return complexLess(a, b);
+}
+
+/// Stock MLX `complex64` truthiness (`bool(z)`): nonzero real or nonzero imag (including NaN).
+pub inline fn complexTruthy(z: C64) bool {
+    return (z.re != 0.0) or (z.im != 0.0);
+}
+
+pub inline fn complexMul(a: C64, b: C64) C64 {
+    return cMul(a, b);
+}
+
+pub inline fn complexDiv(a: C64, b: C64) C64 {
+    return cDiv(a, b);
+}
+
 pub fn broadcastShapes(a: []const c_int, b: []const c_int, out: *[MAX_DIMS]c_int) !usize {
     const nd = @max(a.len, b.len);
     if (nd > MAX_DIMS) return error.TooManyDims;
@@ -248,7 +715,9 @@ fn choleskyTyped(comptime T: type, a: mlx_array, upper: bool, s: mlx_stream) !ml
         if (comptime builtin.os.tag == .macos) {
             if (T == f32) accel.@"spotrf$NEWLAPACK"(&uplo, &n_c, mat.ptr, &n_c, &info) else accel.@"dpotrf$NEWLAPACK"(&uplo, &n_c, mat.ptr, &n_c, &info);
         } else return error.UnsupportedPlatform;
-        if (info != 0) return error.LapackFailed;
+        // Stock (cpu/cholesky.cpp:50-58) throws only for info < 0; a matrix that is not positive
+        // definite (info > 0) keeps what potrf left, with the other triangle zeroed.
+        if (info < 0) return error.LapackFailed;
         if (upper) {
             for (1..n) |i| {
                 for (0..i) |j| mat[i * n + j] = 0;
@@ -1416,6 +1885,13 @@ fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_
 
 pub fn mlx_linalg_solve(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const dt = validateSolve("[linalg::solve]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve", "invalid argument", &.{ a, b });
+    // Stock (linalg.cpp:726-732) gathers b's rows with take_along_axis(b, perm, axis), where perm
+    // has a's shape without the last axis, plus a trailing axis when b.ndim >= 2; take_along_axis
+    // requires the two ranks to match (ops.cpp:4027-4031).
+    const nd_a = mlx.mlx_array_ndim(a);
+    const nd_b = mlx.mlx_array_ndim(b);
+    const perm_nd = nd_a - 1 + @as(usize, @intFromBool(nd_b >= 2));
+    if (perm_nd != nd_b) return mlx.failErrFmt("[take_along_axis] Indices of dimension {d} does not match array of dimension {d}.", .{ perm_nd, nd_b });
     const out = (if (dt == .float32) solveTyped(f32, a, b, s) else solveTyped(f64, a, b, s)) catch
         return mlx.failErr("[linalg::solve] failed.");
     _ = mlx.mlx_array_set(res, out);
@@ -1445,19 +1921,109 @@ fn validateDet(comptime prefix: []const u8, a: mlx_array, s: mlx_stream) bool {
 }
 
 fn cLog(comptime T: type, x: T) T {
-    if (comptime builtin.os.tag == .macos) {
-        const d = accel._simd_log_d2(.{ @as(f64, @floatCast(x)), 1.0 })[0];
-        return if (T == f32) @floatCast(d) else d;
-    }
-    return @log(x);
+    if (std.math.isNan(x)) return x;
+    return if (T == f32) host_libm.logF32(x) else host_libm.logF64(x);
 }
 
 fn cExp(comptime T: type, x: T) T {
+    return if (T == f32) host_libm.expF32(x) else host_libm.expF64(x);
+}
+
+pub fn cpuExpF64(x: f64) f64 {
+    return host_libm.expF64(x);
+}
+
+pub fn cpuSinF64(x: f64) f64 {
+    return host_libm.sinF64(x);
+}
+
+pub fn cpuCosF64(x: f64) f64 {
+    return host_libm.cosF64(x);
+}
+
+pub fn cpuErfF64(x: f64) f64 {
+    return host_libm.erfF64(x);
+}
+
+pub fn cpuLogF64(x: f64) f64 {
+    return host_libm.logF64(x);
+}
+
+pub fn cpuLog1pF64(x: f64) f64 {
+    return host_libm.log1pF64(x);
+}
+
+/// Stock MLX `detail::LogAddExp` (`mlx/backend/cpu/binary_ops.h:72-80`) for `double`.
+pub fn cpuLogAddExpF64(a: f64, b: f64) f64 {
+    @setFloatMode(.strict);
+    const maxval = if (std.math.isNan(b)) b else if (std.math.isNan(a)) a else if (a < b) b else a;
+    const minval = if (std.math.isNan(b)) b else if (std.math.isNan(a)) a else if (a > b) b else a;
+    if (minval == -std.math.inf(f64) or maxval == std.math.inf(f64)) return maxval;
+    return maxval + host_libm.log1pF64(host_libm.expF64(minval - maxval));
+}
+
+inline fn erfinvJuffaPoly(a: f32, t: f32) f64 {
+    @setFloatMode(.strict);
+    const p: f32 = if (@abs(t) > 6.125) blk_l: {
+        var v: f32 = 3.03697567e-10;
+        v = @mulAdd(f32, v, t, 2.93243101e-8);
+        v = @mulAdd(f32, v, t, 1.22150334e-6);
+        v = @mulAdd(f32, v, t, 2.84108955e-5);
+        v = @mulAdd(f32, v, t, 3.93552968e-4);
+        v = @mulAdd(f32, v, t, 3.02698812e-3);
+        v = @mulAdd(f32, v, t, 4.83185798e-3);
+        v = @mulAdd(f32, v, t, -2.64646143e-1);
+        break :blk_l @mulAdd(f32, v, t, 8.40016484e-1);
+    } else blk_r: {
+        var v: f32 = 5.43877832e-9;
+        v = @mulAdd(f32, v, t, 1.43285448e-7);
+        v = @mulAdd(f32, v, t, 1.22774793e-6);
+        v = @mulAdd(f32, v, t, 1.12963626e-7);
+        v = @mulAdd(f32, v, t, -5.61530760e-5);
+        v = @mulAdd(f32, v, t, -1.47697632e-4);
+        v = @mulAdd(f32, v, t, 2.31468678e-3);
+        v = @mulAdd(f32, v, t, 1.15392581e-2);
+        v = @mulAdd(f32, v, t, -2.32015476e-1);
+        break :blk_r @mulAdd(f32, v, t, 8.86226892e-1);
+    };
+    return @floatCast(p * a);
+}
+
+/// Scalar Stock MLX CPU `erfinv` for strided/non-contiguous `float64` inputs (uses scalar `logf`).
+pub fn cpuErfinvF64Scalar(x: f64) f64 {
+    @setFloatMode(.strict);
+    const a: f32 = @floatCast(x);
+    const u: f32 = @mulAdd(f32, a, 0.0 - a, 1.0);
+    return erfinvJuffaPoly(a, cLog(f32, u));
+}
+
+/// Exact Stock MLX CPU `erfinv` for contiguous `float64`: Norbert Juffa float32 FMA polynomial
+/// using 4-wide Apple libSystem `_simd_log_f4` chunks and scalar `cLog` tail, matching Stock 0-ULP.
+pub fn cpuErfinvF64Slice(dst: []f64, src: []const f64) void {
+    @setFloatMode(.strict);
+    var i: usize = 0;
     if (comptime builtin.os.tag == .macos) {
-        const d = accel._simd_exp_d2(.{ @as(f64, @floatCast(x)), 0.0 })[0];
-        return if (T == f32) @floatCast(d) else d;
+        while (i + 4 <= src.len) : (i += 4) {
+            const a0: f32 = @floatCast(src[i]);
+            const a1: f32 = @floatCast(src[i + 1]);
+            const a2: f32 = @floatCast(src[i + 2]);
+            const a3: f32 = @floatCast(src[i + 3]);
+            const u: @Vector(4, f32) = .{
+                @mulAdd(f32, a0, 0.0 - a0, 1.0),
+                @mulAdd(f32, a1, 0.0 - a1, 1.0),
+                @mulAdd(f32, a2, 0.0 - a2, 1.0),
+                @mulAdd(f32, a3, 0.0 - a3, 1.0),
+            };
+            const t = host_libm.simdLogF4(u);
+            dst[i] = erfinvJuffaPoly(a0, if (std.math.isNan(t[0])) std.math.nan(f32) else t[0]);
+            dst[i + 1] = erfinvJuffaPoly(a1, if (std.math.isNan(t[1])) std.math.nan(f32) else t[1]);
+            dst[i + 2] = erfinvJuffaPoly(a2, if (std.math.isNan(t[2])) std.math.nan(f32) else t[2]);
+            dst[i + 3] = erfinvJuffaPoly(a3, if (std.math.isNan(t[3])) std.math.nan(f32) else t[3]);
+        }
     }
-    return @exp(x);
+    while (i < src.len) : (i += 1) {
+        dst[i] = cpuErfinvF64Scalar(src[i]);
+    }
 }
 
 /// Apply Stock MLX CPU `simd::log` (`max_size<float>=8` via two `_simd_log_f4`,
@@ -1469,8 +2035,8 @@ pub fn cpuLogSlice(comptime T: type, dst: []T, src: []const T) void {
             while (i + 8 <= src.len) : (i += 8) {
                 const v0: @Vector(4, f32) = .{ src[i], src[i + 1], src[i + 2], src[i + 3] };
                 const v1: @Vector(4, f32) = .{ src[i + 4], src[i + 5], src[i + 6], src[i + 7] };
-                const r0 = accel._simd_log_f4(v0);
-                const r1 = accel._simd_log_f4(v1);
+                const r0 = host_libm.simdLogF4(v0);
+                const r1 = host_libm.simdLogF4(v1);
                 dst[i] = r0[0];
                 dst[i + 1] = r0[1];
                 dst[i + 2] = r0[2];
@@ -1484,8 +2050,8 @@ pub fn cpuLogSlice(comptime T: type, dst: []T, src: []const T) void {
             while (i + 4 <= src.len) : (i += 4) {
                 const v0: @Vector(2, f64) = .{ src[i], src[i + 1] };
                 const v1: @Vector(2, f64) = .{ src[i + 2], src[i + 3] };
-                const r0 = accel._simd_log_d2(v0);
-                const r1 = accel._simd_log_d2(v1);
+                const r0 = host_libm.simdLogD2(v0);
+                const r1 = host_libm.simdLogD2(v1);
                 dst[i] = r0[0];
                 dst[i + 1] = r0[1];
                 dst[i + 2] = r1[0];
@@ -1494,6 +2060,31 @@ pub fn cpuLogSlice(comptime T: type, dst: []T, src: []const T) void {
         }
     }
     while (i < src.len) : (i += 1) dst[i] = cLog(T, src[i]);
+}
+
+/// Exact Stock MLX CPU `simd::exp<float>` (`mlx/backend/cpu/simd/math.h:51-76`):
+/// Cody-Waite range reduction with `1.442695f + 1.925963e-8f`, 6-term Horner FMA polynomial,
+/// and `2**ipart` via `ipart + 12582912.0f` integer bit-shift.
+pub fn cpuExpF32Scalar(x_init: f32) f32 {
+    @setFloatMode(.strict);
+    const ipart: f32 = @floor(x_init * 1.442695 + 0.5);
+    var fpart: f32 = @mulAdd(f32, x_init, 1.442695, -ipart);
+    fpart = @mulAdd(f32, x_init, 1.925963e-8, fpart);
+    var x: f32 = 1.535336188319500e-4;
+    x = @mulAdd(f32, x, fpart, 1.339887440266574e-3);
+    x = @mulAdd(f32, x, fpart, 9.618437357674640e-3);
+    x = @mulAdd(f32, x, fpart, 5.550332471162809e-2);
+    x = @mulAdd(f32, x, fpart, 2.402264791363012e-1);
+    x = @mulAdd(f32, x, fpart, 6.931472028550421e-1);
+    x = @mulAdd(f32, x, fpart, 1.000000000000000);
+    const ibits: u32 = @bitCast(ipart + 12582912.0);
+    const bias: u32 = @as(u32, 127) -% 0x4B400000;
+    const epart: u32 = (ibits +% bias) << 23;
+    const efloat: f32 = @bitCast(epart);
+    var result: f32 = if (std.math.isNan(x_init)) x_init else efloat * x;
+    if (x_init > 88.0) result = std.math.inf(f32);
+    if (x_init < -88.0) result = 0.0;
+    return result;
 }
 
 /// Match Stock MLX CPU `simd::sum` reduction order (`max_size<float>=8`, `max_size<double>=4`,
@@ -1621,7 +2212,8 @@ fn slogdetTyped(comptime T: type, a: mlx_array, s: mlx_stream) !struct { sign: m
         detSmallTyped(T, src, n, batches, raw_buf);
         for (0..batches) |b| {
             const v = raw_buf[b];
-            sign_buf[b] = if (std.math.isNan(v)) v else if (v > 0) 1.0 else if (v < 0) -1.0 else 0.0;
+            // Match Stock MLX `linalg.cpp:811` (`sign(raw)` -> `cpu/unary_ops.h:98`): NaN yields 0.
+            sign_buf[b] = if (v > 0) 1.0 else if (v < 0) -1.0 else 0.0;
             log_buf[b] = cLog(T, @abs(v));
         }
     } else {
@@ -2301,4 +2893,192 @@ pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int
     if (vec.ctx == null) return mlx.failOp("mlx_linalg_cross", "invalid argument", &.{ a, b });
     defer _ = mlx.mlx_vector_array_free(vec);
     return mlx.mlx_concatenate_axis(res, vec, out_ax_i, s);
+}
+
+// ── CPU-stream Complex64 Indexing Helpers (Stock `mlx/backend/cpu/indexing.cpp`) ─
+
+pub const CpuIndexView = struct {
+    view: HostView,
+    dtype: mlx_dtype,
+};
+
+fn readIndexPtr(dt: mlx_dtype, p: [*]const u8) i64 {
+    return switch (dt) {
+        .uint8 => @as(i64, p[0]),
+        .uint16 => @as(i64, std.mem.readInt(u16, p[0..2], .little)),
+        .uint32 => @as(i64, std.mem.readInt(u32, p[0..4], .little)),
+        .uint64 => @intCast(std.mem.readInt(u64, p[0..8], .little)),
+        .int8 => @as(i64, @as(i8, @bitCast(p[0]))),
+        .int16 => @as(i64, std.mem.readInt(i16, p[0..2], .little)),
+        .int32 => @as(i64, std.mem.readInt(i32, p[0..4], .little)),
+        .int64 => std.mem.readInt(i64, p[0..8], .little),
+        .bool_ => if (p[0] != 0) 1 else 0,
+        .float32 => @intFromFloat(@as(f32, @bitCast(std.mem.readInt(u32, p[0..4], .little)))),
+        else => 0,
+    };
+}
+
+fn clampAxisIdx(raw: i64, dim_size: i64, slice_size: i64) i64 {
+    var v = if (raw < 0) raw + dim_size else raw;
+    const hi = dim_size - slice_size;
+    if (v < 0) v = 0 else if (v > hi) v = hi;
+    return v;
+}
+
+pub fn evalGatherComplex64Cpu(
+    src: HostView,
+    indices: []const CpuIndexView,
+    axes: []const i32,
+    slice_sizes: []const i32,
+    dst: HostView,
+    ind_size: usize,
+    slice_size: usize,
+) void {
+    const nd = src.ndim;
+    var slice_i64: [MAX_DIMS]i64 = @splat(0);
+    for (0..nd) |d| slice_i64[d] = slice_sizes[d];
+    var out_idx: usize = 0;
+    for (0..ind_size) |i| {
+        var origin: [MAX_DIMS]i64 = @splat(0);
+        for (indices, 0..) |iv, k| {
+            const ax: usize = @intCast(axes[k]);
+            const raw = readIndexPtr(iv.dtype, iv.view.bytes(i));
+            origin[ax] = clampAxisIdx(raw, src.shape[ax], slice_i64[ax]);
+        }
+        if (slice_size == 1) {
+            dst.set(u64, out_idx, src.getAt(u64, origin[0..nd]));
+            out_idx += 1;
+        } else {
+            const win = src.window(origin[0..nd], slice_i64[0..nd]) catch unreachable;
+            var it = win.iter();
+            while (it.next()) |sp| {
+                dst.set(u64, out_idx, @as(*const u64, @ptrCast(@alignCast(sp))).*);
+                out_idx += 1;
+            }
+        }
+    }
+}
+
+pub fn evalGatherAxisComplex64Cpu(
+    src: HostView,
+    idx_view: CpuIndexView,
+    axis: usize,
+    dst: HostView,
+    out_elems: usize,
+) void {
+    const nd = src.ndim;
+    const ax_size = src.shape[axis];
+    var coords: [MAX_DIMS]i64 = @splat(0);
+    for (0..out_elems) |linear| {
+        idx_view.view.coordsOf(linear, coords[0..nd]);
+        const raw = readIndexPtr(idx_view.dtype, idx_view.view.bytes(linear));
+        coords[axis] = clampAxisIdx(raw, ax_size, 1);
+        dst.set(u64, linear, src.getAt(u64, coords[0..nd]));
+    }
+}
+
+pub const CpuScatterOp = enum { none, sum, prod, max, min };
+
+inline fn c64FromBits(bits: u64) C64 {
+    return .{
+        .re = @bitCast(@as(u32, @truncate(bits))),
+        .im = @bitCast(@as(u32, @truncate(bits >> 32))),
+    };
+}
+
+inline fn bitsFromC64(c: C64) u64 {
+    return @as(u64, @as(u32, @bitCast(c.re))) | (@as(u64, @as(u32, @bitCast(c.im))) << 32);
+}
+
+fn applyComplexScatterOp(op: CpuScatterOp, dst: *u64, val_bits: u64) void {
+    if (op == .none) {
+        dst.* = val_bits;
+        return;
+    }
+    const a = c64FromBits(dst.*);
+    const b = c64FromBits(val_bits);
+    const r: C64 = switch (op) {
+        .none => b,
+        .sum => .{ .re = a.re + b.re, .im = a.im + b.im },
+        .prod => .{ .re = a.re * b.re - a.im * b.im, .im = a.re * b.im + a.im * b.re },
+        .max => if (complexGreater(a, b)) a else b,
+        .min => if (complexLess(a, b)) a else b,
+    };
+    dst.* = bitsFromC64(r);
+}
+
+pub fn evalScatterComplex64Cpu(
+    upd: HostView,
+    indices: []const CpuIndexView,
+    axes: []const i32,
+    out: HostView,
+    idx_ndim: usize,
+    op: CpuScatterOp,
+) void {
+    const out_nd = out.ndim;
+    const upd_nd = upd.ndim;
+    var ind_size: usize = 1;
+    for (0..idx_ndim) |d| ind_size *= @intCast(upd.shape[d]);
+    var upd_slice_size: usize = 1;
+    var slice_shape: [MAX_DIMS]i64 = @splat(0);
+    for (0..out_nd) |d| {
+        slice_shape[d] = upd.shape[idx_ndim + d];
+        upd_slice_size *= @intCast(slice_shape[d]);
+    }
+    var upd_coords: [MAX_DIMS]i64 = @splat(0);
+    var out_coords: [MAX_DIMS]i64 = @splat(0);
+    var slice_coords: [MAX_DIMS]i64 = @splat(0);
+
+    for (0..ind_size) |i| {
+        var origin: [MAX_DIMS]i64 = @splat(0);
+        for (indices, 0..) |iv, k| {
+            const ax: usize = @intCast(axes[k]);
+            const raw = readIndexPtr(iv.dtype, iv.view.bytes(i));
+            origin[ax] = clampAxisIdx(raw, out.shape[ax], slice_shape[ax]);
+        }
+        // Prefix coordinates for `i` along `0..idx_ndim`.
+        var rem_i = i;
+        var kd = idx_ndim;
+        while (kd > 0) {
+            kd -= 1;
+            const dim: usize = @intCast(upd.shape[kd]);
+            upd_coords[kd] = @intCast(rem_i % dim);
+            rem_i /= dim;
+        }
+        for (0..upd_slice_size) |j| {
+            var rem = j;
+            var d = out_nd;
+            while (d > 0) {
+                d -= 1;
+                const dim: usize = @intCast(slice_shape[d]);
+                slice_coords[d] = @intCast(rem % dim);
+                rem /= dim;
+                out_coords[d] = origin[d] + slice_coords[d];
+                upd_coords[idx_ndim + d] = slice_coords[d];
+            }
+            const dst_ptr: *u64 = @ptrCast(@alignCast(out.bytesAt(out_coords[0..out_nd])));
+            applyComplexScatterOp(op, dst_ptr, upd.getAt(u64, upd_coords[0..upd_nd]));
+        }
+    }
+}
+
+pub fn evalScatterAxisComplex64Cpu(
+    upd: HostView,
+    idx_view: CpuIndexView,
+    out: HostView,
+    axis: usize,
+    upd_elems: usize,
+    op: CpuScatterOp,
+) void {
+    const nd = out.ndim;
+    const ax_size = out.shape[axis];
+    var coords: [MAX_DIMS]i64 = @splat(0);
+    for (0..upd_elems) |linear| {
+        idx_view.view.coordsOf(linear, coords[0..nd]);
+        const val = upd.getAt(u64, coords[0..nd]);
+        const raw = readIndexPtr(idx_view.dtype, idx_view.view.bytes(linear));
+        coords[axis] = clampAxisIdx(raw, ax_size, 1);
+        const dst_ptr: *u64 = @ptrCast(@alignCast(out.bytesAt(coords[0..nd])));
+        applyComplexScatterOp(op, dst_ptr, val);
+    }
 }

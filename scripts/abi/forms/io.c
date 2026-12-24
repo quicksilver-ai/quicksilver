@@ -686,3 +686,75 @@ static void f_load_npy(const row *r) {
     RUN(mlx_load(&y,path,load_s));
     OK(remove(path));
 }
+
+// FORM: complex64_io_1484 seeds=0 rank=0..0 param=0..3
+static void f_complex64_io_1484(const row *r) {
+    static const float cv[12]={1.5f,-2.25f, 3.0f,4.5f, -0.5f,0.25f, 7.0f,-8.0f, 0.25f,0.5f, -1.25f,2.75f};
+    mlx_array a=mlx_array_new_data(cv,(int[]){2,2},2,MLX_COMPLEX64);
+    if(r->param==0) {
+        static mem_io m; memset(&m,0,sizeof m);
+        mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+        OK(mlx_save_writer(w,a));
+        OK(mlx_io_writer_free(w));
+        m.pos=0;
+        mlx_io_reader rd=mlx_io_reader_new(&m,mem_vtable);
+        RUN(mlx_load_reader(&y,rd,load_s));
+        OK(mlx_io_reader_free(rd));
+        release(a);
+        return;
+    }
+    if(r->param==2 || r->param==3) {
+        // param=2: Fortran-order `<c8` (2, 3); param=3: big-endian `>c8` (2, 3).
+        const int fortran=(r->param==2);
+        const int big=(r->param==3);
+        char header[256];
+        int h=snprintf(header,sizeof header,"{'descr': '%s', 'fortran_order': %s, 'shape': (2, 3), }",
+                       big?">c8":"<c8",fortran?"True":"False");
+        size_t prefix=10;
+        while((prefix+h+1)%64) header[h++]=' ';
+        header[h++]='\n';
+        size_t nb=6*8;
+        static mem_io m; memset(&m,0,sizeof m);
+        memcpy(m.data,"\x93NUMPY",6);
+        m.data[6]=1; m.data[7]=0;
+        m.data[8]=(unsigned char)(h&0xff); m.data[9]=(unsigned char)((h>>8)&0xff);
+        memcpy(m.data+prefix,header,(size_t)h);
+        unsigned char *data=m.data+prefix+h;
+        memcpy(data,cv,nb);
+        if(big) {
+            for(int i=0;i<6;i++) {
+                for(int b=0;b<4;b++) {
+                    unsigned char t=data[i*8+b];
+                    data[i*8+b]=data[i*8+7-b];
+                    data[i*8+7-b]=t;
+                }
+            }
+        }
+        m.len=prefix+(size_t)h+nb;
+        m.pos=0;
+        mlx_io_reader rd=mlx_io_reader_new(&m,mem_vtable);
+        RUN(mlx_load_reader(&y,rd,load_s));
+        OK(mlx_io_reader_free(rd));
+        release(a);
+        return;
+    }
+    static mem_io m; memset(&m,0,sizeof m);
+    mlx_map_string_to_array sm=mlx_map_string_to_array_new();
+    mlx_map_string_to_string mm=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(sm,"z",a));
+    mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+    OK(mlx_save_safetensors_writer(w,sm,mm));
+    OK(mlx_io_writer_free(w));
+    m.pos=0;
+    mlx_io_reader rd=mlx_io_reader_new(&m,mem_vtable);
+    mlx_map_string_to_array lm=mlx_map_string_to_array_new();
+    mlx_map_string_to_string lmm=mlx_map_string_to_string_new();
+    OK(mlx_load_safetensors_reader(&lm,&lmm,rd,load_s));
+    OK(mlx_io_reader_free(rd));
+    RUN(mlx_map_string_to_array_get(&y,lm,"z"));
+    OK(mlx_map_string_to_array_free(lm));
+    OK(mlx_map_string_to_string_free(lmm));
+    OK(mlx_map_string_to_array_free(sm));
+    OK(mlx_map_string_to_string_free(mm));
+    release(a);
+}

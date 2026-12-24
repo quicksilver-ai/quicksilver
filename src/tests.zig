@@ -1388,11 +1388,11 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         if (reg.SLOT_MAP.len != hal_slots) @compileError("SLOT_MAP must match hal.VTable slot count");
     }
 
-    // Single config-bits validator rejects every unknown bit and decodes EAGER_V2 cleanly.
-    try std.testing.expectEqual(false, try hal.backendConfigEagerV2(.{ .flags = 0 }));
-    try std.testing.expectEqual(true, try hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 }));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = 1 << 1 }));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 | (1 << 31) }));
+    // Single config-bits validator accepts flags == 0 and rejects every unknown/reserved bit.
+    try hal.validateBackendConfig(.{ .flags = 0 });
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.validateBackendConfig(.{ .flags = 1 << 0 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.validateBackendConfig(.{ .flags = 1 << 1 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.validateBackendConfig(.{ .flags = 1 << 31 }));
 
     // T3 + T4: Recording C vtable observes every new slot and config flag through `makeDynamicVTable`,
     // and round-trips faithfully through `exportZigVTable`.
@@ -1455,7 +1455,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             const out_info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             const out_dev = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             dev_init_flags = cfg.flags;
-            if ((cfg.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            if (cfg.flags != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
             out_info.backend = @backingInt(qs.BackendKind.metal);
             if (cfg.metal_language_version >= ((4 << 16) | 1)) {
                 out_info.os_at_least_macos_27 = 1;
@@ -1593,10 +1593,10 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // 1. Config flags + unknown bit refusal through C trampoline.
     var info: qs.DeviceInfo = .{};
-    const dev_raw = try vt.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 }, &info);
+    const dev_raw = try vt.deviceInitDefault(.{ .flags = 0 }, &info);
     try std.testing.expectEqual(@as(usize, 0x1010), @intFromPtr(dev_raw));
     try std.testing.expectEqual(@as(usize, 1), Rec.dev_init_calls);
-    try std.testing.expectEqual(hal.BACKEND_CONFIG_FLAG_EAGER_V2, Rec.dev_init_flags);
+    try std.testing.expectEqual(@as(u32, 0), Rec.dev_init_flags);
     try std.testing.expectError(qs.Error.InvalidEnvValue, vt.deviceInitDefault(.{ .flags = 1 << 5 }, &info));
 
     // 2. All 8 new/forwarded slots observed through `makeDynamicVTable`.
@@ -6426,7 +6426,7 @@ test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes
     }
 }
 
-test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while sticky tgmem reset stays always-on" {
+test "P0a (#481): Encoder PSO dedup, lock-free live checks, and sticky tgmem reset are always-on" {
     const Hooks = struct {
         var fake_cb: u8 = 0;
         var fake_enc: u8 = 0;
@@ -6498,7 +6498,6 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     defer qs.device_facts.deinitForTest(facts_p0a);
     var init_dev = try qs.Device.initForTest(&vt, facts_p0a);
     defer init_dev.deinit();
-    const eager_v2 = init_dev.env.eager_v2;
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
     var stream_raw: u8 = 0;
@@ -6506,23 +6505,19 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
 
-    // Exercises the active process `QS_EAGER_V2` mode (`=0` baseline vs `=1` eager) in `quicksilver-test`;
-    // both modes + write-once conflict refusal are also tested in isolated fresh processes (`T-TOGGLE-1`).
     Hooks.reset();
-    qs.encoder.resetVerifyLiveStatsForTest();
     var cb = try qs.CommandBuffer.begin(stream, false);
     defer cb.release();
     const tt = qs.op_contract.mintTestTicket();
     {
         var enc = try cb.beginCompute();
         defer enc.end();
-        try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
         try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectError(qs.Error.BufferSlotOverflow, enc.setThreadgroupMemory(256, qs.types.MAX_METAL_BUFFERS));
 
         try enc.bindPipeline(tt, pso_a);
-        try enc.bindPipeline(tt, pso_a); // deduped when eager_v2=1, re-emitted when eager_v2=0
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 1 else 2), Hooks.pso_calls);
+        try enc.bindPipeline(tt, pso_a); // consecutive identical PSO bind is deduplicated
+        try std.testing.expectEqual(@as(usize, 1), Hooks.pso_calls);
 
         // Dispatch 1 binds 16 KiB dynamic tgmem at index 0.
         try enc.setThreadgroupMemory(16384, 0);
@@ -6535,7 +6530,7 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
 
         // Switching to pso_b always resets stale slot 0 back to 0.
         try enc.bindPipeline(tt, pso_b);
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 2 else 3), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 2), Hooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 1), Hooks.tgmem_zeros);
         try std.testing.expectEqual(@as(usize, 0), Hooks.last_tgmem_len);
         try std.testing.expectEqual(@as(u32, 0), Hooks.last_tgmem_idx);
@@ -6546,7 +6541,7 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try enc.setThreadgroupMemory(4096, 2);
         try enc.bindPipeline(tt, pso_a);
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 3 else 4), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 3), Hooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 2), Hooks.tgmem_zeros);
         try std.testing.expectEqual(@as(u32, 1), Hooks.last_tgmem_idx);
     }
@@ -6556,27 +6551,18 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
         var enc2 = try cb.beginCompute();
         defer enc2.end();
         try enc2.bindPipeline(tt, pso_a);
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 4 else 5), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 4), Hooks.pso_calls);
         try enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
-    }
-
-    const vstats = qs.encoder.verifyLiveStatsForTest();
-    if (eager_v2) {
-        try std.testing.expect(vstats.fast_hits > 0);
-        try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
-    } else {
-        try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
-        try std.testing.expect(vstats.locked_hits > 0);
     }
 }
 
-test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EAGER_V2" {
+test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_TRACE_CUDA" {
     const CountingLookup = struct {
         val: ?[]const u8,
         calls: usize = 0,
 
         fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
-            if (std.mem.eql(u8, name, qs.config.envName(.eager_v2))) {
+            if (std.mem.eql(u8, name, qs.config.envName(.trace_cuda))) {
                 self.calls += 1;
                 return self.val;
             }
@@ -6589,20 +6575,20 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
     var ok_memo: qs.config.Memo = .{};
     const cfg1 = try ok_memo.loadFromLookup(&ok_lookup, CountingLookup.lookup);
     const cfg2 = try ok_memo.loadFromLookup(&ok_lookup, CountingLookup.lookup);
-    try std.testing.expectEqual(true, cfg1.get(.eager_v2));
-    try std.testing.expectEqual(true, cfg2.get(.eager_v2));
+    try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
+    try std.testing.expectEqual(true, cfg2.get(.trace_cuda));
     try std.testing.expectEqual(@as(usize, 1), ok_lookup.calls);
     try std.testing.expectEqualStrings("", ok_memo.lastError());
 
     // 2. Malformed value fails closed with InvalidEnvValue, caches sticky error with 0 retries,
-    //    and names both QS_EAGER_V2 and accepted values ("0", "1").
+    //    and names both QS_TRACE_CUDA and accepted values ("0", "1").
     var bad_lookup: CountingLookup = .{ .val = "ture" };
     var bad_memo: qs.config.Memo = .{};
     try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
     try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
     try std.testing.expectEqual(@as(usize, 1), bad_lookup.calls);
     const diag = bad_memo.lastError();
-    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.eager_v2)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.trace_cuda)) != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "ture") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);
@@ -8834,6 +8820,45 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
 
+    // #520 MM-3: committed `packages/groups/common/math-mode-args.tsv` matches `math_mode.spec` byte-for-byte.
+    {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, "packages/groups/common/math-mode-args.tsv", a, .limited(64 * 1024));
+        defer a.free(on_disk);
+
+        var expected: std.ArrayListUnmanaged(u8) = .empty;
+        defer expected.deinit(a);
+        try expected.appendSlice(
+            a,
+            "# Single-owner compiler flags derived from src/backend/math_mode.zig (#520 MM-3).\n" ++
+                "# Verified byte-for-byte against math_mode.spec(mode, target).cli_flags by qs-test.\n",
+        );
+        const rows = [_]struct { target: qs.math_mode.Target, mode: qs.MathMode }{
+            .{ .target = .metal_cli, .mode = .fast },
+            .{ .target = .metal_cli, .mode = .precise },
+            .{ .target = .metal_cli, .mode = .mlx_safe },
+            .{ .target = .metal_cli, .mode = .mlx_stock },
+            .{ .target = .nvrtc, .mode = .fast },
+            .{ .target = .nvrtc, .mode = .precise },
+            .{ .target = .zig_nvptx, .mode = .fast },
+            .{ .target = .zig_nvptx, .mode = .precise },
+        };
+        for (rows) |r| {
+            const sp = try qs.math_mode.spec(r.mode, r.target);
+            try expected.appendSlice(a, @tagName(r.target));
+            try expected.append(a, '\t');
+            try expected.appendSlice(a, r.mode.name());
+            try expected.append(a, '\t');
+            for (sp.cli_flags, 0..) |fl, i| {
+                if (i > 0) try expected.append(a, ' ');
+                try expected.appendSlice(a, fl);
+            }
+            try expected.append(a, '\n');
+        }
+        try std.testing.expectEqualStrings(expected.items, on_disk);
+    }
+
     // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials, fusion standalone).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
@@ -8926,16 +8951,9 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .fast));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_reduce_tile).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .mlx_safe));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .fast));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_layout).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
@@ -8958,9 +8976,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
     // and elemUnitFor resolves every quickgroup-elem entry to its single-owner Unit.
     for ([_]mu.UnitId{
-        .kg_elem_movement,
         .kg_elem_index_sort_quant,
-        .kg_elem_nn_sdpa,
         .kg_ops_copy,
         .kg_ops_layout,
         .kg_ops_matmul,
@@ -8977,11 +8993,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(std.mem.indexOf(u8, src, "QS_KERNEL_H") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "#include \"qs_kernel.h\"") == null);
     }
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_pad_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_gather_mm_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_encode_fp8").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_tile_general_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_gather_qmm_affine_bf16").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
 
     // Getter mode enforcement (#922 PR 1a / #1210 / #919 / #520 MM-2a): ops SDPA forwards its
@@ -8996,19 +9009,11 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_pad_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_gather_mm_bf16")).math_mode,
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_decode_fp8")).math_mode,
-    );
-    try std.testing.expectEqual(
-        qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_isfinite_bf16")).math_mode,
-    );
-    try std.testing.expectEqual(
-        qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_tile_general_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_gather_qmm_affine_bf16")).math_mode,
     );
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
@@ -9099,7 +9104,7 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         native_fast: T.MathMode,
         native_mlx: T.MathMode,
     };
-    var sites: [14]Site = undefined;
+    var sites: [13]Site = undefined;
     var n: usize = 0;
     // Order-independent ops bundles (same native mode in .fast_lossless and .mlx).
     inline for (.{
@@ -9158,29 +9163,17 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         .native_mlx = mu.primaryMode(.qs_mlx_nax_gemm_thin),
     };
     n += 1;
-    // Cover both primary-mode classes in quickgroup-elem (.mlx_safe and .precise).
+    // Cover live quickgroup-elem unit (.mlx_safe).
     sites[n] = .{
         .name = "mlx.getElemPso (mlx_safe unit)",
         .bundles = .{
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .mlx, .native),
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .mlx, .mlx_abi),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .native),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .mlx_abi),
         },
         .native_fast = .mlx_safe,
         .native_mlx = .mlx_safe,
-    };
-    n += 1;
-    sites[n] = .{
-        .name = "mlx.getElemPso (precise unit)",
-        .bundles = .{
-            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .native),
-            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .mlx_abi),
-        },
-        .native_fast = .precise,
-        .native_mlx = .precise,
     };
     n += 1;
     try std.testing.expectEqual(sites.len, n);
@@ -9461,11 +9454,10 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", active_order);
     try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax(nax_dev, &ctx.pipelines, &enc, q_pre, k_pre, v_pre, o_pre, 0.125, false, qs.mlx.abi_order);
-    // Sites 13 & 14: mlx.getElemPso (both .mlx_safe and .precise unit classes), also checked under .fast_lossless
+    // Site 13: mlx.getElemPso (live quickgroup-elem unit), also checked under .fast_lossless
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_isfinite_bf16");
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_tile_general_u8");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_gather_mm_bf16");
     enc.end();
 
     const expected_modes = [_]qs.MathMode{
@@ -9498,8 +9490,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
         // Site 12 (MM-2b Site 7): mlx_nax_sdpa (native .fast_lossless, native .mlx, mlx_abi)
         .fast,
         .precise,   .mlx_stock,
-        // Sites 13 & 14: mlx.getElemPso (mlx_safe unit, precise unit) under process .fast_lossless
-        .mlx_stock, .mlx_stock,
+        // Site 13: mlx.getElemPso (live quickgroup-elem unit) under process .fast_lossless
+        .mlx_stock,
     };
     try std.testing.expectEqual(expected_modes.len, Rec.count);
     for (expected_modes, 0..) |want, i| {
@@ -13813,7 +13805,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
             c_n.k = 1024;
             const p_qvm = sr.routeQmm(c_n).stock;
             try std.testing.expectEqual(@as(u32, 8), p_qvm.split_k);
-            try std.testing.expect(p_qvm.usesExternalQvmSplitKReduce());
+            try std.testing.expect(p_qvm.isQvmSplitK());
             try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p_qvm.unit);
         };
     }
@@ -14109,16 +14101,12 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
         c.k = 1024;
         const spk8 = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qvm_splitk_float16_t_gs_64_b_4_hgs_0_spk_8", spk8.kernel_name.slice());
-        try std.testing.expectEqualStrings("qvm_splitk_accum_float16_spk_8", spk8.accumKernelName());
         try std.testing.expect(spk8.isQvmSplitK());
-        try std.testing.expect(!spk8.usesExternalQvmSplitKReduce());
-        try std.testing.expectEqual(qs.DType.float16, spk8.partialDType());
-        try std.testing.expectEqual(@as(usize, 2 * 128 * 8 * 2), try spk8.scratchBytes(c.m, c.n));
+        try std.testing.expectEqual(@as(usize, 0), try spk8.scratchBytes(c.m, c.n));
         try std.testing.expectEqual([3]u32{ 2, 2, 8 }, spk8.grid);
         c.k = 8256;
         const spk32 = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qvm_splitk_float16_t_gs_64_b_4_hgs_0_spk_32", spk32.kernel_name.slice());
-        try std.testing.expectEqualStrings("qvm_splitk_accum_float16_spk_32", spk32.accumKernelName());
         try std.testing.expectEqual([3]u32{ 2, 2, 32 }, spk32.grid);
     }
 
@@ -17001,6 +16989,7 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
             const f = m.mlx_array_new_data(&vals, &[_]c_int{4}, 1, .float64);
             defer _ = m.mlx_array_free(f);
             self.inner_rc = m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new());
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
             res.* = m.mlx_vector_array_new();
             return self.ret_rc;
         }
@@ -17031,7 +17020,7 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         try std.testing.expect(m.errorPending());
     }
 
-    // (b) Direct closure: failing inner mlx_reshape, closure returns -1 -> rc==-1, calls==1 (no duplicate fallback).
+    // (b) Direct closure: failing inner mlx_reshape, closure returns -1 -> mlx-c normalizes to rc==1, calls==1 (no duplicate fallback).
     {
         var cctx: ClosureCtx = .{ .ret_rc = -1 };
         const cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
@@ -17040,14 +17029,14 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         defer _ = m.mlx_vector_array_free(out_v);
         cap.reset();
         const rc = m.mlx_closure_apply(&out_v, cls, empty_in);
-        try std.testing.expectEqual(@as(c_int, -1), rc);
+        try std.testing.expectEqual(@as(c_int, 1), rc);
         try std.testing.expect(cctx.saw_no_frame);
         try std.testing.expect(cctx.inner_rc != 0);
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
     }
 
-    // (c) Compiled closure (mlx_compile -> mlx_closure_apply): both ret_rc==0 and ret_rc==-1.
+    // (c) Compiled closure (mlx_compile -> mlx_closure_apply): ret_rc==0 -> 0, ret_rc==-1 -> 1 (mlx-c).
     for ([_]c_int{ 0, -1 }) |ret_rc| {
         var cctx: ClosureCtx = .{ .ret_rc = ret_rc };
         const raw_cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
@@ -17059,7 +17048,7 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         defer _ = m.mlx_vector_array_free(out_v);
         cap.reset();
         const rc = m.mlx_closure_apply(&out_v, comp_cls, empty_in);
-        try std.testing.expectEqual(ret_rc, rc);
+        try std.testing.expectEqual(if (ret_rc == 0) @as(c_int, 0) else @as(c_int, 1), rc);
         try std.testing.expect(cctx.saw_no_frame);
         try std.testing.expect(cctx.inner_rc != 0);
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
@@ -17118,6 +17107,360 @@ test "#1231: concurrent mlx_set_error_handler dtor waits until in-flight error h
     t.join();
     try std.testing.expect(S.dtor_ran.load(.acquire));
     try std.testing.expect(!S.dtor_during.load(.acquire));
+}
+
+test "#1450: fallible handle constructors, closure rc, re-entrant handler, long messages, nested handoff, and error-union entry points" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+    };
+
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    // Item 1: fallible handle constructors report errors via ErrFrame & handler.
+    {
+        cap.reset();
+        const a1 = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expect(a1.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_array_new_data") != null);
+        try std.testing.expect(m.errorPending());
+        try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+
+        cap.reset();
+        const a2 = m.mlx_array_new_data(null, null, 1, .float32);
+        try std.testing.expect(a2.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "null shape") != null);
+
+        cap.reset();
+        const neg_shape = [_]c_int{-2};
+        const a3 = m.mlx_array_new_data(null, &neg_shape, 1, .float32);
+        try std.testing.expect(a3.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "negative") != null);
+
+        cap.reset();
+        const pos_shape = [_]c_int{4};
+        const a4 = m.mlx_array_new_data(null, &pos_shape, 1, .float32);
+        try std.testing.expect(a4.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "null data") != null);
+
+        cap.reset();
+        const m1 = m.mlx_array_new_data_managed_payload(null, &pos_shape, 1, .float64, null, null);
+        try std.testing.expect(m1.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_array_new_data_managed_payload") != null);
+
+        cap.reset();
+        const hm = m.qsArrayFromHostMmap(null, null, -1, .float32, null, null);
+        try std.testing.expect(hm.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "qsArrayFromHostMmap") != null);
+
+        cap.reset();
+        const ua = m.qsArrayAllocUninitialized(null, 1, .float32);
+        try std.testing.expect(ua.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "qsArrayAllocUninitialized") != null);
+
+        cap.reset();
+        const va = m.mlx_vector_array_new_data(null, 1);
+        try std.testing.expect(va.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_vector_array_new_data") != null);
+
+        cap.reset();
+        const vs = m.mlx_vector_string_new_data(null, 1);
+        try std.testing.expect(vs.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_vector_string_new_data") != null);
+
+        cap.reset();
+        const mk = m.mlx_fast_metal_kernel_new("k", .{}, .{}, "", null, false, false);
+        try std.testing.expect(mk.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_fast_metal_kernel_new") != null);
+    }
+
+    // Item 2: runApiErrorUnion (used by syncAll/waitForEpoch) records both plain errors and caused errors.
+    {
+        cap.reset();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, m.slice_a_test.runErrorUnionForTest("syncAll", ""));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("syncAll: CommandBufferExecutionFailed", cap.msg());
+
+        cap.reset();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, m.slice_a_test.runErrorUnionForTest("waitForEpoch", "gpu timeout"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("CommandBufferExecutionFailed: gpu timeout", cap.msg());
+    }
+
+    // Item 3: mlx_closure_apply matches mlx-c: normalizes non-zero callback return to 1, frees
+    // any callback output leaving caller's `out_v` untouched, records mlx-c's text when no inner
+    // MLX call failed, and rejects null input vectors before invoking the callback.
+    {
+        const PureFailClosure = struct {
+            code: c_int,
+            called: usize = 0,
+            fn fun(res: *m.mlx_vector_array, _: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(payload.?));
+                self.called += 1;
+                const a = m.mlx_array_new_int(99);
+                defer _ = m.mlx_array_free(a);
+                if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+                res.* = m.mlx_vector_array_new_value(a);
+                return self.code;
+            }
+        };
+        const empty_in = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(empty_in);
+        const sentinel = m.mlx_array_new_int(42);
+        defer _ = m.mlx_array_free(sentinel);
+        var out_v = m.mlx_vector_array_new_value(sentinel);
+        defer _ = m.mlx_vector_array_free(out_v);
+        const orig_ctx = out_v.ctx;
+
+        var st_direct: PureFailClosure = .{ .code = -7 };
+        const cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &st_direct, null);
+        defer _ = m.mlx_closure_free(cls);
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, cls, empty_in));
+        try std.testing.expectEqual(@as(usize, 1), st_direct.called);
+        try std.testing.expectEqual(orig_ctx, out_v.ctx);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("mlx_closure returned a non-zero value", cap.msg());
+        try std.testing.expect(m.errorPending());
+
+        // Null input vector fails with rc 1 before entering callback (direct).
+        st_direct.called = 0;
+        cap.reset();
+        const null_in: m.mlx_vector_array = .{ .ctx = null };
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, cls, null_in));
+        try std.testing.expectEqual(@as(usize, 0), st_direct.called);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_vector_array", cap.msg());
+
+        var st_comp: PureFailClosure = .{ .code = -5 };
+        const raw_cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &st_comp, null);
+        defer _ = m.mlx_closure_free(raw_cls);
+        var comp_cls: m.mlx_closure = .{};
+        defer _ = m.mlx_closure_free(comp_cls);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp_cls, raw_cls, false));
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, comp_cls, empty_in));
+        try std.testing.expectEqual(@as(usize, 1), st_comp.called);
+        try std.testing.expectEqual(orig_ctx, out_v.ctx);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("mlx_closure returned a non-zero value", cap.msg());
+
+        // Null input vector fails with rc 1 before entering callback (compiled).
+        st_comp.called = 0;
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, comp_cls, null_in));
+        try std.testing.expectEqual(@as(usize, 0), st_comp.called);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_vector_array", cap.msg());
+
+        // Callback receives a fresh non-null empty vector (mlx-c closure.cpp:45,78-79), so
+        // append-style callbacks work on both direct and compiled closures.
+        const AppendClosure = struct {
+            fn fun(res: *m.mlx_vector_array, _: m.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+                if (m.mlx_vector_array_size(res.*) != 0) return 1;
+                const y = m.mlx_array_new_int(123);
+                defer _ = m.mlx_array_free(y);
+                return m.mlx_vector_array_append_value(res.*, y);
+            }
+        };
+        {
+            const app_cls = m.mlx_closure_new_func_payload(&AppendClosure.fun, null, null);
+            defer _ = m.mlx_closure_free(app_cls);
+            var app_comp: m.mlx_closure = .{};
+            defer _ = m.mlx_closure_free(app_comp);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&app_comp, app_cls, false));
+            for ([_]m.mlx_closure{ app_cls, app_comp }) |c_handle| {
+                var app_out = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(app_out);
+                cap.reset();
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&app_out, c_handle, empty_in));
+                try std.testing.expectEqual(@as(usize, 0), cap.calls);
+                try std.testing.expectEqual(@as(usize, 1), m.mlx_vector_array_size(app_out));
+                var elem = m.mlx_array_new();
+                defer _ = m.mlx_array_free(elem);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&elem, app_out, 0));
+                var got_i: c_int = 0;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int32(&got_i, elem));
+                try std.testing.expectEqual(@as(c_int, 123), got_i);
+            }
+        }
+
+        // Map get on missing key returns 2 with no error; null map returns 1 with error (mlx-c map.cpp).
+        const amap = m.mlx_map_string_to_array_new();
+        defer _ = m.mlx_map_string_to_array_free(amap);
+        var got_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(got_arr);
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_map_string_to_array_get(&got_arr, amap, "absent"));
+        try std.testing.expectEqual(@as(usize, 0), cap.calls);
+        try std.testing.expect(!m.errorPending());
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_map_string_to_array_get(&got_arr, .{ .ctx = null }, "absent"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_map_string_to_array", cap.msg());
+
+        const smap = m.mlx_map_string_to_string_new();
+        defer _ = m.mlx_map_string_to_string_free(smap);
+        var got_str: [*:0]const u8 = "unchanged";
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_map_string_to_string_get(&got_str, smap, "absent"));
+        try std.testing.expectEqualStrings("unchanged", std.mem.span(got_str));
+        try std.testing.expectEqual(@as(usize, 0), cap.calls);
+        try std.testing.expect(!m.errorPending());
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_map_string_to_string_get(&got_str, .{ .ctx = null }, "absent"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_map_string_to_string", cap.msg());
+
+        // random_split / random_split_num refuse empty / null key handles (mlx-c random.cpp:321-353).
+        const gpu_s = m.mlx_default_gpu_stream_new();
+        defer _ = m.mlx_stream_free(gpu_s);
+        const empty_key = m.mlx_array_new();
+        defer _ = m.mlx_array_free(empty_key);
+        var r0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r0);
+        var r1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r1);
+        for ([_]m.mlx_array{ empty_key, .{ .ctx = null } }) |k| {
+            cap.reset();
+            try std.testing.expect(m.mlx_random_split_num(&r0, k, 2, gpu_s) != 0);
+            try std.testing.expectEqual(@as(usize, 1), cap.calls);
+            try std.testing.expectEqualStrings("expected a non-empty mlx_array", cap.msg());
+            cap.reset();
+            try std.testing.expect(m.mlx_random_split(&r0, &r1, k, gpu_s) != 0);
+            try std.testing.expectEqual(@as(usize, 1), cap.calls);
+            try std.testing.expectEqualStrings("expected a non-empty mlx_array", cap.msg());
+        }
+    }
+
+    // Item 5: long inner message (>512 bytes) keeps outer op prefix and truncates cleanly at 1023 bytes.
+    {
+        var long_700: [700]u8 = @splat('x');
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runLongMsgForTest("op_long_test", &long_700));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "op_long_test: "));
+        try std.testing.expectEqual("op_long_test: ".len + 700, cap.msg().len);
+
+        var long_1020: [1020]u8 = @splat('y');
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runLongMsgForTest("op_long_cap", &long_1020));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "op_long_cap: "));
+        try std.testing.expectEqual(@as(usize, 1023), cap.msg().len);
+    }
+
+    // Item 6: NativeGraph.replayAsync / replayAndWait record plain ext.Error via ErrFrame.
+    {
+        var g = m.NativeGraph.init(std.testing.allocator);
+        defer g.deinit();
+
+        cap.reset();
+        try std.testing.expectError(error.UnsupportedOperation, g.replayAsync(&.{}, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("NativeGraph.replayAsync: UnsupportedOperation", cap.msg());
+        try std.testing.expect(m.errorPending());
+
+        cap.reset();
+        try std.testing.expectError(error.UnsupportedOperation, g.replayAndWait(&.{}, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("NativeGraph.replayAndWait: UnsupportedOperation", cap.msg());
+        try std.testing.expect(m.errorPending());
+    }
+
+    // Nested ErrFrame hand-off mutant check: inner wrapped call failing inside outer wrapped call fires handler ONCE.
+    {
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runNestedErrFrameForTest("outer_op", "inner_op", "boom"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("outer_op: boom", cap.msg());
+        try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+    }
+
+    // Item 4: re-entrant failing MLX call AND re-entrant mlx_set_error_handler inside error handler do not deadlock or UAF.
+    {
+        const Reentrant = struct {
+            depth: usize = 0,
+            total_calls: usize = 0,
+            dtor_ran: bool = false,
+            dtor_during_handler: bool = false,
+            replacement_calls: usize = 0,
+
+            fn onErrReentrantCall(_: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.total_calls += 1;
+                if (self.depth == 0) {
+                    self.depth += 1;
+                    defer self.depth -= 1;
+                    // Re-entrant failing MLX call inside the error handler must not deadlock g_err_mu.
+                    _ = m.mlx_array_new_data(null, null, -1, .float32);
+                }
+            }
+
+            fn onErrSwapHandler(_: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.total_calls += 1;
+                // Re-entrant mlx_set_error_handler on the same thread must not deadlock or run old dtor mid-handler.
+                m.mlx_set_error_handler(&onReplacement, self, null);
+                if (self.dtor_ran) self.dtor_during_handler = true;
+            }
+
+            fn onDtor(data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.dtor_ran = true;
+            }
+
+            fn onReplacement(_: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.replacement_calls += 1;
+            }
+        };
+
+        var r1: Reentrant = .{};
+        m.mlx_set_error_handler(&Reentrant.onErrReentrantCall, &r1, null);
+        _ = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expectEqual(@as(usize, 2), r1.total_calls);
+
+        var r2: Reentrant = .{};
+        m.mlx_set_error_handler(&Reentrant.onErrSwapHandler, &r2, &Reentrant.onDtor);
+        _ = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expectEqual(@as(usize, 1), r2.total_calls);
+        try std.testing.expect(!r2.dtor_during_handler);
+        try std.testing.expect(r2.dtor_ran);
+        _ = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expectEqual(@as(usize, 1), r2.replacement_calls);
+    }
 }
 
 test {
@@ -17204,13 +17547,17 @@ test "stock_fft: complex64 GPU array is refused by uint64/generic GPU ops (never
     var out = qs.mlx.mlx_array_new();
     defer _ = qs.mlx.mlx_array_free(out);
 
-    try std.testing.expect(qs.mlx.mlx_floor_divide(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_and(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_xor(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_invert(&out, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_left_shift(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_right_shift(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_argmax(&out, c_arr, false, s) != 0);
     try std.testing.expect(qs.mlx.mlx_remainder(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_sigmoid(&out, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_erf(&out, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_ceil(&out, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_floor(&out, c_arr, s) != 0);
     qs.mlx.dropLatchedErrorUnless(false);
 }
 
@@ -17846,5 +18193,502 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
         const p_b0 = sr.routeQmm(c_sk).stock;
         try std.testing.expect(!p_b0.batched);
         try std.testing.expect(std.mem.containsAtLeast(u8, p_b0.kernel_name.slice(), 1, "_batch_0_"));
+    }
+}
+
+test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)" {
+    const sr = qs.mlx.stock_route;
+
+    // 1. Even when supports_nax = true, complex64 never routes to NAX; small device ('g') uses bm64_bn32_bk8_wm4_wn1.
+    const r_small = sr.routeMatmul(.{
+        .dtype = .float32,
+        .is_complex64 = true,
+        .m = 64,
+        .n = 64,
+        .k = 64,
+        .ldb = 64,
+        .batch_size_out = 1,
+        .transpose_a = false,
+        .transpose_b = false,
+        .supports_nax = true,
+        .enable_tf32 = true,
+        .arch_size = 'g',
+    });
+    try std.testing.expectEqual(std.meta.Tag(sr.MatmulRoute).fused, std.meta.activeTag(r_small));
+    try std.testing.expect(r_small.fused.is_complex64);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_fused, r_small.fused.unit);
+    try std.testing.expectEqualStrings("steel_gemm_fused_nn_complex64_complex64_bm64_bn32_bk8_wm4_wn1", r_small.fused.kernel_name.slice());
+
+    // 2. Large K split-K uses complex64 partial buffer & kg_ops_mlx_all_steel_gemm_splitk.
+    const r_splitk = sr.routeMatmul(.{
+        .dtype = .float32,
+        .is_complex64 = true,
+        .m = 16,
+        .n = 16,
+        .k = 512,
+        .ldb = 16,
+        .batch_size_out = 1,
+        .transpose_a = false,
+        .transpose_b = false,
+        .supports_nax = true,
+        .enable_tf32 = true,
+        .arch_size = 'd',
+    });
+    try std.testing.expectEqual(std.meta.Tag(sr.MatmulRoute).splitk, std.meta.activeTag(r_splitk));
+    try std.testing.expect(r_splitk.splitk.is_complex64);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_splitk, r_splitk.splitk.unit);
+    try std.testing.expect(std.mem.startsWith(u8, r_splitk.splitk.kernel_name.slice(), "steel_gemm_splitk_nn_complex64_complex64_"));
+
+    // 3. GEMV uses kg_ops_mlx_all_gemv with complex64 kernel names.
+    const g = sr.routeGemv(.{
+        .dtype = .float32,
+        .is_complex64 = true,
+        .m = 1,
+        .n = 16,
+        .k = 64,
+        .batch_size = 1,
+        .transpose_a = false,
+        .transpose_b = false,
+        .has_c = false,
+    }).?;
+    try std.testing.expect(g.is_complex64);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_gemv, g.unit);
+    try std.testing.expect(std.mem.startsWith(u8, g.kernel_name.slice(), "gemv_t_complex64_"));
+}
+
+test "#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out" {
+    const pw = qs.mlx.prewarm;
+
+    // 1. Build-generated prewarm manifest is non-empty and every entry is a precompiled unit
+    //    whose prewarm mode is declared in its `.unit` sidecar.
+    try std.testing.expect(qs.metal_units.prewarm_units.len >= 20);
+    for (qs.metal_units.prewarm_units) |entry| {
+        const u = qs.metal_units.get(entry.id);
+        try std.testing.expectEqual(qs.metal_units.AotPolicy.precompiled, u.aot);
+        try std.testing.expect(qs.metal_units.unitSupportsMode(u, entry.mode));
+        try std.testing.expect(qs.metal_units.unitPrewarmsMode(u, entry.mode));
+        try std.testing.expectEqual(u.metal_std, entry.metal_std);
+    }
+
+    // 2. SCHEDULE places rope_freqs_float16 first for immediate MTLCompilerService XPC wakeup,
+    //    covers every build-generated prewarm unit, and filters cleanly by supports_nax.
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_rope_mlx, pw.SCHEDULE[0].unit_id);
+    try std.testing.expectEqualStrings("rope_freqs_float16", pw.SCHEDULE[0].fn_name);
+    try std.testing.expect(pw.SCHEDULE[0].fc.len > 0);
+
+    var nax_count: usize = 0;
+    var non_nax_count: usize = 0;
+    var saw_non_nax_attn_on_nax = false;
+    var saw_metal4_on_non_nax = false;
+    for (pw.SCHEDULE) |item| {
+        if (pw.itemEligibleForDevice(item, true)) {
+            nax_count += 1;
+            if (item.unit_id == .kg_ops_mlx_steel_attention) saw_non_nax_attn_on_nax = true;
+        }
+        if (pw.itemEligibleForDevice(item, false)) {
+            non_nax_count += 1;
+            if (item.metal_std == .metal4_0) saw_metal4_on_non_nax = true;
+        }
+    }
+    try std.testing.expect(nax_count > 15);
+    try std.testing.expect(non_nax_count > 10);
+    try std.testing.expect(!saw_non_nax_attn_on_nax);
+    try std.testing.expect(!saw_metal4_on_non_nax);
+
+    // 3. Auto-start gate obeys backend kind, QS_NO_PREWARM=1, and precompile_enabled.
+    try std.testing.expect(!pw.shouldAutoStart(.cuda, false, true));
+    try std.testing.expect(!pw.shouldAutoStart(.metal, true, true));
+    try std.testing.expect(!pw.shouldAutoStart(.metal, false, false));
+    try std.testing.expectEqual(@import("builtin").os.tag == .macos, pw.shouldAutoStart(.metal, false, true));
+
+    // 4. QS_NO_PREWARM parses strictly through qsenv -> config.Memo -> config.Snapshot.
+    const Lookup = struct {
+        val: ?[]const u8,
+        fn get(self: @This(), k: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, k, qs.config.envName(.no_prewarm))) return self.val;
+            return null;
+        }
+    };
+    {
+        var memo: qs.config.Memo = .{};
+        _ = try memo.loadFromLookup(Lookup{ .val = null }, Lookup.get);
+        const snap = try memo.makeSnapshot();
+        try std.testing.expect(!snap.no_prewarm);
+    }
+    {
+        var memo: qs.config.Memo = .{};
+        _ = try memo.loadFromLookup(Lookup{ .val = "1" }, Lookup.get);
+        const snap = try memo.makeSnapshot();
+        try std.testing.expect(snap.no_prewarm);
+    }
+    {
+        var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(Lookup{ .val = "yes" }, Lookup.get));
+    }
+}
+
+test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, and concurrent start/stop race safety" {
+    const pw = qs.mlx.prewarm;
+
+    const State = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        var last_ctx: std.atomic.Value(u64) = .init(0);
+        var saw_fg_active: std.atomic.Value(bool) = .init(false);
+
+        fn reset() void {
+            calls.store(0, .release);
+            last_ctx.store(0, .release);
+            saw_fg_active.store(false, .release);
+        }
+
+        fn record(target_ctx_id: u64, _: *const pw.PrewarmItem) bool {
+            if (qs.PipelineCache.foregroundCompilingCount() > 0) {
+                saw_fg_active.store(true, .release);
+            }
+            last_ctx.store(target_ctx_id, .release);
+            _ = calls.fetchAdd(1, .acq_rel);
+            return true;
+        }
+
+        fn waitIdle() void {
+            var spins: usize = 0;
+            while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    };
+
+    const two_items = pw.SCHEDULE[0..2];
+
+    // 1. While foreground compiling > 0, background prewarm pauses and does not invoke compile_fn.
+    //    Calling stop() cancels the paused worker immediately without waiting for foreground.
+    State.reset();
+    qs.PipelineCache.enterForegroundCompileForTest();
+    var fg_held = true;
+    defer if (fg_held) qs.PipelineCache.leaveForegroundCompileForTest();
+
+    try std.testing.expect(pw.startWithItems(42, true, two_items, &State.record));
+    {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
+
+    pw.stop();
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
+
+    // 2. When foreground finishes, background prewarm resumes and completes all items.
+    State.reset();
+    try std.testing.expect(pw.startWithItems(99, true, two_items, &State.record));
+    {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 3_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
+
+    qs.PipelineCache.leaveForegroundCompileForTest();
+    fg_held = false;
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    try std.testing.expectEqual(@as(u32, 2), State.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 99), State.last_ctx.load(.acquire));
+    try std.testing.expect(!State.saw_fg_active.load(.acquire));
+
+    // 3. Rapid repeated start/stop cycles never hang, race, or leak active workers.
+    State.reset();
+    for (0..16) |i| {
+        _ = pw.startWithItems(@as(u64, 1000 + i), true, &pw.SCHEDULE, &State.record);
+        pw.stop();
+    }
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+}
+
+test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2, copy 2d grid, and neg-stride reduce plan" {
+    const sr = qs.mlx.stock_reduce;
+    const ss = qs.mlx.stock_sort;
+    const su = qs.mlx.stock_unary;
+    const sb = qs.mlx.stock_binary;
+    const sc = qs.mlx.stock_copy;
+    const sk = qs.mlx.stock_kernel;
+
+    // 1. Single-array collapse_contiguous_dims skips size-1 axes before merging adjacent dims
+    //    (Stock `mlx/backend/common/utils.cpp:84-117`).
+    {
+        const c = sr.collapse_contiguous_dims_1(&.{ 8, 3, 1, 5 }, &.{ 15, 5, 1, 1 }, std.math.maxInt(i32));
+        try std.testing.expectEqual(@as(usize, 1), c.len);
+        try std.testing.expectEqual(@as(i32, 120), c.shape[0]);
+        try std.testing.expectEqual(@as(i64, 1), c.strides[0]);
+
+        const c_all1 = sr.collapse_contiguous_dims_1(&.{ 1, 1, 1 }, &.{ 0, 5, 1 }, std.math.maxInt(i32));
+        try std.testing.expectEqual(@as(usize, 1), c_all1.len);
+        try std.testing.expectEqual(@as(i32, 1), c_all1.shape[0]);
+        try std.testing.expectEqual(@as(i64, 1), c_all1.strides[0]);
+
+        // Sort on axis 0 of [4, 8, 3, 1, 5] strides [120, 15, 5, 1, 1]: non-sort axes [8, 3, 1, 5]
+        // collapse to single dim [120] stride 1 -> contiguous `c_block_sort`.
+        const p_sort = try ss.planSort(
+            .float32,
+            &.{ 4, 8, 3, 1, 5 },
+            &.{ 120, 15, 5, 1, 1 },
+            &.{ 120, 15, 5, 1, 1 },
+            true,
+            0,
+            false,
+        );
+        try std.testing.expect(p_sort.contiguous);
+        try std.testing.expectEqualStrings("c_block_sort_float32_float32_bn32_tn4", p_sort.fnNameZ());
+
+        // Non-contiguous unary on [8, 3, 1, 5] strides [30, 10, 1, 2] collapses to [120] stride 2.
+        const p_un = try su.planUnary(.Exp, .float32, &.{ 8, 3, 1, 5 }, &.{ 30, 10, 1, 2 }, 120, 240, false);
+        try std.testing.expectEqual(@as(u32, 2), p_un.ndim);
+        try std.testing.expectEqual(@as(i32, 1), p_un.shape[0]);
+        try std.testing.expectEqual(@as(i32, 120), p_un.shape[1]);
+        try std.testing.expectEqual(@as(i64, 2), p_un.strides[1]);
+    }
+
+    // 2. Reduction on reversed outer axis [64, 128] strides [-128, 1] reducing axis 1 selects
+    //    `GeneralContiguousReduce` (row_reduce, no pre-copy); negative reduction axis selects `GeneralReduce`.
+    {
+        const m_outer_neg: sr.ArrayMeta = .{
+            .ndim = 2,
+            .shape = .{ 64, 128, 0, 0, 0, 0, 0, 0 },
+            .strides = .{ -128, 1, 0, 0, 0, 0, 0, 0 },
+            .size = 64 * 128,
+            .data_size = 64 * 128,
+            .nbytes = 64 * 128 * 4,
+            .dtype = .float32,
+            .contiguous = false,
+            .row_contiguous = false,
+        };
+        const p_ok = sr.get_reduction_plan(m_outer_neg, &.{1});
+        try std.testing.expectEqual(sr.ReductionPlanType.GeneralContiguousReduce, p_ok.plan_type);
+        const dec = sr.decideReduce(.sum, m_outer_neg, 64, &.{1}, p_ok);
+        try std.testing.expectEqual(sr.ReduceStrategy.row_looped, dec.strategy);
+
+        var m_red_neg = m_outer_neg;
+        m_red_neg.strides = .{ 128, -1, 0, 0, 0, 0, 0, 0 };
+        const p_gen = sr.get_reduction_plan(m_red_neg, &.{1});
+        try std.testing.expectEqual(sr.ReductionPlanType.GeneralReduce, p_gen.plan_type);
+    }
+
+    // 3. Binary ops with > UINT32_MAX elements select vv2_/vs2_/sv2_ with Stock 2D grid dims.
+    {
+        const big_total: u64 = @as(u64, 65536) * 65537; // 4,295,032,832 > u32::MAX
+        const big_shape = [_]i32{ 65536, 65537 };
+        const big_str = [_]i64{ 65537, 1 };
+        const scalar_str = [_]i64{ 0, 0 };
+        const vec_l: sb.ArrayLayout = .{ .data_size = big_total, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+        const sca_l: sb.ArrayLayout = .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false };
+
+        const p_vv2 = sb.planBinary(.add, .float32, 2, &big_shape, &big_str, &big_str, vec_l, vec_l, big_total).?;
+        try std.testing.expect(p_vv2.large);
+        try std.testing.expectEqual(@as(u32, 2), p_vv2.wpt);
+        try std.testing.expectEqualStrings("vv2_Addfloat32", p_vv2.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 32768 * 65537, 1 }, p_vv2.grid_2d);
+
+        const p_vs2 = sb.planBinary(.add, .float32, 2, &big_shape, &big_str, &scalar_str, vec_l, sca_l, big_total).?;
+        try std.testing.expectEqualStrings("vs2_Addfloat32", p_vs2.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 32768 * 65537, 1 }, p_vs2.grid_2d);
+
+        const p_sv2 = sb.planBinary(.add, .float32, 2, &big_shape, &scalar_str, &big_str, sca_l, vec_l, big_total).?;
+        try std.testing.expectEqualStrings("sv2_Addfloat32", p_sv2.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 32768 * 65537, 1 }, p_sv2.grid_2d);
+
+        // True 2D split when total / wpt > UINT32_MAX: [131072, 65537] / 2 -> (65537, 65536).
+        const huge_total: u64 = @as(u64, 131072) * 65537;
+        const huge_shape = [_]i32{ 131072, 65537 };
+        const huge_l: sb.ArrayLayout = .{ .data_size = huge_total, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+        const p_vv2_2d = sb.planBinary(.add, .float32, 2, &huge_shape, &big_str, &big_str, huge_l, huge_l, huge_total).?;
+        try std.testing.expectEqualStrings("vv2_Addfloat32", p_vv2_2d.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 65537, 65536 }, p_vv2_2d.grid_2d);
+
+        const p_i64 = sb.planBinary(.add, .int64, 2, &big_shape, &big_str, &big_str, vec_l, vec_l, big_total).?;
+        try std.testing.expectEqualStrings("vv2_Addint64", p_i64.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 65537, 65536 }, p_i64.grid_2d);
+
+        // Unfactorizable > u32::MAX int64 shape returns null cleanly.
+        const bad_shape = [_]i32{ std.math.maxInt(i32), std.math.maxInt(i32), 3 };
+        const bad_str = [_]i64{ 3 * @as(i64, std.math.maxInt(i32)), 3, 1 };
+        const bad_total: u64 = @as(u64, std.math.maxInt(i32)) * std.math.maxInt(i32) * 3;
+        const bad_l: sb.ArrayLayout = .{ .data_size = bad_total, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+        try std.testing.expectEqual(@as(?sb.BinaryPlan, null), sb.planBinary(.add, .int64, 3, &bad_shape, &bad_str, &bad_str, bad_l, bad_l, bad_total));
+    }
+
+    // 4. stock_copy large v2/s2 uses stock_kernel.get_2d_grid_dims_divisor directly.
+    {
+        const big_total: u64 = @as(u64, 65536) * 65537;
+        const big_shape = [_]i32{ 65536, 65537 };
+        const big_str = [_]i64{ 65537, 1 };
+        const p_v2 = try sc.planCopy(.float32, .float16, &big_shape, &big_str, &big_str, big_total, big_total, .Vector, false);
+        try std.testing.expect(p_v2.large);
+        try std.testing.expectEqualStrings("v2_copyfloat32float16", p_v2.fnNameZ());
+        try std.testing.expectEqual(try sk.get_2d_grid_dims_divisor(&big_shape, &big_str, 4), p_v2.grid_2d);
+
+        const p_s2 = try sc.planCopy(.float32, .float32, &big_shape, &.{}, &.{}, 1, big_total, .Scalar, false);
+        try std.testing.expect(p_s2.large);
+        try std.testing.expectEqualStrings("s2_copyfloat32float32", p_s2.fnNameZ());
+        try std.testing.expectEqual(try sk.get_2d_grid_dims_divisor(&big_shape, &big_str, 2), p_s2.grid_2d);
+
+        const bad_shape = [_]i32{ std.math.maxInt(i32), std.math.maxInt(i32), 3 };
+        const bad_str = [_]i64{ 3 * @as(i64, std.math.maxInt(i32)), 3, 1 };
+        const bad_total: u64 = @as(u64, std.math.maxInt(i32)) * std.math.maxInt(i32) * 3;
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            sc.planCopy(.int64, .int64, &bad_shape, &bad_str, &bad_str, bad_total, bad_total, .Vector, false),
+        );
+        try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{ 4, 0 }, &.{ 1, 1 }, 1));
+        try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{4}, &.{1}, 0));
+    }
+}
+
+test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and passes inline-scalar patches to encReplayBatch" {
+    const hal = qs.backend;
+    const Spy = struct {
+        var batch_calls: usize = 0;
+        var last_n_cmds: u32 = 0;
+        var last_n_binds: u32 = 0;
+        var last_n_patches: u32 = 0;
+        var last_cmds: [4]hal.ReplayCmd = undefined;
+        var last_binds: [8]hal.ReplayBind = undefined;
+        var last_patches: [4]hal.ReplayPatchTensor = undefined;
+        var fallback_dispatches: usize = 0;
+
+        fn encReplayBatch(
+            _: *anyopaque,
+            cmds: [*]const hal.ReplayCmd,
+            n_cmds: u32,
+            binds: [*]const hal.ReplayBind,
+            n_binds: u32,
+            _: ?[*]const u8,
+            _: usize,
+            patches: ?[*]const hal.ReplayPatchTensor,
+            n_patches: u32,
+            _: u8,
+        ) qs.Error!void {
+            batch_calls += 1;
+            last_n_cmds = n_cmds;
+            last_n_binds = n_binds;
+            last_n_patches = n_patches;
+            for (0..@min(n_cmds, 4)) |i| last_cmds[i] = cmds[i];
+            for (0..@min(n_binds, 8)) |i| last_binds[i] = binds[i];
+            if (patches) |ps| {
+                for (0..@min(n_patches, 4)) |i| last_patches[i] = ps[i];
+            }
+        }
+
+        var fake_cb_obj: u8 = 0;
+        var fake_enc_obj: u8 = 0;
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrCast(&fake_cb_obj);
+        }
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&fake_enc_obj);
+        }
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdRelease(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            fallback_dispatches += 1;
+        }
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            fallback_dispatches += 1;
+        }
+    };
+    Spy.batch_calls = 0;
+    Spy.fallback_dispatches = 0;
+
+    var vt = qs.backend.stubVTable(.metal);
+    vt.cmdBegin = Spy.cmdBegin;
+    vt.cmdBeginCompute = Spy.cmdBeginCompute;
+    vt.encEnd = Spy.encEnd;
+    vt.cmdRelease = Spy.cmdRelease;
+    vt.encReplayBatch = Spy.encReplayBatch;
+    vt.encLaunchBlocks = Spy.encLaunchBlocks;
+    vt.encLaunchThreads = Spy.encLaunchThreads;
+
+    var fake_pso_obj: u8 = 0;
+    var fake_buf_obj: u8 = 0;
+    var fake_stream_obj: u8 = 0;
+    const pso: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrCast(&fake_pso_obj),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .static_tg_memory_bytes = 0,
+        .math_mode = .fast,
+    };
+
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    // Record 3 commands:
+    // cmd 0: divisible dispatchThreads (1024, 8, 1) with tg (256, 4, 1) -> promoted to threadgroups (4, 2, 1), tg (256, 4, 1)
+    // cmd 1: non-divisible dispatchThreads (1000, 1, 1) with tg (256, 1, 1) -> stays dispatchThreads (1000, 1, 1), tg (256, 1, 1)
+    // cmd 2: small dispatchThreads (16, 1, 1) with tg (256, 1, 1) -> clamped tg (16, 1, 1), divisible -> promoted to threadgroups (1, 1, 1), tg (16, 1, 1)
+    const cap_scalar_bytes = std.mem.toBytes(@as(f32, 2.5));
+    const cap_inline = try (try qs.Tensor.initInline(&cap_scalar_bytes, &.{1}, .float32)).withPatch(1);
+    const cap_buf = try (try qs.Tensor.initContiguous(@ptrCast(&fake_buf_obj), 0, null, &.{16}, .float32)).withPatch(0);
+
+    {
+        var b0 = graph.beginCmd();
+        try b0.bindTensor(0, cap_buf);
+        try b0.bindTensorReadOnly(1, cap_inline);
+        try b0.finish(pso, .{ 1024, 8, 1 }, .{ 256, 4, 1 }, false, false);
+    }
+    {
+        var b1 = graph.beginCmd();
+        try b1.bindTensor(0, cap_buf);
+        try b1.finish(pso, .{ 1000, 1, 1 }, .{ 256, 1, 1 }, false, true);
+    }
+    {
+        var b2 = graph.beginCmd();
+        try b2.bindTensor(0, cap_buf);
+        try b2.finish(pso, .{ 16, 1, 1 }, .{ 256, 1, 1 }, false, false);
+    }
+
+    try graph.bakeReplayBatch();
+    try std.testing.expect(graph.baked_valid);
+    try std.testing.expectEqual(@as(usize, 3), graph.baked_cmds.items.len);
+
+    // cmd 0 promoted to dispatchThreadgroups
+    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[0].use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 4, 2, 1 }, graph.baked_cmds.items[0].grid);
+    try std.testing.expectEqual([3]u32{ 256, 4, 1 }, graph.baked_cmds.items[0].tg);
+    // cmd 1 kept as dispatchThreads (1000 % 256 != 0)
+    try std.testing.expectEqual(@as(u8, 0), graph.baked_cmds.items[1].use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 1000, 1, 1 }, graph.baked_cmds.items[1].grid);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, graph.baked_cmds.items[1].tg);
+    // cmd 2 clamped tg to (16,1,1) and promoted to dispatchThreadgroups (1,1,1)
+    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[2].use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, graph.baked_cmds.items[2].grid);
+    try std.testing.expectEqual([3]u32{ 16, 1, 1 }, graph.baked_cmds.items[2].tg);
+    // Inline patch binding carries recorded span_len (4 bytes) in bytes_pool_off
+    try std.testing.expectEqual(@as(u32, 4), graph.baked_binds.items[1].bytes_pool_off);
+
+    // Replay with mixed buffer patch + inline scalar patch MUST hit encReplayBatch (0 fallback dispatches).
+    const live_scalar = std.mem.toBytes(@as(f32, 7.25));
+    const live_buf = try qs.Tensor.initContiguous(@ptrCast(&fake_buf_obj), 64, null, &.{16}, .float32);
+    const live_inline = try qs.Tensor.initInline(&live_scalar, &.{1}, .float32);
+
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_obj) };
+    var cb = try qs.CommandBuffer.begin(stream, false);
+    defer cb.release();
+    var live_enc = try cb.beginCompute();
+    try graph.replayWithMode(&live_enc, &.{ live_buf, live_inline }, .scheduled);
+    live_enc.end();
+
+    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        try std.testing.expectEqual(@as(usize, 1), Spy.batch_calls);
+        try std.testing.expectEqual(@as(usize, 0), Spy.fallback_dispatches);
+        try std.testing.expectEqual(@as(u32, 2), Spy.last_n_patches);
+        try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&fake_buf_obj)), Spy.last_patches[0].mtl_buf);
+        try std.testing.expectEqual(@as(usize, 64), Spy.last_patches[0].byte_offset);
+        try std.testing.expect(Spy.last_patches[0].inline_ptr == null);
+        try std.testing.expect(Spy.last_patches[1].mtl_buf == null);
+        try std.testing.expectEqual(@as(?[*]const u8, &live_scalar), Spy.last_patches[1].inline_ptr);
+        try std.testing.expectEqual(@as(usize, 4), Spy.last_patches[1].inline_len);
     }
 }

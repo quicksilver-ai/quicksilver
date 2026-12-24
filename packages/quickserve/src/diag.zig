@@ -296,6 +296,33 @@ pub fn computeColumns(in: ColumnsInput) Columns {
     };
 }
 
+pub const StartupTiming = struct {
+    device_ms: f64 = 0.0,
+    recipe_ms: f64 = 0.0,
+    model_ms: f64 = 0.0,
+    tok_ms: f64 = 0.0,
+    tpl_ms: f64 = 0.0,
+    dlopen_ms: f64 = 0.0,
+    open_ms: f64 = 0.0,
+    sha_ms: f64 = 0.0,
+    bind_ms: f64 = 0.0,
+    ready_ms: f64 = 0.0,
+};
+
+pub const RequestTiming = struct {
+    body_ms: f64 = 0.0,
+    parse_ms: f64 = 0.0,
+    template_ms: f64 = 0.0,
+    tok_ms: f64 = 0.0,
+    submit_ms: f64 = 0.0,
+    engine_ttft_ms: ?f64 = null,
+};
+
+pub fn elapsedMsNs(start_ns: i128, end_ns: i128) f64 {
+    if (end_ns <= start_ns) return 0.0;
+    return @as(f64, @floatFromInt(end_ns - start_ns)) / 1_000_000.0;
+}
+
 pub const RequestRecord = struct {
     id: u64,
     route: Route,
@@ -310,6 +337,7 @@ pub const RequestRecord = struct {
     t_end_ns: i128,
     stats: CapturedStats,
     peak_bytes: ?u64,
+    timing: ?RequestTiming = null,
 };
 
 fn writeOptFloat2(w: *std.Io.Writer, v: ?f64) !void {
@@ -381,6 +409,14 @@ pub fn formatRequestLine(w: *std.Io.Writer, rec: RequestRecord) !void {
     try writeOptFloat2(w, cols.hit_pct);
     try w.writeAll(" peak_bytes=");
     try writeOptU64(w, cols.peak_bytes);
+    if (rec.timing) |tm| {
+        const engine_ttft_ms: ?f64 = if (rec.completion_tokens == 0) null else tm.engine_ttft_ms;
+        try w.print(
+            " body_ms={d:.2} parse_ms={d:.2} template_ms={d:.2} tok_ms={d:.2} submit_ms={d:.2} engine_ttft_ms=",
+            .{ tm.body_ms, tm.parse_ms, tm.template_ms, tm.tok_ms, tm.submit_ms },
+        );
+        try writeOptFloat2(w, engine_ttft_ms);
+    }
     try w.writeByte('\n');
 }
 
@@ -500,6 +536,26 @@ pub fn formatListeningLine(w: *std.Io.Writer, host: []const u8, port: u16) !void
     try w.print("qsrv: start listening={s}:{d}\n", .{ host_tok, port });
 }
 
+/// Format the `qsrv: start timing ...` breakdown line covering every host startup phase
+/// from process start to `listening=`.
+pub fn formatStartupTimingLine(w: *std.Io.Writer, tm: StartupTiming) !void {
+    try w.print(
+        "qsrv: start timing device_ms={d:.2} recipe_ms={d:.2} model_ms={d:.2} tok_ms={d:.2} tpl_ms={d:.2} dlopen_ms={d:.2} open_ms={d:.2} sha_ms={d:.2} bind_ms={d:.2} ready_ms={d:.2}\n",
+        .{
+            tm.device_ms,
+            tm.recipe_ms,
+            tm.model_ms,
+            tm.tok_ms,
+            tm.tpl_ms,
+            tm.dlopen_ms,
+            tm.open_ms,
+            tm.sha_ms,
+            tm.bind_ms,
+            tm.ready_ms,
+        },
+    );
+}
+
 /// Stream-hash a binary/library file via `fsopen` into 64 lowercase hex digits.
 pub fn hashBinaryFileSha256Hex(allocator: Allocator, path: []const u8) ?[64]u8 {
     var file = fsopen.openFile(allocator, fsopen.CWD, path, .{
@@ -585,6 +641,16 @@ pub const LogSink = struct {
         var buf: [256]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         const bytes = if (formatListeningLine(&w, host, port))
+            w.buffered()
+        else |_|
+            finishTruncated(&buf, w.buffered().len);
+        self.writeAllLocked(io, bytes);
+    }
+
+    pub fn writeStartupTimingLine(self: *LogSink, io: std.Io, tm: StartupTiming) void {
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        const bytes = if (formatStartupTimingLine(&w, tm))
             w.buffered()
         else |_|
             finishTruncated(&buf, w.buffered().len);

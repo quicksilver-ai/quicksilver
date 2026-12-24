@@ -4,6 +4,7 @@
 //! for bit-exact Rader/Bluestein constants and CPU-stream `c2c`/`r2c`/`c2r` FFTs (#1369).
 
 const std = @import("std");
+const host_libm = @import("host_libm.zig");
 
 pub const Complex = extern struct {
     r: f32,
@@ -105,36 +106,36 @@ const SinCos2PiByN = struct {
             if (x < 2 * n) {
                 if (x < n) {
                     const a = @as(f64, @floatFromInt(x)) * ang;
-                    return .{ .r = @cos(a), .i = @sin(a) };
+                    return .{ .r = host_libm.cosF64(a), .i = host_libm.sinF64(a) };
                 }
                 const a = @as(f64, @floatFromInt(2 * n - x)) * ang;
-                return .{ .r = @sin(a), .i = @cos(a) };
+                return .{ .r = host_libm.sinF64(a), .i = host_libm.cosF64(a) };
             } else {
                 x -= 2 * n;
                 if (x < n) {
                     const a = @as(f64, @floatFromInt(x)) * ang;
-                    return .{ .r = -@sin(a), .i = @cos(a) };
+                    return .{ .r = -host_libm.sinF64(a), .i = host_libm.cosF64(a) };
                 }
                 const a = @as(f64, @floatFromInt(2 * n - x)) * ang;
-                return .{ .r = -@cos(a), .i = @sin(a) };
+                return .{ .r = -host_libm.cosF64(a), .i = host_libm.sinF64(a) };
             }
         } else {
             x = 8 * n - x;
             if (x < 2 * n) {
                 if (x < n) {
                     const a = @as(f64, @floatFromInt(x)) * ang;
-                    return .{ .r = @cos(a), .i = -@sin(a) };
+                    return .{ .r = host_libm.cosF64(a), .i = -host_libm.sinF64(a) };
                 }
                 const a = @as(f64, @floatFromInt(2 * n - x)) * ang;
-                return .{ .r = @sin(a), .i = -@cos(a) };
+                return .{ .r = host_libm.sinF64(a), .i = -host_libm.cosF64(a) };
             } else {
                 x -= 2 * n;
                 if (x < n) {
                     const a = @as(f64, @floatFromInt(x)) * ang;
-                    return .{ .r = -@sin(a), .i = -@cos(a) };
+                    return .{ .r = -host_libm.sinF64(a), .i = -host_libm.cosF64(a) };
                 }
                 const a = @as(f64, @floatFromInt(2 * n - x)) * ang;
-                return .{ .r = -@cos(a), .i = -@sin(a) };
+                return .{ .r = -host_libm.cosF64(a), .i = -host_libm.sinF64(a) };
             }
         }
     }

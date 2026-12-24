@@ -380,27 +380,6 @@ pub const rows = [_]Row{
                 .remover = "none: test-only mock helper",
             },
             .{
-                .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "makeMockVTable" },
-                .name = "encLaunchBlocks",
-                .count = 1,
-                .reason = "test mock vtable helper outside test block in test suite file",
-                .remover = "none: test-only mock helper",
-            },
-            .{
-                .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "makeMockVTable" },
-                .name = "encLaunchThreads",
-                .count = 1,
-                .reason = "test mock vtable helper outside test block in test suite file",
-                .remover = "none: test-only mock helper",
-            },
-            .{
-                .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "makeMockVTable" },
-                .name = "encSetKernel",
-                .count = 1,
-                .reason = "test mock vtable helper outside test block in test suite file",
-                .remover = "none: test-only mock helper",
-            },
-            .{
                 .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.encLaunchBlocks" },
                 .name = "encLaunchBlocks",
                 .count = 1,

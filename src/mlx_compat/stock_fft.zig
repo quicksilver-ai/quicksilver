@@ -19,6 +19,9 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const mlx = @import("mlx.zig");
+const linalg = @import("linalg.zig");
+const host_libm = @import("host_libm.zig");
+const HostView = mlx.host_view.HostView;
 const stock_binary = @import("stock_binary.zig");
 const stock_copy = @import("stock_copy.zig");
 const stock_unary = @import("stock_unary.zig");
@@ -763,9 +766,12 @@ pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize
             mlx.assignLogicalResultPub(res, out);
             return 0;
         }
-        const dst_u64: [*]u64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-        const out_str = out_layout.strides[0..nd];
-        var ax_off: usize = 0;
+        const out_view = mlx.hostViewOf(out) catch |err_val| {
+            out.release();
+            return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
+        };
+        var origin: [MAX_DIMS]i64 = @splat(0);
+        var ax_off: i64 = 0;
         for (items) |a| {
             var casted = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(casted);
@@ -777,27 +783,13 @@ pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize
             const in_elems = ib.meta().elemCount();
             if (in_elems > 0) {
                 ib.ensureHostReadable() catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
-                const src_u64: [*]const u64 = @ptrCast(@alignCast(ib.hostPtrAfterEnsure().?));
-                const in_shp = ib.meta().shapeSlice();
-                const in_str = ib.meta().stridesSlice();
-                for (0..in_elems) |flat| {
-                    var rem = flat;
-                    var src_off: i64 = 0;
-                    var dst_off: usize = 0;
-                    var d = nd;
-                    while (d > 0) {
-                        d -= 1;
-                        const dim: usize = @intCast(in_shp[d]);
-                        const coord = rem % dim;
-                        rem /= dim;
-                        src_off += @as(i64, @intCast(coord)) * in_str[d];
-                        const dst_coord = if (d == ax) ax_off + coord else coord;
-                        dst_off += dst_coord * @as(usize, @intCast(out_str[d]));
-                    }
-                    dst_u64[dst_off] = (if (src_off >= 0) src_u64 + @as(usize, @intCast(src_off)) else src_u64 - @as(usize, @intCast(-src_off)))[0];
-                }
+                origin[ax] = ax_off;
+                mlx.copyIntoWindow(out_view, origin[0..nd], ib) catch |err_val| {
+                    out.release();
+                    return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+                };
             }
-            ax_off += @intCast(ib.meta().shape[ax]);
+            ax_off += ib.meta().shape[ax];
         }
         mlx.assignLogicalResultPub(res, out);
         return 0;
@@ -809,7 +801,7 @@ pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize
         mlx.assignLogicalResultPub(res, out);
         return 0;
     }
-    const ax_stride: usize = @intCast(out_layout.strides[ax]);
+    const ax_stride = std.math.cast(usize, out_layout.strides[ax]) orelse return mlx.failOp("mlx_concatenate_axis", "invalid output stride", &.{});
     var ax_off: usize = 0;
     for (items) |a| {
         var casted = mlx.mlx_array_new();
@@ -861,24 +853,8 @@ pub fn astypeComplex64(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype, s: 
     return 0;
 }
 
-fn stridedOff(shape: []const i32, strides: []const i64, flat_idx: usize) i64 {
-    var rem = flat_idx;
-    var off: i64 = 0;
-    var d = shape.len;
-    while (d > 0) {
-        d -= 1;
-        const dim: usize = @intCast(shape[d]);
-        const coord = rem % dim;
-        rem /= dim;
-        off += @as(i64, @intCast(coord)) * strides[d];
-    }
-    return off;
-}
-
-fn readRealAsF32(base: [*]const u8, dt: mlx_dtype, elem_off: i64) f32 {
-    const bs: i64 = @intCast(dtypeBytes(dt));
-    const byte_off = elem_off * bs;
-    const p: [*]const u8 = if (byte_off >= 0) base + @as(usize, @intCast(byte_off)) else base - @as(usize, @intCast(-byte_off));
+/// The element at `p` (dtype `dt`) as f32; a complex64 element gives its real part.
+fn readRealAsF32(p: [*]const u8, dt: mlx_dtype) f32 {
     return switch (dt) {
         .bool_ => if (p[0] != 0) 1.0 else 0.0,
         .uint8 => @floatFromInt(p[0]),
@@ -924,19 +900,14 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
     const sm = src.meta();
     const total = sm.elemCount();
     const shp = sm.shapeSlice();
-    const str = sm.stridesSlice();
+    const src_view = mlx.hostViewOf(src) catch |err_val| return mlx.failOpErr("astypeComplex64Cpu", err_val, &.{});
     if (dst_dt == .complex64) {
         const out = mlx.allocGpuComplex64Box(shp, false) catch |err_val| return mlx.failOpErr("astypeComplex64Cpu", err_val, &.{});
         if (total > 0) {
-            const sp = src.hostPtrAfterEnsure() orelse {
-                out.release();
-                return mlx.failOp("astypeComplex64Cpu", "invalid argument", &.{});
-            };
             const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-            for (0..total) |i| {
-                const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(shp, str, i);
-                dp[i] = .{ .r = readRealAsF32(sp, sm.dtype, off), .i = 0.0 };
-            }
+            var it = src_view.iter();
+            var i: usize = 0;
+            while (it.next()) |p| : (i += 1) dp[i] = .{ .r = readRealAsF32(p, sm.dtype), .i = 0.0 };
         }
         mlx.assignLogicalResultPub(res, out);
         return 0;
@@ -948,29 +919,30 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
         if (mlx.mlx_zeros(&out_arr, if (shp.len > 0) &c_dims else null, shp.len, .float64, mlx.mlx_default_cpu_stream_new()) != 0) return mlx.failOpInner("astypeComplex64Cpu", &.{});
         if (total > 0) {
             const ob = mlx.logicalBoxFromArrPub(out_arr).?;
-            const sp = src.hostPtrAfterEnsure().?;
             const dp = ob.hostPtrAfterEnsure().?;
-            for (0..total) |i| {
-                const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(shp, str, i);
-                writeRealFromF32(dp, i, .float64, readRealAsF32(sp, .complex64, off));
-            }
+            var it = src_view.iter();
+            var i: usize = 0;
+            while (it.next()) |p| : (i += 1) writeRealFromF32(dp, i, .float64, readRealAsF32(p, .complex64));
         }
         res.* = out_arr;
         return 0;
     }
     const out = allocLogicalGpuContiguous(shp, dst_dt, false) catch |err_val| return mlx.failOpErr("astypeComplex64Cpu", err_val, &.{});
     if (total > 0) {
-        const sp = src.hostPtrAfterEnsure() orelse {
-            out.release();
-            return mlx.failOp("astypeComplex64Cpu", "invalid argument", &.{});
-        };
         const dp = out.hostPtrAfterEnsure() orelse {
             out.release();
             return mlx.failOp("astypeComplex64Cpu", "invalid argument", &.{});
         };
-        for (0..total) |i| {
-            const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(shp, str, i);
-            writeRealFromF32(dp, i, dst_dt, readRealAsF32(sp, .complex64, off));
+        var it = src_view.iter();
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) {
+            if (dst_dt == .bool_) {
+                const re: f32 = @bitCast(std.mem.readInt(u32, p[0..4], .little));
+                const im: f32 = @bitCast(std.mem.readInt(u32, p[4..8], .little));
+                dp[i] = if (re != 0.0 or im != 0.0) 1 else 0;
+            } else {
+                writeRealFromF32(dp, i, dst_dt, readRealAsF32(p, .complex64));
+            }
         }
     }
     mlx.assignLogicalResultPub(res, out);
@@ -980,20 +952,62 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
 // -- Complex64 unary (`Conjugate`, `Real`, `Imag`) via `kg_ops_mlx_all_unary` -
 
 pub const ComplexUnaryOp = enum {
-    Conjugate,
     Abs,
+    ArcCos,
+    ArcSin,
+    ArcTan,
+    Conjugate,
+    Cos,
+    Cosh,
+    Exp,
+    Log,
+    Log1p,
+    Log2,
+    Log10,
     Negative,
+    Sign,
+    Sin,
+    Sinh,
+    Square,
+    Sqrt,
+    Rsqrt,
+    Tan,
+    Tanh,
+    Round,
     Real,
     Imag,
 
     fn keepsComplex(op: ComplexUnaryOp) bool {
-        return op == .Conjugate or op == .Abs or op == .Negative;
+        return op != .Real and op != .Imag;
     }
-};
 
-/// `std::abs(std::complex<float>)`, which MLX's CPU abs calls.
-const libm = struct {
-    extern "c" fn hypotf(x: f32, y: f32) f32;
+    fn toCpuOp(op: ComplexUnaryOp) linalg.CpuComplexUnaryOp {
+        return switch (op) {
+            .Abs => .Abs,
+            .ArcCos => .ArcCos,
+            .ArcSin => .ArcSin,
+            .ArcTan => .ArcTan,
+            .Conjugate => .Conjugate,
+            .Cos => .Cos,
+            .Cosh => .Cosh,
+            .Exp => .Exp,
+            .Log => .Log,
+            .Log1p => .Log1p,
+            .Log2 => .Log2,
+            .Log10 => .Log10,
+            .Negative => .Negative,
+            .Sign => .Sign,
+            .Sin => .Sin,
+            .Sinh => .Sinh,
+            .Square => .Square,
+            .Sqrt => .Sqrt,
+            .Rsqrt => .Rsqrt,
+            .Tan => .Tan,
+            .Tanh => .Tanh,
+            .Round => .Round,
+            .Real, .Imag => unreachable,
+        };
+    }
 };
 
 const UnaryComplexArg = enum { in, out };
@@ -1171,24 +1185,24 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
         const out_mlx: mlx_dtype = if (comptime op.keepsComplex()) .complex64 else .float32;
         const out = allocLogicalGpuContiguous(sm.shapeSlice(), out_mlx, false) catch |err_val| return mlx.failOpErr("unaryComplex64", err_val, &.{a});
         if (total > 0) {
-            const sp: [*]const Complex = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
+            const src_view = mlx.hostViewOf(src) catch |err_val| {
+                out.release();
+                return mlx.failOpErr("unaryComplex64", err_val, &.{a});
+            };
+            var it = src_view.iter();
             if (comptime op.keepsComplex()) {
                 const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-                for (0..total) |i| {
-                    const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
-                    const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
-                    dp[i] = switch (op) {
-                        .Conjugate => .{ .r = elem.r, .i = -elem.i },
-                        .Abs => .{ .r = libm.hypotf(elem.r, elem.i), .i = 0 },
-                        .Negative => .{ .r = -elem.r, .i = -elem.i },
-                        else => unreachable,
-                    };
+                var i: usize = 0;
+                while (it.next()) |p| : (i += 1) {
+                    const elem = @as(*const Complex, @ptrCast(@alignCast(p))).*;
+                    const res_c = linalg.evalComplexUnaryCpu(comptime op.toCpuOp(), .{ .re = elem.r, .im = elem.i });
+                    dp[i] = .{ .r = res_c.re, .i = res_c.im };
                 }
             } else {
                 const dp: [*]f32 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-                for (0..total) |i| {
-                    const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
-                    const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
+                var i: usize = 0;
+                while (it.next()) |p| : (i += 1) {
+                    const elem = @as(*const Complex, @ptrCast(@alignCast(p))).*;
                     dp[i] = if (op == .Real) elem.r else elem.i;
                 }
             }
@@ -1305,47 +1319,24 @@ fn complexGe(a: Complex, b: Complex) bool {
 }
 
 fn complexDiv(a: Complex, b: Complex) Complex {
-    if (@abs(b.r) >= @abs(b.i)) {
-        const ratio = b.i / b.r;
-        const denom = b.r + b.i * ratio;
-        return .{ .r = (a.r + a.i * ratio) / denom, .i = (a.i - a.r * ratio) / denom };
-    }
-    const ratio = b.r / b.i;
-    const denom = b.i + b.r * ratio;
-    return .{ .r = (a.r * ratio + a.i) / denom, .i = (a.i * ratio - a.r) / denom };
-}
-
-fn complexLog1p(x: Complex) Complex {
-    const r = x.r + 1.0;
-    const im = x.i;
-    const mod = libm.hypotf(r, im);
-    return .{
-        .r = if (mod > 0.5 and mod < 1.5) 0.5 * std.math.log1p(x.r * (x.r + 2.0) + im * im) else @log(mod),
-        .i = std.math.atan2(im, r),
-    };
+    const res = linalg.complexDiv(.{ .re = a.r, .im = a.i }, .{ .re = b.r, .im = b.i });
+    return .{ .r = res.re, .i = res.im };
 }
 
 fn evalComplexBinaryCpu(comptime op: ComplexBinaryOp, va: Complex, vb: Complex) if (op.returnsBool()) bool else Complex {
     return switch (op) {
         .Add => .{ .r = va.r + vb.r, .i = va.i + vb.i },
         .Subtract => .{ .r = va.r - vb.r, .i = va.i - vb.i },
-        .Multiply => .{ .r = va.r * vb.r - va.i * vb.i, .i = va.r * vb.i + va.i * vb.r },
+        .Multiply => blk: {
+            const res = linalg.complexMul(.{ .re = va.r, .im = va.i }, .{ .re = vb.r, .im = vb.i });
+            break :blk .{ .r = res.re, .i = res.im };
+        },
         .Divide => complexDiv(va, vb),
         .Maximum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(va, vb)) va else vb,
         .Minimum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(vb, va)) va else vb,
         .LogAddExp => blk: {
-            if (std.math.isNan(va.r) or std.math.isNan(va.i) or std.math.isNan(vb.r) or std.math.isNan(vb.i)) {
-                const qnan = std.math.nan(f32);
-                break :blk .{ .r = qnan, .i = 0 };
-            }
-            const inf = std.math.inf(f32);
-            const maxval = if (complexGt(va, vb)) va else vb;
-            const minval = if (complexGt(vb, va)) va else vb;
-            if (minval.r == -inf or maxval.r == inf) break :blk maxval;
-            const m = @exp(minval.r - maxval.r);
-            const dexp = Complex{ .r = m * @cos(minval.i - maxval.i), .i = m * @sin(minval.i - maxval.i) };
-            const lp = complexLog1p(dexp);
-            break :blk .{ .r = maxval.r + lp.r, .i = maxval.i + lp.i };
+            const res = linalg.complexLogAddExp(.{ .re = va.r, .im = va.i }, .{ .re = vb.r, .im = vb.i });
+            break :blk .{ .r = res.re, .i = res.im };
         },
         .Power => blk: {
             if (va.r == 0 and va.i == 0) {
@@ -1358,12 +1349,13 @@ fn evalComplexBinaryCpu(comptime op: ComplexBinaryOp, va: Complex, vb: Complex) 
                 const qnan = std.math.nan(f32);
                 break :blk .{ .r = qnan, .i = qnan };
             }
-            const r = libm.hypotf(va.r, va.i);
-            const theta = std.math.atan2(va.i, va.r);
-            const lr = @log(r);
-            const mag = @exp(vb.r * lr - vb.i * theta);
+            const r = host_libm.hypotF32(va.r, va.i);
+            const theta = host_libm.atan2F32(va.i, va.r);
+            const lr = host_libm.logF32(r);
+            const mag = host_libm.expF32(vb.r * lr - vb.i * theta);
             const ang = vb.r * theta + vb.i * lr;
-            break :blk .{ .r = mag * @cos(ang), .i = mag * @sin(ang) };
+            const sc = host_libm.sincosF32(ang);
+            break :blk .{ .r = mag * sc.c, .i = mag * sc.s };
         },
         .Equal => va.r == vb.r and va.i == vb.i,
         .NotEqual => va.r != vb.r or va.i != vb.i,
@@ -1639,26 +1631,19 @@ pub fn binaryComplex64(comptime op: ComplexBinaryOp, res: *mlx_array, a: mlx_arr
         const out = allocLogicalGpuContiguous(bcast.shape[0..bcast.ndim], out_mlx, false) catch |err_val| return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
         const total = out.meta().elemCount();
         if (total > 0) {
-            const ap: [*]const Complex = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
-            const bp: [*]const Complex = @ptrCast(@alignCast(bb.hostPtrAfterEnsure().?));
+            // Both inputs as strided views over their broadcast layouts (#1457).
             const shp = bcast.shape[0..bcast.ndim];
-            const astr = bcast.a_strides[0..bcast.ndim];
-            const bstr = bcast.b_strides[0..bcast.ndim];
-            if (comptime op.returnsBool()) {
-                const dp: [*]bool = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-                for (0..total) |i| {
-                    const va = ap[@intCast(stridedOff(shp, astr, i))];
-                    const vb = bp[@intCast(stridedOff(shp, bstr, i))];
-                    dp[i] = evalComplexBinaryCpu(op, va, vb);
-                }
-            } else {
-                const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-                for (0..total) |i| {
-                    const va = ap[@intCast(stridedOff(shp, astr, i))];
-                    const vb = bp[@intCast(stridedOff(shp, bstr, i))];
-                    dp[i] = evalComplexBinaryCpu(op, va, vb);
-                }
-            }
+            const av = mlx.hostViewWithLayout(ab, shp, bcast.a_strides[0..bcast.ndim]) catch |err_val| {
+                out.release();
+                return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
+            };
+            const bv = mlx.hostViewWithLayout(bb, shp, bcast.b_strides[0..bcast.ndim]) catch |err_val| {
+                out.release();
+                return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
+            };
+            const R = if (comptime op.returnsBool()) bool else Complex;
+            const dp: [*]R = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+            for (0..total) |i| dp[i] = evalComplexBinaryCpu(op, av.get(Complex, i), bv.get(Complex, i));
         }
         mlx.assignLogicalResultPub(res, out);
         return 0;
@@ -1702,7 +1687,8 @@ fn computeRadersConstants(rader_n: i32) ext.Error!struct { b_q: *LogicalBox, g_q
         // `b_q[i] = std::exp(std::complex<float>(0, pi_i));`
         const g_f32: f32 = @floatFromInt(g_mq_ptr[i]);
         const pi_i: f32 = @floatCast((@as(f64, @floatCast(g_f32)) * -2.0 * std.math.pi) / rader_n_f64);
-        b_q_ptr[i] = .{ .r = @cos(pi_i), .i = @sin(pi_i) };
+        const sc_r = host_libm.sincosF32(pi_i);
+        b_q_ptr[i] = .{ .r = sc_r.c, .i = sc_r.s };
     }
 
     pocketfft.c2c1dInplace(std.heap.c_allocator, b_q_ptr[0..len], 1.0, true) catch return ext.Error.OutOfMemory;
@@ -1730,10 +1716,10 @@ fn computeBluesteinConstants(n: i32, bluestein_n: i32, radix_twiddle_size: i32) 
         const i_f64: f64 = @floatFromInt(i);
         const theta: f64 = (i_f64 * i_f64 * std.math.pi) / n_f64;
         const idx: usize = @intCast(i + n - 1);
-        w_q_ptr[idx] = .{ .r = @floatCast(@cos(theta)), .i = @floatCast(@sin(theta)) };
+        w_q_ptr[idx] = .{ .r = @floatCast(host_libm.cosF64(theta)), .i = @floatCast(host_libm.sinF64(theta)) };
         if (i >= 0) {
             const neg_theta: f64 = -theta;
-            w_k_ptr[@intCast(i)] = .{ .r = @floatCast(@cos(neg_theta)), .i = @floatCast(@sin(neg_theta)) };
+            w_k_ptr[@intCast(i)] = .{ .r = @floatCast(host_libm.cosF64(neg_theta)), .i = @floatCast(host_libm.sinF64(neg_theta)) };
         }
     }
     _ = nu;
@@ -1993,7 +1979,8 @@ fn multiUploadBluesteinFft(
         errdefer t.release();
         try gpuCopyInplaceWithByteOffset(conj_temp, t, 0, .GeneralGeneral);
         if (slice_temp.meta().elemCount() > 0) {
-            const off_elems: usize = std.math.mul(usize, @intCast(conj_temp.meta().shape[axis]), @intCast(t.meta().strides[axis])) catch return ext.Error.InvalidShape;
+            const t_stride = std.math.cast(usize, t.meta().strides[axis]) orelse return ext.Error.InvalidShape;
+            const off_elems: usize = std.math.mul(usize, @intCast(conj_temp.meta().shape[axis]), t_stride) catch return ext.Error.InvalidShape;
             try gpuCopyInplaceWithByteOffset(slice_temp, t, off_elems * 8, .GeneralGeneral);
         }
         break :blk t;
@@ -2738,64 +2725,40 @@ fn ndFftOpGpu(
 
 // ── CPU stream fallback (`mlx/backend/cpu/fft.cpp:47-113`) ──────────────────
 
-fn contiguousStrides(shape: []const i32) [MAX_DIMS]i64 {
-    var out: [MAX_DIMS]i64 = @splat(0);
-    if (shape.len == 0) return out;
-    var st: i64 = 1;
-    var d = shape.len;
-    while (d > 0) {
-        d -= 1;
-        out[d] = st;
-        st *= @as(i64, shape[d]);
+/// True when two views have the same shape except along `axis`.
+fn sameShapeOffAxis(a: *const HostView, b: *const HostView, axis: ?usize) bool {
+    if (a.ndim != b.ndim) return false;
+    for (0..a.ndim) |d| {
+        if (axis != null and d == axis.?) continue;
+        if (a.shape[d] != b.shape[d]) return false;
     }
-    return out;
+    return true;
 }
 
-/// Stock `pocketfft::c2c` (`pocketfft.h:3120-3165, 3383-3393`): transforms `in_ptr` into `out_ptr`
-/// along `axes`, applying `fct` on `axes[0]` and `1.0` on all remaining axes.
+/// Stock `pocketfft::c2c` (`pocketfft.h:3120-3165, 3383-3393`): transforms `in_v` into `out_v` (same
+/// shape) along `axes`, applying `fct` on `axes[0]` and `1.0` on all remaining axes. `in_v` may be
+/// `out_v` (an in-place pass).
 fn cpuPocketfftC2C(
-    shape: []const i32,
-    in_ptr: [*]const Complex,
-    in_strides: []const i64,
-    out_ptr: [*]Complex,
-    out_strides: []const i64,
+    in_v: *const HostView,
+    out_v: *const HostView,
     axes: []const usize,
     forward: bool,
     fct_in: f32,
 ) ext.Error!void {
-    const nd = shape.len;
+    if (!sameShapeOffAxis(in_v, out_v, null)) return ext.Error.InvalidShape;
     var fct = fct_in;
     for (axes, 0..) |ax, iax| {
-        const axis_len: usize = @intCast(shape[ax]);
+        const axis_len: usize = @intCast(out_v.shape[ax]);
         const tmp = std.heap.c_allocator.alloc(Complex, axis_len) catch return ext.Error.OutOfMemory;
         defer std.heap.c_allocator.free(tmp);
 
-        const src_ptr: [*]const Complex = if (iax == 0) in_ptr else @as([*]const Complex, out_ptr);
-        const src_str: []const i64 = if (iax == 0) in_strides else out_strides;
-        const src_ax_str = src_str[ax];
-        const dst_ax_str = out_strides[ax];
-
-        var outer: usize = 1;
-        for (0..nd) |k| if (k != ax) {
-            outer *= @intCast(shape[k]);
-        };
-        for (0..outer) |oi| {
-            var rem = oi;
-            var s_base: i64 = 0;
-            var d_base: i64 = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                if (d == ax) continue;
-                const dim: usize = @intCast(shape[d]);
-                const coord: i64 = @intCast(rem % dim);
-                rem /= dim;
-                s_base += coord * src_str[d];
-                d_base += coord * out_strides[d];
-            }
-            for (0..axis_len) |k| tmp[k] = src_ptr[@intCast(s_base + @as(i64, @intCast(k)) * src_ax_str)];
+        const src_v = if (iax == 0) in_v else out_v;
+        for (0..out_v.lineCount(ax)) |oi| {
+            const src = src_v.lineAt(ax, oi);
+            const dst = out_v.lineAt(ax, oi);
+            for (0..axis_len) |k| tmp[k] = src.get(Complex, k);
             pocketfft.c2c1dInplace(std.heap.c_allocator, tmp, fct, forward) catch return ext.Error.OutOfMemory;
-            for (0..axis_len) |k| out_ptr[@intCast(d_base + @as(i64, @intCast(k)) * dst_ax_str)] = tmp[k];
+            for (0..axis_len) |k| dst.set(Complex, k, tmp[k]);
         }
         fct = 1.0;
     }
@@ -2803,44 +2766,25 @@ fn cpuPocketfftC2C(
 
 /// Stock `pocketfft::general_r2c` (`pocketfft.h:3239-3292`): 1D real-to-complex along `axis`.
 fn cpuPocketfftR2C1D(
-    shape_in: []const i32,
-    in_ptr: [*]const f32,
-    in_strides: []const i64,
-    out_ptr: [*]Complex,
-    out_strides: []const i64,
+    in_v: *const HostView,
+    out_v: *const HostView,
     axis: usize,
     forward: bool,
     fct: f32,
 ) ext.Error!void {
-    const nd = shape_in.len;
-    const len: usize = @intCast(shape_in[axis]);
+    if (!sameShapeOffAxis(in_v, out_v, axis)) return ext.Error.InvalidShape;
+    const len: usize = @intCast(in_v.shape[axis]);
+    if (out_v.shape[axis] != @divTrunc(in_v.shape[axis], 2) + 1) return ext.Error.InvalidShape;
     const tdata = std.heap.c_allocator.alloc(f32, len) catch return ext.Error.OutOfMemory;
     defer std.heap.c_allocator.free(tdata);
 
-    const src_ax_str = in_strides[axis];
-    const dst_ax_str = out_strides[axis];
-    var outer: usize = 1;
-    for (0..nd) |k| if (k != axis) {
-        outer *= @intCast(shape_in[k]);
-    };
-    for (0..outer) |oi| {
-        var rem = oi;
-        var s_base: i64 = 0;
-        var d_base: i64 = 0;
-        var d = nd;
-        while (d > 0) {
-            d -= 1;
-            if (d == axis) continue;
-            const dim: usize = @intCast(shape_in[d]);
-            const coord: i64 = @intCast(rem % dim);
-            rem /= dim;
-            s_base += coord * in_strides[d];
-            d_base += coord * out_strides[d];
-        }
-        for (0..len) |k| tdata[k] = in_ptr[@intCast(s_base + @as(i64, @intCast(k)) * src_ax_str)];
+    for (0..in_v.lineCount(axis)) |oi| {
+        const src = in_v.lineAt(axis, oi);
+        const dst = out_v.lineAt(axis, oi);
+        for (0..len) |k| tdata[k] = src.get(f32, k);
         pocketfft.r2r1dInplace(std.heap.c_allocator, tdata, fct, true) catch return ext.Error.OutOfMemory;
 
-        out_ptr[@intCast(d_base)] = .{ .r = tdata[0], .i = 0.0 };
+        dst.set(Complex, 0, .{ .r = tdata[0], .i = 0.0 });
         var i: usize = 1;
         var ii: usize = 1;
         if (forward) {
@@ -2848,59 +2792,40 @@ fn cpuPocketfftR2C1D(
                 i += 2;
                 ii += 1;
             }) {
-                out_ptr[@intCast(d_base + @as(i64, @intCast(ii)) * dst_ax_str)] = .{ .r = tdata[i], .i = tdata[i + 1] };
+                dst.set(Complex, ii, .{ .r = tdata[i], .i = tdata[i + 1] });
             }
         } else {
             while (i + 1 < len) : ({
                 i += 2;
                 ii += 1;
             }) {
-                out_ptr[@intCast(d_base + @as(i64, @intCast(ii)) * dst_ax_str)] = .{ .r = tdata[i], .i = -tdata[i + 1] };
+                dst.set(Complex, ii, .{ .r = tdata[i], .i = -tdata[i + 1] });
             }
         }
         if (i < len) {
-            out_ptr[@intCast(d_base + @as(i64, @intCast(ii)) * dst_ax_str)] = .{ .r = tdata[i], .i = 0.0 };
+            dst.set(Complex, ii, .{ .r = tdata[i], .i = 0.0 });
         }
     }
 }
 
 /// Stock `pocketfft::general_c2r` (`pocketfft.h:3293-3365`): 1D complex-to-real along `axis`.
 fn cpuPocketfftC2R1D(
-    shape_out: []const i32,
-    in_ptr: [*]const Complex,
-    in_strides: []const i64,
-    out_ptr: [*]f32,
-    out_strides: []const i64,
+    in_v: *const HostView,
+    out_v: *const HostView,
     axis: usize,
     forward: bool,
     fct: f32,
 ) ext.Error!void {
-    const nd = shape_out.len;
-    const len: usize = @intCast(shape_out[axis]);
+    if (!sameShapeOffAxis(in_v, out_v, axis)) return ext.Error.InvalidShape;
+    const len: usize = @intCast(out_v.shape[axis]);
+    if (in_v.shape[axis] < @divTrunc(out_v.shape[axis], 2) + 1) return ext.Error.InvalidShape;
     const tdata = std.heap.c_allocator.alloc(f32, len) catch return ext.Error.OutOfMemory;
     defer std.heap.c_allocator.free(tdata);
 
-    const src_ax_str = in_strides[axis];
-    const dst_ax_str = out_strides[axis];
-    var outer: usize = 1;
-    for (0..nd) |k| if (k != axis) {
-        outer *= @intCast(shape_out[k]);
-    };
-    for (0..outer) |oi| {
-        var rem = oi;
-        var s_base: i64 = 0;
-        var d_base: i64 = 0;
-        var d = nd;
-        while (d > 0) {
-            d -= 1;
-            if (d == axis) continue;
-            const dim: usize = @intCast(shape_out[d]);
-            const coord: i64 = @intCast(rem % dim);
-            rem /= dim;
-            s_base += coord * in_strides[d];
-            d_base += coord * out_strides[d];
-        }
-        tdata[0] = in_ptr[@intCast(s_base)].r;
+    for (0..out_v.lineCount(axis)) |oi| {
+        const src = in_v.lineAt(axis, oi);
+        const dst = out_v.lineAt(axis, oi);
+        tdata[0] = src.get(Complex, 0).r;
         var i: usize = 1;
         var ii: usize = 1;
         if (forward) {
@@ -2908,7 +2833,7 @@ fn cpuPocketfftC2R1D(
                 i += 2;
                 ii += 1;
             }) {
-                const v = in_ptr[@intCast(s_base + @as(i64, @intCast(ii)) * src_ax_str)];
+                const v = src.get(Complex, ii);
                 tdata[i] = v.r;
                 tdata[i + 1] = -v.i;
             }
@@ -2917,16 +2842,16 @@ fn cpuPocketfftC2R1D(
                 i += 2;
                 ii += 1;
             }) {
-                const v = in_ptr[@intCast(s_base + @as(i64, @intCast(ii)) * src_ax_str)];
+                const v = src.get(Complex, ii);
                 tdata[i] = v.r;
                 tdata[i + 1] = v.i;
             }
         }
         if (i < len) {
-            tdata[i] = in_ptr[@intCast(s_base + @as(i64, @intCast(ii)) * src_ax_str)].r;
+            tdata[i] = src.get(Complex, ii).r;
         }
         pocketfft.r2r1dInplace(std.heap.c_allocator, tdata, fct, false) catch return ext.Error.OutOfMemory;
-        for (0..len) |k| out_ptr[@intCast(d_base + @as(i64, @intCast(k)) * dst_ax_str)] = tdata[k];
+        for (0..len) |k| dst.set(f32, k, tdata[k]);
     }
 }
 
@@ -2964,36 +2889,28 @@ fn evalFftCpu(
         scale /= @as(f32, @floatFromInt(nelem));
     }
 
-    const sp = in_box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const dp = out_box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const in_str = im.stridesSlice();
-    const out_str = out_box.meta().stridesSlice();
+    const in_v = try mlx.hostViewOf(in_box);
+    const out_v = try mlx.hostViewOf(out_box);
     const forward = !inverse;
 
     if (im.dtype == .complex64 and out_dtype == .complex64) {
         // `pocketfft::c2c(shape, strides_in, strides_out, axes, !inverse, in_ptr, out_ptr, scale)`
-        const in_c: [*]const Complex = @ptrCast(@alignCast(sp));
-        const out_c: [*]Complex = @ptrCast(@alignCast(dp));
-        try cpuPocketfftC2C(full_shape[0..nd], in_c, in_str, out_c, out_str, axes, forward, scale);
+        try cpuPocketfftC2C(&in_v, &out_v, axes, forward, scale);
     } else if (im.dtype == .float32 and out_dtype == .complex64) {
         // `pocketfft::r2c(shape_in, strides_in, strides_out, axes, !inverse, in_ptr, out_ptr, scale)`:
         // 1D r2c on axes.back() with `scale`, then c2c on axes[0..axes.len-1] with `1.0`.
-        const in_f: [*]const f32 = @ptrCast(@alignCast(sp));
-        const out_c: [*]Complex = @ptrCast(@alignCast(dp));
         const r_ax = axes[axes.len - 1];
-        try cpuPocketfftR2C1D(im.shapeSlice(), in_f, in_str, out_c, out_str, r_ax, forward, scale);
+        try cpuPocketfftR2C1D(&in_v, &out_v, r_ax, forward, scale);
         if (axes.len > 1) {
-            try cpuPocketfftC2C(out_shape[0..nd], out_c, out_str, out_c, out_str, axes[0 .. axes.len - 1], forward, 1.0);
+            try cpuPocketfftC2C(&out_v, &out_v, axes[0 .. axes.len - 1], forward, 1.0);
         }
     } else if (im.dtype == .complex64 and out_dtype == .float32) {
         // `pocketfft::c2r(shape_out, strides_in, strides_out, axes, !inverse, in_ptr, out_ptr, scale)`:
         // if 1 axis, 1D c2r with `scale`; else c2c on axes[0..axes.len-1] with `1.0` into contiguous
         // tmp, then 1D c2r on axes.back() with `scale`.
-        const in_c: [*]const Complex = @ptrCast(@alignCast(sp));
-        const out_f: [*]f32 = @ptrCast(@alignCast(dp));
         const r_ax = axes[axes.len - 1];
         if (axes.len == 1) {
-            try cpuPocketfftC2R1D(out_shape[0..nd], in_c, in_str, out_f, out_str, r_ax, forward, scale);
+            try cpuPocketfftC2R1D(&in_v, &out_v, r_ax, forward, scale);
         } else {
             var shape_in = full_shape;
             shape_in[r_ax] = @divTrunc(out_shape[r_ax], 2) + 1;
@@ -3001,9 +2918,9 @@ fn evalFftCpu(
             for (shape_in[0..nd]) |dim| nval *= @intCast(dim);
             const tmp = std.heap.c_allocator.alloc(Complex, nval) catch return ext.Error.OutOfMemory;
             defer std.heap.c_allocator.free(tmp);
-            const inter_str = contiguousStrides(shape_in[0..nd]);
-            try cpuPocketfftC2C(shape_in[0..nd], in_c, in_str, tmp.ptr, inter_str[0..nd], axes[0 .. axes.len - 1], forward, 1.0);
-            try cpuPocketfftC2R1D(out_shape[0..nd], tmp.ptr, inter_str[0..nd], out_f, out_str, r_ax, forward, scale);
+            const tmp_v = HostView.dense(@ptrCast(tmp.ptr), @sizeOf(Complex), shape_in[0..nd]) catch return ext.Error.InvalidShape;
+            try cpuPocketfftC2C(&in_v, &tmp_v, axes[0 .. axes.len - 1], forward, 1.0);
+            try cpuPocketfftC2R1D(&tmp_v, &out_v, r_ax, forward, scale);
         }
     } else {
         return ext.Error.InvalidDType;
@@ -3102,28 +3019,16 @@ fn fftImpl(
                 const nb = tmp_b.meta().nbytes();
                 if (nb > 0) @memset(tmp_b.hostPtrAfterEnsure().?[0..nb], 0);
                 // Copy interior on host.
-                const c_elems = cur_box.meta().elemCount();
-                if (c_elems > 0) {
-                    const sp: [*]const Complex = @ptrCast(@alignCast(cur_box.hostPtrAfterEnsure().?));
-                    const dp: [*]Complex = @ptrCast(@alignCast(tmp_b.hostPtrAfterEnsure().?));
-                    const c_shp = cur_box.meta().shapeSlice();
-                    const c_str = cur_box.meta().stridesSlice();
-                    const d_str = tmp_b.meta().stridesSlice();
-                    for (0..c_elems) |flat| {
-                        var rem = flat;
-                        var dst_off: i64 = 0;
-                        var src_off: i64 = 0;
-                        var d = nd;
-                        while (d > 0) {
-                            d -= 1;
-                            const dim: usize = @intCast(c_shp[d]);
-                            const coord: i64 = @intCast(rem % dim);
-                            rem /= dim;
-                            dst_off += coord * d_str[d];
-                            src_off += coord * c_str[d];
-                        }
-                        dp[@intCast(dst_off)] = sp[@intCast(src_off)];
-                    }
+                if (cur_box.meta().elemCount() > 0) {
+                    const origin: [MAX_DIMS]i64 = @splat(0);
+                    const tmp_v = mlx.hostViewOf(tmp_b) catch |err_val| {
+                        tmp_b.release();
+                        return mlx.failOpErr("fftImpl", err_val, &.{a});
+                    };
+                    mlx.copyIntoWindow(tmp_v, origin[0..nd], cur_box) catch |err_val| {
+                        tmp_b.release();
+                        return mlx.failOpErr("fftImpl", err_val, &.{a});
+                    };
                 }
                 break :blk tmp_b;
             }

@@ -712,6 +712,82 @@ static void f_layout_sum(const row *r) {
 // FORM: layout_value seeds=1 rank=3..3 param=0..8
 static void f_layout_value(const row *r) { mlx_array y=layout_op(r,r->param); emit(r->id,y); release(y); }
 
+// Two-call op-then-sum parity across transposed, broadcast and reversed inputs (#1441).
+// op = param / 3: 0=copy, 1=compare(less), 2=logical(logical_and), 3=unary(exp), 4=binary(add), 5=cast(astype).
+// lay = param % 3: 0=transposed, 1=broadcast, 2=reversed.
+// 18..20: tril, triu, pad on a transposed input.
+// 21..23: ternary (where) with condition and both values in layout (param - 21).
+// 24..26: slice_update over the whole array with an update in layout (param - 24): MLX returns the
+//         update itself (ops.cpp:910-913), so the sum reads the update's layout.
+// FORM: layout_op_sum seeds=1 rank=3..3 param=0..26
+static void f_layout_op_sum(const row *r) {
+    note_input(r,r->dt);
+    int op=r->param<18 ? r->param/3 : r->param>=24 ? 24 : r->param>=21 ? 21 : r->param;
+    int lay=r->param<18 ? r->param%3 : r->param>=24 ? r->param-24 : r->param>=21 ? r->param-21 : 0;
+    mlx_array x={0}, v=mlx_array_new(), y=mlx_array_new(), f=mlx_array_new(), t=mlx_array_new();
+    if(lay==0) {
+        x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value);
+        OK(mlx_transpose(&v,x,s));
+    } else if(lay==1) {
+        int bdims[3]={1,r->dims[1],r->dims[2]};
+        x=make_with(r->dt,bdims,3,r->seeds[0],signed_value);
+        OK(mlx_broadcast_to(&v,x,r->dims,3,s));
+    } else {
+        x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value);
+        int64_t st[3]={-(int64_t)r->dims[1]*r->dims[2],r->dims[2],1};
+        size_t off=(size_t)(r->dims[0]-1)*(size_t)r->dims[1]*(size_t)r->dims[2];
+        OK(mlx_as_strided(&v,x,r->dims,3,st,3,off,s));
+    }
+    switch(op) {
+        case 0: OK(mlx_copy(&y,v,s)); break;
+        case 1: {
+            mlx_array z=mlx_array_new_float(0.0f);
+            OK(mlx_less(&y,v,z,s));
+            release(z);
+            break;
+        }
+        case 2: {
+            mlx_array b=mlx_array_new(), z=mlx_array_new_float(0.0f);
+            OK(mlx_greater(&b,v,z,s));
+            OK(mlx_logical_and(&y,b,b,s));
+            release(b); release(z);
+            break;
+        }
+        case 3: OK(mlx_exp(&y,v,s)); break;
+        case 4: OK(mlx_add(&y,v,v,s)); break;
+        case 5: OK(mlx_astype(&y,v,r->dt==MLX_FLOAT32?MLX_BFLOAT16:MLX_FLOAT32,s)); break;
+        case 18: OK(mlx_tril(&y,v,1000,s)); break;
+        case 19: OK(mlx_triu(&y,v,-1000,s)); break;
+        case 20: {
+            mlx_array z=mlx_array_new_float(0.0f);
+            OK(mlx_pad(&y,v,NULL,0,NULL,0,NULL,0,z,"edge",s));
+            release(z);
+            break;
+        }
+        case 21: {
+            mlx_array c=mlx_array_new(), w=mlx_array_new(), z=mlx_array_new_float(0.0f);
+            OK(mlx_greater(&c,v,z,s));
+            OK(mlx_negative(&w,v,s));
+            OK(mlx_where(&y,c,v,w,s));
+            release(c); release(w); release(z);
+            break;
+        }
+        case 24: {
+            int vdims[3]={lay==0 ? r->dims[2] : r->dims[0], r->dims[1], lay==0 ? r->dims[0] : r->dims[2]};
+            mlx_array src=make_with(r->dt,vdims,3,r->seeds[0]+1,signed_value);
+            int st[3]={0,0,0}, sp[3]={vdims[0],vdims[1],vdims[2]}, sd[3]={1,1,1};
+            OK(mlx_slice_update(&y,src,v,st,3,sp,3,sd,3,s));
+            release(src);
+            break;
+        }
+        default: exit(3);
+    }
+    OK(mlx_astype(&f,y,MLX_FLOAT32,s));
+    OK(mlx_sum(&t,f,false,s));
+    emit(r->id,t);
+    release(x); release(v); release(y); release(f); release(t);
+}
+
 // FORM: flatten seeds=1 rank=3..3 param=0..4
 static void f_flatten(const row *r) {
     static const int cases[][2]={{0,-1},{1,2},{-2,-1},{1,1},{-10,10}};
@@ -1407,5 +1483,102 @@ static void f_omlx_suite_edges_1369(const row *r) {
             release(v1);
         }
         release(o1); release(i1); release(a0);
+    }
+}
+
+// #1484: put_along_axis empty float32 indices + empty-axis shapes + int64/uint64 CPU vs GPU refusal.
+// FORM: put_along_1484 seeds=0 rank=0..0 param=0..2
+static void f_put_along_1484(const row *r) {
+    if(r->param==0) {
+        mlx_array a=mlx_array_new_data(NULL,(int[]){0},1,MLX_FLOAT32);
+        mlx_array idx=mlx_array_new_data(NULL,(int[]){0},1,MLX_FLOAT32);
+        mlx_array val=mlx_array_new_data(NULL,(int[]){0},1,MLX_FLOAT32);
+        mlx_array out=mlx_array_new();
+        OK(mlx_put_along_axis(&out,a,idx,val,0,s));
+        int32_t res[2]={(int32_t)mlx_array_ndim(out), mlx_array_dim(out,0)};
+        emit_ints(r->id,res,2);
+        release(out); release(val); release(idx); release(a);
+    } else if(r->param==1) {
+        mlx_array a=mlx_array_new_data(NULL,(int[]){3,0},2,MLX_FLOAT32);
+        mlx_array idx=mlx_array_new_data(NULL,(int[]){3,0},2,MLX_INT32);
+        mlx_array val=mlx_array_new_data(NULL,(int[]){3,0},2,MLX_FLOAT32);
+        mlx_array out=mlx_array_new();
+        OK(mlx_put_along_axis(&out,a,idx,val,1,s));
+        int32_t res[3]={(int32_t)mlx_array_ndim(out), mlx_array_dim(out,0), mlx_array_dim(out,1)};
+        emit_ints(r->id,res,3);
+        release(out); release(val); release(idx); release(a);
+    } else {
+        int64_t av[4]={10,20,30,40}, vv[2]={99,-77};
+        int32_t iv[2]={2,0};
+        mlx_array a=mlx_array_new_data(av,(int[]){4},1,MLX_INT64);
+        mlx_array idx=mlx_array_new_data(iv,(int[]){2},1,MLX_INT32);
+        mlx_array val=mlx_array_new_data(vv,(int[]){2},1,MLX_INT64);
+        mlx_array gpu_out=mlx_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int gpu_rc=mlx_put_along_axis(&gpu_out,a,idx,val,0,s);
+        if(gpu_rc==0) gpu_rc=mlx_array_eval(gpu_out); // stock refuses when it evaluates
+        mlx_set_error_handler(report_error,NULL,NULL);
+        assert(gpu_rc!=0);
+        RUN(mlx_put_along_axis(&y,a,idx,val,0,cpu_s));
+        release(gpu_out); release(val); release(idx); release(a);
+    }
+}
+
+// #1457 MLX port follow-up parity rows:
+// 0: number_of_elements f16 single rounding (N=8283, inverted=true)
+// 1: copy(broadcast_to(ones(), [64,5])) -> add(c, c)
+// 2-4: abs/sign/square on bool
+// 5-6: floor/ceil on int32
+// 7: negative-step slice on axis 0 of [64,128] -> sum(axis=1)
+// 8: slice_update full-overwrite with scalar -> add(y, y)
+// 9: slice_update size-1 axis with step=5
+// FORM: followups_1457 seeds=0 rank=0..0 param=0..9
+static void f_followups_1457(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        mlx_array a=mlx_array_new();
+        OK(mlx_zeros(&a,(int[]){8283},1,MLX_FLOAT32,s));
+        RUN(mlx_number_of_elements(&y,a,(int[]){0},1,true,MLX_FLOAT16,s));
+        release(a);
+    } else if(p==1) {
+        static const float one=1.0f;
+        mlx_array sc=mlx_array_new_data(&one,NULL,0,MLX_FLOAT32), bc=mlx_array_new(), cp=mlx_array_new();
+        OK(mlx_broadcast_to(&bc,sc,(int[]){64,5},2,s));
+        OK(mlx_copy(&cp,bc,s));
+        RUN(mlx_add(&y,cp,cp,s));
+        release(cp); release(bc); release(sc);
+    } else if(p>=2 && p<=4) {
+        static const bool bv[5]={true,false,true,false,true};
+        mlx_array a=mlx_array_new_data(bv,(int[]){5},1,MLX_BOOL);
+        if(p==2) RUN(mlx_abs(&y,a,s));
+        else if(p==3) RUN(mlx_sign(&y,a,s));
+        else RUN(mlx_square(&y,a,s));
+        release(a);
+    } else if(p==5 || p==6) {
+        static const int32_t iv[5]={-7,-1,0,3,42};
+        mlx_array a=mlx_array_new_data(iv,(int[]){5},1,MLX_INT32);
+        if(p==5) RUN(mlx_floor(&y,a,s));
+        else RUN(mlx_ceil(&y,a,s));
+        release(a);
+    } else if(p==7) {
+        mlx_array ar=mlx_array_new(), mat=mlx_array_new(), rev=mlx_array_new();
+        OK(mlx_arange(&ar,0.0,64.0*128.0,1.0,MLX_FLOAT32,s));
+        OK(mlx_reshape(&mat,ar,(int[]){64,128},2,s));
+        OK(mlx_slice(&rev,mat,(int[]){63,0},2,(int[]){-65,128},2,(int[]){-1,1},2,s));
+        RUN(mlx_sum_axis(&y,rev,1,false,s));
+        release(rev); release(mat); release(ar);
+    } else if(p==8) {
+        static const float v=3.5f;
+        mlx_array base=mlx_array_new(), upd=mlx_array_new_data(&v,NULL,0,MLX_FLOAT32), su=mlx_array_new();
+        OK(mlx_zeros(&base,(int[]){4,5},2,MLX_FLOAT32,s));
+        OK(mlx_slice_update(&su,base,upd,(int[]){0,0},2,(int[]){4,5},2,(int[]){1,1},2,s));
+        RUN(mlx_add(&y,su,su,s));
+        release(su); release(upd); release(base);
+    } else {
+        static const float v=2.25f;
+        mlx_array base=mlx_array_new(), upd=mlx_array_new_data(&v,NULL,0,MLX_FLOAT32);
+        OK(mlx_zeros(&base,(int[]){1,5},2,MLX_FLOAT32,s));
+        RUN(mlx_slice_update(&y,base,upd,(int[]){0,0},2,(int[]){1,5},2,(int[]){5,1},2,s));
+        release(upd); release(base);
     }
 }

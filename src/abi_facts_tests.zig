@@ -12,14 +12,17 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const c_abi = @import("c_abi");
 const qb = @import("quickbatch");
+const qdev = @import("quickdevice");
 const qd = @import("quickdraft");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
 const kg_llm = @import("quickgroup_llm");
 const qsyaml = @import("qsyaml");
 const c_backend = @import("c_backend_h");
+const c_ext = @import("c_ext_h");
 const c_umbrella = @import("c_umbrella_h");
 const c_qb = @import("c_quickbatch_h");
+const c_qdev = @import("c_quickdevice_h");
 const c_qd = @import("c_quickdraft_h");
 const c_qe = @import("c_quickengine_h");
 
@@ -30,7 +33,6 @@ const quickcuda_version = @import("quickcuda_version");
 const quickhip_version = @import("quickhip_version");
 const quickmetal_version = @import("quickmetal_version");
 const quickrdna4_version = @import("quickrdna4_version");
-
 
 const VersionSource = union(enum) {
     quickbatch_live,
@@ -45,121 +47,6 @@ const VersionSource = union(enum) {
 const PackageSpec = struct {
     manifest_rel: []const u8,
     source: VersionSource,
-};
-
-/// Exhaustive classification of every `packages/**/quickpack.yaml` manifest in the repository.
-/// Adding a new package without classifying it here fails `abi-facts-test`.
-const PACKAGE_SPECS = [_]PackageSpec{
-    .{
-        .manifest_rel = "packages/backends/quickcuda/quickpack.yaml",
-        .source = .{ .version_module = .{ .label = "quickcuda", .version = quickcuda_version.VERSION } },
-    },
-    .{
-        .manifest_rel = "packages/backends/quickhip/quickpack.yaml",
-        .source = .{ .version_module = .{ .label = "quickhip", .version = quickhip_version.VERSION } },
-    },
-    .{
-        .manifest_rel = "packages/backends/quickmetal/quickpack.yaml",
-        .source = .{ .version_module = .{ .label = "quickmetal", .version = quickmetal_version.VERSION } },
-    },
-    .{
-        .manifest_rel = "packages/backends/quickrdna4/quickpack.yaml",
-        .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
-    },
-    .{
-        .manifest_rel = "packages/groups/attn/quickpack.yaml",
-        .source = .{ .exempt = "generic composable attention kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/common/quickpack.yaml",
-        .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/elem/quickpack.yaml",
-        .source = .{ .exempt = "Metal elementwise kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/formats/quickpack.yaml",
-        .source = .{ .exempt = "portable quickformats kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/fusion/quickpack.yaml",
-        .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/gather/quickpack.yaml",
-        .source = .{ .exempt = "Metal gather kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/llm/quickpack.yaml",
-        .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/nax_bf16/quickpack.yaml",
-        .source = .{ .exempt = "composable Apple10 BF16 NAX kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/nax_int8/quickpack.yaml",
-        .source = .{ .exempt = "composable Apple10 INT8 NAX kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/ops/quickpack.yaml",
-        .source = .{ .exempt = "foundation ops kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/nax/quickpack.yaml",
-        .source = .{ .exempt = "Metal 4.0 NAX kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/mlx_stock_metal/quickpack.yaml",
-        .source = .{ .exempt = "verbatim Stock MLX 0.33.0 Metal preamble package pinned by MANIFEST.sha256; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/quicktok/quickpack.yaml",
-        .source = .{ .exempt = "pure-Zig tokenizer/template host package declaring pinned mlx_serve_text vendor adapter; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/rdna_sampling/quickpack.yaml",
-        .source = .{ .exempt = "native AMD RDNA assembly sampling kernel group package; no Zig/C package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/groups/rdna_attn/quickpack.yaml",
-        .source = .{ .exempt = "native AMD RDNA assembly attention kernel group package; no Zig/C package semver constant" },
-    },
-    .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
-    .{
-        .manifest_rel = "packages/quickdevice/quickpack.yaml",
-        .source = .{ .version_module = .{ .label = "quickdevice", .version = quickdevice_version.VERSION } },
-    },
-    .{ .manifest_rel = "packages/quickdraft/quickpack.yaml", .source = .quickdraft_live },
-    .{
-        .manifest_rel = "packages/quickengine/quickpack.yaml",
-        .source = .{ .exempt = "engine_abi.version is an integer ABI version (1), not a package semver constant" },
-    },
-    .{
-        .manifest_rel = "packages/quickformats/quickpack.yaml",
-        .source = .{ .exempt = "no package semver constant in code" },
-    },
-    .{
-        .manifest_rel = "packages/quickpack/quickpack.yaml",
-        .source = .{ .version_module = .{ .label = "quickpack", .version = quickpack_version.VERSION } },
-    },
-    .{
-        .manifest_rel = "packages/quickquant/quickpack.yaml",
-        .source = .{ .version_module = .{ .label = "quickquant", .version = quickquant_version.VERSION } },
-    },
-    .{
-        .manifest_rel = "packages/quickserve/quickpack.yaml",
-        .source = .{ .exempt = "no package semver constant in code" },
-    },
-    .{
-        .manifest_rel = "packages/quickstream/quickpack.yaml",
-        .source = .{ .exempt = "no package semver constant in code" },
-    },
-    .{
-        .manifest_rel = "packages/quickterm/quickpack.yaml",
-        .source = .{ .exempt = "no package semver constant in code" },
-    },
 };
 
 fn isIgnoredWalkDir(name: []const u8) bool {
@@ -249,6 +136,121 @@ fn readManifestVersion(allocator: std.mem.Allocator, io: std.Io, rel_path: []con
 test "package versions agree with quickpack.yaml" {
     const a = std.testing.allocator;
     const io = std.testing.io;
+
+    // Exhaustive classification of every `packages/**/quickpack.yaml` manifest in the repository.
+    // Adding a new package without classifying it here fails `abi-facts-test`.
+    const PACKAGE_SPECS = [_]PackageSpec{
+        .{
+            .manifest_rel = "packages/backends/quickcuda/quickpack.yaml",
+            .source = .{ .version_module = .{ .label = "quickcuda", .version = quickcuda_version.VERSION } },
+        },
+        .{
+            .manifest_rel = "packages/backends/quickhip/quickpack.yaml",
+            .source = .{ .version_module = .{ .label = "quickhip", .version = quickhip_version.VERSION } },
+        },
+        .{
+            .manifest_rel = "packages/backends/quickmetal/quickpack.yaml",
+            .source = .{ .version_module = .{ .label = "quickmetal", .version = quickmetal_version.VERSION } },
+        },
+        .{
+            .manifest_rel = "packages/backends/quickrdna4/quickpack.yaml",
+            .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
+        },
+        .{
+            .manifest_rel = "packages/groups/attn/quickpack.yaml",
+            .source = .{ .exempt = "generic composable attention kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/common/quickpack.yaml",
+            .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/elem/quickpack.yaml",
+            .source = .{ .exempt = "Metal elementwise kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/formats/quickpack.yaml",
+            .source = .{ .exempt = "portable quickformats kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/fusion/quickpack.yaml",
+            .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/gather/quickpack.yaml",
+            .source = .{ .exempt = "Metal gather kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/llm/quickpack.yaml",
+            .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/nax_bf16/quickpack.yaml",
+            .source = .{ .exempt = "composable Apple10 BF16 NAX kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/nax_int8/quickpack.yaml",
+            .source = .{ .exempt = "composable Apple10 INT8 NAX kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/ops/quickpack.yaml",
+            .source = .{ .exempt = "foundation ops kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/nax/quickpack.yaml",
+            .source = .{ .exempt = "Metal 4.0 NAX kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/mlx_stock_metal/quickpack.yaml",
+            .source = .{ .exempt = "verbatim Stock MLX 0.33.0 Metal preamble package pinned by MANIFEST.sha256; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/quicktok/quickpack.yaml",
+            .source = .{ .exempt = "pure-Zig tokenizer/template host package declaring pinned mlx_serve_text vendor adapter; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/rdna_sampling/quickpack.yaml",
+            .source = .{ .exempt = "native AMD RDNA assembly sampling kernel group package; no Zig/C package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/groups/rdna_attn/quickpack.yaml",
+            .source = .{ .exempt = "native AMD RDNA assembly attention kernel group package; no Zig/C package semver constant" },
+        },
+        .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
+        .{
+            .manifest_rel = "packages/quickdevice/quickpack.yaml",
+            .source = .{ .version_module = .{ .label = "quickdevice", .version = quickdevice_version.VERSION } },
+        },
+        .{ .manifest_rel = "packages/quickdraft/quickpack.yaml", .source = .quickdraft_live },
+        .{
+            .manifest_rel = "packages/quickengine/quickpack.yaml",
+            .source = .{ .exempt = "engine_abi.version is an integer ABI version (1), not a package semver constant" },
+        },
+        .{
+            .manifest_rel = "packages/quickformats/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickpack/quickpack.yaml",
+            .source = .{ .version_module = .{ .label = "quickpack", .version = quickpack_version.VERSION } },
+        },
+        .{
+            .manifest_rel = "packages/quickquant/quickpack.yaml",
+            .source = .{ .version_module = .{ .label = "quickquant", .version = quickquant_version.VERSION } },
+        },
+        .{
+            .manifest_rel = "packages/quickserve/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickstream/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickterm/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+    };
 
     var pkgs_dir = try std.Io.Dir.cwd().openDir(io, "packages", .{ .iterate = true });
     defer pkgs_dir.close(io);
@@ -579,17 +581,28 @@ fn expectEnumCDeclSweep(
     return expectEnumCDeclSweepIn(c_backend, E, prefix, exclude_prefixes, cOrdinal);
 }
 
-fn expectNamedCConstantsMatchPrefix(
+const NamedCConstant = struct {
+    suffix: []const u8,
+    host_val: i64,
+    c_val: i64,
+};
+
+fn expectNamedCConstantsMatchPrefixIn(
+    comptime CMod: type,
     comptime prefix: []const u8,
-    comptime expected: []const struct { suffix: []const u8, host_val: i64, c_val: i64 },
+    comptime exclude_prefixes: []const []const u8,
+    comptime expected: []const NamedCConstant,
 ) !void {
     inline for (expected) |row| {
         try std.testing.expectEqual(row.host_val, row.c_val);
     }
-    const c_decls: []const [:0]const u8 = @typeInfo(c_backend).@"struct".decl_names;
+    const c_decls: []const [:0]const u8 = @typeInfo(CMod).@"struct".decl_names;
     var c_count: usize = 0;
-    for (c_decls) |decl_name| {
+    outer: for (c_decls) |decl_name| {
         if (!std.mem.startsWith(u8, decl_name, prefix)) continue;
+        for (exclude_prefixes) |ex| {
+            if (std.mem.startsWith(u8, decl_name, ex)) continue :outer;
+        }
         c_count += 1;
         const suffix = decl_name[prefix.len..];
         var found = false;
@@ -605,6 +618,13 @@ fn expectNamedCConstantsMatchPrefix(
         }
     }
     try std.testing.expectEqual(expected.len, c_count);
+}
+
+fn expectNamedCConstantsMatchPrefix(
+    comptime prefix: []const u8,
+    comptime expected: []const NamedCConstant,
+) !void {
+    return expectNamedCConstantsMatchPrefixIn(c_backend, prefix, &.{}, expected);
 }
 
 test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI structs/constants match include/quicksilver_backend.h" {
@@ -635,12 +655,9 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
             @compileError("NUM_KINDS must equal BackendKind variant count");
         }
 
-        // ABI version, config flag, and command-status constants.
+        // ABI version and command-status constants.
         if (reg.QS_BACKEND_ABI_VERSION != c_backend.QS_BACKEND_ABI_VERSION) {
             @compileError("QS_BACKEND_ABI_VERSION mismatch between registry.zig and quicksilver_backend.h");
-        }
-        if (reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2 != c_backend.QS_BACKEND_CONFIG_FLAG_EAGER_V2) {
-            @compileError("QS_BACKEND_CONFIG_FLAG_EAGER_V2 mismatch");
         }
         if (hal.CMD_STATUS_NOT_TERMINAL != c_backend.QS_BACKEND_CMD_STATUS_NOT_TERMINAL) {
             @compileError("QS_BACKEND_CMD_STATUS_NOT_TERMINAL mismatch between backend.zig and quicksilver_backend.h");
@@ -724,7 +741,7 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
         .{ .suffix = "ALL", .host_val = reg.QS_BACKEND_BARRIER_ALL, .c_val = c_backend.QS_BACKEND_BARRIER_ALL },
     });
 
-    try std.testing.expectEqual(@as(u32, 7), reg.QS_BACKEND_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, 8), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendPrecompiledEntry)), @as(u32, @sizeOf(c_backend.QsBackendPrecompiledEntry)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
@@ -790,7 +807,7 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
     for (catalog.ENTRIES) |entry| {
         // 1. BackendKind enum values, endpointName(), and fromEndpointName() round-trip 1:1 with catalog.Kind.
         const bk = qs.BackendKind.fromCatalogKind(entry.kind);
-        try std.testing.expectEqual(@intFromEnum(entry.kind), @intFromEnum(bk));
+        try std.testing.expectEqual(@backingInt(entry.kind), @backingInt(bk));
         try std.testing.expectEqualStrings(entry.shorthand, bk.endpointName());
         try std.testing.expectEqual(@as(?qs.BackendKind, bk), qs.BackendKind.fromEndpointName(bk.endpointName()));
         try std.testing.expectEqualStrings(entry.lib_name, catalog.byShorthand(entry.shorthand).?.lib_name);
@@ -970,15 +987,155 @@ test "abi-facts (#337): quicksilver.h, quicksilver_ext.h, and c_abi match Zig ow
     };
     try expectEnumCDeclSweepIn(c_umbrella, qs.DType, "QS_DTYPE_", &.{}, ExtOrd.dtype);
     try expectEnumCDeclSweepIn(c_umbrella, qs.MathOrder, "QS_MATH_ORDER_", &.{}, ExtOrd.mathOrder);
+
+    // #337 C7 #3: `QsBackendKind` is guarded by `QS_BACKEND_KIND_DEFINED` in both
+    // `include/quicksilver_ext.h` and `include/quicksilver_backend.h`. Sweep `c_ext`
+    // (translated standalone, independent of `quicksilver_backend.h`) so any divergence
+    // between the two headers fails regardless of include order.
+    const ExtBackendOrd = struct {
+        fn kind(k: qs.BackendKind) i64 {
+            return switch (k) {
+                .metal => c_ext.QS_BACKEND_METAL,
+                .cuda => c_ext.QS_BACKEND_CUDA,
+                .hip => c_ext.QS_BACKEND_HIP,
+                .rdna4_hsa => c_ext.QS_BACKEND_RDNA4_HSA,
+            };
+        }
+    };
+    try expectEnumCDeclSweepIn(c_ext, qs.BackendKind, "QS_BACKEND_", &.{
+        "QS_BACKEND_MASK_",
+        "QS_BACKEND_KIND_DEFINED",
+    }, ExtBackendOrd.kind);
+    try std.testing.expectEqual(@as(i64, c_backend.QS_BACKEND_METAL), @as(i64, c_ext.QS_BACKEND_METAL));
+    try std.testing.expectEqual(@as(i64, c_backend.QS_BACKEND_CUDA), @as(i64, c_ext.QS_BACKEND_CUDA));
+    try std.testing.expectEqual(@as(i64, c_backend.QS_BACKEND_HIP), @as(i64, c_ext.QS_BACKEND_HIP));
+    try std.testing.expectEqual(@as(i64, c_backend.QS_BACKEND_RDNA4_HSA), @as(i64, c_ext.QS_BACKEND_RDNA4_HSA));
+}
+
+test "abi-facts (#337 C7 #4): root quickpack.yaml owns version across Zig, C header, mlx_version, and Python bindings" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    const root_ver = try readManifestVersion(a, io, "quickpack.yaml");
+    defer a.free(root_ver);
+
+    // 1. Single Zig owner (`src/version.zig`), C ABI export, and `include/quicksilver.h`.
+    try std.testing.expectEqualStrings(root_ver, qs.version.VERSION);
+    try std.testing.expectEqualStrings(root_ver, c_abi.QUICKSILVER_VERSION_STRING);
+    try std.testing.expectEqualStrings(root_ver, std.mem.span(c_abi.qs_version_string()));
+    try std.testing.expectEqualStrings(root_ver, c_umbrella.QUICKSILVER_VERSION_STRING);
+
+    // 2. `mlx_version` derives `"quicksilver-" ++ version` from `src/version.zig`.
+    var mstr = qs.mlx.mlx_string_new();
+    defer _ = qs.mlx.mlx_string_free(mstr);
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_version(&mstr));
+    const expected_mlx = try std.fmt.allocPrint(a, "quicksilver-{s}", .{root_ver});
+    defer a.free(expected_mlx);
+    try std.testing.expectEqualStrings(expected_mlx, std.mem.span(qs.mlx.mlx_string_data(mstr)));
+
+    // 3. `bindings/python/pyproject.toml` version matches `quickpack.yaml`.
+    const pyproj = try cwd.readFileAlloc(io, "bindings/python/pyproject.toml", a, .limited(256 * 1024));
+    defer a.free(pyproj);
+    const expected_toml = try std.fmt.allocPrint(a, "\nversion = \"{s}\"\n", .{root_ver});
+    defer a.free(expected_toml);
+    try std.testing.expect(std.mem.indexOf(u8, pyproj, expected_toml) != null);
+
+    // 4. `bindings/python/quicksilver/_lib.py` numeric version triple matches `quickpack.yaml`.
+    const lib_py = try cwd.readFileAlloc(io, "bindings/python/quicksilver/_lib.py", a, .limited(512 * 1024));
+    defer a.free(lib_py);
+    const expected_py = try std.fmt.allocPrint(
+        a,
+        "QUICKSILVER_VERSION_MAJOR = {d}\nQUICKSILVER_VERSION_MINOR = {d}\nQUICKSILVER_VERSION_PATCH = {d}\n",
+        .{
+            c_umbrella.QUICKSILVER_VERSION_MAJOR,
+            c_umbrella.QUICKSILVER_VERSION_MINOR,
+            c_umbrella.QUICKSILVER_VERSION_PATCH,
+        },
+    );
+    defer a.free(expected_py);
+    try std.testing.expect(std.mem.indexOf(u8, lib_py, expected_py) != null);
+}
+
+test "abi-facts (#337 C7 #5): translate-c quickdevice.h layouts, constants, and enums match Zig owners" {
+    const assertSameLayout = qs.backend.metal.comptimeAssertSameLayout;
+    comptime {
+        @setEvalBranchQuota(200_000);
+        assertSameLayout(qdev.c_abi.QsDeviceSummary, c_qdev.QsDeviceSummary);
+        assertSameLayout(qdev.c_abi.QsDeviceMatchResult, c_qdev.QsDeviceMatchResult);
+    }
+
+    try std.testing.expectEqual(@as(u32, qdev.c_abi.ABI_VERSION), @as(u32, c_qdev.QS_DEVICE_ABI_VERSION));
+    try std.testing.expectEqual(@as(u32, qdev.c_abi.PROBE_DEFAULT), @as(u32, c_qdev.QS_DEVICE_PROBE_DEFAULT));
+    try std.testing.expectEqual(@as(u32, qdev.c_abi.PROBE_NO_METAL), @as(u32, c_qdev.QS_DEVICE_PROBE_NO_METAL));
+    try std.testing.expectEqual(@as(u32, qdev.c_abi.PROBE_NO_OVERLAY), @as(u32, c_qdev.QS_DEVICE_PROBE_NO_OVERLAY));
+
+    const QdOrd = struct {
+        fn status(s: qdev.c_abi.Status) i64 {
+            return switch (s) {
+                .ok => c_qdev.QS_DEVICE_OK,
+                .invalid_arg => c_qdev.QS_DEVICE_ERR_INVALID_ARG,
+                .parse_err => c_qdev.QS_DEVICE_ERR_PARSE,
+                .io_err => c_qdev.QS_DEVICE_ERR_IO,
+                .nomem => c_qdev.QS_DEVICE_ERR_NOMEM,
+                .probe_err => c_qdev.QS_DEVICE_ERR_PROBE,
+            };
+        }
+        fn vendor(v: qdev.Vendor) i64 {
+            return switch (v) {
+                .unknown => c_qdev.QS_VENDOR_UNKNOWN,
+                .apple => c_qdev.QS_VENDOR_APPLE,
+                .amd => c_qdev.QS_VENDOR_AMD,
+                .nvidia => c_qdev.QS_VENDOR_NVIDIA,
+                .intel => c_qdev.QS_VENDOR_INTEL,
+            };
+        }
+        fn arch(ar: qdev.Arch) i64 {
+            return switch (ar) {
+                .unknown => c_qdev.QS_ARCH_UNKNOWN,
+                .arm64 => c_qdev.QS_ARCH_ARM64,
+                .x86_64 => c_qdev.QS_ARCH_X86_64,
+            };
+        }
+        fn os(o: qdev.Os) i64 {
+            return switch (o) {
+                .unknown => c_qdev.QS_OS_UNKNOWN,
+                .macos => c_qdev.QS_OS_MACOS,
+                .linux => c_qdev.QS_OS_LINUX,
+                .windows => c_qdev.QS_OS_WINDOWS,
+            };
+        }
+    };
+    // Bidirectional parity for `QsDeviceStatus` (`QS_DEVICE_OK`, `QS_DEVICE_ERR_*` <-> `c_abi.Status`):
+    // Direction 1 (exhaustive Zig enum -> C ordinal) + Direction 2 (every `QS_DEVICE_*` C decl outside ABI/PROBE).
+    inline for (@typeInfo(qdev.c_abi.Status).@"enum".field_values) |fval| {
+        const variant: qdev.c_abi.Status = @fromBackingInt(@intCast(fval));
+        try std.testing.expectEqual(@as(i64, @intCast(fval)), QdOrd.status(variant));
+    }
+    try std.testing.expectEqual(@as(usize, 6), @typeInfo(qdev.c_abi.Status).@"enum".field_names.len);
+    try expectNamedCConstantsMatchPrefixIn(c_qdev, "QS_DEVICE_", &.{
+        "QS_DEVICE_ABI_",
+        "QS_DEVICE_PROBE_",
+    }, &.{
+        .{ .suffix = "OK", .host_val = @backingInt(qdev.c_abi.Status.ok), .c_val = c_qdev.QS_DEVICE_OK },
+        .{ .suffix = "ERR_INVALID_ARG", .host_val = @backingInt(qdev.c_abi.Status.invalid_arg), .c_val = c_qdev.QS_DEVICE_ERR_INVALID_ARG },
+        .{ .suffix = "ERR_PARSE", .host_val = @backingInt(qdev.c_abi.Status.parse_err), .c_val = c_qdev.QS_DEVICE_ERR_PARSE },
+        .{ .suffix = "ERR_IO", .host_val = @backingInt(qdev.c_abi.Status.io_err), .c_val = c_qdev.QS_DEVICE_ERR_IO },
+        .{ .suffix = "ERR_NOMEM", .host_val = @backingInt(qdev.c_abi.Status.nomem), .c_val = c_qdev.QS_DEVICE_ERR_NOMEM },
+        .{ .suffix = "ERR_PROBE", .host_val = @backingInt(qdev.c_abi.Status.probe_err), .c_val = c_qdev.QS_DEVICE_ERR_PROBE },
+    });
+    try expectEnumCDeclSweepIn(c_qdev, qdev.Vendor, "QS_VENDOR_", &.{}, QdOrd.vendor);
+    try expectEnumCDeclSweepIn(c_qdev, qdev.Arch, "QS_ARCH_", &.{}, QdOrd.arch);
+    try expectEnumCDeclSweepIn(c_qdev, qdev.Os, "QS_OS_", &.{}, QdOrd.os);
 }
 
 test "abi-facts (#409 E08): quickengine.Reason owns finish-reason parity with quickengine.h and quickstream.FinishReason" {
     // 1. quickengine.Reason <-> packages/quickengine/include/quickengine.h (MlxServeReason)
     try std.testing.expectEqual(@as(usize, 4), @typeInfo(qe.Reason).@"enum".field_names.len);
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.stop)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_STOP)));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.length)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_LENGTH)));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.cancelled)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_CANCELLED)));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_FAILED)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.stop)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_STOP)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.length)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_LENGTH)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.cancelled)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_CANCELLED)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_FAILED)));
 
     // 2. Every non-.none quickstream.FinishReason maps 1-to-1 with quickengine.Reason and
     //    emits the exact same OpenAI finish_reason string.
@@ -1021,6 +1178,8 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
 
     // 2. quickdraft.h <-> packages/quickdraft (and shared B=64 slot ceiling with quickbatch)
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_ABI_VERSION), @as(u64, c_qd.QD_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qd.c_abi.QD_PROPOSAL_POINT_MASS), @as(u64, c_qd.QD_PROPOSAL_POINT_MASS));
+    try std.testing.expectEqual(@as(u64, qd.c_abi.QD_PROPOSAL_Q_ROWS), @as(u64, c_qd.QD_PROPOSAL_Q_ROWS));
     try std.testing.expectEqual(@as(u64, qd.MAX_TREE_NODES), @as(u64, c_qd.QD_MAX_TREE_NODES));
     try std.testing.expectEqual(@as(u64, qd.planner.MAX_TRACKED_DEPTH), @as(u64, c_qd.QD_MAX_TRACKED_DEPTH));
     try std.testing.expectEqual(@as(u64, qd.MAX_POOL_SLOTS), @as(u64, c_qd.QD_MAX_POOL_SLOTS));
@@ -1041,11 +1200,11 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(u64, qe.version), @as(u64, c_qe.MLX_SERVE_ENGINE_ABI_VERSION));
     try std.testing.expectEqual(@as(u64, qe.no_token), @as(u64, c_qe.MLX_SERVE_NO_TOKEN));
     try std.testing.expectEqual(@as(u64, qe.kv_configured), @as(u64, c_qe.MLX_SERVE_KV_CONFIGURED));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.ok)), @as(c_uint, @intCast(c_qe.MLX_SERVE_OK)));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.unsupported)), @as(c_uint, @intCast(c_qe.MLX_SERVE_UNSUPPORTED)));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.too_large)), @as(c_uint, @intCast(c_qe.MLX_SERVE_TOO_LARGE)));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.MLX_SERVE_BUSY)));
-    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_FAILED)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.ok)), @as(c_uint, @intCast(c_qe.MLX_SERVE_OK)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.unsupported)), @as(c_uint, @intCast(c_qe.MLX_SERVE_UNSUPPORTED)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.too_large)), @as(c_uint, @intCast(c_qe.MLX_SERVE_TOO_LARGE)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.MLX_SERVE_BUSY)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_FAILED)));
 
     // 4. K30: `qs_llm_transcendental.qk.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
     //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the RoPE shared buffer plus both paged and dense

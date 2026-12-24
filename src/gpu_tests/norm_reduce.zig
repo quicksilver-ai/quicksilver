@@ -888,9 +888,19 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
 // and scans (reduce, argmax and cumsum/cummax axis ops)
 // ============================================================================
 
+/// `rc == 0`, or fail printing the latched mlx error text (so a refusal names its cause).
+fn expectMlxOk(rc: c_int) !void {
+    if (rc != 0) {
+        var buf: [1024]u8 = undefined;
+        const msg = qs.mlx.takeError(&buf) orelse "(no error text latched)";
+        std.debug.print("mlx call failed rc={d}: {s}\n", .{ rc, msg });
+    }
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+}
+
 fn elemSlice3EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
     const m = qs.mlx;
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    try expectMlxOk(m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     const ptr: ?[*]const T = switch (T) {
         u16 => m.mlx_array_data_bfloat16(arr),
@@ -1271,7 +1281,7 @@ test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum (i32) + c
             {
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out, arr_max.mlx_arr.?, 1, rev, incl, s));
+                try expectMlxOk(m.mlx_cummax_axis(&out, arr_max.mlx_arr.?, 1, rev, incl, s));
                 const got = try elemSlice3EvalAndRead(u16, out, total);
                 for (0..O) |o| for (0..I) |inn| {
                     var acc: f32 = -std.math.inf(f32);
@@ -1318,7 +1328,7 @@ test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum (i32) + c
             {
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cumsum_axis(&out, arr.mlx_arr.?, 1, rev, incl, m.mlx_optional_dtype.none(), s));
+                try expectMlxOk(m.mlx_cumsum_axis(&out, arr.mlx_arr.?, 1, rev, incl, m.mlx_optional_dtype.none(), s));
                 const got = try elemSlice3EvalAndRead(i32, out, total);
                 for (0..O) |o| for (0..I) |inn| {
                     var acc: i32 = 0;
@@ -1341,7 +1351,7 @@ test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum (i32) + c
             {
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out, arr.mlx_arr.?, 1, rev, incl, s));
+                try expectMlxOk(m.mlx_cummax_axis(&out, arr.mlx_arr.?, 1, rev, incl, s));
                 const got = try elemSlice3EvalAndRead(i32, out, total);
                 for (0..O) |o| for (0..I) |inn| {
                     var acc: i32 = std.math.minInt(i32);
@@ -2351,7 +2361,7 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
 
             var out_f32 = m.mlx_array_new();
             defer _ = m.mlx_array_free(out_f32);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out_f32, ax_f32, 1, rev, incl, s));
+            try expectMlxOk(m.mlx_cummax_axis(&out_f32, ax_f32, 1, rev, incl, s));
             const got_f32 = try evalAndReadU32(out_f32, rows * R);
             defer std.testing.allocator.free(got_f32);
             try std.testing.expectEqualSlices(u32, want, got_f32);
@@ -2359,7 +2369,7 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
             for ([_]bool{ true, false }) |is_bf16| {
                 var out16 = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out16);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out16, if (is_bf16) ax_bf else ax_f16, 1, rev, incl, s));
+                try expectMlxOk(m.mlx_cummax_axis(&out16, if (is_bf16) ax_bf else ax_f16, 1, rev, incl, s));
                 const got16 = try evalAndReadU16(out16, rows * R, is_bf16);
                 defer std.testing.allocator.free(got16);
                 for (0..rows * R) |i| {
@@ -2440,7 +2450,7 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         defer _ = m.mlx_array_free(t_cm);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&t_max, t_in, 1, false, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&t_min, t_in, 1, false, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&t_cm, t_in, 1, false, true, s));
+        try expectMlxOk(m.mlx_cummax_axis(&t_cm, t_in, 1, false, true, s));
         const gt_max = try evalAndReadU16(t_max, 2, true);
         defer std.testing.allocator.free(gt_max);
         const gt_min = try evalAndReadU16(t_min, 2, true);
@@ -4081,4 +4091,104 @@ test "gpu: #1356 f16 mlx_fast_rms_norm and mlx_fast_layer_norm zero-cast single-
     try std.testing.expectEqualSlices(u16, rev_want[0..rev_n], rev_got[0..rev_n]);
 
     try case.finish();
+}
+
+test "gpu: #667 quickgroup-ops qs_logsumexp_block_f16 and qs_logsumexp_looped_f16 bit-exact vs Stock MLX & CPU f64" {
+    const m = qs.mlx;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // Block path (axis_size <= 4096): edge widths 1, 17, 131; looped path (> 4096): 4101.
+    const shapes = [_]struct { rows: i32, width: i32 }{
+        .{ .rows = 5, .width = 1 },
+        .{ .rows = 5, .width = 17 },
+        .{ .rows = 5, .width = 131 },
+        .{ .rows = 3, .width = 4101 },
+    };
+    for (shapes, 0..) |sh, si| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_3100 + si });
+        defer case.deinit();
+        if (sh.width == 1) {
+            _ = try case.dimsAllow(.{ .R = sh.rows, .W = 1 }, .{ .one = &.{.W} });
+        } else {
+            _ = try case.dimsAllow(.{ .R = sh.rows, .W = sh.width, .ONE = 1 }, .{ .one = &.{.ONE} });
+        }
+        const R: usize = @intCast(sh.rows);
+        const W: usize = @intCast(sh.width);
+
+        const in_f32 = try std.testing.allocator.alloc(f32, R * W);
+        defer std.testing.allocator.free(in_f32);
+        const in_u16 = try std.testing.allocator.alloc(u16, R * W);
+        defer std.testing.allocator.free(in_u16);
+        for (0..R) |r| {
+            for (0..W) |c| {
+                const idx = r * W + c;
+                const fv: f32 = if (r == R - 1 and W > 1)
+                    -std.math.inf(f32)
+                else blk: {
+                    const raw = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 37 + r * 13) % 97)) - 48)) * 0.125;
+                    break :blk if (r == 0) raw + 8.0 else if (r == 1) raw - 8.0 else raw;
+                };
+                const h: f16 = @floatCast(fv);
+                in_u16[idx] = @bitCast(h);
+                in_f32[idx] = @floatCast(h);
+            }
+        }
+
+        // Stock MLX 0.33.0 reference via verbatim mlx_logsumexp_axis in float16.
+        const x_f32 = test_operands.mlxValues(in_f32, &[_]c_int{ sh.rows, sh.width }, .float32);
+        defer _ = m.mlx_array_free(x_f32);
+        var x_f16 = m.mlx_array_new();
+        var ref_f16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_f16);
+        defer _ = m.mlx_array_free(ref_f16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x_f16, x_f32, .float16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logsumexp_axis(&ref_f16, x_f16, 1, true, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ref_f16));
+        const stock_u16: [*]const u16 = @ptrCast(m.mlx_array_data_float16(ref_f16).?);
+
+        const LS = test_operands.LayoutSpec;
+        const lse_route: qs.ops.LogsumexpLastDimRoute = if (sh.width > 4096) .looped_f16 else .block_f16;
+        const src = try case.input("src", .float16, &.{ sh.rows, sh.width }, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .src, lse_route),
+            .set = .{ .literal_u16 = in_u16 },
+        });
+        const dst = try case.output("dst", .float16, &.{ sh.rows, 1 }, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .dst, lse_route),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.logsumexpLastDim(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // 0-ULP bit-exact match vs Stock MLX 0.33.0!
+        try dst.expectEqual(u16, stock_u16[0..R]);
+
+        // Independent CPU f64 check for all finite rows.
+        const got_u16 = try dst.logical(u16);
+        for (0..R) |r| {
+            var max_v: f64 = -std.math.inf(f64);
+            for (0..W) |c| {
+                const v: f64 = @as(f16, @bitCast(in_u16[r * W + c]));
+                if (v > max_v) max_v = v;
+            }
+            const got_f: f64 = @as(f16, @bitCast(got_u16[r]));
+            if (std.math.isInf(max_v)) {
+                try std.testing.expect(std.math.isNegativeInf(got_f));
+            } else {
+                var sum_e: f64 = 0.0;
+                for (0..W) |c| {
+                    const v: f64 = @as(f16, @bitCast(in_u16[r * W + c]));
+                    sum_e += @exp(v - max_v);
+                }
+                const ref_v = max_v + @log(sum_e);
+                try std.testing.expectApproxEqAbs(ref_v, got_f, 0.02);
+            }
+        }
+        try case.finish();
+    }
 }

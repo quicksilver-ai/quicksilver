@@ -1169,6 +1169,49 @@ pub fn gemmNtWiden(
     return gemmNtWidenWithCaller(dev, cache, enc, a, b, y, M, N, K, kblk, order, .native);
 }
 
+pub fn gemmNtWidenFallbackForTest(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    y: Tensor,
+    M: u32,
+    N: u32,
+    K: u32,
+    kblk: u32,
+    order: MathOrder,
+) Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("gemmNtWidenFallbackForTest is test-only");
+    if (M == 0 or N == 0) return;
+    if (y.dtype != .float32) return Error.InvalidDType;
+    const a_dt = try dtypeCode(a.dtype);
+    const b_dt = try dtypeCode(b.dtype);
+    const facts: op_contract.Facts(GEMM_WIDEN_ARG) = .init(.{
+        .a = a.facts(),
+        .b = b.facts(),
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&gemm_nt_widen_contract, .fallback, &facts, .{ .M = M, .N = N, .K = K });
+    const ticket = v.ticket();
+    const pso = try getPso(dev, cache, "qs_gemm_nt_widen_fallback", order, .native);
+    const params: QsGemmNtWidenParams = .{
+        .M = M,
+        .N = N,
+        .K = K,
+        .kblk = kblk,
+        .a_dtype = a_dt,
+        .b_dtype = b_dt,
+        .swizzle_log = 0,
+    };
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(a, 0);
+    try enc.setTensorReadOnly(b, 1);
+    try enc.setTensor(y, 2);
+    try enc.setValue(QsGemmNtWidenParams, &params, 3);
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+}
+
 fn gemmNtWidenWithCaller(
     dev: Device,
     cache: *PipelineCache,

@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const kg_val_opts = @import("kg_val_opts");
 const metal_verify_record = @import("metal_verify_record");
+const math_mode_args = @import("math_mode_args");
 
 pub const MAX_ENTRIES: usize = 64;
 
@@ -476,8 +477,23 @@ pub fn compileSmokeMetallibForTest(
     const inc_arg = try std.fmt.allocPrint(allocator, "-I{s}", .{tmp_dir_path});
     defer allocator.free(inc_arg);
 
+    const metal_prec_flags = math_mode_args.cliFlags("metal_cli", "precise");
+    var comp_argv_buf: [16][]const u8 = undefined;
+    var comp_argc: usize = 0;
+    for ([_][]const u8{ tc.metal_path, "-x", "metal", "-std=metal3.2", "-O2" }) |a| {
+        comp_argv_buf[comp_argc] = a;
+        comp_argc += 1;
+    }
+    for (metal_prec_flags) |f| {
+        comp_argv_buf[comp_argc] = f;
+        comp_argc += 1;
+    }
+    for ([_][]const u8{ inc_arg, "-c", src_path, "-o", air_path }) |a| {
+        comp_argv_buf[comp_argc] = a;
+        comp_argc += 1;
+    }
     const comp_res = try std.process.run(allocator, io, .{
-        .argv = &.{ tc.metal_path, "-x", "metal", "-std=metal3.2", "-O2", "-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=precise", "-DQS_REQUIRE_PRECISE=1", inc_arg, "-c", src_path, "-o", air_path },
+        .argv = comp_argv_buf[0..comp_argc],
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });

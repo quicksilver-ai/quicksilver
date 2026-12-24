@@ -16,6 +16,7 @@ pub const ep1 = @import("ep1.zig");
 pub const twin_ns = @import("twin_ns.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
+pub const kernel_coverage = @import("kernel_coverage.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -306,6 +307,9 @@ pub const Rule = union(enum) {
     no_raw_mul_in_len_guard: void,
     no_literal_launch_size: NoLiteralLaunchSize,
     no_unrecorded_neg_one_return: void,
+    /// Forbids `@intCast` / `@bitCast` of an offset- or stride-named operand into a slice index,
+    /// `@as(usize, ...)`, a `usize` local or a `usize` call argument outside owners (HV-1, #1457).
+    no_offset_to_unsigned_index: void,
     require_twin_namespace: RequireTwinNamespace,
     error_path_coverage: ErrorPathCoverage,
 };
@@ -457,6 +461,7 @@ pub fn checkTreeWithOptions(
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);
     }
     try state.finalize(allocator, rows, computed_allow, &report);
+    try kernel_coverage.checkRepoFiles(allocator, files.items, &report);
     return report;
 }
 

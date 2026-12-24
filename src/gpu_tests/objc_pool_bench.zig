@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ReleaseFast microbenchmark for `objc_pool` (`#906`): measures `qs_encoder_set_bytes`
 //! (64 B and 4096 B) and `qs_encoder_barrier_buffers`, pooled (`C.call`) vs unpooled
-//! (`C_bench.hot`), reporting ns/call and us per 1000-dispatch command buffer under both
-//! `QS_EAGER_V2=0` and `QS_EAGER_V2=1`.
+//! (`C_bench.hot`), reporting ns/call and us per 1000-dispatch command buffer.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -81,7 +80,6 @@ test "bench: objc_pool set_bytes and barrier_buffers pooled vs unpooled" {
 
     var dev_obj = try qs.Device.initDefault();
     defer dev_obj.deinit();
-    const eager = qs.device.isEagerV2Enabled();
 
     const dev = S.C.call(.qs_device_default, .{}) orelse return error.NoMetalDevice;
     defer S.C.call(.qs_device_release, .{dev});
@@ -114,13 +112,12 @@ test "bench: objc_pool set_bytes and barrier_buffers pooled vs unpooled" {
     const bar_p = (bar_p1 + bar_p2) * 0.5;
 
     std.debug.print(
-        \\[objc-pool-bench] QS_EAGER_V2={d} (ReleaseFast, 1000-dispatch concurrent CB, ABBA x 50 CBs):
+        \\[objc-pool-bench] (ReleaseFast, 1000-dispatch concurrent CB, ABBA x 50 CBs):
         \\  qs_encoder_set_bytes(64B)    : unpooled={d:.1} ns/call  pooled={d:.1} ns/call  delta={d:.1} ns/call  ({d:.1} us / 1000-dispatch CB)
         \\  qs_encoder_set_bytes(4096B)  : unpooled={d:.1} ns/call  pooled={d:.1} ns/call  delta={d:.1} ns/call  ({d:.1} us / 1000-dispatch CB)
         \\  qs_encoder_barrier_buffers   : unpooled={d:.1} ns/call  pooled={d:.1} ns/call  delta={d:.1} ns/call  ({d:.1} us / 1000-dispatch CB)
         \\
     , .{
-        @as(u8, if (eager) 1 else 0),
         sb64_u, sb64_p, sb64_p - sb64_u, (sb64_p - sb64_u),
         sb4k_u, sb4k_p, sb4k_p - sb4k_u, (sb4k_p - sb4k_u),
         bar_u,  bar_p,  bar_p - bar_u,   (bar_p - bar_u),

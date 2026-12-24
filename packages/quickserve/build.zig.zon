@@ -13,6 +13,7 @@
         .fsopen = .{ .path = "../fsopen" },
         .qsyaml = .{ .path = "../qsyaml" },
         .qsenv = .{ .path = "../qsenv" },
+        .qslifecycle = .{ .path = "../qslifecycle" },
         .quickdevice = .{ .path = "../quickdevice" },
         .quickpack = .{ .path = "../quickpack" },
         .quickterm = .{ .path = "../quickterm" },

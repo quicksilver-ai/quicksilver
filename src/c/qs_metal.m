@@ -441,24 +441,6 @@ typedef struct QsResidencyState {
 #endif
 } QsResidencyState;
 
-// 0 = unset (acts as off), 1 = off, 2 = on. Plain write-once per OS image (single-process rule).
-static int g_eager_v2_state = 0;
-
-static inline int qs_eager_v2_enabled(void) {
-    return g_eager_v2_state == 2;
-}
-
-// Latches g_eager_v2_state once per image. Returns 0 on first latch or matching
-// repeat, -1 if already latched to the opposite value (fails closed).
-QS_HIDDEN int qs_metal_latch_eager_v2(int enabled) {
-    int desired = enabled ? 2 : 1;
-    if (g_eager_v2_state == 0) {
-        g_eager_v2_state = desired;
-        return 0;
-    }
-    return (g_eager_v2_state == desired) ? 0 : -1;
-}
-
 #ifdef QS_ENABLE_TEST_PROBES
 static _Atomic long g_residency_refresh_ms_override = -1;
 static _Atomic uint64_t g_eager_imp_hits = 0;
@@ -635,7 +617,8 @@ QS_HIDDEN void* qs_queue_create(void* dev, int enable_residency_sets) {
 
 // Stores `dirty = 1` BEFORE `addAllocation:` under `rs->mu` so a concurrent lock-free
 // `dirty == 0` check in `qs_residency_commit_if_dirty` cannot miss an in-progress mutation.
-// Skips `@autoreleasepool` only when `QS_EAGER_V2=1` (matching `origin/main` when off).
+// Safe without an inner `@autoreleasepool`: every Zig caller invokes this via `C.call`,
+// which pushes and drains a pool (`packages/quickdevice/src/objc_pool.zig`).
 QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf) {
     if (queue == NULL || buf == NULL) return;
     QsQueueState* st = (QsQueueState*)queue;
@@ -644,17 +627,9 @@ QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf) {
     if (@available(macOS 15, *)) {
         pthread_mutex_lock(&rs->mu);
         atomic_store_explicit(&rs->dirty, 1, memory_order_release);
-        if (qs_eager_v2_enabled()) {
-            id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-            id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
-            [r addAllocation:alloc];
-        } else {
-            @autoreleasepool {
-                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
-                [r addAllocation:alloc];
-            }
-        }
+        id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+        id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
+        [r addAllocation:alloc];
         pthread_mutex_unlock(&rs->mu);
     }
 }
@@ -667,17 +642,9 @@ QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf) {
     if (@available(macOS 15, *)) {
         pthread_mutex_lock(&rs->mu);
         atomic_store_explicit(&rs->dirty, 1, memory_order_release);
-        if (qs_eager_v2_enabled()) {
-            id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-            id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
-            [r removeAllocation:alloc];
-        } else {
-            @autoreleasepool {
-                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
-                [r removeAllocation:alloc];
-            }
-        }
+        id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+        id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
+        [r removeAllocation:alloc];
         pthread_mutex_unlock(&rs->mu);
     }
 }
@@ -690,17 +657,9 @@ static void qs_residency_commit_if_dirty(QsResidencyState* rs) {
     if (@available(macOS 15, *)) {
         pthread_mutex_lock(&rs->mu);
         if (atomic_load_explicit(&rs->dirty, memory_order_relaxed) && rs->rset != NULL) {
-            if (qs_eager_v2_enabled()) {
-                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                [r commit];
-                [r requestResidency];
-            } else {
-                @autoreleasepool {
-                    id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                    [r commit];
-                    [r requestResidency];
-                }
-            }
+            id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+            [r commit];
+            [r requestResidency];
 #ifdef QS_ENABLE_TEST_PROBES
             atomic_fetch_add_explicit(&rs->commit_count, 1ULL, memory_order_relaxed);
 #endif
@@ -832,27 +791,14 @@ QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t 
 
 QS_HIDDEN void* qs_buffer_retain(void* buf) {
     if (buf == NULL) return NULL;
-    if (qs_eager_v2_enabled()) {
-        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-        return (void*)CFBridgingRetain(b);
-    }
-    @autoreleasepool {
-        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-        return (void*)CFBridgingRetain(b);
-    }
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+    return (void*)CFBridgingRetain(b);
 }
 
 QS_HIDDEN void qs_buffer_release(void* buf) {
     if (buf == NULL) return;
-    if (qs_eager_v2_enabled()) {
-        id<MTLBuffer> b = (id<MTLBuffer>)CFBridgingRelease(buf);
-        (void)b;
-        return;
-    }
-    @autoreleasepool {
-        id<MTLBuffer> b = (id<MTLBuffer>)CFBridgingRelease(buf);
-        (void)b;
-    }
+    id<MTLBuffer> b = (id<MTLBuffer>)CFBridgingRelease(buf);
+    (void)b;
 }
 
 QS_HIDDEN void* qs_buffer_contents(void* buf) {
@@ -1474,18 +1420,10 @@ QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t
         return -1;
     }
     QsCmdBufState* cs = (QsCmdBufState*)cb;
-    if (qs_eager_v2_enabled()) {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
-        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
-        [b encodeWaitForEvent:ev value:value];
-        return 0;
-    }
-    @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
-        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
-        [b encodeWaitForEvent:ev value:value];
-        return 0;
-    }
+    id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+    [b encodeWaitForEvent:ev value:value];
+    return 0;
 }
 
 QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64_t value) {
@@ -1494,18 +1432,10 @@ QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64
         return -1;
     }
     QsCmdBufState* cs = (QsCmdBufState*)cb;
-    if (qs_eager_v2_enabled()) {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
-        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
-        [b encodeSignalEvent:ev value:value];
-        return 0;
-    }
-    @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
-        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
-        [b encodeSignalEvent:ev value:value];
-        return 0;
-    }
+    id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+    [b encodeSignalEvent:ev value:value];
+    return 0;
 }
 
 QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb) {
@@ -1610,7 +1540,6 @@ static inline const QsEncoderImpCache* qs_resolve_enc_imps(__unsafe_unretained i
     return &g_tl_enc_imp;
 }
 
-// Precondition: caller already checked qs_eager_v2_enabled().
 static inline const QsEncoderImpCache* qs_resolve_eager_enc_imps(__unsafe_unretained id<MTLComputeCommandEncoder> e) {
     const QsEncoderImpCache* imps = qs_resolve_enc_imps(e);
 #ifdef QS_ENABLE_TEST_PROBES
@@ -1622,32 +1551,24 @@ static inline const QsEncoderImpCache* qs_resolve_eager_enc_imps(__unsafe_unreta
 }
 
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso) {
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        __unsafe_unretained id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_set_pso(e, @selector(setComputePipelineState:), p);
-            return;
-        }
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    __unsafe_unretained id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_set_pso(e, @selector(setComputePipelineState:), p);
+        return;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
     [e setComputePipelineState:p];
 }
 
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index) {
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        __unsafe_unretained id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_set_buf(e, @selector(setBuffer:offset:atIndex:), b, (NSUInteger)offset, (NSUInteger)index);
-            return;
-        }
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    __unsafe_unretained id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_set_buf(e, @selector(setBuffer:offset:atIndex:), b, (NSUInteger)offset, (NSUInteger)index);
+        return;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
     [e setBuffer:b offset:(NSUInteger)offset atIndex:(NSUInteger)index];
 }
 
@@ -1668,15 +1589,12 @@ QS_HIDDEN int qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t*
         tmp[i] = (__bridge id<MTLBuffer>)bufs[i];
     }
     const NSRange range = NSMakeRange((NSUInteger)start_index, (NSUInteger)count);
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_set_bufs(e, @selector(setBuffers:offsets:withRange:), tmp, (const NSUInteger*)offsets, range);
-            return QS_METAL_RC_OK;
-        }
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_set_bufs(e, @selector(setBuffers:offsets:withRange:), tmp, (const NSUInteger*)offsets, range);
+        return QS_METAL_RC_OK;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e setBuffers:tmp offsets:(const NSUInteger*)offsets withRange:range];
     return QS_METAL_RC_OK;
 }
@@ -1807,10 +1725,35 @@ QS_HIDDEN int qs_encoder_replay_batch(
             } else if (b->kind == 2u) {
                 if ((uint32_t)b->patch_id >= n_patches) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
                 const QsMetalPatchTensor* pt = &patches[b->patch_id];
-                if (pt->mtl_buf == NULL) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
-                if (b->offset_or_len > SIZE_MAX - pt->byte_offset) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
-                resolved_buf = pt->mtl_buf;
-                resolved_off = pt->byte_offset + b->offset_or_len;
+                if (pt->mtl_buf != NULL && pt->inline_ptr != NULL) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                if (pt->mtl_buf != NULL) {
+                    if (b->offset_or_len > SIZE_MAX - pt->byte_offset) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    resolved_buf = pt->mtl_buf;
+                    resolved_off = pt->byte_offset + b->offset_or_len;
+                } else if (pt->inline_ptr != NULL) {
+                    if (run_len == 1u) {
+                        fn_set_buf(e, sel_set_buf, run_bufs[0], run_offs[0], (NSUInteger)run_start);
+                        run_len = 0u;
+                    } else if (run_len > 1u) {
+                        fn_set_bufs(e, sel_set_bufs, run_bufs, run_offs, NSMakeRange((NSUInteger)run_start, (NSUInteger)run_len));
+                        run_len = 0u;
+                    }
+                    const size_t delta = b->offset_or_len;
+                    if (delta > pt->inline_len) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    size_t rem = pt->inline_len - delta;
+                    const size_t span_len = (size_t)b->bytes_pool_off;
+                    if (delta > 0u && span_len == 0u) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    if (span_len > 0u) {
+                        if (span_len > rem) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                        rem = span_len;
+                    }
+                    if (rem == 0u || rem > QS_METAL_MAX_INLINE_BYTES) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    fn_set_bytes(e, sel_set_bytes, pt->inline_ptr + delta, (NSUInteger)rem, (NSUInteger)b->slot);
+                    continue;
+                } else {
+                    rc = QS_METAL_RC_BAD_SHAPE;
+                    goto cleanup;
+                }
             } else {
                 rc = QS_METAL_RC_BAD_SHAPE;
                 goto cleanup;
@@ -1857,41 +1800,32 @@ cleanup:
 }
 
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index) {
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_set_bytes(e, @selector(setBytes:length:atIndex:), bytes, (NSUInteger)length, (NSUInteger)index);
-            return;
-        }
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_set_bytes(e, @selector(setBytes:length:atIndex:), bytes, (NSUInteger)length, (NSUInteger)index);
+        return;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e setBytes:bytes length:(NSUInteger)length atIndex:(NSUInteger)index];
 }
 
 QS_HIDDEN void qs_encoder_set_tgmem(void* enc, size_t length, uint32_t index) {
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_set_tgmem(e, @selector(setThreadgroupMemoryLength:atIndex:), (NSUInteger)length, (NSUInteger)index);
-            return;
-        }
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_set_tgmem(e, @selector(setThreadgroupMemoryLength:atIndex:), (NSUInteger)length, (NSUInteger)index);
+        return;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index];
 }
 
 QS_HIDDEN void qs_encoder_barrier_buffers(void* enc) {
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_barrier(e, @selector(memoryBarrierWithScope:), MTLBarrierScopeBuffers);
-            return;
-        }
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_barrier(e, @selector(memoryBarrierWithScope:), MTLBarrierScopeBuffers);
+        return;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
@@ -1901,15 +1835,12 @@ QS_HIDDEN void qs_encoder_dispatch_threadgroups(
     uint32_t tx, uint32_t ty, uint32_t tz) {
     const MTLSize g = MTLSizeMake(gx, gy, gz);
     const MTLSize t = MTLSizeMake(tx, ty, tz);
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_disp_tg(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), g, t);
-            return;
-        }
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_disp_tg(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), g, t);
+        return;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e dispatchThreadgroups:g threadsPerThreadgroup:t];
 }
 
@@ -1920,33 +1851,26 @@ QS_HIDDEN void qs_encoder_dispatch_threads(
     uint32_t cx = tx < gx ? tx : gx;
     uint32_t cy = ty < gy ? ty : gy;
     uint32_t cz = tz < gz ? tz : gz;
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     if (cx > 0 && cy > 0 && cz > 0 &&
         (gx % cx) == 0 && (gy % cy) == 0 && (gz % cz) == 0) {
         const MTLSize g = MTLSizeMake(gx / cx, gy / cy, gz / cz);
         const MTLSize t = MTLSizeMake(cx, cy, cz);
-        if (qs_eager_v2_enabled()) {
-            __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-            const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-            if (imps != NULL) {
-                imps->fn_disp_tg(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), g, t);
-                return;
-            }
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_disp_tg(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), g, t);
+            return;
         }
-        id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
         [e dispatchThreadgroups:g threadsPerThreadgroup:t];
         return;
     }
     const MTLSize g = MTLSizeMake(gx, gy, gz);
     const MTLSize t = MTLSizeMake(cx, cy, cz);
-    if (qs_eager_v2_enabled()) {
-        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
-        if (imps != NULL) {
-            imps->fn_disp_th(e, @selector(dispatchThreads:threadsPerThreadgroup:), g, t);
-            return;
-        }
+    const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+    if (imps != NULL) {
+        imps->fn_disp_th(e, @selector(dispatchThreads:threadsPerThreadgroup:), g, t);
+        return;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e dispatchThreads:g threadsPerThreadgroup:t];
 }
 
@@ -1991,7 +1915,8 @@ QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, 
 
 // Always checks `_Atomic dirty` and commits residency synchronously before `[b commit]`
 // so no committed CB can outrun a pending `addAllocation`/`removeAllocation`.
-// Skips `@autoreleasepool` only when `QS_EAGER_V2=1` (matching `origin/main` when off).
+// Safe without an inner `@autoreleasepool`: every Zig caller invokes this via `C.call`,
+// which pushes and drains a pool (`packages/quickdevice/src/objc_pool.zig`).
 QS_HIDDEN int qs_cmdbuf_commit(void* cb) {
     if (cb == NULL) {
         set_err("qs_cmdbuf_commit: null cb");
@@ -1999,16 +1924,9 @@ QS_HIDDEN int qs_cmdbuf_commit(void* cb) {
     }
     QsCmdBufState* cs = (QsCmdBufState*)cb;
     qs_residency_commit_if_dirty(cs->rs);
-    if (qs_eager_v2_enabled()) {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
-        [b commit];
-        return 0;
-    }
-    @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
-        [b commit];
-        return 0;
-    }
+    id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
+    [b commit];
+    return 0;
 }
 
 QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s) {

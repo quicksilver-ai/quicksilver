@@ -18,34 +18,10 @@ const UnitSpec = struct {
 
 const ALL_UNITS = [_]UnitSpec{
     .{
-        .rel_path = "kernels/qs_elem_unary_binary.qk.hpp",
-        .math_mode = "mlx_safe",
-        .msl = kg_elem.UNARY_BINARY_MSL,
-        .entries = &kg_elem.UNARY_BINARY_ENTRIES,
-    },
-    .{
-        .rel_path = "kernels/qs_elem_movement.qk.hpp",
-        .math_mode = "mlx_safe",
-        .msl = kg_elem.MOVEMENT_MSL,
-        .entries = &kg_elem.MOVEMENT_ENTRIES,
-    },
-    .{
-        .rel_path = "kernels/qs_elem_reduce_tile.qk.hpp",
-        .math_mode = "precise",
-        .msl = kg_elem.REDUCE_TILE_MSL,
-        .entries = &kg_elem.REDUCE_TILE_ENTRIES,
-    },
-    .{
         .rel_path = "kernels/qs_elem_index_sort_quant.qk.hpp",
         .math_mode = "mlx_safe",
         .msl = kg_elem.INDEX_SORT_QUANT_MSL,
         .entries = &kg_elem.INDEX_SORT_QUANT_ENTRIES,
-    },
-    .{
-        .rel_path = "kernels/qs_elem_nn_sdpa.qk.hpp",
-        .math_mode = "mlx_safe",
-        .msl = kg_elem.NN_SDPA_MSL,
-        .entries = &kg_elem.NN_SDPA_ENTRIES,
     },
 };
 
@@ -121,8 +97,6 @@ test "quickgroup-elem: manifests, unit-file set bijection, uniqueness, and sourc
     try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
 
     // Single-owner header tracking (#1364): every static unit records its inlined headers at assembly time.
-    try std.testing.expectEqual(@as(usize, 1), kg_elem.UNARY_BINARY_HEADERS.len);
-    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.UNARY_BINARY_HEADERS[0].path);
     try std.testing.expectEqual(@as(usize, 1), kg_elem.INDEX_SORT_QUANT_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.INDEX_SORT_QUANT_HEADERS[0].path);
 }

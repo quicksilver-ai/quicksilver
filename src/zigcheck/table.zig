@@ -24,6 +24,7 @@ pub const families = [_]Family{
     .{ .name = "ep1", .mod = @import("rows/ep1.zig") },
     .{ .name = "fs", .mod = @import("rows/fs.zig") },
     .{ .name = "fus", .mod = @import("rows/fus.zig") },
+    .{ .name = "hv", .mod = @import("rows/hv.zig") },
     .{ .name = "kv", .mod = @import("rows/kv.zig") },
     .{ .name = "lg", .mod = @import("rows/lg.zig") },
     .{ .name = "llm_ref", .mod = @import("rows/llm_ref.zig") },
@@ -39,6 +40,7 @@ pub const families = [_]Family{
     .{ .name = "ps", .mod = @import("rows/ps.zig") },
     .{ .name = "qa", .mod = @import("rows/qa.zig") },
     .{ .name = "qd", .mod = @import("rows/qd.zig") },
+    .{ .name = "qe", .mod = @import("rows/qe.zig") },
     .{ .name = "qp_or", .mod = @import("rows/qp_or.zig") },
     .{ .name = "qpk", .mod = @import("rows/qpk.zig") },
     .{ .name = "rep", .mod = @import("rows/rep.zig") },
@@ -498,6 +500,7 @@ test {
     _ = @import("rows/ep1.zig");
     _ = @import("rows/fs.zig");
     _ = @import("rows/fus.zig");
+    _ = @import("rows/hv.zig");
     _ = @import("rows/kv.zig");
     _ = @import("rows/lg.zig");
     _ = @import("rows/llm_ref.zig");
@@ -513,6 +516,7 @@ test {
     _ = @import("rows/ps.zig");
     _ = @import("rows/qa.zig");
     _ = @import("rows/qd.zig");
+    _ = @import("rows/qe.zig");
     _ = @import("rows/qp_or.zig");
     _ = @import("rows/qpk.zig");
     _ = @import("rows/rep.zig");

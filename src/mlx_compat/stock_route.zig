@@ -350,11 +350,14 @@ pub const MatmulCall = struct {
     /// Direct `steel_matmul` callers (e.g. `sdpa_full_self_attention_blocked`) may pass `m == 1`
     /// on trailing query tiles without falling back to GEMV (`scaled_dot_product_attention.cpp:168-221`).
     allow_m1: bool = false,
+    /// When true, route Stock MLX `complex64` kernels (`.uint64` carrier, no NAX, complex64 split-K partials).
+    is_complex64: bool = false,
 };
 
 /// One-pass GEMM: `steel_gemm_fused`, `steel_gemm_fused_nax` and `steel_gemm_thin_nax`.
 pub const SteelFusedPlan = struct {
     dtype: FloatDType,
+    is_complex64: bool = false,
     unit: metal_units.UnitId,
     math_mode: root.MathMode,
     bm: i32,
@@ -389,9 +392,10 @@ pub const SteelFusedPlan = struct {
     }
 };
 
-/// Two-pass GEMM: float32 partial products over slices of K, then their sum in the output type.
+/// Two-pass GEMM: float32 (or complex64 for complex64 inputs) partial products over slices of K, then their sum.
 pub const SteelSplitKPlan = struct {
     dtype: FloatDType,
+    is_complex64: bool = false,
     unit: metal_units.UnitId,
     accum_unit: metal_units.UnitId,
     math_mode: root.MathMode,
@@ -458,11 +462,11 @@ pub fn routeMatmul(call: MatmulCall) MatmulRoute {
     const min_n: i32 = if (call.allow_unit_mn) 1 else 2;
     if (call.m < min_m or call.n < min_n or call.k <= 0 or call.batch_size_out <= 0 or call.batch_ndim <= 0) return .invalid;
 
-    const use_nax = !call.force_regular_non_nax and call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
+    const use_nax = !call.is_complex64 and !call.force_regular_non_nax and call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
     const devc = call.arch_size;
     const ta_ch: u8 = if (call.transpose_a) 't' else 'n';
     const tb_ch: u8 = if (call.transpose_b) 't' else 'n';
-    const tname = typeName(call.dtype);
+    const tname: []const u8 = if (call.is_complex64) "complex64" else typeName(call.dtype);
     const use_out_source = call.has_c and (call.alpha != 0.0 or call.beta != 1.0);
     const fused_do_axpby = use_out_source and (call.alpha != 1.0 or call.beta != 1.0);
     const splitk_do_axpby = call.has_c and (call.alpha != 1.0 or call.beta != 0.0);
@@ -492,12 +496,15 @@ pub fn routeMatmul(call: MatmulCall) MatmulRoute {
             const k_aligned = (@rem(call.k, bk) == 0);
             const tn = ceilDivI32(call.n, bn);
             const tm = ceilDivI32(call.m, bm);
+            const accum_tname: []const u8 = if (call.is_complex64) "complex64" else "float32";
+            const splitk_unit: metal_units.UnitId = if (call.is_complex64) .kg_ops_mlx_all_steel_gemm_splitk else steelUnit(call.dtype);
 
             return .{ .splitk = .{
                 .dtype = call.dtype,
-                .unit = steelUnit(call.dtype),
-                .accum_unit = steelUnit(call.dtype),
-                .math_mode = .mlx_safe,
+                .is_complex64 = call.is_complex64,
+                .unit = splitk_unit,
+                .accum_unit = splitk_unit,
+                .math_mode = if (call.is_complex64) .mlx_stock else .mlx_safe,
                 .bm = bm,
                 .bn = bn,
                 .bk = bk,
@@ -517,8 +524,8 @@ pub fn routeMatmul(call: MatmulCall) MatmulRoute {
                 .grid = .{ @intCast(tn), @intCast(tm), @intCast(split_k_partitions) },
                 .group_dims = .{ 32, @intCast(wn), @intCast(wm) },
                 .kernel_name = KernelName.print(
-                    "steel_gemm_splitk_{c}{c}_{s}_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_MN_{c}aligned_K_{c}aligned",
-                    .{ ta_ch, tb_ch, tname, bm, bn, bk, wm, wn, @as(u8, if (mn_aligned) 't' else 'n'), @as(u8, if (k_aligned) 't' else 'n') },
+                    "steel_gemm_splitk_{c}{c}_{s}_{s}_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_MN_{c}aligned_K_{c}aligned",
+                    .{ ta_ch, tb_ch, tname, accum_tname, bm, bn, bk, wm, wn, @as(u8, if (mn_aligned) 't' else 'n'), @as(u8, if (k_aligned) 't' else 'n') },
                 ),
             } };
         }
@@ -678,11 +685,13 @@ pub fn routeMatmul(call: MatmulCall) MatmulRoute {
         }
     } else {
         // `steel_matmul_regular_axpby` with `GEMM_TPARAM_MACRO` (`matmul.cpp:91-172, 393-406`)
-        const half_type = call.dtype != .float32;
+        const half_type = call.is_complex64 or call.dtype != .float32;
         const nt = !call.transpose_a and call.transpose_b;
         bm, bn, bk, wm, wn = .{ 64, 64, 16, 2, 2 };
         if (devc == 'g' or devc == 'p') {
-            if (nt) {
+            if (call.is_complex64) {
+                bm, bn, bk, wm, wn = .{ 64, 32, 8, 4, 1 };
+            } else if (nt) {
                 bm, bn, bk, wm, wn = .{ 64, 32, 32, 2, 2 };
             } else if (half_type) {
                 bm, bn, bk, wm, wn = .{ 64, 64, 16, 1, 2 };
@@ -732,8 +741,9 @@ pub fn routeMatmul(call: MatmulCall) MatmulRoute {
 
     const plan: SteelFusedPlan = .{
         .dtype = call.dtype,
-        .unit = if (use_nax) steelNaxUnit(call.dtype) else steelUnit(call.dtype),
-        .math_mode = .mlx_safe,
+        .is_complex64 = call.is_complex64,
+        .unit = if (call.is_complex64) .kg_ops_mlx_all_steel_gemm_fused else if (use_nax) steelNaxUnit(call.dtype) else steelUnit(call.dtype),
+        .math_mode = if (call.is_complex64) .mlx_stock else .mlx_safe,
         .bm = bm,
         .bn = bn,
         .bk = bk,
@@ -974,6 +984,104 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
     };
 }
 
+const Complex64FusedRoute = enum { fused };
+const Complex64SplitKRoute = enum { splitk };
+const Complex64GemvRoute = enum { gemv };
+
+const Complex64MatmulContracts = struct {
+    const dt = ext.DType.uint64;
+    const fused_names = steelNames("steel_gemm_fused_{s}_complex64_complex64_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", &.{
+        .{ 64, 64, 16, 2, 2 }, .{ 64, 64, 16, 1, 2 }, .{ 64, 32, 32, 2, 2 }, .{ 32, 64, 16, 1, 2 }, .{ 32, 32, 16, 2, 2 }, .{ 64, 32, 8, 4, 1 },
+    });
+    const splitk_names: [64][:0]const u8 = blk: {
+        @setEvalBranchQuota(400_000);
+        var out: [64][:0]const u8 = undefined;
+        var i: usize = 0;
+        for ([_][2]i32{ .{ 16, 16 }, .{ 16, 32 }, .{ 32, 16 }, .{ 32, 32 } }) |s| {
+            for (TRANSPOSES) |tr| {
+                for ([_]u8{ 't', 'n' }) |mn_f| {
+                    for ([_]u8{ 't', 'n' }) |k_f| {
+                        out[i] = std.fmt.comptimePrint(
+                            "steel_gemm_splitk_{s}_complex64_complex64_bm{d}_bn{d}_bk16_wm2_wn2_MN_{c}aligned_K_{c}aligned",
+                            .{ tr, s[0], s[1], mn_f, k_f },
+                        );
+                        i += 1;
+                    }
+                }
+            }
+        }
+        break :blk out;
+    };
+    const accum_name: [:0]const u8 = "steel_gemm_splitk_accum_complex64_complex64";
+    const accum_axpby_name: [:0]const u8 = accum_name ++ "_axbpy";
+    const gemv_names: [56][:0]const u8 = blk: {
+        @setEvalBranchQuota(400_000);
+        const gemv_cfgs = [_][6]u32{
+            .{ 1, 8, 1, 32, 4, 4 }, .{ 1, 8, 1, 32, 1, 4 }, .{ 1, 1, 8, 4, 4, 4 },  .{ 1, 1, 8, 4, 1, 4 },
+            .{ 4, 1, 1, 32, 1, 4 }, .{ 4, 1, 1, 32, 4, 4 }, .{ 8, 1, 1, 32, 4, 4 },
+        };
+        const gemv_t_cfgs = [_][6]u32{
+            .{ 1, 2, 8, 4, 4, 1 },  .{ 1, 2, 8, 4, 4, 4 },  .{ 1, 4, 8, 4, 4, 4 }, .{ 1, 8, 8, 4, 4, 4 },
+            .{ 1, 16, 8, 4, 4, 4 }, .{ 1, 16, 4, 8, 4, 4 }, .{ 4, 2, 8, 4, 4, 4 },
+        };
+        var out: [56][:0]const u8 = undefined;
+        var i: usize = 0;
+        for ([_][]const u8{ "gemv_", "gemv_t_" }, [_][]const [6]u32{ &gemv_cfgs, &gemv_t_cfgs }) |prefix, cfgs| {
+            for (cfgs) |c| {
+                for ([_]u32{ 0, 1 }) |nc| {
+                    for ([_]u32{ 0, 1 }) |ax| {
+                        out[i] = std.fmt.comptimePrint(
+                            "{s}complex64_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc{d}_axpby{d}",
+                            .{ prefix, c[0], c[1], c[2], c[3], c[4], c[5], nc, ax },
+                        );
+                        i += 1;
+                    }
+                }
+            }
+        }
+        break :blk out;
+    };
+    const steel_fused_contract: op_contract.OpContract(MatmulArg, Complex64FusedRoute, MatmulDims, MatmulDims) = .{
+        .args = .init(.{
+            .a = matmulArg(Complex64FusedRoute, .buffer_ro, true, dt),
+            .b = matmulArg(Complex64FusedRoute, .buffer_ro, true, dt),
+            .c = matmulArg(Complex64FusedRoute, .buffer_ro, false, dt),
+            .y_out = matmulArg(Complex64FusedRoute, .buffer_wo, true, dt),
+        }),
+        .kernels = .init(.{ .fused = &fused_names }),
+        .dims = matmulDims,
+    };
+    const steel_splitk_contract: op_contract.OpContract(MatmulArg, Complex64SplitKRoute, MatmulDims, MatmulDims) = .{
+        .args = .init(.{
+            .a = matmulArg(Complex64SplitKRoute, .buffer_ro, true, dt),
+            .b = matmulArg(Complex64SplitKRoute, .buffer_ro, true, dt),
+            .c = matmulArg(Complex64SplitKRoute, .buffer_ro, false, dt),
+            .y_out = matmulArg(Complex64SplitKRoute, .buffer_wo, true, dt),
+        }),
+        .kernels = .init(.{ .splitk = &splitk_names }),
+        .dims = matmulDims,
+    };
+    const steel_accum_contract: op_contract.OpContract(SteelAccumArg, SteelAccumRoute, SteelAccumDims, SteelAccumDims) = .{
+        .args = .init(.{
+            .partials = matmulArg(SteelAccumRoute, .buffer_ro, true, dt),
+            .c = matmulArg(SteelAccumRoute, .buffer_ro, false, dt),
+            .y_out = matmulArg(SteelAccumRoute, .buffer_wo, true, dt),
+        }),
+        .kernels = .init(.{ .accum = &.{accum_name}, .accum_axpby = &.{accum_axpby_name} }),
+        .dims = steelAccumDims,
+    };
+    const gemv_contract: op_contract.OpContract(MatmulArg, Complex64GemvRoute, MatmulDims, MatmulDims) = .{
+        .args = .init(.{
+            .a = matmulArg(Complex64GemvRoute, .buffer_ro, true, dt),
+            .b = matmulArg(Complex64GemvRoute, .buffer_ro, true, dt),
+            .c = matmulArg(Complex64GemvRoute, .buffer_ro, false, dt),
+            .y_out = matmulArg(Complex64GemvRoute, .buffer_wo, true, dt),
+        }),
+        .kernels = .init(.{ .gemv = &gemv_names }),
+        .dims = matmulDims,
+    };
+};
+
 const SteelAccumArg = enum { partials, c, y_out };
 const SteelAccumRoute = enum { accum, accum_axpby };
 const SteelAccumDims = struct { m: i32, n: i32, split_k: u32, bias: ?AddMMBias };
@@ -1060,7 +1168,10 @@ pub fn encodeMatmul(
                 .y_out = y_out.facts(),
             });
             const dims = args.dims(1, plan.use_out_source);
-            const ticket = if (route == .thin_nax) switch (plan.dtype) {
+            const ticket = if (plan.is_complex64) blk: {
+                if (route != .fused) return error.InvalidShape;
+                break :blk (try op_contract.validate(&Complex64MatmulContracts.steel_fused_contract, .fused, &facts, dims)).ticket();
+            } else if (route == .thin_nax) switch (plan.dtype) {
                 .float32 => return error.InvalidShape,
                 inline .float16, .bfloat16 => |dt| (try op_contract.validate(&MatmulContracts(dt).steel_thin_contract, .thin_nax, &facts, dims)).ticket(),
             } else switch (plan.dtype) {
@@ -1129,7 +1240,19 @@ pub fn encodeMatmul(
             });
             // Validate and compile both passes before launching the first, so an error leaves
             // the encoder untouched.
-            const ticket, const accum_ticket, const accum_kname = switch (plan.dtype) {
+            const ticket, const accum_ticket, const accum_kname = if (plan.is_complex64) blk: {
+                if (route != .splitk) return error.InvalidShape;
+                break :blk .{
+                    (try op_contract.validate(&Complex64MatmulContracts.steel_splitk_contract, .splitk, &facts, args.dims(split_k, false))).ticket(),
+                    (try op_contract.validate(&Complex64MatmulContracts.steel_accum_contract, accum_route, &accum_facts, .{
+                        .m = args.m,
+                        .n = args.n,
+                        .split_k = split_k,
+                        .bias = if (plan.do_axpby) args.bias else null,
+                    })).ticket(),
+                    if (plan.do_axpby) Complex64MatmulContracts.accum_axpby_name else Complex64MatmulContracts.accum_name,
+                };
+            } else switch (plan.dtype) {
                 inline else => |dt| .{
                     (try op_contract.validate(&MatmulContracts(dt).steel_splitk_contract, contract_route, &facts, args.dims(split_k, false))).ticket(),
                     (try op_contract.validate(&MatmulContracts(dt).steel_accum_contract, accum_route, &accum_facts, .{
@@ -1319,6 +1442,7 @@ pub fn encodeGemvWide(
 
 pub const GemvCall = struct {
     dtype: FloatDType,
+    is_complex64: bool = false,
     m: i32,
     n: i32,
     k: i32,
@@ -1333,6 +1457,7 @@ pub const GemvCall = struct {
 
 pub const GemvPlan = struct {
     dtype: FloatDType,
+    is_complex64: bool = false,
     unit: metal_units.UnitId,
     math_mode: root.MathMode,
     is_b_matrix: bool,
@@ -1399,17 +1524,19 @@ pub fn routeGemv(call: GemvCall) ?GemvPlan {
         n_out_per_tgp = bm * sm * tm;
     }
 
+    const tname: []const u8 = if (call.is_complex64) "complex64" else typeName(call.dtype);
     return .{
         .dtype = call.dtype,
-        .unit = gemvUnit(call.dtype),
-        .math_mode = .mlx_safe,
+        .is_complex64 = call.is_complex64,
+        .unit = if (call.is_complex64) .kg_ops_mlx_all_gemv else gemvUnit(call.dtype),
+        .math_mode = if (call.is_complex64) .mlx_stock else .mlx_safe,
         .is_b_matrix = is_b_matrix,
         .transpose_mat = transpose_mat,
         .do_axpby = do_axpby,
         .grid = .{ root.types.ceilDiv(out_vec_len, n_out_per_tgp), 1, call.batch_size },
         .group_dims = .{ 32, bn, bm },
         .kernel_name = KernelName.print("gemv_{s}{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc{d}_axpby{d}", .{
-            if (transpose_mat) "t_" else "",    typeName(call.dtype),   bm, bn, sm, sn, tm, tn,
+            if (transpose_mat) "t_" else "",    tname,                 bm, bn, sm, sn, tm, tn,
             @intFromBool(call.batch_ndim != 1), @intFromBool(do_axpby),
         }),
     };
@@ -1426,8 +1553,16 @@ pub fn encodeGemv(
     y_out: ext.Tensor,
     args: MatmulEncodeArgs,
 ) ext.Error!void {
-    const v = try validateGemv(plan.dtype, .gemv, a, b, c_opt, y_out, plan.do_axpby, args);
-    const ticket = v.ticket();
+    const ticket = if (plan.is_complex64) blk: {
+        if (plan.do_axpby and (c_opt == null or args.bias == null)) return error.InvalidShape;
+        const facts: op_contract.Facts(MatmulArg) = .init(.{
+            .a = a.facts(),
+            .b = b.facts(),
+            .c = if (plan.do_axpby) c_opt.?.facts() else null,
+            .y_out = y_out.facts(),
+        });
+        break :blk (try op_contract.validate(&Complex64MatmulContracts.gemv_contract, .gemv, &facts, args.dims(1, plan.do_axpby))).ticket();
+    } else (try validateGemv(plan.dtype, .gemv, a, b, c_opt, y_out, plan.do_axpby, args)).ticket();
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
     const out_vec_len: i32 = if (plan.is_b_matrix) args.n else args.m;
@@ -1540,9 +1675,9 @@ pub const QmmPlan = struct {
     dtype: FloatDType = .bfloat16,
     transpose: bool = true,
     math_mode: root.MathMode,
-    /// Above 1, a split-K kernel writes float32 partial sums: `steel_gemm_splitk_accum` sums them
-    /// when `transpose == true`, and `mlx_sum_axis(axis=-3)` sums them for `qvm_splitk` when
-    /// `transpose == false`.
+    /// Above 1, a split-K kernel writes partial sums: float32 ones summed by
+    /// `steel_gemm_splitk_accum` when `transpose == true`, and ones of the output dtype summed by
+    /// `mlx_sum_axis(axis=-3)` (`qvm_splitk`) when `transpose == false`.
     split_k: u32,
     bits: u32,
     group_size: u32,
@@ -1570,16 +1705,7 @@ pub const QmmPlan = struct {
         return !self.transpose and self.split_k > 1;
     }
 
-    /// True when pass 2 is reduced by the caller via `mlx_sum_axis(axis=0)` (`f32` and `bf16`
-    /// `qvm_splitk`). `f16` `qvm_splitk` runs its own pass-2 `half` reduction inside `encodeQmm`.
-    pub fn usesExternalQvmSplitKReduce(self: QmmPlan) bool {
-        return self.isQvmSplitK() and self.dtype != .float16;
-    }
-
     pub fn accumKernelName(self: QmmPlan) [:0]const u8 {
-        if (self.isQvmSplitK() and self.dtype == .float16) {
-            return if (self.split_k == 32) QVM_SPLITK_ACCUM_F16_SPK32_KERNEL else QVM_SPLITK_ACCUM_F16_SPK8_KERNEL;
-        }
         return switch (self.dtype) {
             .float16 => SPLITK_ACCUM_F16_KERNEL,
             .bfloat16 => SPLITK_ACCUM_BF16_KERNEL,
@@ -1587,14 +1713,9 @@ pub const QmmPlan = struct {
         };
     }
 
-    /// DType of the split-K partial-sum scratch buffer (float16 for f16 `qvm_splitk`, float32 otherwise).
-    pub fn partialDType(self: QmmPlan) ext.DType {
-        return if (self.isQvmSplitK() and self.dtype == .float16) .float16 else .float32;
-    }
-
     /// Element count of the split-K partial-sum buffer, 0 without an internal split-K scratch buffer.
     pub fn scratchElems(self: QmmPlan, m: u32, n: u32) ext.Error!usize {
-        if (self.split_k == 1 or self.usesExternalQvmSplitKReduce()) return 0;
+        if (self.split_k == 1 or self.isQvmSplitK()) return 0;
         const mn = std.math.mul(usize, m, n) catch return ext.Error.InvalidShape;
         return std.math.mul(usize, mn, self.split_k) catch return ext.Error.InvalidShape;
     }
@@ -1603,8 +1724,7 @@ pub const QmmPlan = struct {
     pub fn scratchBytes(self: QmmPlan, m: u32, n: u32) ext.Error!usize {
         const elems = try self.scratchElems(m, n);
         if (elems == 0) return 0;
-        const elem_bytes: usize = if (self.partialDType() == .float16) 2 else @sizeOf(f32);
-        return std.math.mul(usize, elems, elem_bytes) catch return ext.Error.InvalidShape;
+        return std.math.mul(usize, elems, @sizeOf(f32)) catch return ext.Error.InvalidShape;
     }
 };
 
@@ -3474,20 +3594,17 @@ const qmm_all_affine_nax_contract: op_contract.OpContract(QmmArg, QmmAllAffineNa
 };
 
 const SplitKAccumArg = enum { partials, y };
-const SplitKAccumRoute = enum { accum_f16, accum_bf16, accum_f32, qvm_accum_f16 };
-const SplitKAccumDims = struct { m: u32, n: u32, split_k: u32, dtype: FloatDType, is_qvm: bool = false };
+const SplitKAccumRoute = enum { accum_f16, accum_bf16, accum_f32 };
+const SplitKAccumDims = struct { m: u32, n: u32, split_k: u32, dtype: FloatDType };
 /// Both kinds of GPU run this kernel, so it lives in the unit that compiles without Metal 4.
 pub const SPLITK_ACCUM_UNIT: metal_units.UnitId = .kg_gather_quantized_qmm;
 const SPLITK_ACCUM_F16_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_float16_float32";
 const SPLITK_ACCUM_BF16_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_bfloat16_float32";
 const SPLITK_ACCUM_F32_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_float32_float32";
-const QVM_SPLITK_ACCUM_F16_SPK8_KERNEL: [:0]const u8 = "qvm_splitk_accum_float16_spk_8";
-const QVM_SPLITK_ACCUM_F16_SPK32_KERNEL: [:0]const u8 = "qvm_splitk_accum_float16_spk_32";
 
 fn splitKAccumDims(facts: *const op_contract.Facts(SplitKAccumArg), d: SplitKAccumDims) op_contract.Error!op_contract.Need(SplitKAccumArg, SplitKAccumDims) {
     if (d.m == 0 or d.n == 0 or d.split_k < 2) return error.InvalidShape;
-    const expected_partials_dt: ext.DType = if (d.is_qvm) .float16 else .float32;
-    if (facts.get(.partials).?.dtype != expected_partials_dt) return error.InvalidDType;
+    if (facts.get(.partials).?.dtype != .float32) return error.InvalidDType;
     if (facts.get(.y).?.dtype != d.dtype.toDType()) return error.InvalidDType;
     const mn = try op_contract.checkedMulU64(d.m, d.n);
     return .{ .dims = d, .elems = .init(.{ .partials = try op_contract.checkedMulU64(mn, d.split_k), .y = mn }) };
@@ -3495,14 +3612,13 @@ fn splitKAccumDims(facts: *const op_contract.Facts(SplitKAccumArg), d: SplitKAcc
 
 const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
     .args = .init(.{
-        .partials = stockArg(SplitKAccumRoute, .buffer_ro, .fromSlice(&.{ .float16, .float32 })),
+        .partials = stockArg(SplitKAccumRoute, .buffer_ro, .only(.float32)),
         .y = stockArg(SplitKAccumRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
     }),
     .kernels = .init(.{
         .accum_f16 = &.{SPLITK_ACCUM_F16_KERNEL},
         .accum_bf16 = &.{SPLITK_ACCUM_BF16_KERNEL},
         .accum_f32 = &.{SPLITK_ACCUM_F32_KERNEL},
-        .qvm_accum_f16 = &.{ QVM_SPLITK_ACCUM_F16_SPK8_KERNEL, QVM_SPLITK_ACCUM_F16_SPK32_KERNEL },
     }),
     .dims = splitKAccumDims,
 };
@@ -3604,10 +3720,9 @@ pub fn encodeQmm(
     };
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
 
-    // Pre-validate and pre-compile pass 2 for transposed split-K and f16 qvm_splitk before encoding pass 1.
-    const needs_f16_qvm_accum = plan.isQvmSplitK() and plan.dtype == .float16;
-    const needs_accum = (plan.transpose and plan.split_k > 1) or needs_f16_qvm_accum;
-    const accum_route: SplitKAccumRoute = if (needs_f16_qvm_accum) .qvm_accum_f16 else switch (plan.dtype) {
+    // Pre-validate and pre-compile pass 2 for transposed split-K before encoding pass 1.
+    const needs_accum = plan.transpose and plan.split_k > 1;
+    const accum_route: SplitKAccumRoute = switch (plan.dtype) {
         .float16 => .accum_f16,
         .bfloat16 => .accum_bf16,
         .float32 => .accum_f32,
@@ -3620,7 +3735,6 @@ pub fn encodeQmm(
             .n = @intCast(n),
             .split_k = plan.split_k,
             .dtype = plan.dtype,
-            .is_qvm = needs_f16_qvm_accum,
         });
     } else null;
     const accum_pso = if (needs_accum)
@@ -3722,21 +3836,6 @@ pub fn encodeQmm(
             try enc.setValue(i32, &final_block_size, 14);
         }
         try enc.launchThreadgroups(ticket, plan.grid, plan.group_dims);
-        if (!needs_f16_qvm_accum) return;
-
-        enc.memoryBarrierBuffers();
-        const av = accum_v.?;
-        const apso = accum_pso.?;
-        const total_u32: u32 = std.math.mul(u32, accum_m, n_u32) catch return ext.Error.InvalidShape;
-        try enc.bindPipeline(av.ticket(), apso);
-        try enc.setTensorReadOnly(dst, 0);
-        try enc.setTensor(y_out, 1);
-        try enc.setValue(u32, &total_u32, 2);
-        if (plan.split_k == 32) {
-            try enc.launchThreadgroups(av.ticket(), .{ root.types.ceilDiv(total_u32, 8), 1, 1 }, .{ 32, 8, 1 });
-        } else {
-            try enc.launchThreads(av.ticket(), .{ total_u32, 1, 1 }, .{ @min(total_u32, apso.max_tg_threads), 1, 1 });
-        }
         return;
     }
 

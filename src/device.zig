@@ -22,34 +22,6 @@ pub const DeviceInfo = hal.DeviceInfo;
 pub const FnConstants = hal.FnConstants;
 pub const PrecompiledEntry = hal.PrecompiledEntry;
 
-const EagerV2State = enum(u8) {
-    unset = 0,
-    off = 1,
-    on = 2,
-};
-
-// Single-process caller-serialized write-once toggle (plain state, zero atomics/mutex).
-// Every GPU/worker reader executes strictly after top-level Device/test init latches.
-var g_eager_v2_state: EagerV2State = .unset;
-
-/// Single Zig-side reader for the process-wide `QS_EAGER_V2` toggle.
-pub fn isEagerV2Enabled() bool {
-    return g_eager_v2_state == .on;
-}
-
-/// Write-once host latch (private to `device.zig`; `Device.initWithVTable` is the sole writer).
-/// Matching repeats are no-ops; opposite-value calls fail closed with `InvalidEnvValue`
-/// as a returned error only (no second stored error slot). Backend-side C mirrors latch
-/// inside `vt.deviceInitDefault(cfg, ...)` before `Device.initWithVTable` publishes host state.
-fn latchEagerV2(enabled: bool) Error!void {
-    const desired: EagerV2State = if (enabled) .on else .off;
-    if (g_eager_v2_state != .unset) {
-        if (g_eager_v2_state == desired) return;
-        return Error.InvalidEnvValue;
-    }
-    g_eager_v2_state = desired;
-}
-
 pub fn lastError() []const u8 {
     const env_err = config.lastEnvError();
     if (env_err.len > 0) return env_err;
@@ -86,25 +58,18 @@ pub const Device = struct {
         return initWithVTable(try hal.getVTableChecked(kind));
     }
 
-    /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, latches
-    /// the temporary process-wide `QS_EAGER_V2` toggle from that snapshot, joins the opened
+    /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, joins the opened
     /// hardware device to its probed `quickdevice` profile (`DeviceFacts`), and fills
     /// `info.max_buffer_bytes` and `info.recommended_working_set_bytes` from that profile.
     pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
         device_facts.clearJoinDiag();
         const env = try config.snapshot();
-        const eager_v2 = env.eager_v2;
-        const desired: EagerV2State = if (eager_v2) .on else .off;
-        if (g_eager_v2_state != .unset and g_eager_v2_state != desired) {
-            return Error.InvalidEnvValue;
-        }
         var info: DeviceInfo = .{};
         const backend_cfg: hal.BackendConfig = .{
-            .flags = if (eager_v2) hal.BACKEND_CONFIG_FLAG_EAGER_V2 else 0,
+            .flags = 0,
         };
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
-        try latchEagerV2(eager_v2);
         const report: quickdevice.ProbeReport = .{
             .total_memory_bytes = info.memory_size_bytes,
             .max_buffer_bytes = if (info.backend == .metal) info.observation.max_buffer_length else info.max_buffer_bytes,
@@ -125,18 +90,12 @@ pub const Device = struct {
         }
         device_facts.clearJoinDiag();
         const env = try config.snapshot();
-        const eager_v2 = env.eager_v2;
-        const desired: EagerV2State = if (eager_v2) .on else .off;
-        if (g_eager_v2_state != .unset and g_eager_v2_state != desired) {
-            return Error.InvalidEnvValue;
-        }
         var info: DeviceInfo = .{};
         const backend_cfg: hal.BackendConfig = .{
-            .flags = if (eager_v2) hal.BACKEND_CONFIG_FLAG_EAGER_V2 else 0,
+            .flags = 0,
         };
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
-        try latchEagerV2(eager_v2);
         facts.applyToDeviceInfo(&info);
         return .{ .vt = vt, .raw = raw, .info = info, .env = env, .facts = facts };
     }
@@ -418,6 +377,30 @@ pub const PipelineCache = struct {
         w1: std.atomic.Value(usize) = .init(0),
     };
 
+    /// Process-wide count of active foreground `dev.compileKernelFc` misses (`#1477`).
+    /// Background pre-warm pauses whenever `foregroundCompilingCount() > 0` so it never
+    /// contends with a live foreground request inside `MTLCompilerService`.
+    var g_fg_compiling: std.atomic.Value(u32) = .init(0);
+
+    pub fn foregroundCompilingCount() u32 {
+        return g_fg_compiling.load(.acquire);
+    }
+
+    /// Test-only seam to simulate an active foreground compile window for pre-warm backoff tests.
+    pub fn enterForegroundCompileForTest() void {
+        comptime {
+            if (!builtin.is_test) @compileError("PipelineCache.enterForegroundCompileForTest is test-only");
+        }
+        _ = g_fg_compiling.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn leaveForegroundCompileForTest() void {
+        comptime {
+            if (!builtin.is_test) @compileError("PipelineCache.leaveForegroundCompileForTest is test-only");
+        }
+        _ = g_fg_compiling.fetchSub(1, .release);
+    }
+
     allocator: std.mem.Allocator,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(u64, *CacheEntry) = .{},
@@ -542,6 +525,20 @@ pub const PipelineCache = struct {
         math_mode: MathMode,
         fc: *const FnConstants,
     ) Error!Pipeline {
+        return self.getOrCompileByKeyMode(false, dev, key, lang, source, fn_name_z, math_mode, fc);
+    }
+
+    fn getOrCompileByKeyMode(
+        self: *PipelineCache,
+        comptime is_background: bool,
+        dev: Device,
+        key: u64,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
         if (self.fastLookup(key)) |cached| return cached;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
@@ -551,6 +548,10 @@ pub const PipelineCache = struct {
                 return entry.pipe;
             }
         }
+        if (comptime !is_background) _ = g_fg_compiling.fetchAdd(1, .acq_rel);
+        defer if (comptime !is_background) {
+            _ = g_fg_compiling.fetchSub(1, .release);
+        };
         var compiled = try dev.compileKernelFc(lang, source, fn_name_z, math_mode, fc);
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -625,6 +626,21 @@ pub const PipelineCache = struct {
     ) Error!Pipeline {
         const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
         return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, fc);
+    }
+
+    /// Background pre-warm variant of `getOrCompileStaticFc` (`#1477`): never increments
+    /// `g_fg_compiling` and never holds `self.mu` across backend library open / PSO creation.
+    pub fn getOrCompileStaticFcBackground(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
+        return self.getOrCompileByKeyMode(true, dev, key, lang, source, fn_name_z, math_mode, fc);
     }
 
     /// What identifies a pipeline of an immutable static source (see `getOrCompileStatic`).

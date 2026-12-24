@@ -464,28 +464,27 @@ run_nvrtc_check() {
     local ktag="$2"
     local kmm="$3"
     local out_ptx="${TMP_DIR}/${ktag}_${kmm}_nvrtc_sm86.ptx"
-    qs_run_python_block python3 - "$NVRTC_LIB" "$INC_DIR/qs_kernel.h" "$ksrc" "$out_ptx" "$kmm" <<'PY'
+    qs_run_python_block python3 - "$NVRTC_LIB" "$INC_DIR/qs_kernel.h" "$ksrc" "$out_ptx" "$kmm" "$MATH_MODE_ARGS_TSV" <<'PY'
 import ctypes, sys
-lib_path, hdr_path, src_path, out_path, mode = sys.argv[1:6]
+lib_path, hdr_path, src_path, out_path, mode, args_tsv = sys.argv[1:7]
 hdr = open(hdr_path, "r", encoding="utf-8").read()
 src = open(src_path, "r", encoding="utf-8").read().replace('#include "qs_kernel.h"', hdr)
+nvrtc_flags = None
+for raw_line in open(args_tsv, "r", encoding="utf-8"):
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        continue
+    cols = line.split("\t")
+    if len(cols) >= 3 and cols[0] == "nvrtc" and cols[1] == mode:
+        nvrtc_flags = [tok.encode() for tok in cols[2].split()]
+        break
+if nvrtc_flags is None:
+    raise SystemExit(f"unsupported NVRTC math_mode: {mode}")
 nvrtc = ctypes.CDLL(lib_path)
 prog = ctypes.c_void_p()
 rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), b"qs_kernel.cu", 0, None, None)
 assert rc == 0, f"nvrtcCreateProgram failed: {rc}"
-if mode == "fast":
-    raw_opts = [b"--gpu-architecture=compute_86", b"--use_fast_math", b"-DQS_FAST_MATH=1"]
-elif mode == "precise":
-    raw_opts = [
-        b"--gpu-architecture=compute_86",
-        b"--fmad=false",
-        b"--prec-div=true",
-        b"--prec-sqrt=true",
-        b"--ftz=false",
-        b"-DQS_REQUIRE_PRECISE=1",
-    ]
-else:
-    raise SystemExit(f"unsupported NVRTC math_mode: {mode}")
+raw_opts = [b"--gpu-architecture=compute_86"] + nvrtc_flags
 opts = (ctypes.c_char_p * len(raw_opts))(*raw_opts)
 rc = nvrtc.nvrtcCompileProgram(prog, len(raw_opts), opts)
 if rc != 0:
@@ -592,24 +591,39 @@ if validate_manifest_math_modes_list "relaxed" "metal" 2>/dev/null; then
 fi
 echo "[kg-aot] negative fixture PASS: malformed manifest.tsv math_modes (empty / invalid / duplicate / relaxed / non-Metal mlx_safe) rejected"
 
-# Flag mapping matching `src/backend/math_mode.zig` (single owner).
+# Single-owner compiler flags read from `packages/groups/common/math-mode-args.tsv`
+# (byte-checked against `src/backend/math_mode.zig` by `qs-test`, #520 MM-3).
+MATH_MODE_ARGS_TSV="${ROOT_DIR}/packages/groups/common/math-mode-args.tsv"
+if [ ! -f "$MATH_MODE_ARGS_TSV" ]; then
+    echo "[kg-aot] ERROR: missing single-owner math-mode args file: ${MATH_MODE_ARGS_TSV}" >&2
+    exit 1
+fi
+
+lookup_math_mode_flags() {
+    local want_target="$1"
+    local want_mode="$2"
+    local t m flags
+    while IFS=$'\t' read -r t m flags; do
+        case "$t" in
+            ""|\#*) continue ;;
+        esac
+        if [ "$t" = "$want_target" ] && [ "$m" = "$want_mode" ]; then
+            printf '%s' "$flags"
+            return 0
+        fi
+    done < "$MATH_MODE_ARGS_TSV"
+    return 1
+}
+
 metal_mm_flags_for_mode() {
     local mode="$1"
-    case "$mode" in
-        fast)
-            METAL_MM_FLAGS=(-fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1)
-            ;;
-        precise)
-            METAL_MM_FLAGS=(-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1)
-            ;;
-        mlx_safe)
-            METAL_MM_FLAGS=(-fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1)
-            ;;
-        *)
-            echo "[kg-aot] ERROR: unsupported Metal math_mode '${mode}'" >&2
-            return 1
-            ;;
-    esac
+    local raw
+    if ! raw="$(lookup_math_mode_flags "metal_cli" "$mode")" || [ -z "$raw" ]; then
+        echo "[kg-aot] ERROR: unsupported Metal math_mode '${mode}'" >&2
+        return 1
+    fi
+    # shellcheck disable=SC2206
+    METAL_MM_FLAGS=($raw)
 }
 
 # Portable (CUDA / NVPTX / NVRTC) modes: strictly a superset of main's baseline (`precise`)
@@ -666,18 +680,13 @@ fi
 
 portable_clang_mm_flags_for_mode() {
     local mode="$1"
-    case "$mode" in
-        fast)
-            PORTABLE_MM_FLAGS=(-DQS_FAST_MATH=1)
-            ;;
-        precise)
-            PORTABLE_MM_FLAGS=(-fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1)
-            ;;
-        *)
-            echo "[kg-aot] ERROR: unsupported portable math_mode '${mode}'" >&2
-            return 1
-            ;;
-    esac
+    local raw
+    if ! raw="$(lookup_math_mode_flags "zig_nvptx" "$mode")" || [ -z "$raw" ]; then
+        echo "[kg-aot] ERROR: unsupported portable math_mode '${mode}'" >&2
+        return 1
+    fi
+    # shellcheck disable=SC2206
+    PORTABLE_MM_FLAGS=($raw)
 }
 
 verify_metal_math_mode_probe() {
@@ -925,8 +934,9 @@ PY
         "$METAL_BIN" -std=metal3.2 -I"$INC_DIR" -c "${TMP_DIR}/bad_bf16.metal" -o "${TMP_DIR}/bad.air"
 
     cp "$BAD_FAST_IN_PRECISE" "${TMP_DIR}/bad_fp.metal"
+    metal_mm_flags_for_mode "precise"
     expect_compile_error "Metal QS_FAST_MATH+QS_REQUIRE_PRECISE" "$FAST_PRECISE_ERR_RE" \
-        "$METAL_BIN" -std=metal3.2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -I"$INC_DIR" -c "${TMP_DIR}/bad_fp.metal" -o "${TMP_DIR}/bad_fp.air"
+        "$METAL_BIN" -std=metal3.2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -c "${TMP_DIR}/bad_fp.metal" -o "${TMP_DIR}/bad_fp.air"
 
     echo "[kg-aot] Metal AOT compile finished (${METAL_QK_COUNT} .qk.hpp, ${METAL_QKH_COUNT} .qkh.hpp, ${METAL_UNIT_COUNT} generated fusion kernel(s); compile-only, no precision claim)"
 elif [ "$MODE" = "zig-cuda" ]; then

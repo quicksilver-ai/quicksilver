@@ -3,7 +3,7 @@
 //!
 //! Zero MLX dependency. High-level backend-agnostic API (`Context`, `Device`, `Stream`, `Buffer`,
 //! `Arena`, `Tensor`, `Event`, `Encoder`, `ReplayGraph`, `CustomKernel`, `ops`) backed by a
-//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 7`):
+//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 8`):
 //!   - `metal` (`quickmetal`): Apple Metal 3.2 / 4.x (NAX MPP) on macOS / Apple Silicon — live backend (built-in and plugin)
 //!   - `cuda` (`quickcuda`): NVIDIA CUDA Driver + NVRTC on 64-bit Linux/WSL — live backend (built-in and plugin)
 //!   - `rdna4_hsa` (`quickrdna4`): Direct AMD RDNA 4 (GFX12) over `/dev/kfd` HSA AQL + HSACO — portable VTable contract stub
@@ -18,6 +18,7 @@ pub const capability = @import("capability");
 pub const quickdevice = @import("quickdevice");
 pub const qsenv = @import("qsenv");
 pub const config = @import("config.zig");
+pub const version = @import("version.zig");
 pub const ext = @import("ext/root.zig");
 pub const kernel_groups = struct {
     const kg_impl = @import("kernel_groups/registry.zig");
@@ -331,6 +332,7 @@ test {
     _ = types;
     _ = plugin_boundary;
     _ = mlx.host_f64_ops;
+    _ = mlx.host_view;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;
     _ = ops;

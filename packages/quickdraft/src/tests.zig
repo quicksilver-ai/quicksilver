@@ -164,16 +164,17 @@ test "quickdraft.verify: branching greedy verify, EOS guard, token budget cap, a
     try std.testing.expectEqualSlices(u16, &.{ 0, 2 }, cap_vr.acceptedNodes());
     try std.testing.expectEqualSlices(i32, &.{ 30, 50 }, cap_vr.emittedTokens());
 
-    // Precomputed stochastic verify compatibility check.
-    const t_probs = [_]f32{ 1.0, 0.1, 0.5, 0.0, 0.0 };
-    const fallbacks = [_]i32{ 11, 22, 77, 44, 55 };
-    const u_draws = [_]f32{ 0.0, 0.5, 0.5, 0.5, 0.2 };
-    const sr = try qd.verifySpeculative(&tree, &t_probs, &fallbacks, &u_draws);
-    try std.testing.expectEqualSlices(u16, &.{ 0, 2 }, sr.acceptedNodes());
-    try std.testing.expectEqualSlices(i32, &.{ 30, 77 }, sr.emittedTokens());
+    // #465 addendum: biased precomputed/residual verifier family is deleted.
+    try std.testing.expect(!@hasDecl(qd, "verifyStochasticPrecomputed"));
+    try std.testing.expect(!@hasDecl(qd, "verifyBatchStochasticPrecomputed"));
+    try std.testing.expect(!@hasDecl(qd, "verifySpeculative"));
+    try std.testing.expect(!@hasDecl(qd, "computeResidualProbs"));
+    try std.testing.expect(!@hasDecl(qd, "sampleResidual"));
+    try std.testing.expect(!@hasDecl(qd.c_abi, "qd_verify_stochastic_precomputed"));
+    try std.testing.expect(!@hasDecl(qd.c_abi, "qd_verify_residual_sample"));
 }
 
-test "quickdraft.verify: Philox4x32 bit-exact determinism and residual NaN/zero-mass safety" {
+test "quickdraft.verify: Philox4x32 bit-exact determinism and single EOS rule parity" {
     const r1 = qd.Philox4x32.init(.{ .request_id = 42, .round_id = 7 });
     const r2 = qd.Philox4x32.init(.{ .request_id = 42, .round_id = 7 });
     const r3 = qd.Philox4x32.init(.{ .request_id = 42, .round_id = 8 });
@@ -188,24 +189,36 @@ test "quickdraft.verify: Philox4x32 bit-exact determinism and residual NaN/zero-
     }
     try std.testing.expect(r1.nextU32(0) != r3.nextU32(0));
 
-    // Exact residual calculation: p=[0.4, 0.3, 0.2, 0.1], q=[0.1, 0.5, 0.3, 0.1]
-    // max(0, p-q) = [0.3, 0, 0, 0] -> normalized = [1.0, 0, 0, 0], Z = 0.3.
-    const p = [_]f32{ 0.4, 0.3, 0.2, 0.1 };
-    const q = [_]f32{ 0.1, 0.5, 0.3, 0.1 };
-    var res_out: [4]f32 = undefined;
-    const z = try qd.computeResidualProbs(&p, &q, &res_out);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.3), z, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), res_out[0], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), res_out[1], 1e-6);
-
-    // Zero-mass residual (`p == q`) and NaN draft row fall back cleanly to normalized target (zero NaN!).
-    const q_nan = [_]f32{ 0.25, std.math.nan(f32), 0.25, 0.25 };
-    const z_eq = try qd.computeResidualProbs(&p, &p, &res_out);
-    try std.testing.expectEqual(@as(f32, 0.0), z_eq);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.4), res_out[0], 1e-6);
-    const z_nan = try qd.computeResidualProbs(&p, &q_nan, &res_out);
-    try std.testing.expectEqual(@as(f32, 0.0), z_nan);
-    for (res_out) |v| try std.testing.expect(std.math.isFinite(v));
+    // One EOS rule across greedy and stochastic: root(0) -> child 1 (tok=1) -> child 2 (tok=2=EOS) -> child 3 (tok=3).
+    // When target puts 100% probability on tok=1 at root and tok=2 (EOS) at node 1, BOTH greedy and stochastic
+    // stop at terminal_node=1, accepted_nodes={0, 1}, emitted={1, 2}, bonus_token=2, stopped_on_eos=true.
+    const V: usize = 4;
+    const eos_tree = try qd.TreeDraft.fromLinearDraft(0, &.{ 1, 2, 3 });
+    const greedy_targets = [_]i32{ 1, 2, 3, 0 };
+    const g_eos = try qd.verifyGreedyWithOptions(&eos_tree, &greedy_targets, .{ .eos_tokens = &.{2} });
+    var t_probs: [4 * V]f32 = @splat(0.0);
+    t_probs[0 * V + 1] = 1.0;
+    t_probs[1 * V + 2] = 1.0;
+    t_probs[2 * V + 3] = 1.0;
+    t_probs[3 * V + 0] = 1.0;
+    const s_eos = try qd.verifyStochasticFullVocab(
+        &eos_tree,
+        V,
+        &t_probs,
+        null,
+        .point_mass,
+        .{ .request_id = 99, .round_id = 1 },
+        .{ .eos_tokens = &.{2} },
+        null,
+    );
+    try std.testing.expect(g_eos.stopped_on_eos);
+    try std.testing.expect(s_eos.stopped_on_eos);
+    try std.testing.expectEqual(g_eos.terminal_node, s_eos.terminal_node);
+    try std.testing.expectEqual(g_eos.bonus_token, s_eos.bonus_token);
+    try std.testing.expectEqualSlices(u16, g_eos.acceptedNodes(), s_eos.acceptedNodes());
+    try std.testing.expectEqualSlices(i32, g_eos.emittedTokens(), s_eos.emittedTokens());
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1 }, s_eos.acceptedNodes());
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2 }, s_eos.emittedTokens());
 }
 
 test "quickdraft.verify: exact distribution invariance (linear Leviathan & branching SpecInfer)" {
@@ -233,6 +246,7 @@ test "quickdraft.verify: exact distribution invariance (linear Leviathan & branc
             V,
             &t_rows_lin,
             &d_rows_lin,
+            .q_rows,
             .{ .request_id = 2002, .round_id = @intCast(t) },
             .{},
             null,
@@ -261,6 +275,7 @@ test "quickdraft.verify: exact distribution invariance (linear Leviathan & branc
             V,
             &t_rows_tree,
             null,
+            .point_mass,
             .{ .request_id = 3003, .round_id = @intCast(t) },
             .{},
             null,
@@ -273,6 +288,79 @@ test "quickdraft.verify: exact distribution invariance (linear Leviathan & branc
         const emp: f64 = @as(f64, @floatFromInt(counts_tree[vi])) / @as(f64, @floatFromInt(trials));
         try std.testing.expect(@abs(emp - @as(f64, p_target[vi])) < 0.012);
     }
+}
+
+test "quickdraft.verify (#465): ProposalKind validation and batch seed derived from (slot_handle, round)" {
+    const V: usize = 4;
+    const tree = try qd.TreeDraft.fromLinearDraft(0, &.{1});
+    const t_rows = [_]f32{ 0.4, 0.3, 0.2, 0.1, 0.4, 0.3, 0.2, 0.1 };
+    const q_good = [_]f32{ 0.25, 0.25, 0.25, 0.25, 0.1, 0.5, 0.3, 0.1 };
+    const seed: qd.VerifySeed = .{ .request_id = 7, .round_id = 1 };
+
+    // 1. point_mass refuses non-null q rows; q_rows refuses null q rows.
+    try std.testing.expectError(
+        qd.VerifyError.InvalidProposal,
+        qd.verifyStochasticFullVocab(&tree, V, &t_rows, &q_good, .point_mass, seed, .{}, null),
+    );
+    try std.testing.expectError(
+        qd.VerifyError.InvalidProposal,
+        qd.verifyStochasticFullVocab(&tree, V, &t_rows, null, .q_rows, seed, .{}, null),
+    );
+
+    // 2. q_rows refuses NaN, Inf, negative, unnormalized, and q[drafted_tok] == 0.
+    const bad_q_rows = [_][2 * V]f32{
+        .{ 0.25, 0.25, 0.25, 0.25, 0.1, std.math.nan(f32), 0.3, 0.1 }, // NaN
+        .{ 0.25, 0.25, 0.25, 0.25, 0.1, std.math.inf(f32), 0.3, 0.1 }, // +Inf
+        .{ 0.25, 0.25, 0.25, 0.25, -0.1, 0.6, 0.3, 0.2 }, // negative
+        .{ 0.25, 0.25, 0.25, 0.25, 0.1, 0.2, 0.2, 0.1 }, // sum = 0.6 != 1
+        .{ 0.25, 0.25, 0.25, 0.25, 0.5, 0.0, 0.3, 0.2 }, // q[drafted=1] == 0
+    };
+    for (bad_q_rows) |bad_q| {
+        try std.testing.expectError(
+            qd.VerifyError.InvalidProposal,
+            qd.verifyStochasticFullVocab(&tree, V, &t_rows, &bad_q, .q_rows, seed, .{}, null),
+        );
+    }
+
+    // 3. Batch stochastic verification derives seed from (slot_handle, round); refuses invalid handle or round == 0.
+    const bad_handle_slot = [_]qd.BatchVerifySlot{.{
+        .slot_handle = qd.Handle.invalid,
+        .round = 1,
+        .tree = &tree,
+    }};
+    try std.testing.expectError(
+        qd.VerifyError.InvalidSeed,
+        qd.verifyBatchStochasticFullVocab(&bad_handle_slot, V, &t_rows, null, .point_mass, &.{}, null),
+    );
+    const zero_round_slot = [_]qd.BatchVerifySlot{.{
+        .slot_handle = .{ .slot = 0, .generation = 1 },
+        .round = 0,
+        .tree = &tree,
+    }};
+    try std.testing.expectError(
+        qd.VerifyError.InvalidSeed,
+        qd.verifyBatchStochasticFullVocab(&zero_round_slot, V, &t_rows, null, .point_mass, &.{}, null),
+    );
+
+    const h: qd.Handle = .{ .slot = 3, .generation = 5 };
+    const good_slot = [_]qd.BatchVerifySlot{.{
+        .slot_handle = h,
+        .round = 9,
+        .tree = &tree,
+    }};
+    const bvr = try qd.verifyBatchStochasticFullVocab(&good_slot, V, &t_rows, &q_good, .q_rows, &.{}, null);
+    const direct = try qd.verifyStochasticFullVocab(
+        &tree,
+        V,
+        &t_rows,
+        &q_good,
+        .q_rows,
+        .{ .request_id = h.toU64(), .round_id = 9 },
+        .{},
+        null,
+    );
+    try std.testing.expectEqualSlices(i32, direct.emittedTokens(), bvr.results[0].emittedTokens());
+    try std.testing.expectEqualSlices(u16, direct.acceptedNodes(), bvr.results[0].acceptedNodes());
 }
 
 // ── 3. Adaptive EV Width & Splash-Tree Planner ───────────────────────────────
@@ -787,30 +875,42 @@ test "quickdraft.c_abi: QdPlannerConfig defaults match SpecPlanner.init(.{})" {
     }
 }
 
-test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v2, stale round/handle & qd_last_error" {
+test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, ABI refusal, proposal_kind & qd_last_error" {
     const c = qd.c_abi;
 
-    // Pinned ABI v2 layout checks matching `include/quickdraft.h`.
+    // Pinned ABI v3 layout checks matching `include/quickdraft.h`.
     try std.testing.expectEqual(@as(usize, 3104), @sizeOf(c.QdVerifyResult));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(c.QdVerifyResult, "accepted_nodes"));
     try std.testing.expectEqual(@as(usize, 1040), @offsetOf(c.QdVerifyResult, "emitted_tokens"));
     try std.testing.expectEqual(@as(usize, 3088), @offsetOf(c.QdVerifyResult, "slot_handle"));
     try std.testing.expectEqual(@as(usize, 3096), @offsetOf(c.QdVerifyResult, "round"));
-    try std.testing.expectEqual(@as(usize, 28), @sizeOf(c.QdPlannerConfig));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(c.QdPlannerConfig));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(c.QdPlannerConfig, "abi_version"));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(c.QdWidthDecision));
     try std.testing.expectEqual(@as(usize, 6184), @sizeOf(c.QdSplashBudgetResult));
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(c.QdSlotConfig));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(c.QdSlotConfig));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c.QdSlotConfig, "abi_version"));
     try std.testing.expectEqual(@as(usize, 784), @sizeOf(c.QdPackedBatchInfo));
     try std.testing.expectEqual(@as(usize, 1056), @sizeOf(c.QdSlotKvOp));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(c.QdSlotKvOp, "compact_src_rows"));
 
-    // Version exports.
-    try std.testing.expectEqual(@as(u32, 2), c.qd_abi_version());
+    // Version exports and old-ABI refusal (v2 and 0 refused; v3 accepted).
+    try std.testing.expectEqual(@as(u32, 3), c.qd_abi_version());
     try std.testing.expectEqual(c.QD_VERSION_PACKED, c.qd_version());
-    try std.testing.expectEqualStrings("0.2.0", std.mem.span(c.qd_version_string()));
+    try std.testing.expectEqualStrings("0.3.0", std.mem.span(c.qd_version_string()));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(2));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=3") != null);
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(0));
+    try std.testing.expectEqual(c.QD_OK, c.qd_check_abi(c.QD_ABI_VERSION));
     try std.testing.expectEqualStrings("", std.mem.span(c.qd_last_error()));
 
-    // Tree + Verify via C ABI.
+    // Old ABI version refused in qd_planner_create.
+    var bad_planner_cfg: c.QdPlannerConfig = .{};
+    bad_planner_cfg.abi_version = 2;
+    try std.testing.expectEqual(@as(?*c.QdPlanner, null), c.qd_planner_create(&bad_planner_cfg));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=3") != null);
+
+    // Tree + Verify via C ABI (greedy + stochastic vocab with QdProposalKind).
     const t = c.qd_tree_create() orelse return error.UnexpectedNull;
     defer c.qd_tree_destroy(t);
     try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(t, 10));
@@ -827,6 +927,21 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v2, 
     try std.testing.expectEqual(@as(u32, 3), vres.accepted_nodes_len);
     try std.testing.expectEqual(@as(u32, 3), vres.emitted_len);
     try std.testing.expectEqual(@as(i32, 99), vres.bonus_token);
+
+    // Stochastic vocab C ABI: proposal_kind validation.
+    const t_sv = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(t_sv);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(t_sv, 0));
+    var sv_c1: u16 = 0;
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_add_child(t_sv, 0, 1, 0.5, &sv_c1));
+    const sv_tp = [_]f32{ 0.4, 0.3, 0.2, 0.1, 0.4, 0.3, 0.2, 0.1 };
+    const sv_qp = [_]f32{ 0.25, 0.25, 0.25, 0.25, 0.1, 0.5, 0.3, 0.1 };
+    var sv_out: c.QdVerifyResult = .{};
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, &sv_qp, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, 0, &sv_out));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, c.QD_PROPOSAL_Q_ROWS, 7, 1, null, 0, 0, &sv_out));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, 99, 7, 1, null, 0, 0, &sv_out));
+    try std.testing.expectEqual(c.QD_OK, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, 0, &sv_out));
+    try std.testing.expectEqual(c.QD_OK, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, &sv_qp, c.QD_PROPOSAL_Q_ROWS, 7, 1, null, 0, 0, &sv_out));
 
     // Planner via C ABI.
     const pl = c.qd_planner_create(null) orelse return error.UnexpectedNull;
@@ -853,9 +968,20 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v2, 
     try std.testing.expectEqual(@as(u8, 2), matched_ord);
     try std.testing.expectEqualSlices(i32, &.{ 7, 8, 9 }, &draft_out);
 
-    // Batch pool via C ABI v2.
+    // Batch pool via C ABI v3: old ABI version refused before touching pool.
     const pool = c.qd_batch_pool_create(8) orelse return error.UnexpectedNull;
     defer c.qd_batch_pool_destroy(pool);
+
+    const old_abi_slot_cfg = c.QdSlotConfig{
+        .initial_kv_pos = 16,
+        .max_new_tokens = 64,
+        .anchor_token = 10,
+        .drafter_kind = 2,
+        .abi_version = 2,
+    };
+    var slot_h: u64 = c.QD_HANDLE_INVALID;
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_batch_pool_register_slot(pool, &old_abi_slot_cfg, &slot_h));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=3") != null);
 
     // Registering controller-backed kind without an attached controller returns QD_ERR_INVALID_STATE.
     const bad_cfg = c.QdSlotConfig{
@@ -864,7 +990,6 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v2, 
         .anchor_token = 10,
         .drafter_kind = 0, // dflash2 (unattached)
     };
-    var slot_h: u64 = c.QD_HANDLE_INVALID;
     try std.testing.expectEqual(c.QD_ERR_INVALID_STATE, c.qd_batch_pool_register_slot(pool, &bad_cfg, &slot_h));
     try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
 

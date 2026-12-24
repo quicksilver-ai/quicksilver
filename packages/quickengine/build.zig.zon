@@ -1,0 +1,16 @@
+.{
+    .name = .quickengine,
+    .version = "0.4.0",
+    .fingerprint = 0x3a344195933af2cb,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+        "quickpack.yaml",
+    },
+    .dependencies = .{
+        .qslifecycle = .{ .path = "../qslifecycle" },
+    },
+}

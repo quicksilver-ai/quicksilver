@@ -70,9 +70,10 @@ int qs_ext_init_backend(int backend_kind);
 // runtime teardown lock (with the runtime already quiesced): `deinit` may only free host memory
 // and existing `mlx_array` handles, and must not call `qs_ext_shutdown`, `qs_ext_init_backend`,
 // or any `mlx_*` op that re-enters runtime initialization.
-// Any caller session invoking plugin ops on a standalone Context must finish before
-// `qs_ext_shutdown`. Arrays may be freed after `qs_ext_shutdown` returns, but an array free must
-// not run concurrently with `qs_ext_shutdown`.
+// Any caller session invoking plugin ops on a standalone Context—and any standalone ReplayGraph
+// (`qs_ext_graph_create` or Zig `ReplayGraph`) that recorded plugin ops—must finish (and be
+// cleared or destroyed) before `qs_ext_shutdown`. Arrays may be freed after `qs_ext_shutdown`
+// returns, but an array free must not run concurrently with `qs_ext_shutdown`.
 // Returns 0 on success; -1 while readers are still live (leaving both the frozen registry and the
 // active runtime untouched so the call may be safely retried) or if already shut down.
 // On success, the global registry stays permanently Closed; subsequent registry calls
@@ -204,6 +205,7 @@ int qs_mlx_array_writable_data(void** out, void* array_ctx);
 // - A single buffer or arena may be bound to at most 511 concurrently uncommitted Quicksilver
 //   command buffers (and at most 511 concurrent non-timeline/foreign command buffers in total);
 //   attempting a 512th concurrent bind fails with a busy error (`Error.Busy`) rather than panicking.
+// - Returned arenas are not wired; the caller wires them if long-lived residency is required.
 void* qs_ext_arena_create(size_t capacity_bytes);
 void qs_ext_arena_destroy(void* arena);
 void qs_ext_arena_reset(void* arena);
@@ -211,6 +213,11 @@ size_t qs_ext_arena_used(void* arena);
 size_t qs_ext_arena_high_water(void* arena);
 
 // Zero-allocation ReplayGraph (records all dispatches inside an active session and replays in <0.1 ms).
+// Lifetime contract (#265): a ReplayGraph stores raw non-retaining pipeline and buffer handles;
+// callers must keep every recorded pipeline, buffer, arena, and plugin op alive until
+// `qs_ext_graph_destroy` (or `ReplayGraph.clear`/`deinit`). In particular, any standalone
+// ReplayGraph that recorded a plugin op (via `replay_graph_raw` or an attached `encoder_raw`)
+// must be cleared or destroyed before `qs_ext_shutdown()`.
 void* qs_ext_graph_create(void);
 void qs_ext_graph_destroy(void* graph);
 size_t qs_ext_graph_cmd_count(void* graph);

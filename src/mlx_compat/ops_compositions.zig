@@ -180,6 +180,10 @@ pub fn mlx_isclose(
     s: mlx_stream,
 ) callconv(.c) c_int {
     if (a.ctx == null or b.ctx == null) return mlx.failErr("[isclose] null input");
+    const is_f64 = (mlx.mlx_array_dtype(a) == .float64 or mlx.mlx_array_dtype(b) == .float64);
+    if (is_f64 and !mlx.isCpuStream(s)) return mlx.failErr("[isclose] float64 is not supported on the GPU");
+    // Match Stock MLX `ops.cpp:3651-3653`: `atol` and `rtol` are created as `float32` scalars even
+    // for `float64` inputs (promotes with `a`/`b` after f32 rounding).
     const atol_arr = mlx.mlx_array_new_float(@floatCast(atol));
     defer _ = mlx.mlx_array_free(atol_arr);
     const rtol_arr = mlx.mlx_array_new_float(@floatCast(rtol));
@@ -359,6 +363,13 @@ pub fn mlx_number_of_elements(
         const d = mlx.mlx_array_new_double(val);
         defer _ = mlx.mlx_array_free(d);
         return mlx.mlx_array_set(res, d);
+    }
+    if (dtype == .float16) {
+        // Match Stock MLX `NumberOfElements::eval` (`common.cpp:104`): single f64 -> f16 rounding.
+        var h: f16 = @floatCast(val);
+        const src = mlx.mlx_array_new_data(&h, null, 0, .float16);
+        defer _ = mlx.mlx_array_free(src);
+        return mlx.mlx_array_set(res, src);
     }
     if (dtype == .int32 or dtype == .int64 or dtype == .uint32 or dtype == .uint64 or dtype == .int16 or dtype == .uint16 or dtype == .int8 or dtype == .uint8 or dtype == .bool_) {
         var v_i64: i64 = @intFromFloat(val);

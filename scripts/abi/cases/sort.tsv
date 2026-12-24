@@ -25,10 +25,17 @@ sort.stock.nc_neg_stride.f16	mlx_slice+mlx_sort_axis	sort_stock	5	float16	3x65	2
 sort.stock.nc_3d_mid.f32	mlx_argsort_axis	sort_stock	6	float32	2x35x3	23
 sort.stock.nc_3d_mid_mb.f16	mlx_sort_axis	sort_stock	7	float16	2x2049x3	23
 sort.stock.bool	mlx_sort_axis	sort_stock	1	bool	2x65	23
+sort.stock.bool_idx	mlx_argsort_axis	sort_stock	0	bool	2x65	23
 sort.stock.u8	mlx_argsort_axis	sort_stock	0	uint8	2x65	23
+sort.stock.u8_val	mlx_sort_axis	sort_stock	1	uint8	2x65	23
 sort.stock.i8	mlx_sort_axis	sort_stock	1	int8	2x65	23
+sort.stock.i8_idx	mlx_argsort_axis	sort_stock	0	int8	2x65	23
 sort.stock.u16	mlx_argsort_axis	sort_stock	0	uint16	2x65	23
+sort.stock.u16_val	mlx_sort_axis	sort_stock	1	uint16	2x65	23
 sort.stock.i16	mlx_sort_axis	sort_stock	1	int16	2x65	23
+sort.stock.i16_idx	mlx_argsort_axis	sort_stock	0	int16	2x65	23
+sort.stock.i64_val	mlx_sort_axis	sort_stock	1	int64	2x65	23
+sort.stock.u64_idx	mlx_argsort_axis	sort_stock	0	uint64	2x65	23
 mlx_argpartition_axis	mlx_argpartition_axis	argpartition_axis	-	float32	2x17	23
 omlx.argpartition.router	mlx_argpartition_axis	argpartition_last	8	bfloat16	8192x256	23
 omlx.argpartition.qsa_fallback	mlx_argpartition_axis	argpartition_last	512	float32	1x6144	23

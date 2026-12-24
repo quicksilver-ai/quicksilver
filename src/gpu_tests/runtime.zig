@@ -1320,7 +1320,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     }
 }
 
-test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
+test "gpu: T-P0-DEBUG-IMP (#481) primary stream uses lock-free encoder and cached IMP dispatch" {
     const msl =
         \\#include <metal_stdlib>
         \\using namespace metal;
@@ -1332,12 +1332,8 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
         \\}
     ;
 
-    const process_snap = try qs.config.snapshot();
-    const eager_v2 = process_snap.eager_v2;
-
     var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
     defer ctx.deinit();
-    try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
 
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "imp_gate_k", .precise);
     var out_buf = try ctx.allocBuffer(64);
@@ -1345,9 +1341,8 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     const out_u32 = out_buf.sliceAs(u32, 4).?;
 
     out_u32[0] = 0;
-    const addend: u32 = if (eager_v2) 42 else 7;
+    const addend: u32 = 42;
 
-    qs.encoder.resetVerifyLiveStatsForTest();
     qs.backend.metal.resetEagerImpHitsForTest();
 
     const tt = qs.op_contract.mintTestTicket();
@@ -1355,7 +1350,7 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     defer cb.release();
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pso);
-    try enc.bindPipeline(tt, pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
+    try enc.bindPipeline(tt, pso); // consecutive identical PSO bind is deduplicated
     try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
     try enc.setBytes(&addend, @sizeOf(u32), 1);
     enc.memoryBarrierBuffers();
@@ -1365,25 +1360,10 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
 
     try std.testing.expectEqual(@as(u32, 0x100) + addend, out_u32[0]);
 
-    // Zig Encoder path proof (active in BOTH Debug and ReleaseFast test builds).
-    const vstats = qs.encoder.verifyLiveStatsForTest();
-    if (eager_v2) {
-        try std.testing.expect(vstats.fast_hits > 0);
-        try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
-    } else {
-        try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
-        try std.testing.expect(vstats.locked_hits > 0);
-    }
-
     // Metal C eager IMP cache proof (enabled on all test artifacts regardless of optimize mode).
     const hits = qs.backend.metal.eagerImpHitsForTest() orelse return error.SkipZigTest;
-    if (eager_v2) {
-        // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
-        // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
-        try std.testing.expectEqual(@as(u64, 5), hits);
-    } else {
-        try std.testing.expectEqual(@as(u64, 0), hits);
-    }
+    // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
+    try std.testing.expectEqual(@as(u64, 5), hits);
 }
 
 test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused" {
@@ -2697,4 +2677,184 @@ test "gpu: #1309 failed command buffer reports Metal status, NSError domain/code
         try std.testing.expectEqualSlices(f32, &.{ 7.0, 7.0, 7.0, 7.0 }, ok_ptr[0..4]);
         try case.finish();
     }
+}
+
+test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dispatchThreads promotion" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_484_scale_add(
+        \\    device const float* x [[buffer(0)]],
+        \\    constant float& alpha [[buffer(1)]],
+        \\    device float* y [[buffer(2)]],
+        \\    constant uint& n [[buffer(3)]],
+        \\    uint gid [[thread_position_in_grid]])
+        \\{
+        \\    if (gid < n) y[gid] = x[gid] * alpha + 1.0f;
+        \\}
+    ;
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_484_scale_add", .precise);
+
+    const Wrap = struct {
+        var vt: qs.backend.VTable = undefined;
+        var orig_batch: @TypeOf(qs.backend.metal.vtable.encReplayBatch.?) = undefined;
+        var batch_calls: usize = 0;
+
+        fn replayBatch(
+            enc_raw: *anyopaque,
+            cmds: [*]const qs.backend.ReplayCmd,
+            n_cmds: u32,
+            binds: [*]const qs.backend.ReplayBind,
+            n_binds: u32,
+            bytes_pool: ?[*]const u8,
+            bytes_pool_len: usize,
+            patches: ?[*]const qs.backend.ReplayPatchTensor,
+            n_patches: u32,
+            barrier_mode: u8,
+        ) qs.Error!void {
+            batch_calls += 1;
+            return orig_batch(enc_raw, cmds, n_cmds, binds, n_binds, bytes_pool, bytes_pool_len, patches, n_patches, barrier_mode);
+        }
+    };
+    Wrap.vt = ctx.dev.vt.*;
+    Wrap.orig_batch = ctx.dev.vt.encReplayBatch.?;
+    Wrap.vt.encReplayBatch = Wrap.replayBatch;
+    Wrap.batch_calls = 0;
+
+    const n: u32 = 64;
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x4840_0001 });
+    defer case.deinit();
+
+    var x_vals: [n]f32 = undefined;
+    for (0..n) |i| x_vals[i] = @as(f32, @floatFromInt(i)) * 0.5 - 4.0;
+    const x_op = try case.input("x", .float32, &.{@intCast(n)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &x_vals } });
+    const y_ref_op = try case.output("y_ref", .float32, &.{@intCast(n)}, .{ .layout = .packed_no_contract });
+    const y_baked_op = try case.output("y_baked", .float32, &.{@intCast(n)}, .{ .layout = .packed_no_contract });
+
+    const x_t = x_op.tensor;
+    const y_ref_t = y_ref_op.tensor;
+    const y_baked_t = y_baked_op.tensor;
+    const y_ref_s: [*]f32 = @ptrCast(@alignCast(y_ref_t.hostPtr().?));
+    const y_baked_s: [*]f32 = @ptrCast(@alignCast(y_baked_t.hostPtr().?));
+
+    // Record graph using a dynamic inline scalar at patch slot 1 (with non-zero offset 4 into an
+    // 8-byte inline pair to also exercise span_len + delta bounds inside qs_encoder_replay_batch)
+    // and divisible dispatchThreads (64, 1, 1) / tg (32, 1, 1) -> promoted to threadgroups (2, 1, 1).
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var rec_enc: qs.Encoder = .{ .vt = &Wrap.vt, .raw = null };
+    try rec_enc.attachRecorder(&graph);
+    const ticket = qs.op_contract.mintTestTicket();
+    var pso_wrapped = pso;
+    pso_wrapped.vt = &Wrap.vt;
+
+    const cap_pair = [2]f32{ 0.0, 1.0 };
+    const cap_alpha = try (try (try qs.Tensor.initInline(&cap_pair, &.{2}, .float32)).withPatch(1)).advanceBytes(4);
+    // Narrow capture tensor shape to 1 float (4 bytes) so recorded span_len == 4.
+    var cap_alpha_1 = cap_alpha;
+    cap_alpha_1.shape[0] = 1;
+    const cap_x = try x_t.withPatch(0);
+    const cap_y = try y_ref_t.withPatch(2);
+
+    rec_enc.setPipeline(pso_wrapped);
+    try rec_enc.setTensorReadOnly(cap_x, 0);
+    try rec_enc.setTensorReadOnly(cap_alpha_1, 1);
+    try rec_enc.setTensor(cap_y, 2);
+    try rec_enc.setBytes(std.mem.asBytes(&n).ptr, @sizeOf(u32), 3);
+    try rec_enc.launchThreads(ticket, .{ n, 1, 1 }, .{ 32, 1, 1 });
+
+    // Confirm bakeReplayBatch promoted (64,1,1)/(32,1,1) -> threadgroups (2,1,1)/(32,1,1).
+    try graph.bakeReplayBatch();
+    try std.testing.expect(graph.baked_valid);
+    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[0].use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, graph.baked_cmds.items[0].grid);
+
+    // Replay twice with different inline scalar values; verify 0-ULP match against unbaked path
+    // and verify every baked replay executes via qs_encoder_replay_batch (zero fallback).
+    for ([_]f32{ 3.5, -2.25 }, 0..) |alpha_val, step| {
+        @memset(y_ref_s[0..n], -999.0);
+        @memset(y_baked_s[0..n], -888.0);
+        const live_pair = [2]f32{ 123.0, alpha_val };
+        const alpha_t = try qs.Tensor.initInline(&live_pair, &.{2}, .float32);
+
+        // 1) Unbaked reference path
+        graph.baked_valid = false;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            const saved_vt = enc.vt;
+            enc.vt = &Wrap.vt;
+            defer enc.vt = saved_vt;
+            try graph.replayWithMode(&enc, &.{ x_t, alpha_t, y_ref_t }, .scheduled);
+            enc.vt = saved_vt;
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        // 2) Baked qs_encoder_replay_batch path
+        try graph.bakeReplayBatch();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            const saved_vt = enc.vt;
+            enc.vt = &Wrap.vt;
+            defer enc.vt = saved_vt;
+            try graph.replayWithMode(&enc, &.{ x_t, alpha_t, y_baked_t }, .scheduled);
+            enc.vt = saved_vt;
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+            try std.testing.expectEqual(step + 1, Wrap.batch_calls);
+        }
+        try std.testing.expectEqualSlices(f32, y_ref_s[0..n], y_baked_s[0..n]);
+        for (0..n) |i| {
+            const want = x_vals[i] * alpha_val + 1.0;
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(y_baked_s[i])));
+        }
+    }
+
+    // 3) Negative bounds inside qs_encoder_replay_batch:
+    //    - Inline patch shorter than delta + span_len (only 4 bytes when delta=4, span_len=4) -> Error.InvalidShape.
+    //    - Dual mtl_buf + inline_ptr on QsMetalPatchTensor -> Error.InvalidShape.
+    {
+        const short_bytes = std.mem.toBytes(@as(f32, 1.0));
+        const short_t = try qs.Tensor.initInline(&short_bytes, &.{1}, .float32);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        const saved_vt = enc.vt;
+        enc.vt = &Wrap.vt;
+        defer enc.vt = saved_vt;
+        try std.testing.expectError(qs.Error.InvalidShape, graph.replayWithMode(&enc, &.{ x_t, short_t, y_baked_t }, .scheduled));
+
+        const dual_patch = [_]qs.backend.ReplayPatchTensor{
+            .{ .mtl_buf = x_t.mtlBuf(), .byte_offset = 0, .inline_ptr = &short_bytes, .inline_len = 4 },
+        };
+        const replay_batch = qs.backend.metal.vtable.encReplayBatch.?;
+        try std.testing.expectError(qs.Error.InvalidShape, replay_batch(
+            enc.raw.?,
+            graph.baked_cmds.items.ptr,
+            @intCast(graph.baked_cmds.items.len),
+            graph.baked_binds.items.ptr,
+            @intCast(graph.baked_binds.items.len),
+            if (graph.bytes_pool.items.len > 0) graph.bytes_pool.items.ptr else null,
+            graph.bytes_pool.items.len,
+            &dual_patch,
+            1,
+            0,
+        ));
+        enc.vt = saved_vt;
+        enc.end();
+    }
+
+    var want_last: [n]f32 = undefined;
+    for (0..n) |i| want_last[i] = x_vals[i] * (-2.25) + 1.0;
+    try y_ref_op.expectEqual(f32, &want_last);
+    try y_baked_op.expectEqual(f32, &want_last);
+    try case.finish();
 }

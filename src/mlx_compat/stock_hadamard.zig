@@ -145,3 +145,216 @@ pub fn encode(ctx: *root.Context, enc: *ext.Encoder, dt: FloatDType, plan: Plan,
 fn gridDim(v: u64) ext.Error!u32 {
     return std.math.cast(u32, v) orelse ext.Error.InvalidShape;
 }
+
+// Stock `hadamard_matrices()` (`mlx/backend/common/hadamard.h:12-80`).
+const h12_str =
+    "+-++++++++++" ++
+    "--+-+-+-+-+-" ++
+    "+++-++----++" ++
+    "+---+--+-++-" ++
+    "+++++-++----" ++
+    "+-+---+--+-+" ++
+    "++--+++-++--" ++
+    "+--++---+--+" ++
+    "++----+++-++" ++
+    "+--+-++---+-" ++
+    "++++----+++-" ++
+    "+-+--+-++---";
+
+const h20_str =
+    "+----+----++--++-++-" ++
+    "-+----+---+++---+-++" ++
+    "--+----+---+++-+-+-+" ++
+    "---+----+---+++++-+-" ++
+    "----+----++--++-++-+" ++
+    "-+++++-----+--+++--+" ++
+    "+-+++-+---+-+--+++--" ++
+    "++-++--+---+-+--+++-" ++
+    "+++-+---+---+-+--+++" ++
+    "++++-----++--+-+--++" ++
+    "--++-+-++-+-----++++" ++
+    "---++-+-++-+---+-+++" ++
+    "+---++-+-+--+--++-++" ++
+    "++---++-+----+-+++-+" ++
+    "-++---++-+----+++++-" ++
+    "-+--+--++-+----+----" ++
+    "+-+-----++-+----+---" ++
+    "-+-+-+---+--+----+--" ++
+    "--+-+++------+----+-" ++
+    "+--+--++------+----+";
+
+const h28_str =
+    "+------++----++-+--+-+--++--" ++
+    "-+-----+++-----+-+--+-+--++-" ++
+    "--+-----+++---+-+-+----+--++" ++
+    "---+-----+++---+-+-+-+--+--+" ++
+    "----+-----+++---+-+-+++--+--" ++
+    "-----+-----++++--+-+--++--+-" ++
+    "------++----++-+--+-+--++--+" ++
+    "--++++-+-------++--+++-+--+-" ++
+    "---++++-+-----+-++--+-+-+--+" ++
+    "+---+++--+----++-++--+-+-+--" ++
+    "++---++---+----++-++--+-+-+-" ++
+    "+++---+----+----++-++--+-+-+" ++
+    "++++--------+-+--++-++--+-+-" ++
+    "-++++--------+++--++--+--+-+" ++
+    "-+-++-++--++--+--------++++-" ++
+    "+-+-++--+--++--+--------++++" ++
+    "-+-+-++--+--++--+----+---+++" ++
+    "+-+-+-++--+--+---+---++---++" ++
+    "++-+-+-++--+------+--+++---+" ++
+    "-++-+-+-++--+------+-++++---" ++
+    "+-++-+---++--+------+-++++--" ++
+    "-++--++-+-++-+++----++------" ++
+    "+-++--++-+-++-+++-----+-----" ++
+    "++-++---+-+-++-+++-----+----" ++
+    "-++-++-+-+-+-+--+++-----+---" ++
+    "--++-++++-+-+----+++-----+--" ++
+    "+--++-+-++-+-+----+++-----+-" ++
+    "++--++-+-++-+-+----++------+";
+
+fn parseSigns(comptime s: []const u8) [s.len]bool {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var out: [s.len]bool = undefined;
+        for (s, 0..) |ch, i| {
+            out[i] = (ch == '+');
+        }
+        return out;
+    }
+}
+
+const h12_signs = parseSigns(h12_str);
+const h20_signs = parseSigns(h20_str);
+const h28_signs = parseSigns(h28_str);
+
+fn signsForM(m: usize) []const bool {
+    return switch (m) {
+        1 => &.{},
+        12 => &h12_signs,
+        20 => &h20_signs,
+        28 => &h28_signs,
+        else => unreachable,
+    };
+}
+
+/// Stock `hadamard_n` (`mlx/backend/cpu/hadamard.cpp:15-36`).
+fn hadamardN(acc: [*]f32, n: usize, m: usize, scale: f32) void {
+    const n_over_2 = n / 2;
+    for (0..m) |b| {
+        const data_ptr = acc + b * n;
+        var h: usize = 1;
+        while (h < n) : (h <<= 1) {
+            for (0..n_over_2) |i| {
+                const k = i & (h - 1);
+                const j = ((i - k) << 1) + k;
+                const x = data_ptr[j];
+                const y = data_ptr[j + h];
+                data_ptr[j] = x + y;
+                data_ptr[j + h] = x - y;
+                if (h == n_over_2) {
+                    data_ptr[j] *= scale;
+                    data_ptr[j + h] *= scale;
+                }
+            }
+        }
+    }
+}
+
+/// Stock `hadamard_m` (`mlx/backend/cpu/hadamard.cpp:60-85`).
+fn hadamardM(comptime dt: FloatDType, acc: [*]const f32, out_bytes: [*]u8, n: usize, m: usize, scale: f32, signs: []const bool) void {
+    for (0..n) |i| {
+        var sums: [28]f32 = @splat(0.0);
+        for (0..m) |j| {
+            for (0..m) |k| {
+                const x = acc[i + k * n];
+                if (signs[k + j * m]) {
+                    sums[j] += x;
+                } else {
+                    sums[j] -= x;
+                }
+            }
+        }
+        for (0..m) |j| {
+            const v = sums[j] * scale;
+            const idx = i + j * n;
+            switch (dt) {
+                .float32 => {
+                    const out_p: [*]f32 = @ptrCast(@alignCast(out_bytes));
+                    out_p[idx] = v;
+                },
+                .float16 => {
+                    const out_p: [*]u16 = @ptrCast(@alignCast(out_bytes));
+                    out_p[idx] = @bitCast(@as(f16, @floatCast(v)));
+                },
+                .bfloat16 => {
+                    const out_p: [*]u16 = @ptrCast(@alignCast(out_bytes));
+                    out_p[idx] = ext.types.f32ToBf16(v);
+                },
+            }
+        }
+    }
+}
+
+/// Stock `Hadamard::eval_cpu` (`mlx/backend/cpu/hadamard.cpp:96-166`): always accumulates in f32
+/// before converting each output element back to `dt` (`float32`/`float16`/`bfloat16`).
+pub fn evalCpu(
+    dt: FloatDType,
+    plan: Plan,
+    total_elems: u64,
+    width: usize,
+    scale: f32,
+    in_bytes: [*]const u8,
+    out_bytes: [*]u8,
+) ext.Error!void {
+    const n: usize = @as(usize, plan.n1) * @as(usize, plan.n2);
+    const m: usize = plan.m;
+    const signs = signsForM(m);
+    const total: usize = std.math.cast(usize, total_elems) orelse return ext.Error.InvalidShape;
+
+    switch (dt) {
+        .float32 => {
+            const src: [*]const f32 = @ptrCast(@alignCast(in_bytes));
+            const dst: [*]f32 = @ptrCast(@alignCast(out_bytes));
+            @memcpy(dst[0..total], src[0..total]);
+            var offset: usize = 0;
+            while (offset < total) : (offset += width) {
+                const row = dst + offset;
+                hadamardN(row, n, m, if (m > 1) 1.0 else scale);
+                if (m > 1) {
+                    hadamardM(.float32, row, @ptrCast(row), n, m, scale, signs);
+                }
+            }
+        },
+        .float16, .bfloat16 => {
+            const scratch = std.heap.c_allocator.alloc(f32, width) catch return ext.Error.OutOfMemory;
+            defer std.heap.c_allocator.free(scratch);
+            const src: [*]const u16 = @ptrCast(@alignCast(in_bytes));
+            const dst: [*]u16 = @ptrCast(@alignCast(out_bytes));
+            var offset: usize = 0;
+            while (offset < total) : (offset += width) {
+                for (0..width) |i| {
+                    scratch[i] = if (dt == .float16)
+                        @floatCast(@as(f16, @bitCast(src[offset + i])))
+                    else
+                        ext.types.bf16ToF32(src[offset + i]);
+                }
+                hadamardN(scratch.ptr, n, m, if (m > 1) 1.0 else scale);
+                if (m > 1) {
+                    if (dt == .float16) {
+                        hadamardM(.float16, scratch.ptr, @ptrCast(dst + offset), n, m, scale, signs);
+                    } else {
+                        hadamardM(.bfloat16, scratch.ptr, @ptrCast(dst + offset), n, m, scale, signs);
+                    }
+                } else {
+                    for (0..width) |i| {
+                        dst[offset + i] = if (dt == .float16)
+                            @bitCast(@as(f16, @floatCast(scratch[i])))
+                        else
+                            ext.types.f32ToBf16(scratch[i]);
+                    }
+                }
+            }
+        },
+    }
+}
