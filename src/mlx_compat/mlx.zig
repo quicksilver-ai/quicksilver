@@ -8287,10 +8287,6 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
         const in_use = g_active_bytes.load(.monotonic) +| hc.inflightDeadBytes();
         rt.pool.trimForMemoryLimit(in_use +| clearCacheFloor(hc.budgetBytes()));
     }
-    // Commit any pending `MTLResidencySet` removals (`[r removeAllocation:]` from evicted
-    // pooled or `UNPOOLED_CLASS` buffers) so macOS reclaims freed Metal buffer pages immediately
-    // on model unload rather than waiting for the next command buffer commit.
-    rt.ctx.holdContext().commitResident();
     return 0;
 }
 
