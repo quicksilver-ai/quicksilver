@@ -456,7 +456,7 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
     if (out.len == 0) return "";
     if (comptime is_macos) {
         const obs = qd_observe.observeDevice(dev_raw) orelse return "";
-        const arch = capability.mlxArchString(obs);
+        const arch = obs.archNameSlice();
         const len: usize = @min(arch.len, out.len);
         @memcpy(out[0..len], arch[0..len]);
         return out[0..len];
