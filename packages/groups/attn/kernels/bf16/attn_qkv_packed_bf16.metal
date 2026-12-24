@@ -100,7 +100,7 @@ METAL_FUNC void qkv_packed_bf16_impl(
       for (int wi = 0; wi < GS / VPW; ++wi) {
         const uint w = kq[wb + wi];
         for (int u = 0; u < VPW; ++u) {
-          tile[n * DK + g * GS + wi * VPW + u] = bfloat(float((w >> (u * BITS)) & mask_bits) * sj + bj);
+          tile[n * DK + g * GS + wi * VPW + u] = qs_affine_kv_dequant_bf16(w, uint(u), uint(BITS), mask_bits, sj, bj);
         }
       }
     }
@@ -142,7 +142,7 @@ METAL_FUNC void qkv_packed_bf16_impl(
       for (int wi = 0; wi < GS / VPW; ++wi) {
         const uint w = vq[wb + wi];
         for (int u = 0; u < VPW; ++u) {
-          tile[n * DK + g * GS + wi * VPW + u] = bfloat(float((w >> (u * BITS)) & mask_bits) * sj + bj);
+          tile[n * DK + g * GS + wi * VPW + u] = qs_affine_kv_dequant_bf16(w, uint(u), uint(BITS), mask_bits, sj, bj);
         }
       }
     }

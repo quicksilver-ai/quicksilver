@@ -21,7 +21,7 @@ namespace qs_hooks {
 /// 8-byte-aligned device buffer `base_u8` of length `total_bytes`, using 1 aligned 64-bit load
 /// when `(off & 7) == 0` and 2 aligned 64-bit loads + funnel shift otherwise (strictly in-bounds
 /// at the final tensor block).
-static QS_DEVICE QS_FORCEINLINE ulong qs_mxfp4_load_u64(
+static QS_DEVICE QS_FORCEINLINE ulong qs_ocp4_load_u64(
     const device qs_u8* base_u8,
     size_t off,
     size_t total_bytes
@@ -46,32 +46,10 @@ static QS_DEVICE QS_FORCEINLINE ulong qs_mxfp4_load_u64(
     return (q0 >> sh) | (q1 << (64u - sh));
 }
 
-/// Decodes 8 packed MXFP4 bytes (16 low-first E2M1 nibbles) into 16 exact `2 * E2M1` int8 values
-/// packed as `uint4` using 8 lookups into the 512B constant-cache `qs_mxfp4_byte_to_i8x2[256]` LUT.
-static QS_DEVICE QS_FORCEINLINE uint4 qs_mxfp4_unpack_u64_to_i8x16(ulong packed8) {
-    const uint2 u = as_type<uint2>(packed8);
-    const uchar4 v0 = as_type<uchar4>(u.x);
-    const uchar4 v1 = as_type<uchar4>(u.y);
-    const ushort p0 = qs_mxfp4_byte_to_i8x2[v0.x];
-    const ushort p1 = qs_mxfp4_byte_to_i8x2[v0.y];
-    const ushort p2 = qs_mxfp4_byte_to_i8x2[v0.z];
-    const ushort p3 = qs_mxfp4_byte_to_i8x2[v0.w];
-    const ushort p4 = qs_mxfp4_byte_to_i8x2[v1.x];
-    const ushort p5 = qs_mxfp4_byte_to_i8x2[v1.y];
-    const ushort p6 = qs_mxfp4_byte_to_i8x2[v1.z];
-    const ushort p7 = qs_mxfp4_byte_to_i8x2[v1.w];
-    return uint4(
-        as_type<uint>(ushort2(p0, p1)),
-        as_type<uint>(ushort2(p2, p3)),
-        as_type<uint>(ushort2(p4, p5)),
-        as_type<uint>(ushort2(p6, p7))
-    );
-}
-
 /// Loads 8 contiguous packed split-MXFP4 nibble bytes at 8-byte-aligned offset `byte_off` from
 /// `base_u8` (`w_nibbles [N, K/2]` u8 / `[N, K/8]` u32). Uses a single 64-bit aligned load when
 /// `base_u8` is 8-byte aligned (all Metal buffers and K/2-strided slices since K % 32 == 0).
-static QS_DEVICE QS_FORCEINLINE ulong qs_mxfp4_split_load_u64(
+static QS_DEVICE QS_FORCEINLINE ulong qs_ocp4_split_load_u64(
     const device qs_u8* base_u8,
     size_t byte_off
 ) {
@@ -89,7 +67,7 @@ static QS_DEVICE QS_FORCEINLINE ulong qs_mxfp4_split_load_u64(
 
 /// Shared activation-scale TGP staging helper (`x_scale [M, K/32] * 0.25f`) for dense MXFP4 folds.
 template <qs_u32 BM, qs_u32 SG_B, qs_u32 NT, typename Bindings>
-static QS_DEVICE QS_FORCEINLINE void qs_mxfp4_stage_x_scales(
+static QS_DEVICE QS_FORCEINLINE void qs_ocp4_stage_x_scales(
     QS_CONST_REF(Bindings) b,
     int M,
     size_t nb_total,
@@ -139,7 +117,7 @@ static QS_DEVICE QS_FORCEINLINE void qs_mxfp4_stage_x_scales(
 
 /// Shared MoE activation-scale TGP staging helper (`x_scale[token_indices[...]] * 0.25f`).
 template <qs_u32 BM, qs_u32 SG_B, qs_u32 NT, typename Bindings>
-static QS_DEVICE QS_FORCEINLINE void qs_mxfp4_stage_moe_x_scales(
+static QS_DEVICE QS_FORCEINLINE void qs_ocp4_stage_moe_x_scales(
     QS_CONST_REF(Bindings) b,
     size_t nb_total,
     int row_start,
@@ -224,8 +202,8 @@ struct Mxfp4Int8TgpWeightLoader {
             if (n_global < N) {
                 const size_t blk_idx = (size_t)n_global * nb_total + k_blk;
                 const size_t off = blk_idx * 17ul + k_in_blk_bytes + (size_t)k_ch * 8u;
-                const ulong packed8 = qs_mxfp4_load_u64(base_u8, off, total_bytes);
-                *dst = qs_mxfp4_unpack_u64_to_i8x16(packed8);
+                const ulong packed8 = qs_ocp4_load_u64(base_u8, off, total_bytes);
+                *dst = qs_fmt_mxfp4_u64_to_i8x16(packed8);
             } else {
                 *dst = uint4(0u);
             }
@@ -246,8 +224,8 @@ struct Mxfp4Int8TgpWeightLoader {
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const size_t blk = (size_t)n_safe * nb_total + (size_t)blk_idx;
         const size_t off = blk * 17ul + (size_t)lk * 8u;
-        const ulong packed8 = qs_mxfp4_load_u64(base_u8, off, total_bytes);
-        return qs_mxfp4_unpack_u64_to_i8x16(packed8);
+        const ulong packed8 = qs_ocp4_load_u64(base_u8, off, total_bytes);
+        return qs_fmt_mxfp4_u64_to_i8x16(packed8);
     }
 
     template <typename Bindings>
@@ -298,7 +276,7 @@ struct Mxfp4Int8InlineScaleFold {
     ) {
         const size_t g_base = kb0 + (size_t)g0;
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
-        qs_mxfp4_stage_x_scales<BM, SG_B, NT>(b, M, nb_total, sx, tid, g_base, cnt, m0);
+        qs_ocp4_stage_x_scales<BM, SG_B, NT>(b, M, nb_total, sx, tid, g_base, cnt, m0);
 
         if (cnt == (int)SG_B) {
             constexpr qs_u32 TOTAL_N = SG_B * BN;
@@ -347,7 +325,7 @@ struct Mxfp4Int8InlineScaleFold {
         (void)num_tokens;
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const int expert_n_base = expert * N;
-        qs_mxfp4_stage_moe_x_scales<BM, SG_B, NT>(b, nb_total, row_start, m_tile_off, tile_m_len, sx, tid, g0, cnt);
+        qs_ocp4_stage_moe_x_scales<BM, SG_B, NT>(b, nb_total, row_start, m_tile_off, tile_m_len, sx, tid, g0, cnt);
 
         if (cnt == (int)SG_B) {
             constexpr qs_u32 TOTAL_N = SG_B * BN;
@@ -473,8 +451,8 @@ struct Mxfp4SplitInt8TgpWeightLoader {
             if (n_global < N) {
                 const size_t blk_idx = (size_t)n_global * nb_total + k_blk;
                 const size_t off = blk_idx * 16ul + k_in_blk_bytes + (size_t)k_ch * 8u;
-                const ulong packed8 = qs_mxfp4_split_load_u64(base_u8, off);
-                *dst = qs_mxfp4_unpack_u64_to_i8x16(packed8);
+                const ulong packed8 = qs_ocp4_split_load_u64(base_u8, off);
+                *dst = qs_fmt_mxfp4_u64_to_i8x16(packed8);
             } else {
                 *dst = uint4(0u);
             }
@@ -494,8 +472,8 @@ struct Mxfp4SplitInt8TgpWeightLoader {
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_nibbles);
         const size_t blk = (size_t)n_safe * nb_total + (size_t)blk_idx;
         const size_t off = blk * 16ul + (size_t)lk * 8u;
-        const ulong packed8 = qs_mxfp4_split_load_u64(base_u8, off);
-        return qs_mxfp4_unpack_u64_to_i8x16(packed8);
+        const ulong packed8 = qs_ocp4_split_load_u64(base_u8, off);
+        return qs_fmt_mxfp4_u64_to_i8x16(packed8);
     }
 
     template <typename Bindings>
@@ -542,7 +520,7 @@ struct Mxfp4SplitInt8InlineScaleFold {
     ) {
         const size_t g_base = kb0 + (size_t)g0;
         const device qs_u8* s_u8 = b.qs__op_w_scales;
-        qs_mxfp4_stage_x_scales<BM, SG_B, NT>(b, M, nb_total, sx, tid, g_base, cnt, m0);
+        qs_ocp4_stage_x_scales<BM, SG_B, NT>(b, M, nb_total, sx, tid, g_base, cnt, m0);
 
         if (cnt == (int)SG_B) {
             constexpr qs_u32 TOTAL_N = SG_B * BN;
@@ -591,7 +569,7 @@ struct Mxfp4SplitInt8InlineScaleFold {
         (void)num_tokens;
         const device qs_u8* s_u8 = b.qs__op_w_scales;
         const int expert_n_base = expert * N;
-        qs_mxfp4_stage_moe_x_scales<BM, SG_B, NT>(b, nb_total, row_start, m_tile_off, tile_m_len, sx, tid, g0, cnt);
+        qs_ocp4_stage_moe_x_scales<BM, SG_B, NT>(b, nb_total, row_start, m_tile_off, tile_m_len, sx, tid, g0, cnt);
 
         if (cnt == (int)SG_B) {
             constexpr qs_u32 TOTAL_N = SG_B * BN;

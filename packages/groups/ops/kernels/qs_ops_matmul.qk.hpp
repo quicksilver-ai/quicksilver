@@ -706,8 +706,6 @@ kernel void qs_q4_g64_gemm_bf16(
     const device bfloat16_t* s_row = scales + size_t(n) * size_t(ng64);
     const device bfloat16_t* b_row = biases + size_t(n) * size_t(ng64);
 
-    const ushort4 q4_mask = ushort4(0x6400u);
-    const half4 q4_bias = half4(1024.0h);
     const bool x_al16 = (reinterpret_cast<ulong>(x_row) & 15ul) == 0ul;
 
     float acc = 0.0f;
@@ -715,10 +713,8 @@ kernel void qs_q4_g64_gemm_bf16(
     for (uint g = 0; g < ng64; ++g) {
         const uint k = g * 64u + lk * 8u;
         const uint uv = w_row[g * 8u + lk];
-        const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-        const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-        const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-        const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+        float4 w0, w1;
+        qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
 
         float4 x0, x1;
         if (x_al16) {
@@ -827,8 +823,6 @@ kernel void qs_q4_g64_gemm_bm4_bf16(
     const device bfloat16_t* b_row = biases + size_t(n) * size_t(ng64);
     const device bfloat16_t* x_base = x + size_t(m0) * stride_k + size_t(lk) * 8u;
 
-    const ushort4 q4_mask = ushort4(0x6400u);
-    const half4 q4_bias = half4(1024.0h);
     const bool x_al16 = ((reinterpret_cast<ulong>(x) & 15ul) == 0ul) && ((p.K & 7u) == 0u);
 
     float acc0 = 0.0f;
@@ -844,10 +838,8 @@ kernel void qs_q4_g64_gemm_bm4_bf16(
             const uint ng_m1 = ng64 - 1u;
             #pragma clang loop unroll_count(2)
             for (uint g = 0u; g < ng_m1; ++g) {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const float cur_ws = ws;
                 const float cur_wb = wb;
 
@@ -862,10 +854,8 @@ kernel void qs_q4_g64_gemm_bm4_bf16(
                 acc3 = qs_q4_g64_acc_row_al16(x_g + 3u * stride_k, w0, w1, cur_ws, cur_wb, acc3);
             }
             {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const device bfloat16_t* x_g = x_base + size_t(ng_m1) * 64u;
                 acc0 = qs_q4_g64_acc_row_al16(x_g + 0u * stride_k, w0, w1, ws, wb, acc0);
                 acc1 = qs_q4_g64_acc_row_al16(x_g + 1u * stride_k, w0, w1, ws, wb, acc1);
@@ -881,10 +871,8 @@ kernel void qs_q4_g64_gemm_bm4_bf16(
             const uint ng_m1 = ng64 - 1u;
             #pragma clang loop unroll_count(2)
             for (uint g = 0u; g < ng_m1; ++g) {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const float cur_ws = ws;
                 const float cur_wb = wb;
 
@@ -898,10 +886,8 @@ kernel void qs_q4_g64_gemm_bm4_bf16(
                 if (m_len > 2u) acc2 = qs_q4_g64_acc_row_al16(x_g + 2u * stride_k, w0, w1, cur_ws, cur_wb, acc2);
             }
             {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const device bfloat16_t* x_g = x_base + size_t(ng_m1) * 64u;
                 acc0 = qs_q4_g64_acc_row_al16(x_g + 0u * stride_k, w0, w1, ws, wb, acc0);
                 if (m_len > 1u) acc1 = qs_q4_g64_acc_row_al16(x_g + 1u * stride_k, w0, w1, ws, wb, acc1);
@@ -911,10 +897,8 @@ kernel void qs_q4_g64_gemm_bm4_bf16(
     } else {
         for (uint g = 0u; g < ng64; ++g) {
             const uint uv = w_ptr[size_t(g) * 8u];
-            const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-            const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-            const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-            const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+            float4 w0, w1;
+            qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
             const float ws = float(s_row[g]);
             const float wb = float(b_row[g]);
 
@@ -956,8 +940,6 @@ kernel void qs_q4_g64_gemm_bm8_bf16(
     const device bfloat16_t* b_row = biases + size_t(n) * size_t(ng64);
     const device bfloat16_t* x_base = x + size_t(m0) * stride_k + size_t(lk) * 8u;
 
-    const ushort4 q4_mask = ushort4(0x6400u);
-    const half4 q4_bias = half4(1024.0h);
     const bool x_al16 = ((reinterpret_cast<ulong>(x) & 15ul) == 0ul) && ((p.K & 7u) == 0u);
 
     float acc0 = 0.0f;
@@ -977,10 +959,8 @@ kernel void qs_q4_g64_gemm_bm8_bf16(
             const uint ng_m1 = ng64 - 1u;
             #pragma clang loop unroll_count(2)
             for (uint g = 0u; g < ng_m1; ++g) {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const float cur_ws = ws;
                 const float cur_wb = wb;
 
@@ -999,10 +979,8 @@ kernel void qs_q4_g64_gemm_bm8_bf16(
                 acc7 = qs_q4_g64_acc_row_al16(x_g + 7u * stride_k, w0, w1, cur_ws, cur_wb, acc7);
             }
             {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const device bfloat16_t* x_g = x_base + size_t(ng_m1) * 64u;
                 acc0 = qs_q4_g64_acc_row_al16(x_g + 0u * stride_k, w0, w1, ws, wb, acc0);
                 acc1 = qs_q4_g64_acc_row_al16(x_g + 1u * stride_k, w0, w1, ws, wb, acc1);
@@ -1022,10 +1000,8 @@ kernel void qs_q4_g64_gemm_bm8_bf16(
             const uint ng_m1 = ng64 - 1u;
             #pragma clang loop unroll_count(2)
             for (uint g = 0u; g < ng_m1; ++g) {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const float cur_ws = ws;
                 const float cur_wb = wb;
 
@@ -1043,10 +1019,8 @@ kernel void qs_q4_g64_gemm_bm8_bf16(
                 if (m_len > 6u) acc6 = qs_q4_g64_acc_row_al16(x_g + 6u * stride_k, w0, w1, cur_ws, cur_wb, acc6);
             }
             {
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                float4 w0, w1;
+                qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
                 const device bfloat16_t* x_g = x_base + size_t(ng_m1) * 64u;
                 acc0 = qs_q4_g64_acc_row_al16(x_g + 0u * stride_k, w0, w1, ws, wb, acc0);
                 if (m_len > 1u) acc1 = qs_q4_g64_acc_row_al16(x_g + 1u * stride_k, w0, w1, ws, wb, acc1);
@@ -1060,10 +1034,8 @@ kernel void qs_q4_g64_gemm_bm8_bf16(
     } else {
         for (uint g = 0u; g < ng64; ++g) {
             const uint uv = w_ptr[size_t(g) * 8u];
-            const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-            const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-            const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-            const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+            float4 w0, w1;
+            qs_affine_u32_q4_to_f32x4x2(uv, w0, w1);
             const float ws = float(s_row[g]);
             const float wb = float(b_row[g]);
 
@@ -1166,8 +1138,6 @@ kernel void qs_q2_g64_gemm_bm4_bf16(
     const device bfloat16_t* x_r2 = x + size_t(m0 + ((r_cnt > 2u) ? 2u : 0u)) * size_t(p.K);
     const device bfloat16_t* x_r3 = x + size_t(m0 + ((r_cnt > 3u) ? 3u : 0u)) * size_t(p.K);
 
-    const ushort4 q2_mask = ushort4(0x6400u);
-    const half4 q2_bias = half4(1024.0h);
     const bool x_al16 = ((reinterpret_cast<ulong>(x) & 15ul) == 0ul) && ((p.K & 7u) == 0u);
 
     float acc0 = 0.0f;
@@ -1178,14 +1148,8 @@ kernel void qs_q2_g64_gemm_bm4_bf16(
     for (uint g = 0; g < ng64; ++g) {
         const uint k = g * 64u + lk * 16u;
         const uint uv = w_row[g * 4u + lk];
-        const ushort4 q0 = ushort4(uv,       uv >>  2, uv >>  4, uv >>  6) & ushort4(3u);
-        const ushort4 q1 = ushort4(uv >>  8, uv >> 10, uv >> 12, uv >> 14) & ushort4(3u);
-        const ushort4 q2 = ushort4(uv >> 16, uv >> 18, uv >> 20, uv >> 22) & ushort4(3u);
-        const ushort4 q3 = ushort4(uv >> 24, uv >> 26, uv >> 28, uv >> 30) & ushort4(3u);
-        const half4 w0 = as_type<half4>(q0 | q2_mask) - q2_bias;
-        const half4 w1 = as_type<half4>(q1 | q2_mask) - q2_bias;
-        const half4 w2 = as_type<half4>(q2 | q2_mask) - q2_bias;
-        const half4 w3 = as_type<half4>(q3 | q2_mask) - q2_bias;
+        half4 w0, w1, w2, w3;
+        qs_affine_u32_q2_to_half4x4(uv, w0, w1, w2, w3);
         const float ws = float(s_row[g]);
         const float wb = float(b_row[g]);
 
@@ -1249,8 +1213,6 @@ kernel void qs_q2_g64_gemm_bm8_bf16(
     const device bfloat16_t* x_r2 = x + size_t(m_base + ((r_cnt > 2u) ? 2u : 0u)) * size_t(p.K);
     const device bfloat16_t* x_r3 = x + size_t(m_base + ((r_cnt > 3u) ? 3u : 0u)) * size_t(p.K);
 
-    const ushort4 q2_mask = ushort4(0x6400u);
-    const half4 q2_bias = half4(1024.0h);
     const bool x_al16 = ((reinterpret_cast<ulong>(x) & 15ul) == 0ul) && ((p.K & 7u) == 0u);
 
     float acc0 = 0.0f;
@@ -1261,14 +1223,8 @@ kernel void qs_q2_g64_gemm_bm8_bf16(
     for (uint g = 0; g < ng64; ++g) {
         const uint k = g * 64u + lk * 16u;
         const uint uv = w_row[g * 4u + lk];
-        const ushort4 q0 = ushort4(uv,       uv >>  2, uv >>  4, uv >>  6) & ushort4(3u);
-        const ushort4 q1 = ushort4(uv >>  8, uv >> 10, uv >> 12, uv >> 14) & ushort4(3u);
-        const ushort4 q2 = ushort4(uv >> 16, uv >> 18, uv >> 20, uv >> 22) & ushort4(3u);
-        const ushort4 q3 = ushort4(uv >> 24, uv >> 26, uv >> 28, uv >> 30) & ushort4(3u);
-        const half4 w0 = as_type<half4>(q0 | q2_mask) - q2_bias;
-        const half4 w1 = as_type<half4>(q1 | q2_mask) - q2_bias;
-        const half4 w2 = as_type<half4>(q2 | q2_mask) - q2_bias;
-        const half4 w3 = as_type<half4>(q3 | q2_mask) - q2_bias;
+        half4 w0, w1, w2, w3;
+        qs_affine_u32_q2_to_half4x4(uv, w0, w1, w2, w3);
         const float ws = float(s_row[g]);
         const float wb = float(b_row[g]);
 

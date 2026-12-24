@@ -347,7 +347,7 @@ struct Hint8PackedTgpWeightLoader {
     ) {
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const size_t blk = (size_t)n_safe * (size_t)nb + (size_t)blk_idx;
-        return *reinterpret_cast<const device float*>(base_u8 + blk * 260ul + 256ul);
+        return qs_hint8_h256_read_scale(base_u8 + blk * 260ul);
     }
 #endif
 };
@@ -394,7 +394,7 @@ struct Hint8InlineScaleFold {
             const qs_u32 col = idx % BN;
             const int cc = metal::min(n0 + (int)col, N - 1);
             const size_t blk_idx = (size_t)cc * nb_total + (kb0 + (size_t)(g0 + (int)blk));
-            sw[idx] = *reinterpret_cast<const device float*>(base_u8 + blk_idx * 260ul + 256ul);
+            sw[idx] = qs_hint8_h256_read_scale(base_u8 + blk_idx * 260ul);
         }
     }
 
@@ -436,7 +436,7 @@ struct Hint8InlineScaleFold {
             const qs_u32 col = idx % BN;
             const int cc = metal::min(n0_local + (int)col, N - 1);
             const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
-            sw[idx] = *reinterpret_cast<const device float*>(base_u8 + blk_idx * 260ul + 256ul);
+            sw[idx] = qs_hint8_h256_read_scale(base_u8 + blk_idx * 260ul);
         }
     }
 
