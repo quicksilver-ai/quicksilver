@@ -1353,6 +1353,50 @@ test "gpu: #1484 a slice update writes in place into an array made lazily, unles
     };
 }
 
+test "gpu: #1484 slice updates of a held array make one copy at the eval, or none when the holder is gone" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    const sh = [_]c_int{ 1024, 1024 };
+    const bytes: usize = 4 << 20;
+    const step = [_]c_int{ 1, 1 };
+    const sevens = test_operands.mlxValues(&.{7}, &.{ 1, 1 }, .float32);
+    defer _ = m.mlx_array_free(sevens);
+    const nines = test_operands.mlxValues(&.{9}, &.{ 1, 1 }, .float32);
+    defer _ = m.mlx_array_free(nines);
+    for ([_]bool{ true, false }) |held| {
+        errdefer std.debug.print("held {}\n", .{held});
+        var a = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a);
+        try ok(@as(c_int, 0), m.mlx_ones(&a, &sh, 2, .float32, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(a));
+        const before = m.mlx_array_data_float32(a) orelse return error.NoData;
+        var other = m.mlx_array_new();
+        defer _ = m.mlx_array_free(other);
+        try ok(@as(c_int, 0), m.mlx_slice(&other, a, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 8, 1024 }, 2, &step, 2, s));
+        try ok(@as(c_int, 0), m.mlx_synchronize(s));
+        try ok(@as(c_int, 0), m.mlx_clear_cache());
+        var base: usize = 0;
+        try ok(@as(c_int, 0), m.mlx_get_active_memory(&base));
+        try ok(@as(c_int, 0), m.mlx_reset_peak_memory());
+        // The second write covers part of the first.
+        try ok(@as(c_int, 0), m.mlx_slice_update(&a, a, sevens, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 1024 }, 2, &step, 2, s));
+        if (!held) try ok(@as(c_int, 0), m.mlx_array_set(&other, sevens));
+        try ok(@as(c_int, 0), m.mlx_slice_update(&a, a, nines, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 6, 1024 }, 2, &step, 2, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(a));
+        const after = m.mlx_array_data_float32(a) orelse return error.NoData;
+        for ([_]f32{ 7, 7, 9, 9, 9, 9, 1, 1 }, 0..) |want, row| try ok(want, after[row * 1024 + 5]);
+        try ok(!held, before == after);
+        var peak: usize = 0;
+        try ok(@as(c_int, 0), m.mlx_get_peak_memory(&peak));
+        try std.testing.expect(peak <= base + bytes / 2 + (if (held) bytes else 0));
+        if (held) {
+            try ok(@as(c_int, 0), m.mlx_array_eval(other));
+            try ok(@as(f32, 1), (m.mlx_array_data_float32(other) orelse return error.NoData)[5]);
+        }
+    }
+}
+
 test "gpu: #1484 an operation with nothing to do returns its input, float64 on a GPU stream included" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;

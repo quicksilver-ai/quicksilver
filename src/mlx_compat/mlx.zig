@@ -440,6 +440,12 @@ pub fn failErr(msg: []const u8) c_int {
     return -1;
 }
 
+/// `failErr` with a formatted text, for the refusals whose text MLX fills in.
+pub fn failErrFmt(comptime fmt: []const u8, args: anytype) c_int {
+    var buf: [512]u8 = undefined;
+    return failErr(std.fmt.bufPrint(&buf, fmt, args) catch fmt);
+}
+
 fn appendErrStr(buf: []u8, pos: *usize, s: []const u8) void {
     const avail = buf.len -| pos.*;
     const n = @min(s.len, avail);
@@ -3269,15 +3275,36 @@ const LazyQuantGroup = struct {
     }
 };
 
-/// A slice update whose source something else still held at the call. It runs at the first use, as
-/// MLX runs it at the eval, so a holder that is gone by then no longer forces a copy.
+/// Slice updates of an array something else still held at the first call. They run together at the
+/// first use, as MLX runs them at the eval, so a holder that is gone by then no longer forces a copy.
 const LazySliceUpdate = struct {
+    const Item = struct {
+        upd: *ArrayBox,
+        start: [ext.types.MAX_DIMS]c_int = @splat(0),
+        stop: [ext.types.MAX_DIMS]c_int = @splat(0),
+        strides: [ext.types.MAX_DIMS]c_int = @splat(1),
+    };
+
     src: *ArrayBox,
-    upd: *ArrayBox,
-    start: [ext.types.MAX_DIMS]c_int,
-    stop: [ext.types.MAX_DIMS]c_int,
-    strides: [ext.types.MAX_DIMS]c_int,
-    nd: usize,
+    items: std.ArrayListUnmanaged(Item) = .empty,
+
+    /// Takes a reference on `upd`.
+    fn append(self: *LazySliceUpdate, upd: *ArrayBox, start: [*]const c_int, stop: [*]const c_int, strides: [*]const c_int) ext.Error!void {
+        const nd: usize = self.src.meta().ndim;
+        var item = Item{ .upd = upd };
+        @memcpy(item.start[0..nd], start[0..nd]);
+        @memcpy(item.stop[0..nd], stop[0..nd]);
+        @memcpy(item.strides[0..nd], strides[0..nd]);
+        self.items.append(std.heap.c_allocator, item) catch return ext.Error.OutOfMemory;
+        upd.retain();
+    }
+
+    fn release(self: *const LazySliceUpdate) void {
+        for (self.items.items) |item| item.upd.release();
+        var items = self.items;
+        items.deinit(std.heap.c_allocator);
+        self.src.release();
+    }
 };
 
 const LazyInitSpec = struct {
@@ -3323,10 +3350,7 @@ const LazyInitSpec = struct {
                 ca.backing.release();
             },
             .file_load => |fl| fl.file.release(),
-            .slice_update => |u| {
-                u.src.release();
-                u.upd.release();
-            },
+            .slice_update => |u| u.release(),
         }
     }
 };
@@ -13149,7 +13173,13 @@ pub fn mlx_slice_update(
         assignResult(res, out_empty);
         return 0;
     }
-    if (res.ctx != null and res.ctx == src_arr.ctx and !full_overwrite) {
+    if (res.ctx != null and res.ctx == src_arr.ctx and !full_overwrite and tls_compile_scope == null and tls_session == null) {
+        if (appendSliceUpdate(src, upd, st_p, sp_p, sr_p)) return 0;
+        if (src.mat_state.load(.acquire) != 0) {
+            // A source made only now belongs to nobody else, so it needs no second buffer.
+            src.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+            if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
+        }
         if (deferSliceUpdate(src, upd, st_p, sp_p, sr_p)) |lazy| {
             assignResult(res, lazy);
             return 0;
@@ -13978,32 +14008,37 @@ fn ownsPooledBufferAlone(box: *ArrayBox) bool {
     };
 }
 
-/// Runs a deferred slice update: in place when the spec is the last holder of the source, otherwise into a copy.
+/// Runs deferred slice updates: in place when the spec is the last holder of the source, otherwise into one copy.
 fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
-    const src = arrFromBox(u.src);
-    const upd = arrFromBox(u.upd);
-    if (sliceUpdateDonated(src, upd, &u.start, u.nd, &u.stop, u.nd, &u.strides, u.nd, .{ .ctx = null })) {
+    const nd: usize = u.src.meta().ndim;
+    const items = u.items.items;
+    const first = &items[0];
+    var box: *ArrayBox = undefined;
+    if (sliceUpdateDonated(arrFromBox(u.src), arrFromBox(first.upd), &first.start, nd, &first.stop, nd, &first.strides, nd, .{ .ctx = null })) {
         // Hand on the buffer itself, so repeated updates do not stack one view on another.
-        const box = switch (u.src.storage) {
+        box = switch (u.src.storage) {
             .view_of => |v| if (std.mem.eql(i32, v.parent.meta().shapeSlice(), u.src.meta().shapeSlice()) and
                 v.parent.meta().dtype == u.src.meta().dtype) v.parent else u.src,
             else => u.src,
         };
         box.retain();
-        return box;
+    } else {
+        box = try copyBoxForWrite(u.src);
+        errdefer box.release();
+        try applySliceUpdate(box, first, nd);
     }
-    const out = try copyBoxForWrite(u.src);
-    if (mlx_slice_update_inplace(arrFromBox(out), upd, &u.start, u.nd, &u.stop, u.nd, &u.strides, u.nd, .{ .ctx = null }) != 0) {
-        out.release();
-        return ext.Error.UnsupportedOperation;
-    }
-    return out;
+    errdefer box.release();
+    for (items[1..]) |*item| try applySliceUpdate(box, item, nd);
+    return box;
+}
+
+fn applySliceUpdate(dst: *ArrayBox, item: *const LazySliceUpdate.Item, nd: usize) ext.Error!void {
+    if (mlx_slice_update_inplace(arrFromBox(dst), arrFromBox(item.upd), &item.start, nd, &item.stop, nd, &item.strides, nd, .{ .ctx = null }) != 0) return ext.Error.UnsupportedOperation;
 }
 
 /// Leaves the update for the first use when only another holder of `src`'s buffer keeps it from being
 /// written in place. `upd` has `src`'s dtype and broadcasts into the slice. Returns null to run it now.
 fn deferSliceUpdate(src: *ArrayBox, upd: *ArrayBox, start: [*]const c_int, stop: [*]const c_int, strides: [*]const c_int) ?*ArrayBox {
-    if (tls_compile_scope != null or tls_session != null) return null;
     if (src.mat_state.load(.acquire) != 0 or !src.meta().isRowContiguous() or upd.rootBox() == src.rootBox()) return null;
     const parent = switch (src.storage) {
         .pooled_buf => src,
@@ -14011,23 +14046,38 @@ fn deferSliceUpdate(src: *ArrayBox, upd: *ArrayBox, start: [*]const c_int, stop:
         else => return null,
     };
     if (src.refCount() == 1 and parent.refCount() == 1) return null;
+    for (strides[0..src.meta().ndim]) |step| if (step <= 0) return null;
     upd.materializeIfLazy() catch return null;
 
-    const nd: usize = src.meta().ndim;
-    for (strides[0..nd]) |step| if (step <= 0) return null;
-    var u = LazySliceUpdate{ .src = src, .upd = upd, .start = @splat(0), .stop = @splat(0), .strides = @splat(1), .nd = nd };
-    @memcpy(u.start[0..nd], start[0..nd]);
-    @memcpy(u.stop[0..nd], stop[0..nd]);
-    @memcpy(u.strides[0..nd], strides[0..nd]);
-    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return null;
-    spec.* = .{ .op = .{ .slice_update = u } };
-    const box = makeLazyInitBox(src.meta().shapeSlice(), src.meta().dtype, spec) catch {
-        std.heap.c_allocator.destroy(spec);
+    var u = LazySliceUpdate{ .src = src };
+    src.retain();
+    u.append(upd, start, stop, strides) catch {
+        u.release();
         return null;
     };
-    src.retain();
-    upd.retain();
-    return box;
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch {
+        u.release();
+        return null;
+    };
+    spec.* = .{ .op = .{ .slice_update = u } };
+    return makeLazyInitBox(src.meta().shapeSlice(), src.meta().dtype, spec) catch {
+        spec.deinit();
+        return null;
+    };
+}
+
+/// Adds an update to an array whose earlier updates still wait, when nothing else holds that array.
+fn appendSliceUpdate(src: *ArrayBox, upd: *ArrayBox, start: [*]const c_int, stop: [*]const c_int, strides: [*]const c_int) bool {
+    if (src.mat_state.load(.acquire) == 0 or src.refCount() != 1 or upd.rootBox() == src) return false;
+    for (strides[0..src.meta().ndim]) |step| if (step <= 0) return false;
+    upd.materializeIfLazy() catch return false;
+    _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+    if (src.mat_state.load(.acquire) == 0 or src.storage != .lazy_init) return false;
+    const spec = src.storage.lazy_init;
+    if (spec.in_progress or spec.op != .slice_update) return false;
+    spec.op.slice_update.append(upd, start, stop, strides) catch return false;
+    return true;
 }
 
 /// Writes the update into `src_arr`'s own buffer and returns true when nothing else can see the
@@ -14083,6 +14133,8 @@ pub fn qsSliceUpdateDonate(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
+    // Updates that still wait run first: the array they leave belongs to `src_arr` alone.
+    if (deviceBoxFromArr("slice_update", src_arr)) |src| src.materializeIfLazy() catch |e| return failOpErr("qsSliceUpdateDonate", e, &.{src_arr});
     if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) {
         assignRetained(res, deviceBoxFromArr("qsSliceUpdateDonate", src_arr).?);
         return 0;
@@ -25479,6 +25531,10 @@ pub fn mlx_fast_metal_kernel_apply(
         kb.fast_pso.store(entry, .release);
         break :blk_pso compiled;
     };
+
+    // MLX's own text: callers match on it to fall back to another kernel.
+    const tg_size = @as(u64, cfg.tg[0]) * cfg.tg[1] * cfg.tg[2];
+    if (tg_size > pso.max_tg_threads) return failErrFmt("Thread group size ({d}) is greater than  the maximum allowed threads per threadgroup ({d}).", .{ tg_size, pso.max_tg_threads });
 
     const reflected_write_inputs = ext.custom_kernel.writtenInputsFromPipeline(
         pso,

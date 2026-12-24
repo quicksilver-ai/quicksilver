@@ -992,6 +992,7 @@ const internal_helper_decls = [_][]const u8{
     "clearRecoveredError",
     "failDeviceBox",
     "failErr",
+    "failErrFmt",
     "failOp",
     "failOpErr",
     "failOpInner",
