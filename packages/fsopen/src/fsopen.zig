@@ -986,6 +986,26 @@ pub fn mapFileReadOnly(file: *const File, len: usize) Error!MappedFile {
     return .{ .data = mapped };
 }
 
+/// Allocates `len` bytes of read-write anonymous virtual memory (`MAP_PRIVATE | MAP_ANONYMOUS`),
+/// page-aligned for zero-copy Metal `newBufferWithBytesNoCopy` weight buffers (`#1422`).
+/// Caller must release with `unmapAnonymous`. Refuses `len == 0`.
+pub fn mapAnonymous(len: usize) Error![]align(std.heap.page_size_min) u8 {
+    if (len == 0) return Error.NotRegular;
+    return std.posix.mmap(
+        null,
+        len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    ) catch return Error.Io;
+}
+
+/// Releases an anonymous mapping created by `mapAnonymous`, returning physical pages to the OS.
+pub fn unmapAnonymous(buf: []align(std.heap.page_size_min) u8) void {
+    std.posix.munmap(buf);
+}
+
 /// Opens a regular file via `openFile`, refuses size 0 before mapping, and returns
 /// a read-only `MAP_PRIVATE` mapping.
 pub fn mapReadOnly(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error!MappedFile {

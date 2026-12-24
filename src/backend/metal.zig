@@ -606,14 +606,10 @@ fn bufferAlloc(dev: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.
         C.call(.qs_buffer_release, .{ raw });
         return Error.BufferAllocFailed;
     };
-    if (C.call(.qs_buffer_length, .{ raw }) < actual_len) {
-        C.call(.qs_buffer_release, .{ raw });
-        return Error.BufferAllocFailed;
-    }
     return .{
         .raw = raw,
         .host_ptr = @ptrCast(contents),
-        .len = actual_len,
+        .len = C.call(.qs_buffer_length, .{ raw }),
         .domain = .unified_shared,
     };
 }

@@ -3752,7 +3752,10 @@ const Storage = union(enum) {
     },
     /// Standalone `ext.Buffer` allocated on a custom caller-owned `ActiveSession`'s `Context`
     /// (`sess.owner_rt_id == 0 and sess.arena == null`; `#777` D4).
-    standalone_buf: ext.Buffer,
+    standalone_buf: struct {
+        buf: ext.Buffer,
+        tracked_bytes: usize = 0,
+    },
     host_buf: struct {
         ptr: [*]align(8) u8,
         len: usize,
@@ -4486,7 +4489,16 @@ pub const ArrayBox = struct {
         switch (self.storage) {
             .empty, .arena_ref => {},
             .borrowed => |bw| if (bw.owner) |o| o.release(),
-            .standalone_buf => |*b| b.deinit(),
+            .standalone_buf => |*sb| {
+                if (sb.tracked_bytes > 0) noteFreeBytes(sb.tracked_bytes);
+                if (sb.buf.ownerHold()) |h| {
+                    if (!h.isIdle()) {
+                        h.counted.store(true, .release);
+                        h.ctx.addInflightDeadBytes(if (sb.buf.hold) |gh| gh.len else sb.buf.len);
+                    }
+                }
+                sb.buf.deinit();
+            },
             .host_buf => |hb| {
                 if (hb.len > 0) std.heap.c_allocator.free(hb.ptr[0..hb.len]);
             },
@@ -4513,6 +4525,33 @@ pub const ArrayBox = struct {
     fn dropHold(h: *ext.Hold) void {
         const self: *ArrayBox = @fieldParentPtr("hold", h);
         self.dropSelf();
+    }
+
+    fn initStandaloneTracked(
+        hold_ctx: *root.HoldContext,
+        buf_in: ext.Buffer,
+        dims: []const i32,
+        dt: ext.DType,
+        tracked_bytes: usize,
+    ) ext.Error!*ArrayBox {
+        var buf = buf_in;
+        errdefer buf.deinit();
+        const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
+        errdefer std.heap.c_allocator.destroy(box);
+        var t = try buf.asTensor(dims, dt);
+        t.owner = buf.ownerHold();
+        if (tracked_bytes > 0) noteAllocBytes(tracked_bytes);
+        box.* = .{
+            .hold = ext.Hold.init(ArrayBox.dropHold, hold_ctx),
+            .has_hold = true,
+            ._tensor_raw = t,
+            .storage = .{ .standalone_buf = .{ .buf = buf, .tracked_bytes = tracked_bytes } },
+            .logical_dtype = fromQsDType(dt),
+        };
+        box.initContiguousLayout();
+        box.assertDTypeInvariant();
+        box.syncStridesU();
+        return box;
     }
 };
 
@@ -4703,7 +4742,7 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
                 .hold = ext.Hold.init(ArrayBox.dropHold, rs.ctx.holdContext()),
                 .has_hold = true,
                 ._tensor_raw = t,
-                .storage = .{ .standalone_buf = buf },
+                .storage = .{ .standalone_buf = .{ .buf = buf } },
                 .logical_dtype = fromQsDType(dt),
             };
             box.initContiguousLayout();
@@ -4785,7 +4824,47 @@ fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     defer lease.release();
     const rt = lease.rt;
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
-    const pb = try rt.pool.acquireExactIdle(pooledMinBytes(tmp_t.nbytes()));
+    const logical_len = pooledMinBytes(tmp_t.nbytes());
+
+    // On macOS Metal, allocate exact loaded-weight buffers from anonymous Mach VM pages wrapped
+    // with `newBufferWithBytesNoCopy` (`Buffer.allocVmExactWithHoldContext`, #1422) so unloading
+    // a model returns 100% of physical RSS to macOS even after `MTLResidencySet` commitment,
+    // without altering `qs_buffer_alloc` / `SlabPool` for KV, scratch, or intermediates.
+    if (comptime builtin.os.tag == .macos) {
+        if (rt.ctx.dev.info.backend == .metal) {
+            if (rt.ctx.dev.pageSize()) |page| {
+                if (logical_len >= page) {
+                    const aligned = root.types.alignUpChecked(logical_len, page) orelse return ext.Error.InvalidShape;
+                    var mem_lease: root.device_facts.Lease = .{};
+                    if (rt.ctx.dev.facts) |f| {
+                        mem_lease = f.ledger.lease(@intCast(aligned), .device) catch blk: {
+                            rt.pool.clearCache();
+                            break :blk f.ledger.lease(@intCast(aligned), .device) catch return ext.Error.OutOfMemory;
+                        };
+                    }
+                    errdefer mem_lease.release();
+                    if (root.buffer.Buffer.allocVmExactWithHoldContext(
+                        rt.ctx.dev,
+                        logical_len,
+                        rt.ctx.holdContext(),
+                        &mem_lease,
+                    )) |vm_buf| {
+                        var buf = vm_buf;
+                        if (!buf.wire()) {
+                            rt.pool.trimResidencyFor(aligned);
+                            _ = buf.wire();
+                        }
+                        return ArrayBox.initStandaloneTracked(rt.ctx.holdContext(), buf, dims, dt, logical_len);
+                    } else |err| switch (err) {
+                        ext.Error.UnsupportedOperation => mem_lease.release(),
+                        else => return err,
+                    }
+                }
+            } else |_| {}
+        }
+    }
+
+    const pb = try rt.pool.acquireExactIdle(logical_len);
     return wrapPooledBox(rt, pb, dims, dt);
 }
 
@@ -8153,7 +8232,7 @@ pub fn mlx_array_new_data(
             const ctx = ac.ctx;
             const dst_len: usize = switch (box.storage) {
                 .pooled_buf => |entry| entry.pb.buf.len,
-                .standalone_buf => |entry| entry.len,
+                .standalone_buf => |entry| entry.buf.len,
                 .arena_ref, .borrowed => if (tls_session) |sess| if (sess.arena) |ar| ar.buf.len else 0 else 0,
                 else => 0,
             };
@@ -11297,14 +11376,32 @@ fn loadSafetensorsImpl(source: LoadSource, arrays: mlx_map_string_to_array, meta
                 writeFrameError("[read] Unable to read from file.", null);
                 return err;
             };
-            var parsed = try qf.safetensors_meta.parseHeaderJson(alloc, hdr_buf, file_size - data_base_u64);
+            var parsed = qf.safetensors_meta.parseHeaderJson(alloc, hdr_buf, file_size - data_base_u64) catch |err| {
+                var msg_buf: [512]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "[load_safetensors] Invalid or truncated safetensors file {s} ({s}).",
+                    .{ std.mem.span(file_z), @errorName(err) },
+                ) catch "[load_safetensors] Invalid or truncated safetensors file.";
+                writeFrameError(msg, null);
+                return err;
+            };
             parsed.data_base_offset = data_base_u64;
             break :blk parsed;
         },
         .reader => |io| blk: {
             const bytes = try readAllFromIo(io);
             reader_bytes = bytes;
-            break :blk try qf.safetensors_meta.parseHeaderMax(alloc, bytes, MLX_SAFETENSORS_MAX_HEADER_BYTES);
+            break :blk qf.safetensors_meta.parseHeaderMax(alloc, bytes, MLX_SAFETENSORS_MAX_HEADER_BYTES) catch |err| {
+                var msg_buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "[load_safetensors] Invalid or truncated safetensors header ({s}).",
+                    .{@errorName(err)},
+                ) catch "[load_safetensors] Invalid or truncated safetensors header.";
+                writeFrameError(msg, null);
+                return err;
+            };
         },
     };
     defer header.deinit();
@@ -13394,6 +13491,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                     .managed_payload => true,
                     .borrowed => |bw| bw.read_only,
                     .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS,
+                    .standalone_buf => |sb| sb.tracked_bytes > 0,
                     else => false,
                 };
                 if (!is_exact_weight) {

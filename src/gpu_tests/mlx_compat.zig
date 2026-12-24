@@ -4796,6 +4796,18 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
         const sh_err = m.takeError(&err_buf) orelse return error.NoErrorLatched;
         try std.testing.expectEqualStrings("[load_safetensors] The JSON header is 500 bytes long but the file is only 16 bytes. Perhaps an incomplete download or corrupt file?", sh_err);
 
+        // Data-truncated safetensors (valid header length & JSON, payload truncated by 8 bytes,
+        // matching `test_lora_adapters.py`): MUST report `[load_safetensors] ` prefix so the C++
+        // bridge raises `RuntimeError`, not `ValueError` (`mlx_load_safetensors: InvalidShape`).
+        try writeTmpFile(tmp, "trunc_payload.safetensors", &.{ &rw_len, rw_json, std.mem.sliceAsBytes(&a_vals), std.mem.sliceAsBytes(&b_vals)[0..8] });
+        const tp_path = try loadTmpPath(tmp, "trunc_payload.safetensors");
+        defer alloc.free(tp_path);
+        _ = m.takeError(&err_buf);
+        try std.testing.expect(m.mlx_load_safetensors(&emap, &emeta, tp_path.ptr, s) != 0);
+        const tp_err = m.takeError(&err_buf) orelse return error.NoErrorLatched;
+        try std.testing.expect(std.mem.startsWith(u8, tp_err, "[load_safetensors] "));
+        try std.testing.expect(std.mem.indexOf(u8, tp_err, ": InvalidShape") == null);
+
         // mlx_stack_axis batch-materializes multiple pending tensors cleanly.
         try writeTmpFile(tmp, "stack.safetensors", &.{ &rw_len, rw_json, std.mem.sliceAsBytes(&a_vals), std.mem.sliceAsBytes(&b_vals) });
         const st_path = try loadTmpPath(tmp, "stack.safetensors");
@@ -4897,10 +4909,14 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
         try expectSameBits4(ey2, cy2);
     }
 
-    // 9. Post-unload physical RSS return (#1422 `qs_buffer_alloc` VM-backed NoCopy fix):
-    //    After loading 128 MiB of weights, committing them into `MTLResidencySet` via a GPU op,
-    //    freeing every array, and clearing cache, macOS `resident_size` must return >= 96 MiB
-    //    instead of pinning freed pages inside IOGPU.
+    // 9. Post-unload physical RSS return + non-page-aligned exact length + in-flight CB lifetime
+    //    (#1422 `allocExactHostBox` VM-backed NoCopy):
+    //    (a) Load 16 tensors of 8 MiB + 4096 B (non-page-aligned exact > 64 KiB, ~128 MiB total).
+    //    (b) Verify `active_memory` tracks exact logical bytes (not rounded up to 16 KiB pages).
+    //    (c) Submit a GPU op (`mlx_add`) reading the VM-backed tensors and FREE the source arrays
+    //        and map BEFORE `mlx_synchronize`, proving `GpuHold.drop` defers `mach_vm_deallocate`
+    //        strictly until after the last in-flight command buffer finishes.
+    //    (d) Verify exact GPU output AND macOS `resident_size` returns >= 96 MiB after unload.
     if (comptime @import("builtin").os.tag == .macos) {
         const Mach = struct {
             extern "c" var mach_task_self_: u32;
@@ -4922,22 +4938,24 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
             }
         };
         const n_t: usize = 16;
-        const t_bytes: usize = 8 * 1024 * 1024; // 128 MiB total
+        const t_bytes: usize = 8 * 1024 * 1024 + 4096; // non-page-aligned on 16 KiB Apple Silicon
+        const t_elems: usize = t_bytes / @sizeOf(f32);
         var r_json: std.ArrayListUnmanaged(u8) = .empty;
         defer r_json.deinit(alloc);
         try r_json.append(alloc, '{');
         for (0..n_t) |i| {
             if (i > 0) try r_json.append(alloc, ',');
-            try r_json.print(alloc, "\"w{d}\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ i, t_bytes / 4, i * t_bytes, (i + 1) * t_bytes });
+            try r_json.print(alloc, "\"w{d}\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ i, t_elems, i * t_bytes, (i + 1) * t_bytes });
         }
         try r_json.append(alloc, '}');
         const r_len = u64Le(r_json.items.len);
         const r_path = try loadTmpPath(tmp, "rss_return.safetensors");
         defer alloc.free(r_path);
         {
-            const blk = try alloc.alloc(u8, t_bytes);
-            defer alloc.free(blk);
-            @memset(blk, 0x3f);
+            const blk_f32 = try alloc.alloc(f32, t_elems);
+            defer alloc.free(blk_f32);
+            @memset(blk_f32, 1.5);
+            const blk = std.mem.sliceAsBytes(blk_f32);
             var parts: [n_t + 2][]const u8 = undefined;
             parts[0] = &r_len;
             parts[1] = r_json.items;
@@ -4945,7 +4963,14 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
             try writeTmpFile(tmp, "rss_return.safetensors", &parts);
         }
 
+        _ = m.mlx_clear_cache();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        var act_before: usize = 0;
+        _ = m.mlx_get_active_memory(&act_before);
+
         var rss_loaded: u64 = 0;
+        var rsum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rsum);
         {
             var rmap: m.mlx_map_string_to_array = .{};
             var rmeta: m.mlx_map_string_to_string = .{};
@@ -4966,18 +4991,55 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
                 _ = m.mlx_array_free(ra);
             };
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(rvec));
-            // Commit all loaded buffers into `MTLResidencySet` via a real GPU op.
-            var rsum = m.mlx_array_new();
-            defer _ = m.mlx_array_free(rsum);
+            var act_after: usize = 0;
+            _ = m.mlx_get_active_memory(&act_after);
+            try std.testing.expectEqual(@as(usize, n_t * t_bytes), act_after - act_before);
+            // Submit GPU op (`mlx_add`) reading VM-backed inputs, record RSS while loaded, then
+            // let `rarrs`/`rmap` drop BEFORE `mlx_synchronize` so `GpuHold` must keep VM pages
+            // alive across the in-flight command buffer.
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&rsum, rarrs[0], rarrs[1], s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
             rss_loaded = Mach.residentBytes();
         }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        const sum_data = m.mlx_array_data_float32(rsum).?;
+        try std.testing.expectEqual(@as(f32, 3.0), sum_data[0]);
+        try std.testing.expectEqual(@as(f32, 3.0), sum_data[t_elems - 1]);
+        _ = m.mlx_array_free(rsum);
+        rsum = m.mlx_array_new();
         _ = m.mlx_clear_cache();
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
         const rss_freed = Mach.residentBytes();
         try std.testing.expect(rss_loaded > rss_freed);
         try std.testing.expect(rss_loaded - rss_freed >= 96 * 1024 * 1024);
+    }
+
+    // 10. Reversed slice (`a[::-1]`, negative stride) over a still-pending `.file_load` array.
+    {
+        const rv_vals = [_]f32{ 1.5, -2.0, 3.25, 4.0 };
+        try writeMappedW(tmp, "rev_slice.safetensors", &rv_vals);
+        const rv_path = try loadTmpPath(tmp, "rev_slice.safetensors");
+        defer alloc.free(rv_path);
+        var rv_map: m.mlx_map_string_to_array = .{};
+        var rv_meta: m.mlx_map_string_to_string = .{};
+        defer _ = m.mlx_map_string_to_array_free(rv_map);
+        defer _ = m.mlx_map_string_to_string_free(rv_meta);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&rv_map, &rv_meta, rv_path.ptr, s));
+        var rv_w = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rv_w);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&rv_w, rv_map, "w"));
+        try std.testing.expect(m.isPendingFileLoadForTest(rv_w));
+        const sl_start = [_]c_int{3};
+        const sl_stop = [_]c_int{-5};
+        const sl_stride = [_]c_int{-1};
+        var rv_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rv_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&rv_view, rv_w, &sl_start, 1, &sl_stop, 1, &sl_stride, 1, s));
+        var rv_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rv_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&rv_out, rv_view, one, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        try std.testing.expect(!m.isPendingFileLoadForTest(rv_w));
+        try std.testing.expectEqualSlices(f32, &.{ 5.0, 4.25, -1.0, 2.5 }, m.mlx_array_data_float32(rv_out).?[0..4]);
     }
     try case.finish();
 }
