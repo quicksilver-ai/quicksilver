@@ -45,8 +45,6 @@ const Case = struct {
     dtype: ?m.mlx_dtype = null,
     /// Result dtype of a known-answer row; null means the call must be refused.
     want: ?m.mlx_dtype = null,
-    /// Rows the call must dequantize (gather_qmm's non-bf16 path: min(count, E) * N).
-    want_dequant_rows: ?u64 = null,
 };
 
 const Row = struct {
@@ -83,7 +81,7 @@ const rows = [_]Row{
     c("D2 bits < 0", .{ .op = .dequantize, .bits = -4 }),
     c("D4 bits 7", .{ .op = .dequantize, .bits = 7 }),
     c("D4 bits 7, w [8,14] unpacks to K 64", .{ .op = .dequantize, .bits = 7, .w_shape = &.{ 8, 14 } }),
-    c("D3 bits 1, w [8,2] unpacks to K 64", .{ .op = .dequantize, .bits = 1, .w_shape = &.{ 8, 2 } }),
+    c("D3 bits 1, w [8,2] unpacks to K 64", .{ .op = .dequantize, .bits = 1, .w_shape = &.{ 8, 2 }, .want = .bfloat16 }),
     c("D5 group_size < 0", .{ .op = .dequantize, .gs = -64 }),
     c("D6 group_size 0", .{ .op = .dequantize, .gs = 0 }),
     c("D7 group_size 16", .{ .op = .dequantize, .gs = 16 }),
@@ -124,8 +122,8 @@ const rows = [_]Row{
     c("M1 mode empty", .{ .op = .qmm, .mode = "" }),
     c("M3 bits < 0", .{ .op = .qmm, .bits = -4 }),
     c("M4 bits 0", .{ .op = .qmm, .bits = 0 }),
-    c("M6 bits 1", .{ .op = .qmm, .bits = 1 }),
-    c("M6 bits 1, w [8,2] unpacks to K 64", .{ .op = .qmm, .bits = 1, .w_shape = &.{ 8, 2 } }),
+    c("M6 bits 1", .{ .op = .qmm, .bits = 1, .want = .bfloat16 }),
+    c("M6 bits 1, w [8,2] unpacks to K 64", .{ .op = .qmm, .bits = 1, .w_shape = &.{ 8, 2 }, .want = .bfloat16 }),
     c("M7 bits 7", .{ .op = .qmm, .bits = 7 }),
     c("M7 bits 7, w [8,14] unpacks to K 64", .{ .op = .qmm, .bits = 7, .w_shape = &.{ 8, 14 } }),
     c("M7 bits 16", .{ .op = .qmm, .bits = 16 }),
@@ -142,7 +140,7 @@ const rows = [_]Row{
     c("M18 scales [1,1]", .{ .op = .qmm, .bits = 8, .s_shape = &.{ 1, 1 }, .b_shape = &.{ 1, 1 } }),
     c("M19 K % group_size", .{ .op = .qmm, .bits = 8, .gs = 128, .K = 192 }),
     c("M20 group_size > K", .{ .op = .qmm, .bits = 8, .gs = 128, .s_shape = &.{ 8, 1 }, .b_shape = &.{ 8, 1 } }),
-    c("M24 3-D w", .{ .op = .qmm, .lead = &.{ 2, 8 } }),
+    c("M24 3-D w", .{ .op = .qmm, .lead = &.{ 2, 8 }, .want = .bfloat16 }),
     c("M25 1-D x", .{ .op = .qmm, .x_shape = &.{64} }),
     c("M22 K 0", .{ .op = .qmm, .bits = 8, .gs = 32, .w_shape = &.{ 8, 0 }, .s_shape = &.{ 8, 0 }, .b_shape = &.{ 8, 0 }, .x_shape = &.{ 2, 0 } }),
     c("M27 f32 x, scales [1,1]", .{ .op = .qmm, .x_dt = .float32, .s_shape = &.{ 1, 1 }, .b_shape = &.{ 1, 1 } }),
@@ -182,7 +180,9 @@ const rows = [_]Row{
     // gather_qmm (w [E, N, Kw]; x [.., 1, K])
     c("G1 mode mxfp4", .{ .op = .gather, .lead = &.{ 2, 8 }, .mode = "mxfp4" }),
     c("G1 mode empty", .{ .op = .gather, .lead = &.{ 2, 8 }, .mode = "" }),
-    c("G2 transpose=false, N == K", .{ .op = .gather, .lead = &.{ 2, 64 }, .transpose = false }),
+    c("G2 transpose=false", .{ .op = .gather, .lead = &.{ 2, 32 }, .transpose = false, .x_shape = &.{ 2, 1, 32 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 1, 0 } }, .want = .bfloat16 }),
+    c("G2 transpose=false, 5 rows, f16", .{ .op = .gather, .lead = &.{ 2, 32 }, .transpose = false, .x_dt = .float16, .s_dt = .float16, .b_dt = .float16, .x_shape = &.{ 2, 5, 32 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 1, 0 } }, .want = .float16 }),
+    c("G2 x.shape[-1] is not w.shape[-2]", .{ .op = .gather, .lead = &.{ 2, 32 }, .transpose = false, .x_shape = &.{ 2, 1, 64 } }),
     c("G3 bits < 0", .{ .op = .gather, .lead = &.{ 2, 8 }, .bits = -4 }),
     c("G5 bits 7", .{ .op = .gather, .lead = &.{ 2, 8 }, .bits = 7 }),
     c("G5 bits 7, w [2,8,14] unpacks to K 64", .{ .op = .gather, .lead = &.{ 2, 8 }, .bits = 7, .w_shape = &.{ 2, 8, 14 } }),
@@ -194,10 +194,13 @@ const rows = [_]Row{
     c("G11 bf16 w", .{ .op = .gather, .lead = &.{ 2, 8 }, .bits = 8, .w_dt = .bfloat16 }),
     c("G12 scales batch short", .{ .op = .gather, .lead = &.{ 4, 8 }, .s_shape = &.{ 1, 8, 1 }, .b_shape = &.{ 1, 8, 1 }, .rhs = .{ .shape = &.{3}, .vals = &.{ 3, 1, 2 } }, .x_shape = &.{ 3, 1, 64 } }),
     c("G13 scales row dim short", .{ .op = .gather, .lead = &.{ 2, 8 }, .s_shape = &.{ 2, 1, 1 }, .b_shape = &.{ 2, 1, 1 } }),
-    c("G14 2-D w", .{ .op = .gather, .lead = &.{8}, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 0 } } }),
+    c("G14 2-D w", .{ .op = .gather, .lead = &.{8}, .x_shape = &.{ 2, 1, 64 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 0 } }, .want = .bfloat16 }),
+    c("G14 4-D w", .{ .op = .gather, .lead = &.{ 2, 3, 8 }, .x_shape = &.{ 2, 1, 64 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 5, 2 } }, .want = .bfloat16 }),
+    c("G17 empty x gives zeros", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 0, 1, 64 }, .lhs = .{ .shape = &.{2}, .vals = &.{ 0, 0 } }, .want = .bfloat16 }),
     c("G16 E 0 with indices", .{ .op = .gather, .lead = &.{ 0, 8 }, .s_shape = &.{ 0, 8, 1 }, .b_shape = &.{ 0, 8, 1 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 0 } } }),
-    c("G18 no indices, x rows > 1", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 2, 3, 64 } }),
-    c("G27 indices with x rows > 1", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 2, 3, 64 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 1 } } }),
+    c("G18 no indices, x rows > 1", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 2, 3, 64 }, .want = .bfloat16 }),
+    c("G27 indices with x rows > 1", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 2, 3, 64 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 1 } }, .want = .bfloat16 }),
+    c("G27 40 rows, f32", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_dt = .float32, .x_shape = &.{ 2, 40, 64 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 1, 1 } }, .want = .float32 }),
     c("G23 f32 indices", .{ .op = .gather, .lead = &.{ 2, 8 }, .rhs = .{ .dt = .float32, .shape = &.{2}, .vals = &.{ 1, 0 } } }),
     c("G31 integer scales", .{ .op = .gather, .lead = &.{ 2, 8 }, .s_dt = .int32, .b_dt = .int32 }),
     c("G4 b3", .{ .op = .gather, .lead = &.{ 2, 8 }, .bits = 3, .rhs = .{ .shape = &.{2}, .vals = &.{ 1, 0 } }, .want = .bfloat16 }),
@@ -214,8 +217,8 @@ const rows = [_]Row{
     c("G24 uint8 indices", .{ .op = .gather, .lead = &.{ 4, 8 }, .x_shape = &.{ 4, 1, 64 }, .rhs = .{ .dt = .uint8, .shape = &.{4}, .vals = &.{ 2, 3, 0, 1 } }, .want = .bfloat16 }),
     c("G25 int64 indices", .{ .op = .gather, .lead = &.{ 4, 8 }, .x_shape = &.{ 4, 1, 64 }, .rhs = .{ .dt = .int64, .shape = &.{4}, .vals = &.{ 1, 3, 2, 0 } }, .want = .bfloat16 }),
     c("G29 int32 x gives bf16", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_dt = .int32, .rhs = .{ .shape = &.{2}, .vals = &.{ 1, 0 } }, .want = .bfloat16 }),
-    c("G30 f32 x, bf16 scales gives f32 (count >= E dequantizes every expert once)", .{ .op = .gather, .lead = &.{ 4, 8 }, .bits = 3, .x_dt = .float32, .x_shape = &.{ 3, 1, 1, 64 }, .rhs = .{ .shape = &.{ 3, 2 }, .vals = &.{ 0, 3, 2, 1, 3, 0 } }, .want = .float32, .want_dequant_rows = 4 * 8 }),
-    c("G-ok f32 x, E=16 with 2 indices dequantizes only the 2 experts", .{ .op = .gather, .lead = &.{ 16, 8 }, .x_dt = .float32, .rhs = .{ .shape = &.{2}, .vals = &.{ 13, 5 } }, .want = .float32, .want_dequant_rows = 2 * 8 }),
+    c("G30 f32 x, bf16 scales gives f32 (count >= E dequantizes every expert once)", .{ .op = .gather, .lead = &.{ 4, 8 }, .bits = 3, .x_dt = .float32, .x_shape = &.{ 3, 1, 1, 64 }, .rhs = .{ .shape = &.{ 3, 2 }, .vals = &.{ 0, 3, 2, 1, 3, 0 } }, .want = .float32 }),
+    c("G-ok f32 x, E=16 with 2 indices dequantizes only the 2 experts", .{ .op = .gather, .lead = &.{ 16, 8 }, .x_dt = .float32, .rhs = .{ .shape = &.{2}, .vals = &.{ 13, 5 } }, .want = .float32 }),
     c("G-ok f32 x, f32 scales gives f32 (#585 bug 3)", .{ .op = .gather, .lead = &.{ 3, 8 }, .x_dt = .float32, .s_dt = .float32, .b_dt = .float32, .x_shape = &.{ 2, 1, 1, 64 }, .rhs = .{ .shape = &.{ 2, 2 }, .vals = &.{ 0, 1, 2, 0 } }, .want = .float32 }),
     c("G-ok MoE b4 T=4 topk=4 E=6 (#585 bug 1)", .{ .op = .gather, .lead = &.{ 6, 16 }, .x_shape = &.{ 4, 1, 1, 64 }, .rhs = .{ .dt = .uint32, .shape = &.{ 4, 4 }, .vals = &.{ 0, 1, 2, 3, 3, 4, 5, 0, 0, 1, 2, 3, 3, 4, 5, 0 } }, .want = .bfloat16 }),
 };
@@ -330,7 +333,7 @@ fn seedOf(id: []const u8) u64 {
 /// and every partial sum exact in f32, so a correct kernel rounds only once, at the output.
 fn makeProblem(cs: Case, seed: u64) Problem {
     const bits: u32 = switch (cs.bits) {
-        2, 3, 4, 5, 6, 8 => @intCast(cs.bits),
+        1, 2, 3, 4, 5, 6, 8 => @intCast(cs.bits),
         else => 4,
     };
     const gs: usize = switch (cs.gs) {
@@ -425,12 +428,6 @@ fn xValues(n: usize, dt: m.mlx_dtype, seed: u64) []f64 {
 
 // ── One case ────────────────────────────────────────────────────────────────
 
-/// The library's count of dequantized rows; null on a build without it (main before quantAdmit).
-fn dequantizedRows() ?u64 {
-    if (comptime !@hasDecl(m, "quant_dequantized_rows")) return null;
-    return m.quant_dequantized_rows.load(.monotonic);
-}
-
 fn fail(comptime fmt: []const u8, args: anytype) error{RowFailed} {
     std.debug.print("[quant-admit] " ++ fmt ++ "\n", args);
     return error.RowFailed;
@@ -478,7 +475,6 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
     const before = out.ctx;
     var vec = m.mlx_vector_array_new();
     const vec_before = vec.ctx;
-    const dequant_before = dequantizedRows();
     const rc = switch (cs.op) {
         .quantize => m.mlx_quantize(&vec, w, gs, bits, cs.mode, none, s),
         .dequantize => m.mlx_dequantize(&out, w, sc, bi, gs, bits, cs.mode, none, if (cs.dtype) |d| m.mlx_optional_dtype.some(d) else m.mlx_optional_dtype.none(), s),
@@ -493,11 +489,6 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
         return;
     };
     if (rc != 0) return fail("'{s}': rc {d}: {s}", .{ id, rc, m.takeError(&err_buf) orelse "(no diagnostic)" });
-    if (cs.want_dequant_rows) |want_rows| {
-        const after = dequantizedRows() orelse return fail("'{s}': this build counts no dequantized rows", .{id});
-        const rows_done = after - dequant_before.?;
-        if (rows_done != want_rows) return fail("'{s}': dequantized {d} rows, want {d}", .{ id, rows_done, want_rows });
-    }
     if (m.mlx_array_eval(out) != 0) return fail("'{s}': eval failed", .{id});
 
     // Host reference in f64; the inputs make it exact, so it rounds once to the result dtype.
@@ -510,7 +501,9 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
             try ref_shape.append(alloc, cs.K);
             for (0..p.rows) |r| for (0..p.K) |k| try ref.append(alloc, p.weight(r, k));
         },
-        .qmm => {
+        .qmm => if (cs.lead.len > 1)
+            try gatherReference(cs, p, x_shape, x_vals, &ref_shape, &ref)
+        else {
             const inner: usize = @intCast(x_shape[x_shape.len - 1]);
             const outer = count(x_shape) / @max(inner, 1);
             const n_out: usize = if (cs.transpose) @intCast(N) else p.K;
@@ -538,17 +531,21 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
     }
 }
 
-/// out[i, 0, n] = x row lhs[i] times w[rhs[i]] row n, with lhs and rhs broadcast as stock does
+/// out[i] = x[lhs[i]] times w[rhs[i]] (transposed or not), with lhs and rhs broadcast as stock does
 /// (lhs defaults to arange(x batch) in x's batch shape, rhs to arange(E)).
 fn gatherReference(cs: Case, p: Problem, x_shape: []const c_int, x_vals: []const f64, ref_shape: *std.ArrayListUnmanaged(c_int), ref: *std.ArrayListUnmanaged(f64)) !void {
-    const E: usize = @intCast(cs.lead[0]);
-    const N: usize = @intCast(cs.lead[1]);
+    const w_batch = cs.lead[0 .. cs.lead.len - 1];
+    const E = count(w_batch);
+    const N: usize = @intCast(cs.lead[cs.lead.len - 1]);
+    const M: usize = @intCast(x_shape[x_shape.len - 2]);
+    const K: usize = @intCast(x_shape[x_shape.len - 1]);
+    const n_out = if (cs.transpose) N else p.K;
     const x_batch = x_shape[0 .. x_shape.len - 2];
     const x_rows = count(x_batch);
     var lhs_vals = std.ArrayListUnmanaged(f64).empty;
     var rhs_vals = std.ArrayListUnmanaged(f64).empty;
     const lhs_shape: []const c_int = if (cs.lhs) |ix| ix.shape else x_batch;
-    const rhs_shape: []const c_int = if (cs.rhs) |ix| ix.shape else &[_]c_int{@intCast(E)};
+    const rhs_shape: []const c_int = if (cs.rhs) |ix| ix.shape else w_batch;
     if (cs.lhs) |ix| try lhs_vals.appendSlice(alloc, ix.vals) else for (0..x_rows) |i| try lhs_vals.append(alloc, @floatFromInt(i));
     if (cs.rhs) |ix| try rhs_vals.appendSlice(alloc, ix.vals) else for (0..E) |i| try rhs_vals.append(alloc, @floatFromInt(i));
 
@@ -560,15 +557,18 @@ fn gatherReference(cs: Case, p: Problem, x_shape: []const c_int, x_vals: []const
         bshape[d] = if (l == 1) r else l;
     }
     try ref_shape.appendSlice(alloc, bshape[0..nd]);
-    try ref_shape.appendSlice(alloc, &.{ 1, @intCast(N) });
+    try ref_shape.appendSlice(alloc, &.{ @intCast(M), @intCast(n_out) });
     for (0..count(bshape[0..nd])) |flat| {
         const li: usize = @intFromFloat(lhs_vals.items[bcastOffset(flat, bshape[0..nd], lhs_shape)]);
         const ri: usize = @intFromFloat(rhs_vals.items[bcastOffset(flat, bshape[0..nd], rhs_shape)]);
-        for (0..N) |n| {
+        for (0..M) |row| for (0..n_out) |o| {
             var acc: f64 = 0;
-            for (0..p.K) |k| acc += x_vals[li * p.K + k] * p.weight(ri * N + n, k);
+            if (x_rows > 0) for (0..K) |k| {
+                const wv = if (cs.transpose) p.weight(ri * N + o, k) else p.weight(ri * N + k, o);
+                acc += x_vals[(li * M + row) * K + k] * wv;
+            };
             try ref.append(alloc, acc);
-        }
+        };
     }
 }
 

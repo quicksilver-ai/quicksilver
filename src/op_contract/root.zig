@@ -79,7 +79,7 @@ pub fn pipelineKernelId(name: []const u8) u64 {
 /// or duplicate/colliding IDs.
 pub fn comptimeKernelIds(comptime names: []const [:0]const u8) []const u64 {
     comptime {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(2_000_000);
         if (names.len == 0) {
             @compileError("OpContract route kernel list must be non-empty");
         }
@@ -698,7 +698,7 @@ pub fn assertValidDecl(comptime contract_ptr: anytype) void {
     const Route = Contract.RouteType;
     const arg_vals = std.enums.values(Arg);
     const route_vals = std.enums.values(Route);
-    @setEvalBranchQuota(100_000 * @as(u32, @intCast(@max(@as(usize, 1), route_vals.len))));
+    @setEvalBranchQuota(@max(2_000_000, 100_000 * @as(u32, @intCast(@max(@as(usize, 1), route_vals.len)))));
     const contract = contract_ptr.*;
 
     if (arg_vals.len > 255) @compileError("OpContract supports at most 255 arguments");
@@ -768,7 +768,7 @@ pub fn validate(
 
     const route_kernel_ids: std.enums.EnumArray(Route, []const u64) = comptime blk: {
         const routes = std.enums.values(Route);
-        @setEvalBranchQuota(100_000 * @as(u32, @intCast(@max(@as(usize, 1), routes.len))));
+        @setEvalBranchQuota(@max(2_000_000, 100_000 * @as(u32, @intCast(@max(@as(usize, 1), routes.len)))));
         var arr: std.enums.EnumArray(Route, []const u64) = undefined;
         for (routes) |r| {
             arr.set(r, comptimeKernelIds(contract.kernels.get(r)));

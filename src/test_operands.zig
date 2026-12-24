@@ -133,6 +133,31 @@ pub const OwnedTensor = struct {
     }
 };
 
+/// An input operand of dtype `dt` (float16, bfloat16 or float32) holding `vals`.
+pub fn inputValues(case: *Case, name: []const u8, dt: qs.DType, shape: []const i32, vals: []const f32) !*Operand {
+    if (dt == .float32) return case.input(name, dt, shape, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = vals } });
+    const bits = try floatBits(dt, vals);
+    defer std.testing.allocator.free(bits);
+    return case.input(name, dt, shape, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = bits } });
+}
+
+/// Checks that `op` holds exactly `want`, rounded to `dt`. -0 equals 0.
+pub fn expectValues(op: *Operand, dt: qs.DType, want: []const f32) !void {
+    const zero = try std.testing.allocator.alloc(f32, want.len);
+    defer std.testing.allocator.free(zero);
+    @memset(zero, 0);
+    if (dt == .float32) return op.expectF32Floors(want, zero, 0);
+    const bits = try floatBits(dt, want);
+    defer std.testing.allocator.free(bits);
+    return if (dt == .float16) op.expectF16Floors(bits, zero, 0) else op.expectBf16Floors(bits, zero, 0);
+}
+
+fn floatBits(dt: qs.DType, vals: []const f32) ![]u16 {
+    const out = try std.testing.allocator.alloc(u16, vals.len);
+    for (out, vals) |*o, v| o.* = if (dt == .float16) @bitCast(@as(f16, @floatCast(v))) else qs.f32ToBf16(v);
+    return out;
+}
+
 /// A packed `mlx_array` with the given values, for tests whose expected result is written out by hand.
 /// complex64 takes two floats per element.
 pub fn mlxValues(vals: []const f32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {

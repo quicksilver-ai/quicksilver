@@ -13863,419 +13863,63 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
     }
 }
 
-test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions and tiles" {
-    const sr = qs.mlx.stock_route;
-    const base: sr.GatherQmmCall = .{
-        .mode = .affine,
-        .dtype = .bfloat16,
-        .bits = 4,
-        .group_size = 64,
-        .transpose = true,
-        .m = 1,
-        .b = 340,
-        .e = 8,
-        .n = 128,
-        .k = 256,
-        .sorted_indices = true,
-        .has_lhs_indices = false,
-        .has_rhs_indices = true,
-        .supports_nax = true,
-    };
-
-    // Canary N=128: B/E = 42 < 64 -> bm=32, align_N=true, align_K=true.
-    {
-        const r = sr.routeGatherQmm(base);
-        try std.testing.expect(r == .rhs);
-        const p = r.rhs;
-        try std.testing.expect(p.use_nax);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_nax, p.unit);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_offsets, p.offsets_unit);
-        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, p.math_mode);
-        try std.testing.expectEqual(@as(i32, 32), p.bm);
-        try std.testing.expectEqual(@as(i32, 64), p.bn);
-        try std.testing.expectEqual(@as(i32, 64), p.bk);
-        try std.testing.expectEqual(@as(i32, 2), p.wm);
-        try std.testing.expectEqual(@as(i32, 2), p.wn);
-        try std.testing.expect(p.align_n);
-        try std.testing.expect(p.align_k);
-        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_32_bn_64", p.kernel_name.slice());
-        try std.testing.expectEqual(@as(u32, 2), p.tilesN(128));
-        try std.testing.expectEqual(@as(u32, 18), p.tilesM(340, 8)); // min(340, ceil(340/32)+7) = 11+7 = 18
-        const fc = p.fnConstants();
-        try std.testing.expectEqual(@as(usize, 2), fc.slice().len);
-        try std.testing.expectEqual(@as(u16, 201), fc.slice()[0].index);
-        try std.testing.expectEqual(@as(u32, 1), fc.slice()[0].value);
-        try std.testing.expectEqual(@as(u16, 202), fc.slice()[1].index);
-        try std.testing.expectEqual(@as(u32, 1), fc.slice()[1].value);
-    }
-
-    // Canary N=96 -> align_N=false; K=96 -> align_K=false on NAX (bn=64, bk=64).
-    {
+test "stock_gather_qmm: MLX 0.33.0's path, kernel name and grid for every kind of call" {
+    const g = qs.mlx.stock_gather_qmm;
+    const base: g.Call = .{ .mode = .affine, .dtype = .bfloat16, .bits = 4, .group_size = 64, .transpose = true, .m = 1, .n = 128, .k = 512, .b = 340, .e = 8, .right_sorted = true, .supports_nax = true, .enable_tf32 = true, .arch_gen = 17, .arch_size = 's' };
+    const Set = union(enum) { m: u32, n: u32, k: u32, b: u32, e: u32, bits: u32, group_size: u32, arch_gen: u32, transpose: bool, right_sorted: bool, supports_nax: bool, enable_tf32: bool, has_global_scale: bool };
+    const Want = struct { set: []const Set = &.{}, mode: g.Mode = .affine, dtype: g.FloatDType = .bfloat16, name: []const u8, grid: [3]u32, tg: [3]u32 };
+    for ([_]Want{
+        // Sorted, B / E >= 4: bm 32 below 64 rows per expert, 64 from there; 16 without NAX.
+        .{ .name = "affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_32_bn_64", .grid = .{ 2, 18, 1 }, .tg = .{ 32, 2, 2 } },
+        .{ .set = &.{.{ .b = 512 }}, .name = "affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_64_bn_64", .grid = .{ 2, 15, 1 }, .tg = .{ 32, 2, 2 } },
+        .{ .set = &.{.{ .supports_nax = false }}, .dtype = .float16, .name = "affine_gather_qmm_rhs_float16_t_gs_64_b_4_hgs_0_t_1", .grid = .{ 4, 29, 1 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{.{ .transpose = false }}, .dtype = .float32, .name = "affine_gather_qmm_rhs_nax_float_gs_64_b_4_hgs_0_t_0_bm_32_bn_64", .grid = .{ 2, 18, 1 }, .tg = .{ 32, 2, 2 } },
+        // float32 leaves NAX when MLX_ENABLE_TF32=0.
+        .{ .set = &.{.{ .enable_tf32 = false }}, .dtype = .float32, .name = "affine_gather_qmm_rhs_float_gs_64_b_4_hgs_0_t_1", .grid = .{ 4, 29, 1 }, .tg = .{ 32, 2, 1 } },
+        // Not sorted, fewer than 16 entries, or B / E < 4: a vector kernel.
+        .{ .set = &.{.{ .right_sorted = false }}, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0", .grid = .{ 1, 16, 340 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{ .{ .b = 15 }, .{ .e = 2 } }, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0", .grid = .{ 1, 16, 15 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{ .{ .b = 63 }, .{ .e = 16 } }, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0", .grid = .{ 1, 16, 63 }, .tg = .{ 32, 2, 1 } },
+        // qmv_fast needs N % 8 == 0 and an aligned K (256 for 6 and 8 bits, 2048 for 1 bit, else 512).
+        .{ .set = &.{ .{ .b = 8 }, .{ .n = 68 } }, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_4_hgs_0", .grid = .{ 1, 9, 8 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{ .{ .b = 8 }, .{ .k = 256 } }, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_4_hgs_0", .grid = .{ 1, 16, 8 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{ .{ .b = 8 }, .{ .k = 256 }, .{ .bits = 6 } }, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_6_hgs_0", .grid = .{ 1, 16, 8 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{ .{ .b = 8 }, .{ .bits = 1 } }, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_1_hgs_0", .grid = .{ 1, 16, 8 }, .tg = .{ 32, 2, 1 } },
+        // From the row limit on, a matrix product: 33 rows here, 13 on gen 15, 4 for a plain w.
+        .{ .set = &.{ .{ .m = 32 }, .{ .b = 8 } }, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0", .grid = .{ 32, 16, 8 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{ .{ .m = 33 }, .{ .b = 8 } }, .name = "affine_gather_qmm_t_nax_bfloat16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2_wn_2", .grid = .{ 2, 1, 8 }, .tg = .{ 32, 2, 2 } },
+        .{ .set = &.{ .{ .m = 13 }, .{ .b = 8 }, .{ .arch_gen = 15 }, .{ .supports_nax = false } }, .name = "affine_gather_qmm_t_bfloat16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_32_bn_32", .grid = .{ 4, 1, 8 }, .tg = .{ 32, 2, 2 } },
+        .{ .set = &.{ .{ .m = 40 }, .{ .k = 96 }, .{ .n = 40 }, .{ .group_size = 32 } }, .name = "affine_gather_qmm_t_bfloat16_t_gs_32_b_4_hgs_0_alN_0_batch_0_bm_32_bn_32", .grid = .{ 2, 2, 340 }, .tg = .{ 32, 2, 2 } },
+        .{ .set = &.{ .{ .m = 4 }, .{ .transpose = false } }, .name = "affine_gather_qmm_n_bfloat16_t_gs_64_b_4_hgs_0_alN_0_batch_0_bm_32_bn_32", .grid = .{ 4, 1, 340 }, .tg = .{ 32, 2, 2 } },
+        .{ .set = &.{ .{ .m = 3 }, .{ .transpose = false } }, .name = "affine_gather_qvm_bfloat16_t_gs_64_b_4_hgs_0", .grid = .{ 3, 2, 340 }, .tg = .{ 32, 2, 1 } },
+        // The fp modes, and nvfp4's scale per expert.
+        .{ .set = &.{ .{ .bits = 8 }, .{ .group_size = 32 } }, .mode = .mxfp8, .name = "mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_32_bn_64", .grid = .{ 2, 18, 1 }, .tg = .{ 32, 2, 2 } },
+        .{ .set = &.{ .{ .group_size = 32 }, .{ .right_sorted = false } }, .mode = .mxfp4, .dtype = .float16, .name = "mxfp4_gather_qmv_fast_float16_t_gs_32_b_4_hgs_0", .grid = .{ 1, 16, 340 }, .tg = .{ 32, 2, 1 } },
+        .{ .set = &.{ .{ .group_size = 16 }, .{ .has_global_scale = true }, .{ .m = 2 }, .{ .transpose = false } }, .mode = .nvfp4, .name = "nvfp4_gather_qvm_bfloat16_t_gs_16_b_4_hgs_1", .grid = .{ 2, 4, 340 }, .tg = .{ 32, 2, 1 } },
+    }) |w| {
         var c = base;
-        c.n = 96;
-        c.k = 96;
-        c.group_size = 32;
-        const p = sr.routeGatherQmm(c).rhs;
-        try std.testing.expect(p.use_nax);
-        try std.testing.expect(!p.align_n);
-        try std.testing.expect(!p.align_k);
-        try std.testing.expectEqual(@as(u32, 0), p.fnConstants().slice()[0].value);
-        try std.testing.expectEqual(@as(u32, 0), p.fnConstants().slice()[1].value);
-        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_32_bn_64", p.kernel_name.slice());
-    }
-
-    // Non-NAX GPU (`supports_nax = false`): routes to stock `affine_gather_qmm_rhs` (bm=16, bn=32, bk=32, wm=1, wn=2).
-    {
-        var c = base;
-        c.supports_nax = false;
-        const r = sr.routeGatherQmm(c);
-        try std.testing.expect(r == .rhs);
-        const p = r.rhs;
-        try std.testing.expect(!p.use_nax);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized, p.unit);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_offsets, p.offsets_unit);
-        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, p.math_mode);
-        try std.testing.expectEqual(@as(i32, 16), p.bm);
-        try std.testing.expectEqual(@as(i32, 32), p.bn);
-        try std.testing.expectEqual(@as(i32, 32), p.bk);
-        try std.testing.expectEqual(@as(i32, 1), p.wm);
-        try std.testing.expectEqual(@as(i32, 2), p.wn);
-        try std.testing.expect(p.align_n);
-        try std.testing.expect(p.align_k);
-        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1", p.kernel_name.slice());
-        try std.testing.expectEqual(@as(u32, 4), p.tilesN(128));
-        try std.testing.expectEqual(@as(u32, 29), p.tilesM(340, 8)); // min(340, ceil(340/16)+7) = 22+7 = 29
-
-        // Non-NAX unaligned N/K (not multiples of 32) vs N=96/K=96 (multiples of 32).
-        var c96 = c;
-        c96.n = 96;
-        c96.k = 96;
-        c96.group_size = 32;
-        const p96 = sr.routeGatherQmm(c96).rhs;
-        try std.testing.expect(p96.align_n);
-        try std.testing.expect(p96.align_k);
-        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_bfloat16_t_gs_32_b_4_hgs_0_t_1", p96.kernel_name.slice());
-
-        var c_un = c;
-        c_un.n = 80;
-        c_un.k = 80;
-        const pun = sr.routeGatherQmm(c_un).rhs;
-        try std.testing.expect(!pun.align_n);
-        try std.testing.expect(!pun.align_k);
-        try std.testing.expectEqual(@as(u32, 0), pun.fnConstants().slice()[0].value);
-        try std.testing.expectEqual(@as(u32, 0), pun.fnConstants().slice()[1].value);
-    }
-
-    // bm=32 vs bm=64 exact boundary (B/E == 63 -> 32, B/E == 64 -> 64, real-pack M=65536 E=256 -> 64).
-    {
-        var c63 = base;
-        c63.b = 8 * 63 + 7; // @divTrunc = 63
-        try std.testing.expectEqual(@as(i32, 32), sr.routeGatherQmm(c63).rhs.bm);
-
-        var c64 = base;
-        c64.b = 8 * 64; // @divTrunc = 64
-        const p64 = sr.routeGatherQmm(c64).rhs;
-        try std.testing.expectEqual(@as(i32, 64), p64.bm);
-        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
-
-        var pack_full = base;
-        pack_full.b = 65536;
-        pack_full.e = 256;
-        pack_full.n = 1024;
-        pack_full.k = 2048;
-        const pp = sr.routeGatherQmm(pack_full).rhs;
-        try std.testing.expectEqual(@as(i32, 64), pp.bm);
-        try std.testing.expect(pp.align_n);
-        try std.testing.expect(pp.align_k);
-        try std.testing.expectEqual(@as(u32, 16), pp.tilesN(1024));
-        try std.testing.expectEqual(@as(u32, 1279), pp.tilesM(65536, 256)); // 1024 + 255
-    }
-
-    // Supported (group_size, bits) matrix on both NAX and non-NAX, and unsupported rejections.
-    {
-        for ([_]bool{ true, false }) |nax| {
-            for ([_]i32{ 32, 64, 128 }) |gs| {
-                for ([_]i32{ 2, 3, 4, 5, 6, 8 }) |bits| {
-                    var c = base;
-                    c.supports_nax = nax;
-                    c.group_size = gs;
-                    c.bits = bits;
-                    const r = sr.routeGatherQmm(c);
-                    try std.testing.expect(r == .rhs);
-                    try std.testing.expectEqual(nax, r.rhs.use_nax);
-                }
-            }
-        }
-        var bad_bits = base;
-        bad_bits.bits = 7;
-        try std.testing.expect(sr.routeGatherQmm(bad_bits) == .legacy_fallback);
-        var bad_gs = base;
-        bad_gs.group_size = 16;
-        try std.testing.expect(sr.routeGatherQmm(bad_gs) == .legacy_fallback);
-    }
-
-    // Route condition boundaries: unsorted, lhs_indices, B < 16, or B/E < 4 take stock gather_qmv
-    // (Metal 3.2, identical on NAX and non-NAX); M != 1, non-transposed, non-bf16 stay on legacy_fallback.
-    {
-        var uns = base;
-        uns.sorted_indices = false;
-        try std.testing.expect(sr.routeGatherQmm(uns) == .qmv);
-
-        // ops.cpp:5963: lhs_indices present disables right_sorted even when sorted_indices=true.
-        var with_lhs = base;
-        with_lhs.has_lhs_indices = true;
-        try std.testing.expect(sr.routeGatherQmm(with_lhs) == .qmv);
-
-        // B < 16 -> gather_qmv; B == 16 with B/E >= 4 -> gather_qmm_rhs.
-        var b15 = base;
-        b15.e = 2;
-        b15.b = 15;
-        try std.testing.expect(sr.routeGatherQmm(b15) == .qmv);
-        var b16 = base;
-        b16.e = 4;
-        b16.b = 16;
-        try std.testing.expect(sr.routeGatherQmm(b16) == .rhs);
-
-        // B/E < 4 (e.g., single-token decode or small sorted batch: B=64, E=256 -> B/E = 0 < 4) -> gather_qmv.
-        var small_batch = base;
-        small_batch.e = 256;
-        small_batch.b = 64;
-        small_batch.k = 2048;
-        small_batch.n = 1024;
-        const pq_fast = sr.routeGatherQmm(small_batch).qmv;
-        try std.testing.expect(pq_fast.fast);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized, pq_fast.unit);
-        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pq_fast.math_mode);
-        try std.testing.expectEqual([3]u32{ 1, 128, 64 }, pq_fast.grid);
-        try std.testing.expectEqual([3]u32{ 32, 2, 1 }, pq_fast.group_dims);
-        try std.testing.expectEqualStrings("affine_gather_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0", pq_fast.kernel_name.slice());
-
-        var be3 = base;
-        be3.e = 16;
-        be3.b = 63; // 63 / 16 = 3 < 4
-        try std.testing.expect(sr.routeGatherQmm(be3) == .qmv);
-        var be4 = base;
-        be4.e = 16;
-        be4.b = 64; // 64 / 16 = 4 >= 4
-        try std.testing.expect(sr.routeGatherQmm(be4) == .rhs);
-
-        // gather_qmv fast vs slow selection: N % 8 == 0 && K % qmvFastKAlignment(bits) == 0.
-        // K=256 is aligned for b6/b8 (256) and unaligned for b2/b3/b4/b5 (512).
-        for ([_]struct { bits: i32, gs: i32, n: i32, k: i32, fast: bool, name: []const u8 }{
-            .{ .bits = 2, .gs = 64, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0" },
-            .{ .bits = 2, .gs = 64, .n = 128, .k = 256, .fast = false, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_2_hgs_0" },
-            .{ .bits = 3, .gs = 64, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_3_hgs_0" },
-            .{ .bits = 4, .gs = 64, .n = 68, .k = 512, .fast = false, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_4_hgs_0" },
-            .{ .bits = 4, .gs = 64, .n = 64, .k = 256, .fast = false, .name = "affine_gather_qmv_bfloat16_t_gs_64_b_4_hgs_0" },
-            .{ .bits = 5, .gs = 64, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_5_hgs_0" },
-            .{ .bits = 6, .gs = 64, .n = 128, .k = 256, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_6_hgs_0" },
-            .{ .bits = 8, .gs = 64, .n = 128, .k = 256, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0" },
-            .{ .bits = 4, .gs = 32, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_32_b_4_hgs_0" },
-            .{ .bits = 4, .gs = 128, .n = 128, .k = 512, .fast = true, .name = "affine_gather_qmv_fast_bfloat16_t_gs_128_b_4_hgs_0" },
-        }) |tc| {
-            for ([_]bool{ true, false }) |nax| {
-                var c = base;
-                c.supports_nax = nax;
-                c.sorted_indices = false;
-                c.b = 8;
-                c.e = 16;
-                c.bits = tc.bits;
-                c.group_size = tc.gs;
-                c.n = tc.n;
-                c.k = tc.k;
-                const p = sr.routeGatherQmm(c).qmv;
-                try std.testing.expectEqual(tc.fast, p.fast);
-                try std.testing.expectEqualStrings(tc.name, p.kernel_name.slice());
-                try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std);
-            }
-        }
-
-        // Every non-NAX gather_qmm route (both .rhs and .qmv) must live in a Metal 3.2 unit.
-        for ([_]bool{ true, false }) |sorted| for ([_]i32{ 8, 64, 340 }) |b| for ([_]i32{ 2, 3, 4, 5, 6, 8 }) |bits| for ([_]i32{ 32, 64, 128 }) |gs| {
-            var c = base;
-            c.supports_nax = false;
-            c.sorted_indices = sorted;
-            c.b = b;
-            c.bits = bits;
-            c.group_size = gs;
-            switch (sr.routeGatherQmm(c)) {
-                .rhs => |p| {
-                    try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std);
-                    try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.offsets_unit).metal_std);
-                },
-                .qmv => |p| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std),
-                .legacy_fallback => return error.UnexpectedFallback,
-            }
+        c.mode = w.mode;
+        c.dtype = w.dtype;
+        for (w.set) |set| switch (set) {
+            .m => |v| c.m = v,
+            .n => |v| c.n = v,
+            .k => |v| c.k = v,
+            .b => |v| c.b = v,
+            .e => |v| c.e = v,
+            .bits => |v| c.bits = v,
+            .group_size => |v| c.group_size = v,
+            .arch_gen => |v| c.arch_gen = v,
+            .transpose => |v| c.transpose = v,
+            .right_sorted => |v| c.right_sorted = v,
+            .supports_nax => |v| c.supports_nax = v,
+            .enable_tf32 => |v| c.enable_tf32 = v,
+            .has_global_scale => |v| c.has_global_scale = v,
         };
-
-        // M > 1, non-transposed, non-bf16 stay on legacy_fallback.
-        var m2 = base;
-        m2.m = 2;
-        try std.testing.expect(sr.routeGatherQmm(m2) == .legacy_fallback);
-
-        var nt = base;
-        nt.transpose = false;
-        try std.testing.expect(sr.routeGatherQmm(nt) == .legacy_fallback);
-
-        var c_f16 = base;
-        c_f16.dtype = .float16;
-        try std.testing.expect(sr.routeGatherQmm(c_f16) == .legacy_fallback);
-
-        var c_f32 = base;
-        c_f32.dtype = .float32;
-        try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
-    }
-
-    // MXFP8 (8-bit, group_size=32, bf16): NAX bm=32/64, non-NAX bm=16, qmv fast/slow, and fallbacks (#1337).
-    {
-        const mxfp_base: sr.GatherQmmCall = .{
-            .mode = .mxfp8,
-            .dtype = .bfloat16,
-            .bits = 8,
-            .group_size = 32,
-            .transpose = true,
-            .m = 1,
-            .b = 340,
-            .e = 8,
-            .n = 128,
-            .k = 256,
-            .sorted_indices = true,
-            .has_lhs_indices = false,
-            .has_rhs_indices = true,
-            .supports_nax = true,
-        };
-        const p32 = sr.routeGatherQmm(mxfp_base).rhs;
-        try std.testing.expectEqual(sr.QuantMode.mxfp8, p32.mode);
-        try std.testing.expect(p32.use_nax);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized_nax, p32.unit);
-        try std.testing.expectEqual(.metal4_0, qs.metal_units.get(p32.unit).metal_std);
-        try std.testing.expectEqual(@as(i32, 32), p32.bm);
-        try std.testing.expect(p32.align_n);
-        try std.testing.expect(p32.align_k);
-        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_32_bn_64", p32.kernel_name.slice());
-
-        var mxfp64 = mxfp_base;
-        mxfp64.b = 560;
-        mxfp64.n = 1024;
-        const p64 = sr.routeGatherQmm(mxfp64).rhs;
-        try std.testing.expectEqual(@as(i32, 64), p64.bm);
-        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
-
-        var mxfp_nonax = mxfp_base;
-        mxfp_nonax.supports_nax = false;
-        mxfp_nonax.n = 80;
-        mxfp_nonax.k = 96;
-        const pn = sr.routeGatherQmm(mxfp_nonax).rhs;
-        try std.testing.expectEqual(sr.QuantMode.mxfp8, pn.mode);
-        try std.testing.expect(!pn.use_nax);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pn.unit);
-        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pn.unit).metal_std);
-        try std.testing.expectEqual(@as(i32, 16), pn.bm);
-        try std.testing.expectEqual(@as(i32, 32), pn.bn);
-        try std.testing.expectEqual(@as(i32, 32), pn.bk);
-        try std.testing.expect(!pn.align_n);
-        try std.testing.expect(pn.align_k);
-        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_bfloat16_t_gs_32_b_8_hgs_0_t_1", pn.kernel_name.slice());
-
-        var mxfp_qmv_fast = mxfp_base;
-        mxfp_qmv_fast.sorted_indices = false;
-        const pqf = sr.routeGatherQmm(mxfp_qmv_fast).qmv;
-        try std.testing.expectEqual(sr.QuantMode.mxfp8, pqf.mode);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pqf.unit);
-        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pqf.unit).metal_std);
-        try std.testing.expect(pqf.fast);
-        try std.testing.expectEqualStrings("mxfp8_gather_qmv_fast_bfloat16_t_gs_32_b_8_hgs_0", pqf.kernel_name.slice());
-
-        var mxfp_qmv_slow = mxfp_qmv_fast;
-        mxfp_qmv_slow.k = 128; // K % 256 != 0 -> slow gather_qmv
-        const pqs = sr.routeGatherQmm(mxfp_qmv_slow).qmv;
-        try std.testing.expect(!pqs.fast);
-        try std.testing.expectEqualStrings("mxfp8_gather_qmv_bfloat16_t_gs_32_b_8_hgs_0", pqs.kernel_name.slice());
-
-        var mxfp_bad_gs = mxfp_base;
-        mxfp_bad_gs.group_size = 64;
-        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_gs) == .legacy_fallback);
-
-        var mxfp_bad_bits = mxfp_base;
-        mxfp_bad_bits.bits = 4;
-        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_bits) == .legacy_fallback);
-    }
-
-    // 7. MXFP4 (gs=32, bits=4, bf16, no biases): NAX bm=32/64 (incl. gpt-oss 20B prefill),
-    //    non-NAX bm=16, gather_qmv_fast (K%512==0) vs slow gather_qmv (K=256 and K=2880).
-    {
-        const mxfp4_base: sr.GatherQmmCall = .{
-            .mode = .mxfp4,
-            .dtype = .bfloat16,
-            .bits = 4,
-            .group_size = 32,
-            .transpose = true,
-            .m = 1,
-            .b = 340,
-            .e = 8,
-            .n = 128,
-            .k = 256,
-            .sorted_indices = true,
-            .has_lhs_indices = false,
-            .has_rhs_indices = true,
-            .supports_nax = true,
-        };
-        const p32 = sr.routeGatherQmm(mxfp4_base).rhs;
-        try std.testing.expect(p32.use_nax);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized_nax, p32.unit);
-        try std.testing.expectEqualStrings("mxfp4_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_32_bn_64", p32.kernel_name.slice());
-
-        // gpt-oss 20B prefill: E=32, B=2800 (B/E=87 >= 64 -> bm=64), N=2880, K=2880 (both %64==0).
-        var gptoss_pre = mxfp4_base;
-        gptoss_pre.e = 32;
-        gptoss_pre.b = 2800;
-        gptoss_pre.n = 2880;
-        gptoss_pre.k = 2880;
-        const p64 = sr.routeGatherQmm(gptoss_pre).rhs;
-        try std.testing.expect(p64.use_nax);
-        try std.testing.expectEqual(@as(i32, 64), p64.bm);
-        try std.testing.expect(p64.align_n);
-        try std.testing.expect(p64.align_k);
-        try std.testing.expectEqualStrings("mxfp4_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
-
-        // Non-NAX sorted grouped path (Metal 3.2, bm=16, bn=32, bk=32).
-        var non_nax = mxfp4_base;
-        non_nax.supports_nax = false;
-        non_nax.n = 80;
-        non_nax.k = 96;
-        const pn = sr.routeGatherQmm(non_nax).rhs;
-        try std.testing.expect(!pn.use_nax);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pn.unit);
-        try std.testing.expect(!pn.align_n);
-        try std.testing.expect(pn.align_k);
-        try std.testing.expectEqualStrings("mxfp4_gather_qmm_rhs_bfloat16_t_gs_32_b_4_hgs_0_t_1", pn.kernel_name.slice());
-
-        // Unsorted / 1-row: bits=4 requires K % 512 == 0 for gather_qmv_fast!
-        var qmv_fast = mxfp4_base;
-        qmv_fast.sorted_indices = false;
-        qmv_fast.b = 4;
-        qmv_fast.k = 512;
-        const pqf = sr.routeGatherQmm(qmv_fast).qmv;
-        try std.testing.expect(pqf.fast);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pqf.unit);
-        try std.testing.expectEqualStrings("mxfp4_gather_qmv_fast_bfloat16_t_gs_32_b_4_hgs_0", pqf.kernel_name.slice());
-
-        // K=256 (multiple of 256 but NOT 512) and gpt-oss K=2880 both route to slow gather_qmv.
-        for ([_]i32{ 256, 2880 }) |k_slow| {
-            var qmv_slow = qmv_fast;
-            qmv_slow.k = k_slow;
-            const pqs = sr.routeGatherQmm(qmv_slow).qmv;
-            try std.testing.expect(!pqs.fast);
-            try std.testing.expectEqualStrings("mxfp4_gather_qmv_bfloat16_t_gs_32_b_4_hgs_0", pqs.kernel_name.slice());
-        }
-
-        // Invalid group_size / bits fall back cleanly.
-        var bad_gs = mxfp4_base;
-        bad_gs.group_size = 64;
-        try std.testing.expect(sr.routeGatherQmm(bad_gs) == .legacy_fallback);
-        var bad_bits = mxfp4_base;
-        bad_bits.bits = 8;
-        try std.testing.expect(sr.routeGatherQmm(bad_bits) == .legacy_fallback);
+        const p = g.plan(c);
+        try std.testing.expectEqualStrings(w.name, p.kernel_name.slice());
+        try std.testing.expectEqual(w.grid, p.grid);
+        try std.testing.expectEqual(w.tg, p.group_dims);
+        try std.testing.expectEqual(p.use_nax, qs.metal_units.get(p.unit()).metal_std == .metal4_0);
     }
 }
 
@@ -17477,52 +17121,6 @@ test "mlx_compat: #1369 single-owner MLX_ENABLE_TF32 and MLX_DISABLE_COMPILE fol
     try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
     m.setCompileEnabledOverride(null);
     try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
-}
-
-test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_shapes" {
-    const sr = qs.mlx.stock_route;
-
-    // 1. gpt-oss MoE decode: lhs broadcast [1,1] -> [1,1,4] (stride 0), rhs sliced [1,1,4] from [1,1,32].
-    const c_gptoss = sr.collapseGatherIndexDims(&.{ 1, 1, 4 }, &.{ 0, 0, 0 }, &.{ 32, 32, 1 });
-    try std.testing.expectEqual(@as(usize, 1), c_gptoss.ndim);
-    try std.testing.expectEqualSlices(i32, &.{4}, c_gptoss.shape[0..c_gptoss.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{0}, c_gptoss.strides[0][0..c_gptoss.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{1}, c_gptoss.strides[1][0..c_gptoss.ndim]);
-
-    // 2. 2D cross-broadcast: lhs [2,1] -> [2,3] (strides [1,0]), rhs [1,3] -> [2,3] (strides [0,1]).
-    const c_bcast2 = sr.collapseGatherIndexDims(&.{ 2, 3 }, &.{ 1, 0 }, &.{ 0, 1 });
-    try std.testing.expectEqual(@as(usize, 2), c_bcast2.ndim);
-    try std.testing.expectEqualSlices(i32, &.{ 2, 3 }, c_bcast2.shape[0..c_bcast2.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{ 1, 0 }, c_bcast2.strides[0][0..c_bcast2.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{ 0, 1 }, c_bcast2.strides[1][0..c_bcast2.ndim]);
-
-    // 3. Transposed non-contiguous: [3,2] with col-major strides [1,3].
-    const c_trans = sr.collapseGatherIndexDims(&.{ 3, 2 }, &.{ 1, 3 }, &.{ 1, 3 });
-    try std.testing.expectEqual(@as(usize, 2), c_trans.ndim);
-    try std.testing.expectEqualSlices(i32, &.{ 3, 2 }, c_trans.shape[0..c_trans.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{ 1, 3 }, c_trans.strides[0][0..c_trans.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{ 1, 3 }, c_trans.strides[1][0..c_trans.ndim]);
-
-    // 4. Both contiguous multi-dim: collapses to 1D.
-    const c_contig = sr.collapseGatherIndexDims(&.{ 2, 4 }, &.{ 4, 1 }, &.{ 4, 1 });
-    try std.testing.expectEqual(@as(usize, 1), c_contig.ndim);
-    try std.testing.expectEqualSlices(i32, &.{8}, c_contig.shape[0..c_contig.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{1}, c_contig.strides[0][0..c_contig.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{1}, c_contig.strides[1][0..c_contig.ndim]);
-
-    // 5. All-ones shape: collapses to 1D {1} with zero strides.
-    const c_ones = sr.collapseGatherIndexDims(&.{ 1, 1, 1 }, &.{ 0, 0, 0 }, &.{ 8, 4, 1 });
-    try std.testing.expectEqual(@as(usize, 1), c_ones.ndim);
-    try std.testing.expectEqualSlices(i32, &.{1}, c_ones.shape[0..c_ones.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{0}, c_ones.strides[0][0..c_ones.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{0}, c_ones.strides[1][0..c_ones.ndim]);
-
-    // 6. 0-D scalar batch: normalizes to 1D {1} with zero strides so Metal never sees 0-length bytes.
-    const c_scalar = sr.collapseGatherIndexDims(&.{}, &.{}, &.{});
-    try std.testing.expectEqual(@as(usize, 1), c_scalar.ndim);
-    try std.testing.expectEqualSlices(i32, &.{1}, c_scalar.shape[0..c_scalar.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[0][0..c_scalar.ndim]);
-    try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[1][0..c_scalar.ndim]);
 }
 
 test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM and asymmetric SDPA V_D != D routing" {
