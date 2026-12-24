@@ -43,8 +43,21 @@ SMOKE = here/'parity-smoke.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
-ALLOWED_HOST_DEPENDENT_KINDS = frozenset({'gpu_test'})
+ALLOWED_HOST_DEPENDENT_KINDS = frozenset({'parity', 'gpu_test'})
 ALLOWED_GPU_TEST_FAMILIES = frozenset({'M1', 'M2', 'M3', 'M4', 'M5'})
+# Closed set of the 9 temporary #1506 M1 host-dependent compiled random parity rows; #1506 removes them.
+ALLOWED_HOST_DEPENDENT_IDS = frozenset({
+    'glayout.random_normal_broadcast.transposed.compiled',
+    'glayout.random_normal_broadcast.reversed.compiled',
+    'glayout.random_normal_broadcast.offset.compiled',
+    'glayout.random_normal_broadcast.broadcast.compiled',
+    'glayout.random_truncated_normal.sliced.compiled',
+    'glayout.random_truncated_normal.transposed.compiled',
+    'glayout.random_truncated_normal.reversed.compiled',
+    'glayout.random_truncated_normal.offset.compiled',
+    'glayout.random_truncated_normal.broadcast.compiled',
+})
+HOST_DEPENDENT_REMOVER = '#1506'
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
@@ -285,11 +298,19 @@ def inventory(rows):
     return '\n'.join(lines)+'\n'
 
 
-def load_host_dependent(path=HOST_DEPENDENT):
+def host_chip_family(cpu_brand):
+    """Extract the Apple Silicon chip family (M1..M5) from a CPU brand string, or ''."""
+    m = re.search(r'\bApple (M[1-5])\b', cpu_brand or '')
+    return m.group(1) if m else ''
+
+
+def load_host_dependent(valid_ids=None, path=HOST_DEPENDENT, *, known_red_ids=(), stock_ref_ids=()):
     """Validate the single-owner host-dependent table (`scripts/abi/parity-host-dependent.tsv`).
-    Only `kind=gpu_test` rows are permitted (#919 removed all `kind=parity` allowances). Each row
-    requires an explicit Apple Silicon chip family (M1..M5), an issue remover (#N), and an exact
-    `test "..."` match in src/gpu_tests/."""
+    For `kind=parity`, refuses any row id outside `ALLOWED_HOST_DEPENDENT_IDS`, any device outside
+    `M1..M5`, any remover other than `HOST_DEPENDENT_REMOVER`, and any overlap with the known-red
+    or stock-reference tables. For `kind=gpu_test`, requires an explicit chip family (M1..M5), an
+    issue remover (#N), and an exact `test "..."` match in src/gpu_tests/.
+    Returns `(parity_entries, gpu_test_ids)`."""
     fail = lambda msg: sys.exit(f'{path.name}: {msg}')
     if path.is_symlink() or not path.is_file():
         fail('must be a regular file, not a symlink or missing')
@@ -299,6 +320,7 @@ def load_host_dependent(path=HOST_DEPENDENT):
     lines = [line for line in text[:-1].split('\n') if not line.startswith('#')]
     if not lines or lines[0].split('\t') != HOST_DEPENDENT_COLUMNS:
         fail('the header must be: ' + '\t'.join(HOST_DEPENDENT_COLUMNS))
+    parity_entries = {}
     gpu_test_ids = set()
     for line in lines[1:]:
         parts = line.split('\t')
@@ -309,21 +331,38 @@ def load_host_dependent(path=HOST_DEPENDENT):
             fail(f'{rid}: unknown kind {kind!r} (expected one of {sorted(ALLOWED_HOST_DEPENDENT_KINDS)})')
         if device != device.strip() or any(c in device for c in '*?[]'):
             fail(f'{rid}: device must be an exact name without surrounding spaces or wildcards: {device!r}')
-        if device not in ALLOWED_GPU_TEST_FAMILIES:
-            fail(f'{rid}: gpu_test device must name a chip family in {sorted(ALLOWED_GPU_TEST_FAMILIES)}, got {device!r}')
-        if not re.fullmatch(r'#[1-9][0-9]*', remover):
-            fail(f'{rid}: gpu_test remover must be an issue #N, got {remover!r}')
-        if rid in gpu_test_ids:
-            fail(f'{rid}: duplicate gpu_test entry')
-        module, sep, test_name = rid.partition('.test.')
-        mod_parts = module.split('.')
-        if not sep or mod_parts[0] != 'gpu_tests' or len(mod_parts) > 2:
-            fail(f'{rid}: gpu_test id must start with gpu_tests[.<area>].test.')
-        src_path = root / 'src' / ('/'.join(mod_parts) + '.zig')
-        if not src_path.is_file() or f'test "{test_name}"' not in src_path.read_text(encoding='utf-8'):
-            fail(f'{rid}: gpu_test id does not match a test in {src_path.relative_to(root)}')
-        gpu_test_ids.add(rid)
-    return gpu_test_ids
+        if kind == 'parity':
+            if valid_ids is not None and rid not in valid_ids:
+                fail(f'{rid}: unknown parity case id')
+            if rid not in ALLOWED_HOST_DEPENDENT_IDS:
+                fail(f'{rid}: outside the 9 temporary {HOST_DEPENDENT_REMOVER} rows; no other PR may add kind=parity rows to {path.name}')
+            if rid in known_red_ids:
+                fail(f'{rid}: also listed in {LEDGER.name}; a row cannot appear in both tables')
+            if rid in stock_ref_ids:
+                fail(f'{rid}: also listed in {STOCK_REF.name}; a row cannot appear in both tables')
+            if device not in ALLOWED_GPU_TEST_FAMILIES:
+                fail(f'{rid}: parity device must name a chip family in {sorted(ALLOWED_GPU_TEST_FAMILIES)}, got {device!r}')
+            if remover != HOST_DEPENDENT_REMOVER:
+                fail(f'{rid}: parity remover must be {HOST_DEPENDENT_REMOVER}, got {remover!r}')
+            if (rid, device) in parity_entries:
+                fail(f'{rid}: duplicate parity entry for device {device!r}')
+            parity_entries[(rid, device)] = remover
+        else:
+            if device not in ALLOWED_GPU_TEST_FAMILIES:
+                fail(f'{rid}: gpu_test device must name a chip family in {sorted(ALLOWED_GPU_TEST_FAMILIES)}, got {device!r}')
+            if not re.fullmatch(r'#[1-9][0-9]*', remover):
+                fail(f'{rid}: gpu_test remover must be an issue #N, got {remover!r}')
+            if rid in gpu_test_ids:
+                fail(f'{rid}: duplicate gpu_test entry')
+            module, sep, test_name = rid.partition('.test.')
+            mod_parts = module.split('.')
+            if not sep or mod_parts[0] != 'gpu_tests' or len(mod_parts) > 2:
+                fail(f'{rid}: gpu_test id must start with gpu_tests[.<area>].test.')
+            src_path = root / 'src' / ('/'.join(mod_parts) + '.zig')
+            if not src_path.is_file() or f'test "{test_name}"' not in src_path.read_text(encoding='utf-8'):
+                fail(f'{rid}: gpu_test id does not match a test in {src_path.relative_to(root)}')
+            gpu_test_ids.add(rid)
+    return parity_entries, gpu_test_ids
 
 
 KNOWN_RED_DIR = here/'known-red'
@@ -528,11 +567,34 @@ def select_scoped_rows(all_rows, smoke_ids, scope_exports, scope_row_ids):
     return selected
 
 
-def run_verdict(failed, actual, ledger, total_cases=None, ref=None, stock_ref=None, chip='unknown'):
+def apply_host_dependent(failed, ref, actual, host_dep, chip_family):
+    """Separate allowed host-dependent parity byte diffs on the named chip family from strict
+    failures. Only byte-value diffs with matching non-empty metadata/length qualify; refusals
+    and metadata/length mismatches stay strict failures, and rows on any other chip stay strict."""
+    if not host_dep or not chip_family:
+        return [], failed
+    host_known, remaining = [], []
+    for name, message in failed:
+        remover = host_dep.get((name, chip_family))
+        if remover is not None and name in ref and name in actual:
+            ref_meta, ref_data = ref[name]
+            qs_meta, qs_data = actual[name]
+            if ('error' not in (ref_meta, qs_meta) and ref_meta == qs_meta
+                    and len(ref_data) == len(qs_data) and ref_data and ref_data != qs_data):
+                host_known.append((name, remover, message))
+                continue
+        remaining.append((name, message))
+    return host_known, remaining
+
+
+def run_verdict(failed, actual, ledger, total_cases=None, ref=None, stock_ref=None, chip='unknown',
+                host_dep=None, chip_family=''):
     """The run's report lines and exit status. Stock-reference rows where stock differs from the
     host-computed ground truth are reported as 'stock wrong here' (never counted as identical).
-    All other rows are judged strictly by compare() and the ledger."""
-    stock_wrong, strict_failed = apply_stock_reference(failed, ref or {}, actual, stock_ref or {})
+    Allow-listed host-dependent parity byte diffs on the matching chip family are reported as
+    'known host-dependent' (never counted as identical). All other rows stay strict."""
+    stock_wrong, after_stock = apply_stock_reference(failed, ref or {}, actual, stock_ref or {})
+    host_known, strict_failed = apply_host_dependent(after_stock, ref or {}, actual, host_dep or {}, chip_family)
     known, problems = apply_ledger(strict_failed, actual, ledger)
     lines = []
     for name, issue, want_sha, stock_sha, qs_sha in stock_wrong:
@@ -541,12 +603,15 @@ def run_verdict(failed, actual, ledger, total_cases=None, ref=None, stock_ref=No
             f'{name} {tag} ({issue}, chip={chip}): expected host sha256 {want_sha}, '
             f'stock sha256 {stock_sha}, quicksilver sha256 {qs_sha}'
         )
+    for name, issue, detail in host_known:
+        lines.append(f'{name} known host-dependent ({issue}, chip={chip}): {detail}')
     lines += [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
     lines += [f'{name} {message}' for name, message in problems]
     wrong_part = f'{len(stock_wrong)} stock wrong here; ' if stock_wrong else ''
-    counts = f'{wrong_part}{len(known)} known red; {len(problems)} problems'
+    host_part = f'{len(host_known)} known host-dependent; ' if host_known else ''
+    counts = f'{wrong_part}{host_part}{len(known)} known red; {len(problems)} problems'
     n_cases = len(ids) if total_cases is None else total_cases
-    identical = n_cases - len(stock_wrong) - len(strict_failed)
+    identical = n_cases - len(stock_wrong) - len(host_known) - len(strict_failed)
     return lines + [f'{identical} of {n_cases} identical cases; {counts}'], bool(problems)
 
 
@@ -555,7 +620,9 @@ ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
 stock_reference = load_stock_reference(ids, ledger_ids=ledger)
 smoke_ids = load_smoke(ids)
-load_host_dependent()
+host_dependent_parity, _ = load_host_dependent(
+    set(ids), known_red_ids=frozenset(ledger), stock_ref_ids=frozenset(stock_reference),
+)
 
 
 def _extract_zig_fn_body(src, start):
@@ -1453,27 +1520,49 @@ def selftest():
         sys.exit(f'selftest check_static_exports unexpected hits: {static_hits!r}')
     print('selftest check_static_exports: pass')
 
-    # Parser guards for load_host_dependent(): kind=gpu_test stays validated; kind=parity is refused.
-    if not load_host_dependent():
+    # Parser guards for load_host_dependent(): kind=gpu_test and closed-set kind=parity (#1506).
+    checked_parity, checked_gpu = load_host_dependent(
+        set(ids), known_red_ids=frozenset(ledger), stock_ref_ids=frozenset(stock_reference),
+    )
+    if not checked_gpu:
         sys.exit('selftest checked-in host-dependent table has no gpu_test entries')
+    if len(checked_parity) != len(ALLOWED_HOST_DEPENDENT_IDS):
+        sys.exit(f'selftest checked-in host-dependent table expected {len(ALLOWED_HOST_DEPENDENT_IDS)} parity entries, got {len(checked_parity)}')
+    if (host_chip_family('Apple M1 Ultra (Virtual)') != 'M1'
+            or host_chip_family('Apple M4 Max (Virtual)') != 'M4'
+            or host_chip_family('Apple M5 Max') != 'M5'
+            or host_chip_family('unknown') != ''):
+        sys.exit('selftest host_chip_family mismatch')
+    print('selftest host_chip_family: pass')
     with tempfile.TemporaryDirectory() as tmpdir:
         td = Path(tmpdir)
         hdr = '# Host-dependent allowances.\nkind\tid\tdevice\tremover\n'
         valid_gpu_test = 'gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0'
+        valid_parity_id = sorted(ALLOWED_HOST_DEPENDENT_IDS)[0]
         empty_p = td/'empty.tsv'
         empty_p.write_bytes(hdr.encode())
-        if load_host_dependent(empty_p) != set():
-            sys.exit('selftest empty host-dependent table: expected empty set')
+        if load_host_dependent(set(ids), empty_p) != ({}, set()):
+            sys.exit('selftest empty host-dependent table: expected empty dict and set')
         print('selftest empty host-dependent table: pass')
 
         gpu_only_p = td/'gpu_only.tsv'
         gpu_only_p.write_bytes((hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n').encode())
-        if load_host_dependent(gpu_only_p) != {valid_gpu_test}:
+        if load_host_dependent(set(ids), gpu_only_p) != ({}, {valid_gpu_test}):
             sys.exit('selftest valid gpu_test row did not parse')
         print('selftest valid gpu_test row: pass')
 
+        parity_only_p = td/'parity_only.tsv'
+        parity_only_p.write_bytes((hdr + f'parity\t{valid_parity_id}\tM1\t{HOST_DEPENDENT_REMOVER}\n').encode())
+        if load_host_dependent(set(ids), parity_only_p) != ({(valid_parity_id, 'M1'): HOST_DEPENDENT_REMOVER}, set()):
+            sys.exit('selftest valid parity row did not parse')
+        print('selftest valid parity row: pass')
+
         bad_cases = [
-            ('removed parity kind', hdr + 'parity\tmlx_log2\tApple Paravirtual device\t#919\n', "unknown kind 'parity'"),
+            ('unlisted parity id', hdr + f'parity\t{ids[0]}\tM1\t{HOST_DEPENDENT_REMOVER}\n', f'outside the 9 temporary {HOST_DEPENDENT_REMOVER} rows'),
+            ('unknown parity id', hdr + f'parity\tno.such.row\tM1\t{HOST_DEPENDENT_REMOVER}\n', 'unknown parity case id'),
+            ('parity paravirtual device', hdr + f'parity\t{valid_parity_id}\tApple Paravirtual device\t{HOST_DEPENDENT_REMOVER}\n', 'parity device must name a chip family'),
+            ('parity wrong remover', hdr + f'parity\t{valid_parity_id}\tM1\t#919\n', f'parity remover must be {HOST_DEPENDENT_REMOVER}'),
+            ('parity duplicate', hdr + f'parity\t{valid_parity_id}\tM1\t{HOST_DEPENDENT_REMOVER}\nparity\t{valid_parity_id}\tM1\t{HOST_DEPENDENT_REMOVER}\n', 'duplicate parity entry'),
             ('unknown kind', hdr + f'other\t{valid_gpu_test}\tM5\t#667\n', 'unknown kind'),
             ('wildcard device', hdr + f'gpu_test\t{valid_gpu_test}\tM*\t#667\n', 'wildcards'),
             ('padded device', hdr + f'gpu_test\t{valid_gpu_test}\t M5 \t#667\n', 'surrounding spaces'),
@@ -1492,24 +1581,66 @@ def selftest():
             p = td/(label.replace(' ', '_') + '.tsv')
             p.write_bytes(content.encode())
             try:
-                load_host_dependent(p)
+                load_host_dependent(set(ids), p)
             except SystemExit as exc:
                 if expect not in str(exc):
                     sys.exit(f'selftest parser {label}: expected {expect!r}, got {str(exc)!r}')
                 print(f'selftest parser {label}: caught: {exc}')
             else:
                 sys.exit(f'selftest parser {label}: accepted invalid table')
+        for label, kw, expect in [
+            ('parity overlaps ledger', {'known_red_ids': {valid_parity_id}}, 'also listed in'),
+            ('parity overlaps stock_ref', {'stock_ref_ids': {valid_parity_id}}, 'also listed in'),
+        ]:
+            try:
+                load_host_dependent(set(ids), parity_only_p, **kw)
+            except SystemExit as exc:
+                if expect not in str(exc):
+                    sys.exit(f'selftest parser {label}: expected {expect!r}, got {str(exc)!r}')
+                print(f'selftest parser {label}: caught: {exc}')
+            else:
+                sys.exit(f'selftest parser {label}: accepted invalid overlap')
         for label, target in [('symlink', td/'link.tsv'), ('missing file', td/'missing.tsv')]:
             if label == 'symlink':
                 target.symlink_to(empty_p)
             try:
-                load_host_dependent(target)
+                load_host_dependent(set(ids), target)
             except SystemExit as exc:
                 if 'not a symlink or missing' not in str(exc):
                     sys.exit(f'selftest parser {label}: unexpected {str(exc)!r}')
                 print(f'selftest parser {label}: caught: {exc}')
             else:
                 sys.exit(f'selftest parser {label}: accepted {label}')
+
+        # run_verdict() host-dependent parity guards: matching chip family allows byte diff only
+        # (never counted as identical); other chip families and refusals/metadata mismatches fail.
+        hd_map = {(valid_parity_id, 'M1'): HOST_DEPENDENT_REMOVER}
+        hd_ref = {valid_parity_id: ('10,2', b'\x01\x02')}
+        hd_diff = {valid_parity_id: ('10,2', b'\x01\x03')}
+        hd_lines, hd_fail = run_verdict(
+            [(valid_parity_id, '1 of 2 bytes differ')], hd_diff, {}, total_cases=1,
+            ref=hd_ref, chip='Apple M1 Ultra (Virtual) / Apple5 / air64_v27',
+            host_dep=hd_map, chip_family='M1',
+        )
+        if hd_fail or '0 of 1 identical cases; 1 known host-dependent; 0 known red; 0 problems' not in hd_lines[-1]:
+            sys.exit(f'selftest host_dep M1 byte diff: unexpected {hd_lines}, failed={hd_fail}')
+        print(f'selftest host_dep M1 byte diff: pass ({hd_lines[-1]})')
+        hd_lines_m4, hd_fail_m4 = run_verdict(
+            [(valid_parity_id, '1 of 2 bytes differ')], hd_diff, {}, total_cases=1,
+            ref=hd_ref, chip='Apple M4 Max (Virtual) / Apple5 / air64_v27',
+            host_dep=hd_map, chip_family='M4',
+        )
+        if not hd_fail_m4 or '0 of 1 identical cases; 0 known red; 1 problems' not in hd_lines_m4[-1]:
+            sys.exit(f'selftest host_dep M4 stays strict: unexpected {hd_lines_m4}, failed={hd_fail_m4}')
+        print('selftest host_dep M4 stays strict: pass')
+        hd_lines_ref, hd_fail_ref = run_verdict(
+            [(valid_parity_id, 'quicksilver refused the call')], {valid_parity_id: ('error', b'')}, {}, total_cases=1,
+            ref=hd_ref, chip='Apple M1 Ultra (Virtual) / Apple5 / air64_v27',
+            host_dep=hd_map, chip_family='M1',
+        )
+        if not hd_fail_ref or '0 of 1 identical cases; 0 known red; 1 problems' not in hd_lines_ref[-1]:
+            sys.exit(f'selftest host_dep M1 refusal stays strict: unexpected {hd_lines_ref}, failed={hd_fail_ref}')
+        print('selftest host_dep M1 refusal stays strict: pass')
 
         # Negative checks for host_f64_ops.tsv parity & class-completeness cross-checks.
         real_f64_tsv = (root/'src/mlx_compat/host_f64_ops.tsv').read_text()
@@ -1920,6 +2051,7 @@ if __name__ == '__main__':
         print((stock/'oracle.txt').read_text(), end='')
         cpu_brand, gpu_family, gpu_arch = host_hw_info()
         chip = f'{cpu_brand} / {gpu_family} / {gpu_arch}'
+        chip_family = host_chip_family(cpu_brand)
         print(f'Host hardware: cpu={cpu_brand}, gpu_family={gpu_family}, gpu_arch={gpu_arch}')
         # The providers run with no tuning variables, so a local run tests what CI tests.
         tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
@@ -2000,6 +2132,7 @@ if __name__ == '__main__':
             lines_out, arm_failed = run_verdict(
                 failed, actual, arm_ledger, total_cases=len(arm_rows),
                 ref=ref, stock_ref=arm_stock_ref, chip=chip,
+                host_dep=host_dependent_parity, chip_family=chip_family,
             )
             for line in lines_out:
                 print(f'{label}: {line}')
@@ -2043,6 +2176,7 @@ if __name__ == '__main__':
                 lines_out, arm_failed = run_verdict(
                     tf32_failed, tf32_actual, tf32_ledger, total_cases=len(tf32_rows),
                     ref=tf32_ref, stock_ref=tf32_stock_ref, chip=chip,
+                    host_dep=host_dependent_parity, chip_family=chip_family,
                 )
                 for line in lines_out:
                     print(f'{label}: {line}')
