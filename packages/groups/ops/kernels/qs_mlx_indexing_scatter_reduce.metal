@@ -118,6 +118,7 @@ instantiate_scatter_reduce_type(int32, int32_t)
 instantiate_scatter_reduce_type(float16, half)
 instantiate_scatter_reduce_type(float32, float)
 instantiate_scatter_reduce_type(bfloat16, bfloat16_t)
+instantiate_scatter_op_for_type(complex64, complex64_t, sum, Sum)
 
 // `slice_update_op_kernel` (jit/indexing.h:78) for the float sums and products; the rest compiles at run time.
 #define instantiate_slice_update_op(tname, T, opname, Op, oc, updc, upds, nw, nd) \

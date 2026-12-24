@@ -44,11 +44,21 @@ pub const Decision = struct {
     out_data_size: u64,
     out_like_b: bool,
     collapsed: sk.Collapsed(4) = .{},
+    is_complex64: bool = false,
 };
 
 /// `ternary_op_gpu_inplace` (mlx/backend/metal/ternary.cpp:11-74), up to the kernel name. `a`, `b`
 /// and `c` are broadcast to `shape`; `dt` is the dtype of `b` and `c`.
 pub fn decideSelect(dt: ext.DType, shape: []const i32, a: Operand, b: Operand, c: Operand) Decision {
+    return decideSelectWithName(dt, false, shape, a, b, c);
+}
+
+/// Complex64 variant of `decideSelect` (8-byte `.uint64` GPU carrier, Stock `"complex64"` kernel).
+pub fn decideSelectComplex64(shape: []const i32, a: Operand, b: Operand, c: Operand) Decision {
+    return decideSelectWithName(.uint64, true, shape, a, b, c);
+}
+
+fn decideSelectWithName(dt: ext.DType, is_complex64: bool, shape: []const i32, a: Operand, b: Operand, c: Operand) Decision {
     const int32_max = std.math.maxInt(i32);
     var size: u64 = 1;
     for (shape) |d| size *= @intCast(d);
@@ -65,9 +75,10 @@ pub fn decideSelect(dt: ext.DType, shape: []const i32, a: Operand, b: Operand, c
             else => size,
         },
         .out_like_b = topt == .ScalarScalarScalar or topt == .VectorVectorVector,
+        .is_complex64 = is_complex64,
     };
 
-    const tn = stock_binary.type_to_name(dt);
+    const tn = if (is_complex64) "complex64" else stock_binary.type_to_name(dt);
     if (topt == .General) {
         var out_strides: sk.Strides = @splat(0);
         var st: i64 = 1;
@@ -113,6 +124,8 @@ fn KernelsFor(comptime dt: ext.DType) type {
     return sk.Kernels(.kg_ops_mlx_ternary, &.{ .bool_, dt, dt }, &.{dt}, sk.namesWithSuffix(prefixes, "Select" ++ stock_binary.type_to_name(dt)));
 }
 
+const KernelsForComplex64 = sk.Kernels(.kg_ops_mlx_ternary, &.{ .bool_, .uint64, .uint64 }, &.{.uint64}, sk.namesWithSuffix(&name_prefixes, "Selectcomplex64"));
+
 /// `ternary_op_gpu_inplace` (mlx/backend/metal/ternary.cpp:76-136). `out` has the
 /// output's stock layout: `b`'s, or row-major.
 pub fn encodeSelect(
@@ -124,7 +137,9 @@ pub fn encodeSelect(
     c: ext.Tensor,
     out: ext.Tensor,
 ) ext.Error!void {
-    const bound = switch (out.dtype) {
+    const bound = if (d.is_complex64)
+        try KernelsForComplex64.bind(ctx, enc, d.name.sliceZ(), .{ a, b, c }, .{out}, d.out_data_size)
+    else switch (out.dtype) {
         inline else => |dt| try KernelsFor(dt).bind(ctx, enc, d.name.sliceZ(), .{ a, b, c }, .{out}, d.out_data_size),
     };
     try enc.setTensorReadOnly(a, 0);

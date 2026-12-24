@@ -449,6 +449,7 @@ test "safetensors_meta (#395): single-owner constants and exhaustive DTypeTag li
         .{ .tag = .uint64, .name = "U64", .bytes = 8 },
         .{ .tag = .int64, .name = "I64", .bytes = 8 },
         .{ .tag = .float64, .name = "F64", .bytes = 8 },
+        .{ .tag = .complex64, .name = "C64", .bytes = 8 },
     };
     try std.testing.expectEqual(std.enums.values(safetensors_meta.DTypeTag).len, expected_tags.len);
 

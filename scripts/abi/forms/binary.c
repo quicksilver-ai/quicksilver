@@ -218,3 +218,126 @@ static void f_complex64_ops_1369(const row *r) {
     }
     release(b); release(a);
 }
+
+// FORM: complex64_1484 seeds=0 rank=0..0 param=0..45
+static void f_complex64_1484(const row *r) {
+    int p=r->param;
+    // Non-zero well-conditioned complex64 [2, 3] input.
+    static const float av[12]={0.5f,-0.25f, -0.4f,0.3f, 0.6f,0.2f, -0.25f,-0.5f, 1.25f,-0.75f, -0.75f,0.5f};
+    static const float bv[12]={-0.5f,0.75f, 0.25f,-0.5f, 1.0f,0.25f, 0.5f,0.5f, -0.25f,1.0f, 0.75f,-0.25f};
+    mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+    mlx_array b=mlx_array_new_data(bv,(int[]){2,3},2,MLX_COMPLEX64);
+    if(p<=19) {
+        switch(p) {
+            case 0: RUN(mlx_exp(&y,a,s)); break;
+            case 1: RUN(mlx_log(&y,a,s)); break;
+            case 2: RUN(mlx_log1p(&y,a,s)); break;
+            case 3: RUN(mlx_log2(&y,a,s)); break;
+            case 4: RUN(mlx_log10(&y,a,s)); break;
+            case 5: RUN(mlx_tanh(&y,a,s)); break;
+            case 6: RUN(mlx_sqrt(&y,a,s)); break;
+            case 7: RUN(mlx_rsqrt(&y,a,s)); break;
+            case 8: RUN(mlx_sign(&y,a,s)); break;
+            case 9: RUN(mlx_cos(&y,a,s)); break;
+            case 10: RUN(mlx_sin(&y,a,s)); break;
+            case 11: RUN(mlx_square(&y,a,s)); break;
+            case 12: RUN(mlx_tan(&y,a,s)); break;
+            case 13: RUN(mlx_arcsin(&y,a,s)); break;
+            case 14: RUN(mlx_arccos(&y,a,s)); break;
+            case 15: RUN(mlx_arctan(&y,a,s)); break;
+            case 16: RUN(mlx_sinh(&y,a,s)); break;
+            case 17: RUN(mlx_cosh(&y,a,s)); break;
+            case 18: RUN(mlx_round(&y,a,1,s)); break;
+            default: RUN(mlx_reciprocal(&y,a,s)); break;
+        }
+        release(b); release(a);
+        return;
+    }
+    if(p==20) {
+        mlx_array v1=mlx_array_new_data(av,(int[]){3},1,MLX_COMPLEX64);
+        mlx_array v2=mlx_array_new_data(bv,(int[]){4},1,MLX_COMPLEX64);
+        RUN(mlx_outer(&y,v1,v2,s));
+        release(v2); release(v1); release(b); release(a);
+        return;
+    }
+    if(p>=21 && p<=27) {
+        const float sp[10]={1.0f,2.0f, NAN,0.0f, INFINITY,0.0f, -INFINITY,0.0f, 0.0f,-INFINITY};
+        mlx_array z=mlx_array_new_data(sp,(int[]){5},1,MLX_COMPLEX64);
+        switch(p) {
+            case 21: RUN(mlx_isnan(&y,z,s)); break;
+            case 22: RUN(mlx_isinf(&y,z,s)); break;
+            case 23: RUN(mlx_isfinite(&y,z,s)); break;
+            case 24: RUN(mlx_isposinf(&y,z,s)); break;
+            case 25: RUN(mlx_isneginf(&y,z,s)); break;
+            case 26: RUN(mlx_isclose(&y,a,a,1e-5,1e-8,false,s)); break;
+            default: RUN(mlx_allclose(&y,a,a,1e-5,1e-8,false,s)); break;
+        }
+        release(z); release(b); release(a);
+        return;
+    }
+    if(p==28) {
+        const float cv[10]={0.0f,0.0f, 0.0f,1.0f, 1.0f,0.0f, -0.0f,-0.0f, NAN,0.0f};
+        mlx_array z=mlx_array_new_data(cv,(int[]){5},1,MLX_COMPLEX64);
+        RUN(mlx_logical_not(&y,z,s));
+        release(z); release(b); release(a);
+        return;
+    }
+    if(p==29) {
+        static const bool condv[6]={true,false,true,false,true,false};
+        mlx_array cond=mlx_array_new_data(condv,(int[]){2,3},2,MLX_BOOL);
+        RUN(mlx_where(&y,cond,a,b,s));
+        release(cond); release(b); release(a);
+        return;
+    }
+    if(p>=30 && p<=36) {
+        switch(p) {
+            case 30: RUN(mlx_any(&y,a,false,s)); break;
+            case 31: RUN(mlx_all(&y,a,false,s)); break;
+            case 32: RUN(mlx_prod_axis(&y,a,1,false,s)); break;
+            case 33: RUN(mlx_min_axis(&y,a,1,false,s)); break;
+            case 34: RUN(mlx_max_axis(&y,a,1,false,s)); break;
+            case 35: RUN(mlx_mean_axis(&y,a,1,false,s)); break;
+            default: RUN(mlx_var(&y,a,false,0,s)); break;
+        }
+        release(b); release(a);
+        return;
+    }
+    if(p==37) { RUN(mlx_median_axis(&y,a,1,false,s)); release(b); release(a); return; }
+    if(p>=38 && p<=40) {
+        mlx_optional_dtype no_dt={.value=MLX_COMPLEX64,.has_value=false};
+        switch(p) {
+            case 38: RUN(mlx_cumsum_axis(&y,a,1,false,true,no_dt,s)); break;
+            case 39: RUN(mlx_cumprod_axis(&y,a,1,true,false,no_dt,s)); break;
+            default: RUN(mlx_logcumsumexp_axis(&y,a,1,false,true,s)); break;
+        }
+        release(b); release(a);
+        return;
+    }
+    if(p==41) { RUN(mlx_sort_axis(&y,a,1,s)); release(b); release(a); return; }
+    if(p==42) { RUN(mlx_argsort_axis(&y,a,1,s)); release(b); release(a); return; }
+    if(p==43) {
+        static const int32_t iv[2]={2,0};
+        mlx_array idx=mlx_array_new_data(iv,(int[]){2},1,MLX_INT32);
+        RUN(mlx_take_axis(&y,a,idx,1,s));
+        release(idx); release(b); release(a);
+        return;
+    }
+    if(p==44) {
+        static const int32_t iv[3]={0,0,1};
+        static const float uv[6]={1.0f,2.0f, 3.0f,4.0f, 5.0f,6.0f};
+        static const float zv[6]={0.0f,0.0f, 0.0f,0.0f, 0.0f,0.0f};
+        mlx_array dst=mlx_array_new_data(zv,(int[]){3},1,MLX_COMPLEX64);
+        mlx_array idx=mlx_array_new_data(iv,(int[]){3},1,MLX_INT32);
+        mlx_array upd=mlx_array_new_data(uv,(int[]){3},1,MLX_COMPLEX64);
+        RUN(mlx_scatter_add_axis(&y,dst,idx,upd,0,s));
+        release(upd); release(idx); release(dst); release(b); release(a);
+        return;
+    }
+    // p == 45: matmul (2x3 @ 3x2) + addmm via mlx_addmm on complex64.
+    {
+        mlx_array bt=mlx_array_new_data(bv,(int[]){3,2},2,MLX_COMPLEX64);
+        mlx_array c=mlx_array_new_data(av,(int[]){2,2},2,MLX_COMPLEX64);
+        RUN(mlx_addmm(&y,c,a,bt,1.5f,-0.5f,s));
+        release(c); release(bt); release(b); release(a);
+    }
+}

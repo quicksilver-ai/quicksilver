@@ -2854,7 +2854,7 @@ pub const rows = [_]Row{
                             "sgesdd$", "dgesdd$", "cgesdd$",
                             "ssyevd$", "dsyevd$", "cheevd$",
                             "sgeev$", "dgeev$", "cgeev$",
-                            "cblas_sgemm$", "cblas_dgemm$",
+                            "cblas_sgemm$", "cblas_dgemm$", "cblas_cgemm$",
                             "_simd_log_f4", "_simd_log_d2", "_simd_exp_d2",
                         },
                         .allow_pub = false,

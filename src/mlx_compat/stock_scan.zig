@@ -94,6 +94,7 @@ pub const ScanDecision = struct {
     data_size: i64,
     /// The dispatch grid without stock's thread_group_size, which is grid[0].
     grid: [2]u32,
+    is_complex64: bool = false,
 
     /// scan.cpp:71-85 (contiguous) and :103-105 (strided). `max_total` is the pipeline's
     /// maxTotalThreadsPerThreadgroup.
@@ -153,20 +154,45 @@ pub fn decideScan(
     return d;
 }
 
+/// Complex64 variant of `decideScan` (8-byte `.uint64` carrier, `"complex64"` kernel).
+pub fn decideComplex64Scan(
+    op: ReduceType,
+    shape: []const i32,
+    strides: []const i64,
+    data_size: usize,
+    axis: usize,
+    reverse: bool,
+    inclusive: bool,
+) ext.Error!ScanDecision {
+    var d = try decideScan(op, .uint64, .uint64, shape, strides, data_size, axis, reverse, inclusive);
+    d.is_complex64 = true;
+    d.kernel_name = KernelName.print("{s}scan_{s}{s}{s}_complex64_complex64", .{
+        if (d.contiguous) "contig_" else "strided_",
+        if (reverse) "reverse_" else "",
+        if (inclusive) "inclusive_" else "exclusive_",
+        @tagName(op),
+    });
+    return d;
+}
+
 /// The eight kernels of one reduction and type pair.
-fn kernelNames(comptime op: ReduceType, comptime in_type: ext.DType, comptime out_type: ext.DType) []const [:0]const u8 {
+fn kernelNamesStr(comptime op: ReduceType, comptime in_name: []const u8, comptime out_name: []const u8) []const [:0]const u8 {
     comptime {
         @setEvalBranchQuota(10_000);
         var names: []const [:0]const u8 = &.{};
         for (.{ "contig_scan_", "strided_scan_" }) |layout| {
             for (.{ "", "reverse_" }) |direction| {
                 for (.{ "inclusive_", "exclusive_" }) |mode| {
-                    names = names ++ &[_][:0]const u8{layout ++ direction ++ mode ++ @tagName(op) ++ "_" ++ typeToName(in_type) ++ "_" ++ typeToName(out_type)};
+                    names = names ++ &[_][:0]const u8{layout ++ direction ++ mode ++ @tagName(op) ++ "_" ++ in_name ++ "_" ++ out_name};
                 }
             }
         }
         return names;
     }
+}
+
+fn kernelNames(comptime op: ReduceType, comptime in_type: ext.DType, comptime out_type: ext.DType) []const [:0]const u8 {
+    return kernelNamesStr(op, typeToName(in_type), typeToName(out_type));
 }
 
 var g_last_scan_kernel_buf_for_test: [64]u8 = @splat(0);
@@ -216,7 +242,40 @@ fn dispatchScanTyped(
     try enc.launchThreads(b.v.ticket(), .{ tg, d.grid[0], d.grid[1] }, .{ tg, 1, 1 });
 }
 
+fn dispatchScanComplex64(
+    comptime op: ReduceType,
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    d: *const ScanDecision,
+    in: ext.Tensor,
+    out: ext.Tensor,
+) ext.Error!void {
+    if (comptime @import("builtin").is_test) {
+        const s = d.kernel_name.slice();
+        @memcpy(g_last_scan_kernel_buf_for_test[0..s.len], s);
+        g_last_scan_kernel_len_for_test = s.len;
+    }
+    const n: u64 = @intCast(d.data_size);
+    const b = try stock_contract.bindInOut(.uint64, .uint64, comptime kernelNamesStr(op, "complex64", "complex64"), ctx, enc, .{
+        .unit = .kg_ops_mlx_scan,
+        .name = d.kernel_name.sliceZ(),
+    }, in, out, .{ .in = n, .out = n });
+    try enc.setValue(u64, &d.size, 2);
+    if (!d.contiguous) {
+        try enc.setValue(i64, &d.stride, 3);
+        try enc.setValue(i64, &d.stride_blocks, 4);
+        try enc.setValue(i64, &d.data_size, 5);
+    }
+    const tg = d.threadGroupSize(b.max_total_threads);
+    try enc.launchThreads(b.v.ticket(), .{ tg, d.grid[0], d.grid[1] }, .{ tg, 1, 1 });
+}
+
 pub fn encodeScan(ctx: *root.Context, enc: *ext.Encoder, d: *const ScanDecision, in: ext.Tensor, out: ext.Tensor) ext.Error!void {
+    if (d.is_complex64) {
+        switch (d.op) {
+            inline else => |op| return dispatchScanComplex64(op, ctx, enc, d, in, out),
+        }
+    }
     if (d.op == .sum and d.in_type == .bool_) {
         return switch (d.out_type) {
             .int32 => dispatchScanTyped(.sum, .bool_, .int32, ctx, enc, d, in, out),

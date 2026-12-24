@@ -8,7 +8,7 @@ const mlx_dtype = mlx.mlx_dtype;
 const mlx_stream = mlx.mlx_stream;
 const MAX_DIMS = 8;
 
-const C64 = extern struct { re: f32, im: f32 };
+pub const C64 = extern struct { re: f32, im: f32 };
 
 // Apple Accelerate NEWLAPACK + CBLAS symbols (exact same routines Stock MLX 0.33.0 links on macOS).
 const accel = if (builtin.os.tag == .macos) struct {
@@ -48,6 +48,7 @@ const accel = if (builtin.os.tag == .macos) struct {
 
     extern "c" fn @"cblas_sgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
     extern "c" fn @"cblas_dgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: f64, a: [*]const f64, lda: c_int, b: [*]const f64, ldb: c_int, beta: f64, c: [*]f64, ldc: c_int) void;
+    extern "c" fn @"cblas_cgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: *const C64, a: [*]const C64, lda: c_int, b: [*]const C64, ldb: c_int, beta: *const C64, c: [*]C64, ldc: c_int) void;
 
     // Apple libSystem SIMD math (not shadowed by Zig's compiler_rt static logf/expf).
     extern "c" fn _simd_log_f4(x: @Vector(4, f32)) @Vector(4, f32);
@@ -183,6 +184,323 @@ pub fn cblasGemmRowMajor(
             }
         }
     }
+}
+
+/// Row-major CBLAS complex64 GEMM matching Stock MLX CPU `matmul<complex64_t>`
+/// (`mlx/backend/cpu/gemms/cblas.cpp:92-128`).
+pub fn cblasCgemmRowMajorPtr(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: [*]const u64,
+    lda: usize,
+    b: [*]const u64,
+    ldb: usize,
+    beta: f32,
+    c: [*]u64,
+    ldc: usize,
+) void {
+    const a_c: [*]const C64 = @ptrCast(@alignCast(a));
+    const b_c: [*]const C64 = @ptrCast(@alignCast(b));
+    const c_c: [*]C64 = @ptrCast(@alignCast(c));
+    const a_rows = if (trans_a) k else m;
+    const b_rows = if (trans_b) n else k;
+    cblasCgemmRowMajor(
+        trans_a,
+        trans_b,
+        m,
+        n,
+        k,
+        alpha,
+        a_c[0 .. a_rows * lda],
+        lda,
+        b_c[0 .. b_rows * ldb],
+        ldb,
+        beta,
+        c_c[0 .. m * ldc],
+        ldc,
+    );
+}
+
+pub fn cblasCgemmRowMajor(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: []const C64,
+    lda: usize,
+    b: []const C64,
+    ldb: usize,
+    beta: f32,
+    c: []C64,
+    ldc: usize,
+) void {
+    if (m == 0 or n == 0) return;
+    if (k == 0) {
+        for (0..m) |i| {
+            for (0..n) |j| {
+                if (beta == 0.0) {
+                    c[i * ldc + j] = .{ .re = 0, .im = 0 };
+                } else {
+                    c[i * ldc + j] = .{ .re = c[i * ldc + j].re * beta, .im = c[i * ldc + j].im * beta };
+                }
+            }
+        }
+        return;
+    }
+    if (comptime builtin.os.tag == .macos) {
+        const ta = if (trans_a) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
+        const tb = if (trans_b) accel.CBLAS_TRANS else accel.CBLAS_NO_TRANS;
+        const calpha: C64 = .{ .re = alpha, .im = 0 };
+        const cbeta: C64 = .{ .re = beta, .im = 0 };
+        accel.@"cblas_cgemm$NEWLAPACK"(accel.CBLAS_ROW_MAJOR, ta, tb, @intCast(m), @intCast(n), @intCast(k), &calpha, a.ptr, @intCast(lda), b.ptr, @intCast(ldb), &cbeta, c.ptr, @intCast(ldc));
+    } else {
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var ar: f32 = 0;
+                var ai: f32 = 0;
+                for (0..k) |p| {
+                    const av = if (trans_a) a[p * lda + i] else a[i * lda + p];
+                    const bv = if (trans_b) b[j * ldb + p] else b[p * ldb + j];
+                    ar += av.re * bv.re - av.im * bv.im;
+                    ai += av.re * bv.im + av.im * bv.re;
+                }
+                const prev = if (beta == 0.0) C64{ .re = 0, .im = 0 } else c[i * ldc + j];
+                c[i * ldc + j] = .{
+                    .re = alpha * ar + beta * prev.re,
+                    .im = alpha * ai + beta * prev.im,
+                };
+            }
+        }
+    }
+}
+
+inline fn rintF32(x: f32) f32 {
+    if (!std.math.isFinite(x) or @abs(x) >= 8388608.0) return x;
+    const f = @floor(x);
+    const diff = x - f;
+    if (diff > 0.5) return f + 1.0;
+    if (diff < 0.5) return std.math.copysign(f, x);
+    // Exact half: round to even.
+    const fi: i32 = @intFromFloat(f);
+    return if ((fi & 1) == 0) std.math.copysign(f, x) else f + 1.0;
+}
+
+pub const CpuComplexUnaryOp = enum {
+    Abs,
+    ArcCos,
+    ArcSin,
+    ArcTan,
+    Conjugate,
+    Cos,
+    Cosh,
+    Exp,
+    Log,
+    Log1p,
+    Log2,
+    Log10,
+    Negative,
+    Sign,
+    Sin,
+    Sinh,
+    Square,
+    Sqrt,
+    Rsqrt,
+    Tan,
+    Tanh,
+    Round,
+};
+
+inline fn cMul(a: C64, b: C64) C64 {
+    return .{ .re = a.re * b.re - a.im * b.im, .im = a.re * b.im + a.im * b.re };
+}
+
+inline fn cDiv(a: C64, b: C64) C64 {
+    // Smith's algorithm matching Metal complex64_t::operator/ and std::complex<float>.
+    if (@abs(b.re) >= @abs(b.im)) {
+        const r = b.im / b.re;
+        const d = b.re + b.im * r;
+        return .{ .re = (a.re + a.im * r) / d, .im = (a.im - a.re * r) / d };
+    } else {
+        const r = b.re / b.im;
+        const d = b.im + b.re * r;
+        return .{ .re = (a.re * r + a.im) / d, .im = (a.im * r - a.re) / d };
+    }
+}
+
+inline fn c64Log(z: C64) C64 {
+    return .{ .re = cLog(f32, std.math.hypot(z.re, z.im)), .im = std.math.atan2(z.im, z.re) };
+}
+
+inline fn cSqrt(z: C64) C64 {
+    if (z.re == 0.0 and z.im == 0.0) return .{ .re = 0.0, .im = 0.0 };
+    const r = std.math.hypot(z.re, z.im);
+    const a = @sqrt((r + z.re) * 0.5);
+    const b_abs = @sqrt((r - z.re) * 0.5);
+    const b = std.math.copysign(b_abs, z.im);
+    return .{ .re = a, .im = b };
+}
+
+/// CPU complex64 unary math matching Stock MLX `unary_ops.h` (`#1484`).
+pub fn evalComplexUnaryCpu(op: CpuComplexUnaryOp, z: C64) C64 {
+    return switch (op) {
+        .Abs => .{ .re = std.math.hypot(z.re, z.im), .im = 0 },
+        .Conjugate => .{ .re = z.re, .im = -z.im },
+        .Negative => .{ .re = -z.re, .im = -z.im },
+        .Square => cMul(z, z),
+        .Sqrt => cSqrt(z),
+        .Rsqrt => cDiv(.{ .re = 1.0, .im = 0.0 }, cSqrt(z)),
+        .Exp => blk: {
+            const e = cExp(f32, z.re);
+            break :blk .{ .re = e * @cos(z.im), .im = e * @sin(z.im) };
+        },
+        .Log => c64Log(z),
+        .Log2 => blk: {
+            const y = c64Log(z);
+            const ln2: f32 = @floatCast(std.math.ln2);
+            break :blk .{ .re = y.re / ln2, .im = y.im / ln2 };
+        },
+        .Log10 => blk: {
+            const y = c64Log(z);
+            const ln10: f32 = @floatCast(std.math.ln10);
+            break :blk .{ .re = y.re / ln10, .im = y.im / ln10 };
+        },
+        .Log1p => blk: {
+            const zabs = @sqrt(z.re * z.re + z.im * z.im);
+            const theta = std.math.atan2(z.im, z.re + 1.0);
+            if (zabs < 0.5) {
+                const r = z.re * (2.0 + z.re) + z.im * z.im;
+                if (r == 0.0) break :blk .{ .re = z.re, .im = theta };
+                break :blk .{ .re = 0.5 * std.math.log1p(r), .im = theta };
+            }
+            const z0 = std.math.hypot(z.re + 1.0, z.im);
+            break :blk .{ .re = cLog(f32, z0), .im = theta };
+        },
+        .Sin => .{
+            .re = @sin(z.re) * std.math.cosh(z.im),
+            .im = @cos(z.re) * std.math.sinh(z.im),
+        },
+        .Cos => .{
+            .re = @cos(z.re) * std.math.cosh(z.im),
+            .im = -@sin(z.re) * std.math.sinh(z.im),
+        },
+        .Tan => blk: {
+            const ta = @tan(z.re);
+            const tb = std.math.tanh(z.im);
+            const t1 = ta * tb;
+            const d = 1.0 + t1 * t1;
+            break :blk .{ .re = (ta - tb * t1) / d, .im = (tb + ta * t1) / d };
+        },
+        .Sinh => .{
+            .re = std.math.sinh(z.re) * @cos(z.im),
+            .im = std.math.cosh(z.re) * @sin(z.im),
+        },
+        .Cosh => .{
+            .re = std.math.cosh(z.re) * @cos(z.im),
+            .im = std.math.sinh(z.re) * @sin(z.im),
+        },
+        .Tanh => blk: {
+            const ta = std.math.tanh(z.re);
+            const tb = @tan(z.im);
+            const t1 = ta * tb;
+            const d = 1.0 + t1 * t1;
+            break :blk .{ .re = (ta + tb * t1) / d, .im = (tb - ta * t1) / d };
+        },
+        .ArcCos => blk: {
+            const z2 = cMul(z, z);
+            const sq = cSqrt(.{ .re = 1.0 - z2.re, .im = -z2.im });
+            const y = c64Log(.{ .re = z.re - sq.im, .im = z.im + sq.re });
+            break :blk .{ .re = y.im, .im = -y.re };
+        },
+        .ArcSin => blk: {
+            const z2 = cMul(z, z);
+            const sq = cSqrt(.{ .re = 1.0 - z2.re, .im = -z2.im });
+            const y = c64Log(.{ .re = -z.im + sq.re, .im = z.re + sq.im });
+            break :blk .{ .re = y.im, .im = -y.re };
+        },
+        .ArcTan => blk: {
+            const ix: C64 = .{ .re = -z.im, .im = z.re };
+            const q = cDiv(.{ .re = 1.0 + ix.re, .im = ix.im }, .{ .re = 1.0 - ix.re, .im = -ix.im });
+            const l = c64Log(q);
+            break :blk cDiv(l, .{ .re = 0.0, .im = 2.0 });
+        },
+        .Sign => blk: {
+            if (z.re == 0.0 and z.im == 0.0) break :blk z;
+            const r = std.math.hypot(z.re, z.im);
+            break :blk .{ .re = z.re / r, .im = z.im / r };
+        },
+        .Round => .{ .re = rintF32(z.re), .im = rintF32(z.im) },
+    };
+}
+
+/// Stock MLX `complex64_t` comparison (`a < b`, lexicographic `(re, im)`).
+pub inline fn complexLess(a: C64, b: C64) bool {
+    return a.re < b.re or (a.re == b.re and a.im < b.im);
+}
+
+/// Stock MLX `complex64_t` comparison (`a > b`, lexicographic `(re, im)`).
+pub inline fn complexGreater(a: C64, b: C64) bool {
+    return a.re > b.re or (a.re == b.re and a.im > b.im);
+}
+
+/// Stock MLX `Min<complex64_t>` (`reduction/ops.h:217-232`) with component-wise NaN propagation.
+pub inline fn complexMin(a: C64, b: C64) C64 {
+    const rn = std.math.isNan(a.re) or std.math.isNan(b.re);
+    const in_ = std.math.isNan(a.im) or std.math.isNan(b.im);
+    if (!rn and !in_) return if (complexLess(a, b)) a else b;
+    if (rn and !in_) return .{ .re = std.math.nan(f32), .im = if (a.im < b.im) a.im else b.im };
+    if (!rn and in_) return .{ .re = if (a.re < b.re) a.re else b.re, .im = std.math.nan(f32) };
+    return .{ .re = std.math.nan(f32), .im = std.math.nan(f32) };
+}
+
+/// Stock MLX `Max<complex64_t>` (`reduction/ops.h:277-292`) with component-wise NaN propagation.
+pub inline fn complexMax(a: C64, b: C64) C64 {
+    const rn = std.math.isNan(a.re) or std.math.isNan(b.re);
+    const in_ = std.math.isNan(a.im) or std.math.isNan(b.im);
+    if (!rn and !in_) return if (complexGreater(a, b)) a else b;
+    if (rn and !in_) return .{ .re = std.math.nan(f32), .im = if (a.im > b.im) a.im else b.im };
+    if (!rn and in_) return .{ .re = if (a.re > b.re) a.re else b.re, .im = std.math.nan(f32) };
+    return .{ .re = std.math.nan(f32), .im = std.math.nan(f32) };
+}
+
+/// Stock MLX `LogAddExp<complex64_t>` (`binary_ops.h:143-163`).
+pub inline fn complexLogAddExp(x: C64, y: C64) C64 {
+    if (std.math.isNan(x.re) or std.math.isNan(x.im) or std.math.isNan(y.re) or std.math.isNan(y.im)) {
+        return .{ .re = std.math.nan(f32), .im = std.math.nan(f32) };
+    }
+    const maxval = if (complexGreater(x, y)) x else y;
+    const minval = if (complexLess(x, y)) x else y;
+    if (minval.re == -std.math.inf(f32) or maxval.re == std.math.inf(f32)) {
+        return maxval;
+    }
+    const dr = minval.re - maxval.re;
+    const di = minval.im - maxval.im;
+    const e = cExp(f32, dr);
+    const dexp: C64 = .{ .re = e * @cos(di), .im = e * @sin(di) };
+    const lp = evalComplexUnaryCpu(.Log1p, dexp);
+    return .{ .re = maxval.re + lp.re, .im = maxval.im + lp.im };
+}
+
+/// Stock MLX `sort.h:49-57` strict weak ordering for `complex64_t` (any NaN component sorts last).
+pub inline fn complexSortLess(a: C64, b: C64) bool {
+    const an = std.math.isNan(a.re) or std.math.isNan(a.im);
+    const bn = std.math.isNan(b.re) or std.math.isNan(b.im);
+    if (an or bn) return (!an) and bn;
+    return complexLess(a, b);
+}
+
+/// Stock MLX `complex64` truthiness (`bool(z)`): nonzero real or nonzero imag (including NaN).
+pub inline fn complexTruthy(z: C64) bool {
+    return (z.re != 0.0) or (z.im != 0.0);
+}
+
+pub inline fn complexMul(a: C64, b: C64) C64 {
+    return cMul(a, b);
 }
 
 pub fn broadcastShapes(a: []const c_int, b: []const c_int, out: *[MAX_DIMS]c_int) !usize {
@@ -2301,4 +2619,231 @@ pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int
     if (vec.ctx == null) return mlx.failOp("mlx_linalg_cross", "invalid argument", &.{ a, b });
     defer _ = mlx.mlx_vector_array_free(vec);
     return mlx.mlx_concatenate_axis(res, vec, out_ax_i, s);
+}
+
+// ── CPU-stream Complex64 Indexing Helpers (Stock `mlx/backend/cpu/indexing.cpp`) ─
+
+pub const CpuIndexView = struct {
+    data: [*]const u8,
+    dtype: mlx_dtype,
+    ndim: usize,
+    shape: [MAX_DIMS]i32,
+    strides: [MAX_DIMS]i64,
+};
+
+fn readIndexAtOffset(dt: mlx_dtype, data: [*]const u8, off: i64) i64 {
+    const idx: usize = @intCast(off);
+    return switch (dt) {
+        .uint8 => @as(i64, data[idx]),
+        .uint16 => @as(i64, @as([*]const u16, @ptrCast(@alignCast(data)))[idx]),
+        .uint32 => @as(i64, @as([*]const u32, @ptrCast(@alignCast(data)))[idx]),
+        .uint64 => @intCast(@as([*]const u64, @ptrCast(@alignCast(data)))[idx]),
+        .int8 => @as(i64, @as([*]const i8, @ptrCast(data))[idx]),
+        .int16 => @as(i64, @as([*]const i16, @ptrCast(@alignCast(data)))[idx]),
+        .int32 => @as(i64, @as([*]const i32, @ptrCast(@alignCast(data)))[idx]),
+        .int64 => @as([*]const i64, @ptrCast(@alignCast(data)))[idx],
+        .bool_ => if (data[idx] != 0) 1 else 0,
+        .float32 => @intFromFloat(@as([*]const f32, @ptrCast(@alignCast(data)))[idx]),
+        else => 0,
+    };
+}
+
+fn offsetNegIdx(raw: i64, dim_size: i32) i64 {
+    return if (raw < 0) raw + @as(i64, dim_size) else raw;
+}
+
+fn linearToStridedOffset(linear: usize, ndim: usize, shape: []const i32, strides: []const i64) i64 {
+    var rem = linear;
+    var off: i64 = 0;
+    var d = ndim;
+    while (d > 0) {
+        d -= 1;
+        const dim: usize = @intCast(shape[d]);
+        const coord = rem % dim;
+        rem /= dim;
+        off += @as(i64, @intCast(coord)) * strides[d];
+    }
+    return off;
+}
+
+pub fn evalGatherComplex64Cpu(
+    src_ptr: [*]const u64,
+    src_shape: []const i32,
+    src_strides: []const i64,
+    indices: []const CpuIndexView,
+    axes: []const i32,
+    slice_sizes: []const i32,
+    dst_ptr: [*]u64,
+    ind_size: usize,
+    slice_size: usize,
+) void {
+    const nd = src_shape.len;
+    var out_idx: usize = 0;
+    for (0..ind_size) |i| {
+        var src_base: i64 = 0;
+        for (indices, 0..) |iv, k| {
+            const ax: usize = @intCast(axes[k]);
+            const idx_off = linearToStridedOffset(i, iv.ndim, iv.shape[0..iv.ndim], iv.strides[0..iv.ndim]);
+            const raw = readIndexAtOffset(iv.dtype, iv.data, idx_off);
+            const idx_val = offsetNegIdx(raw, src_shape[ax]);
+            src_base += idx_val * src_strides[ax];
+        }
+        if (slice_size == 1) {
+            dst_ptr[out_idx] = src_ptr[@intCast(src_base)];
+            out_idx += 1;
+        } else {
+            for (0..slice_size) |j| {
+                const s_off = linearToStridedOffset(j, nd, slice_sizes[0..nd], src_strides[0..nd]);
+                dst_ptr[out_idx] = src_ptr[@intCast(src_base + s_off)];
+                out_idx += 1;
+            }
+        }
+    }
+}
+
+pub fn evalGatherAxisComplex64Cpu(
+    src_ptr: [*]const u64,
+    src_shape: []const i32,
+    src_strides: []const i64,
+    idx_view: CpuIndexView,
+    axis: usize,
+    dst_ptr: [*]u64,
+    out_elems: usize,
+) void {
+    const nd = src_shape.len;
+    const ax_size = src_shape[axis];
+    for (0..out_elems) |linear| {
+        var rem = linear;
+        var src_off: i64 = 0;
+        var idx_off: i64 = 0;
+        var d = nd;
+        while (d > 0) {
+            d -= 1;
+            const dim: usize = @intCast(idx_view.shape[d]);
+            const coord = rem % dim;
+            rem /= dim;
+            idx_off += @as(i64, @intCast(coord)) * idx_view.strides[d];
+            if (d != axis) {
+                src_off += @as(i64, @intCast(coord)) * src_strides[d];
+            }
+        }
+        const raw = readIndexAtOffset(idx_view.dtype, idx_view.data, idx_off);
+        const ax_idx = offsetNegIdx(raw, ax_size);
+        src_off += ax_idx * src_strides[axis];
+        dst_ptr[linear] = src_ptr[@intCast(src_off)];
+    }
+}
+
+pub const CpuScatterOp = enum { none, sum, prod, max, min };
+
+inline fn c64FromBits(bits: u64) C64 {
+    return .{
+        .re = @bitCast(@as(u32, @truncate(bits))),
+        .im = @bitCast(@as(u32, @truncate(bits >> 32))),
+    };
+}
+
+inline fn bitsFromC64(c: C64) u64 {
+    return @as(u64, @as(u32, @bitCast(c.re))) | (@as(u64, @as(u32, @bitCast(c.im))) << 32);
+}
+
+fn applyComplexScatterOp(op: CpuScatterOp, dst: *u64, val_bits: u64) void {
+    if (op == .none) {
+        dst.* = val_bits;
+        return;
+    }
+    const a = c64FromBits(dst.*);
+    const b = c64FromBits(val_bits);
+    const r: C64 = switch (op) {
+        .none => b,
+        .sum => .{ .re = a.re + b.re, .im = a.im + b.im },
+        .prod => .{ .re = a.re * b.re - a.im * b.im, .im = a.re * b.im + a.im * b.re },
+        .max => if (complexGreater(a, b)) a else b,
+        .min => if (complexLess(a, b)) a else b,
+    };
+    dst.* = bitsFromC64(r);
+}
+
+pub fn evalScatterComplex64Cpu(
+    upd_ptr: [*]const u64,
+    upd_shape: []const i32,
+    upd_strides: []const i64,
+    indices: []const CpuIndexView,
+    axes: []const i32,
+    out_ptr: [*]u64,
+    out_shape: []const i32,
+    out_strides: []const i64,
+    idx_ndim: usize,
+    op: CpuScatterOp,
+) void {
+    const out_nd = out_shape.len;
+    const upd_nd = upd_shape.len;
+    var ind_size: usize = 1;
+    for (0..idx_ndim) |d| ind_size *= @intCast(upd_shape[d]);
+    var upd_slice_size: usize = 1;
+    for (idx_ndim..upd_nd) |d| upd_slice_size *= @intCast(upd_shape[d]);
+
+    for (0..ind_size) |i| {
+        var out_base: i64 = 0;
+        for (indices, 0..) |iv, k| {
+            const ax: usize = @intCast(axes[k]);
+            const idx_off = linearToStridedOffset(i, iv.ndim, iv.shape[0..iv.ndim], iv.strides[0..iv.ndim]);
+            const raw = readIndexAtOffset(iv.dtype, iv.data, idx_off);
+            const idx_val = offsetNegIdx(raw, out_shape[ax]);
+            out_base += idx_val * out_strides[ax];
+        }
+        const upd_base = linearToStridedOffset(i, idx_ndim, upd_shape[0..idx_ndim], upd_strides[0..idx_ndim]);
+        for (0..upd_slice_size) |j| {
+            var rem = j;
+            var out_off = out_base;
+            var upd_off = upd_base;
+            var d = out_nd;
+            while (d > 0) {
+                d -= 1;
+                const dim: usize = @intCast(upd_shape[idx_ndim + d]);
+                const coord = rem % dim;
+                rem /= dim;
+                out_off += @as(i64, @intCast(coord)) * out_strides[d];
+                upd_off += @as(i64, @intCast(coord)) * upd_strides[idx_ndim + d];
+            }
+            applyComplexScatterOp(op, &out_ptr[@intCast(out_off)], upd_ptr[@intCast(upd_off)]);
+        }
+    }
+}
+
+pub fn evalScatterAxisComplex64Cpu(
+    upd_ptr: [*]const u64,
+    upd_strides: []const i64,
+    idx_view: CpuIndexView,
+    out_ptr: [*]u64,
+    out_shape: []const i32,
+    out_strides: []const i64,
+    axis: usize,
+    upd_elems: usize,
+    op: CpuScatterOp,
+) void {
+    const nd = out_shape.len;
+    const ax_size = out_shape[axis];
+    for (0..upd_elems) |linear| {
+        var rem = linear;
+        var out_off: i64 = 0;
+        var upd_off: i64 = 0;
+        var idx_off: i64 = 0;
+        var d = nd;
+        while (d > 0) {
+            d -= 1;
+            const dim: usize = @intCast(idx_view.shape[d]);
+            const coord = rem % dim;
+            rem /= dim;
+            upd_off += @as(i64, @intCast(coord)) * upd_strides[d];
+            idx_off += @as(i64, @intCast(coord)) * idx_view.strides[d];
+            if (d != axis) {
+                out_off += @as(i64, @intCast(coord)) * out_strides[d];
+            }
+        }
+        const raw = readIndexAtOffset(idx_view.dtype, idx_view.data, idx_off);
+        const ax_idx = offsetNegIdx(raw, ax_size);
+        out_off += ax_idx * out_strides[axis];
+        applyComplexScatterOp(op, &out_ptr[@intCast(out_off)], upd_ptr[@intCast(upd_off)]);
+    }
 }
