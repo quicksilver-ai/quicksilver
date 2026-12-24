@@ -9618,7 +9618,19 @@ fn executeCachedPlan(plan: *const CachedCompilePlan, in_boxes: []const *ArrayBox
                     .arg => |ai| in_boxes[ai],
                     .captured => |b| b,
                 } else null;
-                node_outs[i] = replayOp(rn.op, rn.dtype, rn.force_float, ra, rb) catch |err_val| return failOpErr("mlx_closure_apply", err_val, &.{});
+                var out_b = replayOp(rn.op, rn.dtype, rn.force_float, ra, rb) catch |err_val| return failOpErr("mlx_closure_apply", err_val, &.{});
+                const is_chained = (rn.lhs == .node or (rn.rhs != null and rn.rhs.? == .node));
+                if (is_chained and !out_b.meta().isRowContiguous()) {
+                    if (compiledReplayOutputLayout(rp.nodes[0 .. i + 1], i, in_boxes, out_b.meta().shapeSlice()) == null) {
+                        const rc_box = copyBoxContiguous(out_b) catch |err_val| {
+                            out_b.release();
+                            return failOpErr("mlx_closure_apply", err_val, &.{});
+                        };
+                        out_b.release();
+                        out_b = rc_box;
+                    }
+                }
+                node_outs[i] = out_b;
                 built = i + 1;
             }
             var outs: [MAX_CACHED_OUTPUTS]*ArrayBox = undefined;
@@ -9881,6 +9893,168 @@ fn finishCompileTape(
     return closure_rc;
 }
 
+/// Stock MLX `compiled_check_contiguity` + `compiled_allocate_outputs` layout rule
+/// (`mlx/backend/common/compiled.h:64`, `mlx/backend/common/compiled.cpp:78-156`, #1494):
+/// for a compiled multi-op elementwise chain, preserve a non-row-contiguous contiguous layout
+/// iff every non-scalar (`ndim > 0`) leaf input has `shape == out_shape` and either there is
+/// 1 such leaf (and it is contiguous) or > 1 such leaves (all row-contiguous or all
+/// col-contiguous). Otherwise allocate a row-contiguous output (`null`).
+fn compiledCheckContiguity(leaves: []const *const ArrayBox, out_shape: []const i32) ?TensorLayout {
+    var all_contig = true;
+    var all_row_contig = true;
+    var all_col_contig = true;
+    var non_scalar: usize = 0;
+    var rep_layout: ?TensorLayout = null;
+    var out_elems: usize = 1;
+    for (out_shape) |d| out_elems *= @intCast(d);
+
+    for (leaves) |leaf| {
+        const l = leaf.layout();
+        if (l.ndim == 0) continue; // Stock `is_scalar(x)`: `x.ndim() == 0`
+        non_scalar += 1;
+        const shape_eq = (l.ndim == out_shape.len and std.mem.eql(i32, l.shape[0..l.ndim], out_shape));
+        all_contig = all_contig and l.flags.contiguous and shape_eq;
+        all_row_contig = all_row_contig and l.flags.row_contiguous and shape_eq;
+        all_col_contig = all_col_contig and l.flags.col_contiguous and shape_eq;
+        if (rep_layout == null and l.elemCount() == out_elems) {
+            rep_layout = l;
+        }
+    }
+    const contiguous = if (non_scalar > 1)
+        (all_row_contig or all_col_contig)
+    else if (non_scalar == 1)
+        all_contig
+    else
+        (out_shape.len == 0);
+    return if (contiguous) rep_layout else null;
+}
+
+fn compiledTapeOutputLayout(
+    tape: *const CompileTape,
+    raw_a: *const ArrayBox,
+    raw_b: ?*const ArrayBox,
+    out_shape: []const i32,
+    fallback: ?TensorLayout,
+) ?TensorLayout {
+    const a_node = tape.findNode(raw_a);
+    const b_node = if (raw_b) |rb| tape.findNode(rb) else null;
+    if (a_node == null and b_node == null) return fallback;
+
+    var stack: [compile_fuse.MAX_TAPE_NODES]u16 = undefined;
+    var sp: usize = 0;
+    var visited: u32 = 0;
+    var leaves: [compile_fuse.MAX_TAPE_NODES * 2]*const ArrayBox = undefined;
+    var leaf_len: usize = 0;
+
+    if (a_node) |ni| {
+        visited |= (@as(u32, 1) << @intCast(ni));
+        stack[sp] = ni;
+        sp += 1;
+    } else {
+        leaves[leaf_len] = raw_a;
+        leaf_len += 1;
+    }
+    if (b_node) |ni| {
+        const bit = @as(u32, 1) << @intCast(ni);
+        if ((visited & bit) == 0) {
+            visited |= bit;
+            stack[sp] = ni;
+            sp += 1;
+        }
+    } else if (raw_b) |rb| {
+        leaves[leaf_len] = rb;
+        leaf_len += 1;
+    }
+
+    while (sp > 0) {
+        sp -= 1;
+        const n = tape.nodes[stack[sp]];
+        if (tape.findNode(n.raw_a)) |ni| {
+            const bit = @as(u32, 1) << @intCast(ni);
+            if ((visited & bit) == 0) {
+                visited |= bit;
+                stack[sp] = ni;
+                sp += 1;
+            }
+        } else if (leaf_len < leaves.len) {
+            leaves[leaf_len] = n.raw_a;
+            leaf_len += 1;
+        }
+        if (n.raw_b) |rb| {
+            if (tape.findNode(rb)) |ni| {
+                const bit = @as(u32, 1) << @intCast(ni);
+                if ((visited & bit) == 0) {
+                    visited |= bit;
+                    stack[sp] = ni;
+                    sp += 1;
+                }
+            } else if (leaf_len < leaves.len) {
+                leaves[leaf_len] = rb;
+                leaf_len += 1;
+            }
+        }
+    }
+    return compiledCheckContiguity(leaves[0..leaf_len], out_shape);
+}
+
+fn compiledReplayOutputLayout(
+    nodes: []const CachedReplayNode,
+    root_idx: usize,
+    in_boxes: []const *ArrayBox,
+    out_shape: []const i32,
+) ?TensorLayout {
+    var stack: [compile_fuse.MAX_TAPE_NODES]usize = undefined;
+    var sp: usize = 1;
+    stack[0] = root_idx;
+    var visited: u32 = (@as(u32, 1) << @intCast(root_idx));
+    var leaves: [compile_fuse.MAX_TAPE_NODES * 2]*const ArrayBox = undefined;
+    var leaf_len: usize = 0;
+
+    while (sp > 0) {
+        sp -= 1;
+        const rn = nodes[stack[sp]];
+        switch (rn.lhs) {
+            .node => |ni| {
+                const bit = @as(u32, 1) << @intCast(ni);
+                if ((visited & bit) == 0) {
+                    visited |= bit;
+                    stack[sp] = ni;
+                    sp += 1;
+                }
+            },
+            .arg => |ai| if (leaf_len < leaves.len) {
+                leaves[leaf_len] = in_boxes[ai];
+                leaf_len += 1;
+            },
+            .captured => |b| if (leaf_len < leaves.len) {
+                leaves[leaf_len] = b;
+                leaf_len += 1;
+            },
+        }
+        if (rn.rhs) |r| {
+            switch (r) {
+                .node => |ni| {
+                    const bit = @as(u32, 1) << @intCast(ni);
+                    if ((visited & bit) == 0) {
+                        visited |= bit;
+                        stack[sp] = ni;
+                        sp += 1;
+                    }
+                },
+                .arg => |ai| if (leaf_len < leaves.len) {
+                    leaves[leaf_len] = in_boxes[ai];
+                    leaf_len += 1;
+                },
+                .captured => |b| if (leaf_len < leaves.len) {
+                    leaves[leaf_len] = b;
+                    leaf_len += 1;
+                },
+            }
+        }
+    }
+    return compiledCheckContiguity(leaves[0..leaf_len], out_shape);
+}
+
 fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array) ?c_int {
     const tape = tls_compile_scope orelse return null;
     if (tape.node_len >= compile_fuse.MAX_TAPE_NODES) return null;
@@ -9900,7 +10074,8 @@ fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array)
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileUnary", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dt, spec, ab.layout()) catch {
+    const out_layout = compiledTapeOutputLayout(tape, raw_a, null, ab.meta().shapeSlice(), ab.layout());
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dt, spec, out_layout) catch {
         spec.deinit();
         return failOp("tryRecordCompileUnary", "invalid argument", &.{a});
     };
@@ -9935,7 +10110,8 @@ fn tryRecordCompileAstype(res: *mlx_array, a: mlx_array, dst_dt: ext.DType) ?c_i
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dst_dt, spec, ab.layout()) catch |err_val| {
+    const out_layout = compiledTapeOutputLayout(tape, raw_a, null, ab.meta().shapeSlice(), ab.layout());
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dst_dt, spec, out_layout) catch |err_val| {
         spec.deinit();
         return failOpErr("mlx_astype", err_val, &.{a});
     };
@@ -9985,7 +10161,8 @@ fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
     const bopt = stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
-    const out_box = makeLazyInitBoxWithLayout(bc.shape[0..bc.ndim], dt, spec, binaryOutputLayout(bopt, la, lb)) catch {
+    const out_layout = compiledTapeOutputLayout(tape, raw_a, raw_b, bc.shape[0..bc.ndim], binaryOutputLayout(bopt, la, lb));
+    const out_box = makeLazyInitBoxWithLayout(bc.shape[0..bc.ndim], dt, spec, out_layout) catch {
         spec.deinit();
         return failOp("tryRecordCompileBinary", "invalid argument", &.{ a, b });
     };
