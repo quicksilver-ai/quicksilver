@@ -628,6 +628,18 @@ jobs:
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true') }}
         run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.package-graph" --runner ci:ci.yml:macos-ci:package-graph --event "${{ github.event_name }}"
 
+  air-equiv:
+    needs: [ci-plan]
+    if: ${{ needs.ci-plan.outputs.run_macos == 'true' }}
+    uses: ./.github/workflows/air-equiv.yml
+
+  quicktok:
+    needs: [ci-plan]
+    if: ${{ needs.ci-plan.outputs.run_macos == 'true' }}
+    uses: ./.github/workflows/quicktok.yml
+    with:
+      mac: true
+
   # Required check. A pull request runs no Mac job, so its run reports under another name and the required check stays
   # missing, which blocks the merge. The merge queue reruns this one job directly before it merges the pull request: a rerun
   # always reports the required name, green only if this is the next merge of a green batch, else red. A change to
@@ -635,7 +647,7 @@ jobs:
   # Never skip this job: GitHub counts a skipped required check as passed.
   build-and-test-macos:
     name: ${{ (github.event_name != 'pull_request' || github.run_attempt > 1 || needs.ci-plan.outputs.docs_only == 'true') && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}
-    needs: [ci-plan, route, seed-mlx-wheel, macos-ci, pr-fast-gate]
+    needs: [ci-plan, route, seed-mlx-wheel, macos-ci, air-equiv, quicktok, pr-fast-gate]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -672,6 +684,8 @@ jobs:
           RES_ROUTE: ${{ needs.route.result }}
           RES_SEED: ${{ needs.seed-mlx-wheel.result }}
           RES_MACOS_CI: ${{ needs.macos-ci.result }}
+          RES_AIR_EQUIV: ${{ needs.air-equiv.result }}
+          RES_QUICKTOK: ${{ needs.quicktok.result }}
           RES_FAST_GATE: ${{ needs.pr-fast-gate.result }}
           RUN_E_CHECKS: ${{ needs.pr-fast-gate.outputs.run_e_checks }}
         run: |
@@ -722,7 +736,9 @@ jobs:
           for entry in \
             "route:${RES_ROUTE}" \
             "seed-mlx-wheel:${RES_SEED}" \
-            "macos-ci:${RES_MACOS_CI}"; do
+            "macos-ci:${RES_MACOS_CI}" \
+            "air-equiv:${RES_AIR_EQUIV}" \
+            "quicktok:${RES_QUICKTOK}"; do
             name="${entry%%:*}"
             res="${entry#*:}"
             echo "  ${name}: run_macos=${RUN_MACOS:-missing} result=${res:-missing}"

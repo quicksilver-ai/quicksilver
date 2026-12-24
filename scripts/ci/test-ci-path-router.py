@@ -251,6 +251,8 @@ class CiPathRouterTests(unittest.TestCase):
                 "route": "RES_ROUTE",
                 "seed-mlx-wheel": "RES_SEED",
                 "macos-ci": "RES_MACOS_CI",
+                "air-equiv": "RES_AIR_EQUIV",
+                "quicktok": "RES_QUICKTOK",
             },
         )
         macos_body = extract_job_block("build-and-test-macos")
@@ -301,6 +303,8 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
             "RES_MACOS_CI": "skipped",
+            "RES_AIR_EQUIV": "skipped",
+            "RES_QUICKTOK": "skipped",
             "RES_FAST_GATE": "success",
             "RUN_E_CHECKS": "true",
         }
@@ -314,6 +318,8 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
             "RES_MACOS_CI": "skipped",
+            "RES_AIR_EQUIV": "skipped",
+            "RES_QUICKTOK": "skipped",
         }
         push_mac = {
             **base_mac,
@@ -324,6 +330,8 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_ROUTE": "success",
             "RES_SEED": "success",
             "RES_MACOS_CI": "success",
+            "RES_AIR_EQUIV": "success",
+            "RES_QUICKTOK": "success",
             "RES_FAST_GATE": "skipped",
             "RUN_E_CHECKS": "",
         }
@@ -335,6 +343,8 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
             "RES_MACOS_CI": "skipped",
+            "RES_AIR_EQUIV": "skipped",
+            "RES_QUICKTOK": "skipped",
         }
         pr_batch_verified_mac = {
             **base_mac,
@@ -345,6 +355,8 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
             "RES_MACOS_CI": "skipped",
+            "RES_AIR_EQUIV": "skipped",
+            "RES_QUICKTOK": "skipped",
         }
         merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
 
@@ -382,7 +394,8 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertNotEqual(
                 run_agg(
                     macos_script,
-                    {**push_mac, "RUN_MACOS": bad, "RES_ROUTE": "skipped", "RES_SEED": "skipped", "RES_MACOS_CI": "skipped"},
+                    {**push_mac, "RUN_MACOS": bad, "RES_ROUTE": "skipped", "RES_SEED": "skipped", "RES_MACOS_CI": "skipped",
+                     "RES_AIR_EQUIV": "skipped", "RES_QUICKTOK": "skipped"},
                 ),
                 0,
             )
@@ -413,7 +426,8 @@ class CiPathRouterTests(unittest.TestCase):
         for bad in ("failure", "cancelled", "skipped", ""):
             self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_ROUTE": bad}), 0)
             self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_SEED": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_MACOS_CI": bad}), 0)
+            for part in ("RES_MACOS_CI", "RES_AIR_EQUIV", "RES_QUICKTOK"):
+                self.assertNotEqual(run_agg(macos_script, {**push_mac, part: bad}), 0)
             self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "RES_MACOS_CI": bad}), 0)
         for bad in ("failure", "cancelled", "success", ""):
             self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_ROUTE": bad}), 0)
@@ -502,6 +516,8 @@ class CiPathRouterTests(unittest.TestCase):
             "route",
             "seed-mlx-wheel",
             "macos-ci",
+            "air-equiv",
+            "quicktok",
             "static-checks-linux",
             "portable-tests-linux",
             "tsan-linux",
@@ -518,7 +534,7 @@ class CiPathRouterTests(unittest.TestCase):
                 assert m_needs is not None
                 needs = {tok.strip() for tok in m_needs.group(1).split(",")}
                 self.assertIn("ci-plan", needs, f"{job_id} must depend on ci-plan")
-                flag = "run_macos" if job_id in ("route", "seed-mlx-wheel", "macos-ci") else "run_builds"
+                flag = "run_macos" if job_id in ("route", "seed-mlx-wheel", "macos-ci", "air-equiv", "quicktok") else "run_builds"
                 self.assertRegex(
                     body,
                     rf"(?m)^\s+if:.*needs\.ci-plan\.outputs\.{flag}\s*==\s*'true'",
