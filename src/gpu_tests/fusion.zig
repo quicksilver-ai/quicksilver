@@ -1599,3 +1599,70 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         try case.finish();
     }
 }
+
+
+test "gpu: #667 quickgroup-fusion qs_fus__smoke_map_typed_smem_tidx 0-ULP vs CPU ref" {
+    const kg_fusion = @import("quickgroup_fusion");
+    const g = kg_fusion.graphs;
+    const fusion_gen = @import("qs_fusion_generated");
+    const TypedSmemParams = kg_fusion.params.HostParamsType(g.graph_smoke_map_typed_smem_tidx.single);
+
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0667_8001 });
+    defer case.deinit();
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.smoke_map_typed_smem_tidx_metal_fn,
+        .msl_source = fusion_gen.smoke_map_typed_smem_tidx_metal_msl,
+        .math_mode = fusion_gen.smoke_map_typed_smem_tidx_metal_math_mode,
+    });
+
+    // Non-multiple-of-32 element count exercises TG tail predication (`idx >= total_elems`).
+    const d = try case.dims(.{ .N = 109 });
+    const n: usize = @intCast(d.N);
+    var rng = test_operands.Rng.init(0x0667_8002);
+    const x_host = try alloc.alloc(u16, n);
+    defer alloc.free(x_host);
+    for (x_host, 0..) |*v, i| {
+        v.* = switch (i) {
+            0 => 0x0000,
+            1 => 0x8000,
+            else => qs.f32ToBf16(rng.nextUnitF32() * 8.0),
+        };
+    }
+
+    const x_op = try case.input("x_in", .bfloat16, &.{d.N}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = x_host },
+    });
+    const y1 = try case.output("y1", .bfloat16, &.{d.N}, .{ .layout = .packed_no_contract });
+    const y2 = try case.output("y2", .bfloat16, &.{d.N}, .{ .layout = .packed_no_contract });
+
+    const p: TypedSmemParams = .{ .total_elems = @intCast(n) };
+    const tt = qs.op_contract.mintTestTicket();
+    for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setTensorReadOnly(x_op.tensor, fusionBufSlot(g.graph_smoke_map_typed_smem_tidx.single, "x_in"));
+        try enc.setTensor(dst.tensor, fusionBufSlot(g.graph_smoke_map_typed_smem_tidx.single, "out_buf"));
+        try enc.setValue(TypedSmemParams, &p, fusionParamsSlot(g.graph_smoke_map_typed_smem_tidx.single));
+        try enc.launchThreadgroups(tt, .{ @intCast((n + 31) / 32), 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try y1.expectSameAs(u16, y2);
+
+    const want = try alloc.alloc(u16, n);
+    defer alloc.free(want);
+    for (0..n) |i| {
+        const peer: usize = (i ^ 1) & 31;
+        const mix: f32 = 9.0 * @as(f32, @floatFromInt(peer));
+        want[i] = qs.f32ToBf16(qs.bf16ToF32(x_host[i]) + mix);
+    }
+    try y1.expectEqual(u16, want);
+    try y2.expectEqual(u16, want);
+    try case.finish();
+}
