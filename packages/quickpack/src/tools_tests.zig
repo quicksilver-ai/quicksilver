@@ -232,10 +232,10 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
 
         if (call_idx == 3) {
             try std.testing.expect(containsLine(argv_txt, "--max-filesize"));
-            try std.testing.expect(containsLine(argv_txt, "12"));
+            try std.testing.expect(containsLine(argv_txt, std.fmt.comptimePrint("{d}", .{12 + tools.HF_REDIRECT_BODY_HEADROOM})));
         } else if (call_idx == 4) {
             try std.testing.expect(containsLine(argv_txt, "--max-filesize"));
-            try std.testing.expect(containsLine(argv_txt, "9"));
+            try std.testing.expect(containsLine(argv_txt, std.fmt.comptimePrint("{d}", .{9 + tools.HF_REDIRECT_BODY_HEADROOM})));
         }
     }
 

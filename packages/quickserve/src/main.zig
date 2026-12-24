@@ -12,6 +12,55 @@ const qsenv = @import("qsenv");
 const qs = @import("quickserve");
 
 var g_sig_write_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
+var g_argv0: ?[]const u8 = null;
+
+fn runQpkInstallWeight(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    weight_name: []const u8,
+    endpoint: ?[]const u8,
+) anyerror!void {
+    const qpk_exe = try qs.diag.findSiblingExeAlloc(allocator, g_argv0, "qpk");
+    defer allocator.free(qpk_exe);
+
+    var argv_buf: [6][]const u8 = undefined;
+    var argc: usize = 0;
+    argv_buf[argc] = qpk_exe;
+    argc += 1;
+    argv_buf[argc] = "install";
+    argc += 1;
+    argv_buf[argc] = "--weight";
+    argc += 1;
+    argv_buf[argc] = weight_name;
+    argc += 1;
+    if (endpoint) |ep| {
+        if (ep.len > 0) {
+            argv_buf[argc] = "--endpoint";
+            argc += 1;
+            argv_buf[argc] = ep;
+            argc += 1;
+        }
+    }
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv_buf[0..argc],
+        .cwd = .{ .path = project_dir },
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code != 0) return error.WeightInstallFailed,
+        else => return error.WeightInstallFailed,
+    }
+}
+
+fn leafRecipeLabel(resolved: *const qs.recipes.ResolvedServe) ?[]const u8 {
+    if (resolved.chain.len == 0) return null;
+    return resolved.chain[resolved.chain.len - 1].name;
+}
 
 fn handleSignal(_: std.posix.SIG) callconv(.c) void {
     const fd = g_sig_write_fd.load(.acquire);
@@ -53,6 +102,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const argv0: ?[]const u8 = if (arg_list.items.len > 0) arg_list.items[0] else null;
+    g_argv0 = argv0;
 
     var env_diag: qsenv.ParseDiagnostic = .{};
     const env_cfg = qsenv.Config.initForImageFromEnv(.qsrv, &env_diag) catch {
@@ -132,33 +182,6 @@ pub fn main(init: std.process.Init) !void {
             };
             defer rset.deinit(gpa);
 
-            const gen_cfg_defaults: ?qs.openai.PartialSamplingDefaults = if (show_args.use_generation_config) blk: {
-                var model_diag: qs.recipes.Diagnostic = .{};
-                var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
-                    .project_dir = ".",
-                    .model_arg = if (show_args.model_set) show_args.model_dir else null,
-                    .picker = null,
-                }, &model_diag) catch |err| {
-                    if (model_diag.message().len > 0) {
-                        std.debug.print("qsrv: {s}\n", .{model_diag.message()});
-                    } else {
-                        std.debug.print("qsrv: failed to resolve model ({s})\n", .{@errorName(err)});
-                    }
-                    std.process.exit(1);
-                };
-                defer model_res.deinit(gpa);
-
-                var bad_param: ?[]const u8 = null;
-                break :blk qs.openai.loadGenerationConfigPartial(gpa, model_res.model_dir, 0, &bad_param) catch |err| {
-                    if (bad_param) |field| {
-                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, model_res.model_dir, @errorName(err) });
-                    } else {
-                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ model_res.model_dir, @errorName(err) });
-                    }
-                    std.process.exit(1);
-                };
-            } else null;
-
             const forced_recipe = show_args.recipe orelse env_cfg.get(.qsrv_recipe);
             const env_mb_raw = env_cfg.get(.qsrv_memory_budget_mb);
             const env_memory_budget_mb: ?u64 = if (env_mb_raw > 0) env_mb_raw else null;
@@ -171,7 +194,7 @@ pub fn main(init: std.process.Init) !void {
                 .set = &rset,
                 .forced_recipe = forced_recipe,
                 .variant = show_args.variant,
-                .generation_config_defaults = gen_cfg_defaults,
+                .generation_config_defaults = null,
                 .env_memory_budget_mb = env_memory_budget_mb,
                 .flags = .{
                     .context = show_args.context,
@@ -186,6 +209,62 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             defer resolved.deinit(gpa);
+
+            if (show_args.use_generation_config) {
+                var model_diag: qs.recipes.Diagnostic = .{};
+                var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
+                    .project_dir = ".",
+                    .model_arg = if (show_args.model_set) show_args.model_dir else null,
+                    .recipe_weight = resolved.weight,
+                    .recipe_label = leafRecipeLabel(&resolved),
+                    .engine_package_dir = backend_res.engine_package_dir,
+                    .endpoint = backend_res.resolution.backend,
+                    .picker = null,
+                    .install_weight_fn = null,
+                }, &model_diag) catch |err| {
+                    if (model_diag.message().len > 0) {
+                        std.debug.print("qsrv: {s}\n", .{model_diag.message()});
+                    } else {
+                        std.debug.print("qsrv: failed to resolve model ({s})\n", .{@errorName(err)});
+                    }
+                    std.process.exit(1);
+                };
+                defer model_res.deinit(gpa);
+
+                var bad_param: ?[]const u8 = null;
+                const gc_defaults = qs.openai.loadGenerationConfigPartial(gpa, model_res.model_dir, 0, &bad_param) catch |err| {
+                    if (bad_param) |field| {
+                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, model_res.model_dir, @errorName(err) });
+                    } else {
+                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ model_res.model_dir, @errorName(err) });
+                    }
+                    std.process.exit(1);
+                };
+                const re_resolved = qs.recipes.resolveServeConfig(gpa, .{
+                    .device = &backend_res.resolution.profile,
+                    .backend = backend_res.resolution.backend,
+                    .backend_rule = @tagName(backend_res.resolution.rule),
+                    .overlay_note = backend_res.resolution.overlay_note,
+                    .set = &rset,
+                    .forced_recipe = forced_recipe,
+                    .variant = show_args.variant,
+                    .generation_config_defaults = gc_defaults,
+                    .env_memory_budget_mb = env_memory_budget_mb,
+                    .flags = .{
+                        .context = show_args.context,
+                        .max_concurrent = show_args.max_concurrent,
+                        .memory_budget_mb = show_args.memory_budget_mb,
+                        .engine_options_json = show_args.engine_options,
+                        .defaults_json = show_args.defaults,
+                    },
+                    .picker = null,
+                }, &rdiag) catch |err| {
+                    std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
+                    std.process.exit(1);
+                };
+                resolved.deinit(gpa);
+                resolved = re_resolved;
+            }
 
             try qs.recipes.formatRecipeShow(gpa, &stdout_writer.interface, &backend_res.resolution.profile, &resolved, show_args.json);
             try stdout_writer.interface.flush();
@@ -256,22 +335,6 @@ pub fn main(init: std.process.Init) !void {
             };
             defer backend_res.deinit(gpa);
 
-            var model_diag: qs.recipes.Diagnostic = .{};
-            var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
-                .project_dir = ".",
-                .model_arg = if (parsed.model_set) parsed.model_dir else null,
-                .picker = picker_io,
-            }, &model_diag) catch |err| {
-                if (model_diag.message().len > 0) {
-                    std.debug.print("qsrv: {s}\n", .{model_diag.message()});
-                } else {
-                    std.debug.print("qsrv: failed to resolve model ({s})\n", .{@errorName(err)});
-                }
-                std.process.exit(1);
-            };
-            defer model_res.deinit(gpa);
-            const resolved_model_dir = model_res.model_dir;
-
             var conflict: qd.devmatch.SealConflict = undefined;
             var load_detail: ?[]u8 = null;
             defer if (load_detail) |d| gpa.free(d);
@@ -289,18 +352,6 @@ pub fn main(init: std.process.Init) !void {
             };
             defer rset.deinit(gpa);
 
-            const gen_cfg_defaults: ?qs.openai.PartialSamplingDefaults = if (parsed.use_generation_config) blk: {
-                var bad_param: ?[]const u8 = null;
-                break :blk qs.openai.loadGenerationConfigPartial(gpa, resolved_model_dir, 0, &bad_param) catch |err| {
-                    if (bad_param) |field| {
-                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, resolved_model_dir, @errorName(err) });
-                    } else {
-                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ resolved_model_dir, @errorName(err) });
-                    }
-                    std.process.exit(1);
-                };
-            } else null;
-
             const forced_recipe = parsed.recipe orelse env_cfg.get(.qsrv_recipe);
             const env_mb_raw = env_cfg.get(.qsrv_memory_budget_mb);
             const env_memory_budget_mb: ?u64 = if (env_mb_raw > 0) env_mb_raw else null;
@@ -313,7 +364,7 @@ pub fn main(init: std.process.Init) !void {
                 .set = &rset,
                 .forced_recipe = forced_recipe,
                 .variant = parsed.variant,
-                .generation_config_defaults = gen_cfg_defaults,
+                .generation_config_defaults = null,
                 .env_memory_budget_mb = env_memory_budget_mb,
                 .flags = .{
                     .context = if (parsed.context_set) parsed.context else null,
@@ -328,6 +379,64 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             defer resolved.deinit(gpa);
+
+            var model_diag: qs.recipes.Diagnostic = .{};
+            var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
+                .project_dir = ".",
+                .model_arg = if (parsed.model_set) parsed.model_dir else null,
+                .recipe_weight = resolved.weight,
+                .recipe_label = leafRecipeLabel(&resolved),
+                .engine_package_dir = backend_res.engine_package_dir,
+                .endpoint = backend_res.resolution.backend,
+                .picker = picker_io,
+                .install_weight_fn = runQpkInstallWeight,
+            }, &model_diag) catch |err| {
+                if (model_diag.message().len > 0) {
+                    std.debug.print("qsrv: {s}\n", .{model_diag.message()});
+                } else {
+                    std.debug.print("qsrv: failed to resolve model ({s})\n", .{@errorName(err)});
+                }
+                std.process.exit(1);
+            };
+            defer model_res.deinit(gpa);
+            const resolved_model_dir = model_res.model_dir;
+
+            if (parsed.use_generation_config) {
+                var bad_param: ?[]const u8 = null;
+                const gc_defaults = qs.openai.loadGenerationConfigPartial(gpa, resolved_model_dir, 0, &bad_param) catch |err| {
+                    if (bad_param) |field| {
+                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, resolved_model_dir, @errorName(err) });
+                    } else {
+                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ resolved_model_dir, @errorName(err) });
+                    }
+                    std.process.exit(1);
+                };
+                const pinned_leaf = if (forced_recipe == null and parsed.variant == null) leafRecipeLabel(&resolved) else forced_recipe;
+                const re_resolved = qs.recipes.resolveServeConfig(gpa, .{
+                    .device = &backend_res.resolution.profile,
+                    .backend = backend_res.resolution.backend,
+                    .backend_rule = @tagName(backend_res.resolution.rule),
+                    .overlay_note = backend_res.resolution.overlay_note,
+                    .set = &rset,
+                    .forced_recipe = pinned_leaf,
+                    .variant = if (pinned_leaf != null) null else parsed.variant,
+                    .generation_config_defaults = gc_defaults,
+                    .env_memory_budget_mb = env_memory_budget_mb,
+                    .flags = .{
+                        .context = if (parsed.context_set) parsed.context else null,
+                        .max_concurrent = if (parsed.max_concurrent_set) parsed.max_concurrent else null,
+                        .memory_budget_mb = parsed.memory_budget_mb,
+                        .engine_options_json = parsed.engine_options,
+                        .defaults_json = parsed.defaults,
+                    },
+                    .picker = null,
+                }, &rdiag) catch |err| {
+                    std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
+                    std.process.exit(1);
+                };
+                resolved.deinit(gpa);
+                resolved = re_resolved;
+            }
 
             qs.recipes.formatStartupLine(gpa, &stderr_writer.interface, &resolved) catch {};
             stderr_writer.interface.flush() catch {};

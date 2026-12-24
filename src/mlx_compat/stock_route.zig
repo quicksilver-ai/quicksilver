@@ -21,6 +21,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 pub const QuantMode = enum {
     affine,
@@ -746,8 +747,8 @@ fn gatherQmvDims(
             .scales = try op_contract.checkedMulU64(en, kg),
             .biases = biases_elems,
             .x = try op_contract.checkedMulU64(xm, d.k),
-            .lhs_indices = d.b,
-            .rhs_indices = d.b,
+            .lhs_indices = 1,
+            .rhs_indices = 1,
             .y_out = try op_contract.checkedMulU64(bm, d.n),
         }),
     };
@@ -773,8 +774,26 @@ const gather_qmv_contract: op_contract.OpContract(
             .in_place_with = null,
         },
         .x = stockArg(GatherQmvRoute, .buffer_ro, .only(.bfloat16)),
-        .lhs_indices = stockArg(GatherQmvRoute, .buffer_ro, .only(.uint32)),
-        .rhs_indices = stockArg(GatherQmvRoute, .buffer_ro, .only(.uint32)),
+        .lhs_indices = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.uint32),
+            .dtype_as = null,
+            .layout = .init(.{ .qmv_bf16 = .strided, .qmv_bf16_mxfp8 = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .rhs_indices = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.uint32),
+            .dtype_as = null,
+            .layout = .init(.{ .qmv_bf16 = .strided, .qmv_bf16_mxfp8 = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
         .y_out = stockArg(GatherQmvRoute, .buffer_wo, .only(.bfloat16)),
     }),
     .kernels = .init(.{
@@ -784,10 +803,33 @@ const gather_qmv_contract: op_contract.OpContract(
     .dims = gatherQmvDims,
 };
 
-/// Encodes `{affine,mxfp8}_gather_qmv_fast` or `{affine,mxfp8}_gather_qmv` (`quantized.cpp:1977-2046`,
-/// `quantized.h:2246-2375`, `fp_quantized.h:2018-2125`). All input tensors (`x`, `w`, `scales`,
-/// optional `biases`, `lhs_indices_u32`, `rhs_indices_u32`) are row-contiguous, so every batch
-/// dimension collapses to `ndims == 1` and `adjust_matrix_offsets` takes its single-multiply path.
+/// Collapses contiguous dimensions of broadcast `(lhs_indices, rhs_indices)` exactly as Stock MLX
+/// 0.33.0's `add_gather_strides_and_shapes` (`mlx/backend/metal/quantized.cpp:186-200`).
+/// A 0-D scalar batch normalizes to `ndim = 1, shape = {1}, strides = {0}, {0}` so Metal receives
+/// non-empty parameter buffers and `adjust_matrix_offsets` takes its `batch_ndims == 1` fast path.
+pub fn collapseGatherIndexDims(
+    shape: []const i32,
+    lhs_strides: []const i64,
+    rhs_strides: []const i64,
+) stock_kernel.Collapsed(2) {
+    if (shape.len == 0) {
+        return .{
+            .ndim = 1,
+            .shape = @splat(1),
+            .strides = @splat(@splat(0)),
+        };
+    }
+    var st: [2]stock_kernel.Strides = @splat(@splat(0));
+    @memcpy(st[0][0..shape.len], lhs_strides[0..shape.len]);
+    @memcpy(st[1][0..shape.len], rhs_strides[0..shape.len]);
+    return stock_kernel.collapse_contiguous_dims(2, shape, st);
+}
+
+/// Encodes `{affine,mxfp8,mxfp4}_gather_qmv_fast` or `{affine,mxfp8,mxfp4}_gather_qmv`
+/// (`quantized.cpp:1977-2046`, `quantized.h:2246-2375`, `fp_quantized.h:2018-2125`).
+/// Matrix operands (`x`, `w`, `scales`, optional `biases`) are row-contiguous; `lhs_indices_u32`
+/// and `rhs_indices_u32` may be strided/broadcast views of one shared batch shape and are passed
+/// via `collapseGatherIndexDims` (matching `add_gather_strides_and_shapes`), avoiding index copies.
 pub fn encodeGatherQmv(
     ctx: *root.Context,
     enc: *ext.Encoder,
@@ -807,6 +849,16 @@ pub fn encodeGatherQmv(
     k: i32,
 ) ext.Error!void {
     if (x_rows <= 0 or m <= 0 or b <= 0 or e <= 0 or n <= 0 or k <= 0) return error.InvalidShape;
+    const idx_nd: usize = lhs_indices_u32.ndim;
+    if (rhs_indices_u32.ndim != idx_nd) return error.InvalidShape;
+    const idx_shape = lhs_indices_u32.shape[0..idx_nd];
+    if (!std.mem.eql(i32, idx_shape, rhs_indices_u32.shape[0..idx_nd])) return error.InvalidShape;
+    if (lhs_indices_u32.elemCount() != @as(usize, @intCast(b))) return error.InvalidShape;
+    for (0..idx_nd) |d| {
+        if (idx_shape[d] > 1 and (lhs_indices_u32.strides[d] < 0 or rhs_indices_u32.strides[d] < 0)) {
+            return error.InvalidShape;
+        }
+    }
     const facts: op_contract.Facts(GatherQmvArg) = .init(.{
         .w = w.facts(),
         .scales = scales.facts(),
@@ -848,8 +900,12 @@ pub fn encodeGatherQmv(
     const w_shape = [3]i32{ e, n, kw };
     const w_strides = [3]i64{ @as(i64, n) * @as(i64, kw), @as(i64, kw), 1 };
     const sb_strides = [3]i64{ @as(i64, n) * @as(i64, kg), @as(i64, kg), 1 };
-    const batch_shape = [1]i32{b};
-    const idx_strides = [1]i64{1};
+    const collapsed = collapseGatherIndexDims(
+        idx_shape,
+        lhs_indices_u32.strides[0..idx_nd],
+        rhs_indices_u32.strides[0..idx_nd],
+    );
+    const batch_ndims: i32 = @intCast(collapsed.ndim);
 
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(w, 0);
@@ -875,10 +931,13 @@ pub fn encodeGatherQmv(
         try enc.setValue([3]i64, &sb_strides, slot);
         slot += 1;
     }
-    try enc.setValue(i32, &one_i32, slot);
-    try enc.setValue([1]i32, &batch_shape, slot + 1);
-    try enc.setValue([1]i64, &idx_strides, slot + 2);
-    try enc.setValue([1]i64, &idx_strides, slot + 3);
+    try enc.setValue(i32, &batch_ndims, slot);
+    const batch_shape_bytes = std.mem.sliceAsBytes(collapsed.shape[0..collapsed.ndim]);
+    try enc.setBytes(batch_shape_bytes.ptr, batch_shape_bytes.len, slot + 1);
+    const lhs_str_bytes = std.mem.sliceAsBytes(collapsed.strides[0][0..collapsed.ndim]);
+    try enc.setBytes(lhs_str_bytes.ptr, lhs_str_bytes.len, slot + 2);
+    const rhs_str_bytes = std.mem.sliceAsBytes(collapsed.strides[1][0..collapsed.ndim]);
+    try enc.setBytes(rhs_str_bytes.ptr, rhs_str_bytes.len, slot + 3);
     try enc.launchThreadgroups(v.ticket(), plan.grid, plan.group_dims);
 }
 

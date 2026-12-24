@@ -566,11 +566,10 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "packages/backends/quickcuda/**",
     "packages/backends/quickrdna4/**",
     "packages/backends/quickhip/**",
-    "packages/mlx_stock_metal/MANIFEST.sha256",
+    "packages/mlx_stock_metal/**/*.sha256",
     "packages/mlx_stock_metal/NOTICE",
     "packages/mlx_stock_metal/quickpack.yaml",
     "packages/mlx_stock_metal/root.zig",
-    "scripts/bf16-fptrunc-allowlist.tsv",
     "scripts/test-qpk-*",
     "scripts/check-qpk-*",
     "scripts/test-adapters.sh",
@@ -1676,7 +1675,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "scripts/abi/sweep.py",
     "scripts/abi/check-model.py",
     "scripts/abi/test-*.py",
-    "scripts/bf16-fptrunc-allowlist.tsv",
+    "packages/groups/**/*.unit",
 )
 
 LINUX_TSAN_GLOBS: tuple[str, ...] = (
@@ -1738,7 +1737,7 @@ LINUX_MG1_GLOBS: tuple[str, ...] = (
     "src/zigcheck/**",
     "scripts/test-mg1-*",
     "scripts/check-package-graph*",
-    "packages/groups/*/backends.tsv",
+    "packages/groups/**/*.unit",
     "**/quickpack.yaml",
     "**/.paths",
 )

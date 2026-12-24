@@ -57,6 +57,13 @@ pub const GcReport = struct {
     corrupted_removed: usize = 0,
 };
 
+pub const ReclaimOutcome = enum {
+    reclaimed,
+    still_referenced,
+    absent,
+    store_busy,
+};
+
 fn isLowerHex64(s: []const u8) bool {
     if (s.len != 64) return false;
     for (s) |c| {
@@ -767,6 +774,77 @@ pub fn gcStore(
     return report;
 }
 
+/// Reclaims a single `store/src/<prepared_sha256>/` entry under a non-blocking
+/// `flock(LOCK_EX | LOCK_NB)` when it is no longer referenced by the current project's
+/// lockfile/receipt or `$QUICKPACK_HOME/global/`. Used by `qpk uninstall --weight <name>`
+/// so removing a large weight pack frees APFS `clonefile` disk space immediately without
+/// disturbing other cached packages.
+pub fn tryReclaimSrcIfUnreferenced(
+    a: Allocator,
+    home_env: runtime.HomeEnv,
+    prepared_sha256: *const [64]u8,
+) Error!ReclaimOutcome {
+    if (!isLowerHex64(prepared_sha256)) return error.PathEscape;
+    var anchor = try openHomeDir(a, home_env);
+    defer anchor.deinit(a);
+    const st_opt = fsopen.statOptional(a, anchor.dir.fd, "store", .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .directory) catch |err| return mapFsErr(err);
+    if (st_opt == null) return .absent;
+
+    var store_dir = fsopen.openDirBeneath(a, anchor.dir.fd, "store") catch |err| return mapFsErr(err);
+    defer store_dir.close();
+    var lock = (fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive) catch |err| return mapFsErr(err)) orelse return .store_busy;
+    defer lock.release();
+
+    const src_opt = fsopen.statOptional(a, store_dir.fd, "src", .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .directory) catch |err| return mapFsErr(err);
+    if (src_opt == null) return .absent;
+    var src_dir = fsopen.openDirBeneath(a, store_dir.fd, "src") catch |err| return mapFsErr(err);
+    defer src_dir.close();
+
+    const entry_opt = fsopen.statOptional(a, src_dir.fd, prepared_sha256, .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .directory) catch |err| return mapFsErr(err);
+    if (entry_opt == null) return .absent;
+
+    var keep_src: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = keep_src.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        keep_src.deinit(a);
+    }
+    var keep_built: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = keep_built.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        keep_built.deinit(a);
+    }
+
+    try collectKeepKeysFromProjectDir(a, ".", fsopen.CWD, &keep_src, &keep_built);
+    const gstat = fsopen.statOptional(a, anchor.dir.fd, "global", .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .directory) catch |err| return mapFsErr(err);
+    if (gstat != null) {
+        const gpath = try std.fmt.allocPrint(a, "{s}/global", .{anchor.home_path});
+        defer a.free(gpath);
+        var gd = fsopen.openDirBeneath(a, anchor.dir.fd, "global") catch |err| return mapFsErr(err);
+        defer gd.close();
+        try collectKeepKeysFromProjectDir(a, gpath, gd.fd, &keep_src, &keep_built);
+    }
+
+    if (keep_src.contains(prepared_sha256)) return .still_referenced;
+
+    _ = fsopen.removeTreeAt(a, src_dir.fd, prepared_sha256) catch |err| return mapFsErr(err);
+    _ = fsopen.syncFd(src_dir.fd) catch |err| return mapFsErr(err);
+    return .reclaimed;
+}
+
 fn gcBucket(
     a: Allocator,
     gs: *const GlobalStore,
@@ -1224,6 +1302,30 @@ test "error-path: gcStore" {
             _ = try gcStore(a, he, true, false);
         }
     }.runFn, .{home_env});
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: tryReclaimSrcIfUnreferenced" {
+    const qsgate = @import("qsgate");
+    const a0 = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a0);
+    defer a0.free(tmp_abs);
+    const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
+    defer a0.free(home_path);
+    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const key: [64]u8 = "4444444444444444444444444444444444444444444444444444444444444444".*;
+    const bad: [64]u8 = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ".*;
+    try std.testing.expectError(error.PathEscape, tryReclaimSrcIfUnreferenced(a0, home_env, &bad));
+    try std.testing.expectError(error.InvalidHome, tryReclaimSrcIfUnreferenced(a0, .{ .quickpack_home = "rel" }, &key));
+    const runs = try qsgate.run(struct {
+        fn runFn(a: Allocator, he: runtime.HomeEnv, k: *const [64]u8) !void {
+            const out = try tryReclaimSrcIfUnreferenced(a, he, k);
+            try std.testing.expectEqual(ReclaimOutcome.absent, out);
+        }
+    }.runFn, .{ home_env, &key });
     try std.testing.expect(runs >= 1);
 }
 

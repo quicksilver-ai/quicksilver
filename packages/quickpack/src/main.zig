@@ -324,9 +324,23 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    if (parsed.get("--weight") != null) {
+        if (parsed.positionals.items.len > 0) {
+            std.debug.print("qpk remove: --weight cannot be combined with a positional dependency name\n", .{});
+            return error.InvalidArgs;
+        }
+        return cmdUninstallWeight(ctx, parsed);
+    }
+    if (parsed.has("--keep-cache")) {
+        std.debug.print("qpk remove: --keep-cache is only valid with --weight <name>\n", .{});
+        return error.InvalidArgs;
+    }
+    const dep_name = parsed.positional(0) orelse {
+        std.debug.print("qpk remove: missing <name> (or pass --weight <name> to uninstall a weight pack)\n", .{});
+        return error.InvalidArgs;
+    };
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const dep_name = parsed.positional(0).?;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
@@ -382,6 +396,126 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 }
 
+fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const weight_name = parsed.get("--weight") orelse {
+        std.debug.print("qpk uninstall: missing required --weight <name>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (!manifest.isSafeName(weight_name)) {
+        std.debug.print("qpk uninstall: invalid weight name '{s}'\n", .{weight_name});
+        return error.InvalidArgs;
+    }
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const keep_cache = parsed.has("--keep-cache");
+
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
+    var m = try parseManifestFromGen(allocator, &gen);
+    defer m.deinit();
+
+    if (m.findDepConst(weight_name)) |dep| {
+        if (dep.kind == .weight and !dep.optional) {
+            std.debug.print(
+                "qpk uninstall --weight: '{s}' is a required (non-optional) weight in {s}; use `qpk remove {s}` or mark it `optional: true`\n",
+                .{ weight_name, manifest.MANIFEST_FILE, weight_name },
+            );
+            return error.InvalidArgs;
+        }
+    }
+
+    const lock_policy = lock_reader.policyFor(.remove);
+    var lock_read = try lock_reader.readFromGenerationWithBytes(allocator, &gen, lock_policy);
+    defer lock_read.deinit();
+    var lock = &lock_read.lock;
+
+    var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
+    defer rc.deinit(allocator);
+    const triple = rc.triple();
+    recipe.printDeviceSummaryLine(triple, &rc.probe);
+
+    const sec = lock.sectionFor(triple) orelse {
+        std.debug.print("qpk uninstall --weight: weight '{s}' is not installed (no lock section for {s}/{s}/{s})\n", .{
+            weight_name,
+            triple.backend,
+            triple.os,
+            triple.arch,
+        });
+        return error.UnknownDependency;
+    };
+    const existing_entry = sec.findEntry(weight_name) orelse {
+        std.debug.print("qpk uninstall --weight: weight '{s}' is not installed\n", .{weight_name});
+        return error.UnknownDependency;
+    };
+    if (existing_entry.kind != .weight) {
+        std.debug.print("qpk uninstall --weight: '{s}' is installed as '{s}', not a weight\n", .{
+            weight_name,
+            existing_entry.kind.sectionPrefix(),
+        });
+        return error.InvalidKind;
+    }
+
+    if (try fetcher.findRequiredWeightOwnerInModels(allocator, io, lock, weight_name)) |owner_model| {
+        defer allocator.free(owner_model);
+        std.debug.print(
+            "qpk uninstall --weight: '{s}' is a required (non-optional) weight of installed model '{s}'\n",
+            .{ weight_name, owner_model },
+        );
+        return error.InvalidArgs;
+    }
+
+    var prepared_hex_opt: ?[64]u8 = null;
+    const raw_digest = existing_entry.prepared_sha256 orelse existing_entry.sha256;
+    if (std.mem.startsWith(u8, raw_digest, manifest.TREE_DIGEST_PREFIX)) {
+        const hex = raw_digest[manifest.TREE_DIGEST_PREFIX.len..];
+        if (manifest.validDigest(hex)) prepared_hex_opt = hex[0..64].*;
+    }
+
+    const resolution = @import("resolution.zig");
+    const inputs = try resolution.prepare(&m);
+    const provided_backends = try m.providedBackendsAlloc(allocator);
+    defer {
+        for (provided_backends) |pb| allocator.free(pb);
+        if (provided_backends.len > 0) allocator.free(provided_backends);
+    }
+
+    _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+        .remove_weight = weight_name,
+        .preserve_section_build_mode = true,
+        .allow_resolution = false,
+        .target_triple = triple,
+        .earlier_v4 = lock_policy.earlier_v4,
+        .v4_policy = lock_policy.v4,
+        .use_shared_store = true,
+        .provided_backends = @ptrCast(provided_backends),
+        .inputs_digest = inputs,
+        .tool_env = ctx.cli_env.toolEnv(),
+        .home_env = ctx.cli_env.homeEnv(),
+        .build_path = ctx.cli_env.buildPath(),
+    });
+
+    if (keep_cache) {
+        std.debug.print("qpk: uninstalled weight '{s}' (kept shared-store cache; run `qpk store gc` to reclaim disk space)\n", .{weight_name});
+        return;
+    }
+
+    _ = try fetcher.purgeWeightHistoryClones(allocator, weight_name);
+
+    if (prepared_hex_opt) |hex| {
+        const outcome = try global_store.tryReclaimSrcIfUnreferenced(allocator, ctx.cli_env.homeEnv(), &hex);
+        switch (outcome) {
+            .reclaimed => std.debug.print("qpk: uninstalled weight '{s}' (reclaimed shared-store entry {s})\n", .{ weight_name, hex[0..12] }),
+            .still_referenced => std.debug.print("qpk: uninstalled weight '{s}' (shared-store entry {s} still referenced; kept)\n", .{ weight_name, hex[0..12] }),
+            .store_busy => std.debug.print("qpk: uninstalled weight '{s}' (shared store busy; run `qpk store gc` to reclaim disk space)\n", .{weight_name}),
+            .absent => std.debug.print("qpk: uninstalled weight '{s}'\n", .{weight_name}),
+        }
+    } else {
+        std.debug.print("qpk: uninstalled weight '{s}'\n", .{weight_name});
+    }
+}
+
 const InstallMode = enum {
     install,
     lock,
@@ -393,6 +527,7 @@ const InstallOptions = struct {
     mode: InstallMode,
     explicit_ep: ?[]const u8 = null,
     explicit_dev: ?[]const u8 = null,
+    weight_name: ?[]const u8 = null,
     frozen: bool = false,
     offline: bool = false,
     no_build: bool = false,
@@ -409,6 +544,7 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
+        .weight_name = parsed.get("--weight"),
         .frozen = parsed.has("--frozen"),
         .offline = parsed.has("--offline"),
         .no_build = parsed.has("--no-build"),
@@ -503,7 +639,17 @@ fn runInstallWithGen(
     }
     if (mode == .lock and (frozen or offline or inline_specs.items.len != 0 or request != null)) return error.InvalidArgs;
     if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
-    const locked_mode = frozen or offline;
+    if (opts.weight_name) |wname| {
+        if (mode != .install or frozen or request != null or inline_specs.items.len != 0 or filter_names.items.len != 0) {
+            std.debug.print("qpk install --weight: cannot be combined with positional packages or --frozen\n", .{});
+            return error.InvalidArgs;
+        }
+        if (!manifest.isSafeName(wname)) {
+            std.debug.print("qpk install --weight: invalid weight name '{s}'\n", .{wname});
+            return error.InvalidArgs;
+        }
+    }
+    const locked_mode = (frozen or offline) and opts.weight_name == null;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const reader_cmd: lock_reader.Command = switch (mode) {
         .install => if (request != null) .approve else if (locked_mode) .install_locked else .install,
@@ -545,6 +691,17 @@ fn runInstallWithGen(
     defer rc.deinit(allocator);
     const triple = rc.triple();
     recipe.printDeviceSummaryLine(triple, &rc.probe);
+
+    var resolved_weight: ?fetcher.ResolvedDeclaredWeight = null;
+    defer if (resolved_weight) |*rw| rw.deinit(allocator);
+    if (opts.weight_name) |wname| {
+        resolved_weight = try fetcher.resolveDeclaredWeightForInstall(allocator, io, m, &lf, triple, wname);
+        if (!resolved_weight.?.dep.matchesEndpoint(triple.backend)) {
+            fetcher.reportUnsupportedEndpoint(&resolved_weight.?.dep, triple.backend);
+            fetcher.reportUnsupportedEndpointHint();
+            return error.UnsupportedEndpoint;
+        }
+    }
 
     // A direct approval should resolve just that root and its dependencies.
     // Transitive approvals still need the full graph to locate their slot.
@@ -623,11 +780,13 @@ fn runInstallWithGen(
         triple.backend,
         .{
             .allow_update = allow_update,
-            .allow_resolution = allow_resolution,
-            .run_builds = effective_run_builds,
+            .allow_resolution = allow_resolution or (resolved_weight != null and !offline),
+            .run_builds = effective_run_builds and resolved_weight == null,
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
-            .prompt_approval = (mode == .install) and (request == null) and effective_run_builds,
+            .prompt_approval = (mode == .install) and (request == null) and effective_run_builds and resolved_weight == null,
             .request = if (request) |*r| r else null,
+            .install_weight = if (resolved_weight) |*rw| rw.asSelected() else null,
+            .preserve_section_build_mode = resolved_weight != null,
             .target_triple = triple,
             .earlier_v4 = lock_policy.earlier_v4,
             .v4_policy = lock_policy.v4,
@@ -3179,6 +3338,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .init => cmdInit,
         .add => cmdAdd,
         .remove => cmdRemove,
+        .uninstall => cmdUninstallWeight,
         .approve => cmdApprove,
         .lock => cmdLock,
         .install => cmdInstall,
