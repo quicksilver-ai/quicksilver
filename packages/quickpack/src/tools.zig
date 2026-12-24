@@ -705,6 +705,9 @@ fn buildChildEnv(
                 const local_cache = try std.fmt.allocPrint(allocator, "{s}/zig-local-cache", .{h});
                 defer allocator.free(local_cache);
                 try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
+                const local_pkg = try std.fmt.allocPrint(allocator, "{s}/zig-local-pkg", .{h});
+                defer allocator.free(local_pkg);
+                try env.put("ZIG_LOCAL_PKG_DIR", local_pkg);
             }
             if (args.zig_global_cache_dir) |zcache| {
                 try env.put("ZIG_GLOBAL_CACHE_DIR", zcache);

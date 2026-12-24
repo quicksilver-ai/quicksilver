@@ -415,6 +415,61 @@ class Inputs(unittest.TestCase):
 
         call_git("verify")
 
+    def test_add_path_reads_package_kind_from_manifest(self):
+        """qpk add on a local path reads package.kind from its quickpack.yaml (with/without --no-install and --subdir)."""
+        mit = "MIT License\n\nCopyright (c) 2026 Test\n"
+        model_dir = self.project.parent / "local_model"
+        (model_dir / "src").mkdir(parents=True)
+        (model_dir / "LICENSE").write_text(mit)
+        (model_dir / "quickpack.yaml").write_text(
+            "package:\n  name: local_model\n  version: 0.1.0\n  kind: model\n  license: MIT\n"
+        )
+        (model_dir / "src/m.txt").write_text("model\n")
+
+        mono_dir = self.project.parent / "local_mono"
+        sub_model = mono_dir / "packages" / "submodel"
+        (sub_model / "src").mkdir(parents=True)
+        (sub_model / "LICENSE").write_text(mit)
+        (sub_model / "quickpack.yaml").write_text(
+            "package:\n  name: submodel\n  version: 0.1.0\n  kind: model\n  license: MIT\n"
+        )
+        (sub_model / "src/s.txt").write_text("submodel\n")
+
+        # 1. --no-install still inspects local path quickpack.yaml and writes under models:.
+        self.call("add", f"path:{model_dir}", "--name", "local_model_noinst", "--no-install")
+        manifest_txt = (self.project / "quickpack.yaml").read_text()
+        self.assertIn("models:\n  local_model_noinst:", manifest_txt)
+
+        # 2. Full add installs directly into .quickpack/models/ (not .quickpack/libs/).
+        self.call("add", f"path:{model_dir}", "--name", "local_model")
+        self.assertTrue((self.project / ".quickpack/models/local_model/src/m.txt").is_file())
+        self.assertFalse((self.project / ".quickpack/libs/local_model").exists())
+
+        # 3. Monorepo local path with //subdir reads package.kind from the subdir manifest.
+        self.call("add", f"path:{mono_dir}//packages/submodel", "--name", "submodel")
+        self.assertTrue((self.project / ".quickpack/models/submodel/src/s.txt").is_file())
+
+        # 4. Explicit --kind overrides declared package.kind.
+        self.call("add", f"path:{model_dir}", "--name", "forced_lib", "--kind", "lib")
+        self.assertTrue((self.project / ".quickpack/libs/forced_lib/src/m.txt").is_file())
+        self.assertFalse((self.project / ".quickpack/models/forced_lib").exists())
+
+    def test_install_inline_path_reads_package_kind_from_manifest(self):
+        """Inline `qpk install path:<model_dir>` (not `qpk add`) infers package.kind from quickpack.yaml."""
+        mit = "MIT License\n\nCopyright (c) 2026 Test\n"
+        inline_model = self.project.parent / "inline_model"
+        (inline_model / "src").mkdir(parents=True)
+        (inline_model / "LICENSE").write_text(mit)
+        (inline_model / "quickpack.yaml").write_text(
+            "package:\n  name: inline_model\n  version: 0.1.0\n  kind: model\n  license: MIT\n"
+        )
+        (inline_model / "src/i.txt").write_text("inline-model\n")
+        self.call("install", f"path:{inline_model}")
+        self.assertTrue((self.project / ".quickpack/models/inline_model/src/i.txt").is_file())
+        self.assertFalse((self.project / ".quickpack/libs/inline_model").exists())
+        manifest_txt = (self.project / "quickpack.yaml").read_text()
+        self.assertIn("models:\n  inline_model:", manifest_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

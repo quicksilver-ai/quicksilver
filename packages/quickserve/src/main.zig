@@ -152,6 +152,7 @@ pub fn main(init: std.process.Init) !void {
                 },
                 .picker = picker_io,
                 .diag = &backend_diag,
+                .require_built_engine = false,
             }) catch |err| {
                 if (backend_diag.message().len > 0) {
                     std.debug.print("qsrv: {s}\n", .{backend_diag.message()});

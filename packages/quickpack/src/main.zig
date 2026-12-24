@@ -271,6 +271,12 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         existing_lock.deinit();
     }
 
+    // When `--kind` was not specified on a `path` spec, inspect its `quickpack.yaml`
+    // directly (zero network, works both with and without `--no-install`).
+    if (explicit_kind == null and dep.source == .path) {
+        try dep_manifest.applyDeclaredPathKind(allocator, io, &dep);
+    }
+
     // When `--kind` was not specified on a `git`/`github` spec (excluding `backend:*`),
     // inspect the fetched package's `package.kind` in a disposable staging dir before
     // writing `quickpack.yaml` (#1399).
@@ -679,6 +685,7 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
+            try dep_manifest.applyDeclaredPathKind(allocator, io, &dep);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
             _ = m.removeDep(dep.name);
