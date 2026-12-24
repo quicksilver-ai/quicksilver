@@ -15336,3 +15336,132 @@ test "gpu: linalg cholesky of a non positive definite matrix returns rc 0 and so
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a2, b4, cpu));
     try case.finish();
 }
+
+test "gpu: #1457 linalg solve and solve_triangular f32 a + f64 b factor in a.dtype" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1457_0019 });
+    defer case.deinit();
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    const a_full = [_]f32{ 1.1, 2.3, -0.7, 3.7, -1.9, 0.4, -0.5, 4.1, 2.9 };
+    const a_low = [_]f32{ 1.1, 0.0, 0.0, 3.7, -1.9, 0.0, -0.5, 4.1, 2.9 };
+    const a_up = [_]f32{ 1.1, 2.3, -0.7, 0.0, -1.9, 0.4, 0.0, 0.0, 2.9 };
+    const b1_u64_lit = [_]u64{
+        @bitCast(@as(f64, 1.234567890123456)),
+        @bitCast(@as(f64, -2.345678901234567)),
+        @bitCast(@as(f64, 0.987654321098765)),
+    };
+    const b2_u64_lit = [_]u64{
+        @bitCast(@as(f64, 1.234567890123456)),
+        @bitCast(@as(f64, -0.5)),
+        @bitCast(@as(f64, -2.345678901234567)),
+        @bitCast(@as(f64, 1.75)),
+        @bitCast(@as(f64, 0.987654321098765)),
+        @bitCast(@as(f64, -3.25)),
+    };
+    const b1_i32 = [_]i32{ 1, -2, 3 };
+    const b1_f32 = [_]f32{ 1.2345679, -2.3456789, 0.9876543 };
+
+    const arr_a = (try case.mlxInput("a_full", .float32, &.{ 3, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_full },
+    })).mlx_arr.?;
+    const arr_l = (try case.mlxInput("a_low", .float32, &.{ 3, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_low },
+    })).mlx_arr.?;
+    const arr_u = (try case.mlxInput("a_up", .float32, &.{ 3, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_up },
+    })).mlx_arr.?;
+    const arr_b1_u64 = (try case.mlxInput("b1_u64", .uint64, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u64 = &b1_u64_lit },
+    })).mlx_arr.?;
+    const arr_b2_u64 = (try case.mlxInput("b2_u64", .uint64, &.{ 3, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u64 = &b2_u64_lit },
+    })).mlx_arr.?;
+    const arr_bi32 = (try case.mlxInput("b1_i32", .int32, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &b1_i32 },
+    })).mlx_arr.?;
+    const arr_bf32 = (try case.mlxInput("b1_f32", .float32, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &b1_f32 },
+    })).mlx_arr.?;
+
+    var arr_b1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_b1);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&arr_b1, arr_b1_u64, .float64, cpu));
+
+    var arr_b2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_b2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&arr_b2, arr_b2_u64, .float64, cpu));
+
+    var arr_a16 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_a16);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&arr_a16, arr_a, .float16, cpu));
+
+    var arr_a64 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_a64);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&arr_a64, arr_a, .float64, cpu));
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    // 1. solve(f32 a, f64 b 1D) -> exact Stock MLX 0.33.0 bits (LU & tri_inv in f32, matmul in f64).
+    const want_solve_1d = [_]u64{ 0xbfd395b4a526c8e2, 0x3fe13e4d9c8fd49c, 0xbfde5658da19457f };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a, arr_b1, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_s1 = m.mlx_array_data_float64(out).?;
+    for (want_solve_1d, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_s1[i])));
+
+    // 2. solve(f32 a, f64 b 2D) -> exact Stock MLX 0.33.0 bits.
+    const want_solve_2d = [_]u64{
+        0xbfd395b4a526c8e2, 0x3fd18fb3fd1a4baa,
+        0x3fe13e4d9c8fd49c, 0xbfde37a8d7766650,
+        0xbfde5658da19457f, 0xbfd9f9a2e77b9578,
+    };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a, arr_b2, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_s2 = m.mlx_array_data_float64(out).?;
+    for (want_solve_2d, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_s2[i])));
+
+    // 3. solve_triangular lower (f32 L, f64 b 1D) -> exact Stock MLX 0.33.0 bits (tri_inv in f32, matmul in f64).
+    const want_tri_l = [_]u64{ 0x3ff1f514ebe7e377, 0x400b5c804c0787a0, 0xc01134902b770bb7 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve_triangular(&out, arr_l, arr_b1, false, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_tl = m.mlx_array_data_float64(out).?;
+    for (want_tri_l, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_tl[i])));
+
+    // 4. solve_triangular upper (f32 U, f64 b 1D) -> exact Stock MLX 0.33.0 bits.
+    const want_tri_u = [_]u64{ 0xbff6468cd080f1b8, 0x3ff4e678279ce235, 0x3fd5cbe7ed14035f };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve_triangular(&out, arr_u, arr_b1, true, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_tu = m.mlx_array_data_float64(out).?;
+    for (want_tri_u, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_tu[i])));
+
+    // 5. Non-f32/f64 `a` (e.g. f16 a with f32/f64 b) is refused, matching Stock MLX 0.33.0.
+    try std.testing.expect(m.mlx_linalg_solve(&out, arr_a16, arr_bf32, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, arr_a16, arr_b1, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve_triangular(&out, arr_a16, arr_bf32, false, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve_triangular(&out, arr_a16, arr_b1, false, cpu) != 0);
+
+    // 6. Positive controls: f32 a + i32 b -> f32; f64 a + f32 b -> f64.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a, arr_bi32, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a64, arr_bf32, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    try case.finish();
+}

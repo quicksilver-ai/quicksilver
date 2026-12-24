@@ -333,3 +333,24 @@ static void f_slogdet_nan_1457(const row *r) {
     RUN(mlx_linalg_slogdet(&y,&l0,a,cpu_s));
     release(l0); release(a);
 }
+
+// #1457 item 19: solve and solve_triangular with f32 `a` and f64 `b` (factor/invert `a` in f32,
+// promote only in the matmul). 0=solve 1D b, 1=solve 2D b, 2=solve_triangular lower 1D b,
+// 3=solve_triangular upper 2D b.
+// FORM: solve_mixed_1457 seeds=0 rank=0..0 param=0..3
+static void f_solve_mixed_1457(const row *r) {
+    const float a_full[9]={1.1f,2.3f,-0.7f, 3.7f,-1.9f,0.4f, -0.5f,4.1f,2.9f};
+    const float a_low[9] ={1.1f,0.0f,0.0f,  3.7f,-1.9f,0.0f, -0.5f,4.1f,2.9f};
+    const float a_up[9]  ={1.1f,2.3f,-0.7f, 0.0f,-1.9f,0.4f,  0.0f,0.0f,2.9f};
+    const double b1[3]={1.234567890123456,-2.345678901234567,0.987654321098765};
+    const double b2[6]={1.234567890123456,-0.5,-2.345678901234567,1.75,0.987654321098765,-3.25};
+    const int p=r->param;
+    const float *ap=(p==2)?a_low:((p==3)?a_up:a_full);
+    mlx_array a=mlx_array_new_data(ap,(int[]){3,3},2,MLX_FLOAT32);
+    mlx_array b=(p==0||p==2)
+        ? mlx_array_new_data(b1,(int[]){3},1,MLX_FLOAT64)
+        : mlx_array_new_data(b2,(int[]){3,2},2,MLX_FLOAT64);
+    if(p<=1) { RUN(mlx_linalg_solve(&y,a,b,cpu_s)); }
+    else     { RUN(mlx_linalg_solve_triangular(&y,a,b,p==3,cpu_s)); }
+    release(a); release(b);
+}

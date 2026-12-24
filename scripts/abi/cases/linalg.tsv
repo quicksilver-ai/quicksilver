@@ -88,3 +88,7 @@ mvnormal.single.f32	mlx_random_key+mlx_random_multivariate_normal	mvnormal_1369	
 mvnormal.batch.f32	mlx_random_key+mlx_random_multivariate_normal	mvnormal_1369	1	-	-	13
 linalg.slogdet.nan_2x2.f32	mlx_linalg_slogdet	slogdet_nan_1457	0	-	-	-
 linalg.slogdet.nan_3x3.f32	mlx_linalg_slogdet	slogdet_nan_1457	1	-	-	-
+linalg.solve.f32_f64_1d	mlx_linalg_solve	solve_mixed_1457	0	-	-	-
+linalg.solve.f32_f64_2d	mlx_linalg_solve	solve_mixed_1457	1	-	-	-
+linalg.solve_tri_l.f32_f64_1d	mlx_linalg_solve_triangular	solve_mixed_1457	2	-	-	-
+linalg.solve_tri_u.f32_f64_2d	mlx_linalg_solve_triangular	solve_mixed_1457	3	-	-	-

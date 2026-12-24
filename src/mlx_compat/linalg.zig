@@ -1768,21 +1768,12 @@ pub fn batchedMatmulHost(
     return .{ .data = out_buf, .dims = out_dims, .nd = out_nd };
 }
 
-fn solveTriangularTyped(comptime T: type, a: mlx_array, b: mlx_array, upper: bool, s: mlx_stream) !mlx_array {
+fn solveTriangularTyped(comptime A_T: type, comptime OutT: type, a: mlx_array, b: mlx_array, upper: bool, s: mlx_stream) !mlx_array {
     const alloc = std.heap.c_allocator;
-    const dt: mlx_dtype = if (T == f32) .float32 else .float64;
-    var a_cast = a;
-    var a_owned = false;
-    if (mlx.mlx_array_dtype(a) != dt) {
-        a_cast = mlx.mlx_array_new();
-        if (mlx.mlx_astype(&a_cast, a, dt, s) != 0) return error.CastFailed;
-        a_owned = true;
-    }
-    defer if (a_owned) {
-        _ = mlx.mlx_array_free(a_cast);
-    };
+    const out_dt: mlx_dtype = if (OutT == f32) .float32 else .float64;
 
-    const a_inv = try invTyped(T, a_cast, true, upper, s);
+    // Stock `linalg.cpp:747-755`: invert `a` in `a.dtype()` and promote only in the matmul with `b`.
+    const a_inv = try invTyped(A_T, a, true, upper, s);
     defer _ = mlx.mlx_array_free(a_inv);
 
     var a_dims: [MAX_DIMS]c_int = @splat(0);
@@ -1790,41 +1781,48 @@ fn solveTriangularTyped(comptime T: type, a: mlx_array, b: mlx_array, upper: boo
     var b_dims: [MAX_DIMS]c_int = @splat(0);
     const nd_b = shapeOf(b, &b_dims);
 
-    const a_inv_buf = try readContiguousHost(T, a_inv, s, alloc);
-    defer alloc.free(a_inv_buf);
-    const b_buf = try castToHostFloat(T, b, s, alloc);
+    const a_inv_raw = try readContiguousHost(A_T, a_inv, s, alloc);
+    defer alloc.free(a_inv_raw);
+
+    var a_inv_promoted: ?[]OutT = null;
+    defer if (a_inv_promoted) |buf| alloc.free(buf);
+    const a_inv_buf: []const OutT = if (A_T == OutT) a_inv_raw else blk: {
+        const wide = try alloc.alloc(OutT, a_inv_raw.len);
+        a_inv_promoted = wide;
+        for (a_inv_raw, 0..) |v, i| wide[i] = @floatCast(v);
+        break :blk wide;
+    };
+
+    const b_buf = try castToHostFloat(OutT, b, s, alloc);
     defer alloc.free(b_buf);
 
-    const prod = try batchedMatmulHost(T, a_inv_buf, a_dims[0..nd_a], b_buf, b_dims[0..nd_b], alloc);
+    const prod = try batchedMatmulHost(OutT, a_inv_buf, a_dims[0..nd_a], b_buf, b_dims[0..nd_b], alloc);
     defer alloc.free(prod.data);
-    return newRowContiguousArray(T, prod.data, prod.dims[0..prod.nd], dt);
+    return newRowContiguousArray(OutT, prod.data, prod.dims[0..prod.nd], out_dt);
 }
 
 pub fn mlx_linalg_solve_triangular(res: *mlx_array, a: mlx_array, b: mlx_array, upper: bool, s: mlx_stream) callconv(.c) c_int {
-    const dt = validateSolve("[linalg::solve_triangular]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve_triangular", "invalid argument", &.{ a, b });
-    const out = (if (dt == .float32) solveTriangularTyped(f32, a, b, upper, s) else solveTriangularTyped(f64, a, b, upper, s)) catch
+    const out_dt = validateSolve("[linalg::solve_triangular]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve_triangular", "invalid argument", &.{ a, b });
+    const a_dt = mlx.mlx_array_dtype(a);
+    if (!checkFloat("[linalg::inv]", a_dt)) return mlx.failOp("mlx_linalg_solve_triangular", "invalid argument", &.{ a, b });
+    const out = (if (a_dt == .float32 and out_dt == .float32)
+        solveTriangularTyped(f32, f32, a, b, upper, s)
+    else if (a_dt == .float32 and out_dt == .float64)
+        solveTriangularTyped(f32, f64, a, b, upper, s)
+    else
+        solveTriangularTyped(f64, f64, a, b, upper, s)) catch
         return mlx.failErr("[linalg::solve_triangular] failed.");
     _ = mlx.mlx_array_set(res, out);
     _ = mlx.mlx_array_free(out);
     return 0;
 }
 
-fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_array {
+fn solveTyped(comptime A_T: type, comptime OutT: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_array {
     const alloc = std.heap.c_allocator;
-    const dt: mlx_dtype = if (T == f32) .float32 else .float64;
+    const out_dt: mlx_dtype = if (OutT == f32) .float32 else .float64;
 
-    var a_cast = a;
-    var a_owned = false;
-    if (mlx.mlx_array_dtype(a) != dt) {
-        a_cast = mlx.mlx_array_new();
-        if (mlx.mlx_astype(&a_cast, a, dt, s) != 0) return error.CastFailed;
-        a_owned = true;
-    }
-    defer if (a_owned) {
-        _ = mlx.mlx_array_free(a_cast);
-    };
-
-    const lu_out = try luTyped(T, a_cast, s);
+    // Stock `linalg.cpp:721-745`: LU-factor `a` in `a.dtype()` and promote only in the triangular solves.
+    const lu_out = try luTyped(A_T, a, s);
     defer {
         _ = mlx.mlx_array_free(lu_out.p);
         _ = mlx.mlx_array_free(lu_out.l);
@@ -1832,7 +1830,7 @@ fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_
     }
 
     var a_dims: [MAX_DIMS]c_int = @splat(0);
-    const nd_a = shapeOf(a_cast, &a_dims);
+    const nd_a = shapeOf(a, &a_dims);
     var b_dims: [MAX_DIMS]c_int = @splat(0);
     const nd_b = shapeOf(b, &b_dims);
     const n: usize = @intCast(a_dims[nd_a - 1]);
@@ -1841,7 +1839,7 @@ fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_
 
     const p_buf = try readContiguousHost(u32, lu_out.p, s, alloc);
     defer alloc.free(p_buf);
-    const b_buf = try castToHostFloat(T, b, s, alloc);
+    const b_buf = try castToHostFloat(OutT, b, s, alloc);
     defer alloc.free(b_buf);
 
     // perm = argsort(row_pivots), then pb = take_along_axis(b, perm, take_axis)
@@ -1857,7 +1855,7 @@ fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_
     const pb_nd = if (b_is_1d) out_batch_nd + 1 else out_batch_nd + 2;
     if (!b_is_1d) pb_dims[out_batch_nd + 1] = @intCast(nrhs);
 
-    const pb_buf = try alloc.alloc(T, batches * n * nrhs);
+    const pb_buf = try alloc.alloc(OutT, batches * n * nrhs);
     defer alloc.free(pb_buf);
     const inv_perm = try alloc.alloc(usize, n);
     defer alloc.free(inv_perm);
@@ -1875,15 +1873,17 @@ fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_
         }
     }
 
-    const pb_arr = try newRowContiguousArray(T, pb_buf, pb_dims[0..pb_nd], dt);
+    const pb_arr = try newRowContiguousArray(OutT, pb_buf, pb_dims[0..pb_nd], out_dt);
     defer _ = mlx.mlx_array_free(pb_arr);
-    const y_arr = try solveTriangularTyped(T, lu_out.l, pb_arr, false, s);
+    const y_arr = try solveTriangularTyped(A_T, OutT, lu_out.l, pb_arr, false, s);
     defer _ = mlx.mlx_array_free(y_arr);
-    return solveTriangularTyped(T, lu_out.u, y_arr, true, s);
+    return solveTriangularTyped(A_T, OutT, lu_out.u, y_arr, true, s);
 }
 
 pub fn mlx_linalg_solve(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const dt = validateSolve("[linalg::solve]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve", "invalid argument", &.{ a, b });
+    const out_dt = validateSolve("[linalg::solve]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve", "invalid argument", &.{ a, b });
+    const a_dt = mlx.mlx_array_dtype(a);
+    if (!checkFloat("[linalg::lu]", a_dt)) return mlx.failOp("mlx_linalg_solve", "invalid argument", &.{ a, b });
     // Stock (linalg.cpp:726-732) gathers b's rows with take_along_axis(b, perm, axis), where perm
     // has a's shape without the last axis, plus a trailing axis when b.ndim >= 2; take_along_axis
     // requires the two ranks to match (ops.cpp:4027-4031).
@@ -1891,7 +1891,12 @@ pub fn mlx_linalg_solve(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stre
     const nd_b = mlx.mlx_array_ndim(b);
     const perm_nd = nd_a - 1 + @as(usize, @intFromBool(nd_b >= 2));
     if (perm_nd != nd_b) return mlx.failErrFmt("[take_along_axis] Indices of dimension {d} does not match array of dimension {d}.", .{ perm_nd, nd_b });
-    const out = (if (dt == .float32) solveTyped(f32, a, b, s) else solveTyped(f64, a, b, s)) catch
+    const out = (if (a_dt == .float32 and out_dt == .float32)
+        solveTyped(f32, f32, a, b, s)
+    else if (a_dt == .float32 and out_dt == .float64)
+        solveTyped(f32, f64, a, b, s)
+    else
+        solveTyped(f64, f64, a, b, s)) catch
         return mlx.failErr("[linalg::solve] failed.");
     _ = mlx.mlx_array_set(res, out);
     _ = mlx.mlx_array_free(out);
