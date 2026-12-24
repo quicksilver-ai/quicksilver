@@ -165,6 +165,11 @@ pub fn mlxValues(vals: []const f32, shape: []const c_int, dt: qs.mlx.mlx_dtype) 
     return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), dt);
 }
 
+/// `mlxValues` for float64, which only CPU streams compute.
+pub fn mlxValuesF64(vals: []const f64, shape: []const c_int) qs.mlx.mlx_array {
+    return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .float64);
+}
+
 pub fn allocOut(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedTensor {
     const n = numElems(shape);
     const nbytes = @max(@as(usize, 16), n * dt.byteSize());
