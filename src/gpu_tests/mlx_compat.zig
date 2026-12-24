@@ -1353,6 +1353,49 @@ test "gpu: #1484 a slice update writes in place into an array made lazily, unles
     };
 }
 
+test "gpu: #1484 an operation with nothing to do returns its input, float64 on a GPU stream included" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    const vals = [_]f64{ 1, 2, 3, 4, 5, 6 };
+    const sh = [_]c_int{ 2, 3 };
+    const f32s = test_operands.mlxValues(&.{ 1, 2, 3, 4, 5, 6 }, &sh, .float32);
+    defer _ = m.mlx_array_free(f32s);
+    var a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(a);
+    try ok(@as(c_int, 0), m.mlx_astype(&a, f32s, .float64, m.mlx_default_cpu_stream_new()));
+    const one = m.mlx_vector_array_new_value(a);
+    defer _ = m.mlx_vector_array_free(one);
+    const zero = [_]c_int{ 0, 0 };
+    const step = [_]c_int{ 1, 1 };
+    var none: [1]c_int = undefined;
+    for (0..11) |i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var r = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r);
+        try ok(@as(c_int, 0), switch (i) {
+            0 => m.mlx_reshape(&r, a, &[_]c_int{ -1, 3 }, 2, s),
+            1 => m.mlx_broadcast_to(&r, a, &sh, 2, s),
+            2 => m.mlx_view(&r, a, .float64, s),
+            3 => m.mlx_expand_dims_axes(&r, a, &none, 0, s),
+            4 => m.mlx_squeeze_axes(&r, a, &none, 0, s),
+            5 => m.mlx_roll_axes(&r, a, &step, 1, &none, 0, s),
+            6 => m.mlx_slice(&r, a, &zero, 2, &sh, 2, &step, 2, s),
+            7 => m.mlx_flatten(&r, a, 1, 1, s),
+            8 => m.mlx_concatenate_axis(&r, one, 5, s), // MLX does not look at the axis of a single array
+            9 => m.mlx_tile(&r, a, &step, 2, s),
+            else => m.mlx_repeat_axis(&r, a, 1, 0, s),
+        });
+        try ok(m.mlx_dtype.float64, m.mlx_array_dtype(r));
+        try std.testing.expectEqualSlices(c_int, &sh, m.mlx_array_shape(r)[0..m.mlx_array_ndim(r)]);
+        try std.testing.expectEqualSlices(f64, &vals, m.mlx_array_data_float64(r).?[0..6]);
+    }
+    // With something to do, a GPU stream still refuses float64.
+    var r = m.mlx_array_new();
+    defer _ = m.mlx_array_free(r);
+    try std.testing.expect(m.mlx_reshape(&r, a, &[_]c_int{ 3, 2 }, 2, s) != 0);
+}
+
 test "gpu: #1484 einsum contracts through a scalar intermediate" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;
