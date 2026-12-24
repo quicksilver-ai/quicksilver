@@ -3949,7 +3949,7 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
             a_vals[i] = edge16[i % edge16.len];
             b_vals[i] = edge16[(i + 5) % edge16.len];
         }
-        // Include a negative value where main's fa*qs_ops_safe_sigmoid(fa) differs from qs_silu_f32.
+        // Include a negative value where Stock MLX silu differs from qs_silu_precise_f32.
         a_vals[5] = 0xb301;
         b_vals[5] = 0x3fc0;
         for (0..n) |i| {

@@ -126,7 +126,7 @@ METAL_FUNC void qkv_packed_bf16_impl(
         probs[m * PAGE_N + n] = pr;
         lsum += pr;
       }
-      const float sc = (next == -INFINITY || next == prev) ? 1.0f : metal::exp(prev - next);
+      const float sc = qs_softmax_rescale_one_mode_f32(prev, next);
       pscale[m] = sc;
       rsum[m] = rsum[m] * sc + lsum;
       rmax[m] = next;

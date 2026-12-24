@@ -128,12 +128,12 @@ kernel void qs_attn_lane_partial_d256_bf16(
     x1 = max(x1, simd_shuffle_xor(x1, ushort(8)));
 
     const float nm0 = max(m0, x0), nm1 = max(m1, x1);
-    const float f0 = (x0 == -INFINITY) ? 1.0f : fast::exp(m0 - nm0);
-    const float f1 = (x1 == -INFINITY) ? 1.0f : fast::exp(m1 - nm1);
+    const float f0 = qs_softmax_rescale_tile_fast_f32(x0, m0, nm0);
+    const float f1 = qs_softmax_rescale_tile_fast_f32(x1, m1, nm1);
 
     float prob[TK / 2];
     for (int i = 0; i < TK / 2; ++i) {
-      prob[i] = (s[i] == -INFINITY) ? 0.0f : fast::exp(s[i] - ((i & 4) ? nm1 : nm0));
+      prob[i] = qs_softmax_prob_fast_f32(s[i], (i & 4) ? nm1 : nm0);
     }
 
     float y0 = 0.0f, y1 = 0.0f;
@@ -306,12 +306,12 @@ kernel void qs_attn_lane_tail_d256_bf16(
       x1 = max(x1, simd_shuffle_xor(x1, ushort(8)));
 
       const float nm0 = max(m0, x0), nm1 = max(m1, x1);
-      const float f0 = (x0 == -INFINITY) ? 1.0f : fast::exp(m0 - nm0);
-      const float f1 = (x1 == -INFINITY) ? 1.0f : fast::exp(m1 - nm1);
+      const float f0 = qs_softmax_rescale_tile_fast_f32(x0, m0, nm0);
+      const float f1 = qs_softmax_rescale_tile_fast_f32(x1, m1, nm1);
 
       float prob[TK / 2];
       for (int i = 0; i < TK / 2; ++i) {
-        prob[i] = (s[i] == -INFINITY) ? 0.0f : fast::exp(s[i] - ((i & 4) ? nm1 : nm0));
+        prob[i] = qs_softmax_prob_fast_f32(s[i], (i & 4) ? nm1 : nm0);
       }
 
       float y0 = 0.0f, y1 = 0.0f;

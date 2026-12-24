@@ -712,7 +712,7 @@ kernel void qs_affine_qmv_row_inv(
         const uint k_end = (g + 1u) * gs;
         for (uint k = g * gs + lk; k < k_end; k += 8u) {
             const uint q = (w_row[k >> 2] >> byte_shift) & 0xFFu;
-            const float wv = float(q) * sc + bi;
+            const float wv = qs_affine_dequant_f32(q, sc, bi);
             acc = float(x_row[k]) * wv + acc;
         }
     }
