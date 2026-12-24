@@ -883,9 +883,9 @@ test "gpu: #667 quickgroup-nax qs_mxfp all 31 remaining QMV/QMM/gather/affine/wi
                 want[m * N + n] = @floatCast(acc);
             }
         }
-        const tol: f32 = if (wc.a_dt == .float32 and wc.b_dt == .float32) 1e-3 else 5e-2;
-        try y1.expectNear(f32, want, tol, 2e-2);
-        try y2.expectNear(f32, want, tol, 2e-2);
+        const tol: f32 = 1e-4;
+        try y1.expectNear(f32, want, tol, 1e-4);
+        try y2.expectNear(f32, want, tol, 1e-4);
         try case.finish();
     }
 }

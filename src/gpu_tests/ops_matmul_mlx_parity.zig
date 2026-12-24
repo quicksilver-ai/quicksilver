@@ -546,7 +546,7 @@ test "gpu: #667 quickgroup-ops gemvt_bm1_bn2_tn4 and f32 gemv_wide (nv2..4 kl16/
 
     // 2. All 5 qs_f32_mlx_gemv_wide_nv{2_kl32,3_kl32,4_kl32,3_kl16,4_kl16}_f32 kernels:
     //    M in {2, 3, 4, 6, 8} with N=69 (>64, non-multiple of 4), K=76 (non-pow2, %4==0), B=2,
-    //    plus edge N=5, K=4. Checked bit-exact vs Stock MLX f32 matmul + CPU f64 reference.
+    //    plus edge N=5, K=4. Checked vs CPU f64 reference (atol/rtol 2e-5) + repeat determinism.
     const wide_cases = [_]struct { batch: i32, m_dim: i32, n_dim: i32, k_dim: i32 }{
         .{ .batch = 2, .m_dim = 2, .n_dim = 69, .k_dim = 76 }, // nv2_kl32
         .{ .batch = 2, .m_dim = 3, .n_dim = 69, .k_dim = 76 }, // nv3_kl32
