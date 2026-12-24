@@ -2578,12 +2578,22 @@ test "gpu: #1477 concurrent foreground mlx ops + background prewarm + immediate 
         m.shutdown();
     }
 
+    waitPrewarmWorkersQuiesced();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+}
+
+/// Bounded wait for any previously stopped detached `QOS_CLASS_UTILITY` prewarm thread to run its
+/// final `g_active_workers.fetchSub(1, .release)`. `m.shutdown()` already drains every active
+/// `RuntimeLease` under `TEARING_DOWN` (`drainReadersLocked()`) before destroying `Runtime`/`Context`/
+/// `Device`, so any worker still counted here has already released its lease and cannot touch the
+/// torn-down runtime (it is strictly between `lease.release()` or `sleepBriefMs(1)` and thread exit).
+fn waitPrewarmWorkersQuiesced() void {
+    const pw = qs.mlx.prewarm;
     var spins: usize = 0;
     while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
         var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
         _ = std.c.nanosleep(&ts, null);
     }
-    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
 }
 
 test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; warmed bf16 ops hit cache with 0 new compiles" {
@@ -2591,22 +2601,35 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
     const m = qs.mlx;
 
     m.shutdown();
-    defer m.shutdown();
+    waitPrewarmWorkersQuiesced();
+    defer {
+        m.shutdown();
+        waitPrewarmWorkersQuiesced();
+    }
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    const gen_before = pw.generation();
 
-    // 1. Acquiring the runtime lease + running CPU-only ops must leave activeWorkerCount() == 0
-    //    (proves library-only tools, safetensors loaders, and CPU-stream callers never trigger prewarm).
+    // 1. Acquiring the runtime lease + running true CPU-only ops (host array creation + CPU-stream
+    //    float64 add, which executes `runBinaryOpHostF64` with zero GPU command buffers) must leave
+    //    activeWorkerCount() == 0 and generation() unchanged (proves library-only tools, safetensors
+    //    loaders, and CPU-stream callers never trigger prewarm).
     const ctx = try m.getContext();
     try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    try std.testing.expectEqual(gen_before, pw.generation());
     const cs = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cs);
-    var ca: m.mlx_array = .{};
+    const host_f64 = [_]f64{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+    const host_sh = [_]c_int{8};
+    const ca = m.mlx_array_new_data(&host_f64, &host_sh, 1, .float64);
     defer _ = m.mlx_array_free(ca);
     var cb: m.mlx_array = .{};
     defer _ = m.mlx_array_free(cb);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&ca, 1.0, 9.0, 1.0, .float32, cs));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cb, ca, ca, cs));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cb));
+    const cb_ptr = m.mlx_array_data_float64(cb) orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(@as(f64, 16.0), cb_ptr[7], 1e-12);
     try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+    try std.testing.expectEqual(gen_before, pw.generation());
 
     // 2. Warm the hot bf16 rms_norm & rope PSOs through the exact prewarm schedule entries, then
     //    execute bf16 rms_norm + rope on the GPU and assert 0 new PipelineCache entries were compiled.
@@ -2651,11 +2674,7 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
     // Stop any background worker triggered by the setup GPU eval so `pipelines.count()` measures
     // strictly the foreground bf16 rms_norm + rope calls.
     pw.stop();
-    var spins: usize = 0;
-    while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
-        var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-        _ = std.c.nanosleep(&ts, null);
-    }
+    waitPrewarmWorkersQuiesced();
     const count_before = ctx.pipelines.count();
 
     var y_norm: m.mlx_array = .{};
