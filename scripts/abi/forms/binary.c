@@ -165,3 +165,56 @@ static void f_subtract_rows(const row *r) {
     RUN(mlx_subtract(&y,x,col,s));
     release(x); release(col);
 }
+
+// FORM: complex64_ops_1369 seeds=0 rank=0..0 param=0..15
+static void f_complex64_ops_1369(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        // Mixed float32 + complex64 (audio codec istft pattern: 1x6x641).
+        const int dims[3]={1,6,641};
+        size_t n=1*6*641;
+        float *rv=malloc(n*sizeof(float)),*cv=malloc(2*n*sizeof(float));
+        for(size_t i=0;i<n;i++){
+            rv[i]=signed_value(i,7);
+            cv[2*i]=signed_value(i,11);
+            cv[2*i+1]=signed_value(i,13);
+        }
+        mlx_array a=mlx_array_new_data(rv,dims,3,MLX_FLOAT32);
+        mlx_array b=mlx_array_new_data(cv,dims,3,MLX_COMPLEX64);
+        free(rv); free(cv);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+        return;
+    }
+    if(p==1) {
+        // Complex64 broadcast (4x1 + 1x8 -> 4x8, General layout).
+        static const float av[8]={1.5f,-2.0f,0.25f,3.0f,-1.0f,0.5f,2.25f,-0.75f};
+        static const float bv[16]={-0.5f,1.0f,2.0f,-1.5f,0.75f,0.25f,-3.0f,4.0f,1.25f,-2.5f,0.0f,1.0f,-1.0f,0.0f,3.5f,-0.25f};
+        mlx_array a=mlx_array_new_data(av,(int[]){4,1},2,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(bv,(int[]){1,8},2,MLX_COMPLEX64);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+        return;
+    }
+    static const float av[12]={1.5f,-2.0f, 0.5f,1.25f, -3.0f,0.0f, 2.0f,2.0f, 0.0f,-1.0f, -0.5f,-0.5f};
+    static const float bv[12]={-0.5f,1.0f, 0.5f,1.25f,  1.0f,-2.0f, 1.0f,0.5f, 0.0f,-1.0f, 2.0f,1.0f};
+    mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+    mlx_array b=mlx_array_new_data(bv,(int[]){2,3},2,MLX_COMPLEX64);
+    switch(p) {
+        case 2: RUN(mlx_subtract(&y,a,b,s)); break;
+        case 3: RUN(mlx_divide(&y,a,b,s)); break;
+        case 4: RUN(mlx_maximum(&y,a,b,s)); break;
+        case 5: RUN(mlx_minimum(&y,a,b,s)); break;
+        case 6: RUN(mlx_logaddexp(&y,a,b,s)); break;
+        case 7: RUN(mlx_power(&y,a,b,s)); break;
+        case 8: RUN(mlx_equal(&y,a,b,s)); break;
+        case 9: RUN(mlx_not_equal(&y,a,b,s)); break;
+        case 10: RUN(mlx_less(&y,a,b,s)); break;
+        case 11: RUN(mlx_less_equal(&y,a,b,s)); break;
+        case 12: RUN(mlx_greater(&y,a,b,s)); break;
+        case 13: RUN(mlx_greater_equal(&y,a,b,s)); break;
+        case 14: RUN(mlx_array_equal(&y,a,a,true,s)); break;
+        default: RUN(mlx_negative(&y,a,s)); break;
+    }
+    release(b); release(a);
+}

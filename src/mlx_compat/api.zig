@@ -828,6 +828,7 @@ pub const assignLogicalResultPub = raw.assignLogicalResultPub;
 pub const arrFromLogicalPub = raw.arrFromLogicalPub;
 pub const allocGpuComplex64BoxWithLayout = raw.allocGpuComplex64BoxWithLayout;
 pub const allocGpuComplex64Box = raw.allocGpuComplex64Box;
+pub const allocHostComplex64BoxPub = raw.allocHostComplex64BoxPub;
 pub const allocGpuDeviceBoxWithLayout = raw.allocGpuDeviceBoxWithLayout;
 pub const ensureGpuComplex64Box = raw.ensureGpuComplex64Box;
 pub const makeHostComplex64Array = raw.makeHostComplex64Array;

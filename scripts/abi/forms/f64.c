@@ -114,7 +114,7 @@ static void f_f64_gpu_to_f64(const row *r) {
     release(b); release(a);
 }
 
-// FORM: f64_views seeds=2 rank=2..2 param=0..27
+// FORM: f64_views seeds=2 rank=2..2 param=0..37
 static void f_f64_views(const row *r) {
     if(r->param==10){
         mlx_array u=in_hashed(r,0);
@@ -246,6 +246,31 @@ static void f_f64_views(const row *r) {
         case 25: RUN(mlx_flip(&y,a,cpu_s)); break;
         case 26: RUN(mlx_flip_axis(&y,a,1,cpu_s)); break;
         case 27: RUN(mlx_flip_axes(&y,a,(int[]){0,1},2,cpu_s)); break;
+        case 28: {
+            mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){a,a},2);
+            RUN(mlx_concatenate_axis(&y,v,1,cpu_s));
+            OK(mlx_vector_array_free(v));
+            break;
+        }
+        case 29: RUN(mlx_roll(&y,a,(int[]){3},1,cpu_s)); break;
+        case 30: RUN(mlx_roll_axis(&y,a,(int[]){2},1,1,cpu_s)); break;
+        case 31: RUN(mlx_roll_axes(&y,a,(int[]){1,-2},2,(int[]){0,1},2,cpu_s)); break;
+        case 32: RUN(mlx_fft_fftshift(&y,a,(int[]){0,1},2,cpu_s)); break;
+        case 33: RUN(mlx_fft_ifftshift(&y,a,(int[]){0,1},2,cpu_s)); break;
+        case 34: {
+            mlx_array pv=mlx_array_new_double(9.5);
+            RUN(mlx_pad(&y,a,(int[]){0,1},2,(int[]){1,0},2,(int[]){0,2},2,pv,"constant",cpu_s));
+            release(pv);
+            break;
+        }
+        case 35: {
+            mlx_array pv=mlx_array_new();
+            RUN(mlx_pad(&y,a,(int[]){0,1},2,(int[]){1,2},2,(int[]){2,1},2,pv,"edge",cpu_s));
+            release(pv);
+            break;
+        }
+        case 36: RUN(mlx_fft_fftn(&y,a,(int[]){6,8},2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cpu_s)); break;
+        case 37: RUN(mlx_fft_rfftn(&y,a,(int[]){6,8},2,(int[]){0,1},2,MLX_FFT_NORM_BACKWARD,cpu_s)); break;
     }
     release(a);
 }
@@ -322,8 +347,9 @@ static void f_f64_gpu_refusals(const row *r) {
     g_f64_gpu_msg_hit=0;
     mlx_set_error_handler(count_f64_gpu_error,NULL,NULL);
     mlx_vector_array bvin=mlx_vector_array_new_data((mlx_array[]){col,a},2);
+    mlx_vector_array catvin=mlx_vector_array_new_data((mlx_array[]){a,b},2);
     mlx_vector_array bvout=mlx_vector_array_new();
-    int32_t refused[48];
+    int32_t refused[55];
     refused[0]=check_f64_gpu_refused(mlx_add(&out,a,b,s));
     refused[1]=check_f64_gpu_refused(mlx_subtract(&out,a,b,s));
     refused[2]=check_f64_gpu_refused(mlx_multiply(&out,a,b,s));
@@ -372,10 +398,17 @@ static void f_f64_gpu_refusals(const row *r) {
     refused[45]=check_f64_gpu_refused(mlx_flip(&out,a,s));
     refused[46]=check_f64_gpu_refused(mlx_flip_axis(&out,a,0,s));
     refused[47]=check_f64_gpu_refused(mlx_flip_axes(&out,a,(int[]){0,1},2,s));
+    refused[48]=check_f64_gpu_refused(mlx_concatenate_axis(&out,catvin,0,s));
+    refused[49]=check_f64_gpu_refused(mlx_roll(&out,a,(int[]){1},1,s));
+    refused[50]=check_f64_gpu_refused(mlx_roll_axis(&out,a,(int[]){1},1,0,s));
+    refused[51]=check_f64_gpu_refused(mlx_roll_axes(&out,a,(int[]){1},1,(int[]){0},1,s));
+    refused[52]=check_f64_gpu_refused(mlx_fft_fftshift(&out,a,(int[]){0},1,s));
+    refused[53]=check_f64_gpu_refused(mlx_fft_ifftshift(&out,a,(int[]){0},1,s));
+    refused[54]=check_f64_gpu_refused(mlx_pad(&out,a,(int[]){0},1,(int[]){1},1,(int[]){1},1,sc,"constant",s));
     mlx_set_error_handler(report_error,NULL,NULL);
     OK(remove(npy_path));
-    emit_ints(r->id,refused,48);
-    mlx_vector_array_free(bvout); mlx_vector_array_free(bvin);
+    emit_ints(r->id,refused,55);
+    mlx_vector_array_free(bvout); mlx_vector_array_free(catvin); mlx_vector_array_free(bvin);
     release(u64_cast); release(out); release(f32); release(sc); release(sq); release(col); release(a); release(b);
 }
 

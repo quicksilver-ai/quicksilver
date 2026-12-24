@@ -658,3 +658,47 @@ static void f_dequantize(const row *r) {
     RUN(mlx_dequantize(&y,packed,scales,biases,group64,bits4,"affine",none,(mlx_optional_dtype){r->dt,true},s));
     release(packed); release(scales); release(biases);
 }
+
+// FORM: omlx_suite_qmm_1369 seeds=0 rank=0..0 param=0..6
+static void f_omlx_suite_qmm_1369(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        mlx_array w=make_with(MLX_FLOAT16,(int[]){32,128},2,19,bf16_hashed_value);
+        mlx_array x=make_with(MLX_FLOAT16,(int[]){1,128},2,23,signed_value);
+        mlx_array part[3];
+        if(quantize_affine(r,w,1,64,part)) {
+            RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],true,(mlx_optional_int){64,true},(mlx_optional_int){1,true},"affine",s));
+        }
+        release_parts(part); release(x); release(w);
+    } else if(p==1||p==2) {
+        bool tr=(p==1);
+        mlx_array w=make_with(MLX_BFLOAT16,(int[]){4,32,64},3,42+p,bf16_hashed_value);
+        mlx_array x=make_with(MLX_BFLOAT16,tr ? (int[]){1,1,28,64} : (int[]){1,1,6,32},4,58+p,signed_value);
+        mlx_array part[3];
+        if(quantize_affine(r,w,4,64,part)) {
+            RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],tr,(mlx_optional_int){64,true},(mlx_optional_int){4,true},"affine",s));
+        }
+        release_parts(part); release(x); release(w);
+    } else if(p==3) {
+        mlx_array w=make_with(MLX_FLOAT32,(int[]){2,2,1,15,32},5,53,bf16_hashed_value);
+        mlx_array x=make_with(MLX_FLOAT32,(int[]){2,2,2,3,32},5,59,signed_value);
+        mlx_array part[3];
+        if(quantize_affine(r,w,4,32,part)) {
+            RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],true,(mlx_optional_int){32,true},(mlx_optional_int){4,true},"affine",s));
+        }
+        release_parts(part); release(x); release(w);
+    } else {
+        int m=(p==5) ? 1 : 0; // 0=mxfp8, 1=mxfp4
+        bool tr=(p!=6);
+        mlx_array w=make_with(MLX_BFLOAT16,(int[]){4,32,64},3,72+p,bf16_hashed_value);
+        mlx_array x=make_with(MLX_BFLOAT16,tr ? (int[]){1,1,8,64} : (int[]){1,1,6,32},4,82+p,signed_value);
+        mlx_vector_array qv=mlx_vector_array_new();
+        OK(mlx_quantize(&qv,w,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),none,s));
+        mlx_array pw=mlx_array_new(), sw=mlx_array_new();
+        OK(mlx_vector_array_get(&pw,qv,0));
+        OK(mlx_vector_array_get(&sw,qv,1));
+        OK(mlx_vector_array_free(qv));
+        RUN(mlx_quantized_matmul(&y,x,pw,sw,none,tr,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),s));
+        release(sw); release(pw); release(x); release(w);
+    }
+}

@@ -15589,7 +15589,7 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
         try std.testing.expectEqualStrings("mxfp8_qvm_splitk_bfloat16_t_gs_32_b_8_hgs_0_spk_32", sr.routeQmm(c).stock.kernel_name.slice());
     }
 
-    // 7. NAX devices (`supports_nax=true`) keep exact Layer-1 chooseQmm and decline to legacy_fallback in Layer-2.
+    // 7. NAX devices (`supports_nax=true`) route directly to Stock MLX's `.kg_ops_mlx_all_fp_quantized{,_nax}` kernels (#1468 Row 1).
     {
         var c = base_m4;
         c.supports_nax = true;
@@ -15598,24 +15598,26 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
         c.n = 1024;
         c.k = 128;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_t_nax, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        const pn = sr.routeQmm(c).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pn.unit);
+        try std.testing.expectEqualStrings("mxfp8_qmm_t_nax_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pn.kernel_name.slice());
 
         c.m = 1;
         c.n = 64;
         c.k = 64;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_quad, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        try std.testing.expectEqualStrings("mxfp8_qmv_quad_bfloat16_t_gs_32_b_8_d_64_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
 
         c.m = 4;
         c.k = 256;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_wide, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        try std.testing.expectEqualStrings("mxfp8_qmv_wide_bfloat16_t_gs_32_b_8_hgs_0_nv_4_kl_16_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
 
         c.transpose = false;
         c.m = 8;
         c.k = 64;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_n, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        try std.testing.expectEqualStrings("mxfp8_qmm_n_bfloat16_t_gs_32_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32", sr.routeQmm(c).stock.kernel_name.slice());
     }
 }
 
@@ -16927,14 +16929,13 @@ test "stock_fft: complex64 GPU array is refused by uint64/generic GPU ops (never
     var out = qs.mlx.mlx_array_new();
     defer _ = qs.mlx.mlx_array_free(out);
 
-    try std.testing.expect(qs.mlx.mlx_add(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_floor_divide(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_and(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_xor(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_invert(&out, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_left_shift(&out, c_arr, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_floor_divide(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_argmax(&out, c_arr, false, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_maximum(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_remainder(&out, c_arr, c_arr, s) != 0);
     qs.mlx.dropLatchedErrorUnless(false);
 }
 
@@ -17263,4 +17264,102 @@ test "stock_route (#1468): nvfp4 qmv_fast selects narrow r_2 on M5 Max (gen 17 s
     });
     try std.testing.expectEqualStrings("nvfp4_qmv_fast_bfloat16_t_gs_16_b_4_hgs_1_batch_0_pr_0_r_4", r_wide.stock.kernel_name.slice());
     try std.testing.expectEqual([3]u32{ 1, 256, 1 }, r_wide.stock.grid);
+}
+
+test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
+    const sr = qs.mlx.stock_route;
+
+    // 1. 1-bit affine routes to `.kg_ops_mlx_all_quantized{,_nax}` across vector & matrix paths.
+    {
+        var c: sr.QmmCall = .{
+            .mode = .affine,
+            .dtype = .float16,
+            .bits = 1,
+            .group_size = 64,
+            .transpose = true,
+            .m = 1,
+            .n = 32,
+            .k = 128,
+            .x_offset = 0,
+            .w_offset = 0,
+            .supports_nax = true,
+            .arch_gen = 17,
+            .arch_size = 's',
+            .gpu_cores = 40,
+        };
+        const pq = sr.routeQmm(c).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized, pq.unit);
+        try std.testing.expectEqualStrings("affine_qmv_quad_float16_t_gs_64_b_1_d_128_batch_0", pq.kernel_name.slice());
+
+        c.m = 64;
+        c.n = 128;
+        c.k = 256;
+        const pnax = sr.routeQmm(c).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized_nax, pnax.unit);
+        try std.testing.expectEqualStrings("affine_qmm_t_nax_float16_t_gs_64_b_1_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pnax.kernel_name.slice());
+    }
+
+    // 2. Batched (`b > 1`, `non_batched = false`) affine & FP routes emit `batch_1` kernels
+    //    (including nvfp4 `has_global_scale = true` with `batch_1`).
+    {
+        const cb: sr.QmmCall = .{
+            .mode = .affine,
+            .dtype = .bfloat16,
+            .bits = 4,
+            .group_size = 64,
+            .transpose = true,
+            .b = 4,
+            .non_batched = false,
+            .m = 28,
+            .n = 32,
+            .k = 64,
+            .x_offset = 0,
+            .w_offset = 0,
+            .supports_nax = true,
+            .arch_gen = 17,
+            .arch_size = 's',
+            .gpu_cores = 40,
+        };
+        const pb = sr.routeQmm(cb).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized, pb.unit);
+        try std.testing.expect(pb.batched);
+        try std.testing.expectEqual(@as(u32, 4), pb.batch_size);
+        try std.testing.expectEqualStrings("affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_1", pb.kernel_name.slice());
+
+        var cf = cb;
+        cf.mode = .mxfp8;
+        cf.bits = 8;
+        cf.group_size = 32;
+        cf.m = 64;
+        cf.n = 64;
+        cf.k = 128;
+        const pfnax = sr.routeQmm(cf).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pfnax.unit);
+        try std.testing.expect(pfnax.batched);
+        try std.testing.expectEqualStrings("mxfp8_qmm_t_nax_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1", pfnax.kernel_name.slice());
+
+        var cnv_b = cf;
+        cnv_b.mode = .nvfp4;
+        cnv_b.bits = 4;
+        cnv_b.group_size = 16;
+        cnv_b.has_global_scale = true;
+        const pnvb = sr.routeQmm(cnv_b).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pnvb.unit);
+        try std.testing.expect(pnvb.batched);
+        try std.testing.expect(pnvb.has_global_scale);
+        try std.testing.expectEqualStrings("nvfp4_qmm_t_nax_bfloat16_t_gs_16_b_4_hgs_1_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1", pnvb.kernel_name.slice());
+
+        var cnv = cf;
+        cnv.mode = .nvfp4;
+        cnv.bits = 4;
+        cnv.group_size = 16;
+        cnv.b = 1;
+        cnv.non_batched = true;
+        cnv.m = 4;
+        cnv.n = 64;
+        cnv.k = 128;
+        const pnv = sr.routeQmm(cnv).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, pnv.unit);
+        try std.testing.expectEqualStrings("nvfp4_qmv_quad_bfloat16_t_gs_16_b_4_d_128_batch_0", pnv.kernel_name.slice());
+    }
 }

@@ -62,7 +62,7 @@ f64.views.split_sections.4x5	mlx_vector_array_new+mlx_split_sections+mlx_vector_
 f64.views.meshgrid.4x5	mlx_vector_array_new_data+mlx_vector_array_new+mlx_meshgrid+mlx_vector_array_get+mlx_vector_array_free+mlx_add	f64_views	20	float64	4x5	11,17
 f64.load.npy.2x3	mlx_load	f64_load	-	float64	2x3	11
 f64.scalars	mlx_array_new_double+mlx_array_new_float64+mlx_add+mlx_array_item_float64	f64_scalars	-	-	-	-
-f64.gpu_refusals.3x4	mlx_array_new_double+mlx_astype+mlx_set_error_handler+mlx_vector_array_new_data+mlx_vector_array_new+mlx_vector_array_free+mlx_add+mlx_subtract+mlx_multiply+mlx_divide+mlx_power+mlx_negative+mlx_minimum+mlx_maximum+mlx_linspace+mlx_zeros_like+mlx_reshape+mlx_transpose_axes+mlx_slice+mlx_view+mlx_copy+mlx_broadcast_to+mlx_as_strided+mlx_squeeze_axes+mlx_expand_dims_axes+mlx_swapaxes+mlx_flatten+mlx_contiguous+mlx_zeros+mlx_linspace_endpoint+mlx_zeros_like_dtype+mlx_full+mlx_transpose+mlx_expand_dims+mlx_squeeze+mlx_broadcast_arrays+mlx_meshgrid+mlx_stop_gradient+mlx_moveaxis+mlx_unflatten+mlx_squeeze_axis+mlx_split+mlx_split_sections+mlx_load+mlx_matrix_transpose+mlx_atleast_1d+mlx_atleast_2d+mlx_atleast_3d+mlx_flip+mlx_flip_axis+mlx_flip_axes	f64_gpu_refusals	-	float32	3x4	11
+f64.gpu_refusals.3x4	mlx_array_new_double+mlx_astype+mlx_set_error_handler+mlx_vector_array_new_data+mlx_vector_array_new+mlx_vector_array_free+mlx_add+mlx_subtract+mlx_multiply+mlx_divide+mlx_power+mlx_negative+mlx_minimum+mlx_maximum+mlx_linspace+mlx_zeros_like+mlx_reshape+mlx_transpose_axes+mlx_slice+mlx_view+mlx_copy+mlx_broadcast_to+mlx_as_strided+mlx_squeeze_axes+mlx_expand_dims_axes+mlx_swapaxes+mlx_flatten+mlx_contiguous+mlx_zeros+mlx_linspace_endpoint+mlx_zeros_like_dtype+mlx_full+mlx_transpose+mlx_expand_dims+mlx_squeeze+mlx_broadcast_arrays+mlx_meshgrid+mlx_stop_gradient+mlx_moveaxis+mlx_unflatten+mlx_squeeze_axis+mlx_split+mlx_split_sections+mlx_load+mlx_matrix_transpose+mlx_atleast_1d+mlx_atleast_2d+mlx_atleast_3d+mlx_flip+mlx_flip_axis+mlx_flip_axes+mlx_concatenate_axis+mlx_roll+mlx_roll_axis+mlx_roll_axes+mlx_fft_fftshift+mlx_fft_ifftshift+mlx_pad	f64_gpu_refusals	-	float32	3x4	11
 f64.views.matrix_transpose.4x5	mlx_matrix_transpose	f64_views	21	float64	4x5	11,17
 f64.views.atleast_1d.4x5	mlx_atleast_1d	f64_views	22	float64	4x5	11,17
 f64.views.atleast_2d.4x5	mlx_atleast_2d	f64_views	23	float64	4x5	11,17
@@ -100,3 +100,13 @@ f64.power_layout.copy_bcast.64x5	mlx_array_new_double+mlx_broadcast_to+mlx_copy+
 f64.power_layout.copy_bcast_both.64x5	mlx_array_new_double+mlx_broadcast_to+mlx_copy+mlx_power	f64_power_layout	6	float64	64x5	11,17
 f64.astype.bf16_double_round.8	mlx_astype	f64_astype_bf16_round	-	float64	8	-
 f64.tostring.double_range	mlx_string_new+mlx_array_tostring+mlx_string_data+mlx_string_free	f64_tostring	-	-	-	-
+f64.views.concatenate.4x5	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	f64_views	28	float64	4x5	11,17
+f64.views.roll.4x5	mlx_roll	f64_views	29	float64	4x5	11,17
+f64.views.roll_axis.4x5	mlx_roll_axis	f64_views	30	float64	4x5	11,17
+f64.views.roll_axes.4x5	mlx_roll_axes	f64_views	31	float64	4x5	11,17
+f64.views.fftshift.4x5	mlx_fft_fftshift	f64_views	32	float64	4x5	11,17
+f64.views.ifftshift.4x5	mlx_fft_ifftshift	f64_views	33	float64	4x5	11,17
+f64.views.pad_const.4x5	mlx_array_new_double+mlx_pad	f64_views	34	float64	4x5	11,17
+f64.views.pad_edge.4x5	mlx_pad	f64_views	35	float64	4x5	11,17
+f64.fft.padded_fftn.4x5	mlx_fft_fftn	f64_views	36	float64	4x5	11,17
+f64.fft.padded_rfftn.4x5	mlx_fft_rfftn	f64_views	37	float64	4x5	11,17
