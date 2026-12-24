@@ -4007,7 +4007,10 @@ pub const ArrayBox = struct {
                     // into real pooled buffers on stream 0 rather than transient capture arenas.
                     const saved_sess = tls_session;
                     tls_session = null;
-                    const real_res = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec);
+                    const real_res: ext.Error!*ArrayBox = blk_prep: {
+                        const raw = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec) catch |err| break :blk_prep err;
+                        break :blk_prep prepareRealBoxForLazyBind(rb, raw);
+                    };
                     tls_session = saved_sess;
 
                     _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
@@ -4025,6 +4028,8 @@ pub const ArrayBox = struct {
                         rb._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
                     else if (real_t.inlineBytes()) |ib|
                         rb._tensor_raw.withInline(ib)
+                    else if (rb.meta().elemCount() == 0)
+                        rb._tensor_raw.clearBacking()
                     else
                         ext.Error.NoBackingBuffer;
                     rb._tensor_raw = rebound catch |err| {
@@ -4055,6 +4060,41 @@ pub const ArrayBox = struct {
         }
     }
 
+    /// Single owner ensuring `real_box_in` is materialized and layout-compatible with `target_box`
+    /// before `target_box` adopts its buffer under `g_lazy_mat_mu` (used by both `materializeSlow`
+    /// and `bindLazyToReal`, #1478). MUST be called without `g_lazy_mat_mu` held so nested
+    /// materialization (e.g. same-dtype `castBox` / `stop_gradient` returning a still-lazy box) or
+    /// contiguous copy (when a sliced, transposed/col-contiguous, broadcast, or reversed input is
+    /// bound to a lazy node's promised row-contiguous layout) never deadlocks or misinterprets strides.
+    /// Takes ownership of one ref to `real_box_in` and returns an owned ref on success.
+    fn prepareRealBoxForLazyBind(target_box: *const ArrayBox, real_box_in: *ArrayBox) ext.Error!*ArrayBox {
+        if (real_box_in != target_box) {
+            real_box_in.materializeIfLazy() catch |err| {
+                real_box_in.release();
+                return err;
+            };
+        }
+        const nd: usize = target_box._tensor_raw.ndim;
+        const same_layout = (real_box_in.data_size == target_box.data_size and
+            real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
+            real_box_in._tensor_raw.ndim == nd and
+            std.mem.eql(i32, real_box_in._tensor_raw.shape[0..nd], target_box._tensor_raw.shape[0..nd]) and
+            std.mem.eql(i64, real_box_in._tensor_raw.strides[0..nd], target_box._tensor_raw.strides[0..nd]));
+        const both_row_contig = (target_box.layout_flags.row_contiguous and
+            real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
+            real_box_in.meta().isRowContiguous() and
+            real_box_in.data_size >= target_box.meta().elemCount());
+        if (!same_layout and !both_row_contig) {
+            const contig = copyBoxContiguous(real_box_in) catch |err| {
+                real_box_in.release();
+                return err;
+            };
+            real_box_in.release();
+            return contig;
+        }
+        return real_box_in;
+    }
+
     /// Requires `g_lazy_mat_mu` held. Syncs `self._tensor_raw` from materialized root `rb`
     /// plus `total_rel_offset` and publishes `self.mat_state = 0`.
     fn syncViewFromMaterializedRootLocked(self: *ArrayBox, rb: *const ArrayBox, total_rel_offset: usize) ext.Error!void {
@@ -4066,6 +4106,8 @@ pub const ArrayBox = struct {
             } else if (rb_t.inlineBytes()) |ib| {
                 const base_t = try self._tensor_raw.withInline(ib);
                 self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
+            } else if (self.meta().elemCount() == 0) {
+                self._tensor_raw = self._tensor_raw.clearBacking();
             } else {
                 return ext.Error.NoBackingBuffer;
             }
@@ -4073,7 +4115,12 @@ pub const ArrayBox = struct {
         self.mat_state.store(0, .release);
     }
 
-    fn bindLazyToReal(self: *ArrayBox, real_box: *ArrayBox) ext.Error!void {
+    fn bindLazyToReal(self: *ArrayBox, real_box_in: *ArrayBox) ext.Error!void {
+        if (self.mat_state.load(.acquire) == 0) {
+            real_box_in.release();
+            return;
+        }
+        const real_box = try prepareRealBoxForLazyBind(self, real_box_in);
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         if (self.mat_state.load(.acquire) == 0) {
             _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
@@ -4093,8 +4140,10 @@ pub const ArrayBox = struct {
             self._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
         else if (real_t.inlineBytes()) |ib|
             self._tensor_raw.withInline(ib)
+        else if (self.meta().elemCount() == 0)
+            self._tensor_raw.clearBacking()
         else
-            self._tensor_raw.clearBacking();
+            ext.Error.NoBackingBuffer;
         self._tensor_raw = rebound catch |err| {
             _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
             real_box.release();

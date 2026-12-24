@@ -289,6 +289,7 @@ FORMS = {
     'compile_hard_tanh': (1, ANY, None), 'compile_celu1': (1, ANY, None), 'compile_swiglu_f32': (2, ANY, None),
     'compile_swiglu_oai': (2, ANY, (0, 1, 2)), 'compile_swiglu_oai_edges': (0, (1, 1), (0, 1)),
     'compile_trace_once': (1, ANY, (0, 1, 2)),
+    'compile_strided_1478': (1, (4, 4), tuple(range(16))),
     'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
     'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
