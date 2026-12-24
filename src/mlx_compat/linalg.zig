@@ -580,7 +580,8 @@ pub fn evalComplexUnaryCpu(op: CpuComplexUnaryOp, z: C64) C64 {
         .Sign => blk: {
             if (z.re == 0.0 and z.im == 0.0) break :blk z;
             const r = libmHypotF32(z.re, z.im);
-            break :blk .{ .re = z.re / r, .im = z.im / r };
+            // Stock's `x / simd::abs(x)` (cpu/unary_ops.h) divides by the complex number `(r, 0)`.
+            break :blk cDiv(z, .{ .re = r, .im = 0.0 });
         },
         .Round => .{ .re = rintF32(z.re), .im = rintF32(z.im) },
     };

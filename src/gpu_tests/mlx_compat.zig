@@ -11390,6 +11390,118 @@ test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on
     }
 }
 
+test "gpu: complex64 sign on a CPU stream divides as stock's x / simd::abs(x) does (#1484)" {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const in = [_]f32{ 0.5, -0.25, -0.4, 0.3, 0.6, 0.2, -0.25, -0.5, 1.25, -0.75, -0.75, 0.5, 0.0, 0.0 };
+    const x = test_operands.mlxValues(&in, &.{7}, .complex64);
+    defer _ = m.mlx_array_free(x);
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sign(&y, x, cpu));
+    var bits = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bits);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&bits, y, .uint32, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bits));
+    const got = m.mlx_array_data_uint32(bits) orelse return error.NullData;
+    // MLX 0.33.0 on a CPU stream. A division of each part by the length gives 0x3ea1e89b for the third value.
+    try std.testing.expectEqualSlices(u32, &.{ 0x3f72dce9, 0x3ea1e89c }, got[4..6]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, got[12..14]);
+}
+
+test "gpu: an operation with nothing to do gives its input, with the input's strides (#1484)" {
+    const m = qs.mlx;
+    const gpu = m.gpuStream();
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const n = 7 * 33 * 40;
+    var vals: [n]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 23 + 13) % 97)) - 48)) / 24.0;
+    const base = test_operands.mlxValues(&vals, &.{ 7, 33, 40 }, .float32);
+    defer _ = m.mlx_array_free(base);
+    const zero = test_operands.mlxValues(&.{0.0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(zero);
+    const strides = [_]usize{ 1, 40, 1320 };
+    const dims = [_]c_int{ 40, 33, 7 };
+
+    // `edge_pad` and `reflect_pad` (ops.cpp) write `a` over all of the output, and that slice_update is `a`.
+    for ([_]m.mlx_dtype{ .float32, .int32, .complex64, .float64 }) |dt| {
+        const s = if (dt == .float64) cpu else gpu;
+        var cast = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cast);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&cast, base, dt, s));
+        var x = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&x, cast, s));
+        for ([_][*:0]const u8{ "edge", "reflect", "symmetric" }) |mode| {
+            for ([_]usize{ 0, 1, 3 }) |axes| {
+                const ax = [_]c_int{ 0, 1, 2 };
+                const none = [_]c_int{ 0, 0, 0 };
+                var y = m.mlx_array_new();
+                defer _ = m.mlx_array_free(y);
+                // MLX refuses float64 on the GPU only when a primitive runs, and none does here.
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&y, x, &ax, axes, &none, axes, &none, axes, zero, mode, gpu));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y));
+                try expectLayout(y, &dims, &strides);
+                if (dt != .float32) continue;
+                var sum = m.mlx_array_new();
+                defer _ = m.mlx_array_free(sum);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&sum, y, false, gpu));
+                var v: f32 = 0;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, sum));
+                // MLX 0.33.0; the sum over a row-major copy is 0x3eeaad00.
+                try std.testing.expectEqual(@as(u32, 0x3eeaabac), @as(u32, @bitCast(v)));
+            }
+        }
+        // Constant mode is always a Pad primitive, whose output is row-major.
+        var c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&c, x, null, 0, null, 0, null, 0, zero, "constant", s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(c));
+        try expectLayout(c, &dims, &.{ 231, 7, 1 });
+
+        // The other operations that return `a` (or `arrays[0]`) in ops.cpp.
+        const Op = enum { sum, prod, min, max, softmax, nan_to_num, roll, flip, tile, repeat, concatenate, diff, reshape, broadcast_to, flatten, view, conjugate };
+        for (std.enums.values(Op)) |op| {
+            if (op == .conjugate and dt == .complex64) continue;
+            if (op == .nan_to_num and dt != .int32) continue;
+            if (op == .diff and (dt == .complex64 or dt == .float64)) continue;
+            errdefer std.debug.print("{s} {s}\n", .{ @tagName(op), @tagName(dt) });
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            const one = [_]c_int{ 1, 1, 1 };
+            const rc = switch (op) {
+                .sum => m.mlx_sum_axes(&y, x, null, 0, false, s),
+                .prod => m.mlx_prod_axes(&y, x, null, 0, false, s),
+                .min => m.mlx_min_axes(&y, x, null, 0, false, s),
+                .max => m.mlx_max_axes(&y, x, null, 0, false, s),
+                .softmax => m.mlx_softmax_axes(&y, x, null, 0, false, s),
+                .nan_to_num => m.mlx_nan_to_num(&y, x, 0.0, .{ .value = 0, .has_value = false }, .{ .value = 0, .has_value = false }, s),
+                .roll => m.mlx_roll_axes(&y, x, null, 0, null, 0, s),
+                .flip => m.mlx_flip_axes(&y, x, null, 0, s),
+                .tile => m.mlx_tile(&y, x, &one, 3, s),
+                .repeat => m.mlx_repeat_axis(&y, x, 1, 1, s),
+                .concatenate => blk: {
+                    const list = m.mlx_vector_array_new_value(x);
+                    defer _ = m.mlx_vector_array_free(list);
+                    break :blk m.mlx_concatenate_axis(&y, list, 0, s);
+                },
+                .diff => m.mlx_diff(&y, x, 0, 0, s),
+                .reshape => m.mlx_reshape(&y, x, &dims, 3, s),
+                .broadcast_to => m.mlx_broadcast_to(&y, x, &dims, 3, s),
+                .flatten => m.mlx_flatten(&y, x, 1, 1, s),
+                .view => m.mlx_view(&y, x, dt, s),
+                .conjugate => m.mlx_conjugate(&y, x, s),
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y));
+            try std.testing.expectEqual(dt, m.mlx_array_dtype(y));
+            try expectLayout(y, &dims, &strides);
+        }
+    }
+}
+
 test "gpu: #1441 where keeps a transposed layout; slice_update over the whole array is the update itself (ops.cpp:910-913)" {
     const m = qs.mlx;
     const s = m.gpuStream();
