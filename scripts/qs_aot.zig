@@ -282,12 +282,14 @@ const Job = struct {
     name: []const u8,
     stable_stem: []const u8,
     source: []const u8,
+    headers: []const metal_units.HeaderInput = &.{},
     mode: metal_units.MathMode,
     metal_std: metal_units.MetalStd,
     prewarm: bool = false,
     sha256: [32]u8,
     lib_filename: []const u8,
     lang_ver: u32 = 0,
+    cache_hit: bool = false,
     ok: bool = false,
     err_msg: ?[]const u8 = null,
 };
@@ -1671,8 +1673,326 @@ fn runProbeMode(
 }
 
 // ---------------------------------------------------------------------------
-// Step 3: Compile from Records (zero xcrun / PATH lookups)
+// Step 3: Compile from Records (zero xcrun / PATH lookups) + Content-Addressed Cache
 // ---------------------------------------------------------------------------
+
+const METALLIB_CACHE_MAGIC = "QSMTLBC1";
+const METALLIB_CACHE_ENVELOPE_DOMAIN = "qs-aot-cache-envelope-v1\n";
+const METALLIB_CACHE_KEY_DOMAIN = "qs-aot-metallib-cache-key-v1\n";
+const METALLIB_CACHE_HEADER_LEN: usize = 112;
+const METALLIB_MAGIC = "MTLB";
+const MAX_CACHED_METALLIB_BYTES: usize = 64 * 1024 * 1024;
+
+const CacheLookupResult = union(enum) {
+    hit: []u8,
+    miss,
+    damaged,
+    foreign,
+};
+
+fn hashLenPrefixed(h: *std.crypto.hash.sha2.Sha256, tag: []const u8, bytes: []const u8) void {
+    h.update(tag);
+    var len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_le, bytes.len, .little);
+    h.update(&len_le);
+    h.update(bytes);
+}
+
+fn hashU64Tag(h: *std.crypto.hash.sha2.Sha256, tag: []const u8, val: u64) void {
+    h.update(tag);
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, val, .little);
+    h.update(&buf);
+}
+
+fn isValidMetallibBytes(bytes: []const u8) bool {
+    return bytes.len >= METALLIB_MAGIC.len and std.mem.eql(u8, bytes[0..METALLIB_MAGIC.len], METALLIB_MAGIC);
+}
+
+fn isCacheDisabledValue(val: []const u8) bool {
+    return val.len == 0 or
+        std.ascii.eqlIgnoreCase(val, "off") or
+        std.ascii.eqlIgnoreCase(val, "0") or
+        std.ascii.eqlIgnoreCase(val, "false") or
+        std.ascii.eqlIgnoreCase(val, "none");
+}
+
+fn resolveCacheDir(
+    allocator: std.mem.Allocator,
+    cli_cache_dir: ?[]const u8,
+    no_cache: bool,
+    environ_map: *const std.process.Environ.Map,
+) !?[]u8 {
+    if (no_cache) return null;
+    if (cli_cache_dir) |dir| {
+        if (isCacheDisabledValue(dir)) return null;
+        return try allocator.dupe(u8, dir);
+    }
+    if (environ_map.get("QS_AOT_CACHE_DIR")) |env_dir| {
+        if (isCacheDisabledValue(env_dir)) return null;
+        return try allocator.dupe(u8, env_dir);
+    }
+    if (environ_map.get("XDG_CACHE_HOME")) |xdg| {
+        if (xdg.len > 0 and std.fs.path.isAbsolute(xdg)) {
+            return try std.fs.path.join(allocator, &.{ xdg, "quicksilver", "metallib-cache-v1" });
+        }
+    }
+    if (environ_map.get("HOME")) |home| {
+        if (home.len > 0 and std.fs.path.isAbsolute(home)) {
+            return try std.fs.path.join(allocator, &.{ home, ".cache", "quicksilver", "metallib-cache-v1" });
+        }
+    }
+    return null;
+}
+
+/// Single owner of the `metal` compiler flags for Step 3: used both to compute the
+/// content-addressed cache key and to construct the `metal` subprocess argv so key and
+/// invocation can never drift apart.
+fn buildMetalCompileFlags(
+    allocator: std.mem.Allocator,
+    id: *const IdentityRecord,
+    probe: *const ProbeRecord,
+    opts: metal_units.CompileOptions,
+    unit_name: []const u8,
+    mode: metal_units.MathMode,
+    metal_std: metal_units.MetalStd,
+    out_flags: *std.ArrayListUnmanaged([]const u8),
+    err_msg_out: *?[]const u8,
+) bool {
+    out_flags.appendSlice(allocator, &.{ "-isysroot", id.sdk_path }) catch {
+        err_msg_out.* = "oom";
+        return false;
+    };
+    out_flags.append(allocator, opts.std_flag) catch {
+        err_msg_out.* = "oom";
+        return false;
+    };
+    switch (metal_std) {
+        .metal3_2 => {
+            if (probe.metal32_needs_min_os) {
+                out_flags.append(allocator, opts.min_os_flag) catch {
+                    err_msg_out.* = "oom";
+                    return false;
+                };
+            }
+        },
+        .metal4_0 => {
+            if (probe.metal4_needs_min_os) {
+                out_flags.append(allocator, opts.min_os_flag) catch {
+                    err_msg_out.* = "oom";
+                    return false;
+                };
+            }
+        },
+    }
+    out_flags.append(allocator, "-O2") catch {
+        err_msg_out.* = "oom";
+        return false;
+    };
+    switch (probe.math_flag_kind) {
+        .fmetal_math_mode => {
+            out_flags.append(allocator, opts.metal_math_mode_flag) catch {
+                err_msg_out.* = "oom";
+                return false;
+            };
+            out_flags.append(allocator, opts.metal_fp32_functions_flag) catch {
+                err_msg_out.* = "oom";
+                return false;
+            };
+        },
+        .fmath_mode, .legacy_fast_math => {
+            if (mode != .fast) {
+                err_msg_out.* = std.fmt.allocPrint(
+                    allocator,
+                    "refusing mislabelled entry for '{s}' mode '{s}': legacy math flag kind '{s}' cannot express '{s}'",
+                    .{ unit_name, mode.name(), @tagName(probe.math_flag_kind), opts.metal_fp32_functions_flag },
+                ) catch "oom";
+                return false;
+            }
+            const legacy_flag = if (probe.math_flag_kind == .fmath_mode)
+                opts.legacy_math_mode_flag
+            else
+                opts.fallback_fast_math_flag;
+            out_flags.append(allocator, legacy_flag) catch {
+                err_msg_out.* = "oom";
+                return false;
+            };
+        },
+    }
+    out_flags.appendSlice(allocator, opts.macros) catch {
+        err_msg_out.* = "oom";
+        return false;
+    };
+    return true;
+}
+
+/// Computes the 32-byte SHA-256 content-addressed cache key covering:
+///   - full toolchain identity & probe records (compiler/metallib/InstalledDir/system-include manifests + SDK + probes),
+///   - shader source bytes and every declared header input `(path, source)`,
+///   - math mode, language version, exact effective `metal` flags, and stable unit stem.
+fn computeMetallibCacheKey(
+    id_bytes: []const u8,
+    pr_bytes: []const u8,
+    stable_stem: []const u8,
+    source: []const u8,
+    headers: []const metal_units.HeaderInput,
+    mode: metal_units.MathMode,
+    metal_std: metal_units.MetalStd,
+    lang_ver: u32,
+    compile_flags: []const []const u8,
+) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(METALLIB_CACHE_KEY_DOMAIN);
+    hashLenPrefixed(&h, "identity\x00", id_bytes);
+    hashLenPrefixed(&h, "probe\x00", pr_bytes);
+    hashLenPrefixed(&h, "stem\x00", stable_stem);
+    hashLenPrefixed(&h, "source\x00", source);
+    hashU64Tag(&h, "headers_n\x00", headers.len);
+    for (headers) |hdr| {
+        hashLenPrefixed(&h, "hdr_path\x00", hdr.path);
+        hashLenPrefixed(&h, "hdr_src\x00", hdr.source);
+    }
+    hashLenPrefixed(&h, "mode_name\x00", mode.name());
+    hashU64Tag(&h, "mode_int\x00", @intCast(@as(i64, @backingInt(mode))));
+    hashLenPrefixed(&h, "std_name\x00", metalStdName(metal_std));
+    hashU64Tag(&h, "lang_ver\x00", lang_ver);
+    hashU64Tag(&h, "flags_n\x00", compile_flags.len);
+    for (compile_flags) |flg| {
+        hashLenPrefixed(&h, "flag\x00", flg);
+    }
+    return h.finalResult();
+}
+
+fn cacheEntryRelPath(allocator: std.mem.Allocator, key_hex: *const [64]u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "v1/{s}/{s}.qscache", .{ key_hex[0..2], key_hex[0..] });
+}
+
+fn computeEnvelopeHeaderMac(header_prefix_80: *const [80]u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(METALLIB_CACHE_ENVELOPE_DOMAIN);
+    h.update(header_prefix_80);
+    return h.finalResult();
+}
+
+fn encodeCacheEnvelope(allocator: std.mem.Allocator, key: [32]u8, payload: []const u8) ![]u8 {
+    if (!isValidMetallibBytes(payload)) return error.InvalidMetallibPayload;
+    var out = try allocator.alloc(u8, METALLIB_CACHE_HEADER_LEN + payload.len);
+    @memcpy(out[0..8], METALLIB_CACHE_MAGIC);
+    @memcpy(out[8..40], &key);
+    var payload_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &payload_hash, .{});
+    @memcpy(out[40..72], &payload_hash);
+    std.mem.writeInt(u64, out[72..80], payload.len, .little);
+    const mac = computeEnvelopeHeaderMac(out[0..80]);
+    @memcpy(out[80..112], &mac);
+    @memcpy(out[112..], payload);
+    return out;
+}
+
+fn readVerifiedCacheEntry(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cache_dir_path: []const u8,
+    expected_key: [32]u8,
+) CacheLookupResult {
+    const key_hex = std.fmt.bytesToHex(expected_key, .lower);
+    const rel_path = cacheEntryRelPath(allocator, &key_hex) catch return .miss;
+    defer allocator.free(rel_path);
+    const full_path = std.fs.path.join(allocator, &.{ cache_dir_path, rel_path }) catch return .miss;
+    defer allocator.free(full_path);
+
+    var f = std.Io.Dir.cwd().openFile(io, full_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .miss,
+        error.SymLinkLoop, error.IsDir => return .foreign,
+        else => return .damaged,
+    };
+    defer f.close(io);
+
+    const st = statOpenFile(io, f) catch return .damaged;
+    if (!st.is_reg) return .foreign;
+    if (st.key.size == 0) return .damaged;
+    if (st.key.size > METALLIB_CACHE_HEADER_LEN + MAX_CACHED_METALLIB_BYTES) return .damaged;
+
+    const raw_len: usize = @intCast(st.key.size);
+    const raw = allocator.alloc(u8, raw_len) catch return .miss;
+    defer allocator.free(raw);
+
+    var reader = f.reader(io, &.{});
+    var off: usize = 0;
+    while (off < raw_len) {
+        const n = reader.interface.readSliceShort(raw[off..]) catch return .damaged;
+        if (n == 0) break;
+        off += n;
+    }
+    if (off != raw_len) return .damaged;
+
+    // Distinguish foreign non-envelope files (e.g. raw `.metallib` or unrelated files) from damaged envelopes.
+    if (raw.len >= METALLIB_CACHE_MAGIC.len) {
+        if (!std.mem.eql(u8, raw[0..8], METALLIB_CACHE_MAGIC)) return .foreign;
+    } else if (raw.len >= METALLIB_MAGIC.len and std.mem.eql(u8, raw[0..4], METALLIB_MAGIC)) {
+        return .foreign;
+    } else {
+        return .damaged;
+    }
+
+    if (raw.len < METALLIB_CACHE_HEADER_LEN + METALLIB_MAGIC.len) return .damaged;
+
+    const expected_mac = computeEnvelopeHeaderMac(raw[0..80]);
+    if (!std.mem.eql(u8, raw[80..112], &expected_mac)) return .damaged;
+
+    // Header is intact: check that this envelope was created for THIS exact cache key (catches cross-key copies).
+    if (!std.mem.eql(u8, raw[8..40], &expected_key)) return .foreign;
+
+    const declared_len = std.mem.readInt(u64, raw[72..80], .little);
+    const payload = raw[METALLIB_CACHE_HEADER_LEN..];
+    if (declared_len != payload.len or !isValidMetallibBytes(payload)) return .damaged;
+
+    var actual_payload_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &actual_payload_hash, .{});
+    if (!std.mem.eql(u8, raw[40..72], &actual_payload_hash)) return .damaged;
+
+    const payload_copy = allocator.dupe(u8, payload) catch return .miss;
+    return .{ .hit = payload_copy };
+}
+
+fn writeCacheEntryAtomic(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cache_dir_path: []const u8,
+    key: [32]u8,
+    payload: []const u8,
+    unique_tag: usize,
+) void {
+    const envelope = encodeCacheEnvelope(allocator, key, payload) catch return;
+    defer allocator.free(envelope);
+
+    const key_hex = std.fmt.bytesToHex(key, .lower);
+    const shard_path = std.fs.path.join(allocator, &.{ cache_dir_path, "v1", key_hex[0..2] }) catch return;
+    defer allocator.free(shard_path);
+
+    std.Io.Dir.cwd().createDirPath(io, shard_path) catch return;
+    var shard_dir = std.Io.Dir.cwd().openDir(io, shard_path, .{}) catch return;
+    defer shard_dir.close(io);
+
+    const final_name = std.fmt.allocPrint(allocator, "{s}.qscache", .{key_hex[0..]}) catch return;
+    defer allocator.free(final_name);
+
+    const pid: i64 = if (builtin.os.tag != .windows) @intCast(std.c.getpid()) else 0;
+    const tmp_name = std.fmt.allocPrint(allocator, ".tmp.{d}.{d}.{s}", .{ pid, unique_tag, key_hex[0..12] }) catch return;
+    defer allocator.free(tmp_name);
+
+    {
+        var f = shard_dir.createFile(io, tmp_name, .{}) catch return;
+        defer f.close(io);
+        f.writeStreamingAll(io, envelope) catch {
+            shard_dir.deleteFile(io, tmp_name) catch {};
+            return;
+        };
+    }
+    shard_dir.rename(tmp_name, shard_dir, final_name, io) catch {
+        shard_dir.deleteFile(io, tmp_name) catch {};
+    };
+}
 
 const WorkerCtx = struct {
     allocator: std.mem.Allocator,
@@ -1680,16 +2000,74 @@ const WorkerCtx = struct {
     clean_env: *const std.process.Environ.Map,
     id: *const IdentityRecord,
     probe: *const ProbeRecord,
+    id_bytes: []const u8,
+    pr_bytes: []const u8,
+    out_dir: std.Io.Dir,
     tmp_dir: std.Io.Dir,
     tmp_dir_abs: []const u8,
+    cache_dir: ?[]const u8,
     jobs: []Job,
     next_idx: std.atomic.Value(usize),
+    cache_hits: std.atomic.Value(usize),
+    cache_rebuilt_bad: std.atomic.Value(usize),
 };
 
 fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
     const job = &ctx.jobs[idx];
     const opts = metal_units.compileOptions(job.mode, job.metal_std);
     job.lang_ver = opts.lang_ver;
+
+    var compile_flags: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer compile_flags.deinit(ctx.allocator);
+    if (!buildMetalCompileFlags(
+        ctx.allocator,
+        ctx.id,
+        ctx.probe,
+        opts,
+        job.name,
+        job.mode,
+        job.metal_std,
+        &compile_flags,
+        &job.err_msg,
+    )) return;
+
+    var cache_key_opt: ?[32]u8 = null;
+    if (ctx.cache_dir) |cdir| {
+        const key = computeMetallibCacheKey(
+            ctx.id_bytes,
+            ctx.pr_bytes,
+            job.stable_stem,
+            job.source,
+            job.headers,
+            job.mode,
+            job.metal_std,
+            job.lang_ver,
+            compile_flags.items,
+        );
+        cache_key_opt = key;
+        switch (readVerifiedCacheEntry(ctx.allocator, ctx.io, cdir, key)) {
+            .hit => |payload| {
+                defer ctx.allocator.free(payload);
+                var out_f = ctx.out_dir.createFile(ctx.io, job.lib_filename, .{}) catch {
+                    job.err_msg = "failed to write cached metallib output";
+                    return;
+                };
+                defer out_f.close(ctx.io);
+                out_f.writeStreamingAll(ctx.io, payload) catch {
+                    job.err_msg = "failed to write cached metallib output";
+                    return;
+                };
+                job.cache_hit = true;
+                job.ok = true;
+                _ = ctx.cache_hits.fetchAdd(1, .monotonic);
+                return;
+            },
+            .miss => {},
+            .damaged, .foreign => {
+                _ = ctx.cache_rebuilt_bad.fetchAdd(1, .monotonic);
+            },
+        }
+    }
 
     const src_name = std.fmt.allocPrint(ctx.allocator, "{s}.metal", .{job.stable_stem}) catch {
         job.err_msg = "oom";
@@ -1735,47 +2113,20 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(ctx.allocator);
-    argv.append(ctx.allocator, ctx.id.metal_bin) catch return;
-    argv.appendSlice(ctx.allocator, &.{ "-isysroot", ctx.id.sdk_path }) catch return;
-    argv.append(ctx.allocator, opts.std_flag) catch return;
-    switch (job.metal_std) {
-        .metal3_2 => {
-            if (ctx.probe.metal32_needs_min_os) {
-                argv.append(ctx.allocator, opts.min_os_flag) catch return;
-            }
-        },
-        .metal4_0 => {
-            if (ctx.probe.metal4_needs_min_os) {
-                argv.append(ctx.allocator, opts.min_os_flag) catch return;
-            }
-        },
-    }
-    argv.append(ctx.allocator, "-O2") catch return;
-    switch (ctx.probe.math_flag_kind) {
-        .fmetal_math_mode => {
-            argv.append(ctx.allocator, opts.metal_math_mode_flag) catch return;
-            argv.append(ctx.allocator, opts.metal_fp32_functions_flag) catch return;
-        },
-        .fmath_mode, .legacy_fast_math => {
-            if (job.mode != .fast) {
-                job.err_msg = std.fmt.allocPrint(
-                    ctx.allocator,
-                    "refusing mislabelled entry for '{s}' mode '{s}': legacy math flag kind '{s}' cannot express '{s}'",
-                    .{ job.name, job.mode.name(), @tagName(ctx.probe.math_flag_kind), opts.metal_fp32_functions_flag },
-                ) catch "oom";
-                return;
-            }
-            const legacy_flag = if (ctx.probe.math_flag_kind == .fmath_mode)
-                opts.legacy_math_mode_flag
-            else
-                opts.fallback_fast_math_flag;
-            argv.append(ctx.allocator, legacy_flag) catch return;
-        },
-    }
-    argv.appendSlice(ctx.allocator, opts.macros) catch return;
+    argv.append(ctx.allocator, ctx.id.metal_bin) catch {
+        job.err_msg = "oom";
+        return;
+    };
+    argv.appendSlice(ctx.allocator, compile_flags.items) catch {
+        job.err_msg = "oom";
+        return;
+    };
     // Compile with relative `<stable_stem>.metal` / `<stable_stem>.air` inside `<tmp>/<mode>/`
     // so zero build-directory path or positional job index enters AIR or `.metallib` (#1406).
-    argv.appendSlice(ctx.allocator, &.{ "-c", src_name, "-o", air_name }) catch return;
+    argv.appendSlice(ctx.allocator, &.{ "-c", src_name, "-o", air_name }) catch {
+        job.err_msg = "oom";
+        return;
+    };
 
     const r1 = runProcessInDir(ctx.allocator, ctx.io, argv.items, ctx.clean_env, mode_dir_path) catch {
         job.err_msg = "failed to spawn metal compiler";
@@ -1805,6 +2156,17 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
     if (!link_ok) {
         job.err_msg = ctx.allocator.dupe(u8, if (r2.stderr.len > 0) r2.stderr else "metallib link failed") catch "metallib link failed";
         return;
+    }
+
+    if (ctx.cache_dir) |cdir| {
+        if (cache_key_opt) |key| {
+            if (ctx.out_dir.readFileAlloc(ctx.io, job.lib_filename, ctx.allocator, .limited(MAX_CACHED_METALLIB_BYTES))) |fresh_bytes| {
+                defer ctx.allocator.free(fresh_bytes);
+                if (isValidMetallibBytes(fresh_bytes)) {
+                    writeCacheEntryAtomic(ctx.allocator, ctx.io, cdir, key, fresh_bytes, idx);
+                }
+            } else |_| {}
+        }
     }
 
     job.ok = true;
@@ -2096,10 +2458,10 @@ fn runMain(init: std.process.Init) !void {
         return runProbeMode(gpa, io, probe_out, base_in, fetch_pinned_in, need_m4);
     }
 
-    // Step 3: <out_dir> --identity-file <base_record> --probe-file <probe_record> [--test-unit ...]
+    // Step 3: <out_dir> --identity-file <base_record> --probe-file <probe_record> [--cache-dir <dir>|--no-cache] [--test-unit ...]
     if (args.items.len < 6) {
         std.debug.print(
-            "usage: qs-aot <out_dir> --identity-file <base_record> --probe-file <probe_record> [--test-unit <name>:<mode>:<std>:<file>]...\n",
+            "usage: qs-aot <out_dir> --identity-file <base_record> --probe-file <probe_record> [--cache-dir <dir>|--no-cache] [--test-unit <name>:<mode>:<std>:<file>]...\n",
             .{},
         );
         return error.UsageFailure;
@@ -2108,6 +2470,8 @@ fn runMain(init: std.process.Init) !void {
     const out_dir_path = args.items[1];
     var identity_file_path: ?[]const u8 = null;
     var probe_file_path: ?[]const u8 = null;
+    var cli_cache_dir: ?[]const u8 = null;
+    var no_cache: bool = false;
 
     const TestUnitSpec = struct {
         name: []const u8,
@@ -2131,6 +2495,12 @@ fn runMain(init: std.process.Init) !void {
             if (ai + 1 >= args.items.len) return error.UsageFailure;
             ai += 1;
             probe_file_path = args.items[ai];
+        } else if (std.mem.eql(u8, args.items[ai], "--cache-dir")) {
+            if (ai + 1 >= args.items.len) return error.UsageFailure;
+            ai += 1;
+            cli_cache_dir = args.items[ai];
+        } else if (std.mem.eql(u8, args.items[ai], "--no-cache")) {
+            no_cache = true;
         } else if (std.mem.eql(u8, args.items[ai], "--test-unit")) {
             if (ai + 1 >= args.items.len) {
                 std.debug.print("[qs-aot] ERROR: --test-unit requires <name>:<mode>:<std>:<file>\n", .{});
@@ -2222,6 +2592,7 @@ fn runMain(init: std.process.Init) !void {
                     .name = u.name,
                     .stable_stem = stem,
                     .source = u.source,
+                    .headers = u.headers,
                     .mode = mode,
                     .metal_std = u.metal_std,
                     .prewarm = metal_units.unitPrewarmsMode(u, mode),
@@ -2287,16 +2658,25 @@ fn runMain(init: std.process.Init) !void {
     var clean_env = try buildAllowListedEnv(gpa, id.developer_dir, tmp_dir_abs, tmp_dir_abs);
     defer clean_env.deinit();
 
+    const cache_dir_owned = try resolveCacheDir(gpa, cli_cache_dir, no_cache, init.environ_map);
+    defer if (cache_dir_owned) |p| gpa.free(p);
+
     var wctx: WorkerCtx = .{
         .allocator = gpa,
         .io = io,
         .clean_env = &clean_env,
         .id = &id,
         .probe = &probe,
+        .id_bytes = id_bytes,
+        .pr_bytes = pr_bytes,
+        .out_dir = out_dir,
         .tmp_dir = tmp_dir,
         .tmp_dir_abs = tmp_dir_abs,
+        .cache_dir = cache_dir_owned,
         .jobs = jobs.items,
         .next_idx = .init(0),
+        .cache_hits = .init(0),
+        .cache_rebuilt_bad = .init(0),
     };
 
     const max_threads: usize = @min(jobs.items.len, 8);
@@ -2558,4 +2938,227 @@ test "qs_aot: checkUniqueJobLibFilenames refuses duplicate (stable_stem, mode) c
         },
     };
     try std.testing.expectError(error.DuplicateUnitStem, checkUniqueJobLibFilenames(allocator, &dup_jobs));
+}
+
+test "qs_aot cache: key covers toolchain identity, shader, header, math mode, language version, flags, and stem" {
+    const hex_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const hex_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const id_a = "format=qs-aot-identity-v1\nsdk_build_version=26B118\ntoolchain_include_manifest_sha256=" ++ hex_a ++ "\n";
+    const id_b = "format=qs-aot-identity-v1\nsdk_build_version=26B999\ntoolchain_include_manifest_sha256=" ++ hex_a ++ "\n";
+    const id_inc_b = "format=qs-aot-identity-v1\nsdk_build_version=26B118\ntoolchain_include_manifest_sha256=" ++ hex_b ++ "\n";
+    const pr_a = "format=qs-aot-probe-v2\nmath_flag_kind=fmetal_math_mode\nmetal32_needs_min_os=0\n";
+    const pr_b = "format=qs-aot-probe-v2\nmath_flag_kind=fmetal_math_mode\nmetal32_needs_min_os=1\n";
+
+    const hdrs_a = [_]metal_units.HeaderInput{
+        .{ .path = "packages/groups/common/include/qs_kernel.h", .source = "#define QS_V 1\n" },
+    };
+    const hdrs_src_b = [_]metal_units.HeaderInput{
+        .{ .path = "packages/groups/common/include/qs_kernel.h", .source = "#define QS_V 2\n" },
+    };
+    const hdrs_path_b = [_]metal_units.HeaderInput{
+        .{ .path = "packages/groups/common/include/qs_other.h", .source = "#define QS_V 1\n" },
+    };
+
+    const flags_a = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };
+    const flags_b = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-mmacosx-version-min=15.0", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };
+
+    const src_a = "kernel void k(device int* p [[buffer(0)]]) { p[0] = 1; }\n";
+    const src_b = "kernel void k(device int* p [[buffer(0)]]) { p[0] = 2; }\n";
+
+    const k0 = computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_a);
+    const k0_same = computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_a);
+    try std.testing.expectEqualSlices(u8, &k0, &k0_same);
+
+    // 1. Toolchain identity (SDK build, system include manifest, probe record)
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_b, pr_a, "unit_a", src_a, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_a)));
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_inc_b, pr_a, "unit_a", src_a, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_a)));
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_b, "unit_a", src_a, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_a)));
+
+    // 2. Shader source bytes
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_a", src_b, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_a)));
+
+    // 3. Header content and header path
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_src_b, .precise, .metal3_2, 0x00030002, &flags_a)));
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_path_b, .precise, .metal3_2, 0x00030002, &flags_a)));
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &.{}, .precise, .metal3_2, 0x00030002, &flags_a)));
+
+    // 4. Math mode (all 4 modes pairwise distinct)
+    const k_fast = computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .fast, .metal3_2, 0x00030002, &flags_a);
+    const k_mlx_safe = computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .mlx_safe, .metal3_2, 0x00030002, &flags_a);
+    const k_mlx_stock = computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .mlx_stock, .metal3_2, 0x00030002, &flags_a);
+    try std.testing.expect(!std.mem.eql(u8, &k0, &k_fast));
+    try std.testing.expect(!std.mem.eql(u8, &k0, &k_mlx_safe));
+    try std.testing.expect(!std.mem.eql(u8, &k0, &k_mlx_stock));
+    try std.testing.expect(!std.mem.eql(u8, &k_fast, &k_mlx_safe));
+    try std.testing.expect(!std.mem.eql(u8, &k_mlx_safe, &k_mlx_stock));
+
+    // 5. Language version
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .precise, .metal4_0, 0x00040000, &flags_a)));
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .precise, .metal3_2, 0x00030001, &flags_a)));
+
+    // 6. Compiler flags
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_a", src_a, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_b)));
+
+    // 7. Unit stem (global ctor symbol name)
+    try std.testing.expect(!std.mem.eql(u8, &k0, &computeMetallibCacheKey(id_a, pr_a, "unit_b", src_a, &hdrs_a, .precise, .metal3_2, 0x00030002, &flags_a)));
+}
+
+test "qs_aot cache: valid entry hits; damaged and foreign entries are refused for rebuild" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cache_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(cache_root);
+
+    const key_a: [32]u8 = @splat(0x11);
+    const key_b: [32]u8 = @splat(0x22);
+    const payload_a = "MTLB\x01\x02\x03\x04valid_payload_a";
+    const payload_b = "MTLB\x05\x06\x07\x08valid_payload_b";
+
+    // Cold miss
+    switch (readVerifiedCacheEntry(allocator, io, cache_root, key_a)) {
+        .miss => {},
+        else => return error.ExpectedCacheMiss,
+    }
+
+    // Valid atomic write + verified hit
+    writeCacheEntryAtomic(allocator, io, cache_root, key_a, payload_a, 1);
+    writeCacheEntryAtomic(allocator, io, cache_root, key_b, payload_b, 2);
+    {
+        const res = readVerifiedCacheEntry(allocator, io, cache_root, key_a);
+        switch (res) {
+            .hit => |got| {
+                defer allocator.free(got);
+                try std.testing.expectEqualStrings(payload_a, got);
+            },
+            else => return error.ExpectedCacheHit,
+        }
+    }
+
+    const key_a_hex = std.fmt.bytesToHex(key_a, .lower);
+    const rel_a = try cacheEntryRelPath(allocator, &key_a_hex);
+    defer allocator.free(rel_a);
+    const key_b_hex = std.fmt.bytesToHex(key_b, .lower);
+    const rel_b = try cacheEntryRelPath(allocator, &key_b_hex);
+    defer allocator.free(rel_b);
+
+    // Damaged 1: flip 1 bit in payload
+    {
+        const orig = try tmp.dir.readFileAlloc(io, rel_a, allocator, .limited(1024 * 1024));
+        defer allocator.free(orig);
+        var flipped = try allocator.dupe(u8, orig);
+        defer allocator.free(flipped);
+        flipped[flipped.len - 1] ^= 0x01;
+        var f = try tmp.dir.createFile(io, rel_a, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, flipped);
+        try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, key_a) == .damaged);
+    }
+
+    // Damaged 2: flip 1 bit in header
+    {
+        writeCacheEntryAtomic(allocator, io, cache_root, key_a, payload_a, 3);
+        const orig = try tmp.dir.readFileAlloc(io, rel_a, allocator, .limited(1024 * 1024));
+        defer allocator.free(orig);
+        var flipped = try allocator.dupe(u8, orig);
+        defer allocator.free(flipped);
+        flipped[12] ^= 0x80;
+        var f = try tmp.dir.createFile(io, rel_a, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, flipped);
+        try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, key_a) == .damaged);
+    }
+
+    // Damaged 3: truncated envelope
+    {
+        writeCacheEntryAtomic(allocator, io, cache_root, key_a, payload_a, 4);
+        const orig = try tmp.dir.readFileAlloc(io, rel_a, allocator, .limited(1024 * 1024));
+        defer allocator.free(orig);
+        var f = try tmp.dir.createFile(io, rel_a, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, orig[0 .. METALLIB_CACHE_HEADER_LEN + 2]);
+        try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, key_a) == .damaged);
+    }
+
+    // Damaged 4: empty file
+    {
+        var f = try tmp.dir.createFile(io, rel_a, .{});
+        defer f.close(io);
+        try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, key_a) == .damaged);
+    }
+
+    // Foreign 1: raw non-envelope `.metallib` file dropped into cache slot
+    {
+        var f = try tmp.dir.createFile(io, rel_a, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "MTLBforeign_raw_metallib_bytes");
+        try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, key_a) == .foreign);
+    }
+
+    // Foreign 2: valid QSMTLBC1 envelope copied from ANOTHER key (key_b -> key_a's slot)
+    {
+        const b_bytes = try tmp.dir.readFileAlloc(io, rel_b, allocator, .limited(1024 * 1024));
+        defer allocator.free(b_bytes);
+        var f = try tmp.dir.createFile(io, rel_a, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, b_bytes);
+        try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, key_a) == .foreign);
+    }
+
+    // Foreign 3: symlink at cache slot pointing to a valid entry for key_a (refused via O_NOFOLLOW)
+    if (builtin.os.tag != .windows) {
+        writeCacheEntryAtomic(allocator, io, cache_root, key_a, payload_a, 5);
+        const valid_copy = try tmp.dir.readFileAlloc(io, rel_a, allocator, .limited(1024 * 1024));
+        defer allocator.free(valid_copy);
+        {
+            var f = try tmp.dir.createFile(io, "symlink_target.qscache", .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, valid_copy);
+        }
+        try tmp.dir.deleteFile(io, rel_a);
+        const target_abs = try tmp.dir.realPathFileAlloc(io, "symlink_target.qscache", allocator);
+        defer allocator.free(target_abs);
+        try tmp.dir.symLink(io, target_abs, rel_a, .{});
+        try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, key_a) == .foreign);
+    }
+}
+
+test "qs_aot cache: resolveCacheDir respects precedence and disable values" {
+    const allocator = std.testing.allocator;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", "/tmp/qs_home");
+
+    // 1. Default falls back to $HOME/.cache/quicksilver/metallib-cache-v1
+    {
+        const p = (try resolveCacheDir(allocator, null, false, &env)).?;
+        defer allocator.free(p);
+        try std.testing.expectEqualStrings("/tmp/qs_home/.cache/quicksilver/metallib-cache-v1", p);
+    }
+    // 2. XDG_CACHE_HOME overrides HOME
+    try env.put("XDG_CACHE_HOME", "/tmp/qs_xdg");
+    {
+        const p = (try resolveCacheDir(allocator, null, false, &env)).?;
+        defer allocator.free(p);
+        try std.testing.expectEqualStrings("/tmp/qs_xdg/quicksilver/metallib-cache-v1", p);
+    }
+    // 3. QS_AOT_CACHE_DIR overrides XDG_CACHE_HOME
+    try env.put("QS_AOT_CACHE_DIR", "/tmp/qs_env_cache");
+    {
+        const p = (try resolveCacheDir(allocator, null, false, &env)).?;
+        defer allocator.free(p);
+        try std.testing.expectEqualStrings("/tmp/qs_env_cache", p);
+    }
+    // 4. CLI --cache-dir overrides env
+    {
+        const p = (try resolveCacheDir(allocator, "/tmp/qs_cli_cache", false, &env)).?;
+        defer allocator.free(p);
+        try std.testing.expectEqualStrings("/tmp/qs_cli_cache", p);
+    }
+    // 5. --no-cache and QS_AOT_CACHE_DIR=off disable cache
+    try std.testing.expect((try resolveCacheDir(allocator, "/tmp/qs_cli_cache", true, &env)) == null);
+    try env.put("QS_AOT_CACHE_DIR", "off");
+    try std.testing.expect((try resolveCacheDir(allocator, null, false, &env)) == null);
 }

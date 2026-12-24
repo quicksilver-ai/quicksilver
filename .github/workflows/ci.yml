@@ -236,6 +236,7 @@ jobs:
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+          echo "QS_AOT_CACHE_DIR=${RUNNER_TEMP}/qs-aot-metallib-cache" >> "$GITHUB_ENV"
 
       - name: Print macOS host hardware and GPU FP32 subnormal mode
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}

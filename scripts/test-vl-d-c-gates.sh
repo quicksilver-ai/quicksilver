@@ -11,6 +11,7 @@ source "$ROOT/scripts/ci/test-lib.sh"
 FETCH_PINNED="$ROOT/scripts/ci/fetch-pinned.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vl-d-c-gates.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
+export QS_AOT_CACHE_DIR="$TMP/vl-d-c-metallib-cache"
 
 PASS=0
 FAIL=0

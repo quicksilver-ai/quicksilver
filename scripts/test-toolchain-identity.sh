@@ -30,6 +30,8 @@ while [ "$#" -gt 0 ]; do
 done
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-tc-id.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
+# Isolate K1-K8 from any user/CI metallib cache while still exercising the cache path end-to-end.
+export QS_AOT_CACHE_DIR="$TMP/k1-metallib-cache"
 
 PASS=0
 FAIL=0
@@ -184,13 +186,20 @@ if [ "\$1" = "--version" ]; then
   exit 0
 fi
 out=""
+air_in=""
 while [ "\$#" -gt 0 ]; do
   case "\$1" in
     -o) out="\$2"; shift 2 ;;
-    *) shift ;;
+    *) [ -z "\$air_in" ] && air_in="\$1"; shift ;;
   esac
 done
-[ -n "\$out" ] && printf 'MTLBmock' > "\$out"
+if [ -n "\$out" ]; then
+  if [ -f "\$STATE/tag_metallib_by_air" ]; then
+    printf 'MTLB:%s' "\$(basename "\$air_in")" > "\$out"
+  else
+    printf 'MTLBmock' > "\$out"
+  fi
+fi
 exit 0
 SH
 chmod 755 "$fake_shim_bin/metallib"
@@ -714,10 +723,10 @@ MSL
     k10_err="qs-aot --identity failed: $(cat "$k10_dir/id.err")"
   elif ! "$QS_AOT" --probe "$k10_probe" "$k10_base" "$FETCH_PINNED" --need-metal4=0 >"$k10_dir/pr.out" 2>"$k10_dir/pr.err"; then
     k10_err="qs-aot --probe failed: $(cat "$k10_dir/pr.err")"
-  elif ! "$QS_AOT" "$k10_dir/out_a" --identity-file "$k10_base" --probe-file "$k10_probe" \
+  elif ! "$QS_AOT" "$k10_dir/out_a" --no-cache --identity-file "$k10_base" --probe-file "$k10_probe" \
         --test-unit "alpha:mlx_safe:metal3.2:$k10_dir/fc_unit.metal" >"$k10_dir/a.out" 2>"$k10_dir/a.err"; then
     k10_err="qs-aot Run A (without dummy) failed: $(cat "$k10_dir/a.err")"
-  elif ! "$QS_AOT" "$k10_dir/out_b_longer_dir" --identity-file "$k10_base" --probe-file "$k10_probe" \
+  elif ! "$QS_AOT" "$k10_dir/out_b_longer_dir" --no-cache --identity-file "$k10_base" --probe-file "$k10_probe" \
         --test-unit "dummy:fast:metal3.2:$k10_dir/dummy.metal" \
         --test-unit "alpha:mlx_safe:metal3.2:$k10_dir/fc_unit.metal" >"$k10_dir/b.out" 2>"$k10_dir/b.err"; then
     k10_err="qs-aot Run B (with prepended dummy) failed: $(cat "$k10_dir/b.err")"
@@ -765,5 +774,204 @@ else
   fail "K10 metallib byte-reproducibility under unit shift" "$k10_err"
 fi
 
-echo "Toolchain-identity gates (K1-K10): ${PASS} passed, ${FAIL} failed"
+# K11: Content-addressed .metallib disk cache in qs-aot (#1427 Step 3).
+# Proves cache hit across separate output dirs, invalidation on toolchain identity / shader+header /
+# math mode / language version / compiler flags, and fail-safe rebuild (never reuse) of damaged or
+# foreign cache entries.
+k11_dir="$TMP/k11-cache"
+k11_cache="$k11_dir/cache"
+mkdir -p "$k11_dir" "$k11_cache"
+
+# Restore fake toolchain state to clean baseline for K11a-K11g.
+printf '32023.921\n' > "$state/admitted_ver"
+printf '6\n' > "$state/patch_ver"
+printf '27.2\n' > "$state/sdk_ver"
+printf '26B118\n' > "$state/sdk_build"
+printf 'ok\n' > "$state/fault_mode"
+rm -f "$state/metallib_ver_override"
+printf '// metal_stdlib k11 v1\n' > "$fake_inc_dir/metal/metal_stdlib"
+
+cat > "$k11_dir/unit_v1.metal" <<'MSL'
+// header block v1
+#define K11_HDR_CONST 1
+kernel void _qs_k11(device int* p [[buffer(0)]]) { p[0] = K11_HDR_CONST; }
+MSL
+cat > "$k11_dir/unit_v2.metal" <<'MSL'
+// header block v2
+#define K11_HDR_CONST 2
+kernel void _qs_k11(device int* p [[buffer(0)]]) { p[0] = K11_HDR_CONST; }
+MSL
+
+k11_id1="$k11_dir/id1.txt"
+k11_pr1="$k11_dir/pr1.txt"
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id1" "$FETCH_PINNED" >"$k11_dir/id1.out" 2>"$k11_dir/id1.err"
+"$QS_AOT" --probe "$k11_pr1" "$k11_id1" "$FETCH_PINNED" --need-metal4=1 >"$k11_dir/pr1.out" 2>"$k11_dir/pr1.err"
+
+# K11a: Cold compile (1 hit) -> warm hit into a completely different out_dir (0 compiles, byte-equal).
+reset_hits
+"$QS_AOT" "$k11_dir/out_cold" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r1.out" 2>"$k11_dir/r1.err"
+k11a_h1="$(hit_count)"
+reset_hits
+"$QS_AOT" "$k11_dir/out_warm" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r2.out" 2>"$k11_dir/r2.err"
+k11a_h2="$(hit_count)"
+if [ "$k11a_h1" -eq 1 ] && [ "$k11a_h2" -eq 0 ] \
+   && cmp -s "$k11_dir/out_cold/alpha__mlx_safe.metallib" "$k11_dir/out_warm/alpha__mlx_safe.metallib"; then
+  pass "K11a content-addressed cache hits across separate out_dirs (cold=1, warm=0, byte-equal)"
+else
+  fail "K11a cache hit" "cold=$k11a_h1 warm=$k11a_h2"
+fi
+
+# K11b: Toolchain identity change (SDK build bump + system metal_stdlib header edit) busts cache.
+printf '26B777\n' > "$state/sdk_build"
+k11_id2="$k11_dir/id2.txt"
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id2" "$FETCH_PINNED" >"$k11_dir/id2.out" 2>"$k11_dir/id2.err"
+reset_hits
+"$QS_AOT" "$k11_dir/out_tc_sdk" --cache-dir "$k11_cache" --identity-file "$k11_id2" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_sdk.out" 2>"$k11_dir/r_sdk.err"
+k11b_h_sdk="$(hit_count)"
+printf '// metal_stdlib k11 v2\n' > "$fake_inc_dir/metal/metal_stdlib"
+k11_id3="$k11_dir/id3.txt"
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id3" "$FETCH_PINNED" >"$k11_dir/id3.out" 2>"$k11_dir/id3.err"
+reset_hits
+"$QS_AOT" "$k11_dir/out_tc_hdr" --cache-dir "$k11_cache" --identity-file "$k11_id3" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_hdr.out" 2>"$k11_dir/r_hdr.err"
+k11b_h_hdr="$(hit_count)"
+if [ "$k11b_h_sdk" -eq 1 ] && [ "$k11b_h_hdr" -eq 1 ]; then
+  pass "K11b toolchain identity changes (SDK build & system metal_stdlib header) bust cache (sdk=1, hdr=1)"
+else
+  fail "K11b toolchain identity invalidation" "sdk=$k11b_h_sdk hdr=$k11b_h_hdr"
+fi
+
+# K11c: Shader / header source content change busts cache.
+reset_hits
+"$QS_AOT" "$k11_dir/out_src_v2" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v2.metal" >"$k11_dir/r_src.out" 2>"$k11_dir/r_src.err"
+k11c_h="$(hit_count)"
+if [ "$k11c_h" -eq 1 ]; then
+  pass "K11c shader/header content edit busts cache (hits=1)"
+else
+  fail "K11c shader/header invalidation" "hits=$k11c_h"
+fi
+
+# K11d: Math mode change busts cache.
+reset_hits
+"$QS_AOT" "$k11_dir/out_fast" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:fast:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_mode.out" 2>"$k11_dir/r_mode.err"
+k11d_h="$(hit_count)"
+if [ "$k11d_h" -eq 1 ]; then
+  pass "K11d math mode change (mlx_safe -> fast) busts cache (hits=1)"
+else
+  fail "K11d math mode invalidation" "hits=$k11d_h"
+fi
+
+# K11e: Language version (metal3.2 -> metal4.0) and compiler flags (metal32_needs_min_os=0 -> 1) bust cache.
+reset_hits
+"$QS_AOT" "$k11_dir/out_m40" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal4.0:$k11_dir/unit_v1.metal" >"$k11_dir/r_std.out" 2>"$k11_dir/r_std.err"
+k11e_h_std="$(hit_count)"
+k11_pr_minos="$k11_dir/pr_minos.txt"
+sed 's/^metal32_needs_min_os=0$/metal32_needs_min_os=1/' "$k11_pr1" > "$k11_pr_minos"
+reset_hits
+"$QS_AOT" "$k11_dir/out_minos" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr_minos" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_flag.out" 2>"$k11_dir/r_flag.err"
+k11e_h_flag="$(hit_count)"
+if [ "$k11e_h_std" -eq 1 ] && [ "$k11e_h_flag" -eq 1 ]; then
+  pass "K11e language version (metal3.2->4.0) and compiler flag (min_os) changes bust cache (std=1, flag=1)"
+else
+  fail "K11e lang/flag invalidation" "std=$k11e_h_std flag=$k11e_h_flag"
+fi
+
+# K11f: Damaged cache entry (corrupted payload + truncated file) is rebuilt, NEVER used, and healed.
+k11_dmg_cache="$k11_dir/dmg-cache"
+mkdir -p "$k11_dmg_cache"
+reset_hits
+"$QS_AOT" "$k11_dir/out_dmg_seed" --cache-dir "$k11_dmg_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/d0.out" 2>"$k11_dir/d0.err"
+k11_entry="$(find "$k11_dmg_cache/v1" -type f -name '*.qscache' | head -n 1)"
+# Corrupt last byte of payload
+printf 'XXXX' >> "$k11_entry"
+reset_hits
+"$QS_AOT" "$k11_dir/out_dmg_corrupt" --cache-dir "$k11_dmg_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/d1.out" 2>"$k11_dir/d1.err"
+k11f_h_corrupt="$(hit_count)"
+# Healed entry should now hit with 0 compiles
+reset_hits
+"$QS_AOT" "$k11_dir/out_dmg_healed" --cache-dir "$k11_dmg_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/d2.out" 2>"$k11_dir/d2.err"
+k11f_h_healed="$(hit_count)"
+# Truncate entry to 16 bytes
+dd if=/dev/zero of="$k11_entry" bs=16 count=1 2>/dev/null
+reset_hits
+"$QS_AOT" "$k11_dir/out_dmg_trunc" --cache-dir "$k11_dmg_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/d3.out" 2>"$k11_dir/d3.err"
+k11f_h_trunc="$(hit_count)"
+if [ -n "$k11_entry" ] && [ "$k11f_h_corrupt" -eq 1 ] && [ "$k11f_h_healed" -eq 0 ] && [ "$k11f_h_trunc" -eq 1 ] \
+   && cmp -s "$k11_dir/out_dmg_seed/alpha__mlx_safe.metallib" "$k11_dir/out_dmg_corrupt/alpha__mlx_safe.metallib" \
+   && cmp -s "$k11_dir/out_dmg_seed/alpha__mlx_safe.metallib" "$k11_dir/out_dmg_trunc/alpha__mlx_safe.metallib"; then
+  pass "K11f damaged cache entries (corrupted & truncated) are rebuilt, never used, and healed"
+else
+  fail "K11f damaged cache rebuild" "entry='$k11_entry' corrupt=$k11f_h_corrupt healed=$k11f_h_healed trunc=$k11f_h_trunc"
+fi
+
+# K11g: Foreign cache entry (raw non-envelope MTLB file AND valid envelope copied from another key) is rebuilt, NEVER used.
+k11_for_cache="$k11_dir/for-cache"
+mkdir -p "$k11_for_cache"
+touch "$state/tag_metallib_by_air"
+reset_hits
+"$QS_AOT" "$k11_dir/out_for_alpha" --cache-dir "$k11_for_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/f0.out" 2>"$k11_dir/f0.err"
+k11_alpha_entry="$(find "$k11_for_cache/v1" -type f -name '*.qscache' | head -n 1)"
+"$QS_AOT" "$k11_dir/out_for_beta" --cache-dir "$k11_for_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "beta:fast:metal3.2:$k11_dir/unit_v2.metal" >"$k11_dir/f1.out" 2>"$k11_dir/f1.err"
+k11_beta_entry="$(find "$k11_for_cache/v1" -type f -name '*.qscache' | grep -vF "$k11_alpha_entry" | head -n 1)"
+# Confirm alpha and beta produce distinct payload bytes (MTLB:alpha.air vs MTLB:beta.air)
+k11g_distinct=0
+if ! cmp -s "$k11_dir/out_for_alpha/alpha__mlx_safe.metallib" "$k11_dir/out_for_beta/beta__fast.metallib"; then
+  k11g_distinct=1
+fi
+# Foreign case 1: overwrite alpha's slot with raw foreign metallib bytes
+printf 'MTLBforeign_unwrapped_payload' > "$k11_alpha_entry"
+reset_hits
+"$QS_AOT" "$k11_dir/out_for_raw" --cache-dir "$k11_for_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/f2.out" 2>"$k11_dir/f2.err"
+k11g_h_raw="$(hit_count)"
+# Foreign case 2: copy beta's valid QSMTLBC1 envelope (distinct payload MTLB:beta.air) into alpha's slot (key mismatch!)
+cp "$k11_beta_entry" "$k11_alpha_entry"
+reset_hits
+"$QS_AOT" "$k11_dir/out_for_xkey" --cache-dir "$k11_for_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/f3.out" 2>"$k11_dir/f3.err"
+k11g_h_xkey="$(hit_count)"
+rm -f "$state/tag_metallib_by_air"
+if [ -n "$k11_alpha_entry" ] && [ -n "$k11_beta_entry" ] && [ "$k11g_distinct" -eq 1 ] && [ "$k11g_h_raw" -eq 1 ] && [ "$k11g_h_xkey" -eq 1 ] \
+   && cmp -s "$k11_dir/out_for_alpha/alpha__mlx_safe.metallib" "$k11_dir/out_for_raw/alpha__mlx_safe.metallib" \
+   && cmp -s "$k11_dir/out_for_alpha/alpha__mlx_safe.metallib" "$k11_dir/out_for_xkey/alpha__mlx_safe.metallib"; then
+  pass "K11g foreign cache entries (raw foreign MTLB & distinct-payload cross-key envelope copy) are rebuilt, never used"
+else
+  fail "K11g foreign cache rebuild" "distinct=$k11g_distinct raw=$k11g_h_raw xkey=$k11g_h_xkey"
+fi
+
+# K11h: Real Apple Metal toolchain end-to-end cache round-trip matches K10's uncached metallib byte-for-byte.
+k11_real_cache="$k11_dir/real-cache"
+mkdir -p "$k11_real_cache"
+k11h_err=""
+if [ -n "$k10_err" ]; then
+  k11h_err="skipped because K10 failed ($k10_err)"
+elif ! "$QS_AOT" "$k11_dir/real_cold" --cache-dir "$k11_real_cache" --identity-file "$k10_base" --probe-file "$k10_probe" \
+      --test-unit "alpha:mlx_safe:metal3.2:$k10_dir/fc_unit.metal" >"$k11_dir/rc.out" 2>"$k11_dir/rc.err"; then
+  k11h_err="real cold cache run failed: $(cat "$k11_dir/rc.err")"
+elif ! "$QS_AOT" "$k11_dir/real_warm" --cache-dir "$k11_real_cache" --identity-file "$k10_base" --probe-file "$k10_probe" \
+      --test-unit "alpha:mlx_safe:metal3.2:$k10_dir/fc_unit.metal" >"$k11_dir/rw.out" 2>"$k11_dir/rw.err"; then
+  k11h_err="real warm cache run failed: $(cat "$k11_dir/rw.err")"
+elif ! cmp -s "$k10_la" "$k11_dir/real_cold/$k10_fa" || ! cmp -s "$k10_la" "$k11_dir/real_warm/$k10_fa"; then
+  k11h_err="real Apple metallib cache round-trip drifted from uncached K10 output"
+fi
+if [ -z "$k11h_err" ]; then
+  pass "K11h real Apple Metal toolchain cache cold+warm round-trip is byte-identical to uncached K10"
+else
+  fail "K11h real Apple Metal cache round-trip" "$k11h_err"
+fi
+
+echo "Toolchain-identity gates (K1-K11): ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
