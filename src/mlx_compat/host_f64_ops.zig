@@ -9,7 +9,7 @@ const std = @import("std");
 const raw_tsv = @embedFile("host_f64_ops.tsv");
 
 pub fn contains(comptime op_name: []const u8) bool {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(1_000_000);
     var lines = std.mem.tokenizeScalar(u8, raw_tsv, '\n');
     var seen_header = false;
     while (lines.next()) |line| {
@@ -57,7 +57,13 @@ test "host_f64_ops: table parses and gates listed vs unlisted ops" {
     try std.testing.expect(comptime !contains("mlx_sum"));
     try std.testing.expect(comptime !contains("mlx_matmul"));
     try std.testing.expect(comptime !contains("mlx_gather"));
-    try std.testing.expect(comptime !contains("mlx_concatenate_axis"));
+    try std.testing.expect(comptime contains("mlx_concatenate_axis"));
+    try std.testing.expect(comptime contains("mlx_roll"));
+    try std.testing.expect(comptime contains("mlx_roll_axis"));
+    try std.testing.expect(comptime contains("mlx_roll_axes"));
+    try std.testing.expect(comptime contains("mlx_fft_fftshift"));
+    try std.testing.expect(comptime contains("mlx_fft_ifftshift"));
+    try std.testing.expect(comptime contains("mlx_pad"));
     try std.testing.expect(comptime !contains("mlx_slice_update"));
 }
 
@@ -120,11 +126,56 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
     try std.testing.expect(ErrState.saw_f64_msg);
 
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_concatenate_axis(&out, cat_f64, 0, cpu) != 0);
+    try std.testing.expect(mlx.mlx_slice_update(&out, f64_arr, f64_arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, cpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
+    // Newly admitted CPU-stream float64 ops succeed on CPU and refuse GPU: concatenate, roll, fftshift, pad, padded FFT.
+    var cat_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_concatenate_axis(&cat_out, cat_f64, 0, cpu));
+    try std.testing.expectEqual(@as(c_int, 4), mlx.mlx_array_dim(cat_out, 0));
+
+    var sh_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sh_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_fft_fftshift(&sh_out, f64_arr, &[_]c_int{ 0, 1 }, 2, cpu));
+    try std.testing.expectEqual(mlx.mlx_dtype.float64, mlx.mlx_array_dtype(sh_out));
+    try std.testing.expectEqualSlices(f64, &.{ 4.5, 3.5, 2.5, 1.5 }, mlx.mlx_array_data_float64(sh_out).?[0..4]);
+
+    var ish_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ish_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_fft_ifftshift(&ish_out, sh_out, &[_]c_int{ 0, 1 }, 2, cpu));
+    try std.testing.expectEqualSlices(f64, &vals, mlx.mlx_array_data_float64(ish_out).?[0..4]);
+
+    const pv_f64 = mlx.mlx_array_new_double(9.5);
+    defer _ = mlx.mlx_array_free(pv_f64);
+    var pad_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pad_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_pad(&pad_out, f64_arr, &[_]c_int{1}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, pv_f64, "constant", cpu));
+    try std.testing.expectEqual(@as(c_int, 4), mlx.mlx_array_dim(pad_out, 1));
+    try std.testing.expectEqualSlices(f64, &.{ 9.5, 1.5, 2.5, 9.5, 9.5, 3.5, 4.5, 9.5 }, mlx.mlx_array_data_float64(pad_out).?[0..8]);
+
+    var pad_edge = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pad_edge);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_pad(&pad_edge, f64_arr, &[_]c_int{1}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, pv_f64, "edge", cpu));
+    try std.testing.expectEqualSlices(f64, &.{ 1.5, 1.5, 2.5, 2.5, 3.5, 3.5, 4.5, 4.5 }, mlx.mlx_array_data_float64(pad_edge).?[0..8]);
+
+    // Padded FFT (n > input length) of float64 on CPU stream succeeds and matches f32 padded FFT.
+    var fft_f64 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fft_f64);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_fft_rfftn(&fft_f64, f64_arr, &[_]c_int{4}, 1, &[_]c_int{1}, 1, .backward, cpu));
+    try std.testing.expectEqual(@as(c_int, 3), mlx.mlx_array_dim(fft_f64, 1));
+    try std.testing.expectEqual(mlx.mlx_dtype.complex64, mlx.mlx_array_dtype(fft_f64));
+
+    // GPU stream refuses float64 for all newly admitted ops.
+    const gpu = mlx.mlx_default_gpu_stream_new();
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_slice_update(&out, f64_arr, f64_arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, cpu) != 0);
+    try std.testing.expect(mlx.mlx_concatenate_axis(&out, cat_f64, 0, gpu) != 0);
+    try std.testing.expect(ErrState.saw_f64_msg);
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_fft_fftshift(&out, f64_arr, &[_]c_int{0}, 1, gpu) != 0);
+    try std.testing.expect(ErrState.saw_f64_msg);
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_pad(&out, f64_arr, &[_]c_int{0}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, pv_f64, "constant", gpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
     ErrState.reset();

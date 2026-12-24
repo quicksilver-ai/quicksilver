@@ -12,11 +12,11 @@ static mlx_optional_int mxfp_bits(int m) {
     return (mlx_optional_int){m==0 ? 8 : 4, true};
 }
 
-static void mxfp_quantize_pair_with(const row *r,int m,float (*val)(size_t,int),mlx_array *packed,mlx_array *scales) {
+static void mxfp_quantize_pair_gs(const row *r,int m,float (*val)(size_t,int),mlx_array gs_arr,mlx_array *packed,mlx_array *scales) {
     mlx_array w=make_with(r->dt,r->dims,r->rank,r->seeds[0],val);
     note_input(r,r->dt);
     mlx_vector_array parts=mlx_vector_array_new();
-    OK(mlx_quantize(&parts,w,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),none,s));
+    OK(mlx_quantize(&parts,w,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),gs_arr,s));
     *packed=mlx_array_new(); *scales=mlx_array_new();
     OK(mlx_vector_array_get(packed,parts,0));
     OK(mlx_vector_array_get(scales,parts,1));
@@ -24,27 +24,63 @@ static void mxfp_quantize_pair_with(const row *r,int m,float (*val)(size_t,int),
     release(w);
 }
 
+static void mxfp_quantize_pair_with(const row *r,int m,float (*val)(size_t,int),mlx_array *packed,mlx_array *scales) {
+    mxfp_quantize_pair_gs(r,m,val,none,packed,scales);
+}
+
 static void mxfp_quantize_pair(const row *r,int m,mlx_array *packed,mlx_array *scales) {
     mxfp_quantize_pair_with(r,m,ramp_value,packed,scales);
 }
 
-// FORM: mxfp_quantize seeds=1 rank=2..2 param=0..5
+// FORM: mxfp_quantize seeds=1 rank=2..2 param=0..8
 static void f_mxfp_quantize(const row *r) {
+    if(r->param==8) {
+        mlx_array w=make_with(r->dt,r->dims,r->rank,r->seeds[0],ramp_value);
+        note_input(r,r->dt);
+        mlx_array aw=mlx_array_new(), gs_arr=mlx_array_new();
+        OK(mlx_abs(&aw,w,s));
+        OK(mlx_max(&gs_arr,aw,false,s));
+        release(aw);
+        mlx_vector_array parts=mlx_vector_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        REFUSAL(mlx_quantize(&parts,w,mxfp_group(2),mxfp_bits(2),"nvfp4",gs_arr,s));
+        mlx_set_error_handler(report_error,NULL,NULL);
+        OK(mlx_vector_array_free(parts));
+        release(gs_arr); release(w);
+        return;
+    }
     mlx_array part[2];
-    mxfp_quantize_pair(r,r->param/2,&part[0],&part[1]);
+    if(r->param>=6) {
+        mlx_array w=make_with(r->dt,r->dims,r->rank,r->seeds[0],ramp_value);
+        note_input(r,r->dt);
+        mlx_array gs_arr=mlx_array_new_float(1.75f);
+        mlx_vector_array parts=mlx_vector_array_new();
+        OK(mlx_quantize(&parts,w,mxfp_group(2),mxfp_bits(2),"nvfp4",gs_arr,s));
+        part[0]=mlx_array_new(); part[1]=mlx_array_new();
+        OK(mlx_vector_array_get(&part[0],parts,0));
+        OK(mlx_vector_array_get(&part[1],parts,1));
+        OK(mlx_vector_array_free(parts));
+        release(gs_arr); release(w);
+    } else {
+        mxfp_quantize_pair(r,r->param/2,&part[0],&part[1]);
+    }
     emit(r->id,part[r->param%2]);
     release(part[0]); release(part[1]);
 }
 
-// FORM: mxfp_dequantize seeds=1 rank=2..2 param=0..6
+// FORM: mxfp_dequantize seeds=1 rank=2..2 param=0..7
 static void f_mxfp_dequantize(const row *r) {
     int p=r->param;
-    int m=(p==6) ? 2 : (p%3);
+    int m=(p==6 || p==7) ? 2 : (p%3);
     bool omit_dtype=(p>=3 && p<=5);
-    bool with_gscale=(p==6);
+    bool with_gscale=(p==6 || p==7);
     mlx_array packed,scales;
-    mxfp_quantize_pair(r,m,&packed,&scales);
     mlx_array gs_arr=with_gscale ? mlx_array_new_float(1.75f) : none;
+    if(p==7) {
+        mxfp_quantize_pair_gs(r,2,ramp_value,gs_arr,&packed,&scales);
+    } else {
+        mxfp_quantize_pair(r,m,&packed,&scales);
+    }
     mlx_optional_dtype odt=omit_dtype ? (mlx_optional_dtype){MLX_FLOAT32,false} : (mlx_optional_dtype){r->dt,true};
     RUN(mlx_dequantize(&y,packed,scales,none,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),gs_arr,odt,s));
     if(with_gscale) release(gs_arr);
@@ -57,9 +93,44 @@ static float hashed_value(size_t i,int seed) {
     return (h>>31) ? -v : v;
 }
 
-// FORM: mxfp_qmm seeds=2 rank=2..2 param=0..13
+// FORM: mxfp_qmm seeds=2 rank=2..2 param=0..15
 static void f_mxfp_qmm(const row *r) {
     int p=r->param;
+    if(p==14) {
+        int xk=r->dims[1];
+        mlx_array packed,scales;
+        int32_t *iv=malloc((size_t)xk*sizeof(int32_t));
+        for(int i=0;i<xk;i++) iv[i]=(i%7)-3;
+        mlx_array x=mlx_array_new_data(iv,(int[]){1,xk},2,MLX_INT32);
+        free(iv);
+        mxfp_quantize_pair_with(r,1,ramp_value,&packed,&scales);
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        REFUSAL(mlx_quantized_matmul(&y,x,packed,scales,none,true,mxfp_group(1),mxfp_bits(1),"mxfp4",s));
+        mlx_set_error_handler(report_error,NULL,NULL);
+        release(x); release(packed); release(scales);
+        return;
+    }
+    if(p==15) {
+        // Odd byte offset on nvfp4 scales (`scales.offset() % 2 != 0`): must decline `qmv_nax`/`qmv_mma`.
+        int n=r->dims[0], k=r->dims[1];
+        int rows=16;
+        mlx_array packed,scales;
+        mlx_array x=make_with(r->dt,(int[]){rows,k},2,r->seeds[1],hashed_value);
+        mxfp_quantize_pair_with(r,2,hashed_value,&packed,&scales);
+        int sc_elems=n*(k/16);
+        mlx_array sc_flat=mlx_array_new(), pad1=mlx_array_new(), cat=mlx_array_new(), sc_sl=mlx_array_new(), sc_off=mlx_array_new();
+        OK(mlx_reshape(&sc_flat,scales,(int[]){sc_elems},1,s));
+        OK(mlx_zeros(&pad1,(int[]){1},1,MLX_UINT8,s));
+        mlx_vector_array cv=mlx_vector_array_new_data((mlx_array[]){pad1,sc_flat},2);
+        OK(mlx_concatenate_axis(&cat,cv,0,s));
+        OK(mlx_vector_array_free(cv));
+        OK(mlx_slice(&sc_sl,cat,(int[]){1},1,(int[]){1+sc_elems},1,(int[]){1},1,s));
+        OK(mlx_reshape(&sc_off,sc_sl,(int[]){n,k/16},2,s));
+        RUN(mlx_quantized_matmul(&y,x,packed,sc_off,none,true,mxfp_group(2),mxfp_bits(2),"nvfp4",s));
+        release(sc_off); release(sc_sl); release(cat); release(pad1); release(sc_flat);
+        release(x); release(packed); release(scales);
+        return;
+    }
     int m=p%3;
     bool transpose=true;
     int rows=1;

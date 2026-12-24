@@ -521,3 +521,13 @@ qmm_f16.qvm_b5_g32	mlx_quantized_matmul	qmm_f16_n	960325	float16	3x128	79,80
 qmm_f16.qvm_splitk8_b4_g64	mlx_quantized_matmul	qmm_f16_n	1280644	float16	2x1024	81,82
 qmm_f16.qvm_splitk8_ragged_b6_g128	mlx_quantized_matmul	qmm_f16_n	2561286	float16	1x1030	83,84
 qmm_f16.qvm_splitk32_b8_g64	mlx_quantized_matmul	qmm_f16_n	1280648	float16	1x8256	85,86
+omlx_suite.qmm_affine_1bit_f16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	0	-	-	-
+omlx_suite.qmm_affine_4d3d_t_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	1	-	-	-
+omlx_suite.qmm_affine_4d3d_n_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	2	-	-	-
+omlx_suite.qmm_affine_5d5d_t_f32	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	3	-	-	-
+omlx_suite.qmm_mxfp8_4d3d_t_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	4	-	-	-
+omlx_suite.qmm_mxfp4_4d3d_t_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	5	-	-	-
+omlx_suite.qmm_mxfp8_4d3d_n_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	6	-	-	-
+omlx_suite.qmm_affine_b1_splitk_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	7	-	-	-
+omlx_suite.qmm_affine_2dx3d_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	8	-	-	-
+omlx_suite.qmm_affine_1dx2d_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	9	-	-	-

@@ -718,7 +718,7 @@ pub fn copyComplex64ContiguousGpu(src_in: *LogicalBox) ext.Error!*LogicalBox {
     return out;
 }
 
-pub fn allocZeroComplex64Gpu(dims: []const i32) ext.Error!*LogicalBox {
+pub fn allocFillComplex64Gpu(dims: []const i32, bits: u64) ext.Error!*LogicalBox {
     const out = try mlx.allocGpuComplex64Box(dims, true);
     errdefer out.release();
     const total = out.meta().elemCount();
@@ -726,12 +726,109 @@ pub fn allocZeroComplex64Gpu(dims: []const i32) ext.Error!*LogicalBox {
     const plan = try planComplexCopy(.complex64, .complex64, dims, &.{}, &.{}, 1, total, .Scalar);
     const db = try out.asGpuComplexOrDevice();
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, dt_t: ext.Tensor, pl: ComplexCopyPlan) ext.Error!void {
-            try encodeComplexCopyKernel(ctx, enc, &pl, null, 0, dt_t);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, dt_t: ext.Tensor, pl: ComplexCopyPlan, fill_bits: u64) ext.Error!void {
+            try encodeComplexCopyKernel(ctx, enc, &pl, null, fill_bits, dt_t);
         }
     };
-    try mlx.encodeComplexOp(&.{}, &.{db}, Runner.run, .{ try db.gpuTensorAllowComplex64(), plan });
+    try mlx.encodeComplexOp(&.{}, &.{db}, Runner.run, .{ try db.gpuTensorAllowComplex64(), plan, bits });
     return out;
+}
+
+pub fn allocZeroComplex64Gpu(dims: []const i32) ext.Error!*LogicalBox {
+    return allocFillComplex64Gpu(dims, 0);
+}
+
+pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize, s: mlx_stream) c_int {
+    const first = mlx.logicalBoxFromArrPub(items[0]) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{items[0]});
+    const nd: usize = first.meta().ndim;
+    var out_dims = first.meta().shape;
+    var sum_ax: i64 = 0;
+    for (items) |a| {
+        const b = mlx.logicalBoxFromArrPub(a) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{a});
+        if (b.isEmpty() or b.meta().ndim != nd) return mlx.failOp("mlx_concatenate_axis", "empty array", &.{a});
+        if (b.meta().dtype == .float64 and !mlx.isCpuStream(s)) return mlx.failErr("[concatenate] float64 is not supported on the GPU");
+        for (0..nd) |d| {
+            if (d != ax and b.meta().shape[d] != out_dims[d]) return mlx.failOp("mlx_concatenate_axis", "shape mismatch", &.{a});
+        }
+        sum_ax += b.meta().shape[ax];
+    }
+    out_dims[ax] = std.math.cast(i32, sum_ax) orelse return mlx.failOp("mlx_concatenate_axis", "integer overflow", &.{});
+
+    const out_layout = contiguousLayout(out_dims[0..nd]) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
+    const out_elems = out_layout.elemCount();
+    if (mlx.isCpuStream(s)) {
+        const out = mlx.allocHostComplex64BoxPub(out_dims[0..nd]) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
+        errdefer out.release();
+        if (out_elems == 0) {
+            mlx.assignLogicalResultPub(res, out);
+            return 0;
+        }
+        const dst_u64: [*]u64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+        const out_str = out_layout.strides[0..nd];
+        var ax_off: usize = 0;
+        for (items) |a| {
+            var casted = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(casted);
+            const cur_arr = if (mlx.mlx_array_dtype(a) == .complex64) a else blk: {
+                if (mlx.mlx_astype(&casted, a, .complex64, s) != 0) return mlx.failOpInner("mlx_concatenate_axis", &.{a});
+                break :blk casted;
+            };
+            const ib = mlx.logicalBoxFromArrPub(cur_arr) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{a});
+            const in_elems = ib.meta().elemCount();
+            if (in_elems > 0) {
+                ib.ensureHostReadable() catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+                const src_u64: [*]const u64 = @ptrCast(@alignCast(ib.hostPtrAfterEnsure().?));
+                const in_shp = ib.meta().shapeSlice();
+                const in_str = ib.meta().stridesSlice();
+                for (0..in_elems) |flat| {
+                    var rem = flat;
+                    var src_off: i64 = 0;
+                    var dst_off: usize = 0;
+                    var d = nd;
+                    while (d > 0) {
+                        d -= 1;
+                        const dim: usize = @intCast(in_shp[d]);
+                        const coord = rem % dim;
+                        rem /= dim;
+                        src_off += @as(i64, @intCast(coord)) * in_str[d];
+                        const dst_coord = if (d == ax) ax_off + coord else coord;
+                        dst_off += dst_coord * @as(usize, @intCast(out_str[d]));
+                    }
+                    dst_u64[dst_off] = (if (src_off >= 0) src_u64 + @as(usize, @intCast(src_off)) else src_u64 - @as(usize, @intCast(-src_off)))[0];
+                }
+            }
+            ax_off += @intCast(ib.meta().shape[ax]);
+        }
+        mlx.assignLogicalResultPub(res, out);
+        return 0;
+    }
+
+    const out = mlx.allocGpuComplex64Box(out_dims[0..nd], true) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
+    errdefer out.release();
+    if (out_elems == 0) {
+        mlx.assignLogicalResultPub(res, out);
+        return 0;
+    }
+    const ax_stride: usize = @intCast(out_layout.strides[ax]);
+    var ax_off: usize = 0;
+    for (items) |a| {
+        var casted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(casted);
+        const cur_arr = if (mlx.mlx_array_dtype(a) == .complex64) a else blk: {
+            if (mlx.mlx_astype(&casted, a, .complex64, s) != 0) return mlx.failOpInner("mlx_concatenate_axis", &.{a});
+            break :blk casted;
+        };
+        const ib = mlx.logicalBoxFromArrPub(cur_arr) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{a});
+        const in_elems = ib.meta().elemCount();
+        if (in_elems > 0) {
+            const off_elems = std.math.mul(usize, ax_off, ax_stride) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+            const off_bytes = std.math.mul(usize, off_elems, 8) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+            gpuCopyInplaceWithByteOffset(ib, out, off_bytes, .GeneralGeneral) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+        }
+        ax_off += @intCast(ib.meta().shape[ax]);
+    }
+    mlx.assignLogicalResultPub(res, out);
+    return 0;
 }
 
 pub fn astypeComplex64(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype, s: mlx_stream) c_int {
@@ -885,11 +982,12 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
 pub const ComplexUnaryOp = enum {
     Conjugate,
     Abs,
+    Negative,
     Real,
     Imag,
 
     fn keepsComplex(op: ComplexUnaryOp) bool {
-        return op == .Conjugate or op == .Abs;
+        return op == .Conjugate or op == .Abs or op == .Negative;
     }
 };
 
@@ -1077,14 +1175,21 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
             if (comptime op.keepsComplex()) {
                 const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
                 for (0..total) |i| {
-                    const off: usize = @intCast(if (sm.flags.row_contiguous) @as(i64, @intCast(i)) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i));
-                    dp[i] = if (op == .Conjugate) .{ .r = sp[off].r, .i = -sp[off].i } else .{ .r = libm.hypotf(sp[off].r, sp[off].i), .i = 0 };
+                    const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
+                    const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
+                    dp[i] = switch (op) {
+                        .Conjugate => .{ .r = elem.r, .i = -elem.i },
+                        .Abs => .{ .r = libm.hypotf(elem.r, elem.i), .i = 0 },
+                        .Negative => .{ .r = -elem.r, .i = -elem.i },
+                        else => unreachable,
+                    };
                 }
             } else {
                 const dp: [*]f32 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
                 for (0..total) |i| {
-                    const off: usize = @intCast(if (sm.flags.row_contiguous) @as(i64, @intCast(i)) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i));
-                    dp[i] = if (op == .Real) sp[off].r else sp[off].i;
+                    const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
+                    const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
+                    dp[i] = if (op == .Real) elem.r else elem.i;
                 }
             }
         }
@@ -1096,7 +1201,32 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
     return 0;
 }
 
-// -- Complex64 binary Multiply via `kg_ops_mlx_all_binary` -------------------
+// -- Complex64 binary ops via `kg_ops_mlx_all_binary` ------------------------
+
+pub const ComplexBinaryOp = enum {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Maximum,
+    Minimum,
+    LogAddExp,
+    Power,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    NaNEqual,
+
+    pub fn returnsBool(op: ComplexBinaryOp) bool {
+        return switch (op) {
+            .Equal, .NotEqual, .Less, .LessEqual, .Greater, .GreaterEqual, .NaNEqual => true,
+            else => false,
+        };
+    }
+};
 
 const BinaryComplexArg = enum { a, b, out };
 const BinaryDims = struct { total: u32 };
@@ -1106,57 +1236,147 @@ fn binaryDimsFn(_: *const op_contract.Facts(BinaryComplexArg), d: BinaryDims) op
     return .{ .dims = d, .elems = .init(.{ .a = 1, .b = 1, .out = 1 }) };
 }
 
-const BINARY_COMPLEX_MUL_KERNELS = [_][:0]const u8{
-    "ss_Multiplycomplex64",
-    "sv_Multiplycomplex64",
-    "vs_Multiplycomplex64",
-    "vv_Multiplycomplex64",
-    "g1_Multiplycomplex64",
-    "g2_Multiplycomplex64",
-    "g3_Multiplycomplex64",
-    "gn2_Multiplycomplex64",
-    "g1large_Multiplycomplex64",
-    "g2large_Multiplycomplex64",
-    "g3large_Multiplycomplex64",
-    "gn4large_Multiplycomplex64",
-};
+fn comptimeBinaryComplexKernelNames(comptime op: ComplexBinaryOp) []const [:0]const u8 {
+    comptime {
+        const tag = @tagName(op);
+        return &[_][:0]const u8{
+            "ss_" ++ tag ++ "complex64",
+            "sv_" ++ tag ++ "complex64",
+            "vs_" ++ tag ++ "complex64",
+            "vv_" ++ tag ++ "complex64",
+            "g1_" ++ tag ++ "complex64",
+            "g2_" ++ tag ++ "complex64",
+            "g3_" ++ tag ++ "complex64",
+            "gn2_" ++ tag ++ "complex64",
+            "g1large_" ++ tag ++ "complex64",
+            "g2large_" ++ tag ++ "complex64",
+            "g3large_" ++ tag ++ "complex64",
+            "gn4large_" ++ tag ++ "complex64",
+        };
+    }
+}
 
-const BINARY_COMPLEX_MUL_CONTRACT: op_contract.OpContract(BinaryComplexArg, StockRoute, BinaryDims, BinaryDims) = .{
-    .args = .init(.{
-        .a = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.uint64),
-            .dtype_as = null,
-            .layout = .init(.{ .stock = .strided }),
-            .extent = .at_least,
-            .in_place_with = null,
+fn binaryComplexContract(comptime op: ComplexBinaryOp) op_contract.OpContract(BinaryComplexArg, StockRoute, BinaryDims, BinaryDims) {
+    const out_dt: ext.DType = if (comptime op.returnsBool()) .bool_ else .uint64;
+    return .{
+        .args = .init(.{
+            .a = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = op_contract.Rank.any,
+                .dtypes = op_contract.DTypeSet.only(.uint64),
+                .dtype_as = null,
+                .layout = .init(.{ .stock = .strided }),
+                .extent = .at_least,
+                .in_place_with = null,
+            },
+            .b = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = op_contract.Rank.any,
+                .dtypes = op_contract.DTypeSet.only(.uint64),
+                .dtype_as = null,
+                .layout = .init(.{ .stock = .strided }),
+                .extent = .at_least,
+                .in_place_with = null,
+            },
+            .out = .{
+                .role = .buffer_wo,
+                .required = true,
+                .rank = op_contract.Rank.any,
+                .dtypes = op_contract.DTypeSet.only(out_dt),
+                .dtype_as = null,
+                .layout = .init(.{ .stock = .strided }),
+                .extent = .at_least,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{ .stock = comptimeBinaryComplexKernelNames(op) }),
+        .dims = binaryDimsFn,
+    };
+}
+
+fn complexGt(a: Complex, b: Complex) bool {
+    return (a.r > b.r) or (a.r == b.r and a.i > b.i);
+}
+
+fn complexGe(a: Complex, b: Complex) bool {
+    return (a.r > b.r) or (a.r == b.r and a.i >= b.i);
+}
+
+fn complexDiv(a: Complex, b: Complex) Complex {
+    if (@abs(b.r) >= @abs(b.i)) {
+        const ratio = b.i / b.r;
+        const denom = b.r + b.i * ratio;
+        return .{ .r = (a.r + a.i * ratio) / denom, .i = (a.i - a.r * ratio) / denom };
+    }
+    const ratio = b.r / b.i;
+    const denom = b.i + b.r * ratio;
+    return .{ .r = (a.r * ratio + a.i) / denom, .i = (a.i * ratio - a.r) / denom };
+}
+
+fn complexLog1p(x: Complex) Complex {
+    const r = x.r + 1.0;
+    const im = x.i;
+    const mod = libm.hypotf(r, im);
+    return .{
+        .r = if (mod > 0.5 and mod < 1.5) 0.5 * std.math.log1p(x.r * (x.r + 2.0) + im * im) else @log(mod),
+        .i = std.math.atan2(im, r),
+    };
+}
+
+fn evalComplexBinaryCpu(comptime op: ComplexBinaryOp, va: Complex, vb: Complex) if (op.returnsBool()) bool else Complex {
+    return switch (op) {
+        .Add => .{ .r = va.r + vb.r, .i = va.i + vb.i },
+        .Subtract => .{ .r = va.r - vb.r, .i = va.i - vb.i },
+        .Multiply => .{ .r = va.r * vb.r - va.i * vb.i, .i = va.r * vb.i + va.i * vb.r },
+        .Divide => complexDiv(va, vb),
+        .Maximum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(va, vb)) va else vb,
+        .Minimum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(vb, va)) va else vb,
+        .LogAddExp => blk: {
+            if (std.math.isNan(va.r) or std.math.isNan(va.i) or std.math.isNan(vb.r) or std.math.isNan(vb.i)) {
+                const qnan = std.math.nan(f32);
+                break :blk .{ .r = qnan, .i = 0 };
+            }
+            const inf = std.math.inf(f32);
+            const maxval = if (complexGt(va, vb)) va else vb;
+            const minval = if (complexGt(vb, va)) va else vb;
+            if (minval.r == -inf or maxval.r == inf) break :blk maxval;
+            const m = @exp(minval.r - maxval.r);
+            const dexp = Complex{ .r = m * @cos(minval.i - maxval.i), .i = m * @sin(minval.i - maxval.i) };
+            const lp = complexLog1p(dexp);
+            break :blk .{ .r = maxval.r + lp.r, .i = maxval.i + lp.i };
         },
-        .b = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.uint64),
-            .dtype_as = null,
-            .layout = .init(.{ .stock = .strided }),
-            .extent = .at_least,
-            .in_place_with = null,
+        .Power => blk: {
+            if (va.r == 0 and va.i == 0) {
+                if (std.math.isNan(vb.r) or std.math.isNan(vb.i)) {
+                    const qnan = std.math.nan(f32);
+                    break :blk .{ .r = qnan, .i = qnan };
+                }
+                if (vb.r == 0 and vb.i == 0) break :blk .{ .r = 1, .i = 0 };
+                if (vb.r > 0 and vb.i == 0) break :blk .{ .r = 0, .i = 0 };
+                const qnan = std.math.nan(f32);
+                break :blk .{ .r = qnan, .i = qnan };
+            }
+            const r = libm.hypotf(va.r, va.i);
+            const theta = std.math.atan2(va.i, va.r);
+            const lr = @log(r);
+            const mag = @exp(vb.r * lr - vb.i * theta);
+            const ang = vb.r * theta + vb.i * lr;
+            break :blk .{ .r = mag * @cos(ang), .i = mag * @sin(ang) };
         },
-        .out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.uint64),
-            .dtype_as = null,
-            .layout = .init(.{ .stock = .strided }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{ .stock = &BINARY_COMPLEX_MUL_KERNELS }),
-    .dims = binaryDimsFn,
-};
+        .Equal => va.r == vb.r and va.i == vb.i,
+        .NotEqual => va.r != vb.r or va.i != vb.i,
+        .Greater => complexGt(va, vb),
+        .GreaterEqual => complexGe(va, vb),
+        .Less => complexGt(vb, va),
+        .LessEqual => complexGe(vb, va),
+        .NaNEqual => (va.r == vb.r and va.i == vb.i) or
+            (std.math.isNan(va.r) and std.math.isNan(vb.r) and std.math.isNan(va.i) and std.math.isNan(vb.i)) or
+            (va.r == vb.r and std.math.isNan(va.i) and std.math.isNan(vb.i)) or
+            (std.math.isNan(va.r) and std.math.isNan(vb.r) and va.i == vb.i),
+    };
+}
 
 fn computeBroadcast2(a: TensorLayout, b: TensorLayout) ext.Error!struct {
     ndim: usize,
@@ -1183,6 +1403,10 @@ fn computeBroadcast2(a: TensorLayout, b: TensorLayout) ext.Error!struct {
 }
 
 fn gpuMultiplyComplex64Inplace(a_in: *LogicalBox, b_in: *LogicalBox, out_opt: ?*LogicalBox) ext.Error!*LogicalBox {
+    return gpuBinaryComplex64Inplace(.Multiply, a_in, b_in, out_opt);
+}
+
+fn gpuBinaryComplex64Inplace(comptime op: ComplexBinaryOp, a_in: *LogicalBox, b_in: *LogicalBox, out_opt: ?*LogicalBox) ext.Error!*LogicalBox {
     const a = try mlx.ensureGpuComplex64Box(a_in);
     defer a.release();
     const b = try mlx.ensureGpuComplex64Box(b_in);
@@ -1226,11 +1450,12 @@ fn gpuMultiplyComplex64Inplace(a_in: *LogicalBox, b_in: *LogicalBox, out_opt: ?*
         .General => try contiguousLayout(out_shape),
     };
 
+    const out_mlx: mlx_dtype = if (comptime op.returnsBool()) .bool_ else .complex64;
     const out = if (out_opt) |existing| blk: {
         existing.setOutputLayout(out_layout);
         existing.retain();
         break :blk existing;
-    } else try mlx.allocGpuComplex64BoxWithLayout(out_layout, true);
+    } else try allocLogicalGpuWithLayout(out_layout, out_mlx, true);
     errdefer out.release();
 
     const out_elems = out_layout.elemCount();
@@ -1290,7 +1515,7 @@ fn gpuMultiplyComplex64Inplace(a_in: *LogicalBox, b_in: *LogicalBox, out_opt: ?*
     }
 
     var fn_buf: [64]u8 = @splat(0);
-    const fn_s = std.fmt.bufPrint(&fn_buf, "{s}_Multiplycomplex64", .{pfx}) catch return ext.Error.InvalidShape;
+    const fn_s = std.fmt.bufPrint(&fn_buf, "{s}_{s}complex64", .{ pfx, @tagName(op) }) catch return ext.Error.InvalidShape;
     fn_buf[fn_s.len] = 0;
 
     const ab = try a.asGpuComplexOrDevice();
@@ -1311,12 +1536,13 @@ fn gpuMultiplyComplex64Inplace(a_in: *LogicalBox, b_in: *LogicalBox, out_opt: ?*
             w: u32,
             col: stock_binary.CollapsedBinary,
         ) ext.Error!void {
+            const contract = comptime binaryComplexContract(op);
             const facts: op_contract.Facts(BinaryComplexArg) = .init(.{
                 .a = at.facts(),
                 .b = bt.facts(),
                 .out = ot.facts(),
             });
-            const v = try op_contract.validate(&BINARY_COMPLEX_MUL_CONTRACT, .stock, &facts, .{ .total = tot });
+            const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = tot });
             const fname: [:0]const u8 = fname_buf[0..fname_len :0];
             const pso = try ctx.pipelines.getOrCompileStaticFc(
                 ctx.dev,
@@ -1386,51 +1612,65 @@ fn gpuMultiplyComplex64Inplace(a_in: *LogicalBox, b_in: *LogicalBox, out_opt: ?*
     return out;
 }
 
-pub fn multiplyComplex64(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int {
+pub fn binaryComplex64(comptime op: ComplexBinaryOp, res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int {
     var ac = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ac);
     var bc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(bc);
 
     if (mlx.mlx_array_dtype(a) == .complex64) {
-        if (mlx.mlx_array_set(&ac, a) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
+        if (mlx.mlx_array_set(&ac, a) != 0) return mlx.failOpInner("binaryComplex64", &.{ a, b });
     } else {
-        if (mlx.mlx_astype(&ac, a, .complex64, s) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
+        if (mlx.mlx_astype(&ac, a, .complex64, s) != 0) return mlx.failOpInner("binaryComplex64", &.{ a, b });
     }
     if (mlx.mlx_array_dtype(b) == .complex64) {
-        if (mlx.mlx_array_set(&bc, b) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
+        if (mlx.mlx_array_set(&bc, b) != 0) return mlx.failOpInner("binaryComplex64", &.{ a, b });
     } else {
-        if (mlx.mlx_astype(&bc, b, .complex64, s) != 0) return mlx.failOpInner("multiplyComplex64", &.{ a, b });
+        if (mlx.mlx_astype(&bc, b, .complex64, s) != 0) return mlx.failOpInner("binaryComplex64", &.{ a, b });
     }
 
-    const ab = mlx.logicalBoxFromArrPub(ac) orelse return mlx.failOp("multiplyComplex64", "invalid argument", &.{ a, b });
-    const bb = mlx.logicalBoxFromArrPub(bc) orelse return mlx.failOp("multiplyComplex64", "invalid argument", &.{ a, b });
+    const ab = mlx.logicalBoxFromArrPub(ac) orelse return mlx.failOp("binaryComplex64", "invalid argument", &.{ a, b });
+    const bb = mlx.logicalBoxFromArrPub(bc) orelse return mlx.failOp("binaryComplex64", "invalid argument", &.{ a, b });
     if (mlx.isCpuStream(s)) {
-        ab.ensureHostReadable() catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
-        bb.ensureHostReadable() catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
-        const bcast = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
-        const out = mlx.allocGpuComplex64Box(bcast.shape[0..bcast.ndim], false) catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
+        ab.ensureHostReadable() catch |err_val| return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
+        bb.ensureHostReadable() catch |err_val| return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
+        const bcast = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
+        const out_mlx: mlx_dtype = if (comptime op.returnsBool()) .bool_ else .complex64;
+        const out = allocLogicalGpuContiguous(bcast.shape[0..bcast.ndim], out_mlx, false) catch |err_val| return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
         const total = out.meta().elemCount();
         if (total > 0) {
             const ap: [*]const Complex = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
             const bp: [*]const Complex = @ptrCast(@alignCast(bb.hostPtrAfterEnsure().?));
-            const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
             const shp = bcast.shape[0..bcast.ndim];
             const astr = bcast.a_strides[0..bcast.ndim];
             const bstr = bcast.b_strides[0..bcast.ndim];
-            for (0..total) |i| {
-                const va = ap[@intCast(stridedOff(shp, astr, i))];
-                const vb = bp[@intCast(stridedOff(shp, bstr, i))];
-                dp[i] = .{ .r = va.r * vb.r - va.i * vb.i, .i = va.r * vb.i + va.i * vb.r };
+            if (comptime op.returnsBool()) {
+                const dp: [*]bool = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+                for (0..total) |i| {
+                    const va = ap[@intCast(stridedOff(shp, astr, i))];
+                    const vb = bp[@intCast(stridedOff(shp, bstr, i))];
+                    dp[i] = evalComplexBinaryCpu(op, va, vb);
+                }
+            } else {
+                const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+                for (0..total) |i| {
+                    const va = ap[@intCast(stridedOff(shp, astr, i))];
+                    const vb = bp[@intCast(stridedOff(shp, bstr, i))];
+                    dp[i] = evalComplexBinaryCpu(op, va, vb);
+                }
             }
         }
         mlx.assignLogicalResultPub(res, out);
         return 0;
     }
 
-    const out = gpuMultiplyComplex64Inplace(ab, bb, null) catch |err_val| return mlx.failOpErr("multiplyComplex64", err_val, &.{ a, b });
+    const out = gpuBinaryComplex64Inplace(op, ab, bb, null) catch |err_val| return mlx.failOpErr("binaryComplex64", err_val, &.{ a, b });
     mlx.assignLogicalResultPub(res, out);
     return 0;
+}
+
+pub fn multiplyComplex64(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int {
+    return binaryComplex64(.Multiply, res, a, b, s);
 }
 
 // ── CPU precomputation of Rader & Bluestein constants ───────────────────────

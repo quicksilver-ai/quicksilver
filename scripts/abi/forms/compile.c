@@ -711,3 +711,108 @@ static void f_compile_strided_1478(const row *r) {
     OK(mlx_closure_free(compiled));
     release(v); release(x);
 }
+
+// Class C (#1468): compiled closures with lazy/broadcast inputs & same-dtype astype / argpartition.
+static int compile_gdn_safe_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    (void)payload;
+    mlx_array alog=mlx_array_new(),a=mlx_array_new(),bias=mlx_array_new();
+    OK(mlx_vector_array_get(&alog,in,0));
+    OK(mlx_vector_array_get(&a,in,1));
+    OK(mlx_vector_array_get(&bias,in,2));
+    mlx_array alog_f=mlx_array_new(),ea=mlx_array_new(),ab=mlx_array_new(),pr=mlx_array_new();
+    mlx_array sg=mlx_array_new(),lb=mlx_array_new_float(-5.0f),sc=mlx_array_new(),res=mlx_array_new();
+    OK(mlx_astype(&alog_f,alog,MLX_FLOAT32,s));
+    OK(mlx_exp(&ea,alog_f,s));
+    OK(mlx_add(&ab,a,bias,s));
+    OK(mlx_multiply(&pr,ea,ab,s));
+    OK(mlx_sigmoid(&sg,pr,s));
+    OK(mlx_multiply(&sc,lb,sg,s));
+    OK(mlx_exp(&res,sc,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(res);
+    release(res); release(sc); release(lb); release(sg); release(pr); release(ab); release(ea); release(alog_f);
+    release(bias); release(a); release(alog);
+    return 0;
+}
+static int compile_centered_rms_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    (void)payload;
+    mlx_array x=mlx_array_new(),w=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_vector_array_get(&w,in,1));
+    mlx_dtype dt=mlx_array_dtype(x);
+    mlx_array xf=mlx_array_new(),sq=mlx_array_new(),v=mlx_array_new(),eps=mlx_array_new_float(1e-6f);
+    mlx_array ve=mlx_array_new(),rs=mlx_array_new(),x1=mlx_array_new(),wf=mlx_array_new();
+    mlx_array one=mlx_array_new_float(1.0f),w1=mlx_array_new(),x2=mlx_array_new(),res=mlx_array_new();
+    OK(mlx_astype(&xf,x,MLX_FLOAT32,s));
+    OK(mlx_square(&sq,xf,s));
+    OK(mlx_mean_axis(&v,sq,-1,true,s));
+    OK(mlx_add(&ve,v,eps,s));
+    OK(mlx_rsqrt(&rs,ve,s));
+    OK(mlx_multiply(&x1,xf,rs,s));
+    OK(mlx_astype(&wf,w,MLX_FLOAT32,s));
+    OK(mlx_add(&w1,one,wf,s));
+    OK(mlx_multiply(&x2,x1,w1,s));
+    OK(mlx_astype(&res,x2,dt,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(res);
+    release(res); release(x2); release(w1); release(one); release(wf); release(x1); release(rs);
+    release(ve); release(eps); release(v); release(sq); release(xf); release(w); release(x);
+    return 0;
+}
+static int compile_bcast_swiglu_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    (void)payload;
+    mlx_array g=mlx_array_new(),u=mlx_array_new();
+    OK(mlx_vector_array_get(&g,in,0));
+    OK(mlx_vector_array_get(&u,in,1));
+    mlx_array gf=mlx_array_new(),uf=mlx_array_new(),sg=mlx_array_new(),gl=mlx_array_new(),res=mlx_array_new();
+    OK(mlx_astype(&gf,g,MLX_FLOAT32,s));
+    OK(mlx_astype(&uf,u,MLX_FLOAT32,s));
+    OK(mlx_sigmoid(&sg,gf,s));
+    OK(mlx_multiply(&gl,gf,sg,s));
+    OK(mlx_multiply(&res,gl,uf,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(res);
+    release(res); release(gl); release(sg); release(uf); release(gf); release(u); release(g);
+    return 0;
+}
+static int compile_expert_argpart_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    (void)payload;
+    mlx_array gates=mlx_array_new(),bias=mlx_array_new();
+    OK(mlx_vector_array_get(&gates,in,0));
+    OK(mlx_vector_array_get(&bias,in,1));
+    mlx_array gf=mlx_array_new(),sc=mlx_array_new(),sc2=mlx_array_new(),neg=mlx_array_new(),inds=mlx_array_new();
+    OK(mlx_astype(&gf,gates,MLX_FLOAT32,s));
+    OK(mlx_sigmoid(&sc,gf,s));
+    OK(mlx_add(&sc2,sc,bias,s));
+    OK(mlx_negative(&neg,sc2,s));
+    OK(mlx_argpartition_axis(&inds,neg,1,-1,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(inds);
+    release(inds); release(neg); release(sc2); release(sc); release(gf); release(bias); release(gates);
+    return 0;
+}
+// FORM: compile_lazy_1369 seeds=1 rank=1..4 param=0..3
+static void f_compile_lazy_1369(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        mlx_array alog=mlx_array_new(),a=signed_in(r,0),bias=mlx_array_new();
+        OK(mlx_zeros(&alog,(int[]){r->dims[r->rank-1]},1,MLX_FLOAT32,s));
+        OK(mlx_zeros(&bias,(int[]){r->dims[r->rank-1]},1,MLX_FLOAT32,s));
+        run_compiled(r,compile_gdn_safe_closure,true,(mlx_array[]){alog,a,bias},3,0);
+    } else if(p==1) {
+        mlx_array x=signed_in(r,0),w=mlx_array_new();
+        OK(mlx_zeros(&w,(int[]){r->dims[r->rank-1]},1,MLX_FLOAT32,s));
+        run_compiled(r,compile_centered_rms_closure,false,(mlx_array[]){x,w},2,0);
+    } else if(p==2) {
+        mlx_array g=signed_in(r,0),one=mlx_array_new_float(1.0f),u=mlx_array_new();
+        OK(mlx_broadcast_to(&u,one,r->dims,r->rank,s));
+        release(one);
+        run_compiled(r,compile_bcast_swiglu_closure,false,(mlx_array[]){g,u},2,0);
+    } else {
+        mlx_array gates=signed_in(r,0),bias=mlx_array_new();
+        OK(mlx_zeros(&bias,(int[]){r->dims[r->rank-1]},1,MLX_FLOAT32,s));
+        run_compiled(r,compile_expert_argpart_closure,false,(mlx_array[]){gates,bias},2,0);
+    }
+}
+
+// Class D2 (#1468): complex64 binary ops + unary negative (GPU).

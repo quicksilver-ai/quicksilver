@@ -1,0 +1,4 @@
+# Rows red on main on purpose: generated layout parity rows (#1484) whose fixes live in other PRs.
+# One sha256 per row of quicksilver's output (dtype and shape included); the PR that turns a row
+# green deletes its line.
+id	issue	quicksilver_sha256
