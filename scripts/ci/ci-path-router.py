@@ -782,23 +782,70 @@ def _parse_hunk_ranges(diff_text: str) -> list[tuple[int, int, int, int, list[st
     return hunks
 
 
+def _git_ls_tree(repo: pathlib.Path, rev: str, prefix: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", rev, "--", prefix],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    return sorted(ln for ln in proc.stdout.decode("utf-8", errors="replace").splitlines() if ln)
+
+
+def _is_parity_cases_path(rel_path: str) -> bool:
+    return rel_path == "scripts/abi/parity-cases.tsv" or (
+        rel_path.startswith("scripts/abi/cases/") and rel_path.endswith(".tsv") and "/" not in rel_path[len("scripts/abi/cases/"):]
+    )
+
+
+def _is_parity_known_red_path(rel_path: str) -> bool:
+    return rel_path == "scripts/abi/parity-known-red.tsv" or (
+        rel_path.startswith("scripts/abi/known-red/") and rel_path.endswith(".tsv") and "/" not in rel_path[len("scripts/abi/known-red/"):]
+    )
+
+
+def _is_parity_forms_path(rel_path: str) -> bool:
+    return (
+        rel_path.startswith("scripts/abi/forms/")
+        and rel_path.endswith(".c")
+        and "/" not in rel_path[len("scripts/abi/forms/"):]
+    )
+
+
 def _load_parity_table_info(repo: pathlib.Path, rev: str | None) -> tuple[dict[str, tuple[list[str], str]], set[str]]:
-    """Return ({row_id: (exports, form)}, all_exports_present) from parity-cases.tsv."""
-    text = _git_show(repo, rev, "scripts/abi/parity-cases.tsv") if rev else None
-    if text is None:
-        p = repo / "scripts/abi/parity-cases.tsv"
-        if not p.is_file():
-            return {}, set()
-        text = p.read_text(encoding="utf-8", errors="replace")
+    """Return ({row_id: (exports, form)}, all_exports_present) from scripts/abi/cases/*.tsv (or legacy parity-cases.tsv)."""
+    texts: list[str] = []
+    if rev:
+        case_paths = [p for p in _git_ls_tree(repo, rev, "scripts/abi/cases") if p.endswith(".tsv")]
+        for cp in case_paths:
+            t = _git_show(repo, rev, cp)
+            if t is not None:
+                texts.append(t)
+        if not texts:
+            t = _git_show(repo, rev, "scripts/abi/parity-cases.tsv")
+            if t is not None:
+                texts.append(t)
+    if not texts:
+        cases_dir = repo / "scripts/abi/cases"
+        if cases_dir.is_dir():
+            for p in sorted(cases_dir.glob("*.tsv")):
+                if p.is_file():
+                    texts.append(p.read_text(encoding="utf-8", errors="replace"))
+        else:
+            p = repo / "scripts/abi/parity-cases.tsv"
+            if p.is_file():
+                texts.append(p.read_text(encoding="utf-8", errors="replace"))
     row_info: dict[str, tuple[list[str], str]] = {}
     all_exps: set[str] = set()
-    lines = text.splitlines()
-    for ln in lines[1:]:
-        cols = ln.split("\t")
-        if len(cols) >= 3:
-            exps = [e for e in cols[1].split("+") if e]
-            row_info[cols[0]] = (exps, cols[2])
-            all_exps.update(exps)
+    for text in texts:
+        lines = text.splitlines()
+        for ln in lines[1:]:
+            cols = ln.split("\t")
+            if len(cols) >= 3:
+                exps = [e for e in cols[1].split("+") if e]
+                row_info[cols[0]] = (exps, cols[2])
+                all_exps.update(exps)
     return row_info, all_exps
 
 
@@ -1054,22 +1101,29 @@ def _analyze_build_zig(repo: pathlib.Path, base_sha: str, head_sha: str, has_map
     return True, ""
 
 
+PARITY_CASES_HEADER = "id\texports\tform\tparam\tdtype\tshape\tseeds"
+
+
 def _analyze_parity_cases(
     repo: pathlib.Path,
     base_sha: str,
     head_sha: str,
     head_rows: dict[str, tuple[list[str], str]],
+    rel: str = "scripts/abi/parity-cases.tsv",
 ) -> tuple[bool, set[str], set[str], str]:
-    rel = "scripts/abi/parity-cases.tsv"
     diff_text = _git_diff_u0(repo, base_sha, head_sha, rel)
     if diff_text is None:
         return False, set(), set(), f"{rel}: diff unavailable"
     exps: set[str] = set()
     rids: set[str] = set()
     for os_, oc, ns, nc, del_lines, add_lines in _parse_hunk_ranges(diff_text):
-        if (oc > 0 and os_ == 1) or (nc > 0 and ns == 1):
+        new_file = oc == 0 and os_ == 0 and ns == 1 and bool(add_lines) and add_lines[0] == PARITY_CASES_HEADER
+        del_file = nc == 0 and ns == 0 and os_ == 1 and bool(del_lines) and del_lines[0] == PARITY_CASES_HEADER
+        if ((oc > 0 and os_ == 1) and not del_file) or ((nc > 0 and ns == 1) and not new_file):
             return False, set(), set(), f"{rel}: header changed"
-        for ln in del_lines + add_lines:
+        eff_del = del_lines[1:] if del_file else del_lines
+        eff_add = add_lines[1:] if new_file else add_lines
+        for ln in eff_del + eff_add:
             if not ln.strip():
                 continue
             cols = ln.split("\t")
@@ -1087,8 +1141,8 @@ def _analyze_parity_known_red(
     base_sha: str,
     head_sha: str,
     head_rows: dict[str, tuple[list[str], str]],
+    rel: str = "scripts/abi/parity-known-red.tsv",
 ) -> tuple[bool, set[str], set[str], str]:
-    rel = "scripts/abi/parity-known-red.tsv"
     diff_text = _git_diff_u0(repo, base_sha, head_sha, rel)
     if diff_text is None:
         return False, set(), set(), f"{rel}: diff unavailable"
@@ -1134,8 +1188,8 @@ def _analyze_parity_c(
     left_sha: str,
     head_sha: str,
     head_rows: dict[str, tuple[list[str], str]],
+    rel: str = "scripts/abi/parity.c",
 ) -> tuple[bool, set[str], set[str], str]:
-    rel = "scripts/abi/parity.c"
     diff_text = _git_diff_u0(repo, left_sha, head_sha, rel)
     if diff_text is None:
         return False, set(), set(), f"{rel}: diff unavailable"
@@ -1146,6 +1200,7 @@ def _analyze_parity_c(
     head_lines = (_git_show(repo, head_sha, rel) or "").splitlines()
     form_fn_re = re.compile(r"^static void f_(\w+)\(const row \*r\)")
     macro_form_re = re.compile(r"^(?:X?B?|MIXED|EDGE)_FORM\(f_(\w+),")
+    form_tag_re = re.compile(r"^// FORM: ([a-z][a-z0-9_]*)\b")
     static_fn_re = re.compile(r"^static\s+[A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
     static_var_re = re.compile(r"^static\s+(?:const\s+)?(?:struct\s*\{[^}]*\}\s*|[A-Za-z0-9_*\s]+)\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[|=|;)")
     any_top_re = re.compile(r"^(?:static\s+|int\s+main\(|#define\s+)")
@@ -1237,6 +1292,12 @@ def _analyze_parity_c(
     h_defs = index_defs(head_lines)
     forms: set[str] = set()
     for os_, oc, ns, nc, del_lines, add_lines in hunks:
+        for ln in del_lines + add_lines:
+            if ln.startswith("// FORM:"):
+                mt = form_tag_re.match(ln)
+                if not mt:
+                    return False, set(), set(), f"{rel}: malformed FORM header {ln[:40]!r}"
+                forms.add(mt.group(1))
         if not any(l.strip() and not l.strip().startswith("//") for l in del_lines + add_lines):
             continue
         for src_lines, defs, start_ln, count in ((base_lines, b_defs, os_, oc), (head_lines, h_defs, ns, nc)):
@@ -1406,7 +1467,7 @@ def _plan_pr_scopes(
             gpu_filters.add(GPU_TEST_FILE_MAP[p])
             continue
 
-        if p in HUB_FILES:
+        if p in HUB_FILES or _is_parity_cases_path(p) or _is_parity_known_red_path(p) or _is_parity_forms_path(p):
             hub_files_touched.append(p)
             continue
 
@@ -1433,8 +1494,8 @@ def _plan_pr_scopes(
         # line numbers belong to `left_sha`, not `base_sha`.
         left_sha = _git_merge_base(repo, base_sha, head_sha)
         for hp in hub_files_touched:
-            if hp == "scripts/abi/parity-cases.tsv":
-                ok, exps, rids, why = _analyze_parity_cases(repo, left_sha, head_sha, head_rows)
+            if _is_parity_cases_path(hp):
+                ok, exps, rids, why = _analyze_parity_cases(repo, left_sha, head_sha, head_rows, rel=hp)
                 if not ok:
                     return full(why)
                 parity_rows.update(rids)
@@ -1444,8 +1505,8 @@ def _plan_pr_scopes(
                 for e in exps:
                     if not any(e in head_rows[r][0] for r in rids if r in head_rows):
                         parity_exports.add(e)
-            elif hp == "scripts/abi/parity-known-red.tsv":
-                ok, exps, rids, why = _analyze_parity_known_red(repo, left_sha, head_sha, head_rows)
+            elif _is_parity_known_red_path(hp):
+                ok, exps, rids, why = _analyze_parity_known_red(repo, left_sha, head_sha, head_rows, rel=hp)
                 if not ok:
                     return full(why)
                 parity_rows.update(rids)
@@ -1454,8 +1515,8 @@ def _plan_pr_scopes(
                 if not ok:
                     return full(why)
                 gpu_filters.update(flts)
-            elif hp == "scripts/abi/parity.c":
-                ok, exps, rids, why = _analyze_parity_c(repo, left_sha, head_sha, head_rows)
+            elif hp == "scripts/abi/parity.c" or _is_parity_forms_path(hp):
+                ok, exps, rids, why = _analyze_parity_c(repo, left_sha, head_sha, head_rows, rel=hp)
                 if not ok:
                     return full(why)
                 parity_rows.update(rids)
@@ -1669,6 +1730,9 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "src/mlx_compat/array_format.zig",
     "src/mlx_compat/exports.zig",
     "scripts/abi/parity*",
+    "scripts/abi/cases/*.tsv",
+    "scripts/abi/known-red/*.tsv",
+    "scripts/abi/forms/*.c",
     "scripts/abi/values.h",
     "scripts/abi/callscan.py",
     "scripts/abi/opdiff.py",

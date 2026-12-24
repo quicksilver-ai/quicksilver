@@ -185,6 +185,8 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
+          python3 scripts/abi/parity.py --check
+          python3 scripts/abi/parity.py --selftest
           if [ "${CI_DOCS_ONLY:-false}" = "true" ]; then
             echo "docs-only PR: skipping zigcheck, package-deps-check, and fsopen-test builds"
           else
@@ -802,6 +804,8 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
+          python3 scripts/abi/parity.py --check
+          python3 scripts/abi/parity.py --selftest
           scripts/ci/run-test scripts/test-vl-d-c04.sh
 
       - name: Verify gate-runner receipts
