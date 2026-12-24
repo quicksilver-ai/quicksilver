@@ -3764,7 +3764,7 @@ const Storage = union(enum) {
     },
     view_of: struct {
         parent: *ArrayBox,
-        rel_byte_offset: usize = 0,
+        rel_byte_offset: isize = 0,
     },
     managed_payload: struct {
         /// Inline `GpuHold` owning the single `Hold`, `ResidencySlot`, and `evict -> commit ->
@@ -3988,13 +3988,13 @@ pub const ArrayBox = struct {
         while (true) {
             if (self.mat_state.load(.acquire) == 0) return;
 
-            // Walk to root and sum relative byte offsets across every `.view_of` hop.
+            // Walk to root and sum signed relative byte offsets across every `.view_of` hop.
             var cur = self;
-            var total_rel_offset: usize = 0;
+            var total_rel_offset: isize = 0;
             while (true) {
                 switch (cur.storage) {
                     .view_of => |v| {
-                        total_rel_offset = std.math.add(usize, total_rel_offset, v.rel_byte_offset) catch return ext.Error.InvalidShape;
+                        total_rel_offset = std.math.add(isize, total_rel_offset, v.rel_byte_offset) catch return ext.Error.InvalidShape;
                         cur = v.parent;
                     },
                     else => break,
@@ -4122,12 +4122,12 @@ pub const ArrayBox = struct {
     }
 
     /// Requires `g_lazy_mat_mu` held. Syncs `self._tensor_raw` from materialized root `rb`
-    /// plus `total_rel_offset` and publishes `self.mat_state = 0`.
-    fn syncViewFromMaterializedRootLocked(self: *ArrayBox, rb: *const ArrayBox, total_rel_offset: usize) ext.Error!void {
+    /// plus signed `total_rel_offset` and publishes `self.mat_state = 0`.
+    fn syncViewFromMaterializedRootLocked(self: *ArrayBox, rb: *const ArrayBox, total_rel_offset: isize) ext.Error!void {
         if (self != rb) {
             try adoptMaterializedBackingLocked(&self._tensor_raw, rb);
             if (total_rel_offset != 0) {
-                self._tensor_raw = try self._tensor_raw.advanceBytes(total_rel_offset);
+                self._tensor_raw = try self._tensor_raw.shiftBytes(total_rel_offset);
             }
         }
         self.mat_state.store(0, .release);
@@ -4195,13 +4195,15 @@ pub const ArrayBox = struct {
     /// (walks `.view_of` chains, matching Stock MLX's `array.data_size() * itemsize` minus offset).
     fn backingAvailBytes(self: *const ArrayBox) u64 {
         var cur: *const ArrayBox = self;
-        var rel_off: u64 = 0;
+        var rel_off: i128 = 0;
         var depth: u32 = 0;
         while (cur.storage == .view_of) : (depth += 1) {
             if (depth >= 64) return 0;
-            rel_off = std.math.add(u64, rel_off, cur.storage.view_of.rel_byte_offset) catch return 0;
+            rel_off += cur.storage.view_of.rel_byte_offset;
             cur = cur.storage.view_of.parent;
         }
+        if (rel_off < 0) return 0;
+        const rel_off_u64 = std.math.cast(u64, rel_off) orelse return 0;
         const m = cur.toLogicalConst().meta();
         const elem_bytes: u64 = m.byteSize();
         var elems: u64 = 1;
@@ -4210,7 +4212,7 @@ pub const ArrayBox = struct {
             elems = std.math.mul(u64, elems, dim) catch return 0;
         }
         const root_bytes = std.math.mul(u64, elems, elem_bytes) catch return 0;
-        return if (root_bytes >= rel_off) root_bytes - rel_off else 0;
+        return if (root_bytes >= rel_off_u64) root_bytes - rel_off_u64 else 0;
     }
 
     fn makeCompileArgProxy(backing: *ArrayBox, tape: *CompileTape, arg_idx: u8) ext.Error!*ArrayBox {
@@ -4294,11 +4296,11 @@ pub const ArrayBox = struct {
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
         if (self.mat_state.load(.acquire) == 0) return false;
         var cur = self;
-        var total_rel_offset: usize = 0;
+        var total_rel_offset: isize = 0;
         while (true) {
             switch (cur.storage) {
                 .view_of => |v| {
-                    total_rel_offset = std.math.add(usize, total_rel_offset, v.rel_byte_offset) catch return true;
+                    total_rel_offset = std.math.add(isize, total_rel_offset, v.rel_byte_offset) catch return true;
                     cur = v.parent;
                 },
                 .lazy_init => return true,
@@ -4904,7 +4906,7 @@ fn requireViewableBacking(parent: *ArrayBox, target_elem_count: usize) ext.Error
     }
 }
 
-fn makeViewBoxWithOffset(parent: *ArrayBox, t: ext.Tensor, rel_byte_offset: usize) ext.Error!*ArrayBox {
+fn makeViewBoxWithOffset(parent: *ArrayBox, t: ext.Tensor, rel_byte_offset: isize) ext.Error!*ArrayBox {
     _ = try toQsDType(parent.logical_dtype);
     try requireViewableBacking(parent, t.elemCount());
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
@@ -4948,7 +4950,7 @@ fn makeLogicalViewWithOffset(
     parent: *LogicalBox,
     new_layout: TensorLayout,
     logical_dtype: mlx_dtype,
-    rel_byte_offset: usize,
+    rel_byte_offset: isize,
 ) ext.Error!*LogicalBox {
     const p = parent.raw();
     try requireViewableBacking(p, new_layout.elemCount());
@@ -4960,8 +4962,8 @@ fn makeLogicalViewWithOffset(
     }
     const parent_needs_sync = (p.mat_state.load(.acquire) != 0);
     var vt = p.viewBaseTensor();
-    if (!parent_needs_sync and rel_byte_offset > 0) {
-        vt = try vt.advanceBytes(rel_byte_offset);
+    if (!parent_needs_sync and rel_byte_offset != 0) {
+        vt = try vt.shiftBytes(rel_byte_offset);
     }
     vt.ndim = new_layout.ndim;
     vt.shape = new_layout.shape;
@@ -5126,7 +5128,7 @@ pub fn makeComplexOrLogicalViewWithOffset(
     parent: *LogicalBox,
     new_layout: TensorLayout,
     logical_dtype: mlx_dtype,
-    rel_byte_offset: usize,
+    rel_byte_offset: isize,
 ) ext.Error!*LogicalBox {
     return makeLogicalViewWithOffset(parent, new_layout, logical_dtype, rel_byte_offset);
 }
@@ -6907,7 +6909,8 @@ pub const NativeGraph = struct {
                 const in_box = in_boxes[pid];
                 const in_t = try in_box.gpuTensor();
                 const t = try os.resolvePatchView(in_t);
-                const view = try makeViewBoxWithOffset(in_box, t, os.patchRelOffset());
+                const rel_off = std.math.cast(isize, os.patchRelOffset()) orelse return ext.Error.InvalidShape;
+                const view = try makeViewBoxWithOffset(in_box, t, rel_off);
                 if (self.input_is_write.items[pid]) {
                     view.markWritten(ep);
                 } else {
@@ -7090,7 +7093,8 @@ pub const NativeGraph = struct {
                 const in_box = in_boxes[pid];
                 const in_t = try in_box.gpuTensor();
                 const t = try os.resolvePatchView(in_t);
-                const view = try makeViewBoxWithOffset(in_box, t, os.patchRelOffset());
+                const rel_off = std.math.cast(isize, os.patchRelOffset()) orelse return ext.Error.InvalidShape;
+                const view = try makeViewBoxWithOffset(in_box, t, rel_off);
                 if (self.input_is_write.items[pid]) {
                     view.markWritten(ep);
                 } else {
@@ -12618,7 +12622,8 @@ pub fn mlx_as_strided(
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[as_strided] float64 is not supported on the GPU");
     const base_box = ensureContiguousLogical(src) catch |err_val| return failOpErr("mlx_as_strided", err_val, &.{a});
     defer base_box.release();
-    const delta_bytes = std.math.mul(usize, offset, base_box.meta().byteSize()) catch |err_val| return failOpErr("mlx_as_strided", err_val, &.{a});
+    const delta_bytes_u = std.math.mul(usize, offset, base_box.meta().byteSize()) catch |err_val| return failOpErr("mlx_as_strided", err_val, &.{a});
+    const delta_bytes = std.math.cast(isize, delta_bytes_u) orelse return failOpErr("mlx_as_strided", ext.Error.InvalidShape, &.{a});
     var out_shape: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
     if (shape_num > 0) {
@@ -12821,10 +12826,10 @@ pub fn mlx_slice(
         }
     }
 
-    var byte_delta: usize = 0;
+    var byte_delta: isize = 0;
     if (!is_empty) {
-        if (elem_off < 0) return failOp("mlx_slice", "negative offset", &.{a});
-        byte_delta = std.math.mul(usize, @as(usize, @intCast(elem_off)), src.meta().byteSize()) catch |err_val| return failOpErr("mlx_slice", err_val, &.{a});
+        byte_delta = std.math.cast(isize, @as(i128, elem_off) * @as(i128, src.meta().byteSize())) orelse
+            return failOpErr("mlx_slice", ext.Error.InvalidShape, &.{a});
     }
 
     const new_layout = sliceViewLayout(src.layout(), out_shape[0..nd], out_strides[0..nd]);
@@ -12951,8 +12956,8 @@ pub fn mlx_slice_update(
         out_elem_off += starts_arr[d] * out.meta().strides[d];
         slice_out_strides[d] = out.meta().strides[d] * steps_arr[d];
     }
-    if (out_elem_off < 0) return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
-    const out_byte_off = std.math.mul(usize, @intCast(out_elem_off), out.meta().dtype.byteSize()) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+    const out_byte_off = std.math.cast(isize, @as(i128, out_elem_off) * @as(i128, out.meta().dtype.byteSize())) orelse
+        return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
     const dt = src.meta().dtype;
     const plan = stock_copy.planCopy(
         dt,
@@ -12966,11 +12971,14 @@ pub fn mlx_slice_update(
         false,
     ) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: usize, pl: stock_copy.CopyPlan) ext.Error!void {
-            return stock_copy.encodeCopyInplace(ctx, enc, ut, try ot.advanceBytes(off_b), &pl);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: isize, dims: [ext.types.MAX_DIMS]i32, out_st: [ext.types.MAX_DIMS]i64, pl: stock_copy.CopyPlan) ext.Error!void {
+            var dst_t = try ot.shiftBytes(off_b);
+            dst_t.shape = dims;
+            dst_t.strides = out_st;
+            return stock_copy.encodeCopyInplace(ctx, enc, ut, dst_t, &pl);
         }
     };
-    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr })), out.outputTensor(), out_byte_off, plan }) catch {
+    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr })), out.outputTensor(), out_byte_off, slice_dims, slice_out_strides, plan }) catch {
         return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
     };
     assignRetained(res, out);
@@ -13212,7 +13220,6 @@ pub fn mlx_slice_update_inplace(
     // including on empty slices (`total_elems == 0`) and donated `mlx_slice_update` paths.
     if (!broadcastsInto(upd, slice_dims[0..nd])) return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
     if (total_elems == 0) return 0;
-    if (out_elem_off < 0) return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
 
     // Broadcast `upd` to `slice_dims`
     var upd_bcast_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
@@ -13233,7 +13240,8 @@ pub fn mlx_slice_update_inplace(
     }
 
     const dt = dst_box.meta().dtype;
-    const out_byte_off = std.math.mul(usize, @intCast(out_elem_off), dt.byteSize()) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
+    const out_byte_off = std.math.cast(isize, @as(i128, out_elem_off) * @as(i128, dt.byteSize())) orelse
+        return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
     const plan = stock_copy.planCopy(
         dt,
         dt,
@@ -13246,12 +13254,15 @@ pub fn mlx_slice_update_inplace(
         false,
     ) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
     const RunnerInplace = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: usize, pl: stock_copy.CopyPlan) ext.Error!void {
-            return stock_copy.encodeCopyInplace(ctx, enc, ut, try ot.advanceBytes(off_b), &pl);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: isize, dims: [ext.types.MAX_DIMS]i32, out_st: [ext.types.MAX_DIMS]i64, pl: stock_copy.CopyPlan) ext.Error!void {
+            var dst_t = try ot.shiftBytes(off_b);
+            dst_t.shape = dims;
+            dst_t.strides = out_st;
+            return stock_copy.encodeCopyInplace(ctx, enc, ut, dst_t, &pl);
         }
     };
     const est_threads: u32 = @intCast(@min(total_elems, std.math.maxInt(u32)));
-    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), (dst_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), out_byte_off, plan }) catch {
+    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), (dst_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), out_byte_off, slice_dims, slice_out_strides, plan }) catch {
         return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
     };
     return 0;
@@ -20970,7 +20981,7 @@ fn runStrideTwoTransposeConv(in: *ArrayBox, wt: *ArrayBox, dims: []const i32) ex
         };
         l.shape[0] = std.math.cast(i32, l.data_size) orelse return ext.Error.InvalidShape;
         l.strides[0] = 1;
-        const offset = phase * @as(usize, @intCast(C)) * dt.byteSize();
+        const offset = std.math.cast(isize, phase * @as(usize, @intCast(C)) * dt.byteSize()) orelse return ext.Error.InvalidShape;
         const wt_phase = (try makeLogicalViewWithOffset(wt.toLogical(), l, wt.logical_dtype, offset)).raw();
         defer wt_phase.release();
         const phase_out = try convSteelMatmul(in, wt_phase, &phase_shape, .{

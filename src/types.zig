@@ -271,6 +271,20 @@ pub const TensorLoc = union(enum) {
         return @ptrFromInt(addr);
     }
 
+    inline fn checkedShiftOffset(cur: usize, delta: isize) Error!usize {
+        if (delta >= 0) {
+            return std.math.add(usize, cur, @intCast(delta)) catch return Error.InvalidShape;
+        }
+        const mag: usize = @intCast(-@as(i128, delta));
+        return std.math.sub(usize, cur, mag) catch return Error.InvalidShape;
+    }
+
+    inline fn checkedShiftPtr(ptr: [*]u8, delta: isize) Error![*]u8 {
+        const addr = try checkedShiftOffset(@intFromPtr(ptr), delta);
+        if (addr == 0) return Error.InvalidShape;
+        return @ptrFromInt(addr);
+    }
+
     /// Single overflow-checked advance across every active field of `TensorLoc` (`#1155`).
     pub fn advanceBytes(self: TensorLoc, delta: usize) Error!TensorLoc {
         return switch (self) {
@@ -308,6 +322,34 @@ pub const TensorLoc = union(enum) {
                     .rel_offset = next_rel,
                 } };
             },
+        };
+    }
+
+    /// Signed overflow/underflow-checked byte shift across every active field of `TensorLoc`
+    /// (`#1484`). Non-negative shifts delegate to `advanceBytes`. Negative shifts are permitted on
+    /// `.buffer`, `.buffer_patch`, and `.host` provided `byte_offset` (and `.buffer_patch`
+    /// `rel_offset`) stay `>= 0` and `host_ptr` does not underflow; `.none`, `.inline_bytes`,
+    /// `.inline_patch`, and `.patch_only` fail closed with `Error.InvalidShape`.
+    pub fn shiftBytes(self: TensorLoc, delta: isize) Error!TensorLoc {
+        if (delta >= 0) return self.advanceBytes(@intCast(delta));
+        return switch (self) {
+            .none, .inline_bytes, .inline_patch, .patch_only => Error.InvalidShape,
+            .buffer => |b| .{ .buffer = .{
+                .buf = b.buf,
+                .byte_offset = try checkedShiftOffset(b.byte_offset, delta),
+                .host_ptr = if (b.host_ptr) |hp| try checkedShiftPtr(hp, delta) else null,
+            } },
+            .host => |h| .{ .host = .{
+                .ptr = try checkedShiftPtr(h.ptr, delta),
+                .byte_offset = try checkedShiftOffset(h.byte_offset, delta),
+            } },
+            .buffer_patch => |bp| .{ .buffer_patch = .{
+                .buf = bp.buf,
+                .byte_offset = try checkedShiftOffset(bp.byte_offset, delta),
+                .host_ptr = if (bp.host_ptr) |hp| try checkedShiftPtr(hp, delta) else null,
+                .id = bp.id,
+                .rel_offset = try checkedShiftOffset(bp.rel_offset, delta),
+            } },
         };
     }
 
@@ -548,6 +590,14 @@ pub const Tensor = struct {
     pub fn advanceBytes(self: Tensor, delta: usize) Error!Tensor {
         var next = self;
         next.tensor_loc = try self.tensor_loc.advanceBytes(delta);
+        return next;
+    }
+
+    /// Signed overflow/underflow-checked byte shift across every active field of `tensor_loc`
+    /// (`#1484`).
+    pub fn shiftBytes(self: Tensor, delta: isize) Error!Tensor {
+        var next = self;
+        next.tensor_loc = try self.tensor_loc.shiftBytes(delta);
         return next;
     }
 
@@ -1025,6 +1075,81 @@ test "#1155 Commit 1: TensorLoc variants, checked advanceBytes/advanceForReplay,
     try std.testing.expectEqual(@as(?u16, 5), rec_ip.patchId());
     try std.testing.expectEqual(@as(usize, 8), rec_ip.patchRelOffset());
     try std.testing.expectEqual(@as(usize, 12), rec_ip.inlineBytes().?.len);
+}
+
+test "#1484: TensorLoc.shiftBytes and Tensor.shiftBytes signed shifts and underflow refusals" {
+    const fake_buf: *anyopaque = @ptrFromInt(0x1000_0000);
+    var host_mem: [64]u8 = @splat(0);
+
+    // 1. .buffer: positive shift delegates to advanceBytes; negative shift stays >= 0; underflow & minInt refused.
+    const buf0 = try TensorLoc.rebindBuffer(fake_buf, &host_mem, 24);
+    const buf_pos = try buf0.shiftBytes(8);
+    try std.testing.expectEqual(@as(usize, 32), buf_pos.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 32, @intFromPtr(buf_pos.hostPtr().?));
+    const buf_zero = try buf_pos.shiftBytes(0);
+    try std.testing.expectEqual(buf_pos, buf_zero);
+    const buf_neg = try buf_pos.shiftBytes(-12);
+    try std.testing.expectEqual(@as(usize, 20), buf_neg.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 20, @intFromPtr(buf_neg.hostPtr().?));
+    const buf_back0 = try buf_neg.shiftBytes(-20);
+    try std.testing.expectEqual(@as(usize, 0), buf_back0.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem), @intFromPtr(buf_back0.hostPtr().?));
+    try std.testing.expectError(Error.InvalidShape, buf_back0.shiftBytes(-1));
+    try std.testing.expectError(Error.InvalidShape, buf_neg.shiftBytes(-21));
+    try std.testing.expectError(Error.InvalidShape, buf_neg.shiftBytes(std.math.minInt(isize)));
+
+    // .buffer with null host_ptr: negative shift updates byte_offset and refuses underflow.
+    const buf_no_hp = try TensorLoc.rebindBuffer(fake_buf, null, 16);
+    const buf_no_hp_neg = try buf_no_hp.shiftBytes(-16);
+    try std.testing.expectEqual(@as(usize, 0), buf_no_hp_neg.byteOffset());
+    try std.testing.expectEqual(@as(?[*]u8, null), buf_no_hp_neg.hostPtr());
+    try std.testing.expectError(Error.InvalidShape, buf_no_hp_neg.shiftBytes(-4));
+
+    // 2. .host: positive and negative shifts update ptr + byte_offset together; underflow refused.
+    const host0 = TensorLoc.initHost(&host_mem);
+    const host_pos = try host0.shiftBytes(24);
+    try std.testing.expectEqual(@as(usize, 24), host_pos.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 24, @intFromPtr(host_pos.hostPtr().?));
+    const host_neg = try host_pos.shiftBytes(-8);
+    try std.testing.expectEqual(@as(usize, 16), host_neg.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 16, @intFromPtr(host_neg.hostPtr().?));
+    try std.testing.expectError(Error.InvalidShape, host_neg.shiftBytes(-17));
+    try std.testing.expectError(Error.InvalidShape, host0.shiftBytes(-1));
+
+    // 3. .buffer_patch: negative shift allowed while byte_offset AND rel_offset stay >= 0.
+    const bp0 = try buf0.withPatch(9);
+    const bp_adv = try bp0.shiftBytes(16);
+    try std.testing.expectEqual(@as(usize, 40), bp_adv.byteOffset());
+    try std.testing.expectEqual(@as(usize, 16), bp_adv.patchRelOffset());
+    const bp_neg = try bp_adv.shiftBytes(-12);
+    try std.testing.expectEqual(@as(usize, 28), bp_neg.byteOffset());
+    try std.testing.expectEqual(@as(usize, 4), bp_neg.patchRelOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 28, @intFromPtr(bp_neg.hostPtr().?));
+    // Refused when rel_offset would underflow even though byte_offset >= 0.
+    try std.testing.expectError(Error.InvalidShape, bp_neg.shiftBytes(-8));
+
+    // 4. .none, .inline_bytes, .inline_patch, .patch_only: negative shifts fail closed.
+    const none_loc: TensorLoc = .none;
+    try std.testing.expectEqual(none_loc, try none_loc.shiftBytes(0));
+    try std.testing.expectError(Error.InvalidShape, none_loc.shiftBytes(-4));
+
+    const inl = try TensorLoc.initInlineBytes(host_mem[0..32]);
+    const inl_pos = try inl.shiftBytes(8);
+    try std.testing.expectEqual(@as(usize, 24), inl_pos.inlineBytes().?.len);
+    try std.testing.expectError(Error.InvalidShape, inl_pos.shiftBytes(-4));
+
+    const ip = try (try inl.withPatch(2)).shiftBytes(8);
+    try std.testing.expectError(Error.InvalidShape, ip.shiftBytes(-4));
+
+    const po = try (try none_loc.withPatch(4)).shiftBytes(8);
+    try std.testing.expectError(Error.InvalidShape, po.shiftBytes(-4));
+
+    // 5. Tensor.shiftBytes wrapper round-trip and underflow refusal.
+    const t0 = try Tensor.initContiguous(fake_buf, 16, host_mem[16..].ptr, &.{ 2, 3 }, .float32);
+    const t_neg = try t0.shiftBytes(-8);
+    try std.testing.expectEqual(@as(usize, 8), t_neg.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 8, @intFromPtr(t_neg.hostPtr().?));
+    try std.testing.expectError(Error.InvalidShape, t_neg.shiftBytes(-12));
 }
 
 /// Exact IEEE-754 RNE float32 -> bfloat16 (canonical implementation in `quickformats`).
