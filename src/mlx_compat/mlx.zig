@@ -4084,13 +4084,20 @@ pub const ArrayBox = struct {
             real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
             real_box_in.meta().isRowContiguous() and
             real_box_in.data_size >= target_box.meta().elemCount());
+        if (real_box_in._tensor_raw.dtype != target_box._tensor_raw.dtype) {
+            real_box_in.release();
+            return ext.Error.InvalidDType;
+        }
         if (!same_layout and !both_row_contig) {
-            const contig = copyBoxContiguous(real_box_in) catch |err| {
+            const copied = (if (target_box.layout_flags.row_contiguous)
+                copyBoxContiguous(real_box_in)
+            else
+                copyBoxToLayout(real_box_in, target_box.layout())) catch |err| {
                 real_box_in.release();
                 return err;
             };
             real_box_in.release();
-            return contig;
+            return copied;
         }
         return real_box_in;
     }
@@ -4882,6 +4889,16 @@ fn makeLazyInitBox(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Er
     box.initContiguousLayout();
     box.assertDTypeInvariant();
     box.syncStridesU();
+    return box;
+}
+
+fn makeLazyInitBoxWithLayout(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec, layout_opt: ?TensorLayout) ext.Error!*ArrayBox {
+    const box = try makeLazyInitBox(dims, dt, spec);
+    if (layout_opt) |l| {
+        if (l.flags.contiguous and l.data_size == box.meta().elemCount()) {
+            box.setOutputLayout(l);
+        }
+    }
     return box;
 }
 
@@ -9629,7 +9646,7 @@ fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array)
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileUnary", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dt, spec) catch {
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dt, spec, ab.layout()) catch {
         spec.deinit();
         return failOp("tryRecordCompileUnary", "invalid argument", &.{a});
     };
@@ -9664,7 +9681,7 @@ fn tryRecordCompileAstype(res: *mlx_array, a: mlx_array, dst_dt: ext.DType) ?c_i
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dst_dt, spec) catch |err_val| {
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dst_dt, spec, ab.layout()) catch |err_val| {
         spec.deinit();
         return failOpErr("mlx_astype", err_val, &.{a});
     };
@@ -9711,7 +9728,10 @@ fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileBinary", err_val, &.{ a, b });
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(bc.shape[0..bc.ndim], dt, spec) catch {
+    const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
+    const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
+    const bopt = stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
+    const out_box = makeLazyInitBoxWithLayout(bc.shape[0..bc.ndim], dt, spec, binaryOutputLayout(bopt, la, lb)) catch {
         spec.deinit();
         return failOp("tryRecordCompileBinary", "invalid argument", &.{ a, b });
     };
@@ -11196,6 +11216,33 @@ pub fn copyBoxDispatchCountForTest() u64 {
         if (!@import("builtin").is_test) @compileError("copyBoxDispatchCountForTest is test-only");
     }
     return g_copy_box_dispatches_for_test.load(.monotonic);
+}
+
+/// Copies `src` into a newly allocated buffer with exact `target_layout` strides (used when
+/// binding a mismatched materialized tensor onto a non-row-contiguous dense lazy box, #1478).
+fn copyBoxToLayout(src: *ArrayBox, target_layout: TensorLayout) ext.Error!*ArrayBox {
+    const dt = src.meta().dtype;
+    const total = src.meta().elemCount();
+    if (total == 0) return allocOutputBox(src.meta().shapeSlice(), dt);
+    if (!target_layout.flags.contiguous or target_layout.data_size != total) return ext.Error.InvalidShape;
+    const nd: usize = src.meta().ndim;
+    const plan = try stock_copy.planCopy(
+        dt,
+        dt,
+        src.meta().shape[0..nd],
+        src.meta().strides[0..nd],
+        target_layout.strides[0..nd],
+        src.data_size,
+        target_layout.data_size,
+        .GeneralGeneral,
+        false,
+    );
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
+        }
+    };
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = dt, .layout = target_layout }, Runner.run, .{ try src.gpuTensor(), plan });
 }
 
 fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
