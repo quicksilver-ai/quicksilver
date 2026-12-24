@@ -19,6 +19,7 @@ const std = @import("std");
 const lifecycle = @import("qslifecycle");
 const tree_mod = @import("tree.zig");
 const verify_mod = @import("verify.zig");
+const drafters_mod = @This();
 
 pub const Handle = lifecycle.Handle;
 const SlotTable = lifecycle.SlotTable;
@@ -116,6 +117,183 @@ pub const ControllerHooks = struct {
         op: *SlotKvOp,
     ) void,
 };
+
+// ── Best-First Marginal-EV Speculative Tree Expansion ────────────────────────
+
+/// Budget and marginal expected-value (EV) pruning controls for `expandBestFirstTree`.
+pub const TreeBudget = struct {
+    /// Maximum total nodes in the expanded tree including root (`1..MAX_TREE_NODES`).
+    max_nodes: u16 = 8,
+    /// Maximum direct children allowed per parent node.
+    max_children: u16 = 3,
+    /// Minimum node count before marginal-EV pruning can stop expansion early.
+    min_nodes: u16 = 3,
+    /// Marginal target-verification latency per added node in ms (`0.0` disables EV pruning).
+    step_cost_ms: f32 = 1.40,
+    /// Fixed target-verification latency floor in ms.
+    base_cost_ms: f32 = 7.5,
+};
+
+/// Edge-probability calibration parameters for `expandBestFirstTree`.
+pub const EdgeCalibration = struct {
+    /// Power-law exponent applied to raw edge probability (`p^slope`; `1.0` = uncalibrated).
+    slope: f32 = 1.0,
+    /// Multiplicative per-step discount applied at depths `d > 0` (`1.0` = no decay).
+    decay: f32 = 1.0,
+    /// Caller metadata flag indicating whether `edge_probs` carry full-vocab true mass
+    /// rather than top-k renormalized probabilities.
+    true_mass: bool = false,
+};
+
+/// Model-agnostic best-first marginal-EV speculative tree expansion from pairwise
+/// transition probabilities `(cand_tokens, edge_probs)` into a topologically ordered `TreeDraft`.
+///
+/// Layout:
+/// - `cand_tokens`: `[depth_cap, top_k]` candidate token IDs per depth `d in 0..depth_cap`.
+/// - `edge_probs`: `[depth_cap, top_k, top_k]` transition probabilities where
+///   `edge_probs[(d * top_k + parent_slot) * top_k + j]` is `P(cand_tokens[d, j] | parent_slot)`
+///   (root uses `d = 0, parent_slot = 0`).
+///
+/// Invariants:
+/// - Bit-exact `f64` cumulative score & marginal-EV cutoff parity with `mlx-serve` `buildBestFirstTreeEv`.
+/// - Deterministic strict `>` tie-breaking in ascending `(parent_idx, cand_idx)` order.
+/// - Per-parent sibling deduplication and stop-token leaf termination.
+/// - Topological ordering (`parent < idx`), depths, and 512-bit ancestor masks maintained by `TreeDraft`.
+/// - Fail-closed validation leaves `out_tree` untouched on error.
+pub fn expandBestFirstTree(
+    anchor_token: i32,
+    cand_tokens: []const i32,
+    edge_probs: []const f32,
+    depth_cap: usize,
+    top_k: usize,
+    budget: TreeBudget,
+    calib: EdgeCalibration,
+    stop_tokens: []const i32,
+    out_tree: *tree_mod.TreeDraft,
+) DrafterError!void {
+    if (budget.max_nodes == 0 or budget.max_nodes > MAX_TREE_NODES) return DrafterError.InvalidConfig;
+    if (!std.math.isFinite(budget.step_cost_ms) or budget.step_cost_ms < 0.0) return DrafterError.InvalidConfig;
+    if (!std.math.isFinite(budget.base_cost_ms) or budget.base_cost_ms < 0.0) return DrafterError.InvalidConfig;
+    if (!std.math.isFinite(calib.slope) or calib.slope < 0.0) return DrafterError.InvalidConfig;
+    if (!std.math.isFinite(calib.decay) or calib.decay < 0.0) return DrafterError.InvalidConfig;
+
+    if (depth_cap > 0 and top_k > 0) {
+        const cands_need = std.math.mul(usize, depth_cap, top_k) catch return DrafterError.InvalidShape;
+        const probs_need = std.math.mul(usize, cands_need, top_k) catch return DrafterError.InvalidShape;
+        if (cand_tokens.len < cands_need or edge_probs.len < probs_need) return DrafterError.InvalidShape;
+    }
+
+    out_tree.resetWithProb(anchor_token, 1.0);
+    out_tree.nodes[0].log_prob = 1.0;
+
+    if (depth_cap == 0 or top_k == 0 or budget.max_nodes == 1 or budget.max_children == 0) {
+        return;
+    }
+
+    const target_w: u16 = @min(budget.max_nodes, @as(u16, @intCast(MAX_TREE_NODES)));
+
+    var cand_slot: [MAX_TREE_NODES]usize = @splat(0);
+    var scores: [MAX_TREE_NODES]f64 = @splat(0.0);
+    var child_cnt: [MAX_TREE_NODES]u16 = @splat(0);
+    var first_child: [MAX_TREE_NODES]u16 = @splat(tree_mod.NO_PARENT);
+    var next_sibling: [MAX_TREE_NODES]u16 = @splat(tree_mod.NO_PARENT);
+    var active_parents: [tree_mod.ANCESTOR_WORDS]u64 = @splat(0);
+
+    scores[0] = 1.0;
+    active_parents[0] = 1;
+    var ev_sum: f64 = 1.0;
+
+    const no_calib = (calib.slope == 1.0 and calib.decay == 1.0);
+    const slope_f64: f64 = @floatCast(calib.slope);
+    const decay_f64: f64 = @floatCast(calib.decay);
+
+    while (out_tree.len < target_w) {
+        var found = false;
+        var best_u: u16 = 0;
+        var best_j: usize = 0;
+        var best_tok: i32 = 0;
+        var best_sc: f64 = -1.0;
+        var best_raw_p: f32 = 0.0;
+
+        for (0..tree_mod.ANCESTOR_WORDS) |word_idx| {
+            var word = active_parents[word_idx];
+            while (word != 0) {
+                const bit: u6 = @intCast(@ctz(word));
+                word &= word - 1;
+                const u: u16 = @intCast((word_idx << 6) | @as(usize, bit));
+                const d: usize = out_tree.nodes[u].depth;
+                const cand_base = d * top_k;
+                const row_off = (cand_base + cand_slot[u]) * top_k;
+                const parent_score = scores[u];
+                const depth_decay: f64 = if (d > 0) decay_f64 else 1.0;
+
+                var had_valid_cand = false;
+                for (0..top_k) |j| {
+                    const tok = cand_tokens[cand_base + j];
+                    var dup = false;
+                    var ci = first_child[u];
+                    while (ci != tree_mod.NO_PARENT) : (ci = next_sibling[ci]) {
+                        if (out_tree.nodes[ci].token_id == tok) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+
+                    const p_raw_f32 = edge_probs[row_off + j];
+                    const p_raw: f64 = @floatCast(p_raw_f32);
+                    if (!std.math.isFinite(p_raw) or p_raw <= 0.0) continue;
+
+                    had_valid_cand = true;
+                    const edge_w: f64 = if (no_calib)
+                        p_raw
+                    else
+                        std.math.pow(f64, @max(p_raw, 1e-12), slope_f64) * depth_decay;
+                    const sc = parent_score * edge_w;
+                    if (!found or sc > best_sc) {
+                        found = true;
+                        best_u = u;
+                        best_j = j;
+                        best_tok = tok;
+                        best_sc = sc;
+                        best_raw_p = p_raw_f32;
+                    }
+                }
+
+                if (!had_valid_cand) {
+                    active_parents[word_idx] &= ~(@as(u64, 1) << bit);
+                }
+            }
+        }
+
+        if (!found) break;
+
+        if (budget.step_cost_ms > 0.0 and out_tree.len >= budget.min_nodes) {
+            const cur_cost = @as(f64, budget.base_cost_ms) + @as(f64, @floatFromInt(out_tree.len)) * @as(f64, budget.step_cost_ms);
+            const min_gain = (ev_sum * @as(f64, budget.step_cost_ms)) / cur_cost;
+            if (best_sc < min_gain) break;
+        }
+
+        const idx = out_tree.addChildWithScore(best_u, best_tok, best_raw_p, @floatCast(best_sc)) catch unreachable;
+        cand_slot[idx] = best_j;
+        scores[idx] = best_sc;
+        child_cnt[idx] = 0;
+
+        next_sibling[idx] = first_child[best_u];
+        first_child[best_u] = idx;
+        child_cnt[best_u] += 1;
+        if (child_cnt[best_u] >= budget.max_children) {
+            active_parents[@as(usize, best_u) >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(best_u & 63)));
+        }
+
+        const is_stop = (std.mem.indexOfScalar(i32, stop_tokens, best_tok) != null);
+        if (!is_stop and @as(usize, out_tree.nodes[idx].depth) < depth_cap) {
+            active_parents[@as(usize, idx) >> 6] |= (@as(u64, 1) << @as(u6, @intCast(idx & 63)));
+        }
+
+        ev_sum += best_sc;
+    }
+}
 
 // ── 1. DFlash2 Block-Diffusion Drafter Controller ────────────────────────────
 
@@ -350,6 +528,36 @@ pub const DFlash2Controller = struct {
         }
 
         out_tree.* = try raw_tree.preorderFlatten(null);
+    }
+
+    /// Expand a best-first marginal-EV speculative tree from `(cand_tokens, edge_probs)`,
+    /// capping `budget.max_nodes` at `self.cfg.max_tree_nodes`.
+    pub fn expandBestFirstTree(
+        self: *const DFlash2Controller,
+        anchor_token: i32,
+        cand_tokens: []const i32,
+        edge_probs: []const f32,
+        depth_cap: usize,
+        top_k: usize,
+        budget: TreeBudget,
+        calib: EdgeCalibration,
+        stop_tokens: []const i32,
+        out_tree: *tree_mod.TreeDraft,
+    ) DrafterError!void {
+        if (budget.max_nodes == 0 or budget.max_nodes > MAX_TREE_NODES) return DrafterError.InvalidConfig;
+        var eff_budget = budget;
+        eff_budget.max_nodes = @min(budget.max_nodes, self.cfg.max_tree_nodes);
+        return drafters_mod.expandBestFirstTree(
+            anchor_token,
+            cand_tokens,
+            edge_probs,
+            depth_cap,
+            top_k,
+            eff_budget,
+            calib,
+            stop_tokens,
+            out_tree,
+        );
     }
 
     const vtable = DrafterVTable{
