@@ -2,7 +2,7 @@
 //! `compile_groups.zig` against MLX's own passes: both get the same graph, and what they decide must be the same text.
 
 const std = @import("std");
-const cg = @import("compile_groups.zig");
+const cg = @import("quicksilver").mlx.compile_groups;
 
 extern fn mlx_oracle_primitive(i: c_int, name: *[*:0]const u8, fusable: *c_int, broadcast: *c_int, noop: *c_int) c_int;
 extern fn mlx_oracle_plan(g: [*]const i64, out: [*]u8, cap: usize) c_long;
@@ -65,6 +65,17 @@ fn describe(a: std.mem.Allocator, p: cg.Plan) ![]const u8 {
         try t.print("\n", .{});
     }
     try t.ids("return", p, p.outputs);
+    try t.print("\nrun", .{});
+    const nodes = try a.alloc(cg.Node, p.steps.len);
+    for (p.steps, nodes) |step, *n| n.* = switch (step) {
+        .group => |k| .{ .inputs = k.inputs, .outputs = k.outputs },
+        // An argument or a constant is made by nothing.
+        .array => |id| if (p.arrays[id].op == null) .{ .inputs = &.{}, .outputs = &.{} } else .{
+            .inputs = p.arrays[id].inputs,
+            .outputs = if (p.arrays[id].outputs.len > 0) p.arrays[id].outputs else try a.dupe(cg.ArrayId, &.{id}),
+        },
+    };
+    for (try cg.runOrder(a, nodes, p.outputs, p.arrays.len)) |i| try t.print(" {d}", .{p.arrays[nodes[i].outputs[0]].origin});
     try t.print("\n", .{});
     return t.s.items;
 }
@@ -174,6 +185,41 @@ test "compile_groups: activations without a matmul between them join until a ker
     const r = try compare(&g);
     try std.testing.expectEqual(@as(usize, 3), kernels(r.plan.?));
     for (r.plan.?.steps) |s| if (s == .group) try std.testing.expect(s.group.tape.len <= cg.MAX_DEPTH);
+}
+
+// The end of a mixture-of-experts layer: two products with a table of weights, and factors that only the choice of experts
+// decides. MLX runs the factors with the first product, not after the second.
+test "compile_groups: what waits for nothing runs before what follows a product, as in MLX" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g: cg.Graph = .{ .arena = a };
+    const f: Fn = .{ .g = &g, .shape = &.{ 8, 256 } };
+    var in: [6]cg.ArrayId = undefined;
+    for (&in) |*x| x.* = try g.leaf(BF16, 2, f.shape);
+    try g.inputs.appendSlice(a, &in);
+    const x, const w13, const w2, const s13, const s2, const residual = in;
+    const chosen = try f.one(.CustomTransforms, &.{x});
+    const y = try f.one(.CustomTransforms, &.{ x, w13, chosen });
+    const scale = try f.one(.AsType, &.{try f.one(.Gather, &.{ s13, chosen })});
+    const act = try f.one(.Multiply, &.{ try f.one(.Tanh, &.{try f.one(.Multiply, &.{ y, scale })}), y });
+    const z = try f.one(.CustomTransforms, &.{ act, w2, chosen });
+    const weights = try f.one(.Multiply, &.{ try f.one(.Sigmoid, &.{chosen}), try f.one(.Gather, &.{ s2, chosen }) });
+    const out = try f.one(.CustomTransforms, &.{ z, weights, residual });
+    try g.outputs.append(a, out);
+    const r = try compare(&g);
+    const run = r.text[std.mem.indexOf(u8, r.text, "\nrun").? + 4 ..];
+    const place = struct {
+        fn of(t: []const u8, id: cg.ArrayId) usize {
+            var it = std.mem.tokenizeAny(u8, t, " \n");
+            var i: usize = 0;
+            while (it.next()) |word| : (i += 1) if (std.fmt.parseInt(u32, word, 10) catch unreachable == id) return i;
+            return std.math.maxInt(usize);
+        }
+    }.of;
+    // The second factor is ready before the second product starts.
+    try std.testing.expect(place(run, weights) < place(run, z));
+    try std.testing.expect(place(run, out) != std.math.maxInt(usize));
 }
 
 const Counts = struct { kernels: usize = 0, several_outputs: usize = 0, copies: usize = 0 };

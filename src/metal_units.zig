@@ -47,6 +47,9 @@ pub const UnitId = gen_units.UnitId;
 /// Flattened Stock MLX v0.33.0 indexing headers for counted runtime-compile tail (#1369).
 pub const INDEXING_JIT_PREAMBLE_MSL: []const u8 = gen_units.INDEXING_JIT_PREAMBLE_MSL;
 
+/// Flattened MLX v0.33.0 operator headers for the kernels of `mlx_compile` (#1351).
+pub const COMPILED_JIT_PREAMBLE_MSL: []const u8 = gen_units.COMPILED_JIT_PREAMBLE_MSL;
+
 pub const HeaderInput = kg_llm.HeaderInput;
 
 pub const Unit = struct {

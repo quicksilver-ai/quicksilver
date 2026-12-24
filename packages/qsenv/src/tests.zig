@@ -126,6 +126,7 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         try std.testing.expectEqual(qsenv.Config.defaults.get(.strict_cow), cfg.get(.strict_cow));
         try std.testing.expectEqual(true, cfg.get(.mlx_enable_tf32));
         try std.testing.expectEqual(false, cfg.get(.mlx_disable_compile));
+        try std.testing.expectEqual(false, cfg.get(.mlx_compile_wait));
         try std.testing.expect(cfg.get(.backend_path) == null);
         try std.testing.expectEqualStrings("max:256", cfg.get(.cuda_rms_threads));
         try std.testing.expectEqualStrings("/usr/bin:/bin", cfg.get(.path));
@@ -168,6 +169,7 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         "QUICKSILVER_STRICT_COW",
         "MLX_ENABLE_TF32",
         "MLX_DISABLE_COMPILE",
+        "QUICKSILVER_COMPILE_WAIT",
     }) |key| {
         for ([_][]const u8{ "true", " 1", "2", "1 ", "1\r", "01", "1x" }) |bad| {
             diag = .{};
@@ -195,6 +197,7 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     cl.set(.strict_cow, "1");
     cl.set(.mlx_enable_tf32, "0");
     cl.set(.mlx_disable_compile, "1");
+    cl.set(.mlx_compile_wait, "1");
     cl.set(.backend_path, "/tmp/b1:/tmp/b2");
     cl.set(.cuda_rms_threads, "128:64,max:256");
 
@@ -206,6 +209,7 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     try std.testing.expectEqual(true, cfg.get(.strict_cow));
     try std.testing.expectEqual(false, cfg.get(.mlx_enable_tf32));
     try std.testing.expectEqual(true, cfg.get(.mlx_disable_compile));
+    try std.testing.expectEqual(true, cfg.get(.mlx_compile_wait));
     try std.testing.expectEqualStrings("/tmp/b1:/tmp/b2", cfg.get(.backend_path).?);
     // Non-qpk / deleted names (such as QPK_ENDPOINT or QUICKSILVER_BACKEND) are never read by `.qpk`.
     const QpkOnlyLookup = struct {

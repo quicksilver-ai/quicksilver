@@ -279,6 +279,9 @@ pub const stock_reduce = raw.stock_reduce;
 pub const stock_sort = raw.stock_sort;
 pub const prewarm = raw.prewarm;
 pub const compile_fuse = raw.compile_fuse;
+pub const compile_groups = raw.compile_groups;
+pub const compile_trace = raw.compile_trace;
+pub const compile_kernel = raw.compile_kernel;
 pub const order_window = raw.order_window;
 pub const abi_order = raw.abi_order;
 pub const abi_caller = raw.abi_caller;
@@ -845,6 +848,7 @@ pub const stock_binary_two = raw.stock_binary_two;
 pub const stock_cross_entropy = raw.stock_cross_entropy;
 pub const fusion_match = raw.fusion_match;
 pub const compileInBackground = raw.compileInBackground;
+pub const inBackground = raw.inBackground;
 pub const stock_scan = raw.stock_scan;
 pub const stock_conv = raw.stock_conv;
 pub const stock_hadamard = raw.stock_hadamard;
@@ -1098,6 +1102,9 @@ const non_api_error_union_decls = [_][]const u8{
 const internal_helper_decls = [_][]const u8{
     "ErrFrame",
     "clearRecoveredError",
+    "compile_host",
+    "Lineage",
+    "CompiledContiguity",
     "failDeviceBox",
     "failErr",
     "failErrFmt",

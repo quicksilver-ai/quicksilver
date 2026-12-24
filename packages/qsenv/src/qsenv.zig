@@ -137,6 +137,9 @@ pub const VarId = enum(usize) {
 
     // ── libquicksilver Metal background pre-warm opt-out (#1477) ─────────────
     no_prewarm = 26,
+
+    // ── libquicksilver mx.compile (#1351) ────────────────────────────────────
+    mlx_compile_wait = 27,
 };
 
 pub const VarSpec = struct {
@@ -459,6 +462,16 @@ pub const TABLE = [_]VarSpec{
         .consumer = "src/mlx_compat/prewarm.zig (background Metal library and hot-PSO pre-warm)",
         .doc = "Disable background pre-warming of precompiled Metal libraries and hot LLM pipelines on first MLX GPU runtime init (`1` = disabled, `0` = enabled).",
     },
+    .{
+        .id = .mlx_compile_wait,
+        .name = "QUICKSILVER_COMPILE_WAIT",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/mlx_compat/compile_kernel.zig (whenMissing)",
+        .doc = "What the first call of an `mlx_compile` function does while a kernel for its fused operations is not built: `0` = run them one by one and build it in the background, `1` = wait for it, as MLX does.",
+    },
 };
 
 comptime {
@@ -636,6 +649,7 @@ pub const Config = struct {
     mlx_enable_tf32: bool = defaultValue(.mlx_enable_tf32),
     mlx_disable_compile: bool = defaultValue(.mlx_disable_compile),
     no_prewarm: bool = defaultValue(.no_prewarm),
+    mlx_compile_wait: bool = defaultValue(.mlx_compile_wait),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -745,6 +759,7 @@ pub const Config = struct {
             .mlx_enable_tf32 => cfg.mlx_enable_tf32 = parsed,
             .mlx_disable_compile => cfg.mlx_disable_compile = parsed,
             .no_prewarm => cfg.no_prewarm = parsed,
+            .mlx_compile_wait => cfg.mlx_compile_wait = parsed,
         }
     }
 
@@ -779,6 +794,7 @@ pub const Config = struct {
             .mlx_enable_tf32 => self.mlx_enable_tf32,
             .mlx_disable_compile => self.mlx_disable_compile,
             .no_prewarm => self.no_prewarm,
+            .mlx_compile_wait => self.mlx_compile_wait,
         };
     }
 
@@ -814,6 +830,7 @@ pub const Config = struct {
             .mlx_enable_tf32 => next.mlx_enable_tf32 = val,
             .mlx_disable_compile => next.mlx_disable_compile = val,
             .no_prewarm => next.no_prewarm = val,
+            .mlx_compile_wait => next.mlx_compile_wait = val,
         }
         return next;
     }

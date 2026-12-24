@@ -33,6 +33,21 @@ void put(std::string& s, const char* what, const std::vector<array>& v) {
   for (auto& a : v) s += " " + std::to_string(label(a));
 }
 
+// The arrays of a function in the order in which MLX's `eval_impl` runs them, last one first, after one that needs `outputs`.
+std::deque<array> eval_order(const std::vector<array>& outputs) {
+  struct FenceInfo {
+    int stream_index;
+    bool cross_device;
+    uint32_t value{0};
+  };
+  std::unordered_map<uintptr_t, FenceInfo> needs_fence;
+  const bool async = false;
+  std::deque<array> tape;
+  array synchronizer({}, Dtype{}, std::make_shared<Synchronizer>(), outputs);
+#include "mlx/compile/eval_order.inc"
+  return tape;
+}
+
 } // namespace
 
 extern "C" {
@@ -56,7 +71,7 @@ long mlx_oracle_plan(const int64_t* g, char* out, size_t cap) {
     o = kPrimitives[next()].make();
     o->has_params = next();
     o->params = next();
-    o->stream_ = next();
+    o->stream_.index = static_cast<int>(next());
   }
   std::vector<array> arrays;
   const int n = next();
@@ -115,6 +130,9 @@ long mlx_oracle_plan(const int64_t* g, char* out, size_t cap) {
       s += "\n";
     }
     put(s, "return", outputs);
+    s += "\nrun";
+    auto order = eval_order(detail::compile_replace(tape, inputs, outputs, inputs, false));
+    for (auto a = order.rbegin(); a + 1 != order.rend(); ++a) s += " " + std::to_string(label(a->outputs()[0]));
     s += "\n";
   } catch (const std::exception&) {
     s = "error\n";

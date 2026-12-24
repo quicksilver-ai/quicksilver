@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <stack>
 #include <stdexcept>
 #include <tuple>
 #include <typeinfo>
@@ -22,7 +24,12 @@ template <typename T>
 using SmallUnorderedSet = std::unordered_set<T>;
 
 using Shape = std::vector<int32_t>;
-using Stream = uint32_t;
+
+struct Stream {
+  int index = 0;
+  int device = 0;
+  bool operator==(const Stream&) const = default;
+};
 
 struct Dtype {
   enum class Val : uint8_t {};
@@ -39,7 +46,7 @@ struct Primitive {
   int label = -1;
   bool has_params = false;
   uint64_t params = 0;
-  Stream stream_ = 0;
+  Stream stream_;
   virtual ~Primitive() = default;
   Stream stream() const { return stream_; }
   virtual bool is_equivalent(const Primitive& other) const {
@@ -50,6 +57,8 @@ struct Primitive {
 
 class array {
  public:
+  // An array that an operation makes has not run; the others have their data.
+  enum Status { unscheduled, available };
   struct Desc {
     Shape shape;
     Dtype dtype;
@@ -106,6 +115,9 @@ class array {
     return r;
   }
   bool is_available() const { return d_->has_value; }
+  Status status() const { return has_primitive() ? unscheduled : available; }
+  bool is_tracer() const { return false; }
+  void detach() {}
   template <typename T>
   const T* data() const { return reinterpret_cast<const T*>(&d_->value); }
   void set_tracer(bool) {}
@@ -126,6 +138,8 @@ class array {
 #define ORACLE_PRIMITIVE(name) struct name : Primitive {};
 #include "mlx/primitive_names.inc"
 #undef ORACLE_PRIMITIVE
+
+struct Synchronizer : Primitive {};
 
 struct Compiled : Primitive {
   std::vector<array> inputs, outputs, tape;
@@ -156,6 +170,8 @@ std::pair<std::vector<array>, ParentsMap> compile_dfs(const std::vector<array>& 
 void compile_simplify(std::vector<array>& tape, ParentsMap& parents_map, std::vector<array>& outputs, int passes);
 void compile_fuse(std::vector<array>& tape, ParentsMap& parents_map, const std::vector<array>& inputs,
                   std::vector<array>& outputs);
+std::vector<array> compile_replace(const std::vector<array>& tape, const std::vector<array>& trace_inputs,
+                                   const std::vector<array>& trace_outputs, const std::vector<array>& inputs, bool shapeless);
 bool is_broadcast(const Primitive& p);
 bool is_noop(const Primitive& p);
 bool is_fusable(const Primitive& p);

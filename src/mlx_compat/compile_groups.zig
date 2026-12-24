@@ -61,6 +61,23 @@ pub const Primitive = enum {
             else => .other,
         };
     }
+
+    /// Whether the primitive has `output_shapes`, without which MLX refuses a shapeless call.
+    pub fn hasShapeRule(self: Primitive) bool {
+        return switch (self) {
+            .AsStrided, .BlockMaskedMM, .GroupedMM, .SegmentedMM, .CustomTransforms, .Depends, .FFT, .Load, .Pad => false,
+            .RandomBits, .Scatter, .Slice, .Split, .View, .QRF, .SVD, .Inverse, .Cholesky, .LUF => false,
+            else => true,
+        };
+    }
+
+    /// Whether the primitive has `is_equivalent`, without which MLX never merges two calls.
+    pub fn hasEquivalence(self: Primitive) bool {
+        return switch (self) {
+            .GroupedMM, .SegmentedMM, .CustomTransforms, .Depends, .Expm1, .Load, .Log1p, .QRF, .SVD, .Inverse, .Cholesky, .LUF => false,
+            else => true,
+        };
+    }
 };
 
 /// One call of a primitive. `params` stands for its attributes: two calls with the same primitive and params are equal in
@@ -69,6 +86,8 @@ pub const Op = struct {
     primitive: Primitive,
     params: ?u64 = null,
     stream: u32 = 0,
+    /// Name of the functor in MLX's kernels, if it is not the primitive's.
+    name: ?[]const u8 = null,
 };
 
 pub const Array = struct {
@@ -173,6 +192,63 @@ pub fn plan(g: *Graph) Error!Plan {
     try p.simplify();
     try p.fuse();
     return .{ .steps = p.steps.items, .outputs = g.outputs.items, .arrays = g.arrays.items };
+}
+
+/// Something that runs: what it reads and what it makes, as numbers below `n_values`.
+pub const Node = struct { inputs: []const u32, outputs: []const u32 };
+
+/// The order in which MLX runs the nodes that `outputs` need, as indices: `eval_impl` (`mlx/transforms.cpp`) walks from the
+/// results back in breadth, at most 20 wide, and runs that backwards. So what waits for nothing runs before what follows a
+/// long operation, where the order of the calls would put it after.
+pub fn runOrder(a: std.mem.Allocator, nodes: []const Node, outputs: []const u32, n_values: usize) error{OutOfMemory}![]const u32 {
+    const MAX_WIDTH = 20;
+    const NONE = std.math.maxInt(u32);
+    const maker = try a.alloc(u32, n_values);
+    @memset(maker, NONE);
+    for (nodes, 0..) |n, i| for (n.outputs) |o| if (o < n_values) {
+        maker[o] = @intCast(i);
+    };
+    const Reader = struct {
+        fn madeBy(m: []const u32, value: u32) ?u32 {
+            return if (value < m.len and m[value] != NONE) m[value] else null;
+        }
+    };
+    // The results of all nodes that are needed, then how often each is read.
+    const reads = try a.alloc(u32, nodes.len);
+    @memset(reads, 0);
+    var todo: std.ArrayListUnmanaged([]const u32) = .empty;
+    try todo.append(a, outputs);
+    while (todo.pop()) |values| for (values) |v| {
+        const n = Reader.madeBy(maker, v) orelse continue;
+        if (reads[n] == 0) try todo.append(a, nodes[n].inputs);
+        reads[n] += 1;
+    };
+
+    const At = struct { node: u32, input: usize };
+    var tape: std.ArrayListUnmanaged(u32) = .empty;
+    try tape.append(a, NONE); // reads `outputs`
+    var left: std.ArrayListUnmanaged(At) = .empty;
+    var i: usize = 0;
+    while (i < tape.items.len or left.items.len > 0) {
+        var at: At = undefined;
+        if (i < tape.items.len) {
+            at = .{ .node = tape.items[i], .input = 0 };
+            i += 1;
+        } else at = left.pop().?;
+        const values = if (at.node == NONE) outputs else nodes[at.node].inputs;
+        while (at.input < values.len) : (at.input += 1) {
+            const n = Reader.madeBy(maker, values[at.input]) orelse continue;
+            if (tape.items.len - i >= MAX_WIDTH) {
+                try left.append(a, at);
+                break;
+            }
+            reads[n] -= 1;
+            if (reads[n] == 0) try tape.append(a, n);
+        }
+    }
+    const order = tape.items[1..];
+    std.mem.reverse(u32, order);
+    return order;
 }
 
 /// `array` reads the result that this one is; its input number `idx`.
