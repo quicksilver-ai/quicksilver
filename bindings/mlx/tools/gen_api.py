@@ -52,6 +52,7 @@ HAND = {
 # Individual mlx-c functions whose C++ wrapper is hand-written in src/overloads.cpp.
 HAND_FNS = {
     "mlx_quantized_matmul": "global_scale routes to qs_mlx_quantized_matmul_global_scale in src/overloads.cpp",
+    "mlx_fast_gated_delta_update": "state_at/intermediate_states route to qs_mlx_fast_gated_delta_update_states in src/overloads.cpp",
 }
 
 

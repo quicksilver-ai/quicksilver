@@ -17,6 +17,7 @@ comptime {
     _ = @import("gpu_tests/residency.zig");
     _ = @import("gpu_tests/kernels.zig");
     _ = @import("gpu_tests/fusion.zig");
+    _ = @import("gpu_tests/fusion_mlx.zig");
     _ = @import("gpu_tests/fusion_nax_bf16.zig");
     _ = @import("gpu_tests/fusion_nax_int8.zig");
     _ = @import("gpu_tests/fusion_x.zig");

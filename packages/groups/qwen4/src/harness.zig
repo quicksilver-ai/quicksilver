@@ -315,14 +315,6 @@ pub fn formatGpuFamily(buf: []u8, device_name: []const u8, os_product_version: [
     return std.fmt.bufPrint(buf, "{s};macos={s}", .{ device_name, major }) catch device_name[0..@min(device_name.len, buf.len)];
 }
 
-fn readMacOsProductVersion(buf: []u8) []const u8 {
-    if (builtin.os.tag != .macos) return "unknown";
-    var len: usize = buf.len;
-    const rc = std.c.sysctlbyname("kern.osproductversion", buf.ptr, &len, null, 0);
-    if (rc != 0 or len == 0) return "unknown";
-    return std.mem.sliceTo(buf[0..len], 0);
-}
-
 var host_family_buf: [192]u8 = undefined;
 var host_family_len: usize = 0;
 var host_family_ready: bool = false;
@@ -331,8 +323,15 @@ fn detectHostGpuFamilyOnce() ![]const u8 {
     if (!host_family_ready) {
         var dev = try qs.Device.initDefault();
         defer dev.deinit();
-        var ver_buf: [64]u8 = undefined;
-        const ver = readMacOsProductVersion(&ver_buf);
+        var ver_buf: [32]u8 = undefined;
+        const ver = if (dev.info.observation.os_major != 0)
+            std.fmt.bufPrint(&ver_buf, "{d}.{d}.{d}", .{
+                dev.info.observation.os_major,
+                dev.info.observation.os_minor,
+                dev.info.observation.os_patch,
+            }) catch "unknown"
+        else
+            "unknown";
         const fam = formatGpuFamily(&host_family_buf, dev.info.name(), ver);
         host_family_len = fam.len;
         host_family_ready = true;

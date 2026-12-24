@@ -206,11 +206,12 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
     }
 
     // 1b. Scaled subnormal & boundary-normal arithmetic on Metal (`MTLMathModeSafe`):
-    //     Verifies the declared Metal FP32 ALU denormal contract (MSL Spec §7.4):
-    //     FP32 subnormal inputs (0x0001) and normal->subnormal underflows (0x0080 * 0.5) flush to 0x0000
-    //     on Apple Silicon FP32 ALUs, while normal outputs (0x0080 * 2.0 -> 0x0100, 0x0100 * 0.5 -> 0x0080)
-    //     remain exact IEEE-754.
+    //     Matches the live probed GPU FP32 subnormal mode (MSL §§8.1/8.5):
+    //     - `.ftz`: subnormal input 0x0001 and underflow 0x0080 * 0.5 flush to 0x0000.
+    //     - `.ieee_subnormals`: exact IEEE-754 subnormals (0x0001 * 2 -> 0x0002, 0x0080 * 0.5 -> 0x0040;
+    //       0x0001 * 0.5 = 2^-134 rounds to even 0x0000 in both modes).
     {
+        const fp32_mode = try common.probeFp32SubnormalMode(&ctx, qs.op_contract.mintTestTicket());
         var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x2210_0002 });
         defer case.deinit();
         _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
@@ -245,7 +246,10 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
             enc.end();
             _ = try cb.commitAndWait();
 
-            const exp_x2 = [_]u16{ 0x0000, 0x0100, 0x0180, 0x4000 };
+            const exp_x2: [4]u16 = switch (fp32_mode) {
+                .ftz => .{ 0x0000, 0x0100, 0x0180, 0x4000 },
+                .ieee_subnormals => .{ 0x0002, 0x0100, 0x0180, 0x4000 },
+            };
             try gy_x2.expectEqual(u16, &exp_x2);
         }
 
@@ -265,7 +269,10 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
             enc.end();
             _ = try cb.commitAndWait();
 
-            const exp_half = [_]u16{ 0x0000, 0x0000, 0x0080, 0x3f00 };
+            const exp_half: [4]u16 = switch (fp32_mode) {
+                .ftz => .{ 0x0000, 0x0000, 0x0080, 0x3f00 },
+                .ieee_subnormals => .{ 0x0000, 0x0040, 0x0080, 0x3f00 },
+            };
             try gy_half.expectEqual(u16, &exp_half);
         }
         try case.finish();

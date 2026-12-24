@@ -2,4 +2,3 @@
 # quicksilver's output (dtype and shape included); a row whose bytes differ by host cannot be listed
 # and stays a real failure. The PR that turns a row green deletes its line.
 id	issue	quicksilver_sha256
-omlx.sdpa.fused_refusal.q_gt_k	#579	b2d0c75d0cee2b56ed9a607fde8094205026145eb5f3002c488ac6fdfdf7a166

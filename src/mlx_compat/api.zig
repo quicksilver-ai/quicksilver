@@ -401,6 +401,7 @@ pub const arrayIsAvailable = raw.arrayIsAvailable;
 pub const arrayStridesIfAvailable = raw.arrayStridesIfAvailable;
 pub const arrayDataReadOnly = raw.arrayDataReadOnly;
 pub const mlx_array_data_raw = WrapCheck("mlx_array_data_raw", isNullPtr, false, raw.mlx_array_data_raw).call;
+pub const arrayDataRaw = WrapCheck("arrayDataRaw", isNullPtr, false, raw.arrayDataRaw).call;
 pub const mlx_array_data_bool = WrapCheck("mlx_array_data_bool", isNullPtr, false, raw.mlx_array_data_bool).call;
 pub const mlx_array_data_float32 = WrapCheck("mlx_array_data_float32", isNullPtr, false, raw.mlx_array_data_float32).call;
 pub const mlx_array_data_float64 = WrapCheck("mlx_array_data_float64", isNullPtr, false, raw.mlx_array_data_float64).call;
@@ -656,6 +657,7 @@ pub const mlx_random_randint = Wrap("mlx_random_randint", raw.mlx_random_randint
 pub const mlx_random_categorical = Wrap("mlx_random_categorical", raw.mlx_random_categorical).call;
 pub const mlx_fast_metal_kernel_new = raw.mlx_fast_metal_kernel_new;
 pub const setFastMetalKernelWriteMask = raw.setFastMetalKernelWriteMask;
+pub const setFastMetalKernelMathMode = raw.setFastMetalKernelMathMode;
 pub const getFastMetalKernelWriteMask = raw.getFastMetalKernelWriteMask;
 pub const getFastMetalKernelDeclaredWriteInputs = raw.getFastMetalKernelDeclaredWriteInputs;
 pub const markFastMetalKernelAppliedForTest = raw.markFastMetalKernelAppliedForTest;
@@ -708,6 +710,7 @@ pub const mlx_random_categorical_num_samples = Wrap("mlx_random_categorical_num_
 pub const mlx_to_fp8 = Wrap("mlx_to_fp8", raw.mlx_to_fp8).call;
 pub const mlx_from_fp8 = Wrap("mlx_from_fp8", raw.mlx_from_fp8).call;
 pub const mlx_fast_gated_delta_update = Wrap("mlx_fast_gated_delta_update", raw.mlx_fast_gated_delta_update).call;
+pub const mlx_fast_gated_delta_update_states = Wrap("mlx_fast_gated_delta_update_states", raw.mlx_fast_gated_delta_update_states).call;
 pub const mlx_segmented_mm = Wrap("mlx_segmented_mm", raw.mlx_segmented_mm).call;
 pub const mlx_block_masked_mm = Wrap("mlx_block_masked_mm", raw.mlx_block_masked_mm).call;
 pub const mlx_qqmm = Wrap("mlx_qqmm", raw.mlx_qqmm).call;
@@ -799,6 +802,8 @@ pub const stock_random = raw.stock_random;
 pub const stock_searchsorted = raw.stock_searchsorted;
 pub const stock_binary_two = raw.stock_binary_two;
 pub const stock_cross_entropy = raw.stock_cross_entropy;
+pub const fusion_match = raw.fusion_match;
+pub const compileInBackground = raw.compileInBackground;
 pub const stock_scan = raw.stock_scan;
 pub const stock_conv = raw.stock_conv;
 pub const stock_hadamard = raw.stock_hadamard;
@@ -992,9 +997,11 @@ const internal_helper_decls = [_][]const u8{
     "clearRecoveredError",
     "failDeviceBox",
     "failErr",
+    "failErrFmt",
     "failOp",
     "failOpErr",
     "failOpInner",
+    "failShapeDim",
     "runApiCInt",
     "runApiCheck",
 };

@@ -101,6 +101,8 @@ void raise(const char* fn) {
       throw std::out_of_range(msg);
     case ErrorType::runtime_error:
       throw std::runtime_error(msg);
+    case ErrorType::overflow_error:
+      throw std::overflow_error(msg);
     case ErrorType::invalid_argument:
       break;
   }

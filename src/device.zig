@@ -627,6 +627,20 @@ pub const PipelineCache = struct {
         return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, fc);
     }
 
+    /// What identifies a pipeline of an immutable static source (see `getOrCompileStatic`).
+    pub const StaticKey = struct { source: []const u8, name: [:0]const u8, math_mode: MathMode };
+
+    /// The pipeline if it was compiled before.
+    pub fn findStatic(self: *PipelineCache, dev: Device, lang: KernelLanguage, k: StaticKey) ?Pipeline {
+        const key = hashStaticKey(dev.vt.kind, lang, k.source, k.name, k.math_mode);
+        if (self.fastLookup(key)) |cached| return cached;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const entry = self.map.get(key) orelse return null;
+        self.fastInsertLocked(key, entry);
+        return entry.pipe;
+    }
+
     pub fn getOrCompileBundle(
         self: *PipelineCache,
         dev: Device,

@@ -72,7 +72,7 @@ mlx_fast_cuda_kernel_config_set_thread_group	-	manual	0 mlx::core calls
 mlx_fast_cuda_kernel_config_set_verbose	-	manual	0 mlx::core calls
 mlx_fast_cuda_kernel_free	-	manual	0 mlx::core calls
 mlx_fast_cuda_kernel_new	-	manual	0 mlx::core calls
-mlx_fast_gated_delta_update	mlx::core::fast::gated_delta_update	generated	std::vector<array> gated_delta_update(const array & p0, const array & p1, const array & p2, const array & p3, const array & p4, const std::optional<array> & p5, const std::optional<array> & p6, std::optional<int> p7, bool p8, StreamOrDevice p9)
+mlx_fast_gated_delta_update	mlx::core::fast::gated_delta_update	manual	state_at/intermediate_states route to qs_mlx_fast_gated_delta_update_states in src/overloads.cpp
 mlx_fast_layer_norm	mlx::core::fast::layer_norm	generated	array layer_norm(const array & p0, const std::optional<array> & p1, const std::optional<array> & p2, float p3, StreamOrDevice p4)
 mlx_fast_metal_kernel_apply	-	manual	0 mlx::core calls
 mlx_fast_metal_kernel_config_add_output_arg	-	manual	0 mlx::core calls

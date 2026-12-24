@@ -618,6 +618,15 @@ fn stockBinaryContract(comptime op: BinaryOp, comptime dt: ext.DType) op_contrac
     };
 }
 
+/// The name points into `plan`, whose operation is `op`.
+pub inline fn pipelineKey(comptime op: BinaryOp, plan: *const BinaryPlan) root.PipelineCache.StaticKey {
+    return .{
+        .source = metal_units.get(if (comptime op == .fused_swiglu_f32 or op == .fused_swiglu_oai) .kg_ops_mlx_compiled_extra else if (comptime op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_binary).source,
+        .name = plan.fnNameZ(),
+        .math_mode = if (comptime op.isFusedCompiled()) .mlx_safe else .mlx_stock,
+    };
+}
+
 fn encodeBinaryWithContract(
     comptime op: BinaryOp,
     comptime dt: ext.DType,
@@ -637,15 +646,8 @@ fn encodeBinaryWithContract(
     const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
     const ticket = v.ticket();
 
-    const math_mode: root.MathMode = if (comptime op.isFusedCompiled()) .mlx_safe else .mlx_stock;
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        metal_units.get(if (comptime op == .fused_swiglu_f32 or op == .fused_swiglu_oai) .kg_ops_mlx_compiled_extra else if (comptime op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_binary).source,
-        plan.fnNameZ(),
-        math_mode,
-        &.none,
-    );
+    const key = pipelineKey(op, &plan);
+    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, key.source, key.name, key.math_mode);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(at, 0);
     try enc.setTensorReadOnly(bt, 1);

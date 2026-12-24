@@ -857,6 +857,9 @@ pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, obs: QdObs
     if (capability.bf16(obs)) {
         try profile.addFeatureWithOrigin(allocator, "bf16", .derived);
     }
+    if (capability.simdgroupMatrix(obs)) {
+        try profile.addFeatureWithOrigin(allocator, "simdgroup_matrix", .derived);
+    }
     if (obs.max_buffer_length > 0) {
         try profile.setField(allocator, .max_buffer_bytes, obs.max_buffer_length, .metal);
     }

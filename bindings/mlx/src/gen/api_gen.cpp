@@ -1924,15 +1924,6 @@ array cross_entropy(const array & p0, const array & p1, StreamOrDevice p2) {
   return r0.take();
 }
 
-// mlx_fast_gated_delta_update
-std::vector<array> gated_delta_update(const array & p0, const array & p1, const array & p2, const array & p3, const array & p4, const std::optional<array> & p5, const std::optional<array> & p6, std::optional<int> p7, bool p8, StreamOrDevice p9) {
-  if (p7.has_value()) bridge::not_in_abi(__func__, "state_at");
-  if (p8 != false) bridge::not_in_abi(__func__, "intermediate_states");
-  bridge::OutVec r0;
-  MLXC_CALL(mlx_fast_gated_delta_update, r0.out(), bridge::H(p0), bridge::H(p1), bridge::H(p2), bridge::H(p3), bridge::H(p4), bridge::OA(p5), bridge::OA(p6), bridge::S(p9));
-  return r0.take();
-}
-
 // mlx_fast_layer_norm
 array layer_norm(const array & p0, const std::optional<array> & p1, const std::optional<array> & p2, float p3, StreamOrDevice p4) {
   bridge::OutArray r0;
