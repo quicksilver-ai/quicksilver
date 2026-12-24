@@ -629,7 +629,6 @@ kernel void qs_nvfp4_qmv(
     if (b >= p.B || m >= p.M || n >= p.N) return;
 
     const uint ng = p.K >> 4;
-    const float gsc = (p.has_global_scale != 0u) ? (gscale[0] / (448.0f * 6.0f)) : 1.0f;
     const size_t x_bs = (p.x_batch_stride != 0u) ? size_t(p.x_batch_stride) : (size_t(p.M) * size_t(p.K));
     const size_t x_rs = (p.x_row_stride != 0u) ? size_t(p.x_row_stride) : size_t(p.K);
     const size_t x_row_off = size_t(b) * x_bs + size_t(m) * x_rs;
@@ -640,7 +639,7 @@ kernel void qs_nvfp4_qmv(
 
     float acc = 0.0f;
     for (uint g = kl; g < ng; g += 8u) {
-        const float sc = qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g])) * gsc;
+        const float sc = qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g]));
         const device uchar* wg = w_row + size_t(g) * 8ul;
         const size_t xg_off = x_row_off + size_t(g) * 16ul;
         float g_acc = 0.0f;
@@ -669,6 +668,9 @@ kernel void qs_nvfp4_qmv(
     acc += simd_shuffle_down(acc, 1);
 
     if (kl == 0u) {
+        if (p.has_global_scale != 0u) {
+            acc *= gscale[0] / (448.0f * 6.0f);
+        }
         const size_t y_idx = (size_t(b) * size_t(p.M) + size_t(m)) * size_t(p.N) + size_t(n);
         qs_store_f(y_raw, y_idx, acc, p.io_dtype);
     }
@@ -949,7 +951,6 @@ kernel void qs_gather_qmm_nvfp4(
         : (b_idx % p.E);
 
     const uint ng = p.K >> 4;
-    const float gsc = (p.has_global_scale != 0u) ? (gscale[e] / (448.0f * 6.0f)) : 1.0f;
     const size_t x_row_off = (size_t(l_batch) * size_t(p.R) + size_t(r_idx)) * size_t(p.K);
     const size_t en = size_t(e) * size_t(p.N) + size_t(n);
     const device uchar* w_row = w_raw + en * size_t(p.K >> 1);
@@ -958,7 +959,7 @@ kernel void qs_gather_qmm_nvfp4(
 
     float acc = 0.0f;
     for (uint g = kl; g < ng; g += 8u) {
-        const float sc = qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g])) * gsc;
+        const float sc = qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g]));
         const device uchar* wg = w_row + size_t(g) * 8ul;
         const size_t xg_off = x_row_off + size_t(g) * 16ul;
         float g_acc = 0.0f;
@@ -987,6 +988,9 @@ kernel void qs_gather_qmm_nvfp4(
     acc += simd_shuffle_down(acc, 1);
 
     if (kl == 0u) {
+        if (p.has_global_scale != 0u) {
+            acc *= gscale[e] / (448.0f * 6.0f);
+        }
         qs_store_f(y_raw, size_t(m_out) * size_t(p.N) + size_t(n), acc, p.io_dtype);
     }
 }
@@ -1805,7 +1809,6 @@ kernel void qs_nvfp4_qmm_nax(
     const int ng16 = K >> 4;
     const int k_steps = (K + 31) >> 5;
     const int k_bytes = K >> 1;
-    const float gsc = (p.has_global_scale != 0u) ? (gscale[0] / (448.0f * 6.0f)) : 1.0f;
 
     constexpr uint SMB_STRIDE = 40u;
     alignas(16) threadgroup bfloat16_t smB[2][64 * SMB_STRIDE];
@@ -1857,7 +1860,7 @@ kernel void qs_nvfp4_qmm_nax(
             const int g16 = int(half_idx);
             const bool valid = valid_n && (g16 < ng16);
             threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[0] + row_b * SMB_STRIDE + half_idx * 16u);
-            const float sc0 = valid ? (qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g16])) * gsc) : 0.0f;
+            const float sc0 = valid ? qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g16])) : 0.0f;
             qs_unpack_fp4_16_to_sm(dst_u4, w_row + size_t(g16) * 8ul, sc0, valid, al4);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1871,7 +1874,7 @@ kernel void qs_nvfp4_qmm_nax(
                 const int g16 = (ks + 1) * 2 + int(half_idx);
                 const bool valid = valid_n && (g16 < ng16);
                 threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[nxt_buf] + row_b * SMB_STRIDE + half_idx * 16u);
-                const float sc_nxt = valid ? (qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g16])) * gsc) : 0.0f;
+                const float sc_nxt = valid ? qs_fmt_fp8_e4m3_to_f32(qs_u8(s_row[g16])) : 0.0f;
                 qs_unpack_fp4_16_to_sm(dst_u4, w_row + size_t(g16) * 8ul, sc_nxt, valid, al4);
             }
 
@@ -1889,6 +1892,15 @@ kernel void qs_nvfp4_qmm_nax(
 
             if (has_nxt) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (p.has_global_scale != 0u) {
+        const float gsc = gscale[0] / (448.0f * 6.0f);
+        for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
+            if (cT.is_valid_element(i)) {
+                cT[i] *= gsc;
             }
         }
     }
