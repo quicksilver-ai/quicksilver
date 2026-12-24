@@ -687,11 +687,13 @@ def run_verdict(failed, actual, ledger, total_cases=None, ref=None, stock_ref=No
     All other rows are judged strictly by compare() and the ledger."""
     stock_wrong, strict_failed = apply_stock_reference(failed, ref or {}, actual, stock_ref or {})
     known, problems = apply_ledger(strict_failed, actual, ledger)
-    lines = [
-        f'{name} stock wrong here ({issue}, chip={chip}): expected host sha256 {want_sha}, '
-        f'stock sha256 {stock_sha}, quicksilver sha256 {qs_sha}'
-        for name, issue, want_sha, stock_sha, qs_sha in stock_wrong
-    ]
+    lines = []
+    for name, issue, want_sha, stock_sha, qs_sha in stock_wrong:
+        tag = 'stock wrong here' if qs_sha == want_sha else 'stock wrong, ours wrong too'
+        lines.append(
+            f'{name} {tag} ({issue}, chip={chip}): expected host sha256 {want_sha}, '
+            f'stock sha256 {stock_sha}, quicksilver sha256 {qs_sha}'
+        )
     lines += [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
     lines += [f'{name} {message}' for name, message in problems]
     wrong_part = f'{len(stock_wrong)} stock wrong here; ' if stock_wrong else ''
@@ -1330,25 +1332,35 @@ def stock_ref_selftest():
         sys.exit(f'selftest stock_ref dir1b (stock right, qs wrong): unexpected {lines_out}, failed={failed_flag}')
     print(f'selftest stock_ref dir1b (stock right, qs wrong): caught: {lines_out[0]}')
 
-    # Direction 2a: stock != right answer AND quicksilver != stock -> stock wrong here, NOT identical, 0 problems.
+    # Direction 2a: stock != right answer AND quicksilver == right answer -> 'stock wrong here', NOT identical, 0 problems.
     lines_out, failed_flag = run_verdict(
-        [(a, '1 of 4 bytes differ')], {a: bad_qs_out}, {}, total_cases=1,
+        [(a, '1 of 4 bytes differ')], {a: right_out}, {}, total_cases=1,
         ref={a: bad_stock_out}, stock_ref=sref, chip=chip,
     )
     joined = '\n'.join(lines_out)
     if (failed_flag or '0 of 1 identical cases; 1 stock wrong here; 0 known red; 0 problems' not in lines_out[-1]
+            or 'stock wrong here (' not in joined or 'ours wrong too' in joined
             or chip not in joined or a not in joined or want_sha not in joined or bad_stock_sha not in joined):
-        sys.exit(f'selftest stock_ref dir2a (stock wrong, qs differs): unexpected {lines_out}, failed={failed_flag}')
-    print(f'selftest stock_ref dir2a (stock wrong, qs differs): pass ({lines_out[-1]})')
+        sys.exit(f'selftest stock_ref dir2a (stock wrong, qs right): unexpected {lines_out}, failed={failed_flag}')
+    print(f'selftest stock_ref dir2a (stock wrong, qs right): pass ({lines_out[-1]})')
 
-    # Direction 2b: stock != right answer AND quicksilver == stock (both equally broken) -> STILL stock wrong here, NOT identical.
-    lines_out, failed_flag = run_verdict(
-        [], {a: bad_stock_out}, {}, total_cases=1,
-        ref={a: bad_stock_out}, stock_ref=sref, chip=chip,
-    )
-    if failed_flag or '0 of 1 identical cases; 1 stock wrong here; 0 known red; 0 problems' not in lines_out[-1]:
-        sys.exit(f'selftest stock_ref dir2b (stock wrong, qs same wrong): unexpected {lines_out}, failed={failed_flag}')
-    print(f'selftest stock_ref dir2b (stock wrong, qs same wrong): pass ({lines_out[-1]})')
+    # Direction 2b: both wrong (stock != right AND quicksilver != right, whether bytes differ or match) ->
+    # 'stock wrong, ours wrong too' with our hash, NOT identical, 0 problems.
+    bad_qs_sha = digest(bad_qs_out)
+    for label, qs_out, qs_sha, fl in [
+        ('both wrong differing bytes', bad_qs_out, bad_qs_sha, [(a, '1 of 4 bytes differ')]),
+        ('both wrong same bytes', bad_stock_out, bad_stock_sha, []),
+    ]:
+        lines_out, failed_flag = run_verdict(
+            fl, {a: qs_out}, {}, total_cases=1,
+            ref={a: bad_stock_out}, stock_ref=sref, chip=chip,
+        )
+        joined = '\n'.join(lines_out)
+        if (failed_flag or '0 of 1 identical cases; 1 stock wrong here; 0 known red; 0 problems' not in lines_out[-1]
+                or 'stock wrong, ours wrong too' not in joined or chip not in joined
+                or a not in joined or want_sha not in joined or bad_stock_sha not in joined or qs_sha not in joined):
+            sys.exit(f'selftest stock_ref dir2b ({label}): unexpected {lines_out}, failed={failed_flag}')
+        print(f'selftest stock_ref dir2b ({label}): pass ({lines_out[0]})')
 
     # Direction 2c: stock != right answer BUT quicksilver refused, returned wrong shape/dtype, or wrong length -> MUST FAIL.
     for label, qs_broken, fail_msg in [
