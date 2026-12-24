@@ -17530,7 +17530,7 @@ test "gpu: #1506 shapeless compile mean, var, flatten+cumsum, same-shape reshape
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, false));
         defer _ = m.mlx_closure_free(comp);
         const xv = [_]f64{1.0};
-        const x = m.mlx_array_new_data(&xv, &[_]c_int{1}, 1, .float64);
+        const x = test_operands.mlxValuesF64(&xv, &.{1});
         defer _ = m.mlx_array_free(x);
         const ins = m.mlx_vector_array_new_value(x);
         defer _ = m.mlx_vector_array_free(ins);
