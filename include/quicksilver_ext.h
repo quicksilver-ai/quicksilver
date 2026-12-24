@@ -204,6 +204,7 @@ int qs_mlx_array_writable_data(void** out, void* array_ctx);
 // - A single buffer or arena may be bound to at most 511 concurrently uncommitted Quicksilver
 //   command buffers (and at most 511 concurrent non-timeline/foreign command buffers in total);
 //   attempting a 512th concurrent bind fails with a busy error (`Error.Busy`) rather than panicking.
+// - Returned arenas are not wired; the caller wires them if long-lived residency is required.
 void* qs_ext_arena_create(size_t capacity_bytes);
 void qs_ext_arena_destroy(void* arena);
 void qs_ext_arena_reset(void* arena);
