@@ -19,6 +19,8 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const mlx = @import("mlx.zig");
+const linalg = @import("linalg.zig");
+const host_libm = @import("host_libm.zig");
 const stock_binary = @import("stock_binary.zig");
 const stock_copy = @import("stock_copy.zig");
 const stock_unary = @import("stock_unary.zig");
@@ -970,7 +972,14 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
         };
         for (0..total) |i| {
             const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(shp, str, i);
-            writeRealFromF32(dp, i, dst_dt, readRealAsF32(sp, .complex64, off));
+            if (dst_dt == .bool_) {
+                const p: [*]const u8 = if (off >= 0) sp + @as(usize, @intCast(off)) * 8 else sp - @as(usize, @intCast(-off)) * 8;
+                const re: f32 = @bitCast(std.mem.readInt(u32, p[0..4], .little));
+                const im: f32 = @bitCast(std.mem.readInt(u32, p[4..8], .little));
+                dp[i] = if (re != 0.0 or im != 0.0) 1 else 0;
+            } else {
+                writeRealFromF32(dp, i, dst_dt, readRealAsF32(sp, .complex64, off));
+            }
         }
     }
     mlx.assignLogicalResultPub(res, out);
@@ -980,20 +989,62 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
 // -- Complex64 unary (`Conjugate`, `Real`, `Imag`) via `kg_ops_mlx_all_unary` -
 
 pub const ComplexUnaryOp = enum {
-    Conjugate,
     Abs,
+    ArcCos,
+    ArcSin,
+    ArcTan,
+    Conjugate,
+    Cos,
+    Cosh,
+    Exp,
+    Log,
+    Log1p,
+    Log2,
+    Log10,
     Negative,
+    Sign,
+    Sin,
+    Sinh,
+    Square,
+    Sqrt,
+    Rsqrt,
+    Tan,
+    Tanh,
+    Round,
     Real,
     Imag,
 
     fn keepsComplex(op: ComplexUnaryOp) bool {
-        return op == .Conjugate or op == .Abs or op == .Negative;
+        return op != .Real and op != .Imag;
     }
-};
 
-/// `std::abs(std::complex<float>)`, which MLX's CPU abs calls.
-const libm = struct {
-    extern "c" fn hypotf(x: f32, y: f32) f32;
+    fn toCpuOp(op: ComplexUnaryOp) linalg.CpuComplexUnaryOp {
+        return switch (op) {
+            .Abs => .Abs,
+            .ArcCos => .ArcCos,
+            .ArcSin => .ArcSin,
+            .ArcTan => .ArcTan,
+            .Conjugate => .Conjugate,
+            .Cos => .Cos,
+            .Cosh => .Cosh,
+            .Exp => .Exp,
+            .Log => .Log,
+            .Log1p => .Log1p,
+            .Log2 => .Log2,
+            .Log10 => .Log10,
+            .Negative => .Negative,
+            .Sign => .Sign,
+            .Sin => .Sin,
+            .Sinh => .Sinh,
+            .Square => .Square,
+            .Sqrt => .Sqrt,
+            .Rsqrt => .Rsqrt,
+            .Tan => .Tan,
+            .Tanh => .Tanh,
+            .Round => .Round,
+            .Real, .Imag => unreachable,
+        };
+    }
 };
 
 const UnaryComplexArg = enum { in, out };
@@ -1177,12 +1228,8 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
                 for (0..total) |i| {
                     const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
                     const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
-                    dp[i] = switch (op) {
-                        .Conjugate => .{ .r = elem.r, .i = -elem.i },
-                        .Abs => .{ .r = libm.hypotf(elem.r, elem.i), .i = 0 },
-                        .Negative => .{ .r = -elem.r, .i = -elem.i },
-                        else => unreachable,
-                    };
+                    const res_c = linalg.evalComplexUnaryCpu(comptime op.toCpuOp(), .{ .re = elem.r, .im = elem.i });
+                    dp[i] = .{ .r = res_c.re, .i = res_c.im };
                 }
             } else {
                 const dp: [*]f32 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
@@ -1305,47 +1352,24 @@ fn complexGe(a: Complex, b: Complex) bool {
 }
 
 fn complexDiv(a: Complex, b: Complex) Complex {
-    if (@abs(b.r) >= @abs(b.i)) {
-        const ratio = b.i / b.r;
-        const denom = b.r + b.i * ratio;
-        return .{ .r = (a.r + a.i * ratio) / denom, .i = (a.i - a.r * ratio) / denom };
-    }
-    const ratio = b.r / b.i;
-    const denom = b.i + b.r * ratio;
-    return .{ .r = (a.r * ratio + a.i) / denom, .i = (a.i * ratio - a.r) / denom };
-}
-
-fn complexLog1p(x: Complex) Complex {
-    const r = x.r + 1.0;
-    const im = x.i;
-    const mod = libm.hypotf(r, im);
-    return .{
-        .r = if (mod > 0.5 and mod < 1.5) 0.5 * std.math.log1p(x.r * (x.r + 2.0) + im * im) else @log(mod),
-        .i = std.math.atan2(im, r),
-    };
+    const res = linalg.complexDiv(.{ .re = a.r, .im = a.i }, .{ .re = b.r, .im = b.i });
+    return .{ .r = res.re, .i = res.im };
 }
 
 fn evalComplexBinaryCpu(comptime op: ComplexBinaryOp, va: Complex, vb: Complex) if (op.returnsBool()) bool else Complex {
     return switch (op) {
         .Add => .{ .r = va.r + vb.r, .i = va.i + vb.i },
         .Subtract => .{ .r = va.r - vb.r, .i = va.i - vb.i },
-        .Multiply => .{ .r = va.r * vb.r - va.i * vb.i, .i = va.r * vb.i + va.i * vb.r },
+        .Multiply => blk: {
+            const res = linalg.complexMul(.{ .re = va.r, .im = va.i }, .{ .re = vb.r, .im = vb.i });
+            break :blk .{ .r = res.re, .i = res.im };
+        },
         .Divide => complexDiv(va, vb),
         .Maximum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(va, vb)) va else vb,
         .Minimum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(vb, va)) va else vb,
         .LogAddExp => blk: {
-            if (std.math.isNan(va.r) or std.math.isNan(va.i) or std.math.isNan(vb.r) or std.math.isNan(vb.i)) {
-                const qnan = std.math.nan(f32);
-                break :blk .{ .r = qnan, .i = 0 };
-            }
-            const inf = std.math.inf(f32);
-            const maxval = if (complexGt(va, vb)) va else vb;
-            const minval = if (complexGt(vb, va)) va else vb;
-            if (minval.r == -inf or maxval.r == inf) break :blk maxval;
-            const m = @exp(minval.r - maxval.r);
-            const dexp = Complex{ .r = m * @cos(minval.i - maxval.i), .i = m * @sin(minval.i - maxval.i) };
-            const lp = complexLog1p(dexp);
-            break :blk .{ .r = maxval.r + lp.r, .i = maxval.i + lp.i };
+            const res = linalg.complexLogAddExp(.{ .re = va.r, .im = va.i }, .{ .re = vb.r, .im = vb.i });
+            break :blk .{ .r = res.re, .i = res.im };
         },
         .Power => blk: {
             if (va.r == 0 and va.i == 0) {
@@ -1358,12 +1382,13 @@ fn evalComplexBinaryCpu(comptime op: ComplexBinaryOp, va: Complex, vb: Complex) 
                 const qnan = std.math.nan(f32);
                 break :blk .{ .r = qnan, .i = qnan };
             }
-            const r = libm.hypotf(va.r, va.i);
-            const theta = std.math.atan2(va.i, va.r);
-            const lr = @log(r);
-            const mag = @exp(vb.r * lr - vb.i * theta);
+            const r = host_libm.hypotF32(va.r, va.i);
+            const theta = host_libm.atan2F32(va.i, va.r);
+            const lr = host_libm.logF32(r);
+            const mag = host_libm.expF32(vb.r * lr - vb.i * theta);
             const ang = vb.r * theta + vb.i * lr;
-            break :blk .{ .r = mag * @cos(ang), .i = mag * @sin(ang) };
+            const sc = host_libm.sincosF32(ang);
+            break :blk .{ .r = mag * sc.c, .i = mag * sc.s };
         },
         .Equal => va.r == vb.r and va.i == vb.i,
         .NotEqual => va.r != vb.r or va.i != vb.i,
@@ -1702,7 +1727,8 @@ fn computeRadersConstants(rader_n: i32) ext.Error!struct { b_q: *LogicalBox, g_q
         // `b_q[i] = std::exp(std::complex<float>(0, pi_i));`
         const g_f32: f32 = @floatFromInt(g_mq_ptr[i]);
         const pi_i: f32 = @floatCast((@as(f64, @floatCast(g_f32)) * -2.0 * std.math.pi) / rader_n_f64);
-        b_q_ptr[i] = .{ .r = @cos(pi_i), .i = @sin(pi_i) };
+        const sc_r = host_libm.sincosF32(pi_i);
+        b_q_ptr[i] = .{ .r = sc_r.c, .i = sc_r.s };
     }
 
     pocketfft.c2c1dInplace(std.heap.c_allocator, b_q_ptr[0..len], 1.0, true) catch return ext.Error.OutOfMemory;
@@ -1730,10 +1756,10 @@ fn computeBluesteinConstants(n: i32, bluestein_n: i32, radix_twiddle_size: i32) 
         const i_f64: f64 = @floatFromInt(i);
         const theta: f64 = (i_f64 * i_f64 * std.math.pi) / n_f64;
         const idx: usize = @intCast(i + n - 1);
-        w_q_ptr[idx] = .{ .r = @floatCast(@cos(theta)), .i = @floatCast(@sin(theta)) };
+        w_q_ptr[idx] = .{ .r = @floatCast(host_libm.cosF64(theta)), .i = @floatCast(host_libm.sinF64(theta)) };
         if (i >= 0) {
             const neg_theta: f64 = -theta;
-            w_k_ptr[@intCast(i)] = .{ .r = @floatCast(@cos(neg_theta)), .i = @floatCast(@sin(neg_theta)) };
+            w_k_ptr[@intCast(i)] = .{ .r = @floatCast(host_libm.cosF64(neg_theta)), .i = @floatCast(host_libm.sinF64(neg_theta)) };
         }
     }
     _ = nu;

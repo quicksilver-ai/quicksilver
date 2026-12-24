@@ -34,4 +34,5 @@ instantiate_scatter_axis_sum_idxs(int32, int32_t)
 instantiate_scatter_axis_sum_idxs(float16, half)
 instantiate_scatter_axis_sum_idxs(float32, float)
 instantiate_scatter_axis_sum_idxs(bfloat16, bfloat16_t)
+instantiate_scatter_axis_sum_idxs(complex64, complex64_t)
 // clang-format on

@@ -492,6 +492,7 @@ pub fn decideComplex64Reduce(
     var m = in;
     m.dtype = .uint64;
     var dec = decideReduce(op_raw, m, out_size, axes, plan);
+    dec.in_type = .uint64;
     dec.is_complex64 = true;
     return dec;
 }
@@ -699,7 +700,7 @@ fn formatDecisionKernelName(
     large: bool,
     knd: u32,
 ) [:0]const u8 {
-    return if (dec.is_complex64)
+    return if (dec.is_complex64 and dt == .uint64)
         formatKernelNameStr(buf, strategy, dec.op, "complex64", large, knd)
     else
         formatKernelName(buf, strategy, dec.op, dt, large, knd);
@@ -794,6 +795,7 @@ fn allowedInDTypes(comptime op: ReduceOp, comptime in_dt: ext.DType) op_contract
 
 fn comptimeReduceKernelListForType(comptime op: ReduceOp, comptime tn: []const u8) []const [:0]const u8 {
     comptime {
+        @setEvalBranchQuota(100_000);
         const op_s = op.opName();
         const prefixes = [_][]const u8{
             "all_reduce_",
@@ -878,6 +880,7 @@ fn stockComplexReduceContract(comptime op: ReduceOp) op_contract.OpContract(
     OutElems,
     OutElems,
 ) {
+    const out_dt: ext.DType = if (op == .and_ or op == .or_) .bool_ else .uint64;
     return .{
         .args = .init(.{
             .in = .{
@@ -894,7 +897,7 @@ fn stockComplexReduceContract(comptime op: ReduceOp) op_contract.OpContract(
                 .role = .buffer_wo,
                 .required = true,
                 .rank = op_contract.Rank.any,
-                .dtypes = op_contract.DTypeSet.only(.uint64),
+                .dtypes = op_contract.DTypeSet.only(out_dt),
                 .dtype_as = null,
                 .layout = .init(.{ .stock = .row_contiguous }),
                 .extent = .exact,
@@ -1143,27 +1146,34 @@ pub fn encodeInitComplex64Reduce(
     out_size: u64,
 ) ext.Error!void {
     if (out_size == 0) return;
-    if (op_raw != .sum) return ext.Error.UnsupportedOperation;
-    const contract = comptime stockComplexInitContract(.sum);
-    const facts: op_contract.Facts(InitArg) = .init(.{ .out = out_t.facts() });
-    const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_size });
-    const ticket = v.ticket();
+    if (op_raw == .and_ or op_raw == .or_) {
+        return encodeInitReduce(ctx, enc, op_raw, out_t, out_shape, out_strides, out_size);
+    }
+    switch (op_raw) {
+        inline .sum, .prod, .min, .max => |comptime_op| {
+            const contract = comptime stockComplexInitContract(comptime_op);
+            const facts: op_contract.Facts(InitArg) = .init(.{ .out = out_t.facts() });
+            const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_size });
+            const ticket = v.ticket();
 
-    var name_buf: [96]u8 = undefined;
-    const kn = formatKernelNameStr(&name_buf, .init_only, .sum, "complex64", false, 1);
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        metal_units.get(.kg_ops_mlx_all_reduce).source,
-        kn,
-        .mlx_stock,
-        &.none,
-    );
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensor(out_t, 0);
-    const grid = try get_2d_grid_dims_common(out_shape, out_strides);
-    const tg: u32 = @min(grid[0], pso.maxTotalThreadsPerThreadgroup());
-    try enc.launchThreads(ticket, .{ grid[0], grid[1], 1 }, .{ tg, 1, 1 });
+            var name_buf: [96]u8 = undefined;
+            const kn = formatKernelNameStr(&name_buf, .init_only, comptime_op, "complex64", false, 1);
+            const pso = try ctx.pipelines.getOrCompileStaticFc(
+                ctx.dev,
+                .msl,
+                metal_units.get(.kg_ops_mlx_all_reduce).source,
+                kn,
+                .mlx_stock,
+                &.none,
+            );
+            try enc.bindPipeline(ticket, pso);
+            try enc.setTensor(out_t, 0);
+            const grid = try get_2d_grid_dims_common(out_shape, out_strides);
+            const tg: u32 = @min(grid[0], pso.maxTotalThreadsPerThreadgroup());
+            try enc.launchThreads(ticket, .{ grid[0], grid[1], 1 }, .{ tg, 1, 1 });
+        },
+        .and_, .or_ => unreachable,
+    }
 }
 
 fn bindAndPrepare(
@@ -1178,25 +1188,28 @@ fn bindAndPrepare(
     kn: [:0]const u8,
 ) ext.Error!BoundPass {
     if (is_complex64) {
-        if (op != .sum) return ext.Error.UnsupportedOperation;
-        const contract = comptime stockComplexReduceContract(.sum);
-        const facts: op_contract.Facts(ReduceArg) = .init(.{
-            .in = in_t.facts(),
-            .out = out_t.facts(),
-        });
-        const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
-        const pso = try ctx.pipelines.getOrCompileStaticFc(
-            ctx.dev,
-            .msl,
-            metal_units.get(.kg_ops_mlx_all_reduce).source,
-            kn,
-            .mlx_stock,
-            &.none,
-        );
-        try enc.bindPipeline(v.ticket(), pso);
-        try enc.setTensorReadOnly(in_t, 0);
-        try enc.setTensor(out_t, 1);
-        return .{ .v = v, .max_tg = pso.maxTotalThreadsPerThreadgroup() };
+        switch (op) {
+            inline else => |comptime_op| {
+                const contract = comptime stockComplexReduceContract(comptime_op);
+                const facts: op_contract.Facts(ReduceArg) = .init(.{
+                    .in = in_t.facts(),
+                    .out = out_t.facts(),
+                });
+                const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
+                const pso = try ctx.pipelines.getOrCompileStaticFc(
+                    ctx.dev,
+                    .msl,
+                    metal_units.get(.kg_ops_mlx_all_reduce).source,
+                    kn,
+                    .mlx_stock,
+                    &.none,
+                );
+                try enc.bindPipeline(v.ticket(), pso);
+                try enc.setTensorReadOnly(in_t, 0);
+                try enc.setTensor(out_t, 1);
+                return .{ .v = v, .max_tg = pso.maxTotalThreadsPerThreadgroup() };
+            },
+        }
     }
     switch (op) {
         inline else => |comptime_op| switch (in_dt) {
@@ -1259,7 +1272,7 @@ pub fn encodeReduce(
             if (enc.recorder == null) enc.memoryBarrierBuffers();
 
             const kn2 = formatDecisionKernelName(&name_buf, .all_2pass, dec, dec.out_type, false, 1);
-            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64, inter, out_t, out_size, kn2);
+            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64 and dec.out_type == .uint64, inter, out_t, out_size, kn2);
             var inter_sz: u64 = n_rows;
             try enc.setValue(u64, &inter_sz, 2);
             try enc.setValue(u64, &inter_sz, 3);
@@ -1333,7 +1346,7 @@ pub fn encodeReduce(
 
             const large2 = inter_elems > std.math.maxInt(i32);
             const kn2 = formatDecisionKernelName(&name_buf, .col_looped, dec, dec.out_type, large2, 1);
-            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64, inter, out_t, out_size, kn2);
+            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64 and dec.out_type == .uint64, inter, out_t, out_size, kn2);
             const args2 = ColReduceArgs.initIntermediate(outer_blocks, out_size);
             try encodeColArgs(enc, &args2);
             try dispatchThreadgroupsInSlices(enc, prep2.v.ticket(), (out_size + 31) / 32, 256, 32, 1, 1);
@@ -1363,7 +1376,7 @@ pub fn encodeReduce(
 
             const large2 = inter_elems > std.math.maxInt(i32);
             const kn2 = formatDecisionKernelName(&name_buf, .col_looped, dec, dec.out_type, large2, 1);
-            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64, inter, out_t, out_size, kn2);
+            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64 and dec.out_type == .uint64, inter, out_t, out_size, kn2);
             const args2 = ColReduceArgs.initIntermediate(outer_blocks, out_size);
             try encodeColArgs(enc, &args2);
             try dispatchThreadgroupsInSlices(enc, prep2.v.ticket(), (out_size + 31) / 32, 256, 32, 1, 1);
