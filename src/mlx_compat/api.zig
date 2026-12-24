@@ -629,7 +629,6 @@ pub const mlx_argpartition_axis = Wrap("mlx_argpartition_axis", raw.mlx_argparti
 pub const mlx_sort_axis = Wrap("mlx_sort_axis", raw.mlx_sort_axis).call;
 pub const mlx_topk_axis = Wrap("mlx_topk_axis", raw.mlx_topk_axis).call;
 pub const mlx_topk = Wrap("mlx_topk", raw.mlx_topk).call;
-pub const quant_dequantized_rows = &raw.quant_dequantized_rows;
 pub const mlx_quantize = Wrap("mlx_quantize", raw.mlx_quantize).call;
 pub const mlx_dequantize = Wrap("mlx_dequantize", raw.mlx_dequantize).call;
 pub const mlx_quantized_matmul = Wrap("mlx_quantized_matmul", raw.mlx_quantized_matmul).call;
@@ -735,6 +734,7 @@ pub const qsAllocUninit = Wrap("qsAllocUninit", raw.qsAllocUninit).call;
 pub const qsGemmNtWiden = Wrap("qsGemmNtWiden", raw.qsGemmNtWiden).call;
 
 // Exports and helpers of the stock-kernel port (#1369).
+pub const stock_gather_qmm = raw.stock_gather_qmm;
 pub const stock_matmul_ext = raw.stock_matmul_ext;
 pub const random_ext = raw.random_ext;
 pub const ops_compositions = raw.ops_compositions;

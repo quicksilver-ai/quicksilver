@@ -1445,6 +1445,21 @@ const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, 
     .dims = gatherGenDims,
 };
 
+/// `gather_mm_offsets` (`matmul.cpp:2335-2357`): the first row of each of the `e` groups in the `m`
+/// sorted, row-contiguous indices, then a barrier. Leaves its own pipeline bound.
+pub fn encodeGatherMmOffsets(ctx: *root.Context, enc: *ext.Encoder, indices_u32: ext.Tensor, offsets_i32: ext.Tensor, m: u32, e: u32) ext.Error!void {
+    const facts: op_contract.Facts(OffsetsArg) = .init(.{ .indices = indices_u32.facts(), .offsets = offsets_i32.facts() });
+    const v = try op_contract.validate(&offsets_contract, .offsets, &facts, .{ .m = m, .e = e });
+    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(.kg_ops_mlx_gather_mm_offsets).source, "gather_mm_offsets", .mlx_stock, &.none);
+    const m_i32: i32 = @intCast(m);
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(indices_u32, 0);
+    try enc.setTensor(offsets_i32, 1);
+    try enc.setValue(i32, &m_i32, 2);
+    try enc.launchThreads(v.ticket(), .{ e, 1, 1 }, .{ @min(e, pso.max_tg_threads), 1, 1 });
+    enc.memoryBarrierBuffers();
+}
+
 pub fn encodeGatherMmRhs(
     ctx: *root.Context,
     enc: *ext.Encoder,
@@ -1462,14 +1477,6 @@ pub fn encodeGatherMmRhs(
     batch_stride_b: i64,
     num_groups: u32,
 ) ext.Error!void {
-    const off_facts: op_contract.Facts(OffsetsArg) = .init(.{
-        .indices = rhs_indices_u32.facts(),
-        .offsets = offsets_i32.facts(),
-    });
-    const off_v = try op_contract.validate(&offsets_contract, .offsets, &off_facts, .{
-        .m = m_total,
-        .e = num_groups,
-    });
     const rhs_facts: op_contract.Facts(GatherRhsArg) = .init(.{
         .a = a.facts(),
         .b = b.facts(),
@@ -1484,14 +1491,6 @@ pub fn encodeGatherMmRhs(
         .dtype = dtype,
     });
 
-    const off_pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        metal_units.get(.kg_ops_mlx_gather_mm_offsets).source,
-        "gather_mm_offsets",
-        .mlx_stock,
-        &.none,
-    );
     const fc = plan.fnConstants();
     const rhs_pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
@@ -1503,14 +1502,7 @@ pub fn encodeGatherMmRhs(
     );
 
     // Pass 1: gather_mm_offsets
-    const m_i32: i32 = @intCast(m_total);
-    try enc.bindPipeline(off_v.ticket(), off_pso);
-    try enc.setTensorReadOnly(rhs_indices_u32, 0);
-    try enc.setTensor(offsets_i32, 1);
-    try enc.setValue(i32, &m_i32, 2);
-    const tg = @min(num_groups, off_pso.max_tg_threads);
-    try enc.launchThreads(off_v.ticket(), .{ num_groups, 1, 1 }, .{ tg, 1, 1 });
-    enc.memoryBarrierBuffers();
+    try encodeGatherMmOffsets(ctx, enc, rhs_indices_u32, offsets_i32, m_total, num_groups);
 
     // Pass 2: steel_gather_mm_rhs{,_nax}
     const tiles_m: u32 = @min(m_total, root.types.ceilDiv(m_total, plan.bm) + num_groups - 1);

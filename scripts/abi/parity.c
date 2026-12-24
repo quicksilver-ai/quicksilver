@@ -4484,6 +4484,38 @@ static void f_gather_qmv(const row *r) {
     }
     release(x); release(pw); release(sw); release(bw);
 }
+// Every path of MLX's GatherQMM::eval_gpu: x is (B,M,K) in the row's dtype, over 3 experts whose
+// matrix has 128 packed columns and param/100 rows. param%100 = 4*quant + 2*sorted + transposed.
+static void f_gather_qmm_path(const row *r) {
+    static const struct { const char *mode; int bits,gs; bool scaled; } quants[12]={
+        {"affine",4,64,false},{"mxfp8",8,32,false},{"mxfp4",4,32,false},{"nvfp4",4,16,false},{"nvfp4",4,16,true},
+        {"affine",1,64,false},{"affine",2,64,false},{"affine",3,64,false},{"affine",5,64,false},{"affine",6,64,false},
+        {"affine",8,32,false},{"affine",4,128,false}};
+    note_input(r,r->dt);
+    int q=r->param%100/4, rows=r->param/100, B=r->dims[0];
+    bool sorted=r->param&2, transposed=r->param&1, affine=quants[q].mode[0]=='a';
+    int bits=quants[q].bits, gs=quants[q].gs, kw=4*bits, kg=128/gs;
+    size_t nw=(size_t)3*rows*kw, ng=(size_t)3*rows*kg;
+    uint32_t *words=malloc(nw*4);
+    // 0x7f and 0xff are the NaNs of mxfp8's E4M3.
+    for(size_t i=0;i<nw;i++) words[i]=mix32((uint32_t)i^mix32(r->seeds[0]))&(bits==8 && !affine ? 0xfbfbfbfbu : ~0u);
+    uint8_t *bytes=malloc(ng);
+    for(size_t i=0;i<ng;i++) bytes[i]=(uint8_t)((gs==16 ? 0x28 : 122)+mix32((uint32_t)i^r->seeds[1])%(gs==16 ? 32 : 9));
+    uint32_t *ids=malloc((size_t)B*4);
+    for(int i=0;i<B;i++) ids[i]=(uint32_t)(sorted ? i*3/B : (i*2+1)%3);
+    int sd[3]={3,rows,kg};
+    mlx_array x=make_with(r->dt,r->dims,r->rank,r->seeds[1],bf16_hashed_value);
+    mlx_array w=mlx_array_new_data(words,(int[]){3,rows,kw},3,MLX_UINT32);
+    mlx_array sc=affine ? make_with(r->dt,sd,3,r->seeds[0],bf16_hashed_value) : mlx_array_new_data(bytes,sd,3,MLX_UINT8);
+    mlx_array bi=affine ? make_with(r->dt,sd,3,r->seeds[1],bf16_hashed_value) : none;
+    mlx_array gscale=quants[q].scaled ? mlx_array_new_data((float[]){1.25f,0.75f,3.1f},(int[]){3},1,MLX_FLOAT32) : none;
+    mlx_array idx=mlx_array_new_data(ids,&B,1,MLX_UINT32);
+    free(words); free(bytes); free(ids);
+    RUN(mlx_gather_qmm(&y,x,w,sc,bi,none,idx,transposed,(mlx_optional_int){gs,true},(mlx_optional_int){bits,true},quants[q].mode,gscale,sorted,s));
+    release(x); release(w); release(sc); release(idx);
+    if(affine) release(bi);
+    if(quants[q].scaled) release(gscale);
+}
 // bf16 affine quantized_matmul: dims = M,K; param = N*1000 + group size; seeds = w,x.
 // skip = elements of x's buffer before its first one, so x is a contiguous view at a byte offset.
 static void qmm_bf16_form(const row *r,int bits,int skip) {
