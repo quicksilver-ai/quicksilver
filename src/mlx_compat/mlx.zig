@@ -27408,7 +27408,7 @@ fn makeSdpaFiniteMinArrayMlx(dt: mlx_dtype) mlx_array {
 
 /// Exact Stock MLX unfused SDPA fallback (`mlx/fast.cpp:835-926`) for device `bfloat16`,
 /// `float16` and `float32`: casts an additive mask and the sinks to the work dtype, then runs
-/// `runUnfusedSdpaCore` on the GPU stream.
+/// `runUnfusedSdpaCore` on `stream`.
 fn runUnfusedSdpaMlx(
     res: *mlx_array,
     qb: *ArrayBox,
@@ -27419,6 +27419,7 @@ fn runUnfusedSdpaMlx(
     window_size: c_int,
     mask_box_opt: ?*ArrayBox,
     sinks_box_opt: ?*ArrayBox,
+    stream: mlx_stream,
 ) c_int {
     const dt = qb.meta().dtype;
     var m_typed: ?*ArrayBox = null;
@@ -27445,7 +27446,7 @@ fn runUnfusedSdpaMlx(
         window_size,
         if (m_typed) |m| arrFromBox(m) else null,
         if (s_typed) |sb| arrFromBox(sb) else null,
-        mlx_default_gpu_stream_new(),
+        stream,
     );
 }
 
@@ -28103,7 +28104,15 @@ fn runStockSdpaF16F32(
     mb_raw: ?*ArrayBox,
     sb_raw: ?*ArrayBox,
     force_fused: bool,
+    stream: mlx_stream,
 ) c_int {
+    // Stock MLX `scaled_dot_product_attention.cpp:1190, 1774`: a CPU stream never has fused Metal
+    // kernels and must never plan against the Metal device (`force_fused=true` is already refused
+    // at entry with the Stock MLX message).
+    if (isCpuStream(stream)) {
+        return runUnfusedSdpaMlx(res, qb_cast, kb_cast, vb_cast, scale, is_causal, window_size, mb_raw, sb_raw, stream);
+    }
+
     const stock = root.mlx_sdpa_stock;
     const has_mask_arr = (mb_raw != null);
     const has_sinks = (sb_raw != null);
@@ -28137,7 +28146,7 @@ fn runStockSdpaF16F32(
         },
         // Intended: Stock MLX's own `ScaledDotProductAttention::use_fallback` selected unfused attention.
         .unfused => {
-            return runUnfusedSdpaMlx(res, qb_cast, kb_cast, vb_cast, scale, is_causal, window_size, mb_raw, sb_raw);
+            return runUnfusedSdpaMlx(res, qb_cast, kb_cast, vb_cast, scale, is_causal, window_size, mb_raw, sb_raw, stream);
         },
         .full_blocked_d512 => {
             return runBlockedSdpaD512Mlx(res, qb_cast, kb_cast, vb_cast, scale);
@@ -28791,7 +28800,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     // routes all float dtypes (`float16`, `bfloat16`, `float32`) and all head dimensions
     // (including D=512 and asymmetric D!=V_D) through `mlx_sdpa_stock`, failing closed
     // with the missing stock kernel name if a stock choice is unavailable.
-    return runStockSdpaF16F32(res, ctx_sdpa, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, HKV, SQ, SK, D, V_D, scale, window_size, is_causal, mb_raw, sb_raw, force_fused);
+    return runStockSdpaF16F32(res, ctx_sdpa, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, HKV, SQ, SK, D, V_D, scale, window_size, is_causal, mb_raw, sb_raw, force_fused, stream);
 }
 
 // ── Deterministic Threefry2x32-20 PRNG API ────────────────────────────────────
