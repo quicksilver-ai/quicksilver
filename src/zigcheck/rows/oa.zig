@@ -366,14 +366,14 @@ pub const rows = [_]Row{
                 .remover = "none: test-only mock helper",
             },
             .{
-                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.op" },
+                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.commands" },
                 .name = "encSetKernel",
                 .count = 1,
                 .reason = "order window test helper outside test block in test suite file",
                 .remover = "none: test-only mock helper",
             },
             .{
-                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.op" },
+                .site = .{ .path = "src/tests.zig", .decl = "WindowLog.commands" },
                 .name = "encLaunchThreads",
                 .count = 1,
                 .reason = "order window test helper outside test block in test suite file",
