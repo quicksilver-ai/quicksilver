@@ -261,6 +261,7 @@ FORMS = {
     'mvnormal_1369': (1, (0, 0), (0, 1)),
     'stock_edges_1369': (0, (0, 0), tuple(range(16))),
     'c64_vecdot_flip': (0, (0, 0), tuple(range(16))),
+    'pad_reflect_taa_1468': (1, (1, 2), tuple(range(13))),
     'gather_mm': (2, (3, 3), None), 'gather_mm_ext': (2, (4, 4), tuple(range(10))),
     'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)), 'gated_delta_stock': (4, (4, 4), 'int'),
     'segmented_mm': (2, (2, 2), None), 'segmented_mm_ext': (2, (3, 3), tuple(range(6))),

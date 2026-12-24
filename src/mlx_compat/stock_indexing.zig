@@ -348,9 +348,10 @@ pub const GatherAxisPlan = struct {
 };
 
 /// Stock MLX v0.33.0 `GatherAxis::eval_gpu` (`mlx/backend/metal/indexing.cpp:427-504`).
+/// Accepts any device index dtype (including `bool` and floats) as Stock MLX does (`ops.cpp:4019-4050`);
+/// integer index dtypes hit the precompiled unit while non-integer index dtypes compile via `.jit_tail`.
 pub fn decideGatherAxis(src: ArrayMeta, idx: ArrayMeta, axis: usize) ext.Error!GatherAxisPlan {
     if (src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim) return ext.Error.InvalidShape;
-    if (!isIntegralIndexDType(idx.dtype)) return ext.Error.UnsupportedOperation;
 
     const large = exceeds_int32(idx) or exceeds_int32(src);
     const loc_str: []const u8 = if (large) "int64_t" else "int";
@@ -383,7 +384,7 @@ pub fn decideGatherAxis(src: ArrayMeta, idx: ArrayMeta, axis: usize) ext.Error!G
         .grid_dims = .{ gx, idx_ax_size, gz },
         .group_dims = group_dims,
         .kernel_name = kname,
-        .backing = if (!large) .{ .precompiled = .kg_ops_mlx_indexing_gather_axis } else .jit_tail,
+        .backing = if (!large and isIntegralIndexDType(idx.dtype)) .{ .precompiled = .kg_ops_mlx_indexing_gather_axis } else .jit_tail,
     };
 }
 

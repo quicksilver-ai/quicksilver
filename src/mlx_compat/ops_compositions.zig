@@ -728,9 +728,17 @@ pub fn mlx_vecdot(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int, s: m
     const a_nd = mlx.mlx_array_ndim(a);
     const b_nd = mlx.mlx_array_ndim(b);
     if (a_nd == 0 or b_nd == 0) return mlx.failErr("[vecdot] inputs must be at least 1D.");
-    const ax_a = normAxis(axis, a_nd) orelse return mlx.failErr("[vecdot] axis is out of bounds.");
-    const ax_b = normAxis(axis, b_nd) orelse return mlx.failErr("[vecdot] axis is out of bounds.");
-    if (mlx.mlx_array_dim(a, @intCast(ax_a)) != mlx.mlx_array_dim(b, @intCast(ax_b))) {
+    const ax = normAxis(axis, a_nd) orelse return mlx.failErr("[vecdot] axis is out of bounds.");
+    if (axis < 0) {
+        if (@as(i64, axis) + @as(i64, @intCast(b_nd)) != @as(i64, @intCast(ax))) {
+            return mlx.failErr("[vecdot] axis is out of bounds.");
+        }
+    } else {
+        if (@as(usize, @intCast(axis)) >= b_nd) {
+            return mlx.failErr("[vecdot] axis is out of bounds.");
+        }
+    }
+    if (mlx.mlx_array_dim(a, @intCast(ax)) != mlx.mlx_array_dim(b, @intCast(ax))) {
         return mlx.failErr("[vecdot] a and b must have the same size along axis.");
     }
     var prod = mlx.mlx_array_new();
@@ -743,7 +751,7 @@ pub fn mlx_vecdot(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int, s: m
     } else {
         if (mlx.mlx_multiply(&prod, a, b, s) != 0) return mlx.failOpInner("mlx_vecdot", &.{ a, b });
     }
-    return mlx.mlx_sum_axis(res, prod, axis, false, s);
+    return mlx.mlx_sum_axis(res, prod, @intCast(ax), false, s);
 }
 
 // ── unique (`ops.cpp:3063-3185`) ─────────────────────────────────────────────

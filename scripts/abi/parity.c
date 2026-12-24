@@ -4149,7 +4149,7 @@ static void f_sdpa_unfused_edge(const row *r) {
     release(q); release(k); release(v); release(mask);
 }
 // Asymmetric head-dim SDPA (#1468): Q[B,2*HKV,SQ,D], K[B,HKV,SK,D], V[B,HKV,SK,V_D] -> [B,2*HKV,SQ,V_D].
-// param = V_D * 10000 + SQ * 10 + mode (0=nomask, 1=causal, 2=bool_mask, 3=causal+sinks).
+// param = V_D * 10000 + SQ * 10 + mode (0=nomask, 1=causal, 2=bool_mask, 3=causal+sinks, 4=window64_nocausal).
 static void f_sdpa_asym(const row *r) {
     const int *d=r->dims;
     int mode=r->param%10, sq=(r->param/10)%1000, vd=r->param/10000;
@@ -4177,7 +4177,15 @@ static void f_sdpa_asym(const row *r) {
         sinks=make_with(r->dt,&hq,1,r->seeds[3],sk>=1024 ? sdpa_sink_value : signed_value);
     }
     float scale=(float)(1.0/sqrt((double)d[3]));
-    RUN(sdpa_call(q,k,v,scale,mm,mask_arr,sinks,false));
+    if(mode==4) {
+#ifdef OLD_SDPA
+        RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,"",none,none,false,s));
+#else
+        RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,64,"",none,none,false,s));
+#endif
+    } else {
+        RUN(sdpa_call(q,k,v,scale,mm,mask_arr,sinks,false));
+    }
     release(q); release(k); release(v);
     if(mode==2) release(mask_arr);
     if(mode==3) release(sinks);
@@ -7263,6 +7271,41 @@ static void f_c64_vecdot_flip(const row *r) {
         else if(p==13) RUN(mlx_sum_axis(&y,a,0,true,s));
         else RUN(mlx_sum(&y,a,false,cpu_s));
         release(a);
+    }
+}
+// mlx_pad reflect/symmetric and mlx_take_along_axis bool/float indices (#1468): param 0..12.
+static void f_pad_reflect_taa_1468(const row *r) {
+    int p=r->param;
+    if(p<=8) {
+        mlx_array a=in(r,0);
+        if(p<=3) {
+            int ax[1]={0}, lo[1]={p<2?1:5}, hi[1]={p<2?1:4};
+            RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,none,(p%2==0)?"reflect":"symmetric",s));
+        } else if(p<=5) {
+            int ax[2]={0,1}, lo[2]={1,0}, hi[2]={2,1};
+            RUN(mlx_pad(&y,a,ax,2,lo,2,hi,2,none,p==4?"reflect":"symmetric",s));
+        } else if(p<=7) {
+            RUN(mlx_pad_symmetric(&y,a,2,none,p==6?"reflect":"symmetric",s));
+        } else {
+            int ax[1]={0}, lo[1]={2}, hi[1]={2};
+            RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,none,"reflect",s));
+        }
+        release(a);
+    } else if(p==9) {
+        mlx_array a=in(r,0);
+        static const unsigned char bm[3]={1,0,1};
+        mlx_array idx=mlx_array_new_data(bm,(int[]){1,3},2,MLX_BOOL);
+        RUN(mlx_take_along_axis(&y,a,idx,0,s));
+        release(idx); release(a);
+    } else {
+        mlx_array a=in(r,0);
+        static const float fv[6]={0.0f, 1.7f, -1.0f, 2.0f, 0.2f, 1.0f};
+        mlx_array idx_f=mlx_array_new_data(fv,(int[]){2,3},2,MLX_FLOAT32);
+        mlx_array idx=mlx_array_new();
+        mlx_dtype idt=(p==10)?MLX_FLOAT32:(p==11?MLX_FLOAT16:MLX_BFLOAT16);
+        OK(mlx_astype(&idx,idx_f,idt,s));
+        RUN(mlx_take_along_axis(&y,a,idx,0,s));
+        release(idx); release(idx_f); release(a);
     }
 }
 static void f_slice_update_neg(const row *r) {

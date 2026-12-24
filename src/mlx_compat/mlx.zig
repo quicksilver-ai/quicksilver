@@ -14472,12 +14472,20 @@ pub fn mlx_pad(
     const src = deviceBoxFromArr("pad", a) orelse return failDeviceBox("mlx_pad", a);
     if (src.storage == .empty) return failOp("mlx_pad", "empty array", &.{ a, pad_value });
     const nd: usize = src.meta().ndim;
-    if (axes_num != low_pad_num or axes_num != high_pad_num or axes_num > nd) return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
+    if (axes_num != low_pad_num or axes_num != high_pad_num) return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
 
     var mode_id: u32 = 0;
     if (mode) |m| {
         const ms = std.mem.span(m);
-        if (std.mem.eql(u8, ms, "edge")) mode_id = 1 else if (!std.mem.eql(u8, ms, "constant")) return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
+        if (std.mem.eql(u8, ms, "edge")) {
+            mode_id = 1;
+        } else if (std.mem.eql(u8, ms, "reflect")) {
+            mode_id = 2;
+        } else if (std.mem.eql(u8, ms, "symmetric")) {
+            mode_id = 3;
+        } else if (!std.mem.eql(u8, ms, "constant")) {
+            return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
+        }
     }
 
     var out_dims = src.meta().shape;
@@ -14491,8 +14499,12 @@ pub fn mlx_pad(
             const lo: i32 = @intCast(lp[i]);
             const hi: i32 = @intCast(hp[i]);
             if (lo < 0 or hi < 0) return failOp("mlx_pad", "invalid argument", &.{ a, pad_value });
-            low_arr[ax] = lo;
-            out_dims[ax] = src.meta().shape[ax] + lo + hi;
+            if ((mode_id == 2 or mode_id == 3) and src.meta().shape[ax] == 0 and (lo > 0 or hi > 0)) {
+                return failOp("mlx_pad", "[pad] Cannot pad empty axis using reflect/symmetric mode.", &.{ a, pad_value });
+            }
+            low_arr[ax] = std.math.add(i32, low_arr[ax], lo) catch return failOp("mlx_pad", "pad size overflow", &.{ a, pad_value });
+            const pad_sum = std.math.add(i32, lo, hi) catch return failOp("mlx_pad", "pad size overflow", &.{ a, pad_value });
+            out_dims[ax] = std.math.add(i32, out_dims[ax], pad_sum) catch return failOp("mlx_pad", "pad size overflow", &.{ a, pad_value });
         }
     }
 
@@ -14596,6 +14608,87 @@ pub fn mlx_pad(
         }
         _ = mlx_array_free(padded);
         padded = next;
+    }
+    if (mode_id == 2 or mode_id == 3) {
+        // Stock MLX `reflect_pad` (`ops.cpp:1438-1520`): reflect skips edge (period 2(n-1));
+        // symmetric repeats edge (period 2n).
+        const include_edge = (mode_id == 3);
+        for (0..axes_num) |i| {
+            const ax = normAxis(ap[i], nd).?;
+            const n: c_int = src.meta().shape[ax];
+            const lo_pad: c_int = lp[i];
+            const hi_pad: c_int = hp[i];
+            if (lo_pad == 0 and hi_pad == 0) continue;
+            if (n == 0) return failOp("mlx_pad", "[pad] Cannot pad empty axis using reflect/symmetric mode.", &.{ a, pad_value });
+            const offset: c_int = if (!include_edge and n > 1) 1 else 0;
+            const tile: c_int = n - offset;
+
+            if (lo_pad > 0) {
+                var filled_start: c_int = lo_pad;
+                var remaining: c_int = lo_pad;
+                while (remaining > 0) {
+                    const chunk: c_int = @min(remaining, tile);
+                    var src_starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+                    var src_stops = out_c;
+                    src_starts[ax] = filled_start + offset;
+                    src_stops[ax] = filled_start + offset + chunk;
+                    var sl = mlx_array_new();
+                    defer _ = mlx_array_free(sl);
+                    if (mlx_slice(&sl, padded, &src_starts, nd, &src_stops, nd, &steps, nd, s) != 0) return failOpInner("mlx_pad", &.{ a, pad_value });
+                    var piece = mlx_array_new();
+                    defer _ = mlx_array_free(piece);
+                    if (mlx_flip_axis(&piece, sl, @intCast(ax), s) != 0) return failOpInner("mlx_pad", &.{ a, pad_value });
+                    var dst_starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+                    var dst_stops = out_c;
+                    dst_starts[ax] = filled_start - chunk;
+                    dst_stops[ax] = filled_start;
+                    var next = mlx_array_new();
+                    if (mlx_slice_update(&next, padded, piece, &dst_starts, nd, &dst_stops, nd, &steps, nd, s) != 0) {
+                        _ = mlx_array_free(next);
+                        return failOpInner("mlx_pad", &.{ a, pad_value });
+                    }
+                    _ = mlx_array_free(padded);
+                    padded = next;
+                    filled_start -= chunk;
+                    remaining -= chunk;
+                }
+            }
+
+            if (hi_pad > 0) {
+                var filled_end: c_int = lo_pad + n;
+                var remaining: c_int = hi_pad;
+                while (remaining > 0) {
+                    const chunk: c_int = @min(remaining, tile);
+                    var src_starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+                    var src_stops = out_c;
+                    src_starts[ax] = filled_end - offset - chunk;
+                    src_stops[ax] = filled_end - offset;
+                    var sl = mlx_array_new();
+                    defer _ = mlx_array_free(sl);
+                    if (mlx_slice(&sl, padded, &src_starts, nd, &src_stops, nd, &steps, nd, s) != 0) return failOpInner("mlx_pad", &.{ a, pad_value });
+                    var piece = mlx_array_new();
+                    defer _ = mlx_array_free(piece);
+                    if (mlx_flip_axis(&piece, sl, @intCast(ax), s) != 0) return failOpInner("mlx_pad", &.{ a, pad_value });
+                    var dst_starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+                    var dst_stops = out_c;
+                    dst_starts[ax] = filled_end;
+                    dst_stops[ax] = filled_end + chunk;
+                    var next = mlx_array_new();
+                    if (mlx_slice_update(&next, padded, piece, &dst_starts, nd, &dst_stops, nd, &steps, nd, s) != 0) {
+                        _ = mlx_array_free(next);
+                        return failOpInner("mlx_pad", &.{ a, pad_value });
+                    }
+                    _ = mlx_array_free(padded);
+                    padded = next;
+                    filled_end += chunk;
+                    remaining -= chunk;
+                }
+            }
+        }
+        if (res.ctx != null) _ = mlx_array_free(res.*);
+        res.* = padded;
+        padded = mlx_array_new();
+        return 0;
     }
     for (0..axes_num) |i| {
         const ax = normAxis(ap[i], nd).?;
@@ -17213,8 +17306,6 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     const nd: usize = src_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failOp("mlx_take_along_axis", "axis out of bounds", &.{ a, indices });
     if (idx_raw.meta().ndim != nd) return failOp("mlx_take_along_axis", "Indices dimension does not match array dimension.", &.{ a, indices });
-    if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype))
-        return failOp("mlx_take_along_axis", "Indices must be integral.", &.{ a, indices });
 
     // Broadcast a and indices ignoring `ax` (ops.cpp:4034).
     var src_target: [ext.types.MAX_DIMS]c_int = @splat(0);
@@ -21737,6 +21828,7 @@ fn runSdpaPad96NaxMlx(
     SQ: u32,
     D: u32,
     scale: f32,
+    window_size: c_int,
 ) c_int {
     const stock = root.mlx_sdpa_stock;
     const s = mlx_default_gpu_stream_new();
@@ -21767,8 +21859,8 @@ fn runSdpaPad96NaxMlx(
 
     const op_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(pad_to) };
     const RunnerPad96 = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, sc: f32) ext.Error!void {
-            return stock.dispatchFull(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, null, .{ 0, 0, 0 }, null, outs[0].outputTensor(), sc, false, -1, true, 64, 32, 4, 1, .mlx_abi);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, sc: f32, win: i32) ext.Error!void {
+            return stock.dispatchFull(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, null, .{ 0, 0, 0 }, null, outs[0].outputTensor(), sc, false, win, true, 64, 32, 4, 1, .mlx_abi);
         }
     };
     const op_box = encodeOpAlloc1(&.{ qp_box, kp_box, vp_box }, .{ .dims = &op_dims, .dt = work_dt }, RunnerPad96.run, .{
@@ -21776,6 +21868,7 @@ fn runSdpaPad96NaxMlx(
         (kp_box.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
         (vp_box.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
         scale,
+        @as(i32, @intCast(window_size)),
     }) catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{});
     defer op_box.release();
 
@@ -21870,7 +21963,7 @@ fn runStockSdpaF16F32(
             return runUnfusedSdpaMlx(res, qb, kb, vb, scale, is_causal, window_size, mb_raw, sb_raw);
         },
         .full_nax_pad96 => {
-            return runSdpaPad96NaxMlx(res, qb, kb, vb, work_dt, B, HQ, SQ, D, scale);
+            return runSdpaPad96NaxMlx(res, qb, kb, vb, work_dt, B, HQ, SQ, D, scale, window_size);
         },
         .vector_1pass, .vector_2pass => {
             // Stock MLX `scaled_dot_product_attention.cpp:1895-1929`: ensure K/V batch stride matches
@@ -22418,7 +22511,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 return runBlockedSdpaD512Mlx(res, qb, kb, vb, scale);
             }
             if (kernel == .full_nax_pad96) {
-                return runSdpaPad96NaxMlx(res, qb, kb, vb, work_dt, B, HQ, SQ, D, scale);
+                return runSdpaPad96NaxMlx(res, qb, kb, vb, work_dt, B, HQ, SQ, D, scale, window_size);
             }
             const o_transposed_strides = [4]i64{
                 @as(i64, HQ) * @as(i64, SQ) * @as(i64, D),
@@ -26200,8 +26293,12 @@ fn mxfpQuantizedMatmul(
     const stock_fp_mode: ?stock_route.QuantMode = switch (mode) {
         .mxfp8 => .mxfp8,
         .mxfp4 => .mxfp4,
-        .nvfp4 => if (gs_box_opt != null) .nvfp4 else null,
+        .nvfp4 => .nvfp4,
     };
+
+    if (wb_raw.meta().ndim != 2 and gs_box_opt != null) {
+        return failOp("mlx_quantized_matmul", "batched quantized_matmul with global_scale is not supported", &.{ x, w, scales, global_scale });
+    }
 
     if (!transpose) {
         // 2-D plain MXFP8 / MXFP4 (non-NAX) and NVFP4 with global_scale (NAX + non-NAX) via stock MLX 0.33.0.
@@ -26307,60 +26404,7 @@ fn mxfpQuantizedMatmul(
         }
     }
 
-    // 3-D batched NVFP4 with global_scale: dispatch each batch slice through stock `nvfp4_*_hgs_1` kernels.
-    if (w_nd == 3 and gs_box_opt != null) {
-        if (B == 0 or M == 0 or N == 0) {
-            const out_empty = allocOutputBox(out_dims[0..x_nd], xb.meta().dtype) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
-            assignResult(res, out_empty);
-            return 0;
-        }
-        const m_dim = std.math.cast(i32, M) orelse return failErr("mlx_quantized_matmul: M overflow");
-        const n_dim = std.math.cast(i32, N) orelse return failErr("mlx_quantized_matmul: N overflow");
-        const k_dim = std.math.cast(i32, K) orelse return failErr("mlx_quantized_matmul: K overflow");
-        const vec = mlx_vector_array_new();
-        if (vec.ctx == null) return failErr("mlx_quantized_matmul: vector alloc failed");
-        defer _ = mlx_vector_array_free(vec);
-        const w_cols: c_int = @intCast(wb.meta().shape[2]);
-        const s_cols: c_int = @intCast(sb.meta().shape[2]);
-        const xb_c = ensureContiguousBox(xb) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
-        defer xb_c.release();
-        const slice_dims_out = [_]i32{ m_dim, n_dim };
-        for (0..B) |bi| {
-            const bi_c: c_int = @intCast(bi);
-            const x_st = [_]c_int{ bi_c, 0, 0 };
-            const x_sp = [_]c_int{ bi_c + 1, m_dim, k_dim };
-            const w_sp = [_]c_int{ bi_c + 1, n_dim, w_cols };
-            const s_sp = [_]c_int{ bi_c + 1, n_dim, s_cols };
-            const ones = [_]c_int{ 1, 1, 1 };
-            var xs = mlx_array_new();
-            defer _ = mlx_array_free(xs);
-            var ws = mlx_array_new();
-            defer _ = mlx_array_free(ws);
-            var ss = mlx_array_new();
-            defer _ = mlx_array_free(ss);
-            var xs2 = mlx_array_new();
-            defer _ = mlx_array_free(xs2);
-            var ws2 = mlx_array_new();
-            defer _ = mlx_array_free(ws2);
-            var ss2 = mlx_array_new();
-            defer _ = mlx_array_free(ss2);
-            if (mlx_slice(&xs, arrFromBox(xb_c), &x_st, 3, &x_sp, 3, &ones, 3, s) != 0) return failOpInner("mxfpQuantizedMatmul", &.{ x, w, scales });
-            if (mlx_slice(&ws, arrFromBox(wb), &x_st, 3, &w_sp, 3, &ones, 3, s) != 0) return failOpInner("mxfpQuantizedMatmul", &.{ x, w, scales });
-            if (mlx_slice(&ss, arrFromBox(sb), &x_st, 3, &s_sp, 3, &ones, 3, s) != 0) return failOpInner("mxfpQuantizedMatmul", &.{ x, w, scales });
-            if (mlx_squeeze_axis(&xs2, xs, 0, s) != 0 or mlx_squeeze_axis(&ws2, ws, 0, s) != 0 or mlx_squeeze_axis(&ss2, ss, 0, s) != 0) return failOpInner("mxfpQuantizedMatmul", &.{ x, w, scales });
-            const xsb = ensureContiguousBox(deviceBoxFromArr("mxfpQmm.xb", xs2).?) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
-            defer xsb.release();
-            const wsb = ensureContiguousBox(deviceBoxFromArr("mxfpQmm.wb", ws2).?) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
-            defer wsb.release();
-            const ssb = ensureContiguousBox(deviceBoxFromArr("mxfpQmm.sb", ss2).?) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
-            defer ssb.release();
-            const out_bi = (qmmStockForMode(.nvfp4, b, gs, M, m_dim, N, n_dim, K, k_dim, true, true, xsb, wsb, ssb, gs_box_opt.?, .{ .dims = &slice_dims_out, .dt = xb_c.meta().dtype }, s) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales })) orelse return failErr("mlx_quantized_matmul: nvfp4 global_scale stock route unavailable");
-            defer out_bi.release();
-            if (mlx_vector_array_append_value(vec, arrFromBox(out_bi)) != 0) return failOpInner("mxfpQuantizedMatmul", &.{ x, w, scales });
-        }
-        return mlx_stack_axis(res, vec, 0, s);
-    }
-
+    // Batched (>2-D) w with global_scale is refused above to avoid diverging from Stock's batched accumulation order.
     const out = allocOutputBox(out_dims[0..x_nd], xb.meta().dtype) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
     defer out.release();
 

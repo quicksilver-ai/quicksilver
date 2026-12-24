@@ -15458,6 +15458,15 @@ test "stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis,
     try std.testing.expectEqualStrings("gather_axisfloat16uint16_intcnc", ga1.kernel_name.slice());
     try std.testing.expectEqual([3]u32{ 3, 4, 2 }, ga1.grid_dims);
     try std.testing.expectEqualStrings("gather_axisfloat16uint16_intncc", (try si.decideGatherAxis(src_nc, idx_c, 1)).kernel_name.slice());
+    // Stock MLX accepts bool and float indices in take_along_axis (routed via .jit_tail).
+    const idx_bool = makeStockIndexingTestMeta(.bool_, &.{ 2, 4, 3 }, true);
+    const ga_bool = try si.decideGatherAxis(src_c, idx_bool, 1);
+    try std.testing.expectEqualStrings("gather_axisfloat16bool__intcc", ga_bool.kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking.jit_tail, ga_bool.backing);
+    const idx_f32 = makeStockIndexingTestMeta(.float32, &.{ 2, 4, 3 }, true);
+    const ga_f32 = try si.decideGatherAxis(src_c, idx_f32, 1);
+    try std.testing.expectEqualStrings("gather_axisfloat16float32_intcc", ga_f32.kernel_name.slice());
+    try std.testing.expectEqual(si.KernelBacking.jit_tail, ga_f32.backing);
 
     const upd_nc = makeStockIndexingTestMeta(.float16, &.{ 2, 4, 3 }, false);
     const sa_none = try si.decideScatterAxis(src_c, idx_c, upd_nc, 1, .none);
@@ -17544,4 +17553,70 @@ test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_sh
     try std.testing.expectEqualSlices(i32, &.{1}, c_scalar.shape[0..c_scalar.ndim]);
     try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[0][0..c_scalar.ndim]);
     try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[1][0..c_scalar.ndim]);
+}
+
+test "stock_route (#1468): nvfp4 qmv_fast selects narrow r_2 on M5 Max (gen 17 s, N >= 4096)" {
+    const sr = qs.mlx.stock_route;
+    // M5 Max (gen 17, size 's'): nvfp4 qmv_fast with N >= 4096 selects r_2, bn=4.
+    const r_narrow = sr.routeQmm(.{
+        .mode = .nvfp4,
+        .dtype = .bfloat16,
+        .bits = 4,
+        .group_size = 16,
+        .m = 1,
+        .n = 4096,
+        .k = 1024,
+        .x_offset = 0,
+        .w_offset = 0,
+        .transpose = true,
+        .has_global_scale = true,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    });
+    try std.testing.expectEqualStrings("nvfp4_qmv_fast_bfloat16_t_gs_16_b_4_hgs_1_batch_0_pr_0_r_2", r_narrow.stock.kernel_name.slice());
+    try std.testing.expectEqual([3]u32{ 1, 1024, 1 }, r_narrow.stock.grid);
+
+    // Partial rows still test N % 8 != 0 while grid uses bn = 4 (ceil(4097 / 4) = 1025).
+    const r_narrow_pr = sr.routeQmm(.{
+        .mode = .nvfp4,
+        .dtype = .float16,
+        .bits = 4,
+        .group_size = 16,
+        .m = 1,
+        .n = 4097,
+        .k = 1024,
+        .x_offset = 0,
+        .w_offset = 0,
+        .transpose = true,
+        .has_global_scale = false,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    });
+    try std.testing.expectEqualStrings("nvfp4_qmv_fast_float16_t_gs_16_b_4_hgs_0_batch_0_pr_1_r_2", r_narrow_pr.stock.kernel_name.slice());
+    try std.testing.expectEqual([3]u32{ 1, 1025, 1 }, r_narrow_pr.stock.grid);
+
+    // Below N=4096 keeps r_4, bn=8.
+    const r_wide = sr.routeQmm(.{
+        .mode = .nvfp4,
+        .dtype = .bfloat16,
+        .bits = 4,
+        .group_size = 16,
+        .m = 1,
+        .n = 2048,
+        .k = 1024,
+        .x_offset = 0,
+        .w_offset = 0,
+        .transpose = true,
+        .has_global_scale = true,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    });
+    try std.testing.expectEqualStrings("nvfp4_qmv_fast_bfloat16_t_gs_16_b_4_hgs_1_batch_0_pr_0_r_4", r_wide.stock.kernel_name.slice());
+    try std.testing.expectEqual([3]u32{ 1, 256, 1 }, r_wide.stock.grid);
 }

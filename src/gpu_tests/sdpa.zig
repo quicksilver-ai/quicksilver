@@ -3864,17 +3864,21 @@ fn computeAsymSdpaRefSample(
     vi: usize,
     scale: f32,
     causal: bool,
+    window_size: c_int,
     bool_mask: ?[]const bool,
     scores_buf: []f64,
 ) f32 {
     _ = b;
     const gqa = hq / hkv;
     const kv_h = hi / gqa;
+    const q_pos: i64 = @as(i64, @intCast(sk - sq)) + @as(i64, @intCast(qi));
     const max_k = if (causal) @min(sk, (sk - sq) + qi + 1) else sk;
     const q_base = ((bi * hq + hi) * sq + qi) * d;
     var m_max: f64 = -std.math.inf(f64);
     for (0..sk) |ki| {
-        const masked = (ki >= max_k) or if (bool_mask) |bm| !bm[((bi * hq + hi) * sq + qi) * sk + ki] else false;
+        const k_pos: i64 = @intCast(ki);
+        const win_masked = (window_size > 0) and ((q_pos - k_pos >= window_size) or (k_pos - q_pos >= window_size));
+        const masked = (ki >= max_k) or win_masked or if (bool_mask) |bm| !bm[((bi * hq + hi) * sq + qi) * sk + ki] else false;
         if (masked) {
             scores_buf[ki] = -std.math.inf(f64);
             continue;
@@ -3930,16 +3934,18 @@ test "gpu: #1468 SDPA head sizes 72/80/192 and asymmetric (96,64)/(192,128) acro
         d: usize,
         vd: usize,
         causal: bool,
+        window_size: c_int = -1,
         use_bool_mask: bool = false,
         use_sinks: bool = false,
     };
     const specs = [_]CaseSpec{
-        // D=72 & D=80: short full_steel, split, and NAX pad96 (SQ=512, SK=512).
+        // D=72 & D=80: short full_steel, split, and NAX pad96 (SQ=512, SK=512, unwindowed and window=64).
         .{ .name = "d72_short", .hq = 4, .hkv = 2, .sq = 8, .sk = 16, .d = 72, .vd = 72, .causal = true },
         .{ .name = "d72_split", .hq = 2, .hkv = 1, .sq = 2, .sk = 1024, .d = 72, .vd = 72, .causal = true },
         .{ .name = "d72_pad96", .hq = 2, .hkv = 1, .sq = 512, .sk = 512, .d = 72, .vd = 72, .causal = true },
         .{ .name = "d80_short", .hq = 4, .hkv = 2, .sq = 8, .sk = 16, .d = 80, .vd = 80, .causal = false },
         .{ .name = "d80_pad96", .hq = 2, .hkv = 1, .sq = 512, .sk = 512, .d = 80, .vd = 80, .causal = false },
+        .{ .name = "d80_pad96_w64", .hq = 2, .hkv = 1, .sq = 512, .sk = 512, .d = 80, .vd = 80, .causal = false, .window_size = 64 },
         // D=192: vector 1-pass, vector 2-pass, and prefill (full_steel / split_nax).
         .{ .name = "d192_vec1p", .hq = 4, .hkv = 2, .sq = 1, .sk = 64, .d = 192, .vd = 192, .causal = false },
         .{ .name = "d192_vec2p", .hq = 2, .hkv = 1, .sq = 2, .sk = 1024, .d = 192, .vd = 192, .causal = true },
@@ -4067,12 +4073,13 @@ test "gpu: #1468 SDPA head sizes 72/80/192 and asymmetric (96,64)/(192,128) acro
             const mask_mode: [*:0]const u8 = if (sp.use_bool_mask) "array" else if (sp.causal) "causal" else "";
             var out = m.mlx_array_new();
             defer _ = m.mlx_array_free(out);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention_window(
                 &out,
                 qa,
                 ka,
                 va,
                 scale,
+                sp.window_size,
                 mask_mode,
                 if (sp.use_bool_mask) mask_arr else none,
                 if (sp.use_sinks) sinks_arr else none,
@@ -4125,6 +4132,7 @@ test "gpu: #1468 SDPA head sizes 72/80/192 and asymmetric (96,64)/(192,128) acro
                             vi,
                             scale,
                             sp.causal,
+                            sp.window_size,
                             bmask_host,
                             scores_buf,
                         );

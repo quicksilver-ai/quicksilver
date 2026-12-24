@@ -2450,7 +2450,9 @@ pub const MlxQmmChoice = union(enum) {
     /// `affine_qmv_wide` (`quantized.cpp:545-588`): `M >= 2`, `arch_gen >= 15`, `nv in 2..8`.
     qmv_wide: struct { vecs_per_tg: u32 },
     /// `affine_qmv_fast` (`quantized.cpp:481-512`): `K % qmv_fast_k_alignment(bits) == 0`.
-    qmv_fast: struct { partial_rows: bool },
+    /// On M5 Max (`arch_gen == 17`, `arch_size == 's'`), `nvfp4` with `N >= 4096` selects
+    /// `results_per_simdgroup = 2` (`bn = 4`) (`quantized.cpp:492-497`).
+    qmv_fast: struct { partial_rows: bool, results_per_simdgroup: u32 = 4 },
     /// `affine_qmv` (`quantized.cpp:481-512`): `K % qmv_fast_k_alignment(bits) != 0`.
     qmv,
     /// `affine_qmv_nax` (`quantized.cpp:641-694, 728-809`): NAX `wk=8, bn=32`, f16/bf16, `bits >= 3`.
@@ -2649,7 +2651,11 @@ fn chooseQmv(call: QmmCall) MlxQmmChoice {
     }
     // quantized.cpp:481-512: `qmv_fast` when `K % qmv_fast_k_alignment(bits) == 0`, else `qmv`.
     if (call.k % qmvFastKAlignment(call.bits) == 0) {
-        return .{ .qmv_fast = .{ .partial_rows = call.n % 8 != 0 } };
+        const use_narrow_qmv = call.mode == .nvfp4 and call.n >= 4096 and call.arch_gen == 17 and call.arch_size == 's';
+        return .{ .qmv_fast = .{
+            .partial_rows = call.n % 8 != 0,
+            .results_per_simdgroup = if (use_narrow_qmv) 2 else 4,
+        } };
     }
     return .qmv;
 }
@@ -2886,16 +2892,17 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .group_size = call.group_size,
                 .has_global_scale = call.has_global_scale,
                 .takes_m = false,
-                .grid = .{ call.m, root.types.ceilDiv(call.n, 8), 1 },
+                .grid = .{ call.m, root.types.ceilDiv(call.n, 2 * f.results_per_simdgroup), 1 },
                 .group_dims = .{ 32, 2, 1 },
                 .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qmv_fast_{s}_gs_{d}_b_{d}_hgs_{d}_batch_0_pr_{d}_r_4", .{
+                .kernel_name = KernelName.print("{s}_qmv_fast_{s}_gs_{d}_b_{d}_hgs_{d}_batch_0_pr_{d}_r_{d}", .{
                     call.mode.prefix(),
                     call.dtype.typeString(),
                     call.group_size,
                     call.bits,
                     hgs,
                     @intFromBool(f.partial_rows),
+                    f.results_per_simdgroup,
                 }),
             } },
             .qmv => .{ .stock = .{
@@ -3730,9 +3737,9 @@ const FP_MODES = [_]struct { name: []const u8, gs: u32, bits: u32, hgs: u32, has
 };
 const FP_TYPES = [_][]const u8{ "float", "float16_t", "bfloat16_t" };
 
-const QMM_ALL_FP_KERNELS: [256][:0]const u8 = blk: {
+const QMM_ALL_FP_KERNELS: [268][:0]const u8 = blk: {
     @setEvalBranchQuota(400_000);
-    var out: [256][:0]const u8 = undefined;
+    var out: [268][:0]const u8 = undefined;
     var i: usize = 0;
     for (FP_TYPES) |ts| {
         for (FP_MODES) |fm| {
@@ -3782,6 +3789,14 @@ const QMM_ALL_FP_KERNELS: [256][:0]const u8 = blk: {
     for (bm64_specs) |kn| {
         out[i] = kn;
         i += 1;
+    }
+    for (FP_TYPES) |ts| {
+        for ([_]u32{ 0, 1 }) |hgs| {
+            for ([_]u32{ 0, 1 }) |pr| {
+                out[i] = std.fmt.comptimePrint("nvfp4_qmv_fast_{s}_gs_16_b_4_hgs_{d}_batch_0_pr_{d}_r_2", .{ ts, hgs, pr });
+                i += 1;
+            }
+        }
     }
     std.debug.assert(i == out.len);
     break :blk out;

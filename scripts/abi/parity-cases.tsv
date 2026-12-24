@@ -6028,6 +6028,8 @@ sdpa.d80.prefill.f16	mlx_fast_scaled_dot_product_attention	sdpa_prefill	200160	f
 sdpa.d80.prefill.f32	mlx_fast_scaled_dot_product_attention	sdpa_prefill	200160	float32	1x2x32x80	17,29,41
 sdpa.d80.pad96.bf16	mlx_fast_scaled_dot_product_attention	sdpa_prefill	205120	bfloat16	1x1x512x80	11,19,31
 sdpa.d80.pad96.f16	mlx_fast_scaled_dot_product_attention	sdpa_prefill	205120	float16	1x1x512x80	13,23,37
+sdpa.d80.pad96_win64.bf16	mlx_fast_scaled_dot_product_attention	sdpa_asym	805124	bfloat16	1x1x512x80	11,19,31,37
+sdpa.d80.pad96_win64.f16	mlx_fast_scaled_dot_product_attention	sdpa_asym	805124	float16	1x1x512x80	13,23,37,41
 sdpa.d192.vec1p.bf16	mlx_fast_scaled_dot_product_attention	sdpa_gqa	210	bfloat16	1x2x64x192	11,19,31
 sdpa.d192.vec1p.f16	mlx_fast_scaled_dot_product_attention	sdpa_gqa	210	float16	1x2x64x192	13,23,37
 sdpa.d192.vec1p.f32	mlx_fast_scaled_dot_product_attention	sdpa_gqa	210	float32	1x2x64x192	17,29,41
@@ -6070,3 +6072,16 @@ c64.sum.row	mlx_sum_axis	c64_vecdot_flip	12	-	-	-
 c64.sum.col_kd	mlx_sum_axis	c64_vecdot_flip	13	-	-	-
 c64.sum.large	mlx_sum	c64_vecdot_flip	14	-	-	-
 c64.sum.cpu	mlx_sum	c64_vecdot_flip	15	-	-	-
+pad.reflect.1d.f32	mlx_pad	pad_reflect_taa_1468	0	float32	3	7
+pad.symmetric.1d.f32	mlx_pad	pad_reflect_taa_1468	1	float32	3	7
+pad.reflect.multiperiod.f32	mlx_pad	pad_reflect_taa_1468	2	float32	3	11
+pad.symmetric.multiperiod.f32	mlx_pad	pad_reflect_taa_1468	3	float32	3	11
+pad.reflect.2d.bf16	mlx_pad	pad_reflect_taa_1468	4	bfloat16	2x3	13
+pad.symmetric.2d.f16	mlx_pad	pad_reflect_taa_1468	5	float16	2x3	17
+pad_sym.reflect.2d.f32	mlx_pad_symmetric	pad_reflect_taa_1468	6	float32	2x3	19
+pad_sym.symmetric.2d.i32	mlx_pad_symmetric	pad_reflect_taa_1468	7	int32	2x3	23
+pad.reflect.len1.f32	mlx_pad	pad_reflect_taa_1468	8	float32	1	29
+taa.idx_bool.f32	mlx_take_along_axis	pad_reflect_taa_1468	9	float32	3x3	7
+taa.idx_f32.f32	mlx_take_along_axis+mlx_astype	pad_reflect_taa_1468	10	float32	3x3	11
+taa.idx_f16.f16	mlx_take_along_axis+mlx_astype	pad_reflect_taa_1468	11	float16	3x3	13
+taa.idx_bf16.bf16	mlx_take_along_axis+mlx_astype	pad_reflect_taa_1468	12	bfloat16	3x3	17
