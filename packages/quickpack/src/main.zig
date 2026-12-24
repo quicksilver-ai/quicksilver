@@ -34,6 +34,7 @@ const gc_mod = @import("gc.zig");
 const global_store = @import("global_store.zig");
 const project_lock = @import("project_lock.zig");
 const receipt_mod = @import("receipt.zig");
+const inspect_mod = @import("inspect.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -1139,6 +1140,339 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try bc.writeYamlField(w, "", "build");
     }
     const out = try aw.toOwnedSlice();
+    defer allocator.free(out);
+    try std.Io.File.stdout().writeStreamingAll(io, out);
+}
+
+fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const target_opt = parsed.positional(0);
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const explicit_header = parsed.get("--header");
+    const format: inspect_mod.OutputFormat = if (parsed.get("--format")) |fmt|
+        inspect_mod.OutputFormat.fromString(fmt) orelse {
+            std.debug.print("qpk inspect: invalid --format '{s}' (expected 'json' or 'md')\n", .{fmt});
+            return error.InvalidArgs;
+        }
+    else
+        .json;
+
+    const target_env = ctx.cli_env.targetEnv();
+
+    var endpoint_owned: ?[]u8 = null;
+    defer if (endpoint_owned) |s| allocator.free(s);
+    var pkg_name_owned: ?[]u8 = null;
+    defer if (pkg_name_owned) |s| allocator.free(s);
+    var pkg_version_owned: ?[]u8 = null;
+    defer if (pkg_version_owned) |s| allocator.free(s);
+    var pkg_kind_owned: ?[]u8 = null;
+    defer if (pkg_kind_owned) |s| allocator.free(s);
+    var pkg_header_owned: ?[]u8 = null;
+    defer if (pkg_header_owned) |s| allocator.free(s);
+    var binary_path_owned: ?[]u8 = null;
+    defer if (binary_path_owned) |s| allocator.free(s);
+    var ep_symbol_owned: ?[]u8 = null;
+    defer if (ep_symbol_owned) |s| allocator.free(s);
+    var shutdown_symbol_owned: ?[]u8 = null;
+    defer if (shutdown_symbol_owned) |s| allocator.free(s);
+
+    var binary_info_opt: ?inspect_mod.BinaryInfo = null;
+    defer if (binary_info_opt) |*bi| bi.deinit(allocator);
+    var header_parse_opt: ?inspect_mod.HeaderParseResult = null;
+    defer if (header_parse_opt) |*hp| hp.deinit(allocator);
+
+    var target_label_owned: ?[]u8 = null;
+    defer if (target_label_owned) |s| allocator.free(s);
+
+    const is_direct_binary = if (target_opt) |t| try inspect_mod.looksLikeBinaryPath(allocator, t) else false;
+
+    if (is_direct_binary) {
+        const bin_path = target_opt.?;
+        target_label_owned = try allocator.dupe(u8, bin_path);
+        binary_path_owned = try allocator.dupe(u8, bin_path);
+        binary_info_opt = inspect_mod.inspectBinaryTyped(allocator, fsopen.CWD, bin_path) catch |err| {
+            std.debug.print("qpk inspect: failed to inspect binary '{s}': {s}\n", .{ bin_path, @errorName(err) });
+            return err;
+        };
+
+        // Enrich with root manifest metadata only when CWD has a quickpack.yaml and the
+        // target binary resolves to the project's configured entrypoint library (canonical match).
+        if ((try fsopen.statAnyOptional(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 })) != null) {
+            var gen = try fetcher.openGenerationRead(allocator, io);
+            defer gen.deinit();
+            if (try parseOptionalManifest(allocator, &gen)) |root_m_val| {
+                var root_m = root_m_val;
+                defer root_m.deinit();
+                var tc = try target_context.resolveTargetContext(allocator, io, target_env, &root_m, explicit_ep, explicit_dev);
+                defer tc.deinit(allocator);
+                const triple = tc.triple();
+                endpoint_owned = try allocator.dupe(u8, triple.backend);
+                if (root_m.resolveEntrypoint(triple.backend)) |root_ep| {
+                    var ep = try root_ep.cloneResolved(allocator, triple.os);
+                    defer ep.deinit(allocator);
+                    const bin_real = try fsopen.canonicalPathOptional(allocator, bin_path);
+                    defer if (bin_real) |p| allocator.free(p);
+                    const ep_real = try fsopen.canonicalPathOptional(allocator, ep.library);
+                    defer if (ep_real) |p| allocator.free(p);
+                    const same_bin = std.mem.eql(u8, ep.library, bin_path) or
+                        (bin_real != null and ep_real != null and std.mem.eql(u8, bin_real.?, ep_real.?));
+                    if (same_bin) {
+                        pkg_name_owned = try allocator.dupe(u8, root_m.name);
+                        if (root_m.version) |v| pkg_version_owned = try allocator.dupe(u8, v);
+                        if (root_m.package_kind) |pk| pkg_kind_owned = try allocator.dupe(u8, @tagName(pk));
+                        if (root_m.package_header) |ph| pkg_header_owned = try allocator.dupe(u8, ph);
+                        if (ep.symbol) |sym| ep_symbol_owned = try allocator.dupe(u8, sym);
+                        if (ep.shutdown_symbol) |sh| shutdown_symbol_owned = try allocator.dupe(u8, sh);
+                    }
+                }
+            }
+        }
+
+        if (explicit_header) |hdr| {
+            header_parse_opt = inspect_mod.parseHeaderTyped(allocator, fsopen.CWD, hdr) catch |err| {
+                std.debug.print("qpk inspect: failed to parse header '{s}': {s}\n", .{ hdr, @errorName(err) });
+                return err;
+            };
+        } else if (pkg_header_owned) |hdr| {
+            if ((try fsopen.statAnyOptional(allocator, fsopen.CWD, hdr, .{ .source = .project, .max_bytes = 0 })) != null) {
+                header_parse_opt = inspect_mod.parseHeaderProject(allocator, fsopen.CWD, hdr) catch |err| {
+                    std.debug.print("qpk inspect: failed to parse header '{s}': {s}\n", .{ hdr, @errorName(err) });
+                    return err;
+                };
+            }
+        }
+    } else if (target_opt) |dep_name| {
+        if (!manifest.isSafeName(dep_name)) {
+            std.debug.print("qpk inspect: invalid target name '{s}'\n", .{dep_name});
+            return error.InvalidArgs;
+        }
+        target_label_owned = try allocator.dupe(u8, dep_name);
+
+        var gen = try fetcher.openGenerationRead(allocator, io);
+        defer gen.deinit();
+        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve));
+        defer lf.deinit();
+
+        var opened_st = try store.Store.open(allocator, ".", .live);
+        defer opened_st.deinit(allocator);
+        const st = switch (opened_st) {
+            .ok => |*s| s,
+            .missing => {
+                std.debug.print("qpk inspect: dependency '{s}' not installed ('.quickpack/' not found)\n", .{dep_name});
+                return error.InspectTargetMissing;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("qpk inspect: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk inspect: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        };
+
+        var root_m_opt = try parseOptionalManifest(allocator, &gen);
+        defer if (root_m_opt) |*rm| rm.deinit();
+
+        var found_pkg = false;
+        const root_dep: ?*const manifest.DepSpec = if (root_m_opt) |*rm| rm.findDepConst(dep_name) else null;
+
+        const kinds_to_probe: []const manifest.DepKind = if (root_dep) |d|
+            &[_]manifest.DepKind{d.kind}
+        else
+            &manifest.DepKind.ALL;
+
+        for (kinds_to_probe) |kind| {
+            var opened_pkg = try st.openPackage(kind, dep_name);
+            defer opened_pkg.deinit(allocator);
+            const pkg = switch (opened_pkg) {
+                .ok => |*p| p,
+                .missing => continue,
+                .wrong_type => |issue| {
+                    std.debug.print("qpk inspect: package folder for '{s}' {s} ({s})\n", .{ dep_name, issue.reason, issue.path });
+                    return error.PathEscape;
+                },
+                .unreadable => |issue| {
+                    std.debug.print("qpk inspect: package folder for '{s}' {s} ({s})\n", .{ dep_name, issue.reason, issue.path });
+                    return error.IoFailed;
+                },
+            };
+            found_pkg = true;
+
+            const section_key_opt: ?[]u8 = blk_sk: {
+                if (root_m_opt) |*rm| {
+                    var tc = try target_context.resolveTargetContext(allocator, io, target_env, rm, explicit_ep, explicit_dev);
+                    defer tc.deinit(allocator);
+                    const triple = tc.triple();
+                    endpoint_owned = try allocator.dupe(u8, triple.backend);
+                    break :blk_sk try triple.formatKeyAlloc(allocator);
+                }
+                break :blk_sk null;
+            };
+            defer if (section_key_opt) |sk| allocator.free(sk);
+
+            const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key_opt, root_dep, dep_name);
+            var pkg_m_opt = try dep_manifest.effectiveManifest(allocator, io, pkg, adapter_kind);
+            defer if (pkg_m_opt) |*pm| pm.deinit();
+
+            var active_os_owned: []u8 = undefined;
+            if (endpoint_owned == null) {
+                var tc = try target_context.resolveTargetContext(
+                    allocator,
+                    io,
+                    target_env,
+                    if (pkg_m_opt) |*pm| pm else null,
+                    explicit_ep,
+                    explicit_dev,
+                );
+                defer tc.deinit(allocator);
+                const triple = tc.triple();
+                endpoint_owned = try allocator.dupe(u8, triple.backend);
+                active_os_owned = try allocator.dupe(u8, triple.os);
+            } else {
+                var tc = try target_context.resolveTargetContext(
+                    allocator,
+                    io,
+                    target_env,
+                    if (root_m_opt) |*rm| rm else null,
+                    explicit_ep,
+                    explicit_dev,
+                );
+                defer tc.deinit(allocator);
+                active_os_owned = try allocator.dupe(u8, tc.triple().os);
+            }
+            defer allocator.free(active_os_owned);
+
+            if (pkg_m_opt) |*pm| {
+                pkg_name_owned = try allocator.dupe(u8, pm.name);
+                if (pm.version) |v| pkg_version_owned = try allocator.dupe(u8, v);
+                if (pm.package_kind) |pk| pkg_kind_owned = try allocator.dupe(u8, @tagName(pk));
+                if (pm.package_header) |ph| pkg_header_owned = try allocator.dupe(u8, ph);
+            }
+            if (pkg_header_owned == null) {
+                if (root_dep) |d| {
+                    if (d.adapter_overlay) |*ov| {
+                        if (ov.header) |oh| pkg_header_owned = try allocator.dupe(u8, oh);
+                    }
+                }
+            }
+
+            if (try dep_manifest.loadDepEntrypoint(allocator, io, root_dep, pkg, endpoint_owned.?, active_os_owned, adapter_kind)) |ep_val| {
+                var ep = ep_val;
+                defer ep.deinit(allocator);
+                binary_path_owned = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg.path, ep.library });
+                if (ep.symbol) |sym| ep_symbol_owned = try allocator.dupe(u8, sym);
+                if (ep.shutdown_symbol) |sh| shutdown_symbol_owned = try allocator.dupe(u8, sh);
+                if ((try fsopen.statAnyOptional(allocator, pkg.fd, ep.library, .{ .source = .project, .max_bytes = 0 })) != null) {
+                    binary_info_opt = inspect_mod.inspectBinaryProject(allocator, pkg.fd, ep.library) catch |err| {
+                        std.debug.print("qpk inspect: failed to inspect '{s}': {s}\n", .{ binary_path_owned.?, @errorName(err) });
+                        return err;
+                    };
+                }
+            }
+
+            if (explicit_header) |hdr| {
+                header_parse_opt = inspect_mod.parseHeaderTyped(allocator, fsopen.CWD, hdr) catch |err| {
+                    std.debug.print("qpk inspect: failed to parse header '{s}': {s}\n", .{ hdr, @errorName(err) });
+                    return err;
+                };
+            } else if (pkg_header_owned) |hdr| {
+                if ((try fsopen.statAnyOptional(allocator, pkg.fd, hdr, .{ .source = .project, .max_bytes = 0 })) != null) {
+                    header_parse_opt = inspect_mod.parseHeaderProject(allocator, pkg.fd, hdr) catch |err| {
+                        std.debug.print("qpk inspect: failed to parse header '{s}': {s}\n", .{ hdr, @errorName(err) });
+                        return err;
+                    };
+                }
+            }
+            break;
+        }
+
+        if (!found_pkg) {
+            std.debug.print("qpk inspect: package '{s}' is not installed in '.quickpack/'\n", .{dep_name});
+            return error.InspectTargetMissing;
+        }
+        if (binary_info_opt == null and header_parse_opt == null) {
+            std.debug.print("qpk inspect: package '{s}' has neither a built entrypoint binary nor a declared C header\n", .{dep_name});
+            return error.InspectTargetMissing;
+        }
+    } else {
+        var gen = try fetcher.openGenerationRead(allocator, io);
+        defer gen.deinit();
+
+        var m = blk_rm: {
+            if (try dep_manifest.loadDepManifestAt(allocator, io, ".")) |loaded| break :blk_rm loaded;
+            break :blk_rm try parseManifestFromGen(allocator, &gen);
+        };
+        defer m.deinit();
+
+        var tc = try target_context.resolveTargetContext(allocator, io, target_env, &m, explicit_ep, explicit_dev);
+        defer tc.deinit(allocator);
+        const triple = tc.triple();
+        endpoint_owned = try allocator.dupe(u8, triple.backend);
+        target_label_owned = try allocator.dupe(u8, m.name);
+        pkg_name_owned = try allocator.dupe(u8, m.name);
+        if (m.version) |v| pkg_version_owned = try allocator.dupe(u8, v);
+        if (m.package_kind) |pk| pkg_kind_owned = try allocator.dupe(u8, @tagName(pk));
+        if (m.package_header) |ph| pkg_header_owned = try allocator.dupe(u8, ph);
+
+        if (m.resolveEntrypoint(triple.backend)) |root_ep| {
+            var ep = try root_ep.cloneResolved(allocator, triple.os);
+            defer ep.deinit(allocator);
+            binary_path_owned = try allocator.dupe(u8, ep.library);
+            if (ep.symbol) |sym| ep_symbol_owned = try allocator.dupe(u8, sym);
+            if (ep.shutdown_symbol) |sh| shutdown_symbol_owned = try allocator.dupe(u8, sh);
+            if ((try fsopen.statAnyOptional(allocator, fsopen.CWD, ep.library, .{ .source = .project, .max_bytes = 0 })) != null) {
+                binary_info_opt = inspect_mod.inspectBinaryProject(allocator, fsopen.CWD, ep.library) catch |err| {
+                    std.debug.print("qpk inspect: failed to inspect '{s}': {s}\n", .{ ep.library, @errorName(err) });
+                    return err;
+                };
+            }
+        }
+
+        if (explicit_header) |hdr| {
+            header_parse_opt = inspect_mod.parseHeaderTyped(allocator, fsopen.CWD, hdr) catch |err| {
+                std.debug.print("qpk inspect: failed to parse header '{s}': {s}\n", .{ hdr, @errorName(err) });
+                return err;
+            };
+        } else if (pkg_header_owned) |hdr| {
+            if ((try fsopen.statAnyOptional(allocator, fsopen.CWD, hdr, .{ .source = .project, .max_bytes = 0 })) != null) {
+                header_parse_opt = inspect_mod.parseHeaderProject(allocator, fsopen.CWD, hdr) catch |err| {
+                    std.debug.print("qpk inspect: failed to parse header '{s}': {s}\n", .{ hdr, @errorName(err) });
+                    return err;
+                };
+            }
+        }
+
+        if (binary_info_opt == null and header_parse_opt == null) {
+            std.debug.print("qpk inspect: project '{s}' has neither a built entrypoint binary nor a declared C header (pass a binary path or --header <path>)\n", .{m.name});
+            return error.InspectTargetMissing;
+        }
+    }
+
+    var report = try inspect_mod.buildReport(allocator, .{
+        .target = target_label_owned orelse ".",
+        .endpoint = endpoint_owned,
+        .package = .{
+            .name = pkg_name_owned,
+            .version = pkg_version_owned,
+            .kind = pkg_kind_owned,
+            .header = pkg_header_owned,
+        },
+        .binary_path = binary_path_owned,
+        .binary_present = binary_info_opt != null,
+        .binary_info = if (binary_info_opt) |*bi| bi else null,
+        .entrypoint_symbol = ep_symbol_owned,
+        .shutdown_symbol = shutdown_symbol_owned,
+        .header_parse = if (header_parse_opt) |*hp| hp else null,
+    });
+    defer report.deinit(allocator);
+
+    const out = switch (format) {
+        .json => try inspect_mod.formatJsonAlloc(allocator, &report),
+        .md => try inspect_mod.formatMarkdownAlloc(allocator, &report),
+    };
     defer allocator.free(out);
     try std.Io.File.stdout().writeStreamingAll(io, out);
 }
@@ -3413,6 +3747,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .update_quicksilver => cmdRuntimeInstall,
         .adapt => cmdAdapt,
         .resolve => cmdResolve,
+        .inspect => cmdInspect,
         .verify => cmdVerify,
         .scan => cmdScan,
         .licenses => cmdLicenses,

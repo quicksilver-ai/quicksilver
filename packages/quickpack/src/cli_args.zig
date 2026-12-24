@@ -73,6 +73,7 @@ pub const CommandId = enum {
     update_quicksilver,
     adapt,
     resolve,
+    inspect,
     verify,
     scan,
     licenses,
@@ -450,6 +451,18 @@ pub const COMMANDS = [_]Spec{
         .flags = &TARGET_AND_GLOBAL_FLAGS,
         .positionals = .{ .names = &.{"[dep]"}, .min = 0, .max = 1 },
         .summary = "Resolve per-endpoint module entrypoint (library, symbol, build)",
+    },
+    .{
+        .id = .inspect,
+        .name = "inspect",
+        .flags = &(TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
+            .{ .name = "--format", .value = .required, .value_hint = "<json|md>" },
+            .{ .name = "--json", .value = .none },
+            .{ .name = "--header", .value = .required, .value_hint = "<path>" },
+        }),
+        .conflicts = &.{.{ "--format", "--json" }},
+        .positionals = .{ .names = &.{"[target]"}, .min = 0, .max = 1 },
+        .summary = "Inspect dylib/so binding points & C header docs (JSON/Markdown, pipe-safe)",
     },
     .{
         .id = .verify,
