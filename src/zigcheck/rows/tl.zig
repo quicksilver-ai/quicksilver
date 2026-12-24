@@ -42,6 +42,13 @@ pub const rows = [_]Row{
                 .remover = "none: test helper outside quickpack",
             },
             .{
+                .site = .{ .path = "src/zigcheck/walk.zig", .decl = "listGitSources" },
+                .name = "argv",
+                .count = 1,
+                .reason = "std-only static checker asks git ls-files which files are sources",
+                .remover = "none: zigcheck std-only walker",
+            },
+            .{
                 .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
                 .name = "spawn",
                 .count = 1,

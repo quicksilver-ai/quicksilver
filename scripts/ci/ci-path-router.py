@@ -39,36 +39,13 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BATCH_BRANCH_PREFIX = "ci-batch/"
 BATCH_NAX_CONTEXT = "quicksilver/gpu-nax-batch"
-BATCH_REQUIRED_JOBS = ("build-and-test-macos", "fsopen Linux tests")
-PR_FULL_SHARED_JOBS = (
-    "Plan CI parts from changed paths",
-    "Fast host gate (Linux)",
-    "Host static checks (Linux)",
-    "TSan & ReleaseSafe race tests (Linux)",
-    "fsopen & ShellCheck (Linux)",
-    "Quickpack core & recovery (Linux)",
-    "Quickpack project suites (Linux)",
-    "MG-1 checker self-tests (Linux)",
-    "build-and-test-macos",
-    "fsopen Linux tests",
-)
-# Legacy 4-Mac-job / 3-Mac-job layouts (in-flight PRs before #1427 single-Mac consolidation).
-PR_FULL_COMMON_JOBS = PR_FULL_SHARED_JOBS + (
-    "macOS CPU tests & macOS Quickpack",
-    "Package graph E1-E4 (macOS)",
-)
-PR_FULL_GPU_JOB_SETS = (
-    ("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
-    ("macOS library, GPU & parity",),
-)
+# The aggregator jobs of a batch run. The Mac one has its own name there: ci.yml `build-and-test-macos: name:` is the single
+# owner of who may report the required check, and a push to a batch branch may not.
+BATCH_REQUIRED_JOBS = ("macOS batch result", "fsopen Linux tests")
 # Consolidated single-Mac-job (+ portable-Linux) layout (#1427).
 MACOS_CI_JOB_NAME = "macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)"
-PORTABLE_LINUX_JOB_NAME = "Portable Zig & package tests (Linux)"
-MACOS_PKG_GRAPH_STEP_PREFIX = "Run package-graph E1-E4 checks"
-PORTABLE_PKG_GRAPH_STEP_PREFIX = "Run portable package-graph E1/E2 checks"
-CI_PLAN_JOB_NAME = "Plan CI parts from changed paths"
-MACOS_CPU_JOB_NAME = "macOS CPU tests & macOS Quickpack"
-MACOS_HEAVY_DYLIB_STEP_PREFIX = "Heavy macOS `.dylib` Quickpack suites"
+MACOS_JOB_PREFIX = "macOS CI ("
+PR_ONLY_JOB_NAME = "Fast host gate (Linux)"
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 GENERIC_DOC_BASENAMES = frozenset({"README.md", "SKILL.md", "NOTICE"})
 SMOKE_GPU_FILTER = "gpu_tests.device_nax.test."
@@ -1628,154 +1605,14 @@ def _gh_api_json(api_url: str, path: str, token: str) -> object | None:
         return None
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _gh_api_get_text(api_url: str, path: str, token: str, max_bytes: int = 262144) -> str | None:
-    """Fetch plain-text job logs from GitHub Actions API without leaking Authorization across 302 redirects."""
-    if not api_url.startswith("https://") or not token:
-        return None
-    req = urllib.request.Request(
-        f"{api_url.rstrip('/')}/{path.lstrip('/')}",
-        method="GET",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        try:
-            with opener.open(req, timeout=15) as resp:
-                if 200 <= resp.status < 300:
-                    return resp.read(max_bytes).decode("utf-8", errors="replace")
-                return None
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (301, 302, 303, 307, 308):
-                return None
-            loc = exc.headers.get("Location", "")
-            if not loc.startswith("https://"):
-                return None
-            with urllib.request.urlopen(urllib.request.Request(loc, method="GET"), timeout=15) as resp2:
-                if 200 <= resp2.status < 300:
-                    return resp2.read(max_bytes).decode("utf-8", errors="replace")
-                return None
-    except (urllib.error.URLError, ValueError, OSError):
-        return None
-
-
-def format_plan_receipt(
-    event: str,
-    tested_tree: str,
-    parity_scope: str,
-    gpu_test_scope: str,
-    run_builds: bool,
-) -> str:
-    return (
-        f"ci-plan-receipt: event={event} tested_tree={tested_tree} "
-        f"parity_scope={parity_scope} gpu_test_scope={gpu_test_scope} "
-        f"run_builds={'true' if run_builds else 'false'}"
-    )
-
-
-def match_verified_full_pr_run(
-    head_tree: str,
-    repo_name: str,
-    pr_runs_payload: object,
-    fetch_jobs,
-    fetch_job_log,
-) -> tuple[bool, str]:
-    """Pure verifier for `ci-batch/*` pushes: returns (True, reason) iff a completed green same-repo
-    `pull_request` run ALREADY executed the FULL macOS + Linux CI suite (zero skipped required/subsystem
-    jobs, parity_scope=full, gpu_test_scope=full) on the exact `head_tree`. `gpu-nax-batch` still runs."""
-    if not SHA40_RE.match(head_tree) or not REPO_RE.match(repo_name) or not isinstance(pr_runs_payload, dict):
-        return False, "invalid tree, repo, or PR runs payload"
-    runs = pr_runs_payload.get("workflow_runs")
-    if not isinstance(runs, list):
-        return False, "missing PR workflow_runs"
-    expected_receipt = format_plan_receipt("pull_request", head_tree, "full", "full", True)
-    for run in runs:
-        if not isinstance(run, dict):
-            continue
-        if run.get("event") != "pull_request" or run.get("conclusion") != "success":
-            continue
-        head_repo = run.get("head_repository") or {}
-        if not isinstance(head_repo, dict) or head_repo.get("full_name") != repo_name:
-            continue
-        run_id = run.get("id")
-        if not isinstance(run_id, int):
-            continue
-        jobs_payload = fetch_jobs(run_id)
-        if not isinstance(jobs_payload, dict) or not isinstance(jobs_payload.get("jobs"), list):
-            continue
-        jobs = [j for j in jobs_payload["jobs"] if isinstance(j, dict)]
-        conclusions = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs}
-        if not all(conclusions.get(req) == "success" for req in PR_FULL_SHARED_JOBS):
-            continue
-
-        def has_green_step(job_name: str, prefix: str) -> bool:
-            job = next((j for j in jobs if j.get("name") == job_name), None)
-            steps = job.get("steps") if isinstance(job, dict) else None
-            return isinstance(steps, list) and any(
-                isinstance(st, dict)
-                and str(st.get("name") or "").startswith(prefix)
-                and st.get("conclusion") == "success"
-                for st in steps
-            )
-
-        # Accept:
-        # 1. Consolidated single-Mac + portable-Linux layout (#1427 Commit 2):
-        #    macos-ci + portable-tests-linux green, including Heavy dylib, Mac E1-E4, and portable E1/E2 steps.
-        # 2. Consolidated single-Mac-only layout (#1427 Commit 1, in-flight PRs without portable-tests-linux job):
-        #    macos-ci green with Heavy dylib + full `--e-only` package-graph step.
-        # 3. Legacy split Mac job layouts (in-flight PRs before merge).
-        has_portable_job = PORTABLE_LINUX_JOB_NAME in conclusions
-        consolidated_with_portable_ok = (
-            has_portable_job
-            and conclusions.get(MACOS_CI_JOB_NAME) == "success"
-            and conclusions.get(PORTABLE_LINUX_JOB_NAME) == "success"
-            and has_green_step(MACOS_CI_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
-            and has_green_step(MACOS_CI_JOB_NAME, MACOS_PKG_GRAPH_STEP_PREFIX)
-            and has_green_step(PORTABLE_LINUX_JOB_NAME, PORTABLE_PKG_GRAPH_STEP_PREFIX)
-        )
-        consolidated_mac_only_ok = (
-            (not has_portable_job)
-            and conclusions.get(MACOS_CI_JOB_NAME) == "success"
-            and has_green_step(MACOS_CI_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
-            and has_green_step(MACOS_CI_JOB_NAME, f"{MACOS_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh --e-only`)")
-        )
-        consolidated_ok = consolidated_with_portable_ok or consolidated_mac_only_ok
-        legacy_ok = (
-            all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS)
-            and any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS)
-            and has_green_step(MACOS_CPU_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
-        )
-        if not (consolidated_ok or legacy_ok):
-            continue
-        plan_job_id = next((j.get("id") for j in jobs if j.get("name") == CI_PLAN_JOB_NAME and isinstance(j.get("id"), int)), None)
-        if plan_job_id is None:
-            continue
-        log_text = fetch_job_log(plan_job_id)
-        if not isinstance(log_text, str) or expected_receipt not in log_text:
-            continue
-        pr_sha = str(run.get("head_sha") or "")[:12]
-        return True, f"identical tree {head_tree[:12]} already verified full-scope by PR run {run_id} (head {pr_sha})"
-    return False, f"no green full-scope PR run matching tree {head_tree[:12]}"
-
-
 def match_verified_batch_run(
     head_tree: str,
     runs_payload: object,
     fetch_jobs,
     fetch_statuses,
-    *,
-    require_nax: bool = True,
 ) -> tuple[bool, str]:
     """Pure verifier: returns (True, reason) iff a green `ci-batch/*` push run already verified `head_tree`
-    across all required CI jobs (and `quicksilver/gpu-nax-batch` when `require_nax=True`). Fail-closed."""
+    across all required CI jobs and `quicksilver/gpu-nax-batch`. Fail-closed."""
     if not SHA40_RE.match(head_tree) or not isinstance(runs_payload, dict):
         return False, "invalid tree or runs payload"
     runs = runs_payload.get("workflow_runs")
@@ -1796,25 +1633,37 @@ def match_verified_batch_run(
         run_id = run.get("id")
         if not SHA40_RE.match(batch_sha) or not isinstance(run_id, int):
             continue
-        jobs_payload = fetch_jobs(run_id)
-        if not isinstance(jobs_payload, dict) or not isinstance(jobs_payload.get("jobs"), list):
+        if not batch_run_tested_everything(fetch_jobs(run_id))[0]:
             continue
-        job_conclusions = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs_payload["jobs"] if isinstance(j, dict)}
-        if not all(job_conclusions.get(req) == "success" for req in BATCH_REQUIRED_JOBS):
+        statuses = fetch_statuses(batch_sha)
+        if not isinstance(statuses, list):
             continue
-        if require_nax:
-            statuses = fetch_statuses(batch_sha)
-            if not isinstance(statuses, list):
-                continue
-            nax_state = None
-            for st in statuses:
-                if isinstance(st, dict) and st.get("context") == BATCH_NAX_CONTEXT:
-                    nax_state = st.get("state")
-                    break
-            if nax_state != "success":
-                continue
+        nax_state = None
+        for st in statuses:
+            if isinstance(st, dict) and st.get("context") == BATCH_NAX_CONTEXT:
+                nax_state = st.get("state")
+                break
+        if nax_state != "success":
+            continue
         return True, f"identical tree {head_tree[:12]} already verified green by {branch} ({batch_sha[:12]}, run {run_id})"
     return False, f"no green ci-batch run matching tree {head_tree[:12]}"
+
+
+def match_verified_scheduled_run(head_sha: str, runs_payload: object) -> tuple[bool, str]:
+    """Pure verifier: True iff an earlier scheduled run already passed on this exact main commit. Fail-closed."""
+    runs = runs_payload.get("workflow_runs") if isinstance(runs_payload, dict) else None
+    if not SHA40_RE.match(head_sha) or not isinstance(runs, list):
+        return False, "invalid commit or scheduled runs payload"
+    for run in runs:
+        if (
+            isinstance(run, dict)
+            and run.get("event") == "schedule"
+            and run.get("conclusion") == "success"
+            and run.get("head_branch") == "main"
+            and run.get("head_sha") == head_sha
+        ):
+            return True, f"main is unchanged since the green scheduled run {run.get('id')}"
+    return False, "main changed since the last green scheduled run"
 
 
 PR_MERGE_REF_RE = re.compile(r"^refs/pull/[1-9][0-9]*/merge$")
@@ -1831,26 +1680,22 @@ def verify_green_batch_for_tree(
     event: str = "push",
     head_repo: str = "",
 ) -> tuple[bool, str]:
-    """Fail-closed check for identical-tree reuse on `push` or `pull_request`:
-    - `push` to `refs/heads/main`: requires a green `ci-batch/*` push run AND `quicksilver/gpu-nax-batch=success` on `head_tree`.
-    - `push` to `refs/heads/ci-batch/*`: accepts either a green `ci-batch/*` run OR a green full-scope same-repo PR run
-      on `head_tree` (so Mac/Linux builds skip while `gpu-nax-trigger.yml` still queues `gpu-nax-batch`).
-    - `pull_request` (same repo, `refs/pull/<N>/merge`): requires a green `ci-batch/*` push run AND
-      `quicksilver/gpu-nax-batch=success` on the exact tested merge tree (`HEAD^{tree}`)."""
-    is_pr = event == "pull_request"
-    is_main = event == "push" and ref == "refs/heads/main"
-    is_batch = event == "push" and ref.startswith(f"refs/heads/{BATCH_BRANCH_PREFIX}")
-    if is_pr:
-        if not REPO_RE.match(repo_name) or head_repo != repo_name:
-            return False, f"fork PR or mismatched head_repo ({head_repo or '<unset>'} != {repo_name or '<unset>'})"
-        if not PR_MERGE_REF_RE.match(ref):
-            return False, f"pull_request ref={ref or '<unset>'} is not refs/pull/<N>/merge"
-    elif not is_main and not is_batch:
+    """Fail-closed check whether main needs a full run: a push to main whose tree a green `ci-batch/*` run tested, or a
+    scheduled run on a commit that an earlier scheduled run passed. A batch push never reuses anything: its own run is the
+    evidence that turns its pull requests green (`verify_pr_next_in_green_batch`)."""
+    if event == "schedule":
+        if ref != "refs/heads/main" or not REPO_RE.match(repo_name) or not token:
+            return False, "scheduled run without main ref, repository name or GITHUB_TOKEN"
+        proc = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+        return match_verified_scheduled_run(
+            proc.stdout.strip() if proc.returncode == 0 else "",
+            _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=schedule&status=success&per_page=10", token),
+        )
+    if event != "push" or ref != "refs/heads/main":
         return False, f"event={event} ref={ref or '<unset>'} is not eligible for batch-tree reuse"
     if not REPO_RE.match(repo_name) or not token:
         return False, "missing repository name or GITHUB_TOKEN"
-    # On pull_request, ALWAYS resolve HEAD^{tree} (the checked-out refs/pull/N/merge tree), never PR head_sha^{tree}.
-    target = "HEAD" if is_pr else (head_sha if SHA40_RE.match(head_sha) else "HEAD")
+    target = head_sha if SHA40_RE.match(head_sha) else "HEAD"
     proc = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", f"{target}^{{tree}}"],
         capture_output=True,
@@ -1863,23 +1708,111 @@ def verify_green_batch_for_tree(
     fetch_jobs = lambda rid: _gh_api_json(api_url, f"repos/{repo_name}/actions/runs/{rid}/jobs?per_page=100", token)
     fetch_statuses = lambda sha: _gh_api_json(api_url, f"repos/{repo_name}/commits/{sha}/statuses?per_page=100", token)
     runs_payload = _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=push&status=success&per_page=30", token)
-    ok, reason = match_verified_batch_run(
-        head_tree,
-        runs_payload,
-        fetch_jobs,
-        fetch_statuses,
-        require_nax=(is_main or is_pr),
-    )
-    if ok or is_main or is_pr:
-        return ok, reason
-    pr_runs_payload = _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=20", token)
-    return match_verified_full_pr_run(
-        head_tree,
-        repo_name,
-        pr_runs_payload,
-        fetch_jobs,
-        lambda jid: _gh_api_get_text(api_url, f"repos/{repo_name}/actions/jobs/{jid}/logs", token),
-    )
+    return match_verified_batch_run(head_tree, runs_payload, fetch_jobs, fetch_statuses)
+
+
+# ---- Required Mac check of a pull request: is it the next merge of a green batch? ----
+MAX_BATCH_CHAIN = 50
+
+
+def batch_run_tested_everything(jobs_payload: object) -> tuple[bool, str]:
+    """True iff every job of a batch run passed (only the PR-only fast gate may be skipped) and no Mac step was skipped."""
+    jobs = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+    if not isinstance(jobs, list) or not jobs or jobs_payload.get("total_count") != len(jobs):
+        return False, "incomplete job list"
+    mac_jobs = 0
+    for job in jobs:
+        name, conclusion = str(job.get("name") or ""), job.get("conclusion")
+        if name == PR_ONLY_JOB_NAME and conclusion == "skipped":
+            continue
+        if conclusion != "success":
+            return False, f"job {name!r} is {conclusion}"
+        if name.startswith(MACOS_JOB_PREFIX):
+            steps = job.get("steps")
+            if not isinstance(steps, list) or not steps or any(st.get("conclusion") != "success" for st in steps):
+                return False, f"job {name!r} has a step that did not pass"
+            mac_jobs += 1
+    names = {str(j.get("name") or "") for j in jobs}
+    if not mac_jobs or not names.issuperset(BATCH_REQUIRED_JOBS):
+        return False, "no Mac job or a required job is missing"
+    return True, f"{len(jobs)} jobs passed"
+
+
+def pr_is_next_in_batch(repo: pathlib.Path, head_sha: str, main_sha: str, batch_sha: str) -> tuple[bool, str]:
+    """True iff merging `head_sha` into `main_sha` now gives the exact tree of its own merge commit in the batch.
+
+    The batch commit's first parents are main plus one merge per pull request. Comparing trees, not ancestry, keeps the
+    answer right after earlier pull requests of the batch have merged and moved main."""
+    def git(*args: str) -> str | None:
+        proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    if not all(SHA40_RE.match(sha) for sha in (head_sha, main_sha, batch_sha)):
+        return False, "invalid commit"
+    chain = git("rev-list", "--first-parent", "--parents", f"--max-count={MAX_BATCH_CHAIN}", batch_sha)
+    if not chain:
+        return False, "batch commit not found"
+    merges = [c for c in (line.split() for line in chain.splitlines()) if len(c) == 3 and c[2] == head_sha]
+    if len(merges) != 1:
+        return False, f"{len(merges)} merges of this head in the batch"
+    merge_sha, before_sha, _ = merges[0]
+    main_tree = git("rev-parse", f"{main_sha}^{{tree}}")
+    if main_tree is None or main_tree != git("rev-parse", f"{before_sha}^{{tree}}"):
+        return False, "main is not at the point of the batch directly before this pull request"
+    merged_tree = git("merge-tree", "--write-tree", main_sha, head_sha)
+    if merged_tree is None or merged_tree != git("rev-parse", f"{merge_sha}^{{tree}}"):
+        return False, "merging this head into main does not give the tested tree"
+    return True, f"next merge of batch {batch_sha[:12]}"
+
+
+def verify_pr_next_in_green_batch(
+    repo: pathlib.Path, repo_name: str, api_url: str, token: str, head_sha: str
+) -> tuple[bool, str]:
+    if not REPO_RE.match(repo_name) or not token or not SHA40_RE.match(head_sha):
+        return False, "missing repository name, GITHUB_TOKEN or head commit"
+
+    def fetch(ref: str) -> str:
+        subprocess.run(["git", "-C", str(repo), "fetch", "--quiet", "--no-tags", "origin", ref], check=True, capture_output=True)
+        return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "FETCH_HEAD"], text=True).strip()
+
+    main_sha = fetch("refs/heads/main")
+    fetch(head_sha)
+    payload = _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=push&status=success&per_page=30", token)
+    runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+    if not isinstance(runs, list):
+        return False, "cannot list batch runs"
+    reasons = []
+    for run in runs:
+        batch_sha = str(run.get("head_sha") or "")
+        if (
+            run.get("event") != "push"
+            or run.get("conclusion") != "success"
+            or not str(run.get("head_branch") or "").startswith(BATCH_BRANCH_PREFIX)
+            or not SHA40_RE.match(batch_sha)
+            or not isinstance(run.get("id"), int)
+        ):
+            continue
+        # The live branch is the permission to merge: the merge queue deletes it to withdraw the batch.
+        try:
+            branch_sha = fetch(f"refs/heads/{run['head_branch']}")
+        except subprocess.CalledProcessError:
+            branch_sha = ""
+        if branch_sha != batch_sha:
+            reasons.append(f"{batch_sha[:12]}: batch branch is gone or moved")
+            continue
+        ok, why = pr_is_next_in_batch(repo, head_sha, main_sha, batch_sha)
+        if ok:
+            ok, why = batch_run_tested_everything(
+                _gh_api_json(api_url, f"repos/{repo_name}/actions/runs/{run['id']}/jobs?per_page=100", token)
+            )
+        if ok:
+            statuses = _gh_api_json(api_url, f"repos/{repo_name}/commits/{batch_sha}/statuses?per_page=100", token)
+            newest = next((st for st in statuses or [] if st.get("context") == BATCH_NAX_CONTEXT), {})
+            ok, why = newest.get("state") == "success", f"{BATCH_NAX_CONTEXT} is {newest.get('state')}"
+        if ok:
+            return True, f"next merge of green batch {batch_sha[:12]} (run {run['id']}) on main {main_sha[:12]}"
+        reasons.append(f"{batch_sha[:12]}: {why}")
+    return False, "; ".join(reasons[:5]) or "no green merge batch"
 
 
 # ---- Linux subsystem job scoping on `pull_request` (#1427 follow-up). ----
@@ -2056,7 +1989,7 @@ def decide(
     batch_tree_verified: bool = False,
     batch_reason: str = "",
 ) -> dict[str, object]:
-    batch_ok = bool(event in ("push", "pull_request") and batch_tree_verified)
+    batch_ok = bool(event in ("push", "schedule") and batch_tree_verified)
     run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = False
     linux_reason = ""
     if event != "pull_request":
@@ -2075,14 +2008,6 @@ def decide(
             scope_reason = f"event={event} always runs full parity and GPU tests"
             run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = True
             linux_reason = f"event={event} runs all Linux jobs"
-    elif batch_ok:
-        docs_only = False
-        run_builds = False
-        reason = f"batch-tree-verified: {batch_reason}"
-        parity_scope, parity_exports, parity_rows = "full", [], []
-        gpu_test_scope, gpu_test_filters = "full", []
-        scope_reason = "skipped redundant PR build (identical merge tree already verified green on ci-batch)"
-        linux_reason = "skipped redundant PR Linux jobs (batch-tree-verified)"
     else:
         files = [_norm(p) for p in changed_files if p.strip()]
         if not files:
@@ -2118,6 +2043,8 @@ def decide(
     outputs = {
         "docs_only": "true" if docs_only else "false",
         "run_builds": "true" if run_builds else "false",
+        # A pull request never starts a Mac job: the full Mac suite runs once, on the merge batch.
+        "run_macos": "true" if run_builds and event != "pull_request" else "false",
         "batch_tree_verified": "true" if batch_ok else "false",
         "parity_scope": parity_scope,
         "parity_exports": ",".join(parity_exports),
@@ -2133,6 +2060,7 @@ def decide(
         "event": event,
         "docs_only": docs_only,
         "run_builds": run_builds,
+        "run_macos": run_builds and event != "pull_request",
         "batch_tree_verified": batch_ok,
         "parity_scope": parity_scope,
         "parity_exports": parity_exports,
@@ -2158,13 +2086,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--head", default="")
     ap.add_argument("--ref", default="")
     ap.add_argument("--repo-name", default="")
-    ap.add_argument("--head-repo", default="")
+    ap.add_argument("--pr-batch-verdict", action="store_true", help="Exit 0 only if --head is next in a green merge batch on main.")
     ap.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     ap.add_argument("--check-batch-tree", action="store_true")
     ap.add_argument("--changed-files-stdin", action="store_true")
     ap.add_argument("--github-output", default="")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    if args.pr_batch_verdict:
+        try:
+            ok, why = verify_pr_next_in_green_batch(
+                args.repo, args.repo_name, args.api_url, os.environ.get("GITHUB_TOKEN", ""), args.head
+            )
+        except Exception as exc:  # fail closed: anything unexpected is red
+            ok, why = False, f"{type(exc).__name__}: {exc}"
+        print(f"pr-batch-verdict: {'green' if ok else 'red'}: {why}")
+        return 0 if ok else 1
     try:
         changed, trees = [], ["HEAD"]
         base_sha, head_sha = "", ""
@@ -2176,17 +2113,7 @@ def main(argv: list[str] | None = None) -> int:
                 changed = git_changed_files(args.repo, args.base, args.head)
                 trees = [args.base, args.head]
                 base_sha, head_sha = args.base, args.head
-            if args.check_batch_tree:
-                batch_ok, batch_reason = verify_green_batch_for_tree(
-                    args.repo,
-                    args.repo_name,
-                    args.api_url,
-                    os.environ.get("GITHUB_TOKEN", ""),
-                    args.ref,
-                    event="pull_request",
-                    head_repo=args.head_repo,
-                )
-        elif args.event == "push" and args.check_batch_tree:
+        elif args.event in ("push", "schedule") and args.check_batch_tree:
             batch_ok, batch_reason = verify_green_batch_for_tree(
                 args.repo,
                 args.repo_name,
@@ -2194,7 +2121,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.get("GITHUB_TOKEN", ""),
                 args.ref,
                 args.head,
-                event="push",
+                event=args.event,
             )
         plan = decide(
             args.repo,
@@ -2213,24 +2140,6 @@ def main(argv: list[str] | None = None) -> int:
         with pathlib.Path(args.github_output).open("a", encoding="utf-8") as fh:
             for k, v in plan["outputs"].items():  # type: ignore[union-attr]
                 fh.write(f"{k}={v}\n")
-    if not args.json:
-        tree_proc = subprocess.run(
-            ["git", "-C", str(args.repo), "rev-parse", "HEAD^{tree}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        tested_tree = tree_proc.stdout.strip()
-        if tree_proc.returncode == 0 and SHA40_RE.match(tested_tree):
-            print(
-                format_plan_receipt(
-                    args.event,
-                    tested_tree,
-                    str(plan["parity_scope"]),
-                    str(plan["gpu_test_scope"]),
-                    bool(plan["run_builds"]),
-                )
-            )
     print(
         json.dumps(plan, sort_keys=True)
         if args.json

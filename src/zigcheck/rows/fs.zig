@@ -2655,6 +2655,13 @@ pub const rows = [_]Row{
                 .remover = "none: zigcheck std-only walker",
             },
             .{
+                .site = .{ .path = "src/zigcheck/walk.zig", .decl = "listGitSources" },
+                .name = "std.Io.Dir.cwd",
+                .count = 1,
+                .reason = "std-only static checker repo walker (cannot depend on fsopen)",
+                .remover = "none: zigcheck std-only walker",
+            },
+            .{
                 .site = .{ .path = "src/zigcheck/walk.zig", .decl = "walkDir" },
                 .name = "std.Io.Dir.cwd",
                 .count = 2,

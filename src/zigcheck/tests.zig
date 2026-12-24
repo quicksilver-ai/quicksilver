@@ -391,6 +391,77 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         try tmp.dir.deleteTree(io, "tree/sub/zig-out");
         try tmp.dir.deleteTree(io, "tree/zig-out");
 
+        // In a git checkout, ignored build output is not read at any depth, but new files and committed files inside
+        // a build folder are, also when the name on disk differs in case.
+        {
+            var repo = std.testing.tmpDir(.{});
+            defer repo.cleanup();
+            const evil = "const c = @" ++ "cImport({});\n";
+            const repo_path = try repo.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(repo_path);
+            try repo.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "zig-out/\n.zig-cache/\n" });
+            try repo.dir.createDirPath(io, "pkg/.zig-cache/o");
+            try repo.dir.writeFile(io, .{ .sub_path = "pkg/.zig-cache/o/gen.zig", .data = evil });
+            try repo.dir.symLink(io, "o", "pkg/.zig-cache/link", .{ .is_directory = true });
+            try repo.dir.writeFile(io, .{ .sub_path = "pkg/clean.zig", .data = "pub const a: u32 = 1;\n" });
+            const git = struct {
+                fn run(test_io: std.Io, path: []const u8, args: []const []const u8) !void {
+                    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+                    defer argv.deinit(std.testing.allocator);
+                    try argv.appendSlice(std.testing.allocator, &.{ "git", "-C", path });
+                    try argv.appendSlice(std.testing.allocator, args);
+                    const res = try std.process.run(std.testing.allocator, test_io, .{ .argv = argv.items });
+                    defer std.testing.allocator.free(res.stdout);
+                    defer std.testing.allocator.free(res.stderr);
+                    try std.testing.expectEqual(@as(u8, 0), res.term.exited);
+                }
+            }.run;
+            try git(io, repo_path, &.{ "init", "-q" });
+            {
+                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                defer rep.deinit(a);
+                try std.testing.expectEqual(@as(usize, 1), rep.files_checked);
+                try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+            }
+            // New, untracked file.
+            try repo.dir.writeFile(io, .{ .sub_path = "pkg/New.zig", .data = evil });
+            {
+                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                defer rep.deinit(a);
+                try expectSingleFinding(&rep, "C1", 1, 11, "c");
+            }
+            // Tracked under another case: still read.
+            try git(io, repo_path, &.{ "add", "pkg/New.zig" });
+            try repo.dir.deleteFile(io, "pkg/New.zig");
+            try repo.dir.writeFile(io, .{ .sub_path = "pkg/NEW.zig", .data = evil });
+            {
+                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                defer rep.deinit(a);
+                try expectSingleFinding(&rep, "C1", 1, 11, "c");
+            }
+            try repo.dir.deleteFile(io, "pkg/NEW.zig");
+            // Committed into an ignored folder, at the root and nested.
+            for ([_][]const u8{ "zig-out", "pkg/zig-out" }) |dir_name| {
+                const evil_path = try std.fmt.allocPrint(a, "{s}/evil.zig", .{dir_name});
+                defer a.free(evil_path);
+                try repo.dir.createDirPath(io, dir_name);
+                try repo.dir.writeFile(io, .{ .sub_path = evil_path, .data = evil });
+                try git(io, repo_path, &.{ "add", "-f", evil_path });
+                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                defer rep.deinit(a);
+                try expectSingleFinding(&rep, "C1", 1, 11, "c");
+                try repo.dir.deleteFile(io, evil_path);
+            }
+            // A checkout that git cannot read fails closed.
+            try repo.dir.deleteTree(io, ".git");
+            try repo.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: /nonexistent\n" });
+            {
+                var rep = try zc.checkTree(a, io, repo_path, empty_rows, NO_ALLOW);
+                defer rep.deinit(a);
+                try std.testing.expect(hasFindingId(&rep, "ZC-READ"));
+            }
+        }
+
         // CI toolchain dir: `tree/zig-toolchain/lib/std.zig` is in scope `""` and triggers C1 WITHOUT
         // `extra_skip_root_dir`, passes WITH `extra_skip_root_dir = "zig-toolchain"`, and a nested
         // `tree/sub/zig-toolchain/evil.zig` still fails WITH `extra_skip_root_dir = "zig-toolchain"`.

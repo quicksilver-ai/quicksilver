@@ -43,7 +43,9 @@ import tempfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 INVENTORY_MARKER = "// Automatic build-graph derivation for `verify-readonly-headless-test` (#1427):"
 
-BASE_MAC_JOBS = ("package-graph", "macos-cpu", "macos-gpu", "macos-parity")
+# Every Mac job name a base can have: the four jobs before #1427 and the single job after it.
+BASE_MAC_JOBS = ("package-graph", "macos-cpu", "macos-gpu", "macos-parity", "macos-ci")
+ZIGCHECK_CMD = "zig build zigcheck -Dprecompile-metal=false"  # runs in static-checks-linux, not on the Mac
 LINUX_JOBS = (
     "pr-fast-gate",
     "static-checks-linux",
@@ -449,12 +451,14 @@ def audit_condition2_portable(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Audit CI test parity and Condition 2 between --base and working tree.")
     ap.add_argument("--repo-root", default=str(REPO_ROOT))
-    ap.add_argument("--base", default="0df21b7e4", help="Base git ref to compare against.")
+    ap.add_argument("--base", default=None, help="Base git ref to compare against (default: merge base with origin/main).")
     ap.add_argument("--zig", default=None, help="Path to zig 0.17.1 executable (defaults to PATH zig).")
     ap.add_argument("--out", default=None, help="Optional Markdown report output path.")
     args = ap.parse_args(argv)
 
     repo = pathlib.Path(args.repo_root).resolve()
+    if args.base is None:
+        args.base = subprocess.check_output(["git", "-C", str(repo), "merge-base", "origin/main", "HEAD"], text=True).strip()
     zig_bin = args.zig or shutil.which("zig")
     if not zig_bin:
         print("FAIL: zig binary not found (pass --zig or add zig 0.17.1 to PATH)", file=sys.stderr)
@@ -462,7 +466,6 @@ def main(argv: list[str] | None = None) -> int:
 
     qsyaml_bin = resolve_qsyaml_bin(repo, zig_bin)
     head_build_zig = (repo / "build.zig").read_text(encoding="utf-8")
-    inv_block = extract_base_inventory_block(head_build_zig)
 
     with tempfile.TemporaryDirectory(prefix="qs-ci-parity.") as td:
         td_path = pathlib.Path(td)
@@ -474,11 +477,10 @@ def main(argv: list[str] | None = None) -> int:
             check=True,
         )
         subprocess.run(["tar", "-xf", str(tar_path), "-C", str(base_dir)], check=True)
-        patched_base_bz = inject_inventory_into_base_build_zig(
-            (base_dir / "build.zig").read_text(encoding="utf-8"),
-            inv_block,
-        )
-        (base_dir / "build.zig").write_text(patched_base_bz, encoding="utf-8")
+        base_bz = (base_dir / "build.zig").read_text(encoding="utf-8")
+        if INVENTORY_MARKER not in base_bz:  # a base from before the inventory step existed
+            base_bz = inject_inventory_into_base_build_zig(base_bz, extract_base_inventory_block(head_build_zig))
+            (base_dir / "build.zig").write_text(base_bz, encoding="utf-8")
 
         base_default = run_inventory(
             base_dir,
@@ -517,8 +519,11 @@ def main(argv: list[str] | None = None) -> int:
     h_test = by_top(head_default, "test")
     h_test_portable = by_top(head_default, "test-portable")
     h_test_macos = by_top(head_default, "test-macos")
+    head_wf = parse_yaml(qsyaml_bin, (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8"), "HEAD:ci.yml")
+    static_cmds = {c for _, _, _, c in extract_job_commands(head_wf, ("static-checks-linux",))}
+    h_zigcheck = by_top(head_default, "zigcheck") if ZIGCHECK_CMD in static_cmds else {}
     overlap_portable_macos = sorted(set(h_test_portable) & set(h_test_macos))
-    union_portable_macos = set(h_test_portable) | set(h_test_macos)
+    union_portable_macos = set(h_test_portable) | set(h_test_macos) | set(h_zigcheck)
     missing_test = sorted(set(b_test) - union_portable_macos)
     union_vs_test_diff = sorted(set(h_test) ^ union_portable_macos)
 
@@ -550,9 +555,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 7. Parsed `.github/workflows/ci.yml` command parity (via qsyaml-to-json — zero hand-written list)
     base_wf = parse_yaml(qsyaml_bin, git_show(repo, args.base, ".github/workflows/ci.yml"), f"{args.base}:ci.yml")
-    head_wf = parse_yaml(qsyaml_bin, (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8"), "HEAD:ci.yml")
 
     base_mac_cmds = extract_job_commands(base_wf, BASE_MAC_JOBS)
+    if not base_mac_cmds:  # comparing nothing would pass
+        raise RuntimeError(f"{args.base}:ci.yml has none of the known Mac jobs {BASE_MAC_JOBS}")
     head_mac_and_portable_cmds = extract_job_commands(head_wf, ("macos-ci", "portable-tests-linux"))
     head_cmd_locations: dict[str, list[tuple[str, str, str]]] = {}
     for jid, runner_label, sname, cmd in head_mac_and_portable_cmds:
@@ -634,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     if overlap_portable_macos:
         failures.append(f"test-portable and test-macos overlap: {overlap_portable_macos}")
     if union_vs_test_diff:
-        failures.append(f"HEAD test != test-portable U test-macos: {union_vs_test_diff}")
+        failures.append(f"HEAD test != test-portable U test-macos U zigcheck (Linux static job): {union_vs_test_diff}")
     if missing_test:
         failures.append(f"missing default `zig build test` steps: {missing_test}")
     if missing_eager:
@@ -711,6 +717,8 @@ def main(argv: list[str] | None = None) -> int:
         elif k in h_test_macos:
             hr = h_test_macos[k]
             after_col = f"`macos-ci` (`macos_arm64`, `zig build test-macos -Dprecompile-metal=false`, mode=`{hr['filter_mode']}`)"
+        elif k in h_zigcheck:
+            after_col = f"`static-checks-linux` (`ubuntu-24.04`, `{ZIGCHECK_CMD}`)"
         else:
             after_col = "**MISSING**"
         md.append(
@@ -805,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"audit-ci-test-parity: test={len(b_test)}->{len(union_portable_macos)} "
-        f"(mac={len(h_test_macos)}, linux={len(h_test_portable)}, overlap={len(overlap_portable_macos)}, missing={len(missing_test)}), "
+        f"(mac={len(h_test_macos)}, linux={len(h_test_portable)}, zigcheck={len(h_zigcheck)}, overlap={len(overlap_portable_macos)}, missing={len(missing_test)}), "
         f"eager_v2={len(b_eager)}->{len(h_eager)} (missing={len(missing_eager)}), "
         f"verify_ro_qs={len(b_ro_qs)}->{len(h_ro_step)} (missing={len(missing_ro_qs)}, non_qs_dedup={len(b_ro_non_qs)}), "
         f"gpu={len(b_gpu)}->{len(h_gpu)} (missing={len(missing_gpu)}), "

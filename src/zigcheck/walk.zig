@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed directory walker for `src/zigcheck/`.
 //!
-//! Starts at `root_dir` and skips `.git`, `zig-out`, `.zig-cache`, and `.quickpack` (plus an
-//! optional active Zig toolchain root directory passed by `build.zig`) ONLY at the root level
-//! (`rel_prefix.len == 0`). Nested folders with those names are walked normally.
+//! In a git checkout the sources are what git tracks or reports as new and not ignored (`GitSources`), so build
+//! output is never read, at any depth, while a committed file inside such a folder still is.
+//! Without `.git` at `root_dir` (archives, fixtures) everything is walked except `.git`, `zig-out`, `.zig-cache`,
+//! and `.quickpack` at the root level (`rel_prefix.len == 0`). Nested folders with those names are walked normally.
+//! In both cases an optional active Zig toolchain root directory passed by `build.zig` is skipped at the root level.
 //! - `.zig` extensions are matched case-insensitively (e.g. `.ZIG` on APFS is walked).
 //! - `.unknown` entries (`DT_UNKNOWN` on filesystems without `d_type`) are `lstat`-classified via
 //!   `statFile(..., .{ .follow_symlinks = false })` and fail closed with `ZC-READ` if unreadable or
@@ -71,10 +73,11 @@ pub const WalkedFile = struct {
     }
 };
 
-fn isSkippedRootDir(name: []const u8, opts: WalkOptions) bool {
-    for (SKIP_ROOT_DIRS) |skip| {
+fn isSkippedRootDir(name: []const u8, have_git: bool, opts: WalkOptions) bool {
+    // With git, a listed folder holds sources whatever its name is.
+    if (!have_git) for (SKIP_ROOT_DIRS) |skip| {
         if (std.mem.eql(u8, name, skip)) return true;
-    }
+    };
     if (opts.extra_skip_root_dir) |extra| {
         if (std.mem.eql(u8, name, extra)) return true;
     }
@@ -100,6 +103,72 @@ pub fn resolveEntryKind(
     return st.kind;
 }
 
+/// The sources git knows: tracked files plus new files that no ignore rule matches. Keys are ASCII-lowercase, because
+/// on a case-insensitive filesystem the name on disk can differ from the name in the index.
+const GitSources = struct {
+    files: std.StringHashMapUnmanaged(void) = .empty,
+    dirs: std.StringHashMapUnmanaged(void) = .empty,
+    arena: std.heap.ArenaAllocator,
+
+    fn deinit(self: *GitSources) void {
+        self.arena.deinit();
+    }
+
+    fn addPath(self: *GitSources, raw: []const u8) std.mem.Allocator.Error!void {
+        const a = self.arena.allocator();
+        // `git ls-files --others` reports a nested repository as `dir/`, without its files.
+        const path = try std.ascii.allocLowerString(a, std.mem.trimEnd(u8, raw, "/"));
+        try self.files.put(a, path, {});
+        var parent = std.fs.path.dirname(path);
+        while (parent) |p| : (parent = std.fs.path.dirname(p)) try self.dirs.put(a, p, {});
+    }
+
+    const Match = enum { skip, walk, walk_whole };
+
+    fn match(self: *GitSources, allocator: std.mem.Allocator, rel_path: []const u8, kind: std.Io.File.Kind) std.mem.Allocator.Error!Match {
+        const key = try std.ascii.allocLowerString(allocator, rel_path);
+        defer allocator.free(key);
+        if (self.files.contains(key)) return if (kind == .directory) .walk_whole else .walk;
+        if (self.dirs.contains(key)) return .walk;
+        // Git and the filesystem can spell a non-ASCII name differently, so such a name is always read.
+        for (rel_path) |c| if (!std.ascii.isAscii(c)) return .walk_whole;
+        return .skip;
+    }
+};
+
+/// Returns null when `root_dir` is not a git checkout. When git fails in a checkout, reports `ZC-READ` and returns null.
+fn listGitSources(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: []const u8,
+    report: *root.Report,
+) !?GitSources {
+    const dot_git = try std.fmt.allocPrint(allocator, "{s}/.git", .{root_dir});
+    defer allocator.free(dot_git);
+    _ = resolveEntryKind(std.Io.Dir.cwd(), io, dot_git, .unknown) catch return null;
+
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "git", "-C", root_dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard" },
+        .stdout_limit = .limited(MAX_FILE_BYTES),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try report.addFinding(allocator, ".", 1, 1, "ZC-READ", "cannot run git ls-files", "");
+        return null;
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) {
+        try report.addFinding(allocator, ".", 1, 1, "ZC-READ", "git ls-files failed", "");
+        return null;
+    }
+    var out: GitSources = .{ .arena = .init(allocator) };
+    errdefer out.deinit();
+    var it = std.mem.tokenizeScalar(u8, res.stdout, 0);
+    while (it.next()) |path| try out.addPath(path);
+    return out;
+}
+
 fn lessThanWalkedFile(_: void, a: WalkedFile, b: WalkedFile) bool {
     return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
 }
@@ -110,6 +179,7 @@ fn walkDir(
     root_dir: []const u8,
     rel_prefix: []const u8,
     opts: WalkOptions,
+    sources: ?*GitSources,
     out: *std.ArrayListUnmanaged(WalkedFile),
     report: *root.Report,
 ) !void {
@@ -143,6 +213,10 @@ fn walkDir(
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
         defer allocator.free(child_rel);
 
+        // Decide before the entry is classified: git lists no directories, so ignored entries need no lstat.
+        const match: GitSources.Match = if (sources) |src| try src.match(allocator, child_rel, entry.kind) else .walk_whole;
+        if (match == .skip) continue;
+
         const kind = resolveEntryKind(dir, io, entry.name, entry.kind) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "cannot stat directory entry: {s}", .{@errorName(err)});
             defer allocator.free(msg);
@@ -150,15 +224,16 @@ fn walkDir(
             continue;
         };
 
-        // Only skip build/VCS directories at the repository root (F3).
-        if (rel_prefix.len == 0 and kind == .directory and isSkippedRootDir(entry.name, opts)) continue;
+        // Without git, only skip build/VCS directories at the repository root (F3).
+        if (rel_prefix.len == 0 and kind == .directory and isSkippedRootDir(entry.name, sources != null, opts)) continue;
 
         const child_fs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_dir, child_rel });
         defer allocator.free(child_fs);
 
         switch (kind) {
             .directory => {
-                try walkDir(allocator, io, root_dir, child_rel, opts, out, report);
+                const child_sources = if (match == .walk_whole) null else sources;
+                try walkDir(allocator, io, root_dir, child_rel, opts, child_sources, out, report);
             },
             .sym_link => {
                 if (isZigFilename(entry.name)) {
@@ -231,7 +306,9 @@ pub fn collectZigFiles(
         files.deinit(allocator);
     }
 
-    try walkDir(allocator, io, root_dir, "", opts, &files, report);
+    var sources = try listGitSources(allocator, io, root_dir, report);
+    defer if (sources) |*src| src.deinit();
+    try walkDir(allocator, io, root_dir, "", opts, if (sources) |*src| src else null, &files, report);
     std.mem.sort(WalkedFile, files.items, {}, lessThanWalkedFile);
     return files;
 }
