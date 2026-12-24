@@ -401,6 +401,7 @@ pub const arrayIsAvailable = raw.arrayIsAvailable;
 pub const arrayStridesIfAvailable = raw.arrayStridesIfAvailable;
 pub const arrayDataReadOnly = raw.arrayDataReadOnly;
 pub const mlx_array_data_raw = WrapCheck("mlx_array_data_raw", isNullPtr, false, raw.mlx_array_data_raw).call;
+pub const arrayDataRaw = WrapCheck("arrayDataRaw", isNullPtr, false, raw.arrayDataRaw).call;
 pub const mlx_array_data_bool = WrapCheck("mlx_array_data_bool", isNullPtr, false, raw.mlx_array_data_bool).call;
 pub const mlx_array_data_float32 = WrapCheck("mlx_array_data_float32", isNullPtr, false, raw.mlx_array_data_float32).call;
 pub const mlx_array_data_float64 = WrapCheck("mlx_array_data_float64", isNullPtr, false, raw.mlx_array_data_float64).call;
@@ -996,9 +997,11 @@ const internal_helper_decls = [_][]const u8{
     "clearRecoveredError",
     "failDeviceBox",
     "failErr",
+    "failErrFmt",
     "failOp",
     "failOpErr",
     "failOpInner",
+    "failShapeDim",
     "runApiCInt",
     "runApiCheck",
 };

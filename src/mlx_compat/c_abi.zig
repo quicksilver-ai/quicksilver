@@ -434,7 +434,7 @@ fn implArrayWritableData(out: ?*?*anyopaque, array_ctx: ?*anyopaque) AbiError!c_
         Err.set("qs_mlx_array_writable_data: null array");
         return error.InvalidArg;
     } };
-    slot.* = mlx.mlx_array_data_raw(arr);
+    slot.* = mlx.arrayDataRaw(arr, true);
     if (slot.* == null and mlx.mlx_array_size(arr) != 0) {
         Err.set("qs_mlx_array_writable_data: the array has no writable host memory");
         return error.Failed;

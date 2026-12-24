@@ -1,6 +1,6 @@
 // The C++ exception type of an error the mlx-c ABI reported. The ABI carries only the text, so the
 // type MLX 0.33.0 throws is found from it. Python sees out_of_range as IndexError, invalid_argument
-// as ValueError and runtime_error as RuntimeError. tests/error_type_test.cpp holds the table.
+// as ValueError, runtime_error as RuntimeError and overflow_error as OverflowError. tests/error_type_test.cpp holds the table.
 #pragma once
 
 #include <algorithm>
@@ -10,7 +10,7 @@
 
 namespace mlx::core::bridge {
 
-enum class ErrorType { invalid_argument, out_of_range, runtime_error };
+enum class ErrorType { invalid_argument, out_of_range, runtime_error, overflow_error };
 
 // The name X of a text "<op>: X" or "<op>: X (<arrays>)", where X is one of Quicksilver's error
 // names (src/types.zig Error), written in CamelCase; empty for any other text.
@@ -39,7 +39,10 @@ inline ErrorType error_type(const std::string& msg) {
         name == "UnsupportedDType" || name == "ThreadgroupSizeExceeded";
     return callers ? ErrorType::invalid_argument : ErrorType::runtime_error;
   }
-  if (has({"[load_gguf] Failed to open", "[load_gguf] Only supports", "[save_gguf] array type",
+  if (has({"is outside the supported range ["})) {
+    return ErrorType::overflow_error;
+  }
+  if (has({"larger than the maximum working set size", "[load_gguf] Failed to open", "[load_gguf] Only supports", "[save_gguf] array type",
            "[save_gguf] can only serialize", "nvalid axes to ignore"})) {
     return ErrorType::invalid_argument;
   }

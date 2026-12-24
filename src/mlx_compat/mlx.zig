@@ -441,6 +441,23 @@ pub fn failErr(msg: []const u8) c_int {
     return -1;
 }
 
+/// `failErr` with a formatted text, for the refusals whose text MLX fills in.
+pub fn failErrFmt(comptime fmt: []const u8, args: anytype) c_int {
+    var buf: [512]u8 = undefined;
+    return failErr(std.fmt.bufPrint(&buf, fmt, args) catch fmt);
+}
+
+/// The refusal of a computed dimension that does not fit, as MLX's `safe_cast` (`mlx/utils.h`) words it.
+pub fn failShapeDim(comptime op: []const u8, v: i64) c_int {
+    return failErrFmt("[" ++ op ++ "] Shape dimension {d} is outside the supported range [{d}, {d}]. MLX currently uses 32-bit integers for shape dimensions.", .{ v, std.math.minInt(c_int), std.math.maxInt(c_int) });
+}
+
+/// The refusal of dynamic slice starts, whose axis error is an index error in MLX.
+fn failDynamicSlice(comptime op: []const u8, axes: []const c_int, nd: usize) c_int {
+    for (axes) |ax| if (normAxis(ax, nd) == null) return failErrFmt("[" ++ op ++ "] Invalid axis {d} for array with dimension {d}.", .{ ax, nd });
+    return failErr("[" ++ op ++ "] invalid dynamic slice inputs");
+}
+
 fn appendErrStr(buf: []u8, pos: *usize, s: []const u8) void {
     const avail = buf.len -| pos.*;
     const n = @min(s.len, avail);
@@ -3485,6 +3502,11 @@ pub const LogicalBox = opaque {
 
     inline fn isWritable(self: *const LogicalBox, kind: WriteKind) bool {
         return self.rawConst().isWritable(kind);
+    }
+
+    /// The array views memory its creator handed in (`mlx_array_new_data_managed`).
+    inline fn isCallerMemory(self: *const LogicalBox) bool {
+        return self.rawConst().rootBoxConst().storage == .managed_payload;
     }
 
     inline fn isLazy(self: *LogicalBox) bool {
@@ -8648,9 +8670,16 @@ fn arrayDataDeviceReadOnly(comptime op_name: []const u8, arr: mlx_array) ?[*]con
 }
 
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
+    return arrayDataRaw(arr, false);
+}
+
+/// The host pointer of an evaluated array once no GPU work reads or writes it. Memory the caller
+/// gave (`mlx_array_new_data_managed`) is the caller's to write, as in MLX, only when it asks for it.
+pub fn arrayDataRaw(arr: mlx_array, caller_memory: bool) ?[*]u8 {
     const box = logicalBoxFromArr("mlx_array_data_raw", arr) orelse return null;
     if (box.isEmpty()) return null;
-    if (!box.isWritable(.host)) {
+    const allowed = box.isWritable(.host) or (caller_memory and box.isCallerMemory());
+    if (!allowed) {
         _ = failErr("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
         return null;
     }
@@ -12460,8 +12489,8 @@ pub fn mlx_moveaxis(res: *mlx_array, a: mlx_array, source: c_int, destination: c
     const src = logicalBoxFromArr("mlx_moveaxis", a) orelse return failOp("mlx_moveaxis", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("[moveaxis] expected a non-empty mlx_array");
     const nd = src.meta().ndim;
-    const from = normAxis(source, nd) orelse return failErr("[moveaxis] Invalid source axis");
-    const to = normAxis(destination, nd) orelse return failErr("[moveaxis] Invalid destination axis");
+    const from = normAxis(source, nd) orelse return failErrFmt("[moveaxis] Invalid axis {d} for array with {d} dimensions.", .{ source, nd });
+    const to = normAxis(destination, nd) orelse return failErrFmt("[moveaxis] Invalid axis {d} for array with {d} dimensions.", .{ destination, nd });
     if (from == to) {
         src.requireViewable() catch |e| return failOpErr("mlx_moveaxis", e, &.{a});
         return mlx_array_set(res, a);
@@ -12848,6 +12877,7 @@ pub fn mlx_as_strided(
         const sp = shape orelse return failOp("mlx_as_strided", "null shape pointer", &.{a});
         const stp = strides orelse return failOp("mlx_as_strided", "null strides pointer", &.{a});
         for (0..shape_num) |i| {
+            if (sp[i] < 0) return failErr("[as_strided] Negative dimensions not allowed.");
             out_shape[i] = @intCast(sp[i]);
             out_strides[i] = stp[i];
         }
@@ -13610,7 +13640,7 @@ pub fn mlx_slice_dynamic(
         st_raw.meta().elemCount(),
         st_raw.meta().dtype,
         axes_slice,
-    ) catch return failErr("[slice] invalid dynamic slice inputs");
+    ) catch return failDynamicSlice("slice", axes_slice, nd);
     const out_dims = stock_slicing.validateDynamicSliceSize(src.meta().shapeSlice(), size_slice) catch return failErr("[slice] invalid slice size");
 
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], src.meta().dtype) catch |err_val| return failOpErr("mlx_slice_dynamic", err_val, &.{ a, start });
@@ -13680,7 +13710,7 @@ pub fn mlx_slice_update_dynamic(
         st_raw.meta().elemCount(),
         st_raw.meta().dtype,
         axes_slice,
-    ) catch return failErr("[slice_update] invalid dynamic slice inputs");
+    ) catch return failDynamicSlice("slice_update", axes_slice, nd);
 
     const up_shape = stock_slicing.computeDynamicSliceUpdateShape(
         src.meta().shapeSlice(),
@@ -13858,7 +13888,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
         }
         sum_ax += b.meta().shape[ax];
     }
-    out_dims[ax] = std.math.cast(i32, sum_ax) orelse return failOp("mlx_concatenate_axis", "integer overflow", &.{});
+    out_dims[ax] = std.math.cast(c_int, sum_ax) orelse return failShapeDim("concatenate", sum_ax);
 
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
     if (out_tmp.elemCount() == 0) {
@@ -14417,7 +14447,8 @@ pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num
         const id: i32 = if (d + src.meta().ndim >= out_nd) src.meta().shape[d + src.meta().ndim - out_nd] else 1;
         shape[d] = id;
         rep_arr[d] = rep;
-        final_shape[d] = std.math.mul(i32, id, rep) catch |err_val| return failOpErr("mlx_tile", err_val, &.{arr});
+        const wide: i64 = @as(i64, id) * rep;
+        final_shape[d] = std.math.cast(c_int, wide) orelse return failShapeDim("tile", wide);
         if (rep != 1) n_tiled += 1;
     }
 
@@ -14494,6 +14525,8 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
         return mlx_zeros(res, if (nd > 0) &out_dims else null, nd, src.meta().dtype, s);
     }
     if (repeats == 1) return mlx_array_set(res, arr);
+    const wide: i64 = @as(i64, src.meta().shape[ax]) * repeats;
+    const out_dim = std.math.cast(c_int, wide) orelse return failShapeDim("repeat", wide);
     var exp_arr = mlx_array_new();
     defer _ = mlx_array_free(exp_arr);
     if (mlx_expand_dims(&exp_arr, arr, @intCast(ax + 1), s) != 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
@@ -14506,7 +14539,7 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
     if (mlx_broadcast_to(&bcast, exp_arr, &b_shape, nd + 1, s) != 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     var out_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |i| out_shape[i] = @intCast(src.meta().shape[i]);
-    out_shape[ax] = std.math.mul(c_int, out_shape[ax], repeats) catch return failErr("[repeat] output axis size overflow");
+    out_shape[ax] = out_dim;
     return mlx_reshape(res, bcast, &out_shape, nd, s);
 }
 
@@ -15869,9 +15902,9 @@ pub fn mlx_pad(
             if ((mode_id == 2 or mode_id == 3) and src_lb.meta().shape[ax] == 0 and (lo > 0 or hi > 0)) {
                 return failOp("mlx_pad", "[pad] Cannot pad empty axis using reflect/symmetric mode.", &.{ a, pad_value });
             }
-            low_arr[ax] = std.math.add(i32, low_arr[ax], lo) catch return failOp("mlx_pad", "pad size overflow", &.{ a, pad_value });
-            const pad_sum = std.math.add(i32, lo, hi) catch return failOp("mlx_pad", "pad size overflow", &.{ a, pad_value });
-            out_dims[ax] = std.math.add(i32, out_dims[ax], pad_sum) catch return failOp("mlx_pad", "pad size overflow", &.{ a, pad_value });
+            const wide: i64 = @as(i64, out_dims[ax]) + lo + hi;
+            out_dims[ax] = std.math.cast(c_int, wide) orelse return failShapeDim("pad", wide);
+            low_arr[ax] += lo;
         }
     }
 
@@ -22426,6 +22459,7 @@ fn runRopeImpl(
     freqs: mlx_array,
 ) c_int {
     const xb_raw = deviceBoxFromArr("runRopeImpl", x) orelse return failDeviceBox("mlx_fast_rope", x);
+    if (!isFloatDType(xb_raw.meta().dtype)) return failErrFmt("[rope] Input must be a floating type but got {s}.", .{@tagName(xb_raw.logical_dtype)});
     if (xb_raw.storage == .empty or xb_raw.meta().ndim < 2 or dims <= 0 or @rem(dims, 2) != 0) return failOp("mlx_fast_rope", "empty array", &.{x});
     const work_dt: ext.DType = switch (xb_raw.meta().dtype) {
         .bfloat16 => .bfloat16,
