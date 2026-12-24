@@ -714,7 +714,9 @@ fn choleskyTyped(comptime T: type, a: mlx_array, upper: bool, s: mlx_stream) !ml
         if (comptime builtin.os.tag == .macos) {
             if (T == f32) accel.@"spotrf$NEWLAPACK"(&uplo, &n_c, mat.ptr, &n_c, &info) else accel.@"dpotrf$NEWLAPACK"(&uplo, &n_c, mat.ptr, &n_c, &info);
         } else return error.UnsupportedPlatform;
-        if (info != 0) return error.LapackFailed;
+        // Stock (cpu/cholesky.cpp:50-58) throws only for info < 0; a matrix that is not positive
+        // definite (info > 0) keeps what potrf left, with the other triangle zeroed.
+        if (info < 0) return error.LapackFailed;
         if (upper) {
             for (1..n) |i| {
                 for (0..i) |j| mat[i * n + j] = 0;
@@ -1882,6 +1884,13 @@ fn solveTyped(comptime T: type, a: mlx_array, b: mlx_array, s: mlx_stream) !mlx_
 
 pub fn mlx_linalg_solve(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const dt = validateSolve("[linalg::solve]", a, b, s) orelse return mlx.failOp("mlx_linalg_solve", "invalid argument", &.{ a, b });
+    // Stock (linalg.cpp:726-732) gathers b's rows with take_along_axis(b, perm, axis), where perm
+    // has a's shape without the last axis, plus a trailing axis when b.ndim >= 2; take_along_axis
+    // requires the two ranks to match (ops.cpp:4027-4031).
+    const nd_a = mlx.mlx_array_ndim(a);
+    const nd_b = mlx.mlx_array_ndim(b);
+    const perm_nd = nd_a - 1 + @as(usize, @intFromBool(nd_b >= 2));
+    if (perm_nd != nd_b) return mlx.failErrFmt("[take_along_axis] Indices of dimension {d} does not match array of dimension {d}.", .{ perm_nd, nd_b });
     const out = (if (dt == .float32) solveTyped(f32, a, b, s) else solveTyped(f64, a, b, s)) catch
         return mlx.failErr("[linalg::solve] failed.");
     _ = mlx.mlx_array_set(res, out);

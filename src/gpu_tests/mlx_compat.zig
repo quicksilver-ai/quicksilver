@@ -14869,3 +14869,69 @@ test "gpu: take/put_along_axis and scatter_add_axis take float indices on the GP
     try std.testing.expect(m.mlx_scatter_add_axis(&out, a, idx, vals, 0, cpu) != 0);
     try case.finish();
 }
+
+test "gpu: linalg cholesky of a non positive definite matrix returns rc 0 and solve refuses rank-mismatched b, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xc401_501e_0001 });
+    defer case.deinit();
+
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    // potrf info > 0: Stock keeps what LAPACK left, with the other triangle zeroed (cpu/cholesky.cpp:50-58).
+    const np_data = [_]f32{ 1, 2, 2, 1 };
+    const np = (try case.mlxInput("np", .float32, &.{ 2, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &np_data },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_cholesky(&out, np, false, cpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqual(@as(f32, 0.0), got[1]);
+        try std.testing.expectEqual(@as(f32, 1.0), got[0]);
+    }
+
+    var eye2: [2 * 4 * 4]f32 = @splat(0);
+    for (0..2) |bi| for (0..4) |i| {
+        eye2[bi * 16 + i * 4 + i] = 1;
+    };
+    const a3 = (try case.mlxInput("a3", .float32, &.{ 2, 4, 4 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &eye2 },
+    })).mlx_arr.?;
+    const a2 = (try case.mlxInput("a2", .float32, &.{ 4, 4 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = eye2[0..16] },
+    })).mlx_arr.?;
+    var ones: [2 * 4 * 2]f32 = @splat(1);
+    const b42 = (try case.mlxInput("b42", .float32, &.{ 4, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = ones[0..8] },
+    })).mlx_arr.?;
+    const b242 = (try case.mlxInput("b242", .float32, &.{ 2, 4, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &ones },
+    })).mlx_arr.?;
+    const b4 = (try case.mlxInput("b4", .float32, &.{4}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = ones[0..4] },
+    })).mlx_arr.?;
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    // take_along_axis(b, perm) needs perm.ndim == b.ndim (ops.cpp:4027-4031).
+    try std.testing.expect(m.mlx_linalg_solve(&out, a3, b42, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, a3, b4, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, a2, b242, cpu) != 0);
+    // Matching ranks still solve.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a3, b242, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(@as(usize, 3), m.mlx_array_ndim(out));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a2, b4, cpu));
+    try case.finish();
+}
