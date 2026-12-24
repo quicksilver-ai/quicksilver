@@ -36,10 +36,13 @@ fn f16BitsToF32Ref(bits: u16) u32 {
     return sign | ((exp + 112) << 23) | (mant << 13);
 }
 
-fn f32ToOrdRef(bits: u32) u32 {
-    // Metal GPU FP32 compare is DAZ (`x == 0.0f` matches subnormals), so the CPU twin
-    // applies `ftzF32` before the sign/magnitude bijection (Design Section 9).
-    const u: u32 = @bitCast(qf.codecs.common.ftzF32(@bitCast(bits)));
+fn f32ToOrdRef(bits: u32, fp32_mode: common.Fp32SubnormalMode) u32 {
+    // Metal `qs_f32_to_ord` checks `if (x == 0.0f) x = 0.0f;`, which matches subnormals on `.ftz`
+    // (DAZ) hosts and matches only +/-0.0 on `.ieee_subnormals` hosts.
+    const u: u32 = switch (fp32_mode) {
+        .ftz => @bitCast(qf.codecs.common.ftzF32(@bitCast(bits))),
+        .ieee_subnormals => bits,
+    };
     if ((u & 0x7FFF_FFFF) == 0) return 0x8000_0000;
     return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
 }
@@ -79,6 +82,7 @@ const OWNER_EDGE_F32 = [_]u32{
 test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across precise, mlx_safe, and fast" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    const fp32_mode = try common.probeFp32SubnormalMode(&ctx, qs.op_contract.mintTestTicket());
 
     const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
 
@@ -109,7 +113,7 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
     for (edge_f32, 0..) |bits, i| {
         const f: f32 = @bitCast(bits);
         want_bf_rne[i] = qs.f32ToBf16(f);
-        want_ord[i] = f32ToOrdRef(bits);
+        want_ord[i] = f32ToOrdRef(bits, fp32_mode);
         if (std.math.isNan(f)) {
             want_i8_round[i] = 0;
             want_i8_quant[i] = -127;
