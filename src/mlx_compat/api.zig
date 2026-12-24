@@ -338,6 +338,9 @@ pub const arrayWriteEpoch = raw.arrayWriteEpoch;
 pub const getContext = raw.getContext;
 pub const createArenaInActiveContext = raw.createArenaInActiveContext;
 pub const initBackend = raw.initBackend;
+pub const KvAllocStats = raw.KvAllocStats;
+pub const kvAllocStats = raw.kvAllocStats;
+pub const kv_alloc = raw.kv_alloc;
 pub const shutdown = raw.shutdown;
 pub const shutdownWithGlobalRegistry = raw.shutdownWithGlobalRegistry;
 pub const ArrayBox = raw.ArrayBox;
@@ -1085,6 +1088,7 @@ const non_api_error_union_decls = [_][]const u8{
     "hostViewOf",
     "hostViewWithLayout",
     "initBackend",
+    "kvAllocStats",
     "makeComplexOrLogicalViewWithOffset",
     "makeHostComplex64Array",
     "markFastMetalKernelAppliedForTest",

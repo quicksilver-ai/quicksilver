@@ -424,6 +424,15 @@ fn implGetEnableTf32() AbiError!c_int {
     return if (enabled) 1 else 0;
 }
 
+fn implKvAllocStats(out: ?*mlx.KvAllocStats) AbiError!c_int {
+    const p = out orelse {
+        Err.set("qs_mlx_kv_alloc_stats: null out");
+        return error.InvalidArg;
+    };
+    p.* = mlx.kvAllocStats();
+    return 0;
+}
+
 fn implArrayWritableData(out: ?*?*anyopaque, array_ctx: ?*anyopaque) AbiError!c_int {
     const slot = out orelse {
         Err.set("qs_mlx_array_writable_data: null out");
@@ -694,6 +703,10 @@ pub export fn qs_mlx_set_enable_tf32(enable: c_int) callconv(.c) c_int {
     return Err.callStatus("qs_mlx_set_enable_tf32", mapStatus, implSetEnableTf32, .{enable});
 }
 
+pub export fn qs_mlx_kv_alloc_stats(out: ?*mlx.KvAllocStats) callconv(.c) c_int {
+    return Err.callOrDefault(c_int, "qs_mlx_kv_alloc_stats", -1, implKvAllocStats, .{out});
+}
+
 pub export fn qs_mlx_get_enable_tf32() callconv(.c) c_int {
     return Err.callOrDefault(c_int, "qs_mlx_get_enable_tf32", -1, implGetEnableTf32, .{});
 }
@@ -771,6 +784,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_mlx_fast_gated_delta_update_states",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
+    "qs_mlx_kv_alloc_stats",
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",
     "qs_mlx_empty_exact",
@@ -794,6 +808,7 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_fast_gated_delta_update_states",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
+    "qs_mlx_kv_alloc_stats",
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",
     "qs_mlx_empty_exact",

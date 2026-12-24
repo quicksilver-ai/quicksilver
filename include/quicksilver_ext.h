@@ -148,6 +148,24 @@ int qs_mlx_set_enable_tf32(int enable);
 // Query effective TF32 setting (`0` = disabled, `1` = enabled, `-1` on invalid `MLX_ENABLE_TF32`
 // env value with `qs_ext_last_error()` set).
 int qs_mlx_get_enable_tf32(void);
+// KV cache allocations of the `mlx_*` layer (#1514). `*_bytes` and `*_buffers` are in use now; `n_*` and `alloc_bytes`
+// count since the process started, one `n_*` per detection rule. `large_waste` is the part of pool buffers of 1 MiB or
+// more in use that nobody asked for: if it stays high while a cache is held, the rules missed that cache.
+// `QUICKSILVER_KV_TRACE=1` also writes each allocation to stderr.
+typedef struct qs_mlx_kv_alloc_stats_t {
+    uint64_t kv_bytes;
+    uint64_t kv_buffers;
+    uint64_t alloc_bytes;
+    uint64_t n_born;
+    uint64_t n_grow;
+    uint64_t n_rows;
+    uint64_t n_pad;
+    uint64_t n_copy;
+    uint64_t large_bytes;
+    uint64_t large_waste;
+} qs_mlx_kv_alloc_stats_t;
+// Returns 0, or -1 if `out` is null (sets `qs_ext_last_error()`). All zero before the runtime starts.
+int qs_mlx_kv_alloc_stats(qs_mlx_kv_alloc_stats_t* out);
 // Quantized matmul carrying an optional NVFP4 `global_scale` (`mlx-c`'s `mlx_quantized_matmul`
 // omits MLX 0.33.0's `global_scale` parameter). Each `*_ctx` pointer is the `.ctx` field of an
 // `mlx_array` or `mlx_stream` (`NULL` when omitted).

@@ -17468,6 +17468,17 @@ test {
     _ = @import("memory_budget_owner_tests.zig");
 }
 
+test "mlx_compat: #1514 kv_alloc scope: take closes the rule until leave" {
+    const kv = qs.mlx.kv_alloc;
+    const outer = kv.enter(.grow);
+    defer kv.leave(outer);
+    const got = kv.take();
+    try std.testing.expectEqual(kv.Rule.grow, got.?);
+    try std.testing.expectEqual(@as(?kv.Rule, null), kv.take());
+    kv.leave(got);
+    try std.testing.expectEqual(kv.Rule.grow, kv.take().?);
+}
+
 test "random keys: one sequence per thread, seeding one leaves the others alone" {
     const RandomSequence = qs.mlx.RandomSequence;
     const T = struct {
@@ -18543,6 +18554,7 @@ test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2
         try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{ 4, 0 }, &.{ 1, 1 }, 1));
         try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{4}, &.{1}, 0));
     }
+}
 
 test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and free-on-release" {
     const FakeExact = struct {
