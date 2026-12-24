@@ -27433,19 +27433,26 @@ fn runStockSdpaF16F32(
                 var raw_sq: i64 = 0;
                 var raw_sh: i64 = 0;
                 var raw_sb: i64 = 0;
-                var has_neg = false;
-                for (0..m_nd) |mi| {
-                    if (mm.strides[mi] < 0) has_neg = true;
-                }
                 if (m_nd >= 1 and mm.shape[m_nd - 1] > 1) raw_sk = mm.strides[m_nd - 1];
                 if (m_nd >= 2 and mm.shape[m_nd - 2] > 1) raw_sq = mm.strides[m_nd - 2];
                 if (m_nd >= 3 and mm.shape[m_nd - 3] > 1) raw_sh = mm.strides[m_nd - 3];
                 if (m_nd >= 4 and mm.shape[m_nd - 4] > 1) raw_sb = mm.strides[m_nd - 4];
 
-                const bh_ok = (B == 1) or (HQ == 1) or (raw_sb == @as(i64, @intCast(HQ)) * raw_sh);
+                // Stock MLX `scaled_dot_product_attention.cpp:2003-2012, 809-812, 996-999`:
+                // vector 1-pass and 2-pass kernels take signed `int32_t` mask strides directly
+                // (including negative strides such as reversed relative-bias masks). Only copy when
+                // batch/head strides cannot be collapsed, a stride overflows `i32`, or a negative
+                // stride sits on an inline-bytes tensor (`encSetBytes` cannot index before `ib.ptr`).
+                // `op_contract.computeSpanWithLimit` validates `[byte_lo, byte_hi)` fail-closed.
+                const bh_ok = (B == 1) or (HQ == 1) or blk_bh: {
+                    const expected_sb = std.math.mul(i64, @as(i64, @intCast(HQ)), raw_sh) catch break :blk_bh false;
+                    break :blk_bh raw_sb == expected_sb;
+                };
                 const head_raw: i64 = if (m_nd >= 3 and mm.shape[m_nd - 3] > 1) raw_sh else if (m_nd >= 4 and mm.shape[m_nd - 4] > 1) raw_sb else 0;
                 const fits_i32 = (std.math.cast(i32, raw_sk) != null) and (std.math.cast(i32, raw_sq) != null) and (std.math.cast(i32, head_raw) != null);
-                if (!has_neg and bh_ok and fits_i32) {
+                const has_neg = (raw_sk < 0) or (raw_sq < 0) or (head_raw < 0);
+                const neg_buf_ok = !has_neg or ((m_typed.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})).mtlBuf() != null);
+                if (bh_ok and fits_i32 and neg_buf_ok) {
                     m_typed.retain();
                     mask_ready = m_typed;
                     vm_strides = .{
