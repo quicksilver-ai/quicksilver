@@ -100,6 +100,8 @@ gather_qqmm.nvfp4.float.f32	mlx_gather_qqmm	gather_qqmm_ext	2	float32	3x2x64x32	
 gather_qqmm.nvfp4.gs.preq.qmv.bf16	mlx_gather_qqmm	gather_qqmm_ext	13	bfloat16	3x2x64x32	7,11
 gather_qqmm.nvfp4.gs.preq.rhs.bf16	mlx_gather_qqmm	gather_qqmm_ext	23	bfloat16	2x1x64x64	7,11
 gather_qqmm.nvfp4.gs.preq.qmm.bf16	mlx_gather_qqmm	gather_qqmm_ext	13	bfloat16	2x40x64x64	7,11
+gather_qqmm.nvfp4.per_expert_gs.rhs.bf16	mlx_gather_qqmm	gather_qqmm_ext	43	bfloat16	3x1x256x64	7,11
+gather_qqmm.nvfp4.per_expert_gs.qmm.bf16	mlx_gather_qqmm	gather_qqmm_ext	53	bfloat16	3x64x256x64	7,11
 gather_qqmm.nvfp4.preq.2d.bf16	mlx_gather_qqmm	gather_qqmm_ext	32	bfloat16	3x2x64x32	7,11
 qqmm.empty.m0.bf16	mlx_qqmm	qqmm_empty_1468	0	bfloat16	64	7
 qqmm.empty.n0.f32	mlx_qqmm	qqmm_empty_1468	1	float32	64	7

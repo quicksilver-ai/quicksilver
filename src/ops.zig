@@ -6665,8 +6665,10 @@ pub fn use_split(
 
 /// 1-to-1 port of Stock MLX v0.33.0 `has_fused_kernel`
 /// (`mlx/backend/metal/scaled_dot_product_attention.cpp:1173-1305`).
-/// Has zero knowledge of which kernels Quicksilver has vendored.
-pub fn has_fused_kernel(
+/// Single-owner `force_fused=True` refusal reason matching Stock MLX v0.33.0
+/// `ScaledDotProductAttention::has_fused_kernel` / `fast.cpp` messages.
+/// Returns `null` when a fused Stock MLX kernel exists for this call.
+pub fn forceFusedRefusalReason(
     info: device.DeviceInfo,
     shape: StockSdpaShape,
     has_mask: bool,
@@ -6676,13 +6678,23 @@ pub fn has_fused_kernel(
     window_size: i32,
     output_logsumexp: bool,
     enable_tf32: bool,
-) bool {
-    if (info.backend != .metal) return false;
-    if (shape.kvH == 0 or (shape.H % shape.kvH) != 0) return false;
+) ?[]const u8 {
+    if (info.backend != .metal) {
+        return "[scaled_dot_product_attention] Fused attention kernels require a GPU stream.";
+    }
+    if (shape.kvH == 0 or (shape.H % shape.kvH) != 0) {
+        return "[scaled_dot_product_attention] force_fused=True requires valid GQA head counts.";
+    }
 
-    if (window_size > 0 and shape.qL > 8 and shape.qL > shape.kL) return false;
-    if (output_logsumexp and window_size > 0) return false;
-    if (output_logsumexp and has_arr_mask) return false;
+    if (window_size > 0 and shape.qL > 8 and shape.qL > shape.kL) {
+        return "[scaled_dot_product_attention] Windowed fused attention requires the query sequence to be no longer than the key sequence.";
+    }
+    if (output_logsumexp and window_size > 0) {
+        return "[scaled_dot_product_attention] force_fused=True does not support output_logsumexp with window_size.";
+    }
+    if (output_logsumexp and has_arr_mask) {
+        return "[scaled_dot_product_attention] force_fused=True does not support output_logsumexp with array masks.";
+    }
 
     const value_head_dim = shape.V_D;
     const query_head_dim = shape.D;
@@ -6699,9 +6711,11 @@ pub fn has_fused_kernel(
                     query_head_dim == 80 or query_head_dim == 96 or
                     query_head_dim == 128 or query_head_dim == 192 or
                     query_head_dim == 256 or (query_head_dim == 512 and supports_d512)));
-        if (!supported_head_dim) return false;
+        if (!supported_head_dim) {
+            return "[scaled_dot_product_attention] Fused full attention only supports head dims 64, 72, 80, 96, 128, 192, 256, or 512 (on NAX).";
+        }
         if (has_mask and !has_arr_mask and !(query_sequence_length <= key_sequence_length and do_causal)) {
-            return false;
+            return "[scaled_dot_product_attention] Causal fused attention requires the query sequence to be no longer than the key sequence.";
         }
     } else {
         const supported_head_dim =
@@ -6711,8 +6725,12 @@ pub fn has_fused_kernel(
                     query_head_dim == 256 or query_head_dim == 512)) or
             (query_head_dim == 192 and value_head_dim == 128) or
             (query_head_dim == 96 and value_head_dim == 64);
-        if (!supported_head_dim) return false;
-        if (query_sequence_length > key_sequence_length) return false;
+        if (!supported_head_dim) {
+            return "[scaled_dot_product_attention] Fused vector attention only supports head dims 64, 96, 128, 192, 256, or 512.";
+        }
+        if (query_sequence_length > key_sequence_length) {
+            return "[scaled_dot_product_attention] Fused vector attention requires the query sequence to be no longer than the key sequence.";
+        }
         const has_split_kernel = use_split(
             info,
             shape,
@@ -6723,17 +6741,50 @@ pub fn has_fused_kernel(
             enable_tf32,
         );
         if (!has_split_kernel and @as(u64, query_sequence_length) * gqa_factor > 32) {
-            return false;
+            return "[scaled_dot_product_attention] Fused vector attention requires query sequence length times GQA factor to be at most 32.";
         }
         if (query_head_dim == 512) {
             const min_key_sequence_length: u32 = 1024;
-            if (query_sequence_length != 1) return false;
-            if (gqa_factor != 8) return false;
-            if (has_arr_mask) return false;
-            if (key_sequence_length < min_key_sequence_length) return false;
+            if (query_sequence_length != 1) {
+                return "[scaled_dot_product_attention] Fused vector attention for head dim 512 requires query sequence length 1.";
+            }
+            if (gqa_factor != 8) {
+                return "[scaled_dot_product_attention] Fused vector attention for head dim 512 requires GQA factor 8.";
+            }
+            if (has_arr_mask) {
+                return "[scaled_dot_product_attention] Fused vector attention for head dim 512 does not support array masks.";
+            }
+            if (key_sequence_length < min_key_sequence_length) {
+                return "[scaled_dot_product_attention] Fused vector attention for head dim 512 requires at least 1024 keys.";
+            }
         }
     }
-    return true;
+    return null;
+}
+
+/// Has zero knowledge of which kernels Quicksilver has vendored.
+pub fn has_fused_kernel(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    has_mask: bool,
+    has_arr_mask: bool,
+    do_causal: bool,
+    has_sinks: bool,
+    window_size: i32,
+    output_logsumexp: bool,
+    enable_tf32: bool,
+) bool {
+    return forceFusedRefusalReason(
+        info,
+        shape,
+        has_mask,
+        has_arr_mask,
+        do_causal,
+        has_sinks,
+        window_size,
+        output_logsumexp,
+        enable_tf32,
+    ) == null;
 }
 
 /// 1-to-1 port of Stock MLX v0.33.0 `ScaledDotProductAttention::use_fallback`
@@ -6843,7 +6894,19 @@ pub fn stockSdpaChoice(
         const total = std.math.mul(u64, bh, sq_sk) catch break :blk false;
         break :blk total <= std.math.maxInt(u32);
     };
-    if (!force_fused and scores_elems_fits and use_fallback(
+    const fused_ok = has_fused_kernel(
+        info,
+        shape,
+        has_mask,
+        has_arr_mask,
+        do_causal,
+        has_sinks,
+        window_size,
+        output_logsumexp,
+        enable_tf32,
+    );
+    const must_fuse_large_scores = !scores_elems_fits and fused_ok;
+    if (!force_fused and !must_fuse_large_scores and use_fallback(
         info,
         shape,
         has_mask,
@@ -6889,16 +6952,15 @@ pub fn stockSdpaChoice(
 }
 
 /// Outcome of mapping Stock MLX v0.33.0's pure `StockSdpaChoice` to Quicksilver's
-/// currently vendored/available BF16 SDPA kernels. When MLX chose a kernel that is not
-/// yet vendored, `.unavailable` preserves `mlx_choice` verbatim (never rewriting it to
-/// `.unfused`) and supplies the caller's fallback route (`fallback`).
+/// currently vendored/available SDPA kernels (#1484 item 3). When MLX chose a kernel that
+/// is not available, `.unavailable` preserves `mlx_choice` verbatim with NO fallback route
+/// so callers fail closed and name the missing stock kernel.
 pub const SdpaMlxBf16MapResult = union(enum) {
     available: SdpaMlxBf16Kernel,
     unavailable: Unavailable,
 
     pub const Unavailable = struct {
         mlx_choice: StockSdpaChoice,
-        fallback: ?SdpaMlxBf16Kernel,
 
         pub fn message(self: Unavailable) []const u8 {
             return self.mlx_choice.unavailableMessage();
@@ -6924,15 +6986,15 @@ pub fn recordSdpaStockUnavailable(choice: StockSdpaChoice) void {
     _ = g_sdpa_stock_unavailable_counts[@backingInt(choice)].fetchAdd(1, .monotonic);
 }
 
-fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Kernel) SdpaMlxBf16MapResult {
+fn recordUnavailableSdpaChoice(choice: StockSdpaChoice) SdpaMlxBf16MapResult {
     recordSdpaStockUnavailable(choice);
-    return .{ .unavailable = .{ .mlx_choice = choice, .fallback = fallback } };
+    return .{ .unavailable = .{ .mlx_choice = choice } };
 }
 
 /// Single dtype-aware owner mapping Stock MLX v0.33.0's pure `StockSdpaChoice` to Quicksilver's
-/// currently available SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358, #1395, #1345).
-/// Every unavailable Stock MLX choice across all dtypes (`bfloat16`, `float16`, `float32`) is
-/// recorded in `sdpaStockUnavailableCount`.
+/// vendored Stock MLX SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358,
+/// #1395, #1345, #1484). Never supplies a silent fallback when a stock kernel is unavailable;
+/// every unavailable choice is recorded in `sdpaStockUnavailableCount` and returned as `.unavailable`.
 pub fn sdpaMlxMapWithOpts(
     info: device.DeviceInfo,
     shape: StockSdpaShape,
@@ -6952,75 +7014,66 @@ pub fn sdpaMlxMapWithOpts(
     if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or (HQ % HKV) != 0) return null;
 
     const has_mask = is_causal or has_mask_arr;
-    const has_extra = has_mask_arr or has_sinks or window_size > 0;
     const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, has_sinks, window_size, false, force_fused, enable_tf32);
     if (info.backend != .metal and choice != .unfused) return null;
 
-    if (shape.dtype != .bfloat16) {
+    const is_float_dt = (shape.dtype == .bfloat16 or shape.dtype == .float16 or shape.dtype == .float32);
+    if (!is_float_dt) {
         return switch (choice) {
+            // Intended: Stock MLX's own `use_fallback` selected unfused attention.
             .unfused => .{ .available = .unfused },
-            .full_blocked_d512 => if (shape.dtype == .float16)
-                .{ .available = .blocked_d512 }
-            else
-                recordUnavailableSdpaChoice(.full_blocked_d512, .unfused),
-            else => recordUnavailableSdpaChoice(choice, .unfused),
+            else => recordUnavailableSdpaChoice(choice),
         };
     }
 
     const gqa_factor: u32 = HQ / HKV;
     const devc = mlx_nax_sdpa.stockArchChar(info);
-    const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, window_size, is_causal))
-        .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) }
-    else
-        .vector;
-    const vec_dims_ok = (D == shape.V_D and (supportsStockSdpaVectorBf16(D) or D == 192)) or
-        (D == 192 and shape.V_D == 128) or (D == 96 and shape.V_D == 64);
-    const vec_extra_ok = if (has_extra or D != shape.V_D) (vec_dims_ok and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
-    const split_fallback: SdpaMlxBf16Kernel = if (vec_extra_ok and (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32))
-        vector_fallback
-    else
-        .unfused;
-    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256 or D != shape.V_D or has_extra) .unfused else .generic;
-    const supports_bf16_split_nax = (D == shape.V_D) and (mlx_nax_sdpa.supportsSplitNax(D) or D == 96 or D == 192);
 
     return switch (choice) {
+        // Intended: Stock MLX itself uses its unfused fallback graph (`use_fallback == true`).
         .unfused => .{ .available = .unfused },
-        .split_nax => if (supports_bf16_split_nax)
+        .split_nax => if (mlx_sdpa_stock.supportsSplitNaxDims(D, shape.V_D))
             .{ .available = .{ .split_nax = mlx_nax_sdpa.splitNaxBlocksForInfo(info, B, HQ, HKV, SQ, SK) } }
         else
-            recordUnavailableSdpaChoice(.split_nax, if (D > 256) .unfused else split_fallback),
+            recordUnavailableSdpaChoice(.split_nax),
         .split_metal => if (mlx_sdpa_stock.planSplitSteel(info, shape)) |sp|
             .{ .available = .{ .split_steel = sp } }
         else
-            recordUnavailableSdpaChoice(.split_metal, if (D > 256) .unfused else split_fallback),
-        .vector_2pass => if (vec_extra_ok)
+            recordUnavailableSdpaChoice(.split_metal),
+        .vector_2pass => if (mlx_sdpa_stock.supportsVectorDims(D, shape.V_D))
             .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) } }
         else
-            recordUnavailableSdpaChoice(.vector_2pass, .unfused),
-        .vector => if (vec_extra_ok)
+            recordUnavailableSdpaChoice(.vector_2pass),
+        .vector => if (mlx_sdpa_stock.supportsVectorDims(D, shape.V_D))
             .{ .available = .vector }
         else
-            recordUnavailableSdpaChoice(.vector, .unfused),
+            recordUnavailableSdpaChoice(.vector),
         .full_nax => blk_fn: {
             if (is_causal and !has_mask_arr and SQ > SK) {
-                break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);
+                break :blk_fn recordUnavailableSdpaChoice(.full_nax);
             }
-            if ((D == 96 and shape.V_D == 64) or (D == shape.V_D and mlx_nax_sdpa.supportsFullNaxMlx(D))) {
+            if (mlx_sdpa_stock.supportsNaxFullDims(D, shape.V_D)) {
                 break :blk_fn .{ .available = .full_nax_stock };
             }
-            break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);
+            break :blk_fn recordUnavailableSdpaChoice(.full_nax);
         },
-        .full_nax_pad96 => .{ .available = .full_nax_pad96 },
+        .full_nax_pad96 => if (D == shape.V_D and (D == 72 or D == 80) and (shape.dtype == .float16 or shape.dtype == .bfloat16))
+            .{ .available = .full_nax_pad96 }
+        else
+            recordUnavailableSdpaChoice(.full_nax_pad96),
         .full_steel => blk_fs: {
             if (is_causal and !has_mask_arr and SQ > SK) {
-                break :blk_fs recordUnavailableSdpaChoice(.full_steel, wide_fallback);
+                break :blk_fs recordUnavailableSdpaChoice(.full_steel);
             }
-            if (mlx_sdpa_stock.planFullSteel(info, .bfloat16, D, shape.V_D)) |cfg| {
+            if (mlx_sdpa_stock.planFullSteel(info, shape.dtype, D, shape.V_D)) |cfg| {
                 break :blk_fs .{ .available = .{ .full_steel = cfg } };
             }
-            break :blk_fs recordUnavailableSdpaChoice(.full_steel, wide_fallback);
+            break :blk_fs recordUnavailableSdpaChoice(.full_steel);
         },
-        .full_blocked_d512 => .{ .available = .blocked_d512 },
+        .full_blocked_d512 => if (shape.dtype == .float16 or shape.dtype == .bfloat16)
+            .{ .available = .blocked_d512 }
+        else
+            recordUnavailableSdpaChoice(.full_blocked_d512),
     };
 }
 
@@ -7035,7 +7088,8 @@ pub fn sdpaMlxMap(
     return sdpaMlxMapWithOpts(info, shape, is_causal, has_mask_arr, false, -1, force_fused, false);
 }
 
-/// Single dtype-aware SDPA kernel selector delegating to `sdpaMlxMap` (#1395).
+/// Single dtype-aware SDPA kernel selector delegating to `sdpaMlxMap` (#1395, #1484).
+/// Returns null on `.unavailable` (fail-closed; never falls back).
 pub fn sdpaMlxKernel(
     info: device.DeviceInfo,
     shape: StockSdpaShape,
@@ -7046,7 +7100,7 @@ pub fn sdpaMlxKernel(
     const mapped = sdpaMlxMap(info, shape, is_causal, has_mask_arr, force_fused) orelse return null;
     return switch (mapped) {
         .available => |k| k,
-        .unavailable => |u| u.fallback,
+        .unavailable => null,
     };
 }
 
@@ -7079,6 +7133,7 @@ pub fn sdpaMlxBf16MapWithOpts(
 }
 
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (including sinks and sliding window).
+/// Returns null on `.unavailable` (fail-closed; never falls back).
 pub fn sdpaMlxBf16KernelWithOpts(
     info: device.DeviceInfo,
     B: u32,
@@ -7096,7 +7151,7 @@ pub fn sdpaMlxBf16KernelWithOpts(
     const mapped = sdpaMlxBf16MapWithOpts(info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, has_sinks, window_size, force_fused) orelse return null;
     return switch (mapped) {
         .available => |k| k,
-        .unavailable => |u| u.fallback,
+        .unavailable => null,
     };
 }
 

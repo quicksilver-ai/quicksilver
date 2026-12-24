@@ -9,7 +9,7 @@
 //!    `qmv_mma`, and `qvm_splitk` (`mlx/backend/metal/quantized.cpp`). Knows nothing about which
 //!    Metal units are instantiated.
 //! 2. `mapQmmChoice`: maps `MlxQmmChoice` onto an instantiated vendored kernel plan (`.stock`) or
-//!    declines (`.legacy_fallback`) without altering MLX's choice. `routeQmm` composes both.
+//!    declines (`.unavailable`) without altering MLX's choice. `routeQmm` composes both.
 
 const std = @import("std");
 const metal_units = @import("metal_units");
@@ -1610,13 +1610,21 @@ pub const QmmPlan = struct {
 
 pub const QmmRoute = union(enum) {
     stock: QmmPlan,
-    /// Routes whose MLX choice is not yet instantiated in vendored units stay on the existing path.
-    legacy_fallback,
+    /// Fail-closed: Stock MLX selected a kernel choice that is not instantiated in vendored units.
+    unavailable: MlxQmmChoice,
 };
 
 /// Stock MLX v0.33.0's pure kernel selection (`mlx/backend/metal/quantized.cpp`).
 /// Produced by `chooseQmm` with zero knowledge of which kernels are instantiated in Quicksilver.
 pub const MlxQmmChoice = union(enum) {
+    pub fn unavailableMessage(self: MlxQmmChoice) []const u8 {
+        return switch (self) {
+            .unsupported => "stock quantized_matmul kernel unavailable: unsupported route",
+            .qmm_int_nax => "stock quantized_matmul kernel unavailable: qmm_int_nax",
+            .qmm_n_nax => "stock quantized_matmul kernel unavailable: qmm_n_nax",
+            else => "stock quantized_matmul kernel unavailable",
+        };
+    }
     /// Outside affine QMM (non-affine mode, zero dim, or unsupported group_size/bits).
     unsupported,
     /// `affine_qmv_quad` (`quantized.cpp:2426-2431`): `K == 64` or `K == 128`, power-of-two bits.
@@ -1936,20 +1944,20 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
 }
 
 /// Layer 2: maps MLX's exact `MlxQmmChoice` to an instantiated vendored kernel plan (`.stock`)
-/// or declines to `.legacy_fallback` when that choice is unsupported or opt-in (`qmm_int_nax`).
+/// or fails closed (`.unavailable`) when that choice is unsupported or opt-in (`qmm_int_nax`).
 /// Never changes MLX's choice.
 /// - `affine`: covers all three float dtypes (`float16`, `bfloat16`, `float32`), `bits in {1,2,3,4,5,6,8}`,
 ///   batched (`b > 1`) and non-batched (`b == 1`) across NAX and non-NAX.
 /// - `mxfp8` / `mxfp4` / `nvfp4`: covers all NAX and non-NAX, batched and unbatched, `hgs_0`/`hgs_1`
-///   routes via `.kg_ops_mlx_all_fp_quantized{,_nax}` (no legacy fallback).
+///   routes via `.kg_ops_mlx_all_fp_quantized{,_nax}` (no silent fallback).
 pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
-    if (choice == .unsupported or choice == .qmm_int_nax) return .legacy_fallback;
+    if (choice == .unsupported or choice == .qmm_int_nax) return .{ .unavailable = choice };
     const batched = call.b > 1;
     const batch_int: u32 = @intFromBool(batched);
     if (call.mode.isFp()) {
         const hgs: u32 = @intFromBool(call.has_global_scale);
         return switch (choice) {
-            .unsupported, .qmm_int_nax, .qmm_n_nax => .legacy_fallback,
+            .unsupported, .qmm_int_nax, .qmm_n_nax => .{ .unavailable = choice },
             .qmv_nax => .{ .stock = .{
                 .mode = call.mode,
                 .unit = .kg_ops_mlx_all_fp_quantized_nax,
