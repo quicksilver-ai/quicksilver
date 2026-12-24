@@ -30,7 +30,6 @@ pub const rows = [_]Row{
                     .{ .exact = "appleFamily" },
                     .{ .exact = "simdgroupMatrix" },
                     .{ .exact = "skuTier" },
-                    .{ .exact = "mlxArchString" },
                     .{ .exact = "resourceLimit" },
                     .{ .exact = "archGen" },
                     .{ .exact = "archSuffix" },

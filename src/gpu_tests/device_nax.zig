@@ -1107,13 +1107,13 @@ test "gpu: mlx_device_info matches quickdevice observation and raw OS sysctls (#
     defer _ = m.mlx_device_info_free(dev_info);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_device_info_get(&dev_info, dev_gpu));
 
-    // 1. Architecture string: mlx_device_info == Context.deviceArchName == capability.mlxArchString(obs)
+    // 1. Architecture string: mlx_device_info == Context.deviceArchName == Metal's own `MTLDevice.architecture.name`
     var arch_ptr: [*:0]const u8 = undefined;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_device_info_get_string(&arch_ptr, dev_info, "architecture"));
     const got_arch = std.mem.span(arch_ptr);
     var ctx_arch_buf: [64]u8 = @splat(0);
     const ctx_arch = ctx.deviceArchName(&ctx_arch_buf);
-    const cap_arch = qs.capability.mlxArchString(ctx.dev.info.observation);
+    const cap_arch = ctx.dev.info.observation.archNameSlice();
     try std.testing.expectEqualStrings(cap_arch, ctx_arch);
     try std.testing.expectEqualStrings(cap_arch, got_arch);
     try std.testing.expect(got_arch.len > 0);
