@@ -17063,3 +17063,485 @@ test "gpu: #1263 host readers sync in-flight GPU writes on shared views" {
         }
     }
 }
+
+test "gpu: #1506 shapeless compile scan, unflatten, reduce, reshape" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const Ctx = struct {
+        calls: usize = 0,
+        s: m.mlx_stream,
+        fn scanFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_cumsum_axis(&y, x, 1, false, true, .{ .value = .float32, .has_value = false }, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+        fn unflatFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            const sh = [_]c_int{ 2, -1 };
+            if (m.mlx_unflatten(&y, x, -1, &sh, 2, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+        fn reduceFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_sum_axis(&y, x, 1, false, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+        fn reshapeFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            const sh = [_]c_int{ 6, -1 };
+            if (m.mlx_reshape(&y, x, &sh, 2, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+    };
+
+    // 1. Scan shapeless: trace once for (2,3) and (3,4).
+    {
+        var ctx_s = Ctx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(Ctx.scanFn, &ctx_s, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a1, &[_]c_int{ 2, 3 }, 2, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a2, &[_]c_int{ 3, 4 }, 2, .float32, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_s.calls);
+        var r2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r2, o2, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r2));
+        try std.testing.expectEqual(@as(f32, 4.0), m.mlx_array_data_float32(r2).?[3]);
+    }
+
+    // 2. Unflatten shapeless: trace once for (2,6) and (3,8), refuse (2,5).
+    {
+        var ctx_u = Ctx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(Ctx.unflatFn, &ctx_u, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        var ab = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ab);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a1, &[_]c_int{ 2, 6 }, 2, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a2, &[_]c_int{ 3, 8 }, 2, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&ab, &[_]c_int{ 2, 5 }, 2, .float32, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        const inb = m.mlx_vector_array_new_value(ab);
+        defer _ = m.mlx_vector_array_free(inb);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        var ob = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(ob);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_u.calls);
+        try std.testing.expect(m.mlx_closure_apply(&ob, comp, inb) != 0);
+    }
+
+    // 3. Reduce shapeless: trace once for (2,3) and (4,1).
+    {
+        var ctx_r = Ctx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(Ctx.reduceFn, &ctx_r, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a1, &[_]c_int{ 2, 3 }, 2, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a2, &[_]c_int{ 4, 1 }, 2, .float32, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_r.calls);
+    }
+
+    // 4. Reshape(6, -1) shapeless: trace once for (2,3,4) and (3,4,2), refuse (5,5).
+    {
+        var ctx_rs = Ctx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(Ctx.reshapeFn, &ctx_rs, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        var ab = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ab);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a1, &[_]c_int{ 2, 3, 4 }, 3, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a2, &[_]c_int{ 3, 4, 2 }, 3, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&ab, &[_]c_int{ 5, 5 }, 2, .float32, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        const inb = m.mlx_vector_array_new_value(ab);
+        defer _ = m.mlx_vector_array_free(inb);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        var ob = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(ob);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_rs.calls);
+        try std.testing.expect(m.mlx_closure_apply(&ob, comp, inb) != 0);
+    }
+}
+
+test "gpu: #1506 compile uncaptured unevaluated refusal and transitive eval detach" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const Uncap = struct {
+        cap: m.mlx_array,
+        s: m.mlx_stream,
+        fn run(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_add(&y, x, self.cap, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+    };
+    var base = m.mlx_array_new();
+    defer _ = m.mlx_array_free(base);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&base, &[_]c_int{4}, 1, .float32, s));
+    var one = m.mlx_array_new();
+    defer _ = m.mlx_array_free(one);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&one, &[_]c_int{4}, 1, .float32, s));
+    var uneval = m.mlx_array_new();
+    defer _ = m.mlx_array_free(uneval);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&uneval, base, one, s));
+    var uctx = Uncap{ .cap = uneval, .s = s };
+    const eager = m.mlx_closure_new_func_payload(Uncap.run, &uctx, null);
+    defer _ = m.mlx_closure_free(eager);
+    var comp: m.mlx_closure = .{};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, false));
+    defer _ = m.mlx_closure_free(comp);
+    const ins = m.mlx_vector_array_new_value(base);
+    defer _ = m.mlx_vector_array_free(ins);
+    var outs = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs);
+    try std.testing.expect(m.mlx_closure_apply(&outs, comp, ins) != 0);
+
+    // Transitive eval detachment: evaluating `leaf = uneval + one` detaches `uneval`, so
+    // capturing `uneval` in compile now succeeds (matching Stock `eval()` graph detach).
+    var leaf = m.mlx_array_new();
+    defer _ = m.mlx_array_free(leaf);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&leaf, uneval, one, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(leaf));
+    var outs2 = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs2, comp, ins));
+}
+
+test "gpu: #1506 shapeless compile mean, var, flatten+cumsum, same-shape reshape, double_const" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const cpu_s = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu_s);
+
+    const ExtraCtx = struct {
+        calls: usize = 0,
+        s: m.mlx_stream,
+        fn meanFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_mean_axis(&y, x, -1, false, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+        fn varFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_var_axis(&y, x, -1, false, 1, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+        fn flatCumsumFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_cumsum(&y, x, false, true, .{ .value = .float32, .has_value = false }, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+        fn sameReshapeFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_reshape(&y, x, &[_]c_int{ 2, 3 }, 2, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(y);
+            return 0;
+        }
+        fn doubleConstFn(out: *m.mlx_vector_array, inp: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.calls += 1;
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            var sq = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sq);
+            var res = m.mlx_array_new();
+            defer _ = m.mlx_array_free(res);
+            const c = m.mlx_array_new_double(1.0 + 2.220446049250313e-16);
+            defer _ = m.mlx_array_free(c);
+            if (m.mlx_vector_array_get(&x, inp, 0) != 0) return -1;
+            if (m.mlx_multiply(&sq, x, x, self.s) != 0) return -1;
+            if (m.mlx_multiply(&res, sq, c, self.s) != 0) return -1;
+            out.* = m.mlx_vector_array_new_value(res);
+            return 0;
+        }
+    };
+
+    // 1. Shapeless mean: traced on ones(2,4), replayed on ones(2,8) -> 1.0 (not 2.0).
+    {
+        var ctx_m = ExtraCtx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(ExtraCtx.meanFn, &ctx_m, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a1, &[_]c_int{ 2, 4 }, 2, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a2, &[_]c_int{ 2, 8 }, 2, .float32, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_m.calls);
+        var r2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r2, o2, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r2));
+        try std.testing.expectEqual(@as(f32, 1.0), m.mlx_array_data_float32(r2).?[0]);
+        try std.testing.expectEqual(@as(f32, 1.0), m.mlx_array_data_float32(r2).?[1]);
+    }
+
+    // 2. Shapeless var(ddof=1): traced on arange(8).reshape(2,4), replayed on arange(16).reshape(2,8).
+    {
+        var ctx_v = ExtraCtx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(ExtraCtx.varFn, &ctx_v, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var r1_raw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r1_raw);
+        var r2_raw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r2_raw);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&r1_raw, 0.0, 8.0, 1.0, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&r2_raw, 0.0, 16.0, 1.0, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&a1, r1_raw, &[_]c_int{ 2, 4 }, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&a2, r2_raw, &[_]c_int{ 2, 8 }, 2, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_v.calls);
+        var res2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(res2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&res2, o2, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(res2));
+        // var(0..7, ddof=1) = 42 / 7 = 6.0.
+        try std.testing.expectEqual(@as(f32, 6.0), m.mlx_array_data_float32(res2).?[0]);
+    }
+
+    // 3. Shapeless axis-less cumsum (uses flatten): traced on (2,3), replayed on (4,4) -> shape (16,).
+    {
+        var ctx_fc = ExtraCtx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(ExtraCtx.flatCumsumFn, &ctx_fc, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a1, &[_]c_int{ 2, 3 }, 2, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a2, &[_]c_int{ 4, 4 }, 2, .float32, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_fc.calls);
+        var r2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r2, o2, 0));
+        try std.testing.expectEqual(@as(usize, 1), m.mlx_array_ndim(r2));
+        try std.testing.expectEqual(@as(c_int, 16), m.mlx_array_dim(r2, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r2));
+        try std.testing.expectEqual(@as(f32, 16.0), m.mlx_array_data_float32(r2).?[15]);
+    }
+
+    // 4. Shapeless same-shape reshape(2,3): traced on (2,3), replayed on (3,2) -> (3,2).
+    {
+        var ctx_sr = ExtraCtx{ .s = s };
+        const eager = m.mlx_closure_new_func_payload(ExtraCtx.sameReshapeFn, &ctx_sr, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, true));
+        defer _ = m.mlx_closure_free(comp);
+        var a1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a1);
+        var a2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a1, &[_]c_int{ 2, 3 }, 2, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a2, &[_]c_int{ 3, 2 }, 2, .float32, s));
+        const in1 = m.mlx_vector_array_new_value(a1);
+        defer _ = m.mlx_vector_array_free(in1);
+        const in2 = m.mlx_vector_array_new_value(a2);
+        defer _ = m.mlx_vector_array_free(in2);
+        var o1 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o1);
+        var o2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(o2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o1, comp, in1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&o2, comp, in2));
+        try std.testing.expectEqual(@as(usize, 1), ctx_sr.calls);
+        var r2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r2, o2, 0));
+        try std.testing.expectEqual(@as(c_int, 3), m.mlx_array_dim(r2, 0));
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_array_dim(r2, 1));
+    }
+
+    // 5. Compiled float64 double constant preserves full 53-bit significand (1 + 2^-52).
+    {
+        var ctx_dc = ExtraCtx{ .s = cpu_s };
+        const eager = m.mlx_closure_new_func_payload(ExtraCtx.doubleConstFn, &ctx_dc, null);
+        defer _ = m.mlx_closure_free(eager);
+        var comp: m.mlx_closure = .{};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp, eager, false));
+        defer _ = m.mlx_closure_free(comp);
+        const xv = [_]f64{1.0};
+        const x = m.mlx_array_new_data(&xv, &[_]c_int{1}, 1, .float64);
+        defer _ = m.mlx_array_free(x);
+        const ins = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(ins);
+        var outs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs, comp, ins));
+        var r = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&r, outs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r));
+        const want: f64 = 1.0 + 2.220446049250313e-16;
+        try std.testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
+    }
+}
