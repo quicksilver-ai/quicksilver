@@ -1,0 +1,5 @@
+id	exports	form	param	dtype	shape	seeds
+glayout.extra.sdpa_fully_masked.d4	mlx_fast_scaled_dot_product_attention	glayout_sdpa_fully_masked	-	float32	1x2x4x4	11,23,37
+glayout.extra.sdpa_fully_masked.d64	mlx_fast_scaled_dot_product_attention	glayout_sdpa_fully_masked	-	float32	1x2x4x64	11,23,37
+glayout.extra.shapeless_bcast.arrays	mlx_vector_array_new_data+mlx_vector_array_new+mlx_closure_new_func_payload+mlx_compile+mlx_closure_free+mlx_closure_apply+mlx_broadcast_arrays+mlx_vector_array_size+mlx_vector_array_get+mlx_vector_array_free	glayout_shapeless_bcast_arrays	-	float32	2x2	11
+glayout.extra.shapeless_bcast.matmul	mlx_vector_array_new_data+mlx_vector_array_new+mlx_closure_new_func_payload+mlx_compile+mlx_closure_free+mlx_closure_apply+mlx_vector_array_get+mlx_matmul+mlx_vector_array_size+mlx_vector_array_free	glayout_shapeless_bcast_matmul	-	float32	2x1x4x2	11,23
