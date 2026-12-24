@@ -341,6 +341,67 @@ fn implSetFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) 
     return 0;
 }
 
+fn implSetFastMetalKernelMathMode(kernel_ctx: ?*anyopaque, math_mode: c_int) AbiError!c_int {
+    if (kernel_ctx == null) {
+        Err.set("qs_mlx_fast_metal_kernel_set_math_mode: null kernel_ctx");
+        return error.InvalidArg;
+    }
+    mlx.setFastMetalKernelMathMode(kernel_ctx, math_mode) catch |err| {
+        Err.setFmt(
+            "qs_mlx_fast_metal_kernel_set_math_mode: invalid math_mode {d} ({s})",
+            .{ math_mode, @errorName(err) },
+        );
+        return error.InvalidArg;
+    };
+    return 0;
+}
+
+fn implFastGatedDeltaUpdateStates(
+    out_vec_ctx: ?*?*anyopaque,
+    q_ctx: ?*anyopaque,
+    k_ctx: ?*anyopaque,
+    v_ctx: ?*anyopaque,
+    gates_ctx: ?*anyopaque,
+    beta_ctx: ?*anyopaque,
+    initial_ctx: ?*anyopaque,
+    mask_ctx: ?*anyopaque,
+    has_state_at: bool,
+    state_at: c_int,
+    intermediate_states: bool,
+    stream_ctx: ?*anyopaque,
+) AbiError!c_int {
+    const out_slot = out_vec_ctx orelse {
+        Err.set("qs_mlx_fast_gated_delta_update_states: null out_vec_ctx");
+        return error.InvalidArg;
+    };
+    var out_vec: mlx.mlx_vector_array = .{ .ctx = out_slot.* };
+    const rc = mlx.mlx_fast_gated_delta_update_states(
+        &out_vec,
+        .{ .ctx = q_ctx },
+        .{ .ctx = k_ctx },
+        .{ .ctx = v_ctx },
+        .{ .ctx = gates_ctx },
+        .{ .ctx = beta_ctx },
+        .{ .ctx = initial_ctx },
+        .{ .ctx = mask_ctx },
+        has_state_at,
+        state_at,
+        intermediate_states,
+        .{ .ctx = stream_ctx },
+    );
+    out_slot.* = out_vec.ctx;
+    if (rc != 0) {
+        var msg_buf: [512]u8 = undefined;
+        if (mlx.takeError(&msg_buf)) |msg| {
+            if (msg.len > 0) Err.set(msg) else Err.set("qs_mlx_fast_gated_delta_update_states: failed");
+        } else {
+            Err.set("qs_mlx_fast_gated_delta_update_states: failed");
+        }
+        return error.Failed;
+    }
+    return 0;
+}
+
 fn implSetEnableTf32(enable: c_int) AbiError!c_int {
     switch (enable) {
         -1 => mlx.setEnableTf32Override(null),
@@ -373,7 +434,7 @@ fn implArrayWritableData(out: ?*?*anyopaque, array_ctx: ?*anyopaque) AbiError!c_
         Err.set("qs_mlx_array_writable_data: null array");
         return error.InvalidArg;
     } };
-    slot.* = mlx.mlx_array_data_raw(arr);
+    slot.* = mlx.arrayDataRaw(arr, true);
     if (slot.* == null and mlx.mlx_array_size(arr) != 0) {
         Err.set("qs_mlx_array_writable_data: the array has no writable host memory");
         return error.Failed;
@@ -569,6 +630,37 @@ pub export fn qs_mlx_fast_metal_kernel_set_write_mask(kernel_ctx: ?*anyopaque, w
     );
 }
 
+pub export fn qs_mlx_fast_metal_kernel_set_math_mode(kernel_ctx: ?*anyopaque, math_mode: c_int) callconv(.c) c_int {
+    return Err.callStatus(
+        "qs_mlx_fast_metal_kernel_set_math_mode",
+        mapStatus,
+        implSetFastMetalKernelMathMode,
+        .{ kernel_ctx, math_mode },
+    );
+}
+
+pub export fn qs_mlx_fast_gated_delta_update_states(
+    out_vec_ctx: ?*?*anyopaque,
+    q_ctx: ?*anyopaque,
+    k_ctx: ?*anyopaque,
+    v_ctx: ?*anyopaque,
+    gates_ctx: ?*anyopaque,
+    beta_ctx: ?*anyopaque,
+    initial_ctx: ?*anyopaque,
+    mask_ctx: ?*anyopaque,
+    has_state_at: bool,
+    state_at: c_int,
+    intermediate_states: bool,
+    stream_ctx: ?*anyopaque,
+) callconv(.c) c_int {
+    return Err.callStatus(
+        "qs_mlx_fast_gated_delta_update_states",
+        mapStatus,
+        implFastGatedDeltaUpdateStates,
+        .{ out_vec_ctx, q_ctx, k_ctx, v_ctx, gates_ctx, beta_ctx, initial_ctx, mask_ctx, has_state_at, state_at, intermediate_states, stream_ctx },
+    );
+}
+
 pub export fn qs_mlx_set_enable_tf32(enable: c_int) callconv(.c) c_int {
     return Err.callStatus("qs_mlx_set_enable_tf32", mapStatus, implSetEnableTf32, .{enable});
 }
@@ -637,6 +729,8 @@ pub const exported_symbols = [_][]const u8{
     "qs_ext_list_ops",
     "qs_ext_op_count",
     "qs_mlx_fast_metal_kernel_set_write_mask",
+    "qs_mlx_fast_metal_kernel_set_math_mode",
+    "qs_mlx_fast_gated_delta_update_states",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
     "qs_mlx_quantized_matmul_global_scale",
@@ -657,6 +751,8 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_commit_residency",
     "qs_mlx_set_stream_cb_dispatches",
     "qs_mlx_fast_metal_kernel_set_write_mask",
+    "qs_mlx_fast_metal_kernel_set_math_mode",
+    "qs_mlx_fast_gated_delta_update_states",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
     "qs_mlx_quantized_matmul_global_scale",

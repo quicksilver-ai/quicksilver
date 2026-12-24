@@ -112,6 +112,13 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool outside quickpack",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "compileInBackground" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "compiles a fused pipeline off the caller's thread via std.Thread.spawn (not a child process)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
                 .site = .{ .path = "packages/quickengine/src/runtime.zig", .decl = "EngineRuntime.openWithVtable" },
                 .name = "spawn",
                 .count = 1,

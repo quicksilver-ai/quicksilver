@@ -2194,7 +2194,8 @@ pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int
     const ax_a_i = if (axis < 0) axis + @as(c_int, @intCast(nd_a)) else axis;
     const ax_b_i = if (axis < 0) axis + @as(c_int, @intCast(nd_b)) else axis;
     if (ax_a_i < 0 or ax_a_i >= @as(c_int, @intCast(nd_a)) or ax_b_i < 0 or ax_b_i >= @as(c_int, @intCast(nd_b))) {
-        return mlx.failErr("[linalg::cross] Axis out of bounds.");
+        const nd = if (ax_a_i < 0 or ax_a_i >= @as(c_int, @intCast(nd_a))) nd_a else nd_b;
+        return mlx.failErrFmt("[linalg::cross] Axis {d} is out of bounds for array with {d} dimensions.", .{ axis, nd });
     }
     const ax_a: usize = @intCast(ax_a_i);
     const ax_b: usize = @intCast(ax_b_i);

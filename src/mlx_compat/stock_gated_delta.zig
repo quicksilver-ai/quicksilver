@@ -44,6 +44,8 @@ pub const GatedDeltaCall = struct {
     vectorized_g: bool,
     has_mask: bool,
     store_steps: bool = false,
+    /// 0: final state only; c in (0, T): states after step c and step T (S=2); T: every step (S=T).
+    state_step: i32 = 0,
     supports_nax: bool,
     /// Stock MLX `env::enable_tf32()` (defaults to `true`, `mlx/utils.h:193`).
     enable_tf32: bool = true,
@@ -66,6 +68,7 @@ pub const KernelPlan = struct {
     vectorized_g: bool,
     has_mask: bool,
     store_steps: bool,
+    state_step: i32 = 0,
     grid: [3]u32,
     threads: [3]u32,
     kernel_name: KernelName,
@@ -138,7 +141,8 @@ pub fn planGatedDelta(call: GatedDeltaCall) ext.Error!GatedDeltaPlan {
         return .fallback;
     }
 
-    const chunk = if (call.store_steps or call.has_mask)
+    const store_steps = call.store_steps or call.state_step > 0;
+    const chunk = if (store_steps or call.has_mask)
         1
     else
         gated_delta_chunk_size(
@@ -164,7 +168,8 @@ pub fn planGatedDelta(call: GatedDeltaCall) ext.Error!GatedDeltaPlan {
                 .T = call.T,
                 .vectorized_g = call.vectorized_g,
                 .has_mask = call.has_mask,
-                .store_steps = call.store_steps,
+                .store_steps = store_steps,
+                .state_step = call.state_step,
                 .grid = .{ 32, @intCast(@divExact(call.Dv, 16)), bhv },
                 .threads = .{ 32, 4, 1 },
                 .kernel_name = formatKernelName(
@@ -183,7 +188,8 @@ pub fn planGatedDelta(call: GatedDeltaCall) ext.Error!GatedDeltaPlan {
                 .T = call.T,
                 .vectorized_g = call.vectorized_g,
                 .has_mask = call.has_mask,
-                .store_steps = call.store_steps,
+                .store_steps = store_steps,
+                .state_step = call.state_step,
                 .grid = .{ 32, @intCast(@divExact(call.Dv, 8)), bhv },
                 .threads = .{ 32, 4, 1 },
                 .kernel_name = formatKernelName(
@@ -202,7 +208,8 @@ pub fn planGatedDelta(call: GatedDeltaCall) ext.Error!GatedDeltaPlan {
                 .T = call.T,
                 .vectorized_g = call.vectorized_g,
                 .has_mask = call.has_mask,
-                .store_steps = call.store_steps,
+                .store_steps = store_steps,
+                .state_step = call.state_step,
                 .grid = .{ 32, @intCast(call.Dv), bhv },
                 .threads = .{ 32, 4, 1 },
                 .kernel_name = formatKernelName(
@@ -232,6 +239,7 @@ const StockGatedDeltaRoute = enum { stock };
 
 const StockGatedDeltaExtra = struct {
     T: u32,
+    state_step: i32 = 0,
 };
 
 const StockGatedDeltaDims = struct {
@@ -251,7 +259,7 @@ fn stockGatedDeltaDims(
     const outf = facts.get(.out) orelse return error.InvalidShape;
     const hff = facts.get(.hf) orelse return error.InvalidShape;
 
-    if (qf.ndim != 4 or kf.ndim != 4 or vf.ndim != 4 or h0f.ndim != 4 or outf.ndim != 4 or hff.ndim != 4) {
+    if (qf.ndim != 4 or kf.ndim != 4 or vf.ndim != 4 or h0f.ndim != 4 or outf.ndim != 4) {
         return error.InvalidShape;
     }
     const B = qf.shape[0];
@@ -268,7 +276,20 @@ fn stockGatedDeltaDims(
     if (vf.shape[0] != B or vf.shape[1] != T) return error.InvalidShape;
     if (outf.shape[0] != B or outf.shape[1] != T or outf.shape[2] != Hv or outf.shape[3] != Dv) return error.InvalidShape;
     if (h0f.shape[0] != B or h0f.shape[1] != Hv or h0f.shape[2] != Dv or h0f.shape[3] != Dk) return error.InvalidShape;
-    if (hff.shape[0] != B or hff.shape[1] != Hv or hff.shape[2] != Dv or hff.shape[3] != Dk) return error.InvalidShape;
+    const hf_slices: u64 = if (extra.state_step > 0) blk_hf: {
+        if (extra.state_step > T) return error.InvalidShape;
+        const S: i32 = if (extra.state_step == T) T else 2;
+        if (hff.ndim != 5 or hff.shape[0] != S or hff.shape[1] != B or hff.shape[2] != Hv or hff.shape[3] != Dv or hff.shape[4] != Dk) {
+            return error.InvalidShape;
+        }
+        break :blk_hf @intCast(S);
+    } else blk_hf: {
+        if (extra.state_step != 0) return error.InvalidShape;
+        if (hff.ndim != 4 or hff.shape[0] != B or hff.shape[1] != Hv or hff.shape[2] != Dv or hff.shape[3] != Dk) {
+            return error.InvalidShape;
+        }
+        break :blk_hf 1;
+    };
     if (bf.ndim != 3 or bf.shape[0] != B or bf.shape[1] != T or bf.shape[2] != Hv) return error.InvalidShape;
     const g_scalar_ok = gf.ndim == 3 and gf.shape[0] == B and gf.shape[1] == T and gf.shape[2] == Hv;
     const g_vec_ok = gf.ndim == 4 and gf.shape[0] == B and gf.shape[1] == T and gf.shape[2] == Hv and gf.shape[3] == Dk;
@@ -294,7 +315,7 @@ fn stockGatedDeltaDims(
     elems.set(.g, g_elems);
     elems.set(.beta, beta_elems);
     elems.set(.out, v_elems);
-    elems.set(.hf, state_elems);
+    elems.set(.hf, hf_slices * state_elems);
     if (facts.get(.mask)) |mf| {
         if (mf.ndim != 2 or mf.shape[0] != B or mf.shape[1] != T) return error.InvalidShape;
         elems.set(.mask, bu * tu);
@@ -434,7 +455,7 @@ fn stockGatedDeltaContract(
             .hf = .{
                 .role = .buffer_wo,
                 .required = true,
-                .rank = op_contract.Rank.exact(4),
+                .rank = if (kind == .seq) op_contract.Rank.range(4, 5) else op_contract.Rank.exact(4),
                 .dtypes = op_contract.DTypeSet.only(.float32),
                 .dtype_as = null,
                 .layout = .init(.{ .stock = .row_contiguous }),
@@ -497,7 +518,7 @@ fn encodeGatedDeltaWithContract(
         .mask = if (mask_t) |m| m.facts() else null,
         .dummy = if (dummy_t) |d| d.facts() else null,
     });
-    const v = try op_contract.validate(&contract, .stock, &facts, .{ .T = @intCast(plan.T) });
+    const v = try op_contract.validate(&contract, .stock, &facts, .{ .T = @intCast(plan.T), .state_step = plan.state_step });
     const ticket = v.ticket();
 
     var fc: ext.device.FnConstants = .none;
@@ -536,9 +557,20 @@ fn encodeGatedDeltaWithContract(
         try enc.setTensor(dt, 9);
         try enc.setTensor(dt, 10);
         try enc.setTensor(dt, 11);
-    } else if (kind == .seq and plan.has_mask) {
-        const mt = mask_t orelse return ext.Error.InvalidShape;
-        try enc.setTensorReadOnly(mt, 12);
+    } else if (kind == .seq) {
+        if (plan.store_steps) {
+            var step_i32: i32 = plan.state_step;
+            var state_stride: u64 = @as(u64, @intCast(h0t.shape[0])) *
+                @as(u64, @intCast(h0t.shape[1])) *
+                @as(u64, @intCast(h0t.shape[2])) *
+                @as(u64, @intCast(h0t.shape[3]));
+            try enc.setValue(i32, &step_i32, 10);
+            try enc.setValue(u64, &state_stride, 11);
+        }
+        if (plan.has_mask) {
+            const mt = mask_t orelse return ext.Error.InvalidShape;
+            try enc.setTensorReadOnly(mt, 12);
+        }
     }
     try enc.launchThreads(ticket, plan.grid, plan.threads);
 }

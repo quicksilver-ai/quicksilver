@@ -118,6 +118,28 @@ uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // and refuses calls after the kernel's first `apply`.
 // Returns 0 on success, -1 on invalid arguments or post-apply call (sets `qs_ext_last_error()`).
 int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_mask);
+// Set the Metal compilation math mode for a custom Metal kernel (`mlx_fast_metal_kernel.ctx`)
+// before its first `apply` (`0` = safe, `2` = fast; matches MLX `fast::MathMode` enum values).
+// Refuses unsupported values (including `1` / relaxed) and post-apply calls.
+// Returns 0 on success, -1 on error (sets `qs_ext_last_error()`).
+int qs_mlx_fast_metal_kernel_set_math_mode(void* kernel_ctx, int math_mode);
+// Gated delta update carrying MLX 0.33.0's optional `state_at` / `intermediate_states` parameters
+// (`mlx-c`'s `mlx_fast_gated_delta_update` omits them). `out_vec_ctx` is `&mlx_vector_array.ctx`;
+// each input `*_ctx` is the `.ctx` field of an `mlx_array` or `mlx_stream` (`NULL` when omitted).
+// Returns 0 on success, -1 on error (sets `qs_ext_last_error()` and invokes the `mlx` error handler).
+int qs_mlx_fast_gated_delta_update_states(
+    void** out_vec_ctx,
+    void* q_ctx,
+    void* k_ctx,
+    void* v_ctx,
+    void* gates_ctx,
+    void* beta_ctx,
+    void* initial_ctx,
+    void* mask_ctx,
+    bool has_state_at,
+    int state_at,
+    bool intermediate_states,
+    void* stream_ctx);
 // Enable or disable TF32 (NAX) execution for float32 ops in the `mlx_*` ABI
 // (`0` = full IEEE-754 float32, `1` = allow TF32, `-1` = restore the `MLX_ENABLE_TF32` env default).
 // Returns 0 on success, -1 on invalid value (sets `qs_ext_last_error()`).

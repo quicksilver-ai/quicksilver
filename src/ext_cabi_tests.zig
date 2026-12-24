@@ -1135,3 +1135,26 @@ test "ext_cabi: 33 qs_mlx_array_writable_data null contract" {
     try expectFreshError();
     try std.testing.expect(out == null);
 }
+
+test "ext_cabi: 34 qs_mlx_fast_metal_kernel_set_math_mode null and invalid contract" {
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_math_mode(null, 0));
+    try expectFreshError();
+}
+
+test "ext_cabi: 35 qs_mlx_fast_gated_delta_update_states null and error contract" {
+    seedStale();
+    try std.testing.expectEqual(
+        @as(c_int, -1),
+        c_abi.qs_mlx_fast_gated_delta_update_states(null, null, null, null, null, null, null, null, false, 0, true, null),
+    );
+    try expectFreshError();
+
+    var out: ?*anyopaque = null;
+    seedStale();
+    try std.testing.expectEqual(
+        @as(c_int, -1),
+        c_abi.qs_mlx_fast_gated_delta_update_states(&out, null, null, null, null, null, null, null, false, 0, true, null),
+    );
+    try expectFreshError();
+}

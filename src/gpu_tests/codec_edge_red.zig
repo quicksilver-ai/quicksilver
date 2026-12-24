@@ -217,8 +217,10 @@ test "gpu: #922 PR R K02/K03/K06/K05 exact: argsort +-0/subnormals and argmax Na
         const p = m.mlx_array_data_uint32(idx).?;
         try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, p[0..2]);
     }
-    // K02/K03 subnormals: stock MLX 0.33.0 argsort([+sub, -sub, +0, -0]) = [0, 1, 2, 3].
+    // K02/K03 subnormals: stock MLX 0.33.0 argsort([+sub, -sub, +0, -0]) follows GPU FP32 DAZ/IEEE compare:
+    // `.ftz` (DAZ) -> [0, 1, 2, 3]; `.ieee_subnormals` (-sub < +0 == -0 < +sub) -> [1, 2, 3, 0].
     {
+        const fp32_mode = try common.probeFp32SubnormalMode(&mctx, qs.op_contract.mintTestTicket());
         const sub = [_]f32{
             @bitCast(@as(u32, 0x0000_0001)),
             @bitCast(@as(u32, 0x8000_0001)),
@@ -233,7 +235,11 @@ test "gpu: #922 PR R K02/K03/K06/K05 exact: argsort +-0/subnormals and argmax Na
         defer _ = m.mlx_array_free(idx);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&idx, a_op.mlx_arr.?, 0, s));
         const p = m.mlx_array_data_uint32(idx).?;
-        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, p[0..4]);
+        const want_sub: [4]u32 = switch (fp32_mode) {
+            .ftz => .{ 0, 1, 2, 3 },
+            .ieee_subnormals => .{ 1, 2, 3, 0 },
+        };
+        try std.testing.expectEqualSlices(u32, &want_sub, p[0..4]);
     }
 
     // K06: stock MLX 0.33.0 argmax picks first NaN ([1, NaN, 2] -> 1; [NaN, 1, 2] -> 0; [1, 2, NaN] -> 2).

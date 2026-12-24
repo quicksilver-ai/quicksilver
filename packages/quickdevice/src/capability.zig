@@ -126,6 +126,34 @@ pub fn bf16(obs: QdObservation) bool {
     return appleFamily(obs) >= 9;
 }
 
+/// Single authoritative `simdgroup_matrix` capability rule (#301 G6): Apple GPU family >= 7 (M1+).
+/// Derived directly from observed hardware so uncataloged Apple Silicon GPUs match `apple-metal`.
+pub fn simdgroupMatrix(obs: QdObservation) bool {
+    return appleFamily(obs) >= 7;
+}
+
+/// Single authoritative MLX-C / `turbonax` architecture string (`applegpu_g13g`..`applegpu_g17d`)
+/// derived from a `QdObservation` (#296 D10, replacing `src/c/qs_metal.m:qs_device_arch_name`).
+/// Preserves exact D7 mapping across M1..M5 (all SKU sizes) pending M5 Max A/B:
+///   - M5 (all sizes) or Apple10 -> `"applegpu_g17d"`
+///   - M4 (all sizes) or Apple9 fallback -> `"applegpu_g16g"`
+///   - M3 (all sizes) -> `"applegpu_g15g"`
+///   - M2 (all sizes) or Apple8 fallback -> `"applegpu_g14g"`
+///   - M1 (all sizes) or Apple7 fallback -> `"applegpu_g13g"`
+///   - otherwise -> `"applegpu_unknown"`
+pub fn mlxArchString(obs: QdObservation) []const u8 {
+    const nm = obs.nameSlice();
+    if (std.mem.indexOf(u8, nm, "M5") != null or obs.supports_apple10 != 0) return "applegpu_g17d";
+    if (std.mem.indexOf(u8, nm, "M4") != null) return "applegpu_g16g";
+    if (std.mem.indexOf(u8, nm, "M3") != null) return "applegpu_g15g";
+    if (std.mem.indexOf(u8, nm, "M2") != null) return "applegpu_g14g";
+    if (std.mem.indexOf(u8, nm, "M1") != null) return "applegpu_g13g";
+    if (obs.supports_apple9 != 0) return "applegpu_g16g";
+    if (obs.supports_apple8 != 0) return "applegpu_g14g";
+    if (obs.supports_apple7 != 0) return "applegpu_g13g";
+    return "applegpu_unknown";
+}
+
 /// Private helper: classifies an Apple Silicon SKU tier from a device name slice.
 /// Public callers MUST go through `skuTier(obs)` (governed by zigcheck `CAP-1`).
 fn skuTierFromName(name: []const u8) SkuTier {
@@ -251,6 +279,65 @@ test "capability.appleFamily and capability.bf16: hardware flags with name fallb
     try std.testing.expect(!bf16(makeTestObs(26, 2, 0, "Apple M2", "applegpu_g14g", 8)));
     try std.testing.expect(!bf16(makeTestObs(26, 2, 0, "Apple M1", "applegpu_g13g", 7)));
     try std.testing.expect(!bf16(makeTestObs(26, 2, 0, "Apple Paravirtual device", "", 0)));
+}
+
+test "capability.simdgroupMatrix: Apple7+ (M1+) only (#301 G6)" {
+    try std.testing.expect(simdgroupMatrix(makeTestObs(26, 2, 0, "Apple M5 Ultra", "applegpu_g17d", 10)));
+    try std.testing.expect(simdgroupMatrix(makeTestObs(26, 2, 0, "Apple M4", "applegpu_g16g", 9)));
+    try std.testing.expect(simdgroupMatrix(makeTestObs(26, 2, 0, "Apple M3", "applegpu_g15g", 9)));
+    try std.testing.expect(simdgroupMatrix(makeTestObs(26, 2, 0, "Apple M2", "applegpu_g14g", 8)));
+    try std.testing.expect(simdgroupMatrix(makeTestObs(26, 2, 0, "Apple M1", "applegpu_g13g", 7)));
+    try std.testing.expect(simdgroupMatrix(makeTestObs(26, 2, 0, "Apple Custom Uncataloged", "", 7)));
+    try std.testing.expect(!simdgroupMatrix(makeTestObs(26, 2, 0, "Apple Paravirtual device", "applegpu_paravirt", 0)));
+    try std.testing.expect(!simdgroupMatrix(makeTestObs(26, 2, 0, "Unknown GPU", "", 0)));
+}
+
+test "capability.mlxArchString: exact table for M1..M5 all SKU sizes and family fallbacks (#296 D10)" {
+    const Case = struct {
+        name: []const u8,
+        arch: []const u8,
+        family: u32,
+        expected: []const u8,
+    };
+    const cases = [_]Case{
+        // M1 (all sizes)
+        .{ .name = "Apple M1", .arch = "applegpu_g13g", .family = 7, .expected = "applegpu_g13g" },
+        .{ .name = "Apple M1 Pro", .arch = "applegpu_g13s", .family = 7, .expected = "applegpu_g13g" },
+        .{ .name = "Apple M1 Max", .arch = "applegpu_g13c", .family = 7, .expected = "applegpu_g13g" },
+        .{ .name = "Apple M1 Ultra", .arch = "applegpu_g13d", .family = 7, .expected = "applegpu_g13g" },
+        // M2 (all sizes)
+        .{ .name = "Apple M2", .arch = "applegpu_g14g", .family = 8, .expected = "applegpu_g14g" },
+        .{ .name = "Apple M2 Pro", .arch = "applegpu_g14s", .family = 8, .expected = "applegpu_g14g" },
+        .{ .name = "Apple M2 Max", .arch = "applegpu_g14c", .family = 8, .expected = "applegpu_g14g" },
+        .{ .name = "Apple M2 Ultra", .arch = "applegpu_g14d", .family = 8, .expected = "applegpu_g14g" },
+        // M3 (all sizes)
+        .{ .name = "Apple M3", .arch = "applegpu_g15g", .family = 9, .expected = "applegpu_g15g" },
+        .{ .name = "Apple M3 Pro", .arch = "applegpu_g15s", .family = 9, .expected = "applegpu_g15g" },
+        .{ .name = "Apple M3 Max", .arch = "applegpu_g15c", .family = 9, .expected = "applegpu_g15g" },
+        .{ .name = "Apple M3 Ultra", .arch = "applegpu_g15d", .family = 9, .expected = "applegpu_g15g" },
+        // M4 (all sizes)
+        .{ .name = "Apple M4", .arch = "applegpu_g16g", .family = 9, .expected = "applegpu_g16g" },
+        .{ .name = "Apple M4 Pro", .arch = "applegpu_g16s", .family = 9, .expected = "applegpu_g16g" },
+        .{ .name = "Apple M4 Max", .arch = "applegpu_g16c", .family = 9, .expected = "applegpu_g16g" },
+        .{ .name = "Apple M4 Ultra", .arch = "applegpu_g16d", .family = 9, .expected = "applegpu_g16g" },
+        // M5 (all sizes)
+        .{ .name = "Apple M5", .arch = "applegpu_g17g", .family = 10, .expected = "applegpu_g17d" },
+        .{ .name = "Apple M5 Pro", .arch = "applegpu_g17s", .family = 10, .expected = "applegpu_g17d" },
+        .{ .name = "Apple M5 Max", .arch = "applegpu_g17s", .family = 10, .expected = "applegpu_g17d" },
+        .{ .name = "Apple M5 Ultra", .arch = "applegpu_g17d", .family = 10, .expected = "applegpu_g17d" },
+        // Family-only fallbacks when chip name has no M1..M5 substring
+        .{ .name = "Apple GPU", .arch = "", .family = 10, .expected = "applegpu_g17d" },
+        .{ .name = "Apple GPU", .arch = "", .family = 9, .expected = "applegpu_g16g" },
+        .{ .name = "Apple GPU", .arch = "", .family = 8, .expected = "applegpu_g14g" },
+        .{ .name = "Apple GPU", .arch = "", .family = 7, .expected = "applegpu_g13g" },
+        // Unknown / paravirtual GPU
+        .{ .name = "Apple Paravirtual device", .arch = "", .family = 0, .expected = "applegpu_unknown" },
+        .{ .name = "", .arch = "", .family = 0, .expected = "applegpu_unknown" },
+    };
+    for (cases) |tc| {
+        const obs = makeTestObs(26, 2, 0, tc.name, tc.arch, tc.family);
+        try std.testing.expectEqualStrings(tc.expected, mlxArchString(obs));
+    }
 }
 
 test "capability.skuTier: classifies Base, Pro, Max, Ultra" {

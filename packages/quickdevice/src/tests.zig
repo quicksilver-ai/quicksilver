@@ -6147,3 +6147,41 @@ test "#866: toJson emits every ScalarField key and matches Provenance names" {
     }
     try std.testing.expectEqual(@as(i64, 67_108_864), obj.get("slc_exclusive_bytes").?.integer);
 }
+
+test "applyMetalProbe (#301 G6): uncataloged Apple7+ GPU derives simdgroup_matrix and matches apple-metal" {
+    const a = std.testing.allocator;
+    const gib: u64 = 1024 * 1024 * 1024;
+    var obs: qd.observe.QdObservation = .{
+        .registry_id = 0x200000456,
+        .memory_size_bytes = 64 * gib,
+        .max_buffer_length = 48 * gib,
+        .recommended_working_set_size = 52 * gib,
+        .has_unified_memory = 1,
+        .supports_apple7 = 1,
+        .supports_apple8 = 1,
+        .supports_apple9 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+    };
+    // Chip name intentionally NOT in static catalog so simdgroup_matrix must come from live observation.
+    obs.setName("Apple Custom Silicon");
+    obs.setArchName("applegpu_g16g");
+
+    var p = qd.DeviceProfile{};
+    defer p.deinit(a);
+    try qd.probe.applyMetalProbe(a, &p, obs);
+
+    try std.testing.expect(p.hasFeature("simdgroup_matrix"));
+    try std.testing.expectEqual(qd.Origin.derived, p.featureOrigin("simdgroup_matrix"));
+    try std.testing.expect(p.hasFeature("bf16"));
+
+    // Non-Apple / family-0 paravirtual GPU does NOT receive simdgroup_matrix.
+    var pv_obs: qd.observe.QdObservation = .{};
+    pv_obs.setName("Apple Paravirtual device");
+    var pv_p = qd.DeviceProfile{};
+    defer pv_p.deinit(a);
+    try qd.probe.applyMetalProbe(a, &pv_p, pv_obs);
+    try std.testing.expect(!pv_p.hasFeature("simdgroup_matrix"));
+}
