@@ -203,6 +203,11 @@ class MLX_API array {
 
  private:
   static array from_host(const void* data, Shape shape, Dtype dtype);
+  static array adopt_host(
+      void* data,
+      Shape shape,
+      Dtype dtype,
+      const std::function<void(void*)>& deleter);
   const void* raw_data() const;
 
   template <typename It>

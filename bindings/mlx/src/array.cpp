@@ -105,6 +105,34 @@ array array::from_host(const void* data, Shape shape, Dtype dtype) {
   return array(Adopt{}, a.ctx);
 }
 
+array array::adopt_host(
+    void* data,
+    Shape shape,
+    Dtype dtype,
+    const std::function<void(void*)>& deleter) {
+  struct Payload {
+    void* data;
+    std::function<void(void*)> deleter;
+  };
+  auto* payload = new Payload{data, deleter};
+  mlx_array a = MLXC_FN(mlx_array_new_data_managed_payload)(
+      data,
+      shape.data(),
+      static_cast<int>(shape.size()),
+      bridge::D(dtype),
+      payload,
+      [](void* p) {
+        std::unique_ptr<Payload> owned(static_cast<Payload*>(p));
+        owned->deleter(owned->data);
+      });
+  if (a.ctx == nullptr) {
+    std::unique_ptr<Payload> owned(payload);
+    deleter(data);
+    bridge::raise("mlx_array_new_data_managed_payload");
+  }
+  return array(Adopt{}, a.ctx);
+}
+
 array::array(const std::complex<float>& val, Dtype dtype)
     : array(from_iter(
           &static_cast<const complex64_t&>(complex64_t(val)),
@@ -128,11 +156,9 @@ array::array(
     Shape shape,
     Dtype dtype,
     const std::function<void(void*)>& deleter)
-    : array(from_host(data, std::move(shape), dtype)) {
-  if (deleter) {
-    deleter(data);
-  }
-}
+    : array(
+          deleter ? adopt_host(data, std::move(shape), dtype, deleter)
+                  : from_host(data, std::move(shape), dtype)) {}
 
 size_t array::size() const {
   return h_->size;

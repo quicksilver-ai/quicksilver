@@ -3447,6 +3447,11 @@ pub const LogicalBox = opaque {
         return self.rawConst().isWritable(kind);
     }
 
+    /// The array views memory its creator handed in (`mlx_array_new_data_managed`).
+    inline fn isCallerMemory(self: *const LogicalBox) bool {
+        return self.rawConst().rootBoxConst().storage == .managed_payload;
+    }
+
     inline fn isLazy(self: *LogicalBox) bool {
         return self.raw().isLazy();
     }
@@ -8601,9 +8606,16 @@ fn arrayDataDeviceReadOnly(comptime op_name: []const u8, arr: mlx_array) ?[*]con
 }
 
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
+    return arrayDataRaw(arr, false);
+}
+
+/// The host pointer of an evaluated array once no GPU work reads or writes it. Memory the caller
+/// gave (`mlx_array_new_data_managed`) is the caller's to write, as in MLX, only when it asks for it.
+pub fn arrayDataRaw(arr: mlx_array, caller_memory: bool) ?[*]u8 {
     const box = logicalBoxFromArr("mlx_array_data_raw", arr) orelse return null;
     if (box.isEmpty()) return null;
-    if (!box.isWritable(.host)) {
+    const allowed = box.isWritable(.host) or (caller_memory and box.isCallerMemory());
+    if (!allowed) {
         _ = failErr("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
         return null;
     }
