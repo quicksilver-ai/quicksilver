@@ -106,6 +106,7 @@ pub const stock_random = @import("stock_random.zig");
 pub const stock_searchsorted = @import("stock_searchsorted.zig");
 pub const stock_binary_two = @import("stock_binary_two.zig");
 pub const stock_cross_entropy = @import("stock_cross_entropy.zig");
+pub const fusion_match = @import("fusion_match.zig");
 pub const stock_scan = @import("stock_scan.zig");
 pub const stock_conv = @import("stock_conv.zig");
 pub const stock_hadamard = @import("stock_hadamard.zig");
@@ -930,6 +931,18 @@ const InputWriteAccess = union(enum) {
     }
 };
 
+/// Tells the window which tagged results the next operation reads. An array it writes gets a new value, so it loses its id.
+fn noteAccesses(window: *order_window.Window, inputs: []const *ArrayBox, outputs: []const *ArrayBox, input_access: InputWriteAccess) void {
+    for (inputs, 0..) |ib, i| {
+        const value_id = &ib.rootBox().value_id;
+        const id = value_id.load(.monotonic);
+        if (id == 0) continue;
+        window.noteRead(id);
+        if (input_access.isWritten(i)) value_id.store(0, .monotonic);
+    }
+    for (outputs) |ob| ob.rootBox().value_id.store(0, .monotonic);
+}
+
 fn wavePrepareOp(
     we: *root.WaveEngine,
     enc: *ext.Encoder,
@@ -938,6 +951,8 @@ fn wavePrepareOp(
     input_access: InputWriteAccess,
 ) void {
     if (!we.enabled) return;
+    const window = order_window.forEncoder(enc);
+    if (window) |w| if (w.n_tagged > 0) noteAccesses(w, inputs, outputs, input_access);
     const total = inputs.len + outputs.len;
     var stack_refs: [64]root.wave_engine.BufferRef = undefined;
     var heap_refs: ?[]root.wave_engine.BufferRef = null;
@@ -967,7 +982,7 @@ fn wavePrepareOp(
         idx += 1;
     }
 
-    if (order_window.forEncoder(enc)) |w| return w.beginOp(enc, refs);
+    if (window) |w| return w.beginOp(enc, refs);
     if (we.prepareOp(refs)) {
         enc.memoryBarrierBuffers();
     }
@@ -3022,6 +3037,26 @@ fn activeContext() ext.Error!ActiveCtx {
     return .{ .ctx = &lease.rt.ctx, .lease = lease, .is_custom_session = false };
 }
 
+/// Compiles a pipeline of the shared runtime on another thread. A caller that finds no pipeline later uses other kernels, so
+/// a failure needs no report. The thread's lease keeps the runtime until it is done.
+pub fn compileInBackground(key: root.PipelineCache.StaticKey) void {
+    const Worker = struct {
+        fn run(source: []const u8, name: [160]u8, len: usize, math_mode: root.MathMode) void {
+            const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return;
+            defer lease.release();
+            var buf: [161]u8 = @splat(0);
+            @memcpy(buf[0..len], name[0..len]);
+            const ctx = &lease.rt.ctx;
+            _ = ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, source, buf[0..len :0], math_mode) catch return;
+        }
+    };
+    var name: [160]u8 = undefined;
+    if (key.name.len > name.len) return;
+    @memcpy(name[0..key.name.len], key.name);
+    const thread = std.Thread.spawn(.{}, Worker.run, .{ key.source, name, key.name.len, key.math_mode }) catch return;
+    thread.detach();
+}
+
 threadlocal var tls_session: ?*ActiveSession = null;
 
 /// Pushes `sess` onto the thread's LIFO session stack (`S09`).
@@ -3810,6 +3845,9 @@ pub const ArrayBox = struct {
     /// Stock MLX `data_size` and `flags` (`contiguous`, `row_contiguous`, `col_contiguous`).
     data_size: usize = 0,
     layout_flags: LayoutFlags = .{},
+    /// Id of this array in the order window, if an operation that may be fused away wrote it; else 0. Clearing it rules the
+    /// fusion out, because the window then never hears that the array was freed.
+    value_id: std.atomic.Value(u32) = .init(0),
 
     inline fn assertDTypeInvariant(self: *const ArrayBox) void {
         if (toQsDType(self.logical_dtype)) |dt| {
@@ -4499,6 +4537,8 @@ pub const ArrayBox = struct {
     }
 
     fn dropSelf(self: *ArrayBox) void {
+        const value_id = self.value_id.load(.monotonic);
+        if (value_id != 0) order_window.noteFreed(value_id);
         switch (self.storage) {
             .empty, .arena_ref => {},
             .borrowed => |bw| if (bw.owner) |o| o.release(),
@@ -8785,6 +8825,8 @@ pub fn mlx_array_item_bool(res: *bool, arr: mlx_array) callconv(.c) c_int {
 pub fn asTensor(arr: mlx_array) ext.Error!ext.Tensor {
     const box = deviceBoxFromArr("as_tensor", arr) orelse return ext.Error.InvalidShape;
     if (box.storage == .empty) return ext.Error.InvalidShape;
+    // The caller can use the buffer outside the operations that the order window sees.
+    box.rootBox().value_id.store(0, .monotonic);
     return box.gpuTensor();
 }
 
@@ -16179,7 +16221,10 @@ fn runStockUnary(comptime op_name: []const u8, op: stock_unary.UnaryOp, res: *ml
         return failErr("MLX has no kernel for this input");
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_unary.UnaryPlan) ext.Error!void {
-            return stock_unary.encodeUnary(ctx, enc, st, outs[0].outputTensor(), &pl);
+            try stock_unary.encodeUnary(ctx, enc, st, outs[0].outputTensor(), &pl);
+            if (pl.op != .FusedGeluApprox) return;
+            const id = fusion_match.noteGelu(enc, &pl, st, outs[0].outputTensor());
+            if (id != 0) outs[0].value_id.store(id, .monotonic);
         }
     };
     const out = encodeOpAlloc1(
@@ -16587,11 +16632,13 @@ fn runStockBinaryDirectWithParams(
     ) orelse return failOp(op_name, "invalid argument", &ops_arr);
     plan.extra_params = extra_params;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
-            return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan, a_id: u32) ext.Error!void {
+            try stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
+            if (a_id != 0 and pl.op == .multiply and pl.bopt == .VectorVector) fusion_match.noteMultiply(ctx, enc, a_id, bt, outs[0].outputTensor());
         }
     };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), (bb.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), plan }) catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{});
+    const a_id = ab.value_id.load(.monotonic);
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), (bb.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), plan, a_id }) catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{});
     assignResult(res, out);
     return 0;
 }

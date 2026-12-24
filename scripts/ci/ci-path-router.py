@@ -529,6 +529,7 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "src/gpu_tests/copy_elem.zig": "gpu_tests.copy_elem.test.",
     "src/gpu_tests/device_nax.zig": "gpu_tests.device_nax.test.",
     "src/gpu_tests/fusion.zig": "gpu_tests.fusion.test.",
+    "src/gpu_tests/fusion_mlx.zig": "gpu_tests.fusion_mlx.test.",
     "src/gpu_tests/fusion_nax_bf16.zig": "gpu_tests.fusion_nax_bf16.test.",
     "src/gpu_tests/fusion_nax_int8.zig": "gpu_tests.fusion_nax_int8.test.",
     "src/gpu_tests/fusion_wave2.zig": "gpu_tests.fusion_wave2.test.",
