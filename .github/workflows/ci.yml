@@ -566,8 +566,10 @@ jobs:
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
           echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
-      - name: Build MLX ABI `libquicksilver` variants (`lib-parity-ci` AOT, JIT, metallibs)
-        run: zig build lib-parity-ci -Doptimize=ReleaseFast
+      - name: Build MLX ABI `libquicksilver` (AOT, precompiled metallibs, and JIT)
+        run: |
+          zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$RUNNER_TEMP/qs-jit"
 
       - name: Check partial MLX ABI `libquicksilver`
         run: |
@@ -593,8 +595,6 @@ jobs:
           PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
           PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
         run: |
-          mkdir -p "$RUNNER_TEMP/qs-jit/lib"
-          cp -f zig-out/lib-mlx-jit/libquicksilver.dylib "$RUNNER_TEMP/qs-jit/lib/libquicksilver.dylib"
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
           scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check

@@ -1519,7 +1519,8 @@ fn createMlxServeTextModule(
         "mlx_serve/src/sdk/util/err_name.zig",
         "// Unused test-only stub for mlx-serve shared.zig.\n",
     );
-    const entry = wf.add("mlx_serve_text.zig",
+    const entry = wf.add(
+        "mlx_serve_text.zig",
         \\pub const tokenizer = @import("mlx_serve/src/sdk/tokenizer/tokenizer.zig");
         \\pub const load = @import("mlx_serve/src/sdk/tokenizer/load.zig");
         \\pub const nfc = @import("mlx_serve/src/sdk/tokenizer/nfc.zig");
@@ -4070,49 +4071,6 @@ pub fn build(b: *std.Build) void {
     const lib_step = b.step("lib", "Build libquicksilver.dylib (C ABI: qs_ext_* + optional drop-in mlx_*)");
     lib_step.dependOn(&b.addInstallFileWithDir(lib_path, .lib, lib_filename).step);
 
-    // Combined CI parity library step (`zig build lib-parity-ci -Doptimize=ReleaseFast`):
-    // Builds the MLX ABI AOT dylib (`lib/`), the comptime JIT-only MLX ABI dylib
-    // (`precompile = false`, `lib-mlx-jit/`), and `precompiled_metallibs/` in one invocation
-    // so `macos-parity` compiles them concurrently inside one Zig build graph.
-    const ci_mlx_opts = b.addOptions();
-    ci_mlx_opts.addOption(bool, "export_mlx_abi", true);
-    const ci_aot_c_abi_mod = b.createModule(.{
-        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "build_options", .module = ci_mlx_opts.createModule() },
-        },
-    });
-    const ci_aot_lib_path = lib_builder.buildShared(b, "quicksilver_ci_aot_obj", ci_aot_c_abi_mod, target, optimize, true);
-    const core_ci_jit = quicksilverModules(b, .{
-        .target = target,
-        .optimize = optimize,
-        .test_probes = false,
-        .precompile = false,
-        .fusion_metal_units = fusion_metal_units_lp,
-        .verify_readonly_inputs = verify_readonly_inputs,
-    });
-    const ci_jit_c_abi_mod = b.createModule(.{
-        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = core_ci_jit.root },
-            .{ .name = "cabi_error", .module = core_ci_jit.cabi_error },
-            .{ .name = "build_options", .module = ci_mlx_opts.createModule() },
-        },
-    });
-    const ci_jit_lib_path = lib_builder.buildShared(b, "quicksilver_ci_jit_obj", ci_jit_c_abi_mod, target, optimize, true);
-    const lib_parity_ci_step = b.step("lib-parity-ci", "Build MLX AOT, MLX JIT libquicksilver.dylib, and precompiled metallibs in one invocation");
-    lib_parity_ci_step.dependOn(&b.addInstallFileWithDir(ci_aot_lib_path, .lib, lib_filename).step);
-    lib_parity_ci_step.dependOn(&b.addInstallFileWithDir(ci_jit_lib_path, .{ .custom = "lib-mlx-jit" }, lib_filename).step);
-    lib_parity_ci_step.dependOn(precompile_metallibs_step);
-
     const c_abi_test_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
         .target = target,
@@ -4313,7 +4271,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ext_hdr_stale_neg.step);
     cabi_audit_step.dependOn(&run_ext_hdr_stale_neg.step);
 
-    const missing_qs_mlx_h = ext_hdr_neg_wf.add("quicksilver_ext_missing.h",
+    const missing_qs_mlx_h = ext_hdr_neg_wf.add(
+        "quicksilver_ext_missing.h",
         \\int qs_ext_init_backend(int backend_kind);
         \\int qs_ext_shutdown(void);
         \\const char* qs_ext_last_error(void);

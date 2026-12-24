@@ -1034,7 +1034,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("schedule:", ci_text)
         self.assertIn("--all-arms", ci_text)
         self.assertIn("macos-parity macos_arm64 xcode-27", ci_text)
-        self.assertIn("zig build lib-parity-ci -Doptimize=ReleaseFast", ci_text)
+        self.assertIn("zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true", ci_text)
 
 
 if __name__ == "__main__":
