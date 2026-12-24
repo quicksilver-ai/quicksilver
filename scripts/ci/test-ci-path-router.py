@@ -605,9 +605,16 @@ class CiPathRouterTests(unittest.TestCase):
                 'pub const exports = .{ "mlx_fast_scaled_dot_product_attention", "mlx_softmax_axis" };\n',
                 encoding="utf-8",
             )
-            (repo / "scripts" / "abi" / "parity-cases.tsv").write_text(
+            (repo / "scripts" / "abi" / "cases").mkdir(parents=True)
+            (repo / "scripts" / "abi" / "forms").mkdir(parents=True)
+            (repo / "scripts" / "abi" / "known-red").mkdir(parents=True)
+            (repo / "scripts" / "abi" / "cases" / "sdpa.tsv").write_text(
                 "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
-                "attention.bf16\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tbfloat16\t1x1x5x64\t1,2,3\n"
+                "attention.bf16\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tbfloat16\t1x1x5x64\t1,2,3\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "cases" / "norm.tsv").write_text(
+                "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
                 "mlx_softmax_axis\tmlx_softmax_axis\taxis\t-\tfloat32\t2x17\t1\n",
                 encoding="utf-8",
             )
@@ -622,10 +629,15 @@ class CiPathRouterTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            (repo / "scripts" / "abi" / "parity.c").write_text(
+            (repo / "scripts" / "abi" / "forms" / "sdpa.c").write_text(
+                "// FORM: sdpa seeds=3 rank=4..4 param=-\n"
                 "static void f_sdpa(const row *r) {\n"
                 "    (void)r;\n"
-                "}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity.c").write_text(
+                '#include "forms.inc"\n'
                 "int main(void) {\n"
                 "    return 0;\n"
                 "}\n",
@@ -633,7 +645,7 @@ class CiPathRouterTests(unittest.TestCase):
             )
             base_sha = _commit_all(repo, "base", env)
 
-            # Edit inside sdpaMlxBf16Map + f_sdpa + add a parity row -> scoped to sdpa!
+            # Edit inside sdpaMlxBf16Map + forms/sdpa.c + add a new cases/sdpa_extra.tsv -> scoped!
             (repo / "src" / "ops.zig").write_text(
                 "pub fn sdpaMlxBf16Map() void {\n"
                 "    const x = 2;\n"
@@ -645,13 +657,16 @@ class CiPathRouterTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            (repo / "scripts" / "abi" / "parity.c").write_text(
+            (repo / "scripts" / "abi" / "forms" / "sdpa.c").write_text(
+                "// FORM: sdpa seeds=3 rank=4..4 param=-\n"
                 "static void f_sdpa(const row *r) {\n"
                 "    int k = 1; (void)k; (void)r;\n"
-                "}\n"
-                "int main(void) {\n"
-                "    return 0;\n"
                 "}\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "cases" / "sdpa_extra.tsv").write_text(
+                "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
+                "attention.extra\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tbfloat16\t1x1x5x64\t1,2,3\n",
                 encoding="utf-8",
             )
             scoped_sha = _commit_all(repo, "scoped sdpa edit", env)
@@ -700,9 +715,7 @@ class CiPathRouterTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (repo / "scripts" / "abi" / "parity.c").write_text(
-                "static void f_sdpa(const row *r) {\n"
-                "    int k = 1; (void)k; (void)r;\n"
-                "}\n"
+                '#include "forms.inc"\n'
                 "int main(void) {\n"
                 "    return 1;\n"
                 "}\n",
@@ -1035,6 +1048,121 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("--all-arms", ci_text)
         self.assertIn("macos-parity macos_arm64 xcode-27", ci_text)
         self.assertIn("zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true", ci_text)
+        self.assertIn("scripts/test-mg1-core-graph.sh --macos-only", ci_text)
+        self.assertIn("packages/quickpack/src/store_policy_test.sh", ci_text)
+        self.assertIn("check_jit_alive", ci_text)
+        self.assertIn("trap cleanup_jit EXIT", ci_text)
+
+    def test_22_verified_full_pr_reuse_on_ci_batch_and_fail_closed(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("ci_path_router_mod22", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        tree = "a" * 40
+        other_tree = "b" * 40
+        pr_sha = "c" * 40
+        repo_name = "quicksilver-ai/quicksilver"
+        good_receipt = mod.format_plan_receipt("pull_request", tree, "full", "full", True)
+
+        def make_jobs(
+            gpu_names=("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
+            overrides=None,
+            heavy_dylib_conclusion="success",
+        ):
+            overrides = overrides or {}
+            names = list(mod.PR_FULL_COMMON_JOBS) + list(gpu_names)
+            out = []
+            for idx, n in enumerate(names, start=100):
+                job = {"id": idx, "name": n, "conclusion": overrides.get(n, "success")}
+                if n == mod.MACOS_CPU_JOB_NAME:
+                    if heavy_dylib_conclusion is None:
+                        job["steps"] = []
+                    else:
+                        job["steps"] = [
+                            {
+                                "name": f"{mod.MACOS_HEAVY_DYLIB_STEP_PREFIX} (push or full-scope PR; full Linux suites run on every PR)",
+                                "conclusion": heavy_dylib_conclusion,
+                            }
+                        ]
+                out.append(job)
+            return {"jobs": out}
+
+        def make_runs(repo_full=repo_name, conclusion="success", event="pull_request"):
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 9001,
+                        "event": event,
+                        "conclusion": conclusion,
+                        "head_sha": pr_sha,
+                        "head_repository": {"full_name": repo_full},
+                    }
+                ]
+            }
+
+        # Happy path 1: split macOS GPU + parity jobs, all full-suite jobs green, exact receipt.
+        ok, reason = mod.match_verified_full_pr_run(
+            tree,
+            repo_name,
+            make_runs(),
+            lambda rid: make_jobs(),
+            lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
+        )
+        self.assertTrue(ok, reason)
+
+        # Happy path 2: legacy combined macOS GPU & parity job name also accepted.
+        ok2, reason2 = mod.match_verified_full_pr_run(
+            tree,
+            repo_name,
+            make_runs(),
+            lambda rid: make_jobs(gpu_names=("macOS library, GPU & parity",)),
+            lambda jid: good_receipt,
+        )
+        self.assertTrue(ok2, reason2)
+
+        # Negative mutants: every single one MUST fail closed.
+        negatives = [
+            ("wrong tree in receipt", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", other_tree, "full", "full", True)),
+            ("scoped parity", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "scoped", "full", True)),
+            ("scoped gpu", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "full", "scoped", True)),
+            ("run_builds=false", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "full", "full", False)),
+            ("skipped tsan-linux", make_runs(), make_jobs(overrides={"TSan & ReleaseSafe race tests (Linux)": "skipped"}), good_receipt),
+            ("skipped package-graph", make_runs(), make_jobs(overrides={"Package graph E1-E4 (macOS)": "skipped"}), good_receipt),
+            ("skipped macos-parity", make_runs(), make_jobs(overrides={"macOS MLX ABI & parity": "skipped"}), good_receipt),
+            ("skipped heavy macos dylib step", make_runs(), make_jobs(heavy_dylib_conclusion="skipped"), good_receipt),
+            ("missing heavy macos dylib step", make_runs(), make_jobs(heavy_dylib_conclusion=None), good_receipt),
+            ("fork PR", make_runs(repo_full="attacker/quicksilver"), make_jobs(), good_receipt),
+            ("failed PR run", make_runs(conclusion="failure"), make_jobs(), good_receipt),
+            ("missing job log", make_runs(), make_jobs(), None),
+        ]
+        for label, runs_p, jobs_p, log_p in negatives:
+            with self.subTest(mutant=label):
+                mok, _ = mod.match_verified_full_pr_run(
+                    tree, repo_name, runs_p, lambda rid, jp=jobs_p: jp, lambda jid, lp=log_p: lp
+                )
+                self.assertFalse(mok, f"mutant {label!r} unexpectedly matched")
+
+        # Main push still requires gpu-nax-batch=success (require_nax=True); ci-batch push can reuse green ci-batch without waiting on NAX.
+        batch_runs = {
+            "workflow_runs": [
+                {
+                    "id": 777,
+                    "event": "push",
+                    "conclusion": "success",
+                    "head_branch": "ci-batch/test-1",
+                    "head_sha": "d" * 40,
+                    "head_commit": {"tree_id": tree},
+                }
+            ]
+        }
+        batch_jobs = {"jobs": [{"name": n, "conclusion": "success"} for n in mod.BATCH_REQUIRED_JOBS]}
+        ok_main_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=True)
+        self.assertFalse(ok_main_no_nax)
+        ok_batch_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=False)
+        self.assertTrue(ok_batch_no_nax)
 
 
 if __name__ == "__main__":

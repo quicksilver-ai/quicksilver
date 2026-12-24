@@ -3937,7 +3937,7 @@ pub const ArrayBox = struct {
     }
 
     /// Single-owner materialization gate (`#1059` PR B). Fast path is a single acquire load on
-    /// `mat_state`; cold path materializes any `.lazy_init` root once (suspending `tls_session`)
+    /// `mat_state`; cold path materializes any `.lazy_init` root once (inside a `LazyFillScope`)
     /// and syncs all `.view_of` relative byte offsets and backing handles.
     inline fn materializeIfLazy(self: *ArrayBox) ext.Error!void {
         if (self.mat_state.load(.acquire) == 0) return;
@@ -4006,12 +4006,12 @@ pub const ArrayBox = struct {
                     _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
                     locked = false;
 
-                    // Suspend any active capture session so pre-existing lazy arrays materialize
-                    // into real pooled buffers on stream 0 rather than transient capture arenas.
-                    const saved_sess = tls_session;
-                    tls_session = null;
-                    const real_res = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec);
-                    tls_session = saved_sess;
+                    const fill_scope = LazyFillScope.enter();
+                    const real_res: ext.Error!*ArrayBox = blk_prep: {
+                        const raw = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec) catch |err| break :blk_prep err;
+                        break :blk_prep prepareRealBoxForLazyBind(rb, raw);
+                    };
+                    fill_scope.exit();
 
                     _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
                     locked = true;
@@ -4023,14 +4023,7 @@ pub const ArrayBox = struct {
 
                     // Adopt `real_box` as `.view_of` parent so `rb` inherits `real_box`'s real
                     // `HoldContext`, `PooledBuf`, `owner`, and `write_epochs` cleanly.
-                    const real_t = real_box._tensor_raw;
-                    const rebound = if (real_t.mtlBuf()) |buf|
-                        rb._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
-                    else if (real_t.inlineBytes()) |ib|
-                        rb._tensor_raw.withInline(ib)
-                    else
-                        ext.Error.NoBackingBuffer;
-                    rb._tensor_raw = rebound catch |err| {
+                    adoptMaterializedBackingLocked(&rb._tensor_raw, real_box) catch |err| {
                         spec.in_progress = false;
                         _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
                         _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
@@ -4058,25 +4051,85 @@ pub const ArrayBox = struct {
         }
     }
 
+    /// Single owner ensuring `real_box_in` is materialized and layout-compatible with `target_box`
+    /// before `target_box` adopts its buffer under `g_lazy_mat_mu` (used by both `materializeSlow`
+    /// and `bindLazyToReal`, #1478). MUST be called without `g_lazy_mat_mu` held so nested
+    /// materialization (e.g. same-dtype `castBox` / `stop_gradient` returning a still-lazy box) or
+    /// contiguous copy (when a sliced, transposed/col-contiguous, broadcast, or reversed input is
+    /// bound to a lazy node's promised row-contiguous layout) never deadlocks or misinterprets strides.
+    /// Takes ownership of one ref to `real_box_in` and returns an owned ref on success.
+    fn prepareRealBoxForLazyBind(target_box: *const ArrayBox, real_box_in: *ArrayBox) ext.Error!*ArrayBox {
+        if (real_box_in != target_box) {
+            real_box_in.materializeIfLazy() catch |err| {
+                real_box_in.release();
+                return err;
+            };
+        }
+        const nd: usize = target_box._tensor_raw.ndim;
+        const same_layout = (real_box_in.data_size == target_box.data_size and
+            real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
+            real_box_in._tensor_raw.ndim == nd and
+            std.mem.eql(i32, real_box_in._tensor_raw.shape[0..nd], target_box._tensor_raw.shape[0..nd]) and
+            std.mem.eql(i64, real_box_in._tensor_raw.strides[0..nd], target_box._tensor_raw.strides[0..nd]));
+        const both_row_contig = (target_box.layout_flags.row_contiguous and
+            real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
+            real_box_in._tensor_raw.ndim == nd and
+            std.mem.eql(i32, real_box_in._tensor_raw.shape[0..nd], target_box._tensor_raw.shape[0..nd]) and
+            real_box_in.meta().isRowContiguous() and
+            real_box_in.data_size >= target_box.meta().elemCount());
+        if (real_box_in._tensor_raw.dtype != target_box._tensor_raw.dtype) {
+            real_box_in.release();
+            return ext.Error.InvalidDType;
+        }
+        if (!same_layout and !both_row_contig) {
+            const copied = (if (target_box.layout_flags.row_contiguous)
+                copyBoxContiguous(real_box_in)
+            else
+                copyBoxToLayout(real_box_in, target_box.layout())) catch |err| {
+                real_box_in.release();
+                return err;
+            };
+            real_box_in.release();
+            return copied;
+        }
+        return real_box_in;
+    }
+
+    /// Requires `g_lazy_mat_mu` held. Single owner for adopting materialized backing from `src`
+    /// onto `dst` without double-adding `byte_offset` to `host_ptr`. Permits 0-element targets
+    /// whose root storage legitimately carries no GPU/inline buffer (`.none`), and refuses
+    /// non-empty bufferless boxes with `NoBackingBuffer`.
+    fn adoptMaterializedBackingLocked(dst: *ext.Tensor, src: *const ArrayBox) ext.Error!void {
+        const src_t = src._tensor_raw;
+        if (src_t.mtlBuf() != null or src_t.inlineBytes() != null) {
+            dst.* = dst.adoptBacking(src_t);
+            return;
+        }
+        if (dst.elemCount() == 0 and src.rootBoxLockedConst().storage != .empty) {
+            dst.* = dst.clearBacking();
+            return;
+        }
+        return ext.Error.NoBackingBuffer;
+    }
+
     /// Requires `g_lazy_mat_mu` held. Syncs `self._tensor_raw` from materialized root `rb`
     /// plus `total_rel_offset` and publishes `self.mat_state = 0`.
     fn syncViewFromMaterializedRootLocked(self: *ArrayBox, rb: *const ArrayBox, total_rel_offset: usize) ext.Error!void {
         if (self != rb) {
-            const rb_t = rb._tensor_raw;
-            if (rb_t.mtlBuf()) |buf| {
-                const base_t = try self._tensor_raw.rebindBuffer(buf, rb_t.hostPtr(), rb_t.byteOffset(), rb_t.owner);
-                self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
-            } else if (rb_t.inlineBytes()) |ib| {
-                const base_t = try self._tensor_raw.withInline(ib);
-                self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
-            } else {
-                return ext.Error.NoBackingBuffer;
+            try adoptMaterializedBackingLocked(&self._tensor_raw, rb);
+            if (total_rel_offset != 0) {
+                self._tensor_raw = try self._tensor_raw.advanceBytes(total_rel_offset);
             }
         }
         self.mat_state.store(0, .release);
     }
 
-    fn bindLazyToReal(self: *ArrayBox, real_box: *ArrayBox) ext.Error!void {
+    fn bindLazyToReal(self: *ArrayBox, real_box_in: *ArrayBox) ext.Error!void {
+        if (self.mat_state.load(.acquire) == 0) {
+            real_box_in.release();
+            return;
+        }
+        const real_box = try prepareRealBoxForLazyBind(self, real_box_in);
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         if (self.mat_state.load(.acquire) == 0) {
             _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
@@ -4091,14 +4144,7 @@ pub const ArrayBox = struct {
                 return;
             },
         };
-        const real_t = real_box._tensor_raw;
-        const rebound = if (real_t.mtlBuf()) |buf|
-            self._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
-        else if (real_t.inlineBytes()) |ib|
-            self._tensor_raw.withInline(ib)
-        else
-            self._tensor_raw.clearBacking();
-        self._tensor_raw = rebound catch |err| {
+        adoptMaterializedBackingLocked(&self._tensor_raw, real_box) catch |err| {
             _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
             real_box.release();
             return err;
@@ -4266,6 +4312,16 @@ pub const ArrayBox = struct {
         }
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        var cur = self;
+        while (true) {
+            switch (cur.storage) {
+                .view_of => |v| cur = v.parent,
+                else => return cur,
+            }
+        }
+    }
+
+    fn rootBoxLockedConst(self: *const ArrayBox) *const ArrayBox {
         var cur = self;
         while (true) {
             switch (cur.storage) {
@@ -4864,6 +4920,37 @@ fn makeLazyInitBox(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Er
     box.syncStridesU();
     return box;
 }
+
+fn makeLazyInitBoxWithLayout(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec, layout_opt: ?TensorLayout) ext.Error!*ArrayBox {
+    const box = try makeLazyInitBox(dims, dt, spec);
+    if (layout_opt) |l| {
+        if (l.flags.contiguous and l.data_size == box.meta().elemCount()) {
+            box.setOutputLayout(l);
+        }
+    }
+    return box;
+}
+
+/// Filling a lazy array never records. The capture session is suspended so the bytes land in real
+/// pooled buffers on stream 0, not a transient capture arena. The compile tape is suspended because
+/// the ops a fill runs (e.g. `random.normal`'s) belong to that array: recorded, they would leave it
+/// waiting on itself. Every path that fills an array enters this scope; nothing else may suspend either.
+const LazyFillScope = struct {
+    session: ?*ActiveSession,
+    tape: ?*CompileTape,
+
+    fn enter() LazyFillScope {
+        const saved: LazyFillScope = .{ .session = tls_session, .tape = tls_compile_scope };
+        tls_session = null;
+        tls_compile_scope = null;
+        return saved;
+    }
+
+    fn exit(self: LazyFillScope) void {
+        tls_session = self.session;
+        tls_compile_scope = self.tape;
+    }
+};
 
 fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Error!*ArrayBox {
     return switch (spec.op) {
@@ -9144,9 +9231,6 @@ fn replayCompileNode(n: RecordedCompileNode) ext.Error!*ArrayBox {
 fn materializeCompileNode(tape: *CompileTape, target_idx: u16) ext.Error!*ArrayBox {
     if (tape.torn_down or target_idx >= tape.node_len) return ext.Error.InvalidShape;
     tape.escaped = true;
-    const saved = tls_compile_scope;
-    tls_compile_scope = null;
-    defer tls_compile_scope = saved;
 
     if (!tape.counted_unfused) {
         tape.counted_unfused = true;
@@ -9694,7 +9778,7 @@ fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array)
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileUnary", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dt, spec) catch {
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dt, spec, ab.layout()) catch {
         spec.deinit();
         return failOp("tryRecordCompileUnary", "invalid argument", &.{a});
     };
@@ -9729,7 +9813,7 @@ fn tryRecordCompileAstype(res: *mlx_array, a: mlx_array, dst_dt: ext.DType) ?c_i
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dst_dt, spec) catch |err_val| {
+    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dst_dt, spec, ab.layout()) catch |err_val| {
         spec.deinit();
         return failOpErr("mlx_astype", err_val, &.{a});
     };
@@ -9776,7 +9860,10 @@ fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileBinary", err_val, &.{ a, b });
     tape.retain();
     spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_box = makeLazyInitBox(bc.shape[0..bc.ndim], dt, spec) catch {
+    const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
+    const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
+    const bopt = stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
+    const out_box = makeLazyInitBoxWithLayout(bc.shape[0..bc.ndim], dt, spec, binaryOutputLayout(bopt, la, lb)) catch {
         spec.deinit();
         return failOp("tryRecordCompileBinary", "invalid argument", &.{ a, b });
     };
@@ -11695,6 +11782,33 @@ pub fn copyBoxDispatchCountForTest() u64 {
         if (!@import("builtin").is_test) @compileError("copyBoxDispatchCountForTest is test-only");
     }
     return g_copy_box_dispatches_for_test.load(.monotonic);
+}
+
+/// Copies `src` into a newly allocated buffer with exact `target_layout` strides (used when
+/// binding a mismatched materialized tensor onto a non-row-contiguous dense lazy box, #1478).
+fn copyBoxToLayout(src: *ArrayBox, target_layout: TensorLayout) ext.Error!*ArrayBox {
+    const dt = src.meta().dtype;
+    const total = src.meta().elemCount();
+    if (total == 0) return allocOutputBox(src.meta().shapeSlice(), dt);
+    if (!target_layout.flags.contiguous or target_layout.data_size != total) return ext.Error.InvalidShape;
+    const nd: usize = src.meta().ndim;
+    const plan = try stock_copy.planCopy(
+        dt,
+        dt,
+        src.meta().shape[0..nd],
+        src.meta().strides[0..nd],
+        target_layout.strides[0..nd],
+        src.data_size,
+        target_layout.data_size,
+        .GeneralGeneral,
+        false,
+    );
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
+        }
+    };
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = dt, .layout = target_layout }, Runner.run, .{ try src.gpuTensor(), plan });
 }
 
 fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
@@ -13873,7 +13987,7 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
     const src = deviceBoxFromArr("repeat_axis", arr) orelse return failDeviceBox("mlx_repeat_axis", arr);
     if (src.storage == .empty or repeats < 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     const nd: usize = src.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_repeat_axis", "axis out of bounds", &.{arr});
     if (repeats == 0) {
         var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
         for (0..nd) |i| out_dims[i] = src.meta().shape[i];
@@ -16982,7 +17096,7 @@ fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, ax
         return failErr("[" ++ name ++ "] Cannot " ++ name ++ " reduce zero size array.");
     }
     const nd: usize = src_raw.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return failOp("mlx_argmax_axis", "invalid argument", &.{a});
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_argmax_axis", "axis out of bounds", &.{a});
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const out_nd = reduceOutputShape(src_raw.meta().shapeSlice(), ax, keepdims, &out_dims);
@@ -23768,7 +23882,8 @@ pub fn mlx_fast_metal_kernel_config_free(c: mlx_fast_metal_kernel_config) callco
 
 pub fn mlx_fast_metal_kernel_config_set_grid(c: mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_set_grid", "null handle", &.{})));
-    if (x <= 0 or y <= 0 or z <= 0) return failOp("mlx_fast_metal_kernel_config_set_grid", "invalid argument", &.{});
+    // A 0 is valid: an empty input gives an empty grid, and MLX dispatches no threads.
+    if (x < 0 or y < 0 or z < 0) return failOp("mlx_fast_metal_kernel_config_set_grid", "negative grid size", &.{});
     cfg.grid = .{ @intCast(x), @intCast(y), @intCast(z) };
     return 0;
 }
@@ -24034,6 +24149,12 @@ pub fn mlx_fast_metal_kernel_apply(
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.outputTensor();
             const outs = out_ts[0..out_bs.len];
+            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) {
+                if (init_v) |v| for (outs) |o| {
+                    if (o.elemCount() > 0) try root.ops.fillAny(ctx.dev, &ctx.pipelines, enc, o, v);
+                };
+                return;
+            }
             return ext.custom_kernel.dispatchPsoRwNamed(
                 ctx.dev,
                 &ctx.pipelines,
@@ -24428,7 +24549,7 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
         const list = axes orelse return failOp("mlx_softmax_axes", "invalid argument", &.{a});
         var seen: [ext.types.MAX_DIMS]bool = @splat(false);
         for (list[0..n]) |axis| {
-            const d = normAxis(axis, shape.len) orelse return failOp("mlx_softmax_axes", "invalid argument", &.{a});
+            const d = normAxis(axis, shape.len) orelse return failOp("mlx_softmax_axes", "axis out of bounds", &.{a});
             if (seen[d]) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
             seen[d] = true;
         }

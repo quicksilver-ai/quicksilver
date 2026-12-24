@@ -1,6 +1,6 @@
 # Vendoring external source trees
 
-**Status:** adapter guide for quicksilver-ai/quicksilver main, checked against bd13b663 on 2026-12-22. "We" is the Quicksilver maintainers. We checked the serving-recipe sentence and the pin-a-kernel steps against deab2552 on 2026-12-23.
+**Status:** adapter guide for quicksilver-ai/quicksilver main, checked against bd13b663 on 2026-12-22. "We" is the Quicksilver maintainers. We checked the serving-recipe sentence and the pin-a-kernel steps against deab2552 on 2026-12-23. We checked the overlay kind sentence against bfe67641 on 2026-12-23.
 
 An adapter lets `qpk` install a repository that has no `quickpack.yaml`. The installed package is a [vendored package](QUICKPACK-DESIGN.md#terms). [Q4 acceptance](QUICKPACK-EPIC.md#q4--prove-adapters-on-external-projects) covers source installation and the separate hardware qualification.
 
@@ -16,7 +16,7 @@ Without an explicit kind, `qpk` infers one from marker files in the repository, 
 
 - The [Metal primitives overlay](../adapters/mlx-serve-primitives.yaml) keeps the root license and notice files and exposes `src` as source metadata. Use this pattern for header trees, loose Zig files or other projects without a package manifest.
 - Its kind, `raw_asset`, installs the files as source only. An explicit `raw_asset` turns off marker inference, so `qpk` infers no commands or libraries, even when a developer `Makefile` exists. Explicit entrypoints or consumer build overrides can still request execution.
-- A generic overlay, or an overlay with no kind, keeps marker inference.
+- A generic overlay, or an overlay with no kind, keeps marker inference for the language, build command and library path. An overlay with no kind records the adapter kind `overlay` in the lock, not the inferred kind (`adapter.zig`).
 - A [serving recipe](#terms) is not an overlay. `qpk` rejects a recipe passed as an adapter with `InvalidAdapter`.
 
 ## Reproduce the source checks

@@ -5,7 +5,7 @@
 // extension loads even when that library lacks some functions; calling a missing one throws
 // std::runtime_error("<fn>: not exported by <library>"). mlx-c reports an error by returning
 // non-zero after calling the error handler; the bridge installs a handler that keeps the message
-// per thread, and MLXC_CALL throws std::runtime_error carrying that exact message.
+// per thread, and MLXC_CALL throws the exception type MLX uses for it with that exact message.
 #pragma once
 
 #include <optional>

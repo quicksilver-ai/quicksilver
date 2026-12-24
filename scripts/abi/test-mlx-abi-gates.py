@@ -18,7 +18,7 @@ RUN_TEST = REPO_ROOT / "scripts" / "ci" / "run-test"
 CHECK_COVERAGE = REPO_ROOT / "scripts" / "abi" / "check-coverage-tsv.py"
 PARITY_PY = REPO_ROOT / "scripts" / "abi" / "parity.py"
 COVERAGE_TSV = REPO_ROOT / "docs" / "MLX-COVERAGE.tsv"
-CASES_TSV = REPO_ROOT / "scripts" / "abi" / "parity-cases.tsv"
+CASES_DIR = REPO_ROOT / "scripts" / "abi" / "cases"
 
 
 class MlxAbiGatesTests(unittest.TestCase):
@@ -129,12 +129,19 @@ class MlxAbiGatesTests(unittest.TestCase):
         # even without a committed METAL-TESTS.tsv file.
         target = "mlx_block_masked_mm"
         with tempfile.TemporaryDirectory(prefix="test-c13-lost.") as td:
-            mutated_cases = Path(td) / "parity-cases.tsv"
-            lines = CASES_TSV.read_text(encoding="utf-8").splitlines()
-            kept = [lines[0]] + [
-                line for line in lines[1:] if target not in line.split("\t")[1].split("+")
+            mutated_cases = Path(td) / "cases.tsv"
+            case_files = sorted(CASES_DIR.glob("*.tsv"))
+            self.assertTrue(case_files, f"expected .tsv files under {CASES_DIR}")
+            header = case_files[0].read_text(encoding="utf-8").splitlines()[0]
+            all_rows = [
+                line
+                for p in case_files
+                for line in p.read_text(encoding="utf-8").splitlines()[1:]
             ]
-            self.assertLess(len(kept), len(lines), f"expected at least one parity row for {target}")
+            kept = [header] + [
+                line for line in all_rows if target not in line.split("\t")[1].split("+")
+            ]
+            self.assertLess(len(kept) - 1, len(all_rows), f"expected at least one parity row for {target}")
             mutated_cases.write_text("\n".join(kept) + "\n", encoding="utf-8")
             res = subprocess.run(
                 [sys.executable, str(CHECK_COVERAGE), "--cases", str(mutated_cases)],
