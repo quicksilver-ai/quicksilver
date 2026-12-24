@@ -149,7 +149,7 @@ pub fn buildExportControlledSharedLib(
         link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", archive);
         if (optimize == .debug or optimize == .safe) {
             const ubsan_wf = b.addWriteFiles();
-            const ubsan_src = ubsan_wf.add("ubsan_float_ext.zig", @embedFile("src/ubsan_float_ext.zig"));
+            const ubsan_src = ubsan_wf.add("ubsan_float_ext.zig", @embedFile("link/ubsan_float_ext.zig"));
             const ubsan_obj = b.addObject(.{
                 .name = "qs_ubsan_float_ext",
                 .root_module = b.createModule(.{

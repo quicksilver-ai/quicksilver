@@ -94,7 +94,7 @@ pub const ScanDecision = struct {
     data_size: i64,
     /// The dispatch grid without stock's thread_group_size, which is grid[0].
     grid: [2]u32,
-    is_complex64: bool = false,
+    is_complex64: bool,
 
     /// scan.cpp:71-85 (contiguous) and :103-105 (strided). `max_total` is the pipeline's
     /// maxTotalThreadsPerThreadgroup.
@@ -125,23 +125,27 @@ pub fn decideScan(
     reverse: bool,
     inclusive: bool,
 ) ext.Error!ScanDecision {
-    var d: ScanDecision = undefined;
-    d.op = op;
-    d.contiguous = strides[axis] == 1;
-    d.in_type = in_type;
-    d.out_type = out_type;
-    d.size = @intCast(shape[axis]);
-    d.stride = strides[axis];
-    d.stride_blocks = @divFloor(d.stride + 31, 32);
-    d.data_size = @intCast(data_size);
-    d.kernel_name = KernelName.print("{s}scan_{s}{s}{s}_{s}_{s}", .{
-        if (d.contiguous) "contig_" else "strided_",
-        if (reverse) "reverse_" else "",
-        if (inclusive) "inclusive_" else "exclusive_",
-        @tagName(op),
-        typeToName(in_type),
-        typeToName(out_type),
-    });
+    const contiguous = strides[axis] == 1;
+    var d: ScanDecision = .{
+        .op = op,
+        .contiguous = contiguous,
+        .kernel_name = KernelName.print("{s}scan_{s}{s}{s}_{s}_{s}", .{
+            if (contiguous) "contig_" else "strided_",
+            if (reverse) "reverse_" else "",
+            if (inclusive) "inclusive_" else "exclusive_",
+            @tagName(op),
+            typeToName(in_type),
+            typeToName(out_type),
+        }),
+        .in_type = in_type,
+        .out_type = out_type,
+        .size = @intCast(shape[axis]),
+        .stride = strides[axis],
+        .stride_blocks = @divFloor(strides[axis] + 31, 32),
+        .data_size = @intCast(data_size),
+        .grid = .{ 0, 0 },
+        .is_complex64 = false,
+    };
     if (d.contiguous) {
         d.grid = try get_2d_grid_dims_common_divisor(shape, strides, d.size);
     } else {

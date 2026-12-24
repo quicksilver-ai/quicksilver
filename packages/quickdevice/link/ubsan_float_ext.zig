@@ -6,6 +6,12 @@
 //!
 //! Ported verbatim from Zig's `lib/compiler_rt/extendf.zig` (IEEE-754 bit re-biasing only;
 //! zero transcendental or complex math).
+//!
+//! Link-time shim, not part of any library's source set: it lives outside
+//! `packages/quickdevice/src/` (the C-ABI module set audited by `quickdevice-cabi-audit`) and is
+//! linked only into macOS Debug/ReleaseSafe artifacts (`buildExportControlledSharedLib` and
+//! `addQsTest`); Linux never compiles it. Both symbols are weak and hidden, so they never reach a
+//! library's export table (the cabi audits' `nm` step checks that table on the built dylib).
 
 const std = @import("std");
 const builtin = @import("builtin");

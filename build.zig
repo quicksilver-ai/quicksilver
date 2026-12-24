@@ -1347,7 +1347,7 @@ fn addQsTest(
                     .name = "qs_ubsan_float_ext",
                     .linkage = .static,
                     .root_module = b.createModule(.{
-                        .root_source_file = b.path("packages/quickdevice/src/ubsan_float_ext.zig"),
+                        .root_source_file = b.path("packages/quickdevice/link/ubsan_float_ext.zig"),
                         .target = rt,
                         .optimize = .fast,
                     }),
