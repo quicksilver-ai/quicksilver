@@ -4336,7 +4336,7 @@ pub const ArrayBox = struct {
     /// across CPU and GPU without mutating a live box.
     fn retagAsFloat64WithLayout(self: *ArrayBox, l: TensorLayout) *LogicalBox {
         std.debug.assert(self._tensor_raw.dtype == .uint64);
-        std.debug.assert(self.mat_state.load(.acquire) == 0);
+        std.debug.assert(self.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null);
         self.logical_dtype = .float64;
         self._tensor_raw.ndim = l.ndim;
         self._tensor_raw.shape = l.shape;
@@ -6018,6 +6018,7 @@ fn copyHostComplex64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
 }
 
 fn copyHostF64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
+    if (compile_trace.shape_only != null) return shapeOnlyContigLogicalBox(src.meta().shapeSlice(), .float64);
     const out = try allocHostF64Box(src.meta().shapeSlice());
     errdefer out.release();
     if (src.meta().elemCount() == 0) return out;
@@ -6030,6 +6031,7 @@ fn copyHostF64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
 fn copyHostF64PreserveLayout(src: *LogicalBox) ext.Error!*LogicalBox {
     const l = src.layout();
     if (!l.flags.contiguous) return copyHostF64Contiguous(src);
+    if (compile_trace.shape_only != null) return shapeOnlyLogicalBox(l, .float64);
     const out = try allocHostF64BoxWithLayout(l);
     errdefer out.release();
     if (l.data_size > 0) try HostView.copy(try hostDataBlockOf(out), try hostDataBlockOf(src));
@@ -6147,6 +6149,30 @@ fn shapeOnlyOutputs(specs: []const OutputSpec, out: []*ArrayBox) ext.Error!void 
         box.* = try makeLazyInitBox(spec.dims, spec.dt, lazy);
         spec.apply(box.*);
     }
+}
+
+/// Storage-free `.shape_only` `LogicalBox` for host CPU ops (`float64`, etc.) during `mlx_compile`
+/// tracing: preserves exact shape, dtype, and layout without allocating buffers or running host work.
+fn shapeOnlyLogicalBox(layout: TensorLayout, dt: mlx_dtype) ext.Error!*LogicalBox {
+    const lazy = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
+    lazy.* = .{ .op = .shape_only };
+    errdefer lazy.deinit();
+    const box = try makeLazyInitBox(layout.shapeSlice(), toQsDType(dt) catch .uint64, lazy);
+    box.logical_dtype = dt;
+    box.setOutputLayout(layout);
+    box.assertDTypeInvariant();
+    return box.toLogical();
+}
+
+fn shapeOnlyContigLogicalBox(dims: []const i32, dt: mlx_dtype) ext.Error!*LogicalBox {
+    const tmp = try ext.Tensor.initContiguous(null, 0, null, dims, toQsDType(dt) catch .uint64);
+    return shapeOnlyLogicalBox(.{
+        .ndim = tmp.ndim,
+        .shape = tmp.shape,
+        .strides = tmp.strides,
+        .data_size = tmp.elemCount(),
+        .flags = LayoutFlags.forContiguous(dims),
+    }, dt);
 }
 
 fn encodeOpImpl(
@@ -14025,8 +14051,12 @@ fn concatenateHostF64(res: *mlx_array, items: []const mlx_array, ax: usize, s: m
         sum_ax += b.meta().shape[ax];
     }
     out_dims[ax] = std.math.cast(i32, sum_ax) orelse return failOp("mlx_concatenate_axis", "integer overflow", &.{});
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_dims[0..nd], .float64) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostF64Box(out_dims[0..nd]) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
-    errdefer out.release();
     if (out.meta().elemCount() == 0) {
         assignLogicalResult(res, out);
         return 0;
@@ -15072,6 +15102,11 @@ pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtyp
                 dims[i] = @intCast(sp[i]);
             }
         }
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(dims[0..shape_num], .float64) catch |err_val| return failOpErr("mlx_zeros", err_val, &.{});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostF64Box(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_zeros", err_val, &.{});
         const nb = out.meta().nbytes();
         if (nb > 0) @memset(out.hostPtrAfterEnsure().?[0..nb], 0);
@@ -15140,6 +15175,11 @@ pub fn mlx_linspace_endpoint(res: *mlx_array, start: f64, stop: f64, num: c_int,
     if (dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[linspace] float64 is not supported on the GPU");
         const dims = [_]i32{@intCast(num)};
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(&dims, .float64) catch |err_val| return failOpErr("mlx_linspace_endpoint", err_val, &.{});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostF64Box(&dims) catch |err_val| return failOpErr("mlx_linspace_endpoint", err_val, &.{});
         if (num == 0) {
             assignLogicalResult(res, out);
@@ -15214,6 +15254,11 @@ pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype
                 if (sp[i] < 0) return failOp("mlx_ones", "invalid argument", &.{});
                 dims[i] = @intCast(sp[i]);
             }
+        }
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(dims[0..shape_num], .float64) catch |err_val| return failOpErr("mlx_ones", err_val, &.{});
+            assignLogicalResult(res, out);
+            return 0;
         }
         const out = allocHostF64Box(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_ones", err_val, &.{});
         const total = out.meta().elemCount();
@@ -15460,6 +15505,11 @@ pub fn mlx_tri(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, 
         const rm: usize = @intCast(@max(@as(i64, m), 0));
         const k64: i64 = k;
         const dims = [_]i32{ @intCast(rn), @intCast(rm) };
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(&dims, .float64) catch |err_val| return failOpErr("mlx_tri", err_val, &.{});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostF64Box(&dims) catch |err_val| return failOpErr("mlx_tri", err_val, &.{});
         if (rn > 0 and rm > 0) {
             const dv = hostViewOf(out) catch |err_val| {
@@ -16153,6 +16203,11 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
     if (dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[full] float64 is not supported on the GPU");
         if (vb.meta().elemCount() == 1) {
+            if (compile_trace.shape_only != null) {
+                const out = shapeOnlyContigLogicalBox(dims[0..shape_num], .float64) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
+                assignLogicalResult(res, out);
+                return 0;
+            }
             const v = readScalarF64(vb) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
             const out = allocHostF64Box(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
             const total = out.meta().elemCount();
@@ -16244,6 +16299,11 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
         if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step)) return failErr("[arange] Cannot compute length.");
         if (step == 0.0) return failErr("[arange] step must be nonzero.");
         if (std.math.isInf(step) and ((step > 0 and start < stop) or (step < 0 and start > stop))) {
+            if (compile_trace.shape_only != null) {
+                const out = shapeOnlyContigLogicalBox(&.{1}, .float64) catch |err_val| return failOpErr("mlx_arange", err_val, &.{});
+                assignLogicalResult(res, out);
+                return 0;
+            }
             const out = allocHostF64Box(&.{1}) catch |err_val| return failOpErr("mlx_arange", err_val, &.{});
             const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
             dst[0] = start;
@@ -16253,6 +16313,11 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
         const real_size = @ceil((stop - start) / step);
         if (real_size > std.math.maxInt(i32)) return failErr("[arange] Maximum size exceeded.");
         const n_i32 = @max(safeFloatToInt(i32, real_size), 0);
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(&.{n_i32}, .float64) catch |err_val| return failOpErr("mlx_arange", err_val, &.{});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostF64Box(&.{n_i32}) catch |err_val| return failOpErr("mlx_arange", err_val, &.{});
         const n: usize = @intCast(n_i32);
         if (n > 0) {
@@ -16365,6 +16430,11 @@ fn padHostF64(
     s: mlx_stream,
 ) c_int {
     if (!isCpuStream(s)) return failErr("[pad] float64 is not supported on the GPU");
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_dims, .float64) catch |err_val| return failOpErr("mlx_pad", err_val, &.{pad_value});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     var pad_f64: f64 = 0.0;
     if (mode_id == 0) {
         if (logicalBoxFromArr("mlx_pad_scalar", pad_value)) |pvb| {
@@ -16769,6 +16839,11 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
             return 0;
         }
         const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(ab.meta().shapeSlice(), dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostBox(ab.meta().shapeSlice(), dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
         if (ab.meta().elemCount() > 0) {
             const dst_ptr = out.hostPtrAfterEnsure() orelse {
@@ -16935,8 +17010,14 @@ fn runHostF64Unary(comptime op_key: []const u8, comptime uop: HostF64UnaryOp, re
     if (ab.isEmpty()) return failOp(op_key, "invalid argument", &.{a});
     if (!isCpuStream(s)) return failErr("[" ++ op_key ++ "] float64 is not supported on the GPU");
     if (ab.meta().flags.contiguous) {
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyLogicalBox(ab.layout(), .float64) catch |err_val| return failOpErr(op_key, err_val, &.{a});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr(op_key, err_val, &.{a});
-        errdefer out.release();
+        var out_ok = false;
+        defer if (!out_ok) out.release();
         if (ab.meta().data_size > 0) {
             const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr(op_key, err_val, &.{a});
             const dv = hostDataBlockOf(out) catch |err_val| return failOpErr(op_key, err_val, &.{a});
@@ -16950,12 +17031,19 @@ fn runHostF64Unary(comptime op_key: []const u8, comptime uop: HostF64UnaryOp, re
                 for (src_s, dst_s) |v, *d| d.* = evalHostF64Unary(uop, v);
             }
         }
+        out_ok = true;
         assignLogicalResult(res, out);
         return 0;
     }
     const shp = ab.meta().shapeSlice();
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(shp, .float64) catch |err_val| return failOpErr(op_key, err_val, &.{a});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostF64Box(shp) catch |err_val| return failOpErr(op_key, err_val, &.{a});
-    errdefer out.release();
+    var out_ok = false;
+    defer if (!out_ok) out.release();
     if (ab.meta().elemCount() > 0) {
         const sv = hostViewOf(ab) catch |err_val| return failOpErr(op_key, err_val, &.{a});
         const dv = hostViewOf(out) catch |err_val| return failOpErr(op_key, err_val, &.{a});
@@ -16965,6 +17053,7 @@ fn runHostF64Unary(comptime op_key: []const u8, comptime uop: HostF64UnaryOp, re
             dv.set(f64, i, evalHostF64Unary(uop, readElemAsF64(p, .float64)));
         }
     }
+    out_ok = true;
     assignLogicalResult(res, out);
     return 0;
 }
@@ -17022,6 +17111,11 @@ pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
         if (!isCpuStream(s)) return failErr("[negative] float64 is not supported on the GPU");
         // Stock `set_unary_output_data`: a contiguous input keeps its layout and is read in memory order.
         const contig = ab.meta().flags.contiguous;
+        if (compile_trace.shape_only != null) {
+            const out = (if (contig) shapeOnlyLogicalBox(ab.layout(), .float64) else shapeOnlyContigLogicalBox(ab.meta().shapeSlice(), .float64)) catch |err_val| return failOpErr("mlx_negative", err_val, &.{a});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = (if (contig) allocHostF64BoxWithLayout(ab.layout()) else allocHostF64Box(ab.meta().shapeSlice())) catch |err_val| return failOpErr("mlx_negative", err_val, &.{a});
         const n = if (contig) ab.meta().data_size else ab.meta().elemCount();
         if (n > 0) {
@@ -17702,6 +17796,9 @@ fn ensureHostF64Box(box: *LogicalBox) ext.Error!*LogicalBox {
         return box;
     }
     if (box.meta().dtype == .complex64) return ext.Error.InvalidDType;
+    if (compile_trace.shape_only != null) {
+        return if (box.meta().flags.contiguous) shapeOnlyLogicalBox(box.layout(), .float64) else shapeOnlyContigLogicalBox(box.meta().shapeSlice(), .float64);
+    }
     try box.ensureHostReadable();
     const dt = box.meta().dtype;
     // Match stock `AsType::eval_cpu` (`set_unary_output_data`): preserve contiguous layout.
@@ -17740,6 +17837,22 @@ fn runBinaryOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *Lo
 
     // Match stock MLX `get_binary_op_type` + `set_binary_op_output_data` (`mlx/backend/common/binary.h:18-88`).
     const bopt = getBinaryOpTypeHostF64(a_bc, b_bc);
+    if (compile_trace.shape_only != null) {
+        const out = (switch (bopt) {
+            .scalar_scalar => shapeOnlyLogicalBox(.{
+                .ndim = a_bc.ndim,
+                .shape = a_bc.shape,
+                .strides = a_bc.strides,
+                .data_size = 1,
+                .flags = a_bc.flags,
+            }, .float64),
+            .scalar_vector => shapeOnlyLogicalBox(b_bc, .float64),
+            .vector_scalar, .vector_vector => shapeOnlyLogicalBox(a_bc, .float64),
+            .general => shapeOnlyContigLogicalBox(out_shape, .float64),
+        }) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+        assignLogicalResult(res, out);
+        return 0;
+    }
     // The dense modes read each input as one block in memory order: a scalar's one element or a
     // contiguous layout's `data_size` elements (#1457: checked against the backing). The general
     // mode reads through strided views below.
@@ -17987,8 +18100,14 @@ fn runCompareOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *L
     const a_bc = broadcastLayout(ab.layout(), out_shape);
     const b_bc = broadcastLayout(bb.layout(), out_shape);
     const total = a_bc.elemCount();
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_shape, .bool_) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostBox(out_shape, .bool_) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
-    errdefer out.release();
+    var out_ok = false;
+    defer if (!out_ok) out.release();
     if (total > 0) {
         const av = hostViewWithLayout(ab, out_shape, a_bc.stridesSlice()) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
         const bv = hostViewWithLayout(bb, out_shape, b_bc.stridesSlice()) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
@@ -18003,6 +18122,7 @@ fn runCompareOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *L
             dv.set(u8, i, if (evalCompareF64(op, va, vb)) 1 else 0);
         }
     }
+    out_ok = true;
     assignResult(res, out);
     return 0;
 }
@@ -18422,6 +18542,11 @@ pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_arr
             return mlx_where(res, cond_b, x, y, s);
         }
 
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(shape, .float64) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostF64Box(shape) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
         var out_ok = false;
         defer if (!out_ok) out.release();
@@ -19129,6 +19254,11 @@ fn runReduceHostF64Axes(
         return 0;
     }
 
+    if (compile_trace.shape_only != null) {
+        const out_l = shapeOnlyContigLogicalBox(final_shape, .float64) catch |e| return failOpErr(op_key, e, &.{a});
+        assignLogicalResult(res, out_l);
+        return 0;
+    }
     const out_l = allocHostF64Box(final_shape) catch |e| return failOpErr(op_key, e, &.{a});
     errdefer out_l.release();
     if (out_size == 0) {
@@ -19609,6 +19739,22 @@ fn runLogSumExpHostF64Axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int,
         const M: usize = @intCast(n);
         var out_shape = im.shape;
         out_shape[last] = 1;
+        if (compile_trace.shape_only != null) {
+            const out_box = if (im.flags.row_contiguous)
+                (shapeOnlyContigLogicalBox(out_shape[0..nd], .float64) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a}))
+            else blk_ly: {
+                var l = in_box.layout();
+                l.shape = out_shape;
+                for (l.strides[0..nd]) |*st| st.* = @divTrunc(st.*, n);
+                l.data_size = im.data_size / M;
+                var col = l.strides[0] == 1;
+                for (1..nd) |i| col = col and (out_shape[i] == 1 or l.strides[i - 1] == out_shape[i] * l.strides[i]);
+                l.flags.col_contiguous = col;
+                break :blk_ly (shapeOnlyLogicalBox(l, .float64) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a}));
+            };
+            assignLogicalResult(res, out_box);
+            return 0;
+        }
         const out_box = if (im.flags.row_contiguous)
             (allocHostF64Box(out_shape[0..nd]) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a}))
         else blk_ly: {
@@ -20306,6 +20452,11 @@ fn runScanHostF64(
         return 0;
     }
 
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(sm.shapeSlice(), .float64) catch |e| return failOpErr(op_key, e, &.{a});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const in_box = if (sm.flags.row_contiguous) blk: {
         src.retain();
         break :blk src;
@@ -24898,6 +25049,11 @@ fn runMatmulHostF64(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) 
         out_nd += 1;
     }
 
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_dims[0..out_nd], .float64) catch |e| return failOpErr("mlx_matmul", e, &.{ a, b });
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostF64Box(out_dims[0..out_nd]) catch |e| return failOpErr("mlx_matmul", e, &.{ a, b });
     var out_ok = false;
     defer if (!out_ok) out.release();
@@ -25068,6 +25224,11 @@ fn runAddmmHostF64(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, al
     const batch = out_dims[0 .. out_dims.len - mat_nd];
     const batch_nd_u = batch.len;
 
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_dims, .float64) catch |e| return failOpErr("mlx_addmm", e, &.{ c, a, b });
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostF64Box(out_dims) catch |e| return failOpErr("mlx_addmm", e, &.{ c, a, b });
     var out_ok = false;
     defer if (!out_ok) out.release();
@@ -26518,6 +26679,11 @@ fn runConvGeneralHostF64(
     in_empty: bool,
     s: mlx_stream,
 ) c_int {
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_dims, .float64) catch |e| return failOpErr("runConvGeneral", e, &.{});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostF64Box(out_dims) catch |e| return failOpErr("runConvGeneral", e, &.{});
     var out_ok = false;
     defer if (!out_ok) out.release();
@@ -29950,6 +30116,24 @@ pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, s: mlx_str
             .vector_scalar, .vector_vector => a_bc,
             .general => null,
         };
+        if (compile_trace.shape_only != null) {
+            const q_box = (if (out_layout_opt) |ol| shapeOnlyLogicalBox(ol, .float64) else shapeOnlyContigLogicalBox(out_shape, .float64)) catch |e| return failOpErr("mlx_divmod", e, &.{ a, b });
+            var q_ok_so = false;
+            defer if (!q_ok_so) q_box.release();
+            const r_box = (if (out_layout_opt) |ol| shapeOnlyLogicalBox(ol, .float64) else shapeOnlyContigLogicalBox(out_shape, .float64)) catch |e| return failOpErr("mlx_divmod", e, &.{ a, b });
+            var r_ok_so = false;
+            defer if (!r_ok_so) r_box.release();
+            var items = [2]mlx_array{ q_box.toArray(), r_box.toArray() };
+            const vec = mlx_vector_array_new_data(&items, 2);
+            if (vec.ctx == null) return failOp("mlx_divmod", "allocation failed", &.{ a, b });
+            q_ok_so = true;
+            r_ok_so = true;
+            q_box.release();
+            r_box.release();
+            if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+            res.* = vec;
+            return 0;
+        }
         const q_box = (if (out_layout_opt) |ol| allocHostF64BoxWithLayout(ol) else allocHostF64Box(out_shape)) catch |e| return failOpErr("mlx_divmod", e, &.{ a, b });
         var q_ok = false;
         defer if (!q_ok) q_box.release();
@@ -31119,6 +31303,11 @@ fn runSoftmaxHostF64(out: *mlx_array, ab: *LogicalBox, a: mlx_array, axes: ?[*]c
         break :blk ab;
     } else (copyHostF64Contiguous(ab) catch |err_val| return failOpErr("mlx_softmax_axes", err_val, &.{a}));
     defer src.release();
+    if (compile_trace.shape_only != null) {
+        const res_box = shapeOnlyLogicalBox(src.layout(), .float64) catch |err_val| return failOpErr("mlx_softmax_axes", err_val, &.{a});
+        assignLogicalResult(out, res_box);
+        return 0;
+    }
     const res_box = allocHostF64BoxWithLayout(src.layout()) catch |err_val| return failOpErr("mlx_softmax_axes", err_val, &.{a});
     const M: usize = @intCast(shape[nd - 1]);
     const ds = src.meta().data_size;
@@ -31283,9 +31472,15 @@ fn runToFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
     if (ab.isEmpty()) return failOp("mlx_to_fp8", "invalid argument", &.{a});
     if (!isCpuStream(s)) return failErr("[to_fp8] float64 is not supported on the GPU");
     const m = ab.meta();
+    if (compile_trace.shape_only != null) {
+        const res_box = (if (m.flags.contiguous) shapeOnlyLogicalBox(ab.layout(), .uint8) else shapeOnlyContigLogicalBox(m.shapeSlice(), .uint8)) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
+        assignLogicalResult(out, res_box);
+        return 0;
+    }
     if (m.flags.contiguous) {
         const res_box = allocGpuDeviceBoxWithLayout(ab.layout(), .uint8, false) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
-        errdefer res_box.release();
+        var out_ok = false;
+        defer if (!out_ok) res_box.release();
         if (m.data_size > 0) {
             const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
             const dv = hostDataBlockOf(res_box) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
@@ -31295,12 +31490,14 @@ fn runToFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
                 dv.set(u8, i, toFp8FromF32Bits(narrowRoundToOddF64(readElemAsF64(p, .float64))));
             }
         }
+        out_ok = true;
         assignLogicalResult(out, res_box);
         return 0;
     }
     const shp = m.shapeSlice();
     const res_box = allocHostBox(shp, .uint8) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
-    errdefer res_box.release();
+    var out_ok = false;
+    defer if (!out_ok) res_box.release();
     if (m.elemCount() > 0) {
         const sv = hostViewOf(ab) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
         const dv = hostViewOf(res_box.toLogical()) catch |err_val| return failOpErr("mlx_to_fp8", err_val, &.{a});
@@ -31310,6 +31507,7 @@ fn runToFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
             dv.set(u8, i, toFp8FromF32Bits(narrowRoundToOddF64(readElemAsF64(p, .float64))));
         }
     }
+    out_ok = true;
     assignLogicalResult(out, res_box.toLogical());
     return 0;
 }
@@ -31321,10 +31519,16 @@ fn runFromFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
     const m = ab.meta();
     if (m.dtype != .uint8) return failErr("[from_fp8] Input must have type uint8.");
     if (!isCpuStream(s)) return failErr("[from_fp8] float64 is not supported on the GPU");
+    if (compile_trace.shape_only != null) {
+        const res_box = (if (m.flags.contiguous) shapeOnlyLogicalBox(ab.layout(), .float64) else shapeOnlyContigLogicalBox(m.shapeSlice(), .float64)) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
+        assignLogicalResult(out, res_box);
+        return 0;
+    }
     ab.ensureHostReadable() catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
     if (m.flags.contiguous) {
         const res_box = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
-        errdefer res_box.release();
+        var out_ok = false;
+        defer if (!out_ok) res_box.release();
         if (m.data_size > 0) {
             const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
             const dv = hostDataBlockOf(res_box) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
@@ -31332,12 +31536,14 @@ fn runFromFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
             var i: usize = 0;
             while (it.next()) |p| : (i += 1) dv.set(f64, i, fromFp8ToF64(p[0]));
         }
+        out_ok = true;
         assignLogicalResult(out, res_box);
         return 0;
     }
     const shp = m.shapeSlice();
     const res_box = allocHostF64Box(shp) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
-    errdefer res_box.release();
+    var out_ok = false;
+    defer if (!out_ok) res_box.release();
     if (m.elemCount() > 0) {
         const sv = hostViewOf(ab) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
         const dv = hostViewOf(res_box) catch |err_val| return failOpErr("mlx_from_fp8", err_val, &.{a});
@@ -31345,6 +31551,7 @@ fn runFromFp8HostF64(out: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
         var i: usize = 0;
         while (it.next()) |p| : (i += 1) dv.set(f64, i, fromFp8ToF64(p[0]));
     }
+    out_ok = true;
     assignLogicalResult(out, res_box);
     return 0;
 }
