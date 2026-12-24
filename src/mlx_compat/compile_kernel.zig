@@ -72,8 +72,6 @@ pub const Kernel = struct {
     inputs: []const Input,
     ops: []const Op,
     outputs: []const u16,
-    /// The shape of the results; null in a shapeless function, where it follows from the inputs.
-    shape: ?[]const i32,
     slots: [Variant.COUNT]Slot = @splat(.{}),
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
 
