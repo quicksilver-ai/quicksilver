@@ -56,7 +56,7 @@ const c_raw = struct {
     pub extern "c" fn qs_metal_start_capture(dev: ?*anyopaque, path: ?[*:0]const u8) c_int;
     pub extern "c" fn qs_metal_stop_capture(dev: ?*anyopaque) void;
 
-    pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn qs_queue_create(dev: ?*anyopaque, enable_residency_sets: c_int) ?*anyopaque;
     pub extern "c" fn qs_queue_release(queue: ?*anyopaque) void;
     pub extern "c" fn qs_queue_make_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
     pub extern "c" fn qs_queue_evict_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
@@ -427,8 +427,29 @@ fn deviceRelease(dev: *anyopaque) void {
     C.call(.qs_device_release, .{ dev });
 }
 
+fn streamCreateWith(
+    comptime create_fn: fn (?*anyopaque, c_int) ?*anyopaque,
+    comptime observe_fn: fn (*anyopaque) ?qd_observe.QdObservation,
+    dev: *anyopaque,
+) Error!*anyopaque {
+    // Single owner of Metal residency-set capability: `quickdevice` (`qd_observe.m`).
+    // Never call `newResidencySetWithDescriptor:` on devices where `quickdevice` reports
+    // `supports_residency_sets == 0` (e.g. paravirtual VMs without Metal3), which aborts
+    // under `MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert`.
+    const enable_residency: c_int = if (observe_fn(dev)) |obs|
+        (if (obs.supports_residency_sets != 0) 1 else 0)
+    else
+        0;
+    return create_fn(dev, enable_residency) orelse Error.QueueCreateFailed;
+}
+
+fn callQueueCreate(dev: ?*anyopaque, enable_residency_sets: c_int) ?*anyopaque {
+    return C.call(.qs_queue_create, .{ dev, enable_residency_sets });
+}
+
 fn streamCreate(dev: *anyopaque) Error!*anyopaque {
-    return C.call(.qs_queue_create, .{ dev }) orelse Error.QueueCreateFailed;
+    if (comptime !is_macos) return Error.QueueCreateFailed;
+    return streamCreateWith(callQueueCreate, qd_observe.observeDevice, dev);
 }
 
 fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
@@ -1607,4 +1628,46 @@ test "metal.staticUnitSha256: caches exact digest for static units and returns n
     const dup = try std.testing.allocator.dupe(u8, unit_src);
     defer std.testing.allocator.free(dup);
     try std.testing.expect(staticUnitSha256(dup) == null);
+}
+
+test "metal.streamCreateWith: forwards quickdevice supports_residency_sets and fails closed to 0" {
+    const Spy = struct {
+        var fake_queue: u8 = 0;
+        var next_obs: ?qd_observe.QdObservation = null;
+        var captured_enable: c_int = -1;
+
+        fn observe(_: *anyopaque) ?qd_observe.QdObservation {
+            return next_obs;
+        }
+
+        fn create(_: ?*anyopaque, enable: c_int) ?*anyopaque {
+            captured_enable = enable;
+            return @ptrCast(&fake_queue);
+        }
+    };
+
+    var dummy_dev: u8 = 0;
+    const dev_ptr: *anyopaque = @ptrCast(&dummy_dev);
+
+    // Metal3 device with residency-set support -> forwards 1.
+    var obs_yes: qd_observe.QdObservation = .{};
+    obs_yes.supports_residency_sets = 1;
+    Spy.next_obs = obs_yes;
+    Spy.captured_enable = -1;
+    _ = try streamCreateWith(Spy.create, Spy.observe, dev_ptr);
+    try std.testing.expectEqual(@as(c_int, 1), Spy.captured_enable);
+
+    // Paravirtual / non-Metal3 device without residency-set support -> forwards 0.
+    var obs_no: qd_observe.QdObservation = .{};
+    obs_no.supports_residency_sets = 0;
+    Spy.next_obs = obs_no;
+    Spy.captured_enable = -1;
+    _ = try streamCreateWith(Spy.create, Spy.observe, dev_ptr);
+    try std.testing.expectEqual(@as(c_int, 0), Spy.captured_enable);
+
+    // Failed observation fails closed to 0 (never probes newResidencySetWithDescriptor blindly).
+    Spy.next_obs = null;
+    Spy.captured_enable = -1;
+    _ = try streamCreateWith(Spy.create, Spy.observe, dev_ptr);
+    try std.testing.expectEqual(@as(c_int, 0), Spy.captured_enable);
 }
