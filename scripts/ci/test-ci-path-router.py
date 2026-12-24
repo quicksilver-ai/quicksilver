@@ -380,6 +380,9 @@ class CiPathRouterTests(unittest.TestCase):
         cond = "github.event_name == 'pull_request' && github.run_attempt > 1 && needs.ci-plan.outputs.docs_only != 'true'"
         self.assertEqual(macos_body.count("        if: ${{ " + cond + " }}\n"), 2)
         self.assertIn("--pr-batch-verdict", macos_body)
+        # The verdict code comes from main, not from the pull request.
+        self.assertIn("          ref: main\n", macos_body)
+        self.assertNotIn("pull_request.head.sha }}\n          fetch-depth", macos_body)
         self.assertNotIn("continue-on-error", macos_body)
         self.assertLess(macos_body.index("--pr-batch-verdict"), macos_body.index("Require every planned macOS"))
         # A pull request must not run a Mac job, and every other event must not drop it.

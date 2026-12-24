@@ -658,11 +658,12 @@ jobs:
       actions: read
       statuses: read
     steps:
-      - name: Check out the pull request head for the batch verdict
+      # The verdict code comes from main, never from the pull request, so a pull request cannot change its own verdict.
+      - name: Check out main for the batch verdict
         if: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && needs.ci-plan.outputs.docs_only != 'true' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: main
           fetch-depth: 0
 
       - name: Require that this pull request is the next merge of a green batch (fail-closed)
@@ -670,7 +671,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 -I scripts/ci/ci-path-router.py --event pull_request --pr-batch-verdict \
+          router=scripts/ci/ci-path-router.py
+          if ! grep -q -- '--pr-batch-verdict' "$router"; then
+            # Only for the pull request that adds the verdict: main does not have it yet.
+            git fetch --quiet --no-tags origin "$GITHUB_SHA"
+            git show "$GITHUB_SHA:$router" > "$RUNNER_TEMP/ci-path-router.py"
+            router="$RUNNER_TEMP/ci-path-router.py"
+          fi
+          python3 -I "$router" --event pull_request --pr-batch-verdict \
             --repo-name "${{ github.repository }}" --api-url "${{ github.api_url }}" \
             --head "${{ github.event.pull_request.head.sha }}"
 

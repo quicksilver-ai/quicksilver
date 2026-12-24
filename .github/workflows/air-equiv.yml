@@ -69,8 +69,9 @@ jobs:
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
+      # On main itself the comparison is with the commit before the push, not with main.
       - name: Check LLM Metal AIR equivalence against main
-        run: scripts/ci/run-test scripts/check-llm-air-equiv.py --base-ref origin/main
+        run: scripts/ci/run-test scripts/check-llm-air-equiv.py --base-ref "${{ github.ref == 'refs/heads/main' && 'HEAD^1' || 'origin/main' }}"
 
       - name: Run AIR equivalence checker unit and mutant tests
         run: scripts/ci/run-test scripts/test-check-llm-air-equiv.py -v
