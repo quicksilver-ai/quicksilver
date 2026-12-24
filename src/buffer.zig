@@ -7,6 +7,8 @@
 //!   `copyFromHost`/`copyToHost` invoke backend DMA transfers over `Stream`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const device_facts = @import("device_facts.zig");
@@ -158,6 +160,7 @@ pub const GpuHold = struct {
     pub const Backing = union(enum) {
         owned,
         wrapped: ?*MappedBacking,
+        vm_anon: []align(std.heap.page_size_min) u8,
         external: struct {
             payload: ?*anyopaque = null,
             dtor: ?*const fn (?*anyopaque) callconv(.c) void = null,
@@ -198,7 +201,7 @@ pub const GpuHold = struct {
     pub fn hasReservedBacking(self: *const GpuHold) bool {
         if (self.owned_lease.reserved > 0) return true;
         return switch (self.backing) {
-            .owned, .external => false,
+            .owned, .external, .vm_anon => false,
             .wrapped => |mb_opt| if (mb_opt) |mb| mb.lease.reserved > 0 else false,
         };
     }
@@ -237,6 +240,7 @@ pub const GpuHold = struct {
         switch (self.backing) {
             .owned => {},
             .wrapped => |mb_opt| if (mb_opt) |mb| mb.release(),
+            .vm_anon => |vm| fsopen.unmapAnonymous(vm),
             .external => |ext| {
                 if (ext.dtor) |d| d(ext.payload);
                 if (ext.owner_drop) |od| {
@@ -392,6 +396,59 @@ pub const Buffer = struct {
             gh.owned_lease = try lease.draw(covered_u64, buf.len);
         }
         return buf;
+    }
+
+    /// Allocates an exact-sized, writable Metal buffer backed by anonymous Mach VM pages wrapped
+    /// with `newBufferWithBytesNoCopy` (via single owner `wrapHostRange`) for loaded model weights
+    /// (`#1422`). On macOS 15+/26, `newBufferWithLength:` buffers committed to an `MTLResidencySet`
+    /// keep their physical pages resident in IOGPU after eviction and dealloc; VM-backed NoCopy
+    /// buffers return 100% of physical pages immediately on `GpuHold.drop` (strictly after the last
+    /// in-flight `CommandBuffer` completes, `evictOnce()`, and `bufferRelease()`).
+    ///
+    /// - `logical_len` is preserved as `Buffer.len` (exact requested bytes, even when not a multiple
+    ///   of the VM page size), while `GpuHold.len` and `pre_lease` track the page-aligned physical size.
+    /// - Caller must pre-admit `alignUp(logical_len, page)` into `pre_lease` (`MemoryLedger` admission);
+    ///   ownership of `pre_lease.*` transfers into `GpuHold.owned_lease` on success.
+    /// - Returns `Error.UnsupportedOperation` on non-macOS, non-Metal, mock VTables without NoCopy, or
+    ///   sizes exceeding `maxBufferBytes`, leaving `pre_lease` untouched for caller fallback.
+    pub fn allocVmExactWithHoldContext(
+        dev: device.Device,
+        logical_len: usize,
+        hold_ctx: *HoldContext,
+        pre_lease: *device_facts.Lease,
+    ) Error!Buffer {
+        if (comptime builtin.os.tag != .macos) return Error.UnsupportedOperation;
+        if (dev.info.backend != .metal or logical_len == 0) return Error.UnsupportedOperation;
+        const page = try dev.pageSize();
+        const aligned = types.alignUpChecked(logical_len, page) orelse return Error.InvalidShape;
+        const max_buf = try dev.maxBufferBytes();
+        if (aligned > max_buf) return Error.UnsupportedOperation;
+
+        const vm_slice = fsopen.mapAnonymous(aligned) catch return Error.OutOfMemory;
+        errdefer fsopen.unmapAnonymous(vm_slice);
+
+        const view = try wrapHostRange(dev, @ptrCast(vm_slice.ptr), aligned, .round_out_preleased);
+        errdefer dev.vt.bufferRelease(view.mtl_buf);
+        if (view.byte_offset != 0 or view.wrapped_len < aligned) return Error.BufferWrapFailed;
+
+        const gh = std.heap.c_allocator.create(GpuHold) catch return Error.OutOfMemory;
+        gh.* = .{
+            .hold = Hold.init(GpuHold.drop, hold_ctx),
+            .vt = dev.vt,
+            .raw = view.mtl_buf,
+            .len = aligned,
+            .owned_lease = pre_lease.*,
+            .backing = .{ .vm_anon = vm_slice },
+        };
+        pre_lease.* = .{};
+        return .{
+            .vt = dev.vt,
+            .raw = view.mtl_buf,
+            .ptr = vm_slice.ptr,
+            .len = logical_len,
+            .domain = .unified_shared,
+            .hold = gh,
+        };
     }
 
     pub fn ownerHold(self: *const Buffer) ?*Hold {
@@ -697,7 +754,7 @@ pub const WrapCache = struct {
                     }
                 }
             },
-            .owned, .external => {},
+            .owned, .external, .vm_anon => {},
         }
     }
 
@@ -773,7 +830,7 @@ pub const WrapCache = struct {
         errdefer {
             switch (ent.backing) {
                 .wrapped => |mb_opt| if (mb_opt) |mb| mb.release(),
-                .owned, .external => {},
+                .owned, .external, .vm_anon => {},
             }
             ent.hold.ctx.unref();
             std.heap.c_allocator.destroy(ent);

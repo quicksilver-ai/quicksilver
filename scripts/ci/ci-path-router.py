@@ -1784,6 +1784,9 @@ def match_verified_batch_run(
     return False, f"no green ci-batch run matching tree {head_tree[:12]}"
 
 
+PR_MERGE_REF_RE = re.compile(r"^refs/pull/[1-9][0-9]*/merge$")
+
+
 def verify_green_batch_for_tree(
     repo: pathlib.Path,
     repo_name: str,
@@ -1791,18 +1794,30 @@ def verify_green_batch_for_tree(
     token: str,
     ref: str,
     head_sha: str = "",
+    *,
+    event: str = "push",
+    head_repo: str = "",
 ) -> tuple[bool, str]:
-    """Fail-closed check on `push` to `refs/heads/main` or `refs/heads/ci-batch/*`:
-    - `refs/heads/main`: requires a green `ci-batch/*` push run AND `quicksilver/gpu-nax-batch=success` on `head_tree`.
-    - `refs/heads/ci-batch/*`: accepts either a green `ci-batch/*` run OR a green full-scope same-repo PR run
-      on `head_tree` (so Mac/Linux builds skip while `gpu-nax-trigger.yml` still queues `gpu-nax-batch`)."""
-    is_main = ref == "refs/heads/main"
-    is_batch = ref.startswith(f"refs/heads/{BATCH_BRANCH_PREFIX}")
-    if not is_main and not is_batch:
-        return False, f"ref={ref or '<unset>'} is neither refs/heads/main nor refs/heads/ci-batch/*"
+    """Fail-closed check for identical-tree reuse on `push` or `pull_request`:
+    - `push` to `refs/heads/main`: requires a green `ci-batch/*` push run AND `quicksilver/gpu-nax-batch=success` on `head_tree`.
+    - `push` to `refs/heads/ci-batch/*`: accepts either a green `ci-batch/*` run OR a green full-scope same-repo PR run
+      on `head_tree` (so Mac/Linux builds skip while `gpu-nax-trigger.yml` still queues `gpu-nax-batch`).
+    - `pull_request` (same repo, `refs/pull/<N>/merge`): requires a green `ci-batch/*` push run AND
+      `quicksilver/gpu-nax-batch=success` on the exact tested merge tree (`HEAD^{tree}`)."""
+    is_pr = event == "pull_request"
+    is_main = event == "push" and ref == "refs/heads/main"
+    is_batch = event == "push" and ref.startswith(f"refs/heads/{BATCH_BRANCH_PREFIX}")
+    if is_pr:
+        if not REPO_RE.match(repo_name) or head_repo != repo_name:
+            return False, f"fork PR or mismatched head_repo ({head_repo or '<unset>'} != {repo_name or '<unset>'})"
+        if not PR_MERGE_REF_RE.match(ref):
+            return False, f"pull_request ref={ref or '<unset>'} is not refs/pull/<N>/merge"
+    elif not is_main and not is_batch:
+        return False, f"event={event} ref={ref or '<unset>'} is not eligible for batch-tree reuse"
     if not REPO_RE.match(repo_name) or not token:
         return False, "missing repository name or GITHUB_TOKEN"
-    target = head_sha if SHA40_RE.match(head_sha) else "HEAD"
+    # On pull_request, ALWAYS resolve HEAD^{tree} (the checked-out refs/pull/N/merge tree), never PR head_sha^{tree}.
+    target = "HEAD" if is_pr else (head_sha if SHA40_RE.match(head_sha) else "HEAD")
     proc = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", f"{target}^{{tree}}"],
         capture_output=True,
@@ -1820,9 +1835,9 @@ def verify_green_batch_for_tree(
         runs_payload,
         fetch_jobs,
         fetch_statuses,
-        require_nax=is_main,
+        require_nax=(is_main or is_pr),
     )
-    if ok or is_main:
+    if ok or is_main or is_pr:
         return ok, reason
     pr_runs_payload = _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=20", token)
     return match_verified_full_pr_run(
@@ -2008,7 +2023,7 @@ def decide(
     batch_tree_verified: bool = False,
     batch_reason: str = "",
 ) -> dict[str, object]:
-    batch_ok = bool(event == "push" and batch_tree_verified)
+    batch_ok = bool(event in ("push", "pull_request") and batch_tree_verified)
     run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = False
     linux_reason = ""
     if event != "pull_request":
@@ -2027,6 +2042,14 @@ def decide(
             scope_reason = f"event={event} always runs full parity and GPU tests"
             run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = True
             linux_reason = f"event={event} runs all Linux jobs"
+    elif batch_ok:
+        docs_only = False
+        run_builds = False
+        reason = f"batch-tree-verified: {batch_reason}"
+        parity_scope, parity_exports, parity_rows = "full", [], []
+        gpu_test_scope, gpu_test_filters = "full", []
+        scope_reason = "skipped redundant PR build (identical merge tree already verified green on ci-batch)"
+        linux_reason = "skipped redundant PR Linux jobs (batch-tree-verified)"
     else:
         files = [_norm(p) for p in changed_files if p.strip()]
         if not files:
@@ -2102,6 +2125,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--head", default="")
     ap.add_argument("--ref", default="")
     ap.add_argument("--repo-name", default="")
+    ap.add_argument("--head-repo", default="")
     ap.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     ap.add_argument("--check-batch-tree", action="store_true")
     ap.add_argument("--changed-files-stdin", action="store_true")
@@ -2119,6 +2143,16 @@ def main(argv: list[str] | None = None) -> int:
                 changed = git_changed_files(args.repo, args.base, args.head)
                 trees = [args.base, args.head]
                 base_sha, head_sha = args.base, args.head
+            if args.check_batch_tree:
+                batch_ok, batch_reason = verify_green_batch_for_tree(
+                    args.repo,
+                    args.repo_name,
+                    args.api_url,
+                    os.environ.get("GITHUB_TOKEN", ""),
+                    args.ref,
+                    event="pull_request",
+                    head_repo=args.head_repo,
+                )
         elif args.event == "push" and args.check_batch_tree:
             batch_ok, batch_reason = verify_green_batch_for_tree(
                 args.repo,
@@ -2127,6 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.get("GITHUB_TOKEN", ""),
                 args.ref,
                 args.head,
+                event="push",
             )
         plan = decide(
             args.repo,
