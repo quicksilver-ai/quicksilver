@@ -1675,9 +1675,9 @@ pub const QmmPlan = struct {
     dtype: FloatDType = .bfloat16,
     transpose: bool = true,
     math_mode: root.MathMode,
-    /// Above 1, a split-K kernel writes float32 partial sums: `steel_gemm_splitk_accum` sums them
-    /// when `transpose == true`, and `mlx_sum_axis(axis=-3)` sums them for `qvm_splitk` when
-    /// `transpose == false`.
+    /// Above 1, a split-K kernel writes partial sums: float32 ones summed by
+    /// `steel_gemm_splitk_accum` when `transpose == true`, and ones of the output dtype summed by
+    /// `mlx_sum_axis(axis=-3)` (`qvm_splitk`) when `transpose == false`.
     split_k: u32,
     bits: u32,
     group_size: u32,
@@ -1705,16 +1705,7 @@ pub const QmmPlan = struct {
         return !self.transpose and self.split_k > 1;
     }
 
-    /// True when pass 2 is reduced by the caller via `mlx_sum_axis(axis=0)` (`f32` and `bf16`
-    /// `qvm_splitk`). `f16` `qvm_splitk` runs its own pass-2 `half` reduction inside `encodeQmm`.
-    pub fn usesExternalQvmSplitKReduce(self: QmmPlan) bool {
-        return self.isQvmSplitK() and self.dtype != .float16;
-    }
-
     pub fn accumKernelName(self: QmmPlan) [:0]const u8 {
-        if (self.isQvmSplitK() and self.dtype == .float16) {
-            return if (self.split_k == 32) QVM_SPLITK_ACCUM_F16_SPK32_KERNEL else QVM_SPLITK_ACCUM_F16_SPK8_KERNEL;
-        }
         return switch (self.dtype) {
             .float16 => SPLITK_ACCUM_F16_KERNEL,
             .bfloat16 => SPLITK_ACCUM_BF16_KERNEL,
@@ -1722,14 +1713,9 @@ pub const QmmPlan = struct {
         };
     }
 
-    /// DType of the split-K partial-sum scratch buffer (float16 for f16 `qvm_splitk`, float32 otherwise).
-    pub fn partialDType(self: QmmPlan) ext.DType {
-        return if (self.isQvmSplitK() and self.dtype == .float16) .float16 else .float32;
-    }
-
     /// Element count of the split-K partial-sum buffer, 0 without an internal split-K scratch buffer.
     pub fn scratchElems(self: QmmPlan, m: u32, n: u32) ext.Error!usize {
-        if (self.split_k == 1 or self.usesExternalQvmSplitKReduce()) return 0;
+        if (self.split_k == 1 or self.isQvmSplitK()) return 0;
         const mn = std.math.mul(usize, m, n) catch return ext.Error.InvalidShape;
         return std.math.mul(usize, mn, self.split_k) catch return ext.Error.InvalidShape;
     }
@@ -1738,8 +1724,7 @@ pub const QmmPlan = struct {
     pub fn scratchBytes(self: QmmPlan, m: u32, n: u32) ext.Error!usize {
         const elems = try self.scratchElems(m, n);
         if (elems == 0) return 0;
-        const elem_bytes: usize = if (self.partialDType() == .float16) 2 else @sizeOf(f32);
-        return std.math.mul(usize, elems, elem_bytes) catch return ext.Error.InvalidShape;
+        return std.math.mul(usize, elems, @sizeOf(f32)) catch return ext.Error.InvalidShape;
     }
 };
 
@@ -3609,20 +3594,17 @@ const qmm_all_affine_nax_contract: op_contract.OpContract(QmmArg, QmmAllAffineNa
 };
 
 const SplitKAccumArg = enum { partials, y };
-const SplitKAccumRoute = enum { accum_f16, accum_bf16, accum_f32, qvm_accum_f16 };
-const SplitKAccumDims = struct { m: u32, n: u32, split_k: u32, dtype: FloatDType, is_qvm: bool = false };
+const SplitKAccumRoute = enum { accum_f16, accum_bf16, accum_f32 };
+const SplitKAccumDims = struct { m: u32, n: u32, split_k: u32, dtype: FloatDType };
 /// Both kinds of GPU run this kernel, so it lives in the unit that compiles without Metal 4.
 pub const SPLITK_ACCUM_UNIT: metal_units.UnitId = .kg_gather_quantized_qmm;
 const SPLITK_ACCUM_F16_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_float16_float32";
 const SPLITK_ACCUM_BF16_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_bfloat16_float32";
 const SPLITK_ACCUM_F32_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_float32_float32";
-const QVM_SPLITK_ACCUM_F16_SPK8_KERNEL: [:0]const u8 = "qvm_splitk_accum_float16_spk_8";
-const QVM_SPLITK_ACCUM_F16_SPK32_KERNEL: [:0]const u8 = "qvm_splitk_accum_float16_spk_32";
 
 fn splitKAccumDims(facts: *const op_contract.Facts(SplitKAccumArg), d: SplitKAccumDims) op_contract.Error!op_contract.Need(SplitKAccumArg, SplitKAccumDims) {
     if (d.m == 0 or d.n == 0 or d.split_k < 2) return error.InvalidShape;
-    const expected_partials_dt: ext.DType = if (d.is_qvm) .float16 else .float32;
-    if (facts.get(.partials).?.dtype != expected_partials_dt) return error.InvalidDType;
+    if (facts.get(.partials).?.dtype != .float32) return error.InvalidDType;
     if (facts.get(.y).?.dtype != d.dtype.toDType()) return error.InvalidDType;
     const mn = try op_contract.checkedMulU64(d.m, d.n);
     return .{ .dims = d, .elems = .init(.{ .partials = try op_contract.checkedMulU64(mn, d.split_k), .y = mn }) };
@@ -3630,14 +3612,13 @@ fn splitKAccumDims(facts: *const op_contract.Facts(SplitKAccumArg), d: SplitKAcc
 
 const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
     .args = .init(.{
-        .partials = stockArg(SplitKAccumRoute, .buffer_ro, .fromSlice(&.{ .float16, .float32 })),
+        .partials = stockArg(SplitKAccumRoute, .buffer_ro, .only(.float32)),
         .y = stockArg(SplitKAccumRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
     }),
     .kernels = .init(.{
         .accum_f16 = &.{SPLITK_ACCUM_F16_KERNEL},
         .accum_bf16 = &.{SPLITK_ACCUM_BF16_KERNEL},
         .accum_f32 = &.{SPLITK_ACCUM_F32_KERNEL},
-        .qvm_accum_f16 = &.{ QVM_SPLITK_ACCUM_F16_SPK8_KERNEL, QVM_SPLITK_ACCUM_F16_SPK32_KERNEL },
     }),
     .dims = splitKAccumDims,
 };
@@ -3739,10 +3720,9 @@ pub fn encodeQmm(
     };
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
 
-    // Pre-validate and pre-compile pass 2 for transposed split-K and f16 qvm_splitk before encoding pass 1.
-    const needs_f16_qvm_accum = plan.isQvmSplitK() and plan.dtype == .float16;
-    const needs_accum = (plan.transpose and plan.split_k > 1) or needs_f16_qvm_accum;
-    const accum_route: SplitKAccumRoute = if (needs_f16_qvm_accum) .qvm_accum_f16 else switch (plan.dtype) {
+    // Pre-validate and pre-compile pass 2 for transposed split-K before encoding pass 1.
+    const needs_accum = plan.transpose and plan.split_k > 1;
+    const accum_route: SplitKAccumRoute = switch (plan.dtype) {
         .float16 => .accum_f16,
         .bfloat16 => .accum_bf16,
         .float32 => .accum_f32,
@@ -3755,7 +3735,6 @@ pub fn encodeQmm(
             .n = @intCast(n),
             .split_k = plan.split_k,
             .dtype = plan.dtype,
-            .is_qvm = needs_f16_qvm_accum,
         });
     } else null;
     const accum_pso = if (needs_accum)
@@ -3857,21 +3836,6 @@ pub fn encodeQmm(
             try enc.setValue(i32, &final_block_size, 14);
         }
         try enc.launchThreadgroups(ticket, plan.grid, plan.group_dims);
-        if (!needs_f16_qvm_accum) return;
-
-        enc.memoryBarrierBuffers();
-        const av = accum_v.?;
-        const apso = accum_pso.?;
-        const total_u32: u32 = std.math.mul(u32, accum_m, n_u32) catch return ext.Error.InvalidShape;
-        try enc.bindPipeline(av.ticket(), apso);
-        try enc.setTensorReadOnly(dst, 0);
-        try enc.setTensor(y_out, 1);
-        try enc.setValue(u32, &total_u32, 2);
-        if (plan.split_k == 32) {
-            try enc.launchThreadgroups(av.ticket(), .{ root.types.ceilDiv(total_u32, 8), 1, 1 }, .{ 32, 8, 1 });
-        } else {
-            try enc.launchThreads(av.ticket(), .{ total_u32, 1, 1 }, .{ @min(total_u32, apso.max_tg_threads), 1, 1 });
-        }
         return;
     }
 

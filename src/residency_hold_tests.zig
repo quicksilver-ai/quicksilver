@@ -6724,6 +6724,45 @@ test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown
         try std.testing.expect(reads.load(.monotonic) > 0);
     }
 
+    // 3b. #1484: two threads work on one stream at once while both create streams. float64 runs on the host,
+    //     so the values are real here and ThreadSanitizer sees the whole path.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        defer qs.mlx.shutdown();
+        const m = qs.mlx;
+        const Worker = struct {
+            fn run(s: m.mlx_stream, tls: m.mlx_stream_thread_local, seed: f64, right: *usize) void {
+                for (0..100) |i| {
+                    const v = seed + @as(f64, @floatFromInt(i));
+                    const x = m.mlx_array_new_float64(v);
+                    defer _ = m.mlx_array_free(x);
+                    var y = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(y);
+                    var z = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(z);
+                    var own: m.mlx_stream = .{};
+                    var got: f64 = 0;
+                    if (m.mlx_stream_from_thread_local(&own, tls) != 0 or m.mlx_stream_new_device(m.mlx_device_new_type(.cpu, 0)).ctx == null) return;
+                    if (m.mlx_add(&y, x, x, s) != 0 or m.mlx_multiply(&z, y, x, own) != 0 or m.mlx_array_item_float64(&got, z) != 0) return;
+                    if (got != 2 * v * v) return;
+                    right.* += 1;
+                }
+            }
+        };
+        const cpu = m.mlx_device_new_type(.cpu, 0);
+        const s = m.mlx_stream_new_device(cpu);
+        const tls = m.mlx_stream_thread_local_new(cpu);
+        var right: [2]usize = @splat(0);
+        const a = try std.Thread.spawn(.{}, Worker.run, .{ s, tls, 1, &right[0] });
+        const b = std.Thread.spawn(.{}, Worker.run, .{ s, tls, 1000, &right[1] }) catch |e| {
+            a.join();
+            return e;
+        };
+        a.join();
+        b.join();
+        try std.testing.expectEqual([2]usize{ 100, 100 }, right);
+    }
+
     // 4. D6 RuntimeLease host microbenchmark (uncontended root vs nested TLS re-entrancy).
     {
         _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());

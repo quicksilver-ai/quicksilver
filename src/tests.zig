@@ -13813,7 +13813,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
             c_n.k = 1024;
             const p_qvm = sr.routeQmm(c_n).stock;
             try std.testing.expectEqual(@as(u32, 8), p_qvm.split_k);
-            try std.testing.expect(p_qvm.usesExternalQvmSplitKReduce());
+            try std.testing.expect(p_qvm.isQvmSplitK());
             try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p_qvm.unit);
         };
     }
@@ -14109,16 +14109,12 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
         c.k = 1024;
         const spk8 = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qvm_splitk_float16_t_gs_64_b_4_hgs_0_spk_8", spk8.kernel_name.slice());
-        try std.testing.expectEqualStrings("qvm_splitk_accum_float16_spk_8", spk8.accumKernelName());
         try std.testing.expect(spk8.isQvmSplitK());
-        try std.testing.expect(!spk8.usesExternalQvmSplitKReduce());
-        try std.testing.expectEqual(qs.DType.float16, spk8.partialDType());
-        try std.testing.expectEqual(@as(usize, 2 * 128 * 8 * 2), try spk8.scratchBytes(c.m, c.n));
+        try std.testing.expectEqual(@as(usize, 0), try spk8.scratchBytes(c.m, c.n));
         try std.testing.expectEqual([3]u32{ 2, 2, 8 }, spk8.grid);
         c.k = 8256;
         const spk32 = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qvm_splitk_float16_t_gs_64_b_4_hgs_0_spk_32", spk32.kernel_name.slice());
-        try std.testing.expectEqualStrings("qvm_splitk_accum_float16_spk_32", spk32.accumKernelName());
         try std.testing.expectEqual([3]u32{ 2, 2, 32 }, spk32.grid);
     }
 

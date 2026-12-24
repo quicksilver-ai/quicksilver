@@ -651,6 +651,33 @@ static void f_qmm_f16_t_offset(const row *r) { qmm_f16_form(r,true,1); }
 // FORM: qmm_f16_n seeds=2 rank=2..2 param=int
 static void f_qmm_f16_n(const row *r) { qmm_f16_form(r,false,0); }
 
+// Batched `transpose=false` quantized_matmul: x[2,3,M,K] against w[2,3,K,128]. M < 4 and K >= 1024
+// takes `qvm_splitk`, whose partial sums keep the batch axes (quantized.cpp:873-945).
+// param 0 = affine 4-bit, 1 = nvfp4.
+// FORM: qmm_n_batched seeds=2 rank=2..2 param=0..1
+static void f_qmm_n_batched(const row *r) {
+    int m=r->dims[0], k=r->dims[1];
+    note_input(r,r->dt);
+    mlx_array w=make_with(r->dt,(int[]){2,3,k,128},4,r->seeds[0],bf16_hashed_value);
+    mlx_array x=make_with(r->dt,(int[]){2,3,m,k},4,r->seeds[1],signed_value);
+    if(r->param==0) {
+        mlx_array part[3];
+        if(quantize_affine(r,w,4,64,part))
+            RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],false,(mlx_optional_int){64,true},(mlx_optional_int){4,true},"affine",s));
+        release_parts(part);
+    } else {
+        mlx_array pw=mlx_array_new(), sw=mlx_array_new();
+        mlx_vector_array qv=mlx_vector_array_new();
+        OK(mlx_quantize(&qv,w,mxfp_group(2),mxfp_bits(2),"nvfp4",none,s));
+        OK(mlx_vector_array_get(&pw,qv,0));
+        OK(mlx_vector_array_get(&sw,qv,1));
+        OK(mlx_vector_array_free(qv));
+        RUN(mlx_quantized_matmul(&y,x,pw,sw,none,false,mxfp_group(2),mxfp_bits(2),"nvfp4",s));
+        release(sw); release(pw);
+    }
+    release(x); release(w);
+}
+
 // FORM: dequantize seeds=1 rank=2..2 param=-
 static void f_dequantize(const row *r) {
     mlx_array packed,scales,biases;

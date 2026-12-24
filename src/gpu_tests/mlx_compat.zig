@@ -3613,6 +3613,41 @@ test "gpu: #1468 a new stream and each thread's default stream have their own id
     try std.testing.expect(m.mlx_stream_equal(m.mlx_default_gpu_stream_new(), main_default));
 }
 
+// Stock refuses this at the eval ("There is no Stream(gpu, N) in current thread."). Our streams accept every thread.
+test "gpu: #1484 two threads that work on one stream at once both get right values" {
+    const m = qs.mlx;
+    const Worker = struct {
+        fn run(s: m.mlx_stream, seed: f32, right: *usize) void {
+            for (0..200) |i| {
+                const v = seed + @as(f32, @floatFromInt(i));
+                const x = test_operands.mlxValues(&.{ v, 2 * v, 3 * v }, &.{3}, .float32);
+                defer _ = m.mlx_array_free(x);
+                var y = m.mlx_array_new();
+                defer _ = m.mlx_array_free(y);
+                var z = m.mlx_array_new();
+                defer _ = m.mlx_array_free(z);
+                if (m.mlx_add(&y, x, x, s) != 0 or m.mlx_multiply(&z, y, x, s) != 0 or m.mlx_array_eval(z) != 0) return;
+                const got = m.mlx_array_data_float32(z) orelse return;
+                for (0..3) |j| {
+                    const want = v * @as(f32, @floatFromInt(j + 1));
+                    if (got[j] != 2 * want * want) return;
+                }
+                right.* += 1;
+            }
+        }
+    };
+    const s = m.mlx_stream_new_device(m.mlx_device_new_type(.gpu, 0));
+    var right: [2]usize = @splat(0);
+    const a = try std.Thread.spawn(.{}, Worker.run, .{ s, 1, &right[0] });
+    const b = std.Thread.spawn(.{}, Worker.run, .{ s, 1000, &right[1] }) catch |e| {
+        a.join();
+        return e;
+    };
+    a.join();
+    b.join();
+    try std.testing.expectEqual([2]usize{ 200, 200 }, right);
+}
+
 test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, padding, overwrite, and empty/zero-byte refusal" {
     const m = qs.mlx;
     {
@@ -11279,6 +11314,54 @@ test "gpu: #1369 part3 Class B3 take_along_axis and put_along_axis zero-dim broa
     try std.testing.expectEqual(@as(c_int, 1), m.mlx_array_dim(out, 0));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out, 1));
     try std.testing.expectEqual(@as(c_int, 4), m.mlx_array_dim(out, 2));
+}
+
+test "gpu: #1484 batched qvm_splitk quantized_matmul sums each batch entry on its own" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const alloc = std.testing.allocator;
+    const gs = m.mlx_optional_int.some(64);
+    const bits = m.mlx_optional_int.some(4);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    // K = 1024 splits into 8 partitions, K = 8256 into 32. Entry b holds the constant b + 1.
+    for ([_]usize{ 1024, 8256 }) |k| {
+        const host = try alloc.alloc(f32, 6 * k * 64);
+        defer alloc.free(host);
+        for (0..6) |b| @memset(host[b * k * 64 ..][0 .. k * 64], @floatFromInt(b + 1));
+        const wf = test_operands.mlxValues(host, &[_]c_int{ 2, 3, @intCast(k), 64 }, .float32);
+        defer _ = m.mlx_array_free(wf);
+        for ([_]m.mlx_dtype{ .float16, .bfloat16, .float32 }) |dt| {
+            var w = m.mlx_array_new();
+            defer _ = m.mlx_array_free(w);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&w, wf, dt, s));
+            var qv = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(qv);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&qv, w, gs, bits, "affine", none, s));
+            var part: [3]m.mlx_array = .{ m.mlx_array_new(), m.mlx_array_new(), m.mlx_array_new() };
+            defer for (part) |p| {
+                _ = m.mlx_array_free(p);
+            };
+            for (&part, 0..) |*p, i| try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(p, qv, i));
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x, &[_]c_int{ 2, 3, 2, @intCast(k) }, 4, dt, s));
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&y, x, part[0], part[1], part[2], false, gs, bits, "affine", s));
+            for ([_]c_int{ 2, 3, 2, 64 }, 0..) |want, ax| try std.testing.expectEqual(want, m.mlx_array_dim(y, @intCast(ax)));
+            var yf = m.mlx_array_new();
+            defer _ = m.mlx_array_free(yf);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&yf, y, .float32, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yf));
+            const got = m.mlx_array_data_float32(yf).?;
+            for (0..6) |b| {
+                const want: f32 = @floatFromInt(k * (b + 1));
+                for (got[b * 128 ..][0..128]) |v| try std.testing.expectApproxEqRel(want, v, if (dt == .bfloat16) @as(f32, 8e-3) else 1e-6);
+            }
+        }
+    }
 }
 
 test "gpu: #1369 part3 Class B2 quantized_matmul N-D batch broadcast and 1-bit affine" {

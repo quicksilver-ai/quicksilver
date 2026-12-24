@@ -22345,7 +22345,7 @@ fn qmmStockForMode(
         }
     };
     const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), m_rows, n_dim, k_dim };
-    if (plan.usesExternalQvmSplitKReduce()) {
+    if (plan.isQvmSplitK()) {
         // quantized.cpp:873, 890-945: pass 1 writes `[batch..., split_k, M, N]` partials, pass 2 sums axis -3.
         var inter_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
         var inter_nd: usize = 3;
@@ -22391,7 +22391,7 @@ fn qmmStockForMode(
     const partial_elems = try plan.scratchElems(m_rows, n_len);
     if (partial_elems == 0) return try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, spec, Runner.run, args);
     const partial_dims = [_]i32{std.math.cast(i32, partial_elems) orelse return ext.Error.InvalidShape};
-    const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = plan.partialDType() }, spec }, Runner.run, args);
+    const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, args);
     outs[0].release();
     return outs[1];
 }
