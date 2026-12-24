@@ -1180,6 +1180,96 @@ test "gpu: #1484 a shapeless compiled function returns constants of the shape it
     }
 }
 
+test "gpu: #1484 a view at an unaligned byte offset, bf16 prod on the CPU stream, and complex64 text match stock" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const gpu = m.mlx_default_gpu_stream_new();
+    const cpu = m.mlx_default_cpu_stream_new();
+    // bytes 0..63; bytes [start, start+16) viewed as int32 and read by a kernel.
+    var bytes = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bytes);
+    try ok(@as(c_int, 0), m.mlx_arange(&bytes, 0, 64, 1, .uint8, gpu));
+    const zero = test_operands.mlxValues(&.{0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(zero);
+    var zero_i = m.mlx_array_new();
+    defer _ = m.mlx_array_free(zero_i);
+    try ok(@as(c_int, 0), m.mlx_astype(&zero_i, zero, .int32, gpu));
+    for (0..8) |start| {
+        const lo = [_]c_int{@intCast(start)};
+        const hi = [_]c_int{@intCast(start + 16)};
+        var cut = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cut);
+        try ok(@as(c_int, 0), m.mlx_slice(&cut, bytes, &lo, 1, &hi, 1, &[_]c_int{1}, 1, gpu));
+        var ints = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ints);
+        try ok(@as(c_int, 0), m.mlx_view(&ints, cut, .int32, gpu));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try ok(@as(c_int, 0), m.mlx_add(&y, ints, zero_i, gpu));
+        try ok(@as(c_int, 0), m.mlx_array_eval(y));
+        const got = (m.mlx_array_data_int32(y) orelse return error.NoData)[0..4];
+        for (got, 0..) |v, i| {
+            var want: [4]u8 = undefined;
+            for (&want, 0..) |*b, j| b.* = @intCast(start + 4 * i + j);
+            try ok(std.mem.readInt(i32, &want, .little), v);
+        }
+    }
+    // A slice that is not contiguous: the same item size, and a smaller one, share the slice's own memory.
+    var grid = m.mlx_array_new();
+    defer _ = m.mlx_array_free(grid);
+    try ok(@as(c_int, 0), m.mlx_arange(&grid, 0, 24, 1, .int32, gpu));
+    try ok(@as(c_int, 0), m.mlx_reshape(&grid, grid, &[_]c_int{ 4, 6 }, 2, gpu));
+    var part = m.mlx_array_new();
+    defer _ = m.mlx_array_free(part);
+    try ok(@as(c_int, 0), m.mlx_slice(&part, grid, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 3, 5 }, 2, &[_]c_int{ 1, 1 }, 2, gpu));
+    try ok(@as(c_int, 0), m.mlx_array_eval(part));
+    for ([_]m.mlx_dtype{ .uint32, .uint16 }) |dt| {
+        var v2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v2);
+        try ok(@as(c_int, 0), m.mlx_view(&v2, part, dt, gpu));
+        const words: usize = if (dt == .uint16) 2 else 1;
+        try ok(@as(c_int, @intCast(3 * words)), m.mlx_array_dim(v2, 1));
+        const at: usize = if (dt == .uint16) @intFromPtr(m.mlx_array_data_uint16(v2)) else @intFromPtr(m.mlx_array_data_uint32(v2));
+        try ok(@intFromPtr(m.mlx_array_data_int32(part)), at);
+        // Read by a kernel: row 1 of the part is 14, 15, 16, whose high halves are 0.
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try ok(@as(c_int, 0), m.mlx_astype(&y, v2, .float32, gpu));
+        var c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c);
+        try ok(@as(c_int, 0), m.mlx_contiguous(&c, y, false, gpu));
+        try ok(@as(c_int, 0), m.mlx_array_eval(c));
+        const got = m.mlx_array_data_float32(c) orelse return error.NoData;
+        for (0..2) |row| for (0..3) |col| {
+            try ok(@as(f32, @floatFromInt(6 * (row + 1) + 2 + col)), got[(row * 3 + col) * words]);
+            if (words == 2) try ok(@as(f32, 0), got[(row * 3 + col) * words + 1]);
+        };
+    }
+    // 128 factors of 1 + 2^-7: 2.703125 when accumulated in f32 (stock's CPU).
+    const vals: [128]f32 = @splat(1.0078125);
+    const f = test_operands.mlxValues(&vals, &.{128}, .float32);
+    defer _ = m.mlx_array_free(f);
+    var b = m.mlx_array_new();
+    defer _ = m.mlx_array_free(b);
+    try ok(@as(c_int, 0), m.mlx_astype(&b, f, .bfloat16, gpu));
+    var p = m.mlx_array_new();
+    defer _ = m.mlx_array_free(p);
+    try ok(@as(c_int, 0), m.mlx_prod_axis(&p, b, 0, false, cpu));
+    try ok(m.mlx_dtype.bfloat16, m.mlx_array_dtype(p));
+    try ok(@as(c_int, 0), m.mlx_astype(&p, p, .float32, gpu));
+    var v: f32 = 0;
+    try ok(@as(c_int, 0), m.mlx_array_item_float32(&v, p));
+    try ok(@as(f32, 2.703125), v);
+
+    const c = test_operands.mlxValues(&.{ 1, -1, 0.5, 2, -3, -0.0 }, &.{3}, .complex64);
+    defer _ = m.mlx_array_free(c);
+    var str = m.mlx_string_new();
+    defer _ = m.mlx_string_free(str);
+    try ok(@as(c_int, 0), m.mlx_array_tostring(&str, c));
+    // -0.0 >= 0, so stock writes '+' and then the value's own sign.
+    try std.testing.expectEqualStrings("array([1-1j, 0.5+2j, -3+-0j], dtype=complex64)", std.mem.span(m.mlx_string_data(str)));
+}
+
 test "gpu: #1484 einsum contracts through a scalar intermediate" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;

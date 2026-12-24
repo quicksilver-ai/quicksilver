@@ -12844,22 +12844,47 @@ pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) 
     }
     const dev_src = src.asDevice("view") orelse return failDeviceBox("mlx_view", src.toArray());
     const new_dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    const base_box = ensureContiguousBox(dev_src) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    defer base_box.release();
-    const old_bs = base_box.meta().dtype.byteSize();
+    const old_bs = dev_src.meta().dtype.byteSize();
     const new_bs = new_dt.byteSize();
-    var dims = base_box.meta().shape;
-    const nd = base_box.meta().ndim;
+    var l = dev_src.layout();
+    const nd: usize = l.ndim;
     if (nd == 0) {
         if (old_bs != new_bs) return failOp("mlx_view", "invalid argument", &.{a});
     } else {
-        const last_bytes = @as(usize, @intCast(dims[nd - 1])) * old_bs;
+        const last_bytes = @as(usize, @intCast(l.shape[nd - 1])) * old_bs;
         if ((last_bytes % new_bs) != 0) return failOp("mlx_view", "invalid argument", &.{a});
-        dims[nd - 1] = @intCast(last_bytes / new_bs);
+        l.shape[nd - 1] = @intCast(last_bytes / new_bs);
     }
-    const nt = base_box.viewBaseTensor().reinterpretDType(dims[0..nd], new_dt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    const view = makeViewBox(base_box, nt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    assignResult(res, view);
+    // Stock's View::eval_gpu (primitives.cpp:492): share the buffer, with its strides, when the item size stays,
+    // when it shrinks over a contiguous last axis, or when the array is row contiguous, and the byte offset is a
+    // multiple of the new item size. Only a larger item can miss that offset.
+    var share = old_bs == new_bs or (new_bs < old_bs and l.strides[nd - 1] == 1) or l.flags.row_contiguous;
+    if (share and new_bs > old_bs) {
+        dev_src.materializeIfLazy() catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+        share = dev_src.viewBaseTensor().byteOffset() % new_bs == 0;
+    }
+    if (!share) {
+        const base_box = copyBoxContiguous(dev_src) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+        defer base_box.release();
+        const nt = base_box.viewBaseTensor().reinterpretDType(l.shape[0..nd], new_dt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+        assignResult(res, makeViewBox(base_box, nt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a}));
+        return 0;
+    }
+    if (old_bs != new_bs) {
+        for (l.strides[0 .. nd - 1]) |*st| st.* = @divTrunc(st.* * @as(i64, @intCast(old_bs)), @as(i64, @intCast(new_bs)));
+        if (new_bs < old_bs) l.strides[nd - 1] = 1;
+        l.data_size = l.data_size * old_bs / new_bs;
+        // The last axis's size can change contiguity.
+        const c = checkContiguityLayout(l.shapeSlice(), l.stridesSlice());
+        l.flags.row_contiguous = c.row_contiguous;
+        l.flags.col_contiguous = c.col_contiguous;
+        if (c.row_contiguous or c.col_contiguous) {
+            l.flags.contiguous = true;
+            l.data_size = l.elemCount();
+        }
+    }
+    const view = makeLogicalViewWithOffset(src, l, dtype, 0) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+    assignLogicalResult(res, view);
     return 0;
 }
 
@@ -17475,6 +17500,20 @@ fn runStockReduceAxes(
     const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
     if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
+
+    if (comptime op == .sum or op == .prod) {
+        // Stock's CPU reductions accumulate bf16 in f32 (`ReductionAccumulator`, cpu/reduce.cpp:73); its GPU ones don't.
+        if (isCpuStream(s) and src.meta().dtype == .bfloat16 and axes_num != 0) {
+            var wide = mlx_array_new();
+            defer _ = mlx_array_free(wide);
+            var out = mlx_array_new();
+            defer _ = mlx_array_free(out);
+            if (mlx_astype(&wide, a, .float32, s) != 0) return failOpInner(op_name, &.{a});
+            const rc = runStockReduceAxes(op_name, &out, wide, axes, axes_num, keepdims, op, s);
+            if (rc != 0) return rc;
+            return mlx_astype(res, out, .bfloat16, s);
+        }
+    }
 
     if (axes_num == 0) {
         if (op == .and_ or op == .or_) return mlx_astype(res, a, .bool_, s);
