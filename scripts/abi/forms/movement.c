@@ -715,11 +715,15 @@ static void f_layout_value(const row *r) { mlx_array y=layout_op(r,r->param); em
 // Two-call op-then-sum parity across transposed, broadcast and reversed inputs (#1441).
 // op = param / 3: 0=copy, 1=compare(less), 2=logical(logical_and), 3=unary(exp), 4=binary(add), 5=cast(astype).
 // lay = param % 3: 0=transposed, 1=broadcast, 2=reversed.
-// FORM: layout_op_sum seeds=1 rank=3..3 param=0..20
+// 18..20: tril, triu, pad on a transposed input.
+// 21..23: ternary (where) with condition and both values in layout (param - 21).
+// 24..26: slice_update over the whole array with an update in layout (param - 24): MLX returns the
+//         update itself (ops.cpp:910-913), so the sum reads the update's layout.
+// FORM: layout_op_sum seeds=1 rank=3..3 param=0..26
 static void f_layout_op_sum(const row *r) {
     note_input(r,r->dt);
-    int op=r->param<18 ? r->param/3 : r->param;
-    int lay=r->param<18 ? r->param%3 : 0;
+    int op=r->param<18 ? r->param/3 : r->param>=24 ? 24 : r->param>=21 ? 21 : r->param;
+    int lay=r->param<18 ? r->param%3 : r->param>=24 ? r->param-24 : r->param>=21 ? r->param-21 : 0;
     mlx_array x={0}, v=mlx_array_new(), y=mlx_array_new(), f=mlx_array_new(), t=mlx_array_new();
     if(lay==0) {
         x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value);
@@ -758,6 +762,22 @@ static void f_layout_op_sum(const row *r) {
             mlx_array z=mlx_array_new_float(0.0f);
             OK(mlx_pad(&y,v,NULL,0,NULL,0,NULL,0,z,"edge",s));
             release(z);
+            break;
+        }
+        case 21: {
+            mlx_array c=mlx_array_new(), w=mlx_array_new(), z=mlx_array_new_float(0.0f);
+            OK(mlx_greater(&c,v,z,s));
+            OK(mlx_negative(&w,v,s));
+            OK(mlx_where(&y,c,v,w,s));
+            release(c); release(w); release(z);
+            break;
+        }
+        case 24: {
+            int vdims[3]={lay==0 ? r->dims[2] : r->dims[0], r->dims[1], lay==0 ? r->dims[0] : r->dims[2]};
+            mlx_array src=make_with(r->dt,vdims,3,r->seeds[0]+1,signed_value);
+            int st[3]={0,0,0}, sp[3]={vdims[0],vdims[1],vdims[2]}, sd[3]={1,1,1};
+            OK(mlx_slice_update(&y,src,v,st,3,sp,3,sd,3,s));
+            release(src);
             break;
         }
         default: exit(3);

@@ -13635,6 +13635,37 @@ pub fn mlx_slice(
     return 0;
 }
 
+/// `normalize_slice` + `ops.cpp:910-913`: no negative step and a slice shape equal to `src`'s shape.
+/// Such a slice_update is the update itself in MLX, never a SliceUpdate.
+fn sliceCoversSource(
+    src_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+) bool {
+    const src = deviceBoxFromArr("slice_update", src_arr) orelse return false;
+    if (src.storage == .empty) return false;
+    const m = src.meta();
+    const nd: usize = m.ndim;
+    if (nd == 0 or start_num != nd or stop_num != nd or strides_num != nd) return false;
+    const st_p = start orelse return false;
+    const sp_p = stop orelse return false;
+    const sr_p = strides orelse return false;
+    for (0..nd) |d| {
+        const dim: i64 = m.shape[d];
+        const step: i64 = sr_p[d];
+        if (step <= 0) return false;
+        const s0 = clampSliceIdx(st_p[d], dim);
+        const s1 = clampSliceIdx(sp_p[d], dim);
+        const len: i64 = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
+        if (len != dim) return false;
+    }
+    return true;
+}
+
 pub fn mlx_slice_update(
     res: *mlx_array,
     src_arr: mlx_array,
@@ -13648,8 +13679,10 @@ pub fn mlx_slice_update(
     s: mlx_stream,
 ) callconv(.c) c_int {
     // `a = slice_update(a, ...)`: assigning `res` ends the value `src_arr` holds, so its buffer can
-    // take the update in place, as MLX donates it (SliceUpdate::eval).
+    // take the update in place, as MLX donates it (SliceUpdate::eval). A slice that covers all of
+    // `src` never reaches SliceUpdate in MLX (ops.cpp:910-913), so it is not donated either.
     if (res.ctx != null and res.ctx == src_arr.ctx and
+        !sliceCoversSource(src_arr, start, start_num, stop, stop_num, strides, strides_num) and
         sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
     const src = deviceBoxFromArr("slice_update", src_arr) orelse return failDeviceBox("mlx_slice_update", src_arr);
     const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
@@ -13687,7 +13720,7 @@ pub fn mlx_slice_update(
             s0 = clampSliceIdx(st_p[d], dim);
             const s1 = clampSliceIdx(sp_p[d], dim);
             len = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
-            if (step != 1 or s0 != 0 or len != dim) full_overwrite = false;
+            if (len != dim) full_overwrite = false;
         } else {
             s0 = st_p[d];
             if (s0 < 0) s0 += dim;
@@ -13733,19 +13766,12 @@ pub fn mlx_slice_update(
     const upd_bcast = broadcastLayout(upd.layout(), slice_dims[0..nd]);
     const upd_bcast_strides = upd_bcast.strides;
 
-    // Full-overwrite fast path: skip redundant copy of `src` when the slice covers the entire tensor.
+    // `ops.cpp:910-913`: a slice with no negative step whose shape equals `src`'s returns the update
+    // itself, cast and broadcast to `src`'s shape, so the result has the update's layout (#1441).
     if (full_overwrite) {
-        var ut_bcast = upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-        ut_bcast.ndim = @intCast(nd);
-        ut_bcast.shape = slice_dims;
-        ut_bcast.strides = upd_bcast_strides;
-        const RunnerCopy = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
-                return encodeTensorCopy(ctx, enc, st, outs[0].outputTensor());
-            }
-        };
-        const out_full = encodeOpAlloc1(&.{upd}, .{ .dims = src.meta().shapeSlice(), .dt = src.meta().dtype }, RunnerCopy.run, .{ut_bcast}) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-        assignResult(res, out_full);
+        var dst_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..nd) |d| dst_shape[d] = @intCast(slice_dims[d]);
+        if (mlx_broadcast_to(res, arrFromBox(upd), &dst_shape, nd, s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
         return 0;
     }
 
