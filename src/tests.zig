@@ -17468,6 +17468,17 @@ test {
     _ = @import("memory_budget_owner_tests.zig");
 }
 
+test "mlx_compat: #1514 kv_alloc scope: take closes the rule until leave" {
+    const kv = qs.mlx.kv_alloc;
+    const outer = kv.enter(.grow);
+    defer kv.leave(outer);
+    const got = kv.take();
+    try std.testing.expectEqual(kv.Rule.grow, got.?);
+    try std.testing.expectEqual(@as(?kv.Rule, null), kv.take());
+    kv.leave(got);
+    try std.testing.expectEqual(kv.Rule.grow, kv.take().?);
+}
+
 test "random keys: one sequence per thread, seeding one leaves the others alone" {
     const RandomSequence = qs.mlx.RandomSequence;
     const T = struct {
@@ -18543,6 +18554,259 @@ test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2
         try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{ 4, 0 }, &.{ 1, 1 }, 1));
         try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{4}, &.{1}, 0));
     }
+}
+
+test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and free-on-release" {
+    const FakeExact = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var adds: std.atomic.Value(usize) = .init(0);
+        var removes: std.atomic.Value(usize) = .init(0);
+        var flushes: std.atomic.Value(usize) = .init(0);
+        var freed_ptrs: std.atomic.Value(usize) = .init(0);
+        var alloc_lens_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+        var alloc_map: [64]struct { ptr: usize = 0, len: usize = 0 } = @splat(.{});
+
+        fn reset() void {
+            adds.store(0, .release);
+            removes.store(0, .release);
+            flushes.store(0, .release);
+            freed_ptrs.store(0, .release);
+            _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
+            defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
+            alloc_map = @splat(.{});
+        }
+
+        fn resAdd(_: *anyopaque, _: *anyopaque) void {
+            _ = adds.fetchAdd(1, .monotonic);
+        }
+        fn resRemove(_: *anyopaque, _: *anyopaque) void {
+            _ = removes.fetchAdd(1, .monotonic);
+        }
+        fn resCommit(_: *anyopaque) void {}
+        fn flushCb(_: *anyopaque) void {
+            _ = flushes.fetchAdd(1, .acq_rel);
+        }
+
+        var fail_alloc: std.atomic.Value(bool) = .init(false);
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            if (fail_alloc.load(.acquire)) return qs.Error.OutOfMemory;
+            // Allocate metadata-only slice capped at 64 KiB backing while reporting logical `len`
+            // so 16+ MiB backpressure tests do not burn host RAM in headless unit tests.
+            const host_len = @min(len, 64 * 1024);
+            const slice = std.heap.c_allocator.alloc(u8, host_len) catch return qs.Error.OutOfMemory;
+            _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
+            defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
+            for (&alloc_map) |*slot| {
+                if (slot.ptr == 0) {
+                    slot.* = .{ .ptr = @intFromPtr(slice.ptr), .len = host_len };
+                    break;
+                }
+            }
+            return .{ .raw = @ptrCast(slice.ptr), .host_ptr = slice.ptr, .len = len, .domain = domain };
+        }
+
+        fn bufRelease(raw: *anyopaque) void {
+            const addr = @intFromPtr(raw);
+            var host_len: usize = 0;
+            {
+                _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
+                defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
+                for (&alloc_map) |*slot| {
+                    if (slot.ptr == addr) {
+                        host_len = slot.len;
+                        slot.* = .{};
+                        break;
+                    }
+                }
+            }
+            if (host_len > 0) {
+                const p: [*]u8 = @ptrCast(raw);
+                std.heap.c_allocator.free(p[0..host_len]);
+                _ = freed_ptrs.fetchAdd(1, .acq_rel);
+            }
+        }
+
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = resAdd,
+            .residencyRemove = resRemove,
+            .residencyCommit = resCommit,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+    FakeExact.reset();
+
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16 * 1024, .host);
+    try prof.setField(std.testing.allocator, .total_memory_bytes, 4 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 2 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 2 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .unified_memory, true, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    const dev: qs.Device = .{
+        .vt = &FakeExact.vt,
+        .raw = @ptrCast(&FakeExact.dev_raw),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .matrix_accel = .none },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &FakeExact.vt, .raw = @ptrCast(&FakeExact.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, FakeExact.resAdd, FakeExact.resRemove, FakeExact.resCommit, &facts.ledger);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    var active_bytes = std.atomic.Value(usize).init(0);
+    var memory_limit = std.atomic.Value(usize).init(512 * 1024 * 1024);
+    var flush_dummy: u8 = 0;
+    pool.setBackpressure(&active_bytes, &memory_limit, @ptrCast(&flush_dummy), &FakeExact.flushCb);
+
+    // 1. Page-exact rounding: 16 MiB + 1 byte -> 16 MiB + 16 KiB (NOT 24 MiB slab class).
+    const req1: usize = 16 * 1024 * 1024 + 1;
+    const expected1: usize = 16 * 1024 * 1024 + 16 * 1024;
+    const pb_exact = try pool.acquireExact(req1, .idle);
+    try std.testing.expect(pb_exact.exact);
+    try std.testing.expectEqual(qs.pool.UNPOOLED_CLASS, pb_exact.class_idx);
+    try std.testing.expect(!pb_exact.from_pool);
+    try std.testing.expectEqual(@as(u64, 0), pb_exact.wide_gen);
+    try std.testing.expectEqual(expected1, pb_exact.capacity);
+    try std.testing.expectEqual(req1, pb_exact.requested);
+    try std.testing.expectEqual(expected1, pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expect(pb_exact.buf.isWired());
+    try std.testing.expectEqual(@as(u64, expected1), facts.ledger.snapshot().reserved);
+
+    // Normal acquire and acquireExactIdle (weights) keep exact == false.
+    const norm_req: usize = 1024 * 1024 + 1;
+    const pb_norm = try pool.acquireForGpu(norm_req);
+    try std.testing.expect(!pb_norm.exact);
+    try std.testing.expectEqual(@as(usize, 1536 * 1024), pb_norm.capacity);
+    try std.testing.expectEqual(norm_req, pb_norm.requested);
+    try std.testing.expectEqual(@as(usize, 1536 * 1024), pool.kv_usage.large_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1536 * 1024 - norm_req), pool.kv_usage.large_waste.load(.monotonic));
+    const pb_weight = try pool.acquireExactIdle(64 * 1024);
+    try std.testing.expect(!pb_weight.exact);
+    try std.testing.expectEqual(qs.pool.UNPOOLED_CLASS, pb_weight.class_idx);
+
+    // 2. Release of exact buffer frees immediately (never pooled in live_pooled_bytes) and releases ledger.
+    const freed_before = FakeExact.freed_ptrs.load(.acquire);
+    pool.release(pb_exact);
+    try std.testing.expectEqual(freed_before + 1, FakeExact.freed_ptrs.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, pb_norm.capacity + pb_weight.capacity), facts.ledger.snapshot().reserved);
+
+    // Releasing normal slab pools it and decrements large_* counters; releasing weight frees it.
+    pool.release(pb_norm);
+    pool.release(pb_weight);
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.large_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.large_waste.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1536 * 1024), pool.pooledBytes());
+
+    // 3. Memory-limit backpressure fires on large exact miss when active + miss > memory_limit.
+    active_bytes.store(500 * 1024 * 1024, .release);
+    const flushes_before = FakeExact.flushes.load(.acquire);
+    const pb_bp = try pool.acquireExact(20 * 1024 * 1024, .idle);
+    try std.testing.expect(pb_bp.exact);
+    try std.testing.expectEqual(@as(usize, 20 * 1024 * 1024), pb_bp.capacity);
+    try std.testing.expect(FakeExact.flushes.load(.acquire) >= flushes_before + 1);
+    // Pooled slab was evicted under memory pressure.
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    pool.release(pb_bp);
+
+    // 4. Wide reserve bypass: exact acquire must not draw from wide_idle.
+    active_bytes.store(0, .release);
+    const arm_res = pool.wideReserveSet(1024 * 1024, &.{2 * 1024 * 1024});
+    try std.testing.expectEqual(@as(c_int, 0), arm_res.rc);
+    const pb_no_wide = try pool.acquireExact(1024 * 1024 + 4096, .idle);
+    try std.testing.expect(pb_no_wide.exact);
+    try std.testing.expectEqual(@as(u64, 0), pb_no_wide.wide_gen);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024 + 16 * 1024), pb_no_wide.capacity);
+    pool.release(pb_no_wide);
+    _ = pool.wideReserveSet(0, &.{});
+
+    // 5. Edge sizes (0, 16384, 16385, 32768), > 1 GiB request, alignUpChecked overflow, and failed alloc.
+    memory_limit.store(2 * 1024 * 1024 * 1024, .release);
+    const edge_cases = [_]struct { req: usize, want: usize }{
+        .{ .req = 0, .want = 16 * 1024 },
+        .{ .req = 16 * 1024, .want = 16 * 1024 },
+        .{ .req = 16 * 1024 + 1, .want = 32 * 1024 },
+        .{ .req = 32 * 1024, .want = 32 * 1024 },
+        .{ .req = 1024 * 1024 * 1024 + 4096, .want = 1024 * 1024 * 1024 + 16 * 1024 },
+    };
+    for (edge_cases) |ec| {
+        const pb = try pool.acquireExact(ec.req, .idle);
+        try std.testing.expect(pb.exact);
+        try std.testing.expectEqual(ec.want, pb.capacity);
+        try std.testing.expectEqual(ec.want, pool.kv_usage.kv_bytes.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 1), pool.kv_usage.kv_buffers.load(.monotonic));
+        pool.release(pb);
+        try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    }
+
+    // Overflow in alignUpChecked returns OutOfMemory with zero ledger/kv_usage leak.
+    try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(std.math.maxInt(usize), .idle));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
+
+    // Failed backend allocation returns OutOfMemory and leaves kv_usage & ledger at 0.
+    FakeExact.fail_alloc.store(true, .release);
+    defer FakeExact.fail_alloc.store(false, .release);
+    try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(64 * 1024, .idle));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
 }
 
 test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and passes inline-scalar patches to encReplayBatch" {

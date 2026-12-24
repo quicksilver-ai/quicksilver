@@ -125,6 +125,7 @@ pub const compile_groups = @import("compile_groups.zig");
 pub const compile_trace = @import("compile_trace.zig");
 pub const compile_kernel = @import("compile_kernel.zig");
 pub const order_window = @import("order_window.zig");
+pub const kv_alloc = @import("kv_alloc.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
 /// MLX's order, whatever the process default (`QUICKSILVER_MATH_ORDER`, `qs_ext_set_math_order`).
@@ -5156,6 +5157,89 @@ fn wrapPooledBox(
     return box;
 }
 
+/// `qs_mlx_kv_alloc_stats_t` of `include/quicksilver_ext.h`.
+pub const KvAllocStats = extern struct {
+    kv_bytes: u64 = 0,
+    kv_buffers: u64 = 0,
+    alloc_bytes: u64 = 0,
+    n_born: u64 = 0,
+    n_grow: u64 = 0,
+    n_rows: u64 = 0,
+    n_pad: u64 = 0,
+    n_copy: u64 = 0,
+    large_bytes: u64 = 0,
+    large_waste: u64 = 0,
+};
+
+pub fn kvAllocStats() KvAllocStats {
+    const lease = RuntimeOwner.tryAcquireExisting() orelse return .{};
+    defer lease.release();
+    const u = &lease.rt.pool.kv_usage;
+    return .{
+        .kv_bytes = u.kv_bytes.load(.monotonic),
+        .kv_buffers = u.kv_buffers.load(.monotonic),
+        .alloc_bytes = kv_alloc.allocBytes(),
+        .n_born = kv_alloc.allocs(.born),
+        .n_grow = kv_alloc.allocs(.grow),
+        .n_rows = kv_alloc.allocs(.rows),
+        .n_pad = kv_alloc.allocs(.pad),
+        .n_copy = kv_alloc.allocs(.copy),
+        .large_bytes = u.large_bytes.load(.monotonic),
+        .large_waste = u.large_waste.load(.monotonic),
+    };
+}
+
+/// A page-exact buffer for an output that a KV rule matched, or null when it is small enough for the pool.
+fn acquireKvOutput(rt: *Runtime, rule: kv_alloc.Rule, dims: []const i32, dt: ext.DType, need_bytes: usize) ext.Error!?root.pool.PooledBuf {
+    if (need_bytes < kv_alloc.MIN_BYTES or !rt.ctx.dev.env.kv_exact) return null;
+    const pb = try rt.pool.acquireExact(need_bytes, .idle);
+    const class = if (root.pool.sizeClassFor(need_bytes)) |c| root.pool.CLASS_SIZES[c] else need_bytes;
+    kv_alloc.note(rule, dims, dt, need_bytes, pb.capacity, class, rt.ctx.dev.env.kv_trace);
+    return pb;
+}
+
+/// With the trace on: a large pool output made from a KV array. Either it is a temporary, or a rule is missing.
+fn traceKvReader(inputs: []const *ArrayBox, spec: OutputSpec) void {
+    for (inputs) |ib| if (isKvBox(ib)) return kv_alloc.traceReader(ib.meta().shapeSlice(), spec.dims, spec.dt);
+}
+
+/// True for an array, or a view of one, that a KV rule gave its buffer.
+fn isKvBox(box: *ArrayBox) bool {
+    return switch (box.rootBox().storage) {
+        .pooled_buf => |p| p.pb.exact,
+        else => false,
+    };
+}
+
+/// True when `box` shows every element of its KV buffer. A copy of a part, such as one head or the filled prefix, is a
+/// temporary that can come at every step, so it stays in the pool.
+fn isWholeKvBox(box: *ArrayBox) bool {
+    return readsKvBox(box) and box.meta().elemCount() * box.meta().dtype.byteSize() == box.rootBox().meta().nbytes();
+}
+
+/// `isKvBox` for an operation about to read `box`. A cache with writes that still wait has no buffer yet, so they run first.
+fn readsKvBox(box: *ArrayBox) bool {
+    if (box.mat_state.load(.acquire) != 0) {
+        if (box.lazyFillScalar() != null) return false;
+        box.materializeIfLazy() catch return false; // The operation meets the same error and reports it.
+    }
+    return isKvBox(box);
+}
+
+/// `copyBoxForWrite` for a slice update, which is how a cache starts and is written.
+fn copyCacheForWrite(src: *ArrayBox) ext.Error!*ArrayBox {
+    const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
+    defer kv_alloc.leave(kv_scope);
+    return copyBoxForWrite(src);
+}
+
+/// A slice update writes into `src`: `born` for a zero fill nobody has read yet, `copy` for a KV array.
+fn kvRuleForWrite(src: *ArrayBox) ?kv_alloc.Rule {
+    if (src.lazyFillScalar()) |fill| return if (fill.bits == 0) .born else null;
+    if (src.mat_state.load(.acquire) != 0) return null;
+    return if (isWholeKvBox(src)) .copy else null;
+}
+
 fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     const need_bytes = pooledMinBytes(tmp_t.nbytes());
@@ -6021,6 +6105,8 @@ fn encodeOpImpl(
     if (comptime has_alloc) {
         std.debug.assert(outputs.len == 0 and alloc_specs.len == alloc_out.len);
     }
+    const kv_rule = kv_alloc.take();
+    defer kv_alloc.leave(kv_rule);
     if (compile_trace.shape_only != null) {
         if (comptime has_alloc) try shapeOnlyOutputs(alloc_specs, alloc_out);
         return;
@@ -6099,7 +6185,9 @@ fn encodeOpImpl(
             for (alloc_specs, 0..) |spec, i| {
                 const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
                 const need_bytes = pooledMinBytes(tmp_t.nbytes());
-                const pb = try rt.pool.acquireForGpuTimeline(need_bytes);
+                const kv = if (kv_rule) |rule| try acquireKvOutput(rt, rule, spec.dims, spec.dt, need_bytes) else null;
+                if (rt.ctx.dev.env.kv_trace and kv == null and need_bytes >= kv_alloc.MIN_BYTES) traceKvReader(inputs, spec);
+                const pb = kv orelse try rt.pool.acquireForGpuTimeline(need_bytes);
                 alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
                 spec.apply(alloc_out[i]);
                 n_alloc = i + 1;
@@ -13072,6 +13160,8 @@ pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: m
     {
         return mlx_array_set(res, a);
     }
+    const kv_scope = kv_alloc.enter(if (src.asDevice("contiguous")) |dev| (if (isWholeKvBox(dev)) .copy else null) else null);
+    defer kv_alloc.leave(kv_scope);
     const out = copyLogicalContiguous(src) catch |err_val| return failOpErr("mlx_contiguous", err_val, &.{a});
     assignLogicalResult(res, out);
     return 0;
@@ -13095,6 +13185,8 @@ pub fn mlx_copy(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
         return 0;
     }
     const dev = src.asDevice("copy") orelse return failDeviceBox("mlx_copy", src.toArray());
+    const kv_scope = kv_alloc.enter(if (isWholeKvBox(dev)) .copy else null);
+    defer kv_alloc.leave(kv_scope);
     const out = copyBoxStock(dev, dev.meta().dtype, false) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a});
     assignResult(res, out);
     return 0;
@@ -13323,6 +13415,8 @@ pub fn mlx_slice_update(
         if (appendSliceUpdate(src, upd, st_p, sp_p, sr_p)) return 0;
         if (src.mat_state.load(.acquire) != 0) {
             // A source made only now belongs to nobody else, so it needs no second buffer.
+            const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
+            defer kv_alloc.leave(kv_scope);
             src.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
             if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
         }
@@ -13345,7 +13439,7 @@ pub fn mlx_slice_update(
         return 0;
     }
 
-    const out = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+    const out = copyCacheForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     defer out.release();
 
     // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
@@ -13938,6 +14032,14 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
         return 0;
     }
 
+    // `concatenate([keys, zeros])` is how a KV cache grows. Read it before the inputs are filled below.
+    const zero_tail = blk: {
+        if (vec.items.items.len < 2) break :blk false;
+        const last = deviceBoxFromArr("concatenate_axis", vec.items.items[vec.items.items.len - 1]).?;
+        const fill = last.lazyFillScalar() orelse break :blk false;
+        break :blk fill.bits == 0 and last.meta().elemCount() != 0;
+    };
+
     // Stock MLX concatenate_gpu (`slicing.cpp:14-37`): copy each input into its disjoint output
     // slice via `copy_gpu_inplace(..., GeneralGeneral)` in ONE concurrent wave (zero inter-slice
     // barriers). Keep exact unpooled allocation when concatenating read-only/unpooled weight banks.
@@ -13968,14 +14070,19 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             n_active += 1;
             n_prep = n_active;
         }
-        var all_exact_weights = (tls_session == null and out_tmp.nbytes() >= 64 * 1024);
+        const is_kv = zero_tail or for (in_boxes[0..n_active]) |ib| {
+            if (isKvBox(ib)) break true;
+        } else false;
+        const kv_scope = kv_alloc.enter(if (is_kv) .grow else null);
+        defer kv_alloc.leave(kv_scope);
+        var all_exact_weights = (!is_kv and tls_session == null and out_tmp.nbytes() >= 64 * 1024);
         if (all_exact_weights) {
             for (in_boxes[0..n_active]) |ib| {
                 const rb = ib.rootBox();
                 const is_exact_weight = switch (rb.storage) {
                     .managed_payload => true,
                     .borrowed => |bw| bw.read_only,
-                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS,
+                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS and !p.pb.exact,
                     .standalone_buf => |sb| sb.tracked_bytes > 0,
                     else => false,
                 };
@@ -14125,7 +14232,7 @@ fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
         };
         box.retain();
     } else {
-        box = try copyBoxForWrite(u.src);
+        box = try copyCacheForWrite(u.src);
         errdefer box.release();
         try applySliceUpdate(box, first, nd);
     }
@@ -14765,6 +14872,59 @@ fn allocFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, src_b
 fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
     const bits: u64 = raw_bits_opt orelse fillBitsFromF64(dt, val_f64);
     return allocFillBoxScalar(dims, dt, dt, bits);
+}
+
+/// Explicit page-exact GPU array allocation (`#1514`): allocates an uninitialized GPU array
+/// backed by `SlabPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
+/// 16 KiB page-rounded, full ledger admission + backpressure + residency, freed on release).
+/// Refuses calls inside an active `NativeDirectSession` / capture session (`UnsupportedOperation`).
+pub fn qs_mlx_empty_exact(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype) callconv(.c) c_int {
+    if (tls_session != null) return failOpErr("qs_mlx_empty_exact", ext.Error.UnsupportedOperation, &.{});
+    if (shape_num > ext.types.MAX_DIMS) return failOp("qs_mlx_empty_exact", "ndim exceeds MAX_DIMS", &.{});
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    if (shape_num > 0) {
+        const sp = shape orelse return failOp("qs_mlx_empty_exact", "null shape pointer", &.{});
+        for (0..shape_num) |i| {
+            if (sp[i] < 0) return failOp("qs_mlx_empty_exact", "invalid argument", &.{});
+            dims[i] = @intCast(sp[i]);
+        }
+    }
+    const lease = RuntimeOwner.acquireOrInit() catch |err_val| return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    defer lease.release();
+    const rt = lease.rt;
+    const tmp_t = ext.Tensor.initContiguous(null, 0, null, dims[0..shape_num], dt) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    const need_bytes = pooledMinBytes(tmp_t.nbytes());
+    const pb = rt.pool.acquireExact(need_bytes, .idle) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    const out = wrapPooledBox(rt, pb, dims[0..shape_num], dt) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    assignResult(res, out);
+    return 0;
+}
+
+/// Returns true iff `arr`'s backing buffer was allocated on the `#1514` page-exact path (`PooledBuf.exact`).
+pub fn arrayIsExact(arr: mlx_array) bool {
+    const box = deviceBoxFromArr("arrayIsExact", arr) orelse return false;
+    const rb = box.rootBox();
+    return switch (rb.storage) {
+        .pooled_buf => |p| p.pb.exact,
+        else => false,
+    };
+}
+
+/// Returns the backing GPU buffer capacity in bytes for `arr`, or `0` if not backed by a pooled/exact buffer.
+pub fn arrayBackingCapacityForTest(arr: mlx_array) usize {
+    comptime {
+        if (!builtin.is_test) @compileError("arrayBackingCapacityForTest is test-only");
+    }
+    const box = deviceBoxFromArr("arrayBackingCapacityForTest", arr) orelse return 0;
+    const rb = box.rootBox();
+    return switch (rb.storage) {
+        .pooled_buf => |p| p.pb.capacity,
+        else => 0,
+    };
 }
 
 /// Allocate an uninitialized pooled array with zero GPU fill dispatch.
@@ -16198,6 +16358,8 @@ pub fn mlx_pad(
         return padComplex64(res, src_lb, mode_id, out_dims[0..nd], low_arr[0..nd], pad_value, s);
     }
     const src = src_lb.asDevice("pad") orelse return failDeviceBox("mlx_pad", a);
+    const kv_scope = kv_alloc.enter(if (isWholeKvBox(src)) .pad else null);
+    defer kv_alloc.leave(kv_scope);
 
     var pad_src_dt: ext.DType = src.meta().dtype;
     var pad_bits: u64 = 0;
@@ -20554,6 +20716,12 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         slice_i32[d] = @intCast(sp[d]);
         slice_total *= @intCast(sp[d]);
     }
+
+    // `keys[batch_indices]`: whole rows of a KV array. A gather inside a row is a read for attention, not a new cache.
+    const whole_rows = n_idx == 1 and axes_i32[0] == 0 and slice_i32[0] == 1 and nd > 1 and
+        std.mem.eql(i32, slice_i32[1..nd], src.meta().shape[1..nd]);
+    const kv_scope = kv_alloc.enter(if (whole_rows and readsKvBox(src)) .rows else null);
+    defer kv_alloc.leave(kv_scope);
 
     // Broadcast index arrays together (ops.cpp:3861)
     var b_dims: [ext.types.MAX_DIMS]c_int = @splat(1);

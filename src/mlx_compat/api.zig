@@ -341,6 +341,9 @@ pub const arrayWriteEpoch = raw.arrayWriteEpoch;
 pub const getContext = raw.getContext;
 pub const createArenaInActiveContext = raw.createArenaInActiveContext;
 pub const initBackend = raw.initBackend;
+pub const KvAllocStats = raw.KvAllocStats;
+pub const kvAllocStats = raw.kvAllocStats;
+pub const kv_alloc = raw.kv_alloc;
 pub const shutdown = raw.shutdown;
 pub const shutdownWithGlobalRegistry = raw.shutdownWithGlobalRegistry;
 pub const ArrayBox = raw.ArrayBox;
@@ -551,6 +554,9 @@ pub const mlx_tile = Wrap("mlx_tile", raw.mlx_tile).call;
 pub const mlx_repeat_axis = Wrap("mlx_repeat_axis", raw.mlx_repeat_axis).call;
 pub const mlx_repeat = Wrap("mlx_repeat", raw.mlx_repeat).call;
 pub const mlx_empty = Wrap("mlx_empty", raw.mlx_empty).call;
+pub const qs_mlx_empty_exact = Wrap("qs_mlx_empty_exact", raw.qs_mlx_empty_exact).call;
+pub const arrayIsExact = raw.arrayIsExact;
+pub const arrayBackingCapacityForTest = raw.arrayBackingCapacityForTest;
 pub const mlx_zeros = Wrap("mlx_zeros", raw.mlx_zeros).call;
 pub const mlx_zeros_like_dtype = Wrap("mlx_zeros_like_dtype", raw.mlx_zeros_like_dtype).call;
 pub const mlx_zeros_like = Wrap("mlx_zeros_like", raw.mlx_zeros_like).call;
@@ -1086,6 +1092,7 @@ const non_api_error_union_decls = [_][]const u8{
     "hostViewOf",
     "hostViewWithLayout",
     "initBackend",
+    "kvAllocStats",
     "makeComplexOrLogicalViewWithOffset",
     "makeHostComplex64Array",
     "markFastMetalKernelAppliedForTest",

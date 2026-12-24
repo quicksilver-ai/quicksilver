@@ -170,6 +170,8 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         "MLX_ENABLE_TF32",
         "MLX_DISABLE_COMPILE",
         "QUICKSILVER_COMPILE_WAIT",
+        "QUICKSILVER_KV_TRACE",
+        "QUICKSILVER_KV_EXACT",
     }) |key| {
         for ([_][]const u8{ "true", " 1", "2", "1 ", "1\r", "01", "1x" }) |bad| {
             diag = .{};
