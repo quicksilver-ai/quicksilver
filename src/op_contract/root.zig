@@ -79,7 +79,7 @@ pub fn pipelineKernelId(name: []const u8) u64 {
 /// or duplicate/colliding IDs.
 pub fn comptimeKernelIds(comptime names: []const [:0]const u8) []const u64 {
     comptime {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(2_000_000);
         if (names.len == 0) {
             @compileError("OpContract route kernel list must be non-empty");
         }
@@ -676,7 +676,7 @@ pub fn isExactSameView(a: ArgFacts, b: ArgFacts) bool {
 
 /// Comptime structural check for an `OpContract` declaration.
 pub fn assertValidDecl(comptime contract_ptr: anytype) void {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(2_000_000);
     const Contract = @typeInfo(@TypeOf(contract_ptr)).pointer.child;
     const Arg = Contract.ArgType;
     const Route = Contract.RouteType;
@@ -750,7 +750,7 @@ pub fn validate(
     const contract = contract_ptr.*;
 
     const route_kernel_ids: std.enums.EnumArray(Route, []const u64) = comptime blk: {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(2_000_000);
         var arr: std.enums.EnumArray(Route, []const u64) = undefined;
         for (std.enums.values(Route)) |r| {
             arr.set(r, comptimeKernelIds(contract.kernels.get(r)));
