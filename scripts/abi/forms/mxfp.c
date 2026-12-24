@@ -362,3 +362,162 @@ static void f_mxfp_refusals(const row *r) {
     release(w1d); release(w1d_q); release(s1d); release(w_u8); release(w_u8_3d);
     release(gs_scalar); release(out); OK(mlx_vector_array_free(qout));
 }
+
+static const char *qqmm_mode_name(int m) {
+    return m==0 ? "mxfp4" : m==1 ? "mxfp8" : "nvfp4";
+}
+static int qqmm_mode_gs(int m) { return m>=2 ? 16 : 32; }
+static int qqmm_mode_bits(int m) { return m==1 ? 8 : 4; }
+static void make_host_fp_quant(int m,const int *lead,int lead_nd,int K,int seed,mlx_array *wq,mlx_array *sc) {
+    int gs=qqmm_mode_gs(m), bits=qqmm_mode_bits(m);
+    int w_dims[4], s_dims[4];
+    size_t rows=1;
+    for(int i=0;i<lead_nd;i++) { w_dims[i]=lead[i]; s_dims[i]=lead[i]; rows*=(size_t)lead[i]; }
+    int kw=(K*bits)/32, ks=K/gs;
+    w_dims[lead_nd]=kw; s_dims[lead_nd]=ks;
+    uint32_t *wd=malloc(rows*(size_t)kw*sizeof(uint32_t));
+    uint8_t *sd=malloc(rows*(size_t)ks);
+    for(size_t i=0;i<rows*(size_t)kw;i++) {
+        uint32_t h=(uint32_t)((i*2654435761u)^(uint32_t)(seed*97+13));
+        if(bits==8) {
+            uint32_t wv=0;
+            for(int b=0;b<4;b++) {
+                uint8_t mag=(uint8_t)(16+((h>>(b*6))&0x3fu));
+                uint8_t sgn=(uint8_t)(((h>>(b*7+3))&1u)?0x80u:0u);
+                wv|=(uint32_t)(sgn|mag)<<(b*8);
+            }
+            wd[i]=wv;
+        } else wd[i]=h;
+    }
+    for(size_t i=0;i<rows*(size_t)ks;i++) {
+        uint32_t h=(uint32_t)((i*1103515245u)+(uint32_t)(seed*31+7));
+        sd[i]=(m>=2) ? (uint8_t)(0x28u+(h%24u)) : (uint8_t)(124u+(h%6u));
+    }
+    *wq=mlx_array_new_data(wd,w_dims,lead_nd+1,MLX_UINT32);
+    *sc=mlx_array_new_data(sd,s_dims,lead_nd+1,MLX_UINT8);
+    free(wd); free(sd);
+}
+
+// Extended qqmm coverage (#1468):
+// - rank 2: dims = {K, N} -> 1-D x[K], float w[N,K]
+// - rank 3: dims = {M, K, N} -> 2-D x[M,K], w[N,K] (float if param<10, pre-quantized if param>=10)
+// - rank 4: dims = {B, M, K, N} -> 3-D x[B,M,K], w[N,K] (float if param<10, pre-quantized if param>=10)
+// param % 10: 0=mxfp4, 1=mxfp8, 2=nvfp4, 3=nvfp4+global_scales.
+// FORM: qqmm_ext seeds=2 rank=2..4 param=0,1,2,3,10,11,12,13
+static void f_qqmm_ext(const row *r) {
+    int m=r->param%10, preq=r->param>=10;
+    const char *mode=qqmm_mode_name(m);
+    mlx_optional_int gs={qqmm_mode_gs(m),true}, bits={qqmm_mode_bits(m),true};
+    int K, N, x_dims[3], x_nd;
+    if(r->rank==2) { K=r->dims[0]; N=r->dims[1]; x_dims[0]=K; x_nd=1; }
+    else if(r->rank==3) { x_dims[0]=r->dims[0]; K=r->dims[1]; N=r->dims[2]; x_dims[1]=K; x_nd=2; }
+    else { x_dims[0]=r->dims[0]; x_dims[1]=r->dims[1]; K=r->dims[2]; N=r->dims[3]; x_dims[2]=K; x_nd=3; }
+    note_input(r,r->dt);
+    mlx_array x=make_mixed_float(r->dt,x_dims,x_nd,r->seeds[0]);
+    mlx_array gx=none, gw=none;
+    if(m==3) {
+        gx=mlx_array_new_data((float[]){12.5f},(int[]){1},1,MLX_FLOAT32);
+        gw=mlx_array_new_data((float[]){9.25f},(int[]){1},1,MLX_FLOAT32);
+    }
+    if(preq) {
+        mlx_array wq, sc;
+        make_host_fp_quant(m,(int[]){N},1,K,r->seeds[1],&wq,&sc);
+        RUN(mlx_qqmm(&y,x,wq,sc,gs,bits,mode,gx,gw,s));
+        release(wq); release(sc);
+    } else {
+        mlx_array w=make_mixed_float(r->dt,(int[]){N,K},2,r->seeds[1]);
+        RUN(mlx_qqmm(&y,x,w,none,gs,bits,mode,gx,gw,s));
+        release(w);
+    }
+    release(x);
+    if(m==3) { release(gx); release(gw); }
+}
+
+// Extended gather_qqmm coverage (#1468): dims = {E, M, K, N}; param = kind*10 + mode:
+// mode: 0=mxfp4, 1=mxfp8, 2=nvfp4, 3=nvfp4+global_scales.
+// kind: 0=float w + explicit lhs/rhs, 1=pre-quantized w + explicit lhs/rhs,
+//       2=pre-quantized w + sorted rhs only (M=1, B=16 -> rhs path when bf16+nvfp4+gs),
+//       3=pre-quantized w + 2-D batch indices [2,3].
+// FORM: gather_qqmm_ext seeds=2 rank=4..4 param=0..3,10..13,20..23,30..33
+static void f_gather_qqmm_ext(const row *r) {
+    int E=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3];
+    int kind=r->param/10, m=r->param%10;
+    const char *mode=qqmm_mode_name(m);
+    mlx_optional_int gs={qqmm_mode_gs(m),true}, bits={qqmm_mode_bits(m),true};
+    note_input(r,r->dt);
+    mlx_array gx=none, gw=none;
+    if(m==3) {
+        gx=mlx_array_new_data((float[]){12.5f},(int[]){1},1,MLX_FLOAT32);
+        gw=mlx_array_new_data((float[]){9.25f},(int[]){1},1,MLX_FLOAT32);
+    }
+    mlx_array x, li=none, ri=none;
+    bool sorted=false;
+    if(kind==2) {
+        int B=16;
+        x=make_mixed_float(r->dt,(int[]){B,M,K},3,r->seeds[0]);
+        uint32_t rd[16];
+        for(int i=0;i<B;i++) rd[i]=(uint32_t)((i*E)/B);
+        ri=mlx_array_new_data(rd,(int[]){B},1,MLX_UINT32);
+        sorted=true;
+    } else if(kind==3) {
+        x=make_mixed_float(r->dt,(int[]){E,M,K},3,r->seeds[0]);
+        uint32_t ld[6]={0,(uint32_t)(1%E),(uint32_t)(2%E),(uint32_t)(1%E),0,(uint32_t)(2%E)};
+        uint32_t rd[6]={(uint32_t)(2%E),0,(uint32_t)(1%E),0,(uint32_t)(2%E),(uint32_t)(1%E)};
+        li=mlx_array_new_data(ld,(int[]){2,3},2,MLX_UINT32);
+        ri=mlx_array_new_data(rd,(int[]){2,3},2,MLX_UINT32);
+    } else {
+        x=make_mixed_float(r->dt,(int[]){E,M,K},3,r->seeds[0]);
+        uint32_t ld[4]={(uint32_t)(E-1),0,(uint32_t)(1%E),(uint32_t)(2%E)};
+        uint32_t rd[4]={(uint32_t)(1%E),(uint32_t)(E-1),0,(uint32_t)(1%E)};
+        li=mlx_array_new_data(ld,(int[]){4},1,MLX_UINT32);
+        ri=mlx_array_new_data(rd,(int[]){4},1,MLX_UINT32);
+    }
+    if(kind==0) {
+        mlx_array w=make_mixed_float(r->dt,(int[]){E,N,K},3,r->seeds[1]);
+        RUN(mlx_gather_qqmm(&y,x,w,none,li,ri,gs,bits,mode,gx,gw,sorted,s));
+        release(w);
+    } else {
+        mlx_array wq, sc;
+        make_host_fp_quant(m,(int[]){E,N},2,K,r->seeds[1],&wq,&sc);
+        RUN(mlx_gather_qqmm(&y,x,wq,sc,li,ri,gs,bits,mode,gx,gw,sorted,s));
+        release(wq); release(sc);
+    }
+    release(x);
+    if(kind!=2) release(li);
+    release(ri);
+    if(m==3) { release(gx); release(gw); }
+}
+
+// Empty-input parity for mlx_qqmm and mlx_gather_qqmm (#1468/#1484):
+// param: 0=qqmm M=0, 1=qqmm N=0, 3=gather_qqmm M=0, 4=gather_qqmm empty indices.
+// (K=0 is covered in GPU tests; Stock MLX leaves K=0 output memory unwritten.)
+// FORM: qqmm_empty_1468 seeds=1 rank=1..1 param=0,1,3,4
+static void f_qqmm_empty_1468(const row *r) {
+    note_input(r,r->dt);
+    mlx_optional_int def={0};
+    if(r->param==0) {
+        mlx_array x=mlx_array_new_data(NULL,(int[]){0,64},2,r->dt);
+        mlx_array w=make_mixed_float(r->dt,(int[]){32,64},2,r->seeds[0]);
+        RUN_EMPTY(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
+        release(x); release(w);
+    } else if(r->param==1) {
+        mlx_array x=make_mixed_float(r->dt,(int[]){4,64},2,r->seeds[0]);
+        mlx_array w=mlx_array_new_data(NULL,(int[]){0,64},2,r->dt);
+        RUN_EMPTY(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
+        release(x); release(w);
+    } else if(r->param==3) {
+        mlx_array x=mlx_array_new_data(NULL,(int[]){2,0,64},3,r->dt);
+        mlx_array w=make_mixed_float(r->dt,(int[]){3,32,64},3,r->seeds[0]);
+        uint32_t ld[2]={0,1}, rd[2]={2,0};
+        mlx_array li=mlx_array_new_data(ld,(int[]){2},1,MLX_UINT32);
+        mlx_array ri=mlx_array_new_data(rd,(int[]){2},1,MLX_UINT32);
+        RUN_EMPTY(mlx_gather_qqmm(&y,x,w,none,li,ri,def,def,"mxfp4",none,none,false,s));
+        release(x); release(w); release(li); release(ri);
+    } else {
+        mlx_array x=make_mixed_float(r->dt,(int[]){2,2,64},3,r->seeds[0]);
+        mlx_array w=make_mixed_float(r->dt,(int[]){3,32,64},3,r->seeds[0]+1);
+        mlx_array ei=mlx_array_new_data(NULL,(int[]){0},1,MLX_UINT32);
+        RUN_EMPTY(mlx_gather_qqmm(&y,x,w,none,ei,ei,def,def,"mxfp4",none,none,false,s));
+        release(x); release(w); release(ei);
+    }
+}
