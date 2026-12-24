@@ -50,6 +50,7 @@ pub const Snapshot = struct {
     no_prewarm: bool,
     mlx_enable_tf32: bool,
     mlx_disable_compile: bool,
+    mlx_compile_wait: bool,
 };
 
 /// Single load-once state machine wrapping `qsenv.Memo(.libquicksilver)` plus the validated
@@ -111,6 +112,7 @@ pub const Memo = struct {
             .no_prewarm = cfg.get(.no_prewarm),
             .mlx_enable_tf32 = cfg.get(.mlx_enable_tf32),
             .mlx_disable_compile = cfg.get(.mlx_disable_compile),
+            .mlx_compile_wait = cfg.get(.mlx_compile_wait),
         };
     }
 
@@ -183,6 +185,12 @@ pub fn mlxEnableTf32() types.Error!bool {
 pub fn mlxDisableCompile() types.Error!bool {
     const memo = try loadProcessEnv();
     return memo.inner.cfg.get(.mlx_disable_compile);
+}
+
+/// Pre-object getter for `QUICKSILVER_COMPILE_WAIT`, loading the memo on first use.
+pub fn mlxCompileWait() types.Error!bool {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.mlx_compile_wait);
 }
 
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,

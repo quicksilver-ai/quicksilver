@@ -2082,6 +2082,9 @@ const Walker = struct {
             std.mem.endsWith(u8, self.rel_path, "mlx_compat/array_format.zig") or
             std.mem.endsWith(u8, self.rel_path, "mlx_compat/dtype_rules.zig") or
             // Bodies of exports that `mlx.zig` forwards to; callers still enter through api.zig.
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/compile_kernel.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/compile_recipes.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/compile_trace.zig") or
             std.mem.endsWith(u8, self.rel_path, "mlx_compat/linalg.zig") or
             std.mem.endsWith(u8, self.rel_path, "mlx_compat/ops_compositions.zig") or
             std.mem.endsWith(u8, self.rel_path, "mlx_compat/random_ext.zig") or

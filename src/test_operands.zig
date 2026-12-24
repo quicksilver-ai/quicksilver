@@ -170,6 +170,11 @@ pub fn mlxValuesF64(vals: []const f64, shape: []const c_int) qs.mlx.mlx_array {
     return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .float64);
 }
 
+/// A packed `mlx_array` with the given elements of any dtype. An empty shape gives a 0-D array.
+pub fn mlxElements(comptime T: type, vals: []const T, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
+    return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), dt);
+}
+
 pub fn allocOut(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedTensor {
     const n = numElems(shape);
     const nbytes = @max(@as(usize, 16), n * dt.byteSize());

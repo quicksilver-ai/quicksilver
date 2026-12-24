@@ -1,5 +1,9 @@
 Stock MLX 0.33.0 Metal Sources (`packages/mlx_stock_metal/`)
 
+`mlx/compile/eval_order.inc` is lines 182 to 297 of `mlx/transforms.cpp`, unmodified: the order in which MLX runs a graph.
+`mlx/compile/*.cpp` are the unmodified passes of the same MLX release that decide
+what `mx.compile` fuses. Only a test builds them. The same license applies.
+
 This package contains verbatim Metal headers and preamble sources extracted
 directly from Apple Inc.'s MLX 0.33.0 (`mlx-metal` wheel, pinned by SHA-256 in
 `scripts/ci/pins.tsv`), verified by `MANIFEST.sha256`, and distributed under
