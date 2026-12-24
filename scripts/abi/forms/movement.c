@@ -1522,3 +1522,62 @@ static void f_put_along_1484(const row *r) {
         release(gpu_out); release(val); release(idx); release(a);
     }
 }
+
+// #1457 MLX port follow-up parity rows:
+// 0: number_of_elements f16 single rounding (N=8283, inverted=true)
+// 1: copy(broadcast_to(ones(), [64,5])) -> add(c, c)
+// 2-4: abs/sign/square on bool
+// 5-6: floor/ceil on int32
+// 7: negative-step slice on axis 0 of [64,128] -> sum(axis=1)
+// 8: slice_update full-overwrite with scalar -> add(y, y)
+// 9: slice_update size-1 axis with step=5
+// FORM: followups_1457 seeds=0 rank=0..0 param=0..9
+static void f_followups_1457(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        mlx_array a=mlx_array_new();
+        OK(mlx_zeros(&a,(int[]){8283},1,MLX_FLOAT32,s));
+        RUN(mlx_number_of_elements(&y,a,(int[]){0},1,true,MLX_FLOAT16,s));
+        release(a);
+    } else if(p==1) {
+        static const float one=1.0f;
+        mlx_array sc=mlx_array_new_data(&one,NULL,0,MLX_FLOAT32), bc=mlx_array_new(), cp=mlx_array_new();
+        OK(mlx_broadcast_to(&bc,sc,(int[]){64,5},2,s));
+        OK(mlx_copy(&cp,bc,s));
+        RUN(mlx_add(&y,cp,cp,s));
+        release(cp); release(bc); release(sc);
+    } else if(p>=2 && p<=4) {
+        static const bool bv[5]={true,false,true,false,true};
+        mlx_array a=mlx_array_new_data(bv,(int[]){5},1,MLX_BOOL);
+        if(p==2) RUN(mlx_abs(&y,a,s));
+        else if(p==3) RUN(mlx_sign(&y,a,s));
+        else RUN(mlx_square(&y,a,s));
+        release(a);
+    } else if(p==5 || p==6) {
+        static const int32_t iv[5]={-7,-1,0,3,42};
+        mlx_array a=mlx_array_new_data(iv,(int[]){5},1,MLX_INT32);
+        if(p==5) RUN(mlx_floor(&y,a,s));
+        else RUN(mlx_ceil(&y,a,s));
+        release(a);
+    } else if(p==7) {
+        mlx_array ar=mlx_array_new(), mat=mlx_array_new(), rev=mlx_array_new();
+        OK(mlx_arange(&ar,0.0,64.0*128.0,1.0,MLX_FLOAT32,s));
+        OK(mlx_reshape(&mat,ar,(int[]){64,128},2,s));
+        OK(mlx_slice(&rev,mat,(int[]){63,0},2,(int[]){-65,128},2,(int[]){-1,1},2,s));
+        RUN(mlx_sum_axis(&y,rev,1,false,s));
+        release(rev); release(mat); release(ar);
+    } else if(p==8) {
+        static const float v=3.5f;
+        mlx_array base=mlx_array_new(), upd=mlx_array_new_data(&v,NULL,0,MLX_FLOAT32), su=mlx_array_new();
+        OK(mlx_zeros(&base,(int[]){4,5},2,MLX_FLOAT32,s));
+        OK(mlx_slice_update(&su,base,upd,(int[]){0,0},2,(int[]){4,5},2,(int[]){1,1},2,s));
+        RUN(mlx_add(&y,su,su,s));
+        release(su); release(upd); release(base);
+    } else {
+        static const float v=2.25f;
+        mlx_array base=mlx_array_new(), upd=mlx_array_new_data(&v,NULL,0,MLX_FLOAT32);
+        OK(mlx_zeros(&base,(int[]){1,5},2,MLX_FLOAT32,s));
+        RUN(mlx_slice_update(&y,base,upd,(int[]){0,0},2,(int[]){1,5},2,(int[]){5,1},2,s));
+        release(upd); release(base);
+    }
+}

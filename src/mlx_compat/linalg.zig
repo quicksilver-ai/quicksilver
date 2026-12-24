@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
 const host_libm = @import("host_libm.zig");
+const host_view = @import("host_view.zig");
+const HostView = host_view.HostView;
 
 const mlx_array = mlx.mlx_array;
 const mlx_vector_array = mlx.mlx_vector_array;
@@ -2158,7 +2160,8 @@ fn slogdetTyped(comptime T: type, a: mlx_array, s: mlx_stream) !struct { sign: m
         detSmallTyped(T, src, n, batches, raw_buf);
         for (0..batches) |b| {
             const v = raw_buf[b];
-            sign_buf[b] = if (std.math.isNan(v)) v else if (v > 0) 1.0 else if (v < 0) -1.0 else 0.0;
+            // Match Stock MLX `linalg.cpp:811` (`sign(raw)` -> `cpu/unary_ops.h:98`): NaN yields 0.
+            sign_buf[b] = if (v > 0) 1.0 else if (v < 0) -1.0 else 0.0;
             log_buf[b] = cLog(T, @abs(v));
         }
     } else {
@@ -2843,77 +2846,61 @@ pub fn mlx_linalg_cross(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int
 // ── CPU-stream Complex64 Indexing Helpers (Stock `mlx/backend/cpu/indexing.cpp`) ─
 
 pub const CpuIndexView = struct {
-    data: [*]const u8,
+    view: HostView,
     dtype: mlx_dtype,
-    ndim: usize,
-    shape: [MAX_DIMS]i32,
-    strides: [MAX_DIMS]i64,
 };
 
-fn readIndexAtOffset(dt: mlx_dtype, data: [*]const u8, off: i64) i64 {
-    const idx: usize = @intCast(off);
+fn readIndexPtr(dt: mlx_dtype, p: [*]const u8) i64 {
     return switch (dt) {
-        .uint8 => @as(i64, data[idx]),
-        .uint16 => @as(i64, @as([*]const u16, @ptrCast(@alignCast(data)))[idx]),
-        .uint32 => @as(i64, @as([*]const u32, @ptrCast(@alignCast(data)))[idx]),
-        .uint64 => @intCast(@as([*]const u64, @ptrCast(@alignCast(data)))[idx]),
-        .int8 => @as(i64, @as([*]const i8, @ptrCast(data))[idx]),
-        .int16 => @as(i64, @as([*]const i16, @ptrCast(@alignCast(data)))[idx]),
-        .int32 => @as(i64, @as([*]const i32, @ptrCast(@alignCast(data)))[idx]),
-        .int64 => @as([*]const i64, @ptrCast(@alignCast(data)))[idx],
-        .bool_ => if (data[idx] != 0) 1 else 0,
-        .float32 => @intFromFloat(@as([*]const f32, @ptrCast(@alignCast(data)))[idx]),
+        .uint8 => @as(i64, p[0]),
+        .uint16 => @as(i64, std.mem.readInt(u16, p[0..2], .little)),
+        .uint32 => @as(i64, std.mem.readInt(u32, p[0..4], .little)),
+        .uint64 => @intCast(std.mem.readInt(u64, p[0..8], .little)),
+        .int8 => @as(i64, @as(i8, @bitCast(p[0]))),
+        .int16 => @as(i64, std.mem.readInt(i16, p[0..2], .little)),
+        .int32 => @as(i64, std.mem.readInt(i32, p[0..4], .little)),
+        .int64 => std.mem.readInt(i64, p[0..8], .little),
+        .bool_ => if (p[0] != 0) 1 else 0,
+        .float32 => @intFromFloat(@as(f32, @bitCast(std.mem.readInt(u32, p[0..4], .little)))),
         else => 0,
     };
 }
 
-fn offsetNegIdx(raw: i64, dim_size: i32) i64 {
-    return if (raw < 0) raw + @as(i64, dim_size) else raw;
-}
-
-fn linearToStridedOffset(linear: usize, ndim: usize, shape: []const i32, strides: []const i64) i64 {
-    var rem = linear;
-    var off: i64 = 0;
-    var d = ndim;
-    while (d > 0) {
-        d -= 1;
-        const dim: usize = @intCast(shape[d]);
-        const coord = rem % dim;
-        rem /= dim;
-        off += @as(i64, @intCast(coord)) * strides[d];
-    }
-    return off;
+fn clampAxisIdx(raw: i64, dim_size: i64, slice_size: i64) i64 {
+    var v = if (raw < 0) raw + dim_size else raw;
+    const hi = dim_size - slice_size;
+    if (v < 0) v = 0 else if (v > hi) v = hi;
+    return v;
 }
 
 pub fn evalGatherComplex64Cpu(
-    src_ptr: [*]const u64,
-    src_shape: []const i32,
-    src_strides: []const i64,
+    src: HostView,
     indices: []const CpuIndexView,
     axes: []const i32,
     slice_sizes: []const i32,
-    dst_ptr: [*]u64,
+    dst: HostView,
     ind_size: usize,
     slice_size: usize,
 ) void {
-    const nd = src_shape.len;
+    const nd = src.ndim;
+    var slice_i64: [MAX_DIMS]i64 = @splat(0);
+    for (0..nd) |d| slice_i64[d] = slice_sizes[d];
     var out_idx: usize = 0;
     for (0..ind_size) |i| {
-        var src_base: i64 = 0;
+        var origin: [MAX_DIMS]i64 = @splat(0);
         for (indices, 0..) |iv, k| {
             const ax: usize = @intCast(axes[k]);
-            const idx_off = linearToStridedOffset(i, iv.ndim, iv.shape[0..iv.ndim], iv.strides[0..iv.ndim]);
-            const raw = readIndexAtOffset(iv.dtype, iv.data, idx_off);
-            const idx_val = offsetNegIdx(raw, src_shape[ax]);
-            src_base += idx_val * src_strides[ax];
+            const raw = readIndexPtr(iv.dtype, iv.view.bytes(i));
+            origin[ax] = clampAxisIdx(raw, src.shape[ax], slice_i64[ax]);
         }
         if (slice_size == 1) {
-            dst_ptr[out_idx] = src_ptr[@intCast(src_base)];
+            dst.set(u64, out_idx, src.getAt(u64, origin[0..nd]));
             out_idx += 1;
         } else {
-            for (0..slice_size) |j| {
-                const s_off = linearToStridedOffset(j, nd, slice_sizes[0..nd], src_strides[0..nd]);
-                dst_ptr[out_idx] = src_ptr[@intCast(src_base + s_off)];
+            const win = src.window(origin[0..nd], slice_i64[0..nd]) catch unreachable;
+            var it = win.iter();
+            while (it.next()) |sp| {
+                dst.set(u64, out_idx, @as(*const u64, @ptrCast(@alignCast(sp))).*);
                 out_idx += 1;
             }
         }
@@ -2921,35 +2908,20 @@ pub fn evalGatherComplex64Cpu(
 }
 
 pub fn evalGatherAxisComplex64Cpu(
-    src_ptr: [*]const u64,
-    src_shape: []const i32,
-    src_strides: []const i64,
+    src: HostView,
     idx_view: CpuIndexView,
     axis: usize,
-    dst_ptr: [*]u64,
+    dst: HostView,
     out_elems: usize,
 ) void {
-    const nd = src_shape.len;
-    const ax_size = src_shape[axis];
+    const nd = src.ndim;
+    const ax_size = src.shape[axis];
+    var coords: [MAX_DIMS]i64 = @splat(0);
     for (0..out_elems) |linear| {
-        var rem = linear;
-        var src_off: i64 = 0;
-        var idx_off: i64 = 0;
-        var d = nd;
-        while (d > 0) {
-            d -= 1;
-            const dim: usize = @intCast(idx_view.shape[d]);
-            const coord = rem % dim;
-            rem /= dim;
-            idx_off += @as(i64, @intCast(coord)) * idx_view.strides[d];
-            if (d != axis) {
-                src_off += @as(i64, @intCast(coord)) * src_strides[d];
-            }
-        }
-        const raw = readIndexAtOffset(idx_view.dtype, idx_view.data, idx_off);
-        const ax_idx = offsetNegIdx(raw, ax_size);
-        src_off += ax_idx * src_strides[axis];
-        dst_ptr[linear] = src_ptr[@intCast(src_off)];
+        idx_view.view.coordsOf(linear, coords[0..nd]);
+        const raw = readIndexPtr(idx_view.dtype, idx_view.view.bytes(linear));
+        coords[axis] = clampAxisIdx(raw, ax_size, 1);
+        dst.set(u64, linear, src.getAt(u64, coords[0..nd]));
     }
 }
 
@@ -2984,85 +2956,77 @@ fn applyComplexScatterOp(op: CpuScatterOp, dst: *u64, val_bits: u64) void {
 }
 
 pub fn evalScatterComplex64Cpu(
-    upd_ptr: [*]const u64,
-    upd_shape: []const i32,
-    upd_strides: []const i64,
+    upd: HostView,
     indices: []const CpuIndexView,
     axes: []const i32,
-    out_ptr: [*]u64,
-    out_shape: []const i32,
-    out_strides: []const i64,
+    out: HostView,
     idx_ndim: usize,
     op: CpuScatterOp,
 ) void {
-    const out_nd = out_shape.len;
-    const upd_nd = upd_shape.len;
+    const out_nd = out.ndim;
+    const upd_nd = upd.ndim;
     var ind_size: usize = 1;
-    for (0..idx_ndim) |d| ind_size *= @intCast(upd_shape[d]);
+    for (0..idx_ndim) |d| ind_size *= @intCast(upd.shape[d]);
     var upd_slice_size: usize = 1;
-    for (idx_ndim..upd_nd) |d| upd_slice_size *= @intCast(upd_shape[d]);
+    var slice_shape: [MAX_DIMS]i64 = @splat(0);
+    for (0..out_nd) |d| {
+        slice_shape[d] = upd.shape[idx_ndim + d];
+        upd_slice_size *= @intCast(slice_shape[d]);
+    }
+    var upd_coords: [MAX_DIMS]i64 = @splat(0);
+    var out_coords: [MAX_DIMS]i64 = @splat(0);
+    var slice_coords: [MAX_DIMS]i64 = @splat(0);
 
     for (0..ind_size) |i| {
-        var out_base: i64 = 0;
+        var origin: [MAX_DIMS]i64 = @splat(0);
         for (indices, 0..) |iv, k| {
             const ax: usize = @intCast(axes[k]);
-            const idx_off = linearToStridedOffset(i, iv.ndim, iv.shape[0..iv.ndim], iv.strides[0..iv.ndim]);
-            const raw = readIndexAtOffset(iv.dtype, iv.data, idx_off);
-            const idx_val = offsetNegIdx(raw, out_shape[ax]);
-            out_base += idx_val * out_strides[ax];
+            const raw = readIndexPtr(iv.dtype, iv.view.bytes(i));
+            origin[ax] = clampAxisIdx(raw, out.shape[ax], slice_shape[ax]);
         }
-        const upd_base = linearToStridedOffset(i, idx_ndim, upd_shape[0..idx_ndim], upd_strides[0..idx_ndim]);
+        // Prefix coordinates for `i` along `0..idx_ndim`.
+        var rem_i = i;
+        var kd = idx_ndim;
+        while (kd > 0) {
+            kd -= 1;
+            const dim: usize = @intCast(upd.shape[kd]);
+            upd_coords[kd] = @intCast(rem_i % dim);
+            rem_i /= dim;
+        }
         for (0..upd_slice_size) |j| {
             var rem = j;
-            var out_off = out_base;
-            var upd_off = upd_base;
             var d = out_nd;
             while (d > 0) {
                 d -= 1;
-                const dim: usize = @intCast(upd_shape[idx_ndim + d]);
-                const coord = rem % dim;
+                const dim: usize = @intCast(slice_shape[d]);
+                slice_coords[d] = @intCast(rem % dim);
                 rem /= dim;
-                out_off += @as(i64, @intCast(coord)) * out_strides[d];
-                upd_off += @as(i64, @intCast(coord)) * upd_strides[idx_ndim + d];
+                out_coords[d] = origin[d] + slice_coords[d];
+                upd_coords[idx_ndim + d] = slice_coords[d];
             }
-            applyComplexScatterOp(op, &out_ptr[@intCast(out_off)], upd_ptr[@intCast(upd_off)]);
+            const dst_ptr: *u64 = @ptrCast(@alignCast(out.bytesAt(out_coords[0..out_nd])));
+            applyComplexScatterOp(op, dst_ptr, upd.getAt(u64, upd_coords[0..upd_nd]));
         }
     }
 }
 
 pub fn evalScatterAxisComplex64Cpu(
-    upd_ptr: [*]const u64,
-    upd_strides: []const i64,
+    upd: HostView,
     idx_view: CpuIndexView,
-    out_ptr: [*]u64,
-    out_shape: []const i32,
-    out_strides: []const i64,
+    out: HostView,
     axis: usize,
     upd_elems: usize,
     op: CpuScatterOp,
 ) void {
-    const nd = out_shape.len;
-    const ax_size = out_shape[axis];
+    const nd = out.ndim;
+    const ax_size = out.shape[axis];
+    var coords: [MAX_DIMS]i64 = @splat(0);
     for (0..upd_elems) |linear| {
-        var rem = linear;
-        var out_off: i64 = 0;
-        var upd_off: i64 = 0;
-        var idx_off: i64 = 0;
-        var d = nd;
-        while (d > 0) {
-            d -= 1;
-            const dim: usize = @intCast(idx_view.shape[d]);
-            const coord = rem % dim;
-            rem /= dim;
-            upd_off += @as(i64, @intCast(coord)) * upd_strides[d];
-            idx_off += @as(i64, @intCast(coord)) * idx_view.strides[d];
-            if (d != axis) {
-                out_off += @as(i64, @intCast(coord)) * out_strides[d];
-            }
-        }
-        const raw = readIndexAtOffset(idx_view.dtype, idx_view.data, idx_off);
-        const ax_idx = offsetNegIdx(raw, ax_size);
-        out_off += ax_idx * out_strides[axis];
-        applyComplexScatterOp(op, &out_ptr[@intCast(out_off)], upd_ptr[@intCast(upd_off)]);
+        idx_view.view.coordsOf(linear, coords[0..nd]);
+        const val = upd.getAt(u64, coords[0..nd]);
+        const raw = readIndexPtr(idx_view.dtype, idx_view.view.bytes(linear));
+        coords[axis] = clampAxisIdx(raw, ax_size, 1);
+        const dst_ptr: *u64 = @ptrCast(@alignCast(out.bytesAt(coords[0..nd])));
+        applyComplexScatterOp(op, dst_ptr, val);
     }
 }

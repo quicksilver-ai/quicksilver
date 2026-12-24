@@ -14,31 +14,32 @@
 const std = @import("std");
 const ext = @import("../ext/root.zig");
 const mlx = @import("mlx.zig");
+const host_view = @import("host_view.zig");
+const HostView = host_view.HostView;
 
 /// The entries kept at each end of a summarized axis.
 pub const edge_items = 3;
 /// The significant digits of a float (the ostream default precision).
 const precision = 6;
 
-/// One array to print: `base` addresses element 0 and `strides` count elements.
+/// One array to print: its dtype and the host view of its elements.
 pub const View = struct {
     dtype: mlx.mlx_dtype,
-    shape: []const i32,
-    strides: []const i64,
-    base: [*]const u8,
+    host: HostView,
 };
 
 pub fn write(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View) std.mem.Allocator.Error!void {
     try out.appendSlice(gpa, "array(");
-    if (v.shape.len == 0) try writeValue(out, gpa, v, 0) else try writeAxis(out, gpa, v, 0, 0);
+    var coords: [host_view.MAX_DIMS]i64 = @splat(0);
+    if (v.host.ndim == 0) try writeValue(out, gpa, v, &coords) else try writeAxis(out, gpa, v, 0, &coords);
     try out.appendSlice(gpa, ", dtype=");
     try out.appendSlice(gpa, dtypeName(v.dtype));
     try out.append(gpa, ')');
 }
 
-fn writeAxis(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, axis: usize, offset: i64) std.mem.Allocator.Error!void {
-    const n: usize = @intCast(v.shape[axis]);
-    const last = axis + 1 == v.shape.len;
+fn writeAxis(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, axis: usize, coords: *[host_view.MAX_DIMS]i64) std.mem.Allocator.Error!void {
+    const n: usize = @intCast(v.host.shape[axis]);
+    const last = axis + 1 == v.host.ndim;
     try out.append(gpa, '[');
     var i: usize = 0;
     while (i < n) : (i += 1) {
@@ -47,18 +48,16 @@ fn writeAxis(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, 
             try out.appendSlice(gpa, "...");
             i = n - edge_items - 1;
         } else {
-            const at = offset + @as(i64, @intCast(i)) * v.strides[axis];
-            if (last) try writeValue(out, gpa, v, at) else try writeAxis(out, gpa, v, axis + 1, at);
+            coords[axis] = @intCast(i);
+            if (last) try writeValue(out, gpa, v, coords) else try writeAxis(out, gpa, v, axis + 1, coords);
         }
         if (i + 1 < n) try out.appendSlice(gpa, if (last) ", " else ",\n");
     }
     try out.append(gpa, ']');
 }
 
-fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, at: i64) std.mem.Allocator.Error!void {
-    const elem_bytes: i64 = @intCast(mlx.mlx_dtype_size(v.dtype));
-    const bytes: i64 = at * elem_bytes;
-    const p: [*]const u8 = if (bytes >= 0) v.base + @as(usize, @intCast(bytes)) else v.base - @as(usize, @intCast(-bytes));
+fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, coords: *const [host_view.MAX_DIMS]i64) std.mem.Allocator.Error!void {
+    const p: [*]const u8 = v.host.bytesAt(coords[0..v.host.ndim]);
     var buf: [32]u8 = undefined;
     const text: []const u8 = switch (v.dtype) {
         .bool_ => if (p[0] != 0) "true" else "false",

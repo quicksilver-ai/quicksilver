@@ -83,11 +83,16 @@ pub fn collapse_contiguous_dims(comptime N: usize, shape: []const i32, strides: 
     return out;
 }
 
+/// Single-array `collapse_contiguous_dims(shape, strides, size_cap)` (`mlx/backend/common/utils.cpp:84-117`).
+pub const collapse_contiguous_dims_1 = stock_reduce.collapse_contiguous_dims_1;
+
 /// `get_2d_grid_dims_common(shape, strides, divisor)` (mlx/backend/common/utils.cpp:185-247).
 pub fn get_2d_grid_dims_divisor(shape: []const i32, strides: []const i64, divisor_in: u64) ext.Error![2]u32 {
+    if (divisor_in == 0 or shape.len != strides.len or shape.len > MAX_DIMS) return ext.Error.InvalidShape;
     var divided: [MAX_DIMS]i32 = @splat(1);
     var remaining = divisor_in;
     for (shape, strides, 0..) |dim, st, i| {
+        if (dim <= 0) return ext.Error.InvalidShape;
         divided[i] = dim;
         if (st == 0) continue;
         const factor = std.math.gcd(@as(u64, @intCast(dim)), remaining);
@@ -107,7 +112,12 @@ pub fn get_2d_grid_dims_divisor(shape: []const i32, strides: []const i64, diviso
             divisor /= dim;
             continue;
         }
-        if (x * dim < uint_max) x *= dim else y *= dim;
+        const prod_x = std.math.mul(u64, x, dim) catch null;
+        if (prod_x != null and prod_x.? < uint_max) {
+            x = prod_x.?;
+        } else {
+            y = std.math.mul(u64, y, dim) catch return ext.Error.InvalidShape;
+        }
         if (divisor > 1) {
             if (x % divisor == 0) {
                 x /= divisor;
@@ -120,7 +130,10 @@ pub fn get_2d_grid_dims_divisor(shape: []const i32, strides: []const i64, diviso
     }
     if (x > uint_max or y > uint_max) return ext.Error.InvalidShape;
     if (y > x) std.mem.swap(u64, &x, &y);
-    if (divisor > 1) x = ((x + divisor - 1) / divisor) * divisor;
+    if (divisor > 1) {
+        const rounded = std.math.mul(u64, (x + divisor - 1) / divisor, divisor) catch return ext.Error.InvalidShape;
+        x = rounded;
+    }
     return .{ std.math.cast(u32, x) orelse return ext.Error.InvalidShape, @intCast(y) };
 }
 

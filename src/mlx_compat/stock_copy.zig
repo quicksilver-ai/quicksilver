@@ -19,6 +19,7 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_binary = @import("stock_binary.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 /// Stock MLX v0.33.0 `CopyType` (`mlx/backend/gpu/copy.h`).
 pub const CopyType = enum {
@@ -36,6 +37,7 @@ pub const CopyPlan = struct {
     dynamic: bool,
     wpt: u32,
     total: u64,
+    grid_2d: [2]u32 = .{ 0, 0 },
     collapsed: stock_binary.CollapsedBinary = .{},
     fn_buf: [64]u8 = @splat(0),
     fn_len: u8 = 0,
@@ -151,6 +153,22 @@ pub fn planCopy(
             @max(@as(u32, 1), 8 / @as(u32, @intCast(out_dt.byteSize())))
         else
             get_work_per_thread(out_dt, out_data_size);
+        if (plan.large) {
+            var row_st: [ext.types.MAX_DIMS]i64 = @splat(0);
+            const st_slice: []const i64 = if (strides_out.len == data_shape.len)
+                strides_out
+            else blk_st: {
+                var st: i64 = 1;
+                var d = data_shape.len;
+                while (d > 0) {
+                    d -= 1;
+                    row_st[d] = st;
+                    st *= data_shape[d];
+                }
+                break :blk_st row_st[0..data_shape.len];
+            };
+            plan.grid_2d = try stock_kernel.get_2d_grid_dims_divisor(data_shape, st_slice, plan.wpt);
+        }
         const s_pfx: []const u8 = switch (ctype) {
             .Scalar => if (plan.large) "s2" else if (plan.wpt > 1) "sn" else "s",
             .Vector => if (plan.large) "v2" else if (plan.wpt > 1) "vn" else "v",
@@ -170,31 +188,6 @@ pub fn planCopy(
     plan.fn_buf[written.len] = 0;
     plan.fn_len = @intCast(written.len);
     return plan;
-}
-
-/// Computes an exact 2D grid `(gx, gy)` for `copy_s2`/`copy_v2` (Stock `get_2d_grid_dims_common`).
-fn computeCopyV2Grid(total_elems: u64, wpt: u32) ?[2]u32 {
-    const nthreads: u64 = (total_elems + wpt - 1) / wpt;
-    if (nthreads == 0) return .{ 0, 0 };
-    if (nthreads <= std.math.maxInt(u32)) return .{ @intCast(nthreads), 1 };
-    if (wpt == 1) {
-        // Exact factorization required when N == 1 (copy_v2/copy_s2 skips tail guard).
-        var d: u64 = std.math.sqrt(nthreads);
-        while (d >= 2) : (d -= 1) {
-            if ((nthreads % d) == 0) {
-                const q = nthreads / d;
-                if (q <= std.math.maxInt(u32) and d <= std.math.maxInt(u32)) {
-                    return .{ @intCast(q), @intCast(d) };
-                }
-                return null;
-            }
-        }
-        return null;
-    }
-    const gx: u64 = 65536;
-    const gy: u64 = (nthreads + gx - 1) / gx;
-    if (gy > std.math.maxInt(u32)) return null;
-    return .{ @intCast(gx), @intCast(gy) };
 }
 
 // ---------------------------------------------------------------------------
@@ -221,15 +214,15 @@ fn comptimeCopyKernelList(comptime in_dt: ext.DType, comptime out_dt: ext.DType)
     comptime {
         @setEvalBranchQuota(100_000);
         const base_prefixes = [_][]const u8{
-            "s_copy", "v_copy", "s2_copy", "v2_copy",
-            "g1_copy", "g2_copy", "g3_copy", "gn2_copy",
+            "s_copy",       "v_copy",       "s2_copy",      "v2_copy",
+            "g1_copy",      "g2_copy",      "g3_copy",      "gn2_copy",
             "g1large_copy", "g2large_copy", "g3large_copy", "gn4large_copy",
         };
         const wpt_prefixes = [_][]const u8{ "sn_copy", "vn_copy" };
         const gg_prefixes = [_][]const u8{
-            "gg1_copy", "gg2_copy", "gg3_copy", "ggn2_copy",
-            "gg1large_copy", "gg2large_copy", "gg3large_copy", "ggn4large_copy",
-            "gg1_dynamic_copy", "gg2_dynamic_copy", "gg3_dynamic_copy", "ggn2_dynamic_copy",
+            "gg1_copy",              "gg2_copy",              "gg3_copy",              "ggn2_copy",
+            "gg1large_copy",         "gg2large_copy",         "gg3large_copy",         "ggn4large_copy",
+            "gg1_dynamic_copy",      "gg2_dynamic_copy",      "gg3_dynamic_copy",      "ggn2_dynamic_copy",
             "gg1large_dynamic_copy", "gg2large_dynamic_copy", "gg3large_dynamic_copy", "ggn4large_dynamic_copy",
         };
         const in_s = stock_binary.type_to_name(in_dt);
@@ -254,7 +247,7 @@ fn comptimeCopyKernelList(comptime in_dt: ext.DType, comptime out_dt: ext.DType)
 
 fn comptimeConcat3Z(comptime a: []const u8, comptime b: []const u8, comptime c: []const u8) [:0]const u8 {
     comptime {
-        var buf: [a.len + b.len + c.len :0]u8 = undefined;
+        var buf: [a.len + b.len + c.len:0]u8 = undefined;
         @memcpy(buf[0..a.len], a);
         @memcpy(buf[a.len .. a.len + b.len], b);
         @memcpy(buf[a.len + b.len .. a.len + b.len + c.len], c);
@@ -403,7 +396,8 @@ fn dispatchCopyAuthorized(
     }
 
     if (plan.large) {
-        const grid = computeCopyV2Grid(plan.total, plan.wpt) orelse return ext.Error.InvalidShape;
+        const grid = plan.grid_2d;
+        if (grid[0] == 0 or grid[1] == 0) return ext.Error.InvalidShape;
         var sz64: i64 = std.math.cast(i64, plan.total) orelse return ext.Error.InvalidShape;
         try enc.setValue(i64, &sz64, 2);
         const tg_x: u32 = @min(grid[0], pso.max_tg_threads);

@@ -318,3 +318,18 @@ static void f_mvnormal_1369(const row *r) {
     }
     release(mu); release(cv); release(key);
 }
+
+// #1457 small-matrix slogdet sign on NaN (0=2x2, 1=3x3): Stock sign(NaN) == 0.0.
+// FORM: slogdet_nan_1457 seeds=0 rank=0..0 param=0,1
+static void f_slogdet_nan_1457(const row *r) {
+    mlx_array a, l0=mlx_array_new();
+    if(r->param==0) {
+        const float m2[4]={NAN,1.0f,2.0f,3.0f};
+        a=mlx_array_new_data(m2,(int[]){2,2},2,MLX_FLOAT32);
+    } else {
+        const float m3[9]={NAN,1.0f,0.0f,2.0f,3.0f,1.0f,0.5f,-1.0f,2.0f};
+        a=mlx_array_new_data(m3,(int[]){3,3},2,MLX_FLOAT32);
+    }
+    RUN(mlx_linalg_slogdet(&y,&l0,a,cpu_s));
+    release(l0); release(a);
+}
