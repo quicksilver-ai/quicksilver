@@ -8,6 +8,9 @@ name: Quicksilver CI
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
     types: [checks_requested]
+  schedule:
+    # Daily full 8-arm parity run on main (catches any math-order arm divergence within 24h).
+    - cron: '0 8 * * *'
 
 # Pushes to main share one group: the running build finishes, and only the newest merge waits behind it.
 # GitHub cancels a waiting build when a newer merge replaces it. cancel-in-progress stays false for pushes,
@@ -401,8 +404,8 @@ jobs:
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
           echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
-      - name: Build `libquicksilver` (`qs_ext_*` C ABI)
-        run: zig build lib -Doptimize=ReleaseFast
+      - name: Build `libquicksilver` variants (`lib-ci` ext-only, MLX AOT, MLX JIT, metallibs)
+        run: zig build lib-ci -Doptimize=ReleaseFast
 
       - name: Verify C ABI header, Python & SwiftPM bindings (`quicksilver.h`, `bindings/python`, `bindings/swift`)
         run: |
@@ -410,9 +413,9 @@ jobs:
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" swift test --package-path bindings/swift
 
-      - name: Build and check partial MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
+      - name: Check partial MLX ABI `libquicksilver` (linked from shared AOT archive)
         run: |
-          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          cp -f zig-out/lib-mlx/libquicksilver.dylib zig-out/lib/libquicksilver.dylib
           git init -q "$RUNNER_TEMP/mlx-c"
           git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
           git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
@@ -547,9 +550,9 @@ jobs:
           PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
           PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
         run: |
-          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$RUNNER_TEMP/qs-jit"
-          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
-          zig build precompile-metallibs -Doptimize=ReleaseFast -Dprecompile-metal=true
+          mkdir -p "$RUNNER_TEMP/qs-jit/lib"
+          cp -f zig-out/lib-mlx-jit/libquicksilver.dylib "$RUNNER_TEMP/qs-jit/lib/libquicksilver.dylib"
+          cp -f zig-out/lib-mlx/libquicksilver.dylib zig-out/lib/libquicksilver.dylib
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
           scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
@@ -565,8 +568,11 @@ jobs:
               parity_args+=(--scope-rows "$PARITY_ROWS")
             fi
             echo "Scoped MLX parity: ${parity_args[*]}"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            parity_args+=(--all-arms)
+            echo "Scheduled full 8-arm MLX parity (event=${EVENT_NAME})"
           else
-            echo "Full MLX parity (event=${EVENT_NAME}, scope=${PARITY_SCOPE})"
+            echo "Full 2-arm + 6-canary MLX parity (event=${EVENT_NAME}, scope=${PARITY_SCOPE})"
           fi
           python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"

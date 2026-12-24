@@ -1,6 +1,6 @@
-# Fixed ~50-row smoke set for PR-scoped parity runs (#1427).
-# Always runs on every PR alongside the changed operation family's parity rows.
-# Main and batch-branch pushes always run the full parity-cases.tsv table.
+# Fixed ~75-row smoke/canary set for PR-scoped parity and non-default math-order canary arms (#1427).
+# Always includes compiled activations (softplus, relu, SwiGLU, GELU/GEGLU), slice, sort, FFT, and
+# fast-math/core op families. Daily scheduled main runs execute all 8 arms on the full table.
 id
 attention.bf16
 matmul_1d.f32.mv_2d_1d_small_m
@@ -68,3 +68,15 @@ custom.add
 load_safetensors.bf16
 save_safetensors.data_order.float32.2x3
 f64.binary.add.4x5
+mlx_log
+slice_dynamic.2d.bf16
+sort.stock.bn128.f32
+fftshift.last.float32.5x8
+fft1369.fftn.rader.17
+fft1369.rfftn.stockham.even.16
+fft1369.irfftn.stockham.even.16
+omlx.compile.nn_softplus
+omlx.compile.nn_relu.bf16
+omlx.compile.swiglu.shared_prefill
+omlx.compile.nn_gelu.bf16
+omlx.compile.geglu.gemma3_decode

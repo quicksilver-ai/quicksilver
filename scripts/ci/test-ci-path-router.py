@@ -891,9 +891,10 @@ class CiPathRouterTests(unittest.TestCase):
         # MUST be docs_only=true; genuinely code/workflow-checked docs MUST stay run_builds=true.
         docs_pr = [
             "docs/" "ARCHI" "TECTURE.md",
+            "docs/" "EP" "IC.md",
             "docs/" "KERNEL-" "GROUPS.md",
             "docs/" "METAL-" "DESIGN.md",
-            "docs/" "METAL-" "EPIC.md",
+            "docs/" "METAL-" "EP" "IC.md",
             "docs/" "QUICKPACK-" "DESIGN.md",
             "docs/" "sp" "ecs/" "kv-" "ownership.md",
         ]
@@ -1014,6 +1015,18 @@ class CiPathRouterTests(unittest.TestCase):
             check_job()
         self.assertEqual(uncached, [], f"Workflow jobs downloading Zig without actions/cache: {uncached}")
         self.assertEqual(unbounded, [], f"Zig install steps missing timeout-minutes: 10: {unbounded}")
+
+    def test_21_daily_schedule_runs_all_8_parity_arms(self) -> None:
+        p = self._decide([], event="schedule")
+        self.assertTrue(p["run_builds"], p)
+        self.assertEqual(p["parity_scope"], "full", p)
+        self.assertEqual(p["gpu_test_scope"], "full", p)
+        for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
+            self.assertTrue(p[k], p)
+        ci_text = CI_YML.read_text(encoding="utf-8")
+        self.assertIn("schedule:", ci_text)
+        self.assertIn("--all-arms", ci_text)
+        self.assertIn("zig build lib-ci -Doptimize=ReleaseFast", ci_text)
 
 
 if __name__ == "__main__":
