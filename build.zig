@@ -123,13 +123,6 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
     _ = run_flatten.addDepFileOutputArg("kernel_units.d");
     run_flatten.addArg("--preamble");
     run_flatten.addFileArg(b.path("src/mlx_compat/indexing_jit_preamble.metal"));
-    const mlx_preludes = b.addWriteFiles();
-    inline for (MLX_PRELUDES) |pre| {
-        comptime var src: []const u8 = "";
-        inline for (pre.headers) |h| src = src ++ "#include \"mlx/backend/metal/kernels/" ++ h ++ "\"\n";
-        run_flatten.addArg("--preamble");
-        run_flatten.addFileArg(mlx_preludes.add(pre.name ++ ".metal", src));
-    }
     for (unit_paths.items) |up| {
         run_flatten.addFileArg(b.path(up));
         run_flatten.addFileInput(b.path(up[0 .. up.len - ".unit".len]));
@@ -139,16 +132,6 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
         .flatten_mod = metal_flatten_mod,
     };
 }
-
-/// Vendored MLX headers in front of the fusion units that call MLX's functions (`fusion/src/mlx_references.zig`).
-const MLX_PRELUDES = [_]struct { name: []const u8, headers: []const []const u8 }{
-    .{ .name = "mlx_prelude_quantized", .headers = &.{
-        "utils.h", "steel/gemm/gemm.h", "quantized_utils.h", "quantized.h", "unary_ops.h", "binary_ops.h",
-    } },
-    .{ .name = "mlx_prelude_quantized_nax", .headers = &.{
-        "utils.h", "steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h", "unary_ops.h", "binary_ops.h",
-    } },
-};
 
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
@@ -1628,7 +1611,6 @@ pub fn build(b: *std.Build) void {
             run_gen_dev.addFileArg(b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit));
         }
     }
-    inline for (MLX_PRELUDES) |pre| run_gen_dev.addFileArg(kernel_units_gen.out_dir.path(b, pre.name ++ ".metal"));
     const fusion_metal_units_lp = gen_dev_dir.path(b, "fusion_metal_units.zig");
 
     // Single owner for R0 (`quicksilver` and all its shared leaves):
@@ -3741,52 +3723,33 @@ pub fn build(b: *std.Build) void {
     } else core.precompiled_metallibs; // same empty stub; a second byte-identical copy is one file in two modules
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
-    const gpu_test_imports = [_]std.Build.Module.Import{
-        .{ .name = "quicksilver", .module = qs_test_mod },
-        .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
-        .{ .name = "quickgroup_common", .module = kg_common_mod },
-        .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
-        .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
-        .{ .name = "quickgroup_elem", .module = kg_elem_mod },
-        .{ .name = "quickgroup_llm", .module = kg_llm_mod },
-        .{ .name = "quickgroup_ops", .module = kg_ops_mod },
-        .{ .name = "quickgroup_attn", .module = kg_attn_mod },
-        .{ .name = "quickgroup_formats", .module = kg_formats_mod },
-        .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
-        .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
-        .{ .name = "quickformats", .module = qf_mod },
-        .{ .name = "fsopen", .module = fsopen_mod },
-        .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
-        .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
-        .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },
-    };
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &gpu_test_imports,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+            .{ .name = "quickgroup_attn", .module = kg_attn_mod },
+            .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
+            .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
+            .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
+            .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },
+        },
     });
     gpu_test_mod.addAnonymousImport("parity_host_dependent.tsv", .{ .root_source_file = b.path("scripts/abi/parity-host-dependent.tsv") });
     const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
-    // The bit tests of the MLX fusions, then their microbenchmark.
-    const mlx_bench_options = b.addOptions();
-    mlx_bench_options.addOption(bool, "dry", b.option(bool, "bench-dry", "mlx-fusion-bench: run once, check the bits, print no times (default: false)") orelse false);
-    const mlx_bench_mod = b.createModule(.{
-        .root_source_file = b.path("src/gpu_tests/mlx_fusion_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &gpu_test_imports,
-    });
-    mlx_bench_mod.addOptions("bench_options", mlx_bench_options);
-    mlx_bench_mod.addAnonymousImport("parity_host_dependent.tsv", .{ .root_source_file = b.path("scripts/abi/parity-host-dependent.tsv") });
-    const mlx_bench_exe = addQsTest(b, "mlx-fusion-bench", mlx_bench_mod, if (filters.len > 0) filters else &.{ "fusion_mlx", "mlx_fusion_bench" });
-    b.step("mlx-fusion-bench-build", "Build zig-out/bin/mlx-fusion-bench without running it").dependOn(&b.addInstallArtifact(mlx_bench_exe, .{}).step);
-    const mlx_bench_run = b.addRunArtifact(mlx_bench_exe);
-    mlx_bench_run.has_side_effects = true;
-    b.step("mlx-fusion-bench", "Check the bits of the fused MLX kernels, then time them against the separate ones").dependOn(&mlx_bench_run.step);
-
     const gpu_build_step = b.step("gpu-test-build", "Build the Apple Silicon Metal GPU test binary");
     const install_gpu = b.addInstallArtifact(gpu_tests, .{});
     gpu_build_step.dependOn(&install_gpu.step);
@@ -4298,7 +4261,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ext_hdr_stale_neg.step);
     cabi_audit_step.dependOn(&run_ext_hdr_stale_neg.step);
 
-    const missing_qs_mlx_h = ext_hdr_neg_wf.add("quicksilver_ext_missing.h",
+    const missing_qs_mlx_h = ext_hdr_neg_wf.add(
+        "quicksilver_ext_missing.h",
         \\int qs_ext_init_backend(int backend_kind);
         \\int qs_ext_shutdown(void);
         \\const char* qs_ext_last_error(void);
@@ -4835,7 +4799,7 @@ pub fn build(b: *std.Build) void {
             "quickpack-e4-stage-test",
         }) catch @panic("OOM");
         if (target.result.os.tag == .macos) {
-            test_gate_steps.appendSlice(b.allocator, &.{ "objc-pool-bench", "mlx-fusion-bench" }) catch @panic("OOM");
+            test_gate_steps.append(b.allocator, "objc-pool-bench") catch @panic("OOM");
         }
 
         var unconfigured_test_paths: std.ArrayList([]const u8) = .empty;
@@ -4843,7 +4807,6 @@ pub fn build(b: *std.Build) void {
             unconfigured_test_paths.appendSlice(b.allocator, &.{
                 "src/gpu_tests/objc_pool_runtime_test.zig",
                 "src/gpu_tests/objc_pool_bench.zig",
-                "src/gpu_tests/mlx_fusion_bench.zig",
             }) catch @panic("OOM");
         }
         if (quicktok_mod_opt == null) {

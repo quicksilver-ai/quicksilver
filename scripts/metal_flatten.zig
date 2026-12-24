@@ -567,19 +567,6 @@ fn run(init: std.process.Init) !void {
         .category = "native_only",
         .ref = "-",
     });
-    // Two MLX matmuls and a SwiGLU in one dispatch: MLX's own functions, with their conversions.
-    try bf16_all.append(gpa, .{
-        .unit = "*_metal.metal",
-        .kernel = "qs_fus__mlx_q4_swiglu_nax_bf16",
-        .category = "stock_converts",
-        .ref = "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
-    });
-    try bf16_all.append(gpa, .{
-        .unit = "*_metal.metal",
-        .kernel = "qs_fus__mlx_q4_swiglu_qmv_bf16",
-        .category = "stock_converts",
-        .ref = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
-    });
     try bf16_all.append(gpa, .{
         .unit = "qs_mlx_*.metal",
         .kernel = "*",

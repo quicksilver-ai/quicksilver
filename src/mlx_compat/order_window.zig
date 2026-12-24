@@ -397,6 +397,7 @@ pub const Window = struct {
             self.order[self.heldPos(a.last).?] = a.op;
             // The stand-by's own place at the end takes the last operation, so `dropAlt` frees that one.
             self.order[N_OPS - 1 - i] = a.last;
+            self.untag(&self.ops[a.last]);
             for (a.src[0..a.n]) |o| {
                 self.untag(&self.ops[o]);
                 self.freeHeld(self.heldPos(o).?);

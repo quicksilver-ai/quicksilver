@@ -271,14 +271,6 @@ pub fn get(id: UnitId) Unit {
     unreachable;
 }
 
-/// The generated fusion unit whose entry is `fn_name` (`qs_fus__<graph id>`).
-pub fn fusionUnitFor(fn_name: []const u8) ?Unit {
-    for (units[static_units.len..]) |u| {
-        if (std.mem.eql(u8, u.fn_name.?, fn_name)) return u;
-    }
-    return null;
-}
-
 /// Primary (safe/default) math mode declared for `id` in `static_units`.
 pub fn primaryMode(id: UnitId) MathMode {
     return get(id).modes[0];

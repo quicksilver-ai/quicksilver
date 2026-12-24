@@ -64,7 +64,6 @@ pub const KernelGroup = enum {
     qwen4,
     nax_bf16,
     nax_int8,
-    mlx_abi,
 };
 
 /// Metal language standard declared per compilation unit.
@@ -449,11 +448,10 @@ pub inline fn resolveFromOrder(
 /// Single table mapping each `KernelGroup` to its D4 bespoke reference `MathMode` override:
 ///   - `.qwen4`, `.nax_int8` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON;
 ///     all NAX INT8 graphs share one group tag and one compile mode across the `nax_int8/` headers).
-///   - `.mlx_abi` -> `.mlx_safe`: the mode of the vendored MLX units and of the kernels MLX compiles at run time.
 ///   - `.smoke`, `.nax_bf16` -> `null` (follows global `fromOrder(order)` mapping).
 pub fn groupMathMode(group: KernelGroup) ?MathMode {
     return switch (group) {
-        .qwen4, .nax_int8, .mlx_abi => .mlx_safe,
+        .qwen4, .nax_int8 => .mlx_safe,
         .smoke, .nax_bf16 => null,
     };
 }

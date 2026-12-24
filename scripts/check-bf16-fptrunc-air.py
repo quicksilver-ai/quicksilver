@@ -31,8 +31,6 @@ DEFAULT_ALLOWLIST = REPO_ROOT / "zig-out" / "precompiled_metallibs" / "bf16-fptr
 GROUPS_DIR = REPO_ROOT / "packages" / "groups"
 GLOBAL_WILDCARD_ROWS = (
     {"unit": "*_metal.metal", "kernel": "qs_fus__*", "category": "native_only", "ref": "-"},
-    {"unit": "*_metal.metal", "kernel": "qs_fus__mlx_q4_swiglu_nax_bf16", "category": "stock_converts", "ref": "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1"},
-    {"unit": "*_metal.metal", "kernel": "qs_fus__mlx_q4_swiglu_qmv_bf16", "category": "stock_converts", "ref": "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4"},
     {"unit": "qs_mlx_*.metal", "kernel": "*", "category": "stock_converts", "ref": "vv_Powerbfloat16"},
 )
 EXPECTED_HEADER = "unit\tkernel\tcategory\tref"
@@ -156,10 +154,10 @@ def load_allowlist(path: pathlib.Path) -> list[dict[str, str]]:
 
 
 def match_row(rows: list[dict[str, str]], unit: str, kernel: str) -> int | None:
-    """The row that names the kernel exactly, else the first whose patterns match."""
-    matches = [i for i, r in enumerate(rows) if fnmatch.fnmatchcase(unit, r["unit"]) and fnmatch.fnmatchcase(kernel, r["kernel"])]
-    exact = [i for i in matches if rows[i]["kernel"] == kernel]
-    return next(iter(exact or matches), None)
+    for idx, r in enumerate(rows):
+        if fnmatch.fnmatchcase(unit, r["unit"]) and fnmatch.fnmatchcase(kernel, r["kernel"]):
+            return idx
+    return None
 
 
 def scan_metallibs(met_dir: pathlib.Path, air_opt: str) -> tuple[int, dict[tuple[str, str], dict[str, list[str]]]]:

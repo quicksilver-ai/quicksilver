@@ -532,10 +532,6 @@ fn emitDeviceRootMsl(
 
     var units: std.ArrayList(kg_common.PortableUnit) = .empty;
     defer units.deinit(allocator);
-    if (order == .mlx) {
-        const ref = fusion.mlx_references.find(rid) orelse return error.MissingMlxReference;
-        try units.append(allocator, lookupDiskUnit(disk_units, ref.prelude.unitName()) orelse return error.MissingMlxPrelude);
-    }
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
     for (req_headers) |hdr_name| {
@@ -1094,7 +1090,6 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
                 const hdrs = try codegen.collectUniqueHeaders(a, root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-                if (fusion.mlx_references.find(root.id())) |ref| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ref.prelude.unitName());
             },
             .two_stage => |ts| {
                 const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
@@ -1149,43 +1144,37 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     var dev_smoke: usize = 0;
     var dev_nax_bf16: usize = 0;
     var dev_nax_int8: usize = 0;
-    var dev_mlx_abi: usize = 0;
     inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
             .smoke => dev_smoke += 1,
             .nax_bf16 => dev_nax_bf16 += 1,
             .nax_int8 => dev_nax_int8 += 1,
-            .mlx_abi => dev_mlx_abi += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
-    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
-    try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_mlx_abi);
+    try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
     var aot_nax_bf16: usize = 0;
     var aot_nax_int8: usize = 0;
-    var aot_mlx_abi: usize = 0;
     inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
             .smoke => aot_smoke += 1,
             .nax_bf16 => aot_nax_bf16 += 1,
             .nax_int8 => aot_nax_int8 += 1,
-            .mlx_abi => aot_mlx_abi += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
-    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
-    try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_mlx_abi);
+    try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
 }
 
 test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or leak" {
@@ -1363,7 +1352,6 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
                 const hdrs = try codegen.collectUniqueHeaders(a, root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-                if (fusion.mlx_references.find(root.id())) |ref| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ref.prelude.unitName());
             },
             .two_stage => |ts| {
                 const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);

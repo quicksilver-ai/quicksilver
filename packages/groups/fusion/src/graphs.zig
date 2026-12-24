@@ -12,7 +12,6 @@ const tree = @import("tree.zig");
 const params = @import("params.zig");
 const wave2_graphs_mod = @import("wave2_graphs.zig");
 const wave2b_graphs_mod = @import("wave2b_graphs.zig");
-pub const mlx = @import("mlx_graphs.zig");
 
 pub const wave2 = wave2_graphs_mod.build(
     graph_smoke_map_identity.single.map.contract,
@@ -2322,7 +2321,7 @@ fn makePr2MapGraph(
                 .operand_constraints = PR2_OPERAND_CONSTRAINTS,
                 .smem_bytes = smem_bytes,
                 .smem_decls = &.{},
-                .metal_attrs = .full,
+            .metal_attrs = .full,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
                 .slots = .{ .in = loader, .store = store },
@@ -2831,11 +2830,12 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-} ++ mlx.MATRIX;
+};
 
 pub const DEVICE_SMOKE_GRAPHS = DEVICE_SMOKE_GRAPHS_HEAD ++ DEVICE_SMOKE_GRAPHS_TAIL;
 
-/// Single-source Phase 1 AOT build matrix (`.fast_lossless`; `.mlx` only for graphs in `mlx_references.zig`).
+/// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
+/// OpContract unfused output dtypes and verdict-ledger parity evidence).
 /// `qs-fusion-gen --all` consumes this table alongside each owner package's matrix.
 pub const PHASE1_AOT_MATRIX_HEAD = [_]AotMatrixEntry{
     .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
@@ -2987,7 +2987,7 @@ pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-} ++ mlx.MATRIX;
+};
 
 pub const PHASE1_AOT_MATRIX = PHASE1_AOT_MATRIX_HEAD ++ PHASE1_AOT_MATRIX_TAIL;
 

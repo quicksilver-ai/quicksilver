@@ -106,7 +106,6 @@ pub const stock_random = @import("stock_random.zig");
 pub const stock_searchsorted = @import("stock_searchsorted.zig");
 pub const stock_binary_two = @import("stock_binary_two.zig");
 pub const stock_cross_entropy = @import("stock_cross_entropy.zig");
-pub const stock_fused_qmm = @import("stock_fused_qmm.zig");
 pub const fusion_match = @import("fusion_match.zig");
 pub const stock_scan = @import("stock_scan.zig");
 pub const stock_conv = @import("stock_conv.zig");
@@ -16025,17 +16024,13 @@ fn runStockBinaryDirectWithParams(
     ) orelse return failOp(op_name, "invalid argument", &ops_arr);
     plan.extra_params = extra_params;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan, a_id: u32, b_id: u32) ext.Error!void {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan, a_id: u32) ext.Error!void {
             try stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
-            if (pl.bopt == .VectorVector) switch (pl.op) {
-                .fused_swiglu => fusion_match.noteSwiglu(ctx, enc, a_id, b_id, outs[0].outputTensor()),
-                .multiply => if (a_id != 0) fusion_match.noteMultiply(ctx, enc, a_id, bt, outs[0].outputTensor()),
-                else => {},
-            };
+            if (a_id != 0 and pl.op == .multiply and pl.bopt == .VectorVector) fusion_match.noteMultiply(ctx, enc, a_id, bt, outs[0].outputTensor());
         }
     };
-    const ids = [2]u32{ ab.value_id.load(.monotonic), bb.value_id.load(.monotonic) };
-    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), (bb.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), plan, ids[0], ids[1] }) catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{});
+    const a_id = ab.value_id.load(.monotonic);
+    const out = encodeOpAlloc1(&.{ ab, bb }, .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(plan.bopt, la, lb) }, Runner.run, .{ (ab.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), (bb.gpuTensor() catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{})), plan, a_id }) catch |err_val| return failOpErr("runStockBinaryDirect", err_val, &.{});
     assignResult(res, out);
     return 0;
 }
@@ -19473,10 +19468,7 @@ fn qmmStockForMode(
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_route.QmmPlan, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, m_: u32, n_: i32, k_: i32) ext.Error!void {
             const partials: ?ext.Tensor = if (outs.len == 2 or pl.isQvmSplitK()) outs[0].outputTensor() else null;
-            const y = outs[outs.len - 1];
-            try stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, y.outputTensor(), m_, n_, k_);
-            const id = fusion_match.noteMatmul(enc, &pl, xt, wt, st, bt, m_, n_, k_);
-            if (id != 0) y.value_id.store(id, .monotonic);
+            return stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, outs[outs.len - 1].outputTensor(), m_, n_, k_);
         }
     };
     const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), m_rows, n_dim, k_dim };
