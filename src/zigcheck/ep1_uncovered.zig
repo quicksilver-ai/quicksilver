@@ -118,7 +118,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "scanPackage" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "selectExpectedBuiltLibraryRelAlloc" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "serializeCommitMapAlloc" },
-    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "sha256File" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "sha256Path" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "stageSelection" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "storeHasExtraPackages" },

@@ -452,7 +452,13 @@ pub fn main(init: std.process.Init) !void {
             var qt_tok = qt.Tokenizer.openModelDir(io, gpa, resolved_model_dir) catch |err| {
                 const detail = qt.lastErrorAlloc(gpa) catch "";
                 defer if (detail.len > 0) gpa.free(detail);
-                std.debug.print("qsrv: failed to open tokenizer from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(err), detail });
+                const msg = qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, resolved_model_dir, err, detail) catch null;
+                defer if (msg) |m| gpa.free(m);
+                if (msg) |m| {
+                    std.debug.print("{s}\n", .{m});
+                } else {
+                    std.debug.print("qsrv: failed to open tokenizer from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(err), detail });
+                }
                 std.process.exit(1);
             };
             defer qt_tok.deinit();

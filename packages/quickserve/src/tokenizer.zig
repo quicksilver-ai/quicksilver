@@ -17,6 +17,7 @@
 //! `ChatTemplate.initMock` for isolated HTTP and scheduler testing.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qt = @import("quicktok");
 
 const Allocator = std.mem.Allocator;
@@ -294,3 +295,51 @@ pub const TemplateStatus = union(enum) {
     available: *const ChatTemplate,
     unavailable,
 };
+
+fn dirHasRegularFile(allocator: Allocator, dir_path: []const u8, name: []const u8) bool {
+    var dir = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch return false;
+    defer dir.close();
+    const st_opt = fsopen.statOptional(allocator, dir.fd, name, .{
+        .source = .entry,
+        .max_bytes = 0,
+    }, .file) catch return false;
+    return st_opt != null;
+}
+
+/// Formats an early, actionable startup diagnostic when `qt.Tokenizer.openModelDir` fails
+/// (runs before engine open so packs lacking `tokenizer.json` fail immediately without loading weights).
+pub fn formatOpenModelDirErrorAlloc(
+    allocator: Allocator,
+    model_dir: []const u8,
+    err: anyerror,
+    detail: []const u8,
+) Allocator.Error![]u8 {
+    if ((err == error.NotFound or err == error.FileNotFound) and !dirHasRegularFile(allocator, model_dir, "tokenizer.json")) {
+        const alt_name: ?[]const u8 = if (dirHasRegularFile(allocator, model_dir, "tiktoken.model"))
+            "tiktoken.model"
+        else if (dirHasRegularFile(allocator, model_dir, "tokenizer.model"))
+            "tokenizer.model"
+        else
+            null;
+        if (alt_name) |alt| {
+            return std.fmt.allocPrint(
+                allocator,
+                "qsrv: weight directory '{s}' is missing tokenizer.json (found {s}, which qsrv does not load directly). Pin a verified tokenizer.json alongside the weights in quickpack.yaml 'files:' or provide a model directory containing tokenizer.json.",
+                .{ model_dir, alt },
+            );
+        }
+        return std.fmt.allocPrint(
+            allocator,
+            "qsrv: weight directory '{s}' is missing tokenizer.json. Ensure the weight pack includes tokenizer.json (or pin a verified tokenizer.json in quickpack.yaml 'files:').",
+            .{model_dir},
+        );
+    }
+    return std.fmt.allocPrint(
+        allocator,
+        "qsrv: failed to open tokenizer from '{s}' ({s}): {s}",
+        .{ model_dir, @errorName(err), detail },
+    );
+}

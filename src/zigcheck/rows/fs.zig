@@ -479,14 +479,14 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
                 .name = "createDirPath",
-                .count = 9,
+                .count = 8,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
                 .remover = "none: process-created staging/store lifecycle",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
                 .name = "deleteTree",
-                .count = 5,
+                .count = 4,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
                 .remover = "none: process-created staging/store lifecycle",
             },
@@ -1215,6 +1215,13 @@ pub const rows = [_]Row{
                 .name = "typed",
                 .count = 1,
                 .reason = "CLI --model directory anchor for --use-generation-config",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "dirHasRegularFile" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI --model / weight directory anchor for missing-tokenizer diagnostic",
                 .remover = "none: audited typed source",
             },
             .{
