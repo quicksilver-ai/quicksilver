@@ -1018,6 +1018,156 @@ test "gpu: #1351 a broadcast that is a result of the function can be in a group"
     }
 }
 
+/// Functions with a group of operations around something that has a shape of its own.
+const Shaped = struct {
+    /// `-|op(-|x|)|`: the operation can go into the group before it, after it, or both.
+    fn around(comptime name: []const u8, comptime tail: anytype) Fn {
+        return &struct {
+            fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+                var c: Calc = .{};
+                const x = c.do("mlx_negative", .{c.do("mlx_abs", .{c.arg(in, 0)})});
+                const y = c.do(name, .{x} ++ tail);
+                return c.give(res, &.{c.do("mlx_negative", .{c.do("mlx_abs", .{y})})});
+            }
+        }.call;
+    }
+    /// `|x| + op(shape)`: a constant of a fixed shape.
+    fn plusConstant(comptime name: []const u8, comptime args: anytype) Fn {
+        return &struct {
+            fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+                var c: Calc = .{};
+                return c.give(res, &.{c.add(c.do("mlx_abs", .{c.arg(in, 0)}), c.do(name, args))});
+            }
+        }.call;
+    }
+    /// `x * sigmoid(x)` of a broadcast, which has a kernel made before.
+    fn siluOfBroadcast(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+        var c: Calc = .{};
+        const x = c.do("mlx_broadcast_to", .{ c.arg(in, 0), d(&.{ 3, 4, 6 }), 3 });
+        return c.give(res, &.{c.mul(x, c.do("mlx_sigmoid", .{x}))});
+    }
+    /// Two results that read `x`, and only one of them `y`.
+    fn twoResults(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+        var c: Calc = .{};
+        const x = c.arg(in, 0);
+        return c.give(res, &.{ c.do("mlx_abs", .{c.do("mlx_negative", .{x})}), c.add(x, c.arg(in, 1)) });
+    }
+    /// The same as `broadcastTo` on the CPU, for float64.
+    fn broadcastToOnCpu(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+        const cpu = m.mlx_default_cpu_stream_new();
+        var c: Calc = .{};
+        const b = c.out();
+        const y = c.out();
+        c.failed = m.mlx_broadcast_to(b, c.arg(in, 0), d(&.{ 3, 4, 6 }), 3, cpu) != 0 or m.mlx_negative(y, b.*, cpu) != 0;
+        return c.give(res, &.{ b.*, y.* });
+    }
+    fn broadcastTo(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+        var c: Calc = .{};
+        const b = c.do("mlx_broadcast_to", .{ c.arg(in, 0), d(&.{ 3, 4, 6 }), 3 });
+        return c.give(res, &.{ b, c.do("mlx_negative", .{b}) });
+    }
+};
+
+/// The results for `then` of a function that was traced with `first`, on each way to run a group: as MLX's kernel, which has
+/// the shape that MLX gives, one by one, and one by one until the kernel is there.
+fn sameOnEveryPath(f: Fn, shapeless: bool, first: []const Array, then: []const Array, want: ?[]const c_int) !void {
+    var p: Pool = .{};
+    defer p.deinit();
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    var kernel: [3]Array = undefined;
+    var n: usize = 0;
+    inline for (.{ .wait, .separate, .separate_meanwhile }) |mode| {
+        m.compile_kernel.setWhenMissingForTest(mode);
+        errdefer std.debug.print("{s}\n", .{@tagName(mode)});
+        const c = try Compiled.init(f, null, shapeless);
+        defer c.deinit();
+        var got: [3]Array = undefined;
+        _ = try p.apply(c.compiled, first, &got);
+        for (0..2) |_| {
+            const k = try p.apply(c.compiled, then, &got);
+            if (mode == .wait) {
+                n = k;
+                kernel = got;
+            }
+            try expectEqual(n, k);
+            for (kernel[0..n], got[0..n]) |a, b| {
+                try sameArray(&p, a, b);
+                if (want) |shape| try std.testing.expectEqualSlices(c_int, shape, m.mlx_array_shape(b)[0..m.mlx_array_ndim(b)]);
+            }
+        }
+    }
+}
+
+test "gpu: #1520 the shape of a compiled group does not depend on how the group runs" {
+    var inputs: Inputs = .{};
+    defer inputs.pool.deinit();
+    const v = try inputs.get('v'); // [6]
+    const f = try inputs.get('f'); // [4, 6]
+    const t = try inputs.get('t'); // [4, 6], not row contiguous
+    const x3 = try inputs.get('3'); // [2, 4, 6]
+    const row = try inputs.pool.as(&.{ 0.5, -1, 2, 0.25, -3, 1 }, &.{ 1, 6 }, .float32);
+    const complex = inputs.pool.of(f32, &.{ 1, 2, -3, 0.5, 0, -0.0, 4, -1, 2, 2, -5, 0.25 }, &.{ 1, 6 }, .complex64);
+    const double = inputs.pool.keep(test_operands.mlxValuesF64(&.{ 1, -2, 0.1, 4, -0.0, 6 }, &.{ 1, 6 }));
+    const six = &[_]c_int{6};
+    const full = &[_]c_int{ 3, 4, 6 };
+    var failed: usize = 0;
+
+    // MLX gives each result of a group in a shapeless function the shape that the group's inputs have together
+    // (`Compiled::output_shapes`), whatever `broadcast_to` was asked for.
+    const Case = struct { name: []const u8, f: Fn, shapeless: bool, first: []const Array, then: []const Array, want: ?[]const c_int };
+    const list = [_]Case{
+        .{ .name = "broadcast_to", .f = &Shaped.broadcastTo, .shapeless = true, .first = &.{v}, .then = &.{v}, .want = six },
+        .{ .name = "broadcast_to of another shape", .f = &Shaped.broadcastTo, .shapeless = true, .first = &.{v}, .then = &.{row}, .want = &.{ 1, 6 } },
+        .{ .name = "broadcast_to in a chain", .f = Shaped.around("mlx_broadcast_to", .{ d(&.{ 3, 4, 6 }), 3 }), .shapeless = true, .first = &.{f}, .then = &.{t}, .want = &.{ 4, 6 } },
+        .{ .name = "broadcast_to in silu", .f = &Shaped.siluOfBroadcast, .shapeless = true, .first = &.{v}, .then = &.{v}, .want = six },
+        .{ .name = "two results", .f = &Shaped.twoResults, .shapeless = true, .first = &.{ f, f }, .then = &.{ row, f }, .want = &.{ 4, 6 } },
+        .{ .name = "two results, transposed", .f = &Shaped.twoResults, .shapeless = true, .first = &.{ f, f }, .then = &.{ row, t }, .want = &.{ 4, 6 } },
+        // With fixed shapes the traced one counts.
+        .{ .name = "fixed broadcast_to", .f = &Shaped.broadcastTo, .shapeless = false, .first = &.{v}, .then = &.{v}, .want = full },
+        .{ .name = "fixed broadcast_to in a chain", .f = Shaped.around("mlx_broadcast_to", .{ d(&.{ 3, 4, 6 }), 3 }), .shapeless = false, .first = &.{t}, .then = &.{t}, .want = full },
+        .{ .name = "fixed broadcast_to in silu", .f = &Shaped.siluOfBroadcast, .shapeless = false, .first = &.{v}, .then = &.{v}, .want = full },
+        .{ .name = "complex64", .f = &Shaped.broadcastTo, .shapeless = true, .first = &.{complex}, .then = &.{complex}, .want = &.{ 1, 6 } },
+        .{ .name = "fixed complex64", .f = &Shaped.broadcastTo, .shapeless = false, .first = &.{complex}, .then = &.{complex}, .want = full },
+        .{ .name = "float64", .f = &Shaped.broadcastToOnCpu, .shapeless = true, .first = &.{double}, .then = &.{double}, .want = &.{ 1, 6 } },
+        .{ .name = "fixed float64", .f = &Shaped.broadcastToOnCpu, .shapeless = false, .first = &.{double}, .then = &.{double}, .want = full },
+        // Every other operation with a shape, an axis list or a count of its own that a shapeless function takes.
+        .{ .name = "reshape", .f = Shaped.around("mlx_reshape", .{ d(&.{ -1, 2 }), 2 }), .shapeless = true, .first = &.{f}, .then = &.{x3}, .want = null },
+        .{ .name = "reshape to the traced shape", .f = Shaped.around("mlx_reshape", .{ d(&.{ 4, 6 }), 2 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "unflatten", .f = Shaped.around("mlx_unflatten", .{ -1, d(&.{ 2, 3 }), 2 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "flatten", .f = Shaped.around("mlx_flatten", .{ 0, -1 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "expand_dims", .f = Shaped.around("mlx_expand_dims_axes", .{ d(&.{ 0, 3 }), 2 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "tile", .f = Shaped.around("mlx_tile", .{ d(&.{ 2, 1 }), 2 }), .shapeless = true, .first = &.{f}, .then = &.{f}, .want = null },
+        .{ .name = "repeat", .f = Shaped.around("mlx_repeat_axis", .{ 3, 1 }), .shapeless = true, .first = &.{f}, .then = &.{f}, .want = null },
+        .{ .name = "zeros_like", .f = Shaped.around("mlx_zeros_like", .{}), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "tril", .f = Shaped.around("mlx_tril", .{0}), .shapeless = true, .first = &.{f}, .then = &.{f}, .want = null },
+        .{ .name = "atleast_3d", .f = Shaped.around("mlx_atleast_3d", .{}), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "diagonal", .f = Shaped.around("mlx_diagonal", .{ 0, 0, 1 }), .shapeless = true, .first = &.{f}, .then = &.{f}, .want = null },
+        .{ .name = "softmax", .f = Shaped.around("mlx_softmax_axis", .{ -1, false }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "var", .f = Shaped.around("mlx_var_axis", .{ -1, true, 1 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = null },
+        .{ .name = "zeros", .f = Shaped.plusConstant("mlx_zeros", .{ d(&.{ 3, 1, 1 }), 3, .float32 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = &.{ 3, 1, 6 } },
+        .{ .name = "ones of one element", .f = Shaped.plusConstant("mlx_ones", .{ d(&.{ 1, 1, 1 }), 3, .float32 }), .shapeless = true, .first = &.{f}, .then = &.{v}, .want = &.{ 1, 1, 6 } },
+        .{ .name = "arange", .f = Shaped.plusConstant("mlx_arange", .{ 0, 6, 1, .float32 }), .shapeless = true, .first = &.{f}, .then = &.{try inputs.pool.as(&.{ 1, 2 }, &.{ 2, 1 }, .float32)}, .want = &.{ 2, 6 } },
+        .{ .name = "linspace", .f = Shaped.plusConstant("mlx_linspace", .{ 0.0, 1.0, 6, .float32 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = &.{ 1, 6 } },
+        .{ .name = "tri", .f = Shaped.plusConstant("mlx_tri", .{ 4, 6, 0, .float32 }), .shapeless = true, .first = &.{f}, .then = &.{row}, .want = &.{ 4, 6 } },
+    };
+    for (list) |c| sameOnEveryPath(c.f, c.shapeless, c.first, c.then, c.want) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ c.name, @errorName(err) });
+        failed += 1;
+    };
+    try expectEqual(0, failed);
+
+    // MLX refuses inputs that have no shape together, on every path.
+    inline for (.{ .wait, .separate }) |mode| {
+        m.compile_kernel.setWhenMissingForTest(mode);
+        defer m.compile_kernel.setWhenMissingForTest(null);
+        const c = try Compiled.init(&Shaped.twoResults, null, true);
+        defer c.deinit();
+        var got: [3]Array = undefined;
+        _ = try inputs.pool.apply(c.compiled, &.{ f, f }, &got);
+        try expectRefusal(c, &.{ f, try inputs.get('m') }, "[broadcast_shapes]");
+    }
+}
+
 /// The input `(((0 .. n) % 7) - 3) / 4` of MLX's own tests, or its last axis reversed in memory order when `transposed`.
 fn ramp(p: *Pool, dims: []const c_int, dt: m.mlx_dtype, transposed: bool) !Array {
     var v: [256]f32 = undefined;

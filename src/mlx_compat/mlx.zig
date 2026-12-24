@@ -10076,22 +10076,13 @@ pub const compile_host = struct {
     }
 
     /// Runs a group's kernel. False if there is no pipeline for it now.
-    pub fn runGenerated(k: *compile_kernel.Kernel, in: []const *ArrayBox, outs: []*ArrayBox) ext.Error!bool {
-        var shape: Shape = .{};
-        if (k.shape) |fixed| {
-            shape.ndim = fixed.len;
-            @memcpy(shape.dims[0..fixed.len], fixed);
-        } else {
-            var arrays: [compile_trace.MAX_GROUP_ARRAYS]mlx_array = undefined;
-            for (in, arrays[0..in.len]) |x, *a| a.* = arrFromBox(x);
-            shape = commonShape(arrays[0..in.len]) orelse return false;
-        }
+    pub fn runGenerated(k: *compile_kernel.Kernel, in: []const *ArrayBox, shape: []const i32, outs: []*ArrayBox) ext.Error!bool {
         const ac = try activeContext();
         defer ac.release();
         if (ac.ctx.dev.vt.kind != .metal) return false;
-        const d = k.plan(ac.ctx, in, shape.slice()) orelse return false;
+        const d = k.plan(ac.ctx, in, shape) orelse return false;
         var specs: [compile_trace.MAX_GROUP_ARRAYS]OutputSpec = undefined;
-        for (k.outputs, specs[0..k.outputs.len]) |o, *sp| sp.* = .{ .dims = shape.slice(), .dt = toQsDType(k.ops[o].dtype) catch .uint64, .layout = d.layout };
+        for (k.outputs, specs[0..k.outputs.len]) |o, *sp| sp.* = .{ .dims = shape, .dt = toQsDType(k.ops[o].dtype) catch .uint64, .layout = d.layout };
         var bound: [compile_trace.MAX_GROUP_ARRAYS]*ArrayBox = undefined;
         var n: usize = 0;
         for (in, k.inputs) |x, spec| if (spec.constant == null) {
@@ -10257,7 +10248,17 @@ pub const compile_host = struct {
         var leaves: [compile_trace.MAX_GROUP_ARRAYS]*const ArrayBox = undefined;
         for (inputs, leaves[0..inputs.len]) |in, *l| l.* = boxOf(in).?;
         if (compiledCheckContiguity(leaves[0..inputs.len], box.layout().shapeSlice()).layout != null) return 0;
-        assignResult(a, copyBoxContiguous(box) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
+        assignLogicalResult(a, copyLogicalContiguous(box.toLogical()) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
+        return 0;
+    }
+
+    /// Broadcasts a result of a group to the shape that the group gives it, with bytes of its own as from MLX's kernel.
+    pub fn giveCompiledShape(a: *mlx_array, shape: []const i32) c_int {
+        if (std.mem.eql(i32, shapeOf(a.*), shape)) return 0;
+        const cpu = mlx_default_cpu_stream_new(); // a view, for every dtype
+        const rc = mlx_broadcast_to(a, a.*, shape.ptr, shape.len, cpu);
+        if (rc != 0) return rc;
+        assignLogicalResult(a, copyLogicalContiguous(boxOf(a.*).?.toLogical()) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
         return 0;
     }
 
@@ -10314,6 +10315,11 @@ pub const compile_host = struct {
         dims: [ext.types.MAX_DIMS]c_int = @splat(0),
         ndim: usize = 0,
 
+        pub fn of(dims: []const c_int) Shape {
+            var out: Shape = .{ .ndim = dims.len };
+            @memcpy(out.dims[0..dims.len], dims);
+            return out;
+        }
         pub fn slice(self: *const Shape) []const c_int {
             return self.dims[0..self.ndim];
         }

@@ -562,6 +562,31 @@ CLOSURE(broadcast_and_reader)
     YIELD(b); YIELD(o);
 CLOSURE_END
 
+// Groups whose operations have another shape than MLX's kernel for the group.
+CLOSURE(fixed_broadcast_chain)
+    ARG(x,0);
+    OP(b,mlx_broadcast_to,x,(int[]){3,4,7},3);
+    OP(e,mlx_erf,b);
+    OP(o,mlx_sinh,e);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(silu_of_broadcast)
+    ARG(x,0);
+    OP(b,mlx_broadcast_to,x,(int[]){3,4,7},3);
+    OP(g,mlx_sigmoid,b);
+    OP(o,mlx_multiply,b,g);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(two_results)
+    ARG(x,0); ARG(z,1);
+    OP(e,mlx_erf,x);
+    OP(o,mlx_cosh,e);
+    OP(sum,mlx_add,x,z);
+    YIELD(o); YIELD(sum);
+CLOSURE_END
+
 // payload: an array that is no argument.
 static int adds_captured(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
     pool p={0}; mlx_array outs[2]; size_t count=0;
@@ -1123,6 +1148,29 @@ static void f_compile_shapeless_accepts(const row *r) {
 // FORM: compile_broadcast_result seeds=1 rank=2..2 param=0,1
 static void f_compile_broadcast_result(const row *r) {
     run_compiled(r,broadcast_and_reader,false,(mlx_array[]){signed_in(r,0)},1,r->param);
+}
+
+// The result of the second call, which can come before Quicksilver has the group's kernel, or of one after it.
+// param: +0 the second call, +1 a call two seconds later. broadcast_to with a shape of its own, shapeless (0, 1) and not (2, 3);
+// the same in silu, not shapeless (4, 5); the result that does not read the larger argument, shapeless (6, 7).
+// FORM: compile_group_shape seeds=2 rank=2..2 param=0..7
+static void f_compile_group_shape(const row *r) {
+    mlx_array x=signed_in(r,0),z=signed_in(r,1),small=make_with(r->dt,(int[]){1,r->dims[1]},2,r->seeds[0],signed_value);
+    mlx_closure eager={0},compiled={0};
+    bool shapeless=r->param<2||r->param>5;
+    if(r->param<4) eager=mlx_closure_new_func_payload(fixed_broadcast_chain,NULL,NULL);
+    else if(r->param<6) eager=mlx_closure_new_func_payload(silu_of_broadcast,NULL,NULL);
+    else eager=mlx_closure_new_func_payload(two_results,NULL,NULL);
+    OK(mlx_compile(&compiled,eager,shapeless));
+    mlx_vector_array first=mlx_vector_array_new_data((mlx_array[]){x,z},r->param<6?1:2);
+    mlx_vector_array then=mlx_vector_array_new_data((mlx_array[]){small,z},r->param<6?1:2),out=mlx_vector_array_new();
+    OK(mlx_closure_apply(&out,compiled,first));
+    if(r->param&1) sleep(2);
+    OK(mlx_closure_apply(&out,compiled,then));
+    RUN(mlx_vector_array_get(&y,out,0));
+    OK(mlx_vector_array_free(out)); OK(mlx_vector_array_free(then)); OK(mlx_vector_array_free(first));
+    OK(mlx_closure_free(compiled)); OK(mlx_closure_free(eager));
+    release(small); release(z); release(x);
 }
 
 // b = a + 1 is captured. param: b is not evaluated, which MLX refuses (0); what was made from b is evaluated (1).
