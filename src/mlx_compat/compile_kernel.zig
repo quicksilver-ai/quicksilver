@@ -29,25 +29,19 @@ pub const Input = struct {
 /// One operation. `args` count the inputs first and then the operations.
 pub const Op = struct { dtype: Dtype, name: []const u8, cast: bool, args: []const u16 };
 
-/// What a call does while a kernel it needs is not built. This is the one place that decides it.
+/// What a call does when a kernel it needs is not built. A kernel for several operations rounds differently from separate
+/// ones, so a call waits for it, as in MLX: the first call then gives the same bits as every later one.
 pub const WhenMissing = enum {
-    /// Run the operations one by one and build it on another thread.
-    separate_meanwhile,
-    /// Build it now, as MLX does (`QUICKSILVER_COMPILE_WAIT=1`).
     wait,
     /// Run the operations one by one, always. Only for tests.
     separate,
 };
-var g_for_test: ?WhenMissing = null;
+var g_when_missing: WhenMissing = .wait;
 /// Kernels that were built, for tests.
 pub var builds_total: std.atomic.Value(u64) = .init(0);
 
-fn whenMissing() WhenMissing {
-    if (g_for_test) |w| return w;
-    return if (root.config.mlxCompileWait() catch false) .wait else .separate_meanwhile;
-}
 pub fn setWhenMissingForTest(w: ?WhenMissing) void {
-    g_for_test = w;
+    g_when_missing = w orelse .wait;
 }
 
 const Variant = struct {
@@ -81,8 +75,8 @@ pub const Kernel = struct {
         pipe: root.Pipeline = undefined,
         /// The kernel's key in the pipeline cache; 0 while its text has not been written.
         key: u64 = 0,
-        /// The runtime for which it is being built, or could not be.
-        asked: u64 = 0,
+        /// The runtime for which it could not be built, so that nobody tries it again.
+        failed: u64 = 0,
     };
 
     pub fn supports(dt: Dtype) bool {
@@ -210,13 +204,12 @@ pub const Kernel = struct {
         return out.toOwnedSlice();
     }
 
-    /// The pipeline, or null if there is none now. Kernels with the same text share it, and it is built once: a function is
+    /// The pipeline, or null if it could not be built. Kernels with the same text share it, and it is built once: a function is
     /// traced again for each shape, and a model compiles the same function for each layer.
     fn pipeline(self: *Kernel, ctx: *root.Context, v: Variant) ?root.Pipeline {
         const slot = &self.slots[v.index()];
         if (slot.ctx_id.load(.acquire) == ctx.id) return slot.pipe;
-        const wanted = whenMissing();
-        if (wanted == .separate) return null;
+        if (g_when_missing == .separate) return null;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (slot.ctx_id.load(.acquire) == ctx.id) return slot.pipe;
@@ -227,19 +220,12 @@ pub const Kernel = struct {
             slot.key = root.PipelineCache.hashKey(ctx.dev.vt.kind, .msl, text.?, NAME, .mlx_safe);
         }
         const pipe = ctx.pipelines.find(slot.key) orelse blk: {
-            if (wanted == .separate_meanwhile and slot.asked == ctx.id) return null;
-            slot.asked = ctx.id;
-            const t = text orelse self.source(v) catch return null;
-            text = t;
-            if (wanted == .wait) break :blk compile(ctx, t) orelse return null;
-            const build: Build = .{ .ctx_id = ctx.id, .key = slot.key };
-            if (!build.begin()) return null;
-            text = null; // the thread frees it
-            if (!m.inBackground(Build.run, .{ build, t })) {
-                std.heap.c_allocator.free(t);
-                build.end();
-            }
-            return null;
+            if (slot.failed == ctx.id) return null;
+            if (text == null) text = self.source(v) catch return null;
+            break :blk compile(ctx, text.?) orelse {
+                slot.failed = ctx.id;
+                return null;
+            };
         };
         slot.ctx_id.store(0, .release);
         slot.pipe = pipe;
@@ -251,41 +237,6 @@ pub const Kernel = struct {
         _ = builds_total.fetchAdd(1, .monotonic);
         return ctx.pipelines.getOrCompile(ctx.dev, text, NAME, .mlx_safe) catch null;
     }
-
-    /// A kernel that another thread builds.
-    const Build = struct {
-        ctx_id: u64,
-        key: u64,
-
-        var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-        /// Those that are being built and those that could not be.
-        var g_begun: std.AutoHashMapUnmanaged(Build, void) = .empty;
-
-        /// False if somebody builds it already.
-        fn begin(self: Build) bool {
-            _ = std.c.pthread_mutex_lock(&g_mu);
-            defer _ = std.c.pthread_mutex_unlock(&g_mu);
-            const found = g_begun.getOrPut(std.heap.c_allocator, self) catch return false;
-            return !found.found_existing;
-        }
-
-        fn end(self: Build) void {
-            _ = std.c.pthread_mutex_lock(&g_mu);
-            defer _ = std.c.pthread_mutex_unlock(&g_mu);
-            _ = g_begun.remove(self);
-        }
-
-        fn run(self: Build, text: []u8) void {
-            defer std.heap.c_allocator.free(text);
-            const Now = struct {
-                fn build(b: Build, t: []const u8, ctx: *root.Context) void {
-                    // One that does not compile stays, so that nobody tries it again.
-                    if (Kernel.compile(ctx, t) != null) b.end();
-                }
-            };
-            h.withRuntime(self, text, Now.build);
-        }
-    };
 
     /// Arrays of a kernel, the result's strides included.
     pub const N = groups.MAX_ARRAYS + 1;
@@ -303,7 +254,7 @@ pub const Kernel = struct {
         layout: ?m.TensorLayout,
     };
 
-    /// Null if there is no pipeline for these inputs now.
+    /// Null if there is no pipeline for these inputs.
     pub fn plan(self: *Kernel, ctx: *root.Context, in: []const *m.ArrayBox, shape: []const i32) ?Dispatch {
         var size: u64 = 1;
         for (shape) |d| size *= @intCast(d);

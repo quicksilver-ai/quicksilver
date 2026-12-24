@@ -1945,9 +1945,6 @@ if __name__ == '__main__':
         tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
         print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
         clean = {k: v for k, v in os.environ.items() if k not in tuning}
-        # MLX builds the kernel of a compiled function at its first call. Quicksilver runs the operations one by one until it
-        # is built, so the rows would compare another kernel than the one that later calls use.
-        native_env = dict(clean, QUICKSILVER_COMPILE_WAIT='1')
         ref,stock_calls,stock_device,stock_bookkeeping=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean,active_rows=active_rows)
         print(f'mlxc device: {stock_device}')
         for msg in stock_bookkeeping:
@@ -1991,7 +1988,7 @@ if __name__ == '__main__':
             else:
                 arm_rows, arm_ids, arm_ledger, arm_stock_ref = active_rows, active_ids, active_ledger, active_stock_ref
                 arm_bin = ns_binaries[aot] if native_set else primary_binaries[aot]
-            actual,native_calls,native_device,native_bookkeeping=run(arm_bin,'quicksilver',dict(native_env, **order_env),active_rows=arm_rows)
+            actual,native_calls,native_device,native_bookkeeping=run(arm_bin,'quicksilver',dict(clean, **order_env),active_rows=arm_rows)
             label = f'{name}, AOT {aot}' + (f' (canary {len(arm_rows)}/{len(active_rows)} rows)' if arm_is_canary else '')
             print(f'{label}: quicksilver device: {native_device}')
             for msg in native_bookkeeping:
@@ -2056,7 +2053,7 @@ if __name__ == '__main__':
                 tf32_actual, _, tf32_native_device, tf32_native_bk = run(
                     tf32_bin,
                     'quicksilver',
-                    dict(native_env, MLX_ENABLE_TF32='0'),
+                    dict(clean, MLX_ENABLE_TF32='0'),
                     active_rows=tf32_rows,
                 )
                 label = f'MLX_ENABLE_TF32=0, AOT {aot}'
