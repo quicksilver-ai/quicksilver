@@ -12498,6 +12498,33 @@ test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sor
             for (gs, cs) |g, c| try expectCloseC64(g, c, 1e-5);
         }
 
+        // Exact Apple libc++ `std::complex<float>` CPU bit-parity regression checks:
+        // sqrt(0.5-0.25j) = (0x3f3a48cd, 0xbe2fe732), tanh(0.5-0.25j) = (0x3ef891c9, 0xbe4acf0c),
+        // exp(100+0j) = (inf, 0.0) (never (inf, nan)).
+        {
+            const z0_v = [_]f32{ 0.5, -0.25, 100.0, 0.0 };
+            const z0 = test_operands.mlxValues(&z0_v, &[_]c_int{2}, .complex64);
+            defer _ = m.mlx_array_free(z0);
+            var sq_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sq_c);
+            var th_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(th_c);
+            var ex_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ex_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_sqrt(&sq_c, z0, cpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_tanh(&th_c, z0, cpu));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_exp(&ex_c, z0, cpu));
+            const sqs = try readC64(sq_c, 2);
+            const ths = try readC64(th_c, 2);
+            const exs = try readC64(ex_c, 2);
+            try std.testing.expectEqual(@as(u32, 0x3f3a48cd), @as(u32, @bitCast(sqs[0].re)));
+            try std.testing.expectEqual(@as(u32, 0xbe2fe732), @as(u32, @bitCast(sqs[0].im)));
+            try std.testing.expectEqual(@as(u32, 0x3ef891c9), @as(u32, @bitCast(ths[0].re)));
+            try std.testing.expectEqual(@as(u32, 0xbe4acf0c), @as(u32, @bitCast(ths[0].im)));
+            try std.testing.expectEqual(@as(u32, 0x7f800000), @as(u32, @bitCast(exs[1].re)));
+            try std.testing.expectEqual(@as(u32, 0x00000000), @as(u32, @bitCast(exs[1].im)));
+        }
+
         // outer, logical_not, astype(bool), predicates (isnan/isinf/isfinite/isposinf/isneginf/allclose)
         var out_o = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_o);
@@ -12803,16 +12830,12 @@ test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sor
         const lzs = try readC64(lz, 4);
         for (0..4) |i| try expectCloseC64(lzs[i], .{ .re = vals[2 * i], .im = vals[2 * i + 1] }, 0);
 
-        // Big-endian >c8 npy load (must swap each 4-byte float component independently!)
+        // Big-endian >c8 npy load (matches Stock MLX `Load::eval_cpu` `swap_endianness<8>`)
         var be_bytes: [16]u8 = undefined;
-        const f1: u32 = @bitCast(@as(f32, 1.5));
-        const f2: u32 = @bitCast(@as(f32, -2.25));
-        const f3: u32 = @bitCast(@as(f32, 3.0));
-        const f4: u32 = @bitCast(@as(f32, 4.5));
-        std.mem.writeInt(u32, be_bytes[0..4], f1, .big);
-        std.mem.writeInt(u32, be_bytes[4..8], f2, .big);
-        std.mem.writeInt(u32, be_bytes[8..12], f3, .big);
-        std.mem.writeInt(u32, be_bytes[12..16], f4, .big);
+        const raw_le = std.mem.sliceAsBytes(vals[0..4]);
+        @memcpy(&be_bytes, raw_le);
+        std.mem.reverse(u8, be_bytes[0..8]);
+        std.mem.reverse(u8, be_bytes[8..16]);
         try writeNpy(tmp, "be_c8", 1, "{'descr': '>c8', 'fortran_order': False, 'shape': (2,), }", &be_bytes);
         const be_p = try loadTmpPath(tmp, "be_c8");
         defer alloc.free(be_p);
@@ -12822,6 +12845,23 @@ test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sor
         const bes = try readC64(be_arr, 2);
         try expectCloseC64(bes[0], .{ .re = 1.5, .im = -2.25 }, 0);
         try expectCloseC64(bes[1], .{ .re = 3.0, .im = 4.5 }, 0);
+
+        // Fortran-order <c8 npy load (shape (2, 2), transposed view matching Stock)
+        try writeNpy(tmp, "f_c8", 1, "{'descr': '<c8', 'fortran_order': True, 'shape': (2, 2), }", std.mem.sliceAsBytes(&vals));
+        const f_p = try loadTmpPath(tmp, "f_c8");
+        defer alloc.free(f_p);
+        var f_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(f_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load(&f_arr, f_p.ptr, gpu));
+        var f_cont = m.mlx_array_new();
+        defer _ = m.mlx_array_free(f_cont);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&f_cont, f_arr, false, gpu));
+        const fs = try readC64(f_cont, 4);
+        // Column-major [(1.5,-2.25), (3.0,4.5), (-0.5,0.25), (7.0,-8.0)] -> row-major [[e0, e2], [e1, e3]]
+        try expectCloseC64(fs[0], .{ .re = 1.5, .im = -2.25 }, 0);
+        try expectCloseC64(fs[1], .{ .re = -0.5, .im = 0.25 }, 0);
+        try expectCloseC64(fs[2], .{ .re = 3.0, .im = 4.5 }, 0);
+        try expectCloseC64(fs[3], .{ .re = 7.0, .im = -8.0 }, 0);
     }
 
     // 9. Indexing: take, take_axis, take_along_axis, scatter_add, scatter_add_axis, scatter(CPU), diag

@@ -54,6 +54,21 @@ const accel = if (builtin.os.tag == .macos) struct {
     extern "c" fn _simd_log_f4(x: @Vector(4, f32)) @Vector(4, f32);
     extern "c" fn _simd_log_d2(x: @Vector(2, f64)) @Vector(2, f64);
     extern "c" fn _simd_exp_d2(x: @Vector(2, f64)) @Vector(2, f64);
+
+    // Apple libSystem scalar/complex math not shadowed by Zig's compiler_rt,
+    // matching libc++ `std::complex<float>` (`clang++ -O3` on macOS) bit-for-bit.
+    const Float2 = extern struct { sinval: f32, cosval: f32 };
+    extern "c" fn __sincosf_stret(x: f32) Float2;
+    extern "c" fn cexpf(z: C64) C64;
+    extern "c" fn clogf(z: C64) C64;
+    extern "c" fn hypotf(x: f32, y: f32) f32;
+    extern "c" fn atan2f(y: f32, x: f32) f32;
+    extern "c" fn sinhf(x: f32) f32;
+    extern "c" fn coshf(x: f32) f32;
+    extern "c" fn log1pf(x: f32) f32;
+    extern "c" fn rintf(x: f32) f32;
+    extern "c" fn __divsc3(a: f32, b: f32, c: f32, d: f32) C64;
+    extern "c" fn __mulsc3(a: f32, b: f32, c: f32, d: f32) C64;
 } else struct {};
 
 fn checkCpuStream(comptime prefix: []const u8, s: mlx_stream) bool {
@@ -280,7 +295,51 @@ pub fn cblasCgemmRowMajor(
     }
 }
 
+inline fn libmExpF32(x: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.cexpf(.{ .re = x, .im = 0.0 }).re;
+    return @exp(x);
+}
+
+inline fn libmLogF32(x: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.clogf(.{ .re = x, .im = 0.0 }).re;
+    return @log(x);
+}
+
+inline fn libmSincosF32(x: f32) struct { s: f32, c: f32 } {
+    if (comptime builtin.os.tag == .macos) {
+        const sc = accel.__sincosf_stret(x);
+        return .{ .s = sc.sinval, .c = sc.cosval };
+    }
+    return .{ .s = @sin(x), .c = @cos(x) };
+}
+
+inline fn libmHypotF32(x: f32, y: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.hypotf(x, y);
+    return std.math.hypot(x, y);
+}
+
+inline fn libmAtan2F32(y: f32, x: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.atan2f(y, x);
+    return std.math.atan2(y, x);
+}
+
+inline fn libmSinhF32(x: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.sinhf(x);
+    return std.math.sinh(x);
+}
+
+inline fn libmCoshF32(x: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.coshf(x);
+    return std.math.cosh(x);
+}
+
+inline fn libmLog1pF32(x: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.log1pf(x);
+    return std.math.log1p(x);
+}
+
 inline fn rintF32(x: f32) f32 {
+    if (comptime builtin.os.tag == .macos) return accel.rintf(x);
     if (!std.math.isFinite(x) or @abs(x) >= 8388608.0) return x;
     const f = @floor(x);
     const diff = x - f;
@@ -317,11 +376,12 @@ pub const CpuComplexUnaryOp = enum {
 };
 
 inline fn cMul(a: C64, b: C64) C64 {
+    if (comptime builtin.os.tag == .macos) return accel.__mulsc3(a.re, a.im, b.re, b.im);
     return .{ .re = a.re * b.re - a.im * b.im, .im = a.re * b.im + a.im * b.re };
 }
 
 inline fn cDiv(a: C64, b: C64) C64 {
-    // Smith's algorithm matching Metal complex64_t::operator/ and std::complex<float>.
+    if (comptime builtin.os.tag == .macos) return accel.__divsc3(a.re, a.im, b.re, b.im);
     if (@abs(b.re) >= @abs(b.im)) {
         const r = b.im / b.re;
         const d = b.re + b.im * r;
@@ -333,32 +393,204 @@ inline fn cDiv(a: C64, b: C64) C64 {
     }
 }
 
+/// libc++ `std::polar<float>` (`<complex>`).
+inline fn cPolar(rho: f32, theta: f32) C64 {
+    const qnan = std.math.nan(f32);
+    if (std.math.isNan(rho) or std.math.signbit(rho)) return .{ .re = qnan, .im = qnan };
+    if (std.math.isNan(theta)) {
+        if (std.math.isInf(rho)) return .{ .re = rho, .im = theta };
+        return .{ .re = theta, .im = theta };
+    }
+    if (std.math.isInf(theta)) {
+        if (std.math.isInf(rho)) return .{ .re = rho, .im = qnan };
+        return .{ .re = qnan, .im = qnan };
+    }
+    const sc = libmSincosF32(theta);
+    var x = rho * sc.c;
+    if (std.math.isNan(x)) x = 0.0;
+    var y = rho * sc.s;
+    if (std.math.isNan(y)) y = 0.0;
+    return .{ .re = x, .im = y };
+}
+
+/// libc++ `std::log<float>` (`<complex>`).
 inline fn c64Log(z: C64) C64 {
-    return .{ .re = cLog(f32, std.math.hypot(z.re, z.im)), .im = std.math.atan2(z.im, z.re) };
+    return .{ .re = libmLogF32(libmHypotF32(z.re, z.im)), .im = libmAtan2F32(z.im, z.re) };
 }
 
+/// libc++ `std::sqrt<float>` (`<complex>`).
 inline fn cSqrt(z: C64) C64 {
-    if (z.re == 0.0 and z.im == 0.0) return .{ .re = 0.0, .im = 0.0 };
-    const r = std.math.hypot(z.re, z.im);
-    const a = @sqrt((r + z.re) * 0.5);
-    const b_abs = @sqrt((r - z.re) * 0.5);
-    const b = std.math.copysign(b_abs, z.im);
-    return .{ .re = a, .im = b };
+    if (std.math.isInf(z.im)) return .{ .re = std.math.inf(f32), .im = z.im };
+    if (std.math.isInf(z.re)) {
+        if (z.re > 0.0) {
+            return .{ .re = z.re, .im = if (std.math.isNan(z.im)) z.im else std.math.copysign(@as(f32, 0.0), z.im) };
+        }
+        return .{ .re = if (std.math.isNan(z.im)) z.im else 0.0, .im = std.math.copysign(z.re, z.im) };
+    }
+    return cPolar(@sqrt(libmHypotF32(z.re, z.im)), libmAtan2F32(z.im, z.re) / 2.0);
 }
 
-/// CPU complex64 unary math matching Stock MLX `unary_ops.h` (`#1484`).
+/// libc++ `std::exp<float>` (`<complex>`).
+inline fn cExp64(z: C64) C64 {
+    var im = z.im;
+    if (im == 0.0) {
+        return .{ .re = libmExpF32(z.re), .im = std.math.copysign(@as(f32, 0.0), z.im) };
+    }
+    if (std.math.isInf(z.re)) {
+        if (z.re < 0.0) {
+            if (!std.math.isFinite(im)) im = 1.0;
+        } else if (im == 0.0 or !std.math.isFinite(im)) {
+            if (std.math.isInf(im)) im = std.math.nan(f32);
+            return .{ .re = z.re, .im = im };
+        }
+    }
+    const e = libmExpF32(z.re);
+    const sc = libmSincosF32(im);
+    return .{ .re = e * sc.c, .im = e * sc.s };
+}
+
+/// libc++ `std::__sqr<float>` (`<complex>`).
+inline fn cSqr(z: C64) C64 {
+    return .{ .re = (z.re - z.im) * (z.re + z.im), .im = 2.0 * z.re * z.im };
+}
+
+/// libc++ `std::sinh<float>` (`<complex>`).
+inline fn cSinh(z: C64) C64 {
+    if (std.math.isInf(z.re) and !std.math.isFinite(z.im)) return .{ .re = z.re, .im = std.math.nan(f32) };
+    if (z.re == 0.0 and !std.math.isFinite(z.im)) return .{ .re = z.re, .im = std.math.nan(f32) };
+    if (z.im == 0.0 and !std.math.isFinite(z.re)) return z;
+    const sc = libmSincosF32(z.im);
+    return .{ .re = libmSinhF32(z.re) * sc.c, .im = libmCoshF32(z.re) * sc.s };
+}
+
+/// libc++ `std::cosh<float>` (`<complex>`).
+inline fn cCosh(z: C64) C64 {
+    if (std.math.isInf(z.re) and !std.math.isFinite(z.im)) return .{ .re = @abs(z.re), .im = std.math.nan(f32) };
+    if (z.re == 0.0 and !std.math.isFinite(z.im)) return .{ .re = std.math.nan(f32), .im = z.re };
+    if (z.re == 0.0 and z.im == 0.0) return .{ .re = 1.0, .im = z.im };
+    if (z.im == 0.0 and !std.math.isFinite(z.re)) return .{ .re = @abs(z.re), .im = z.im };
+    const sc = libmSincosF32(z.im);
+    return .{ .re = libmCoshF32(z.re) * sc.c, .im = libmSinhF32(z.re) * sc.s };
+}
+
+/// libc++ `std::tanh<float>` (`<complex>`).
+inline fn cTanh(z: C64) C64 {
+    if (std.math.isInf(z.re)) {
+        if (!std.math.isFinite(z.im)) return .{ .re = std.math.copysign(@as(f32, 1.0), z.re), .im = 0.0 };
+        const sc2 = libmSincosF32(2.0 * z.im);
+        return .{
+            .re = std.math.copysign(@as(f32, 1.0), z.re),
+            .im = std.math.copysign(@as(f32, 0.0), sc2.s),
+        };
+    }
+    if (std.math.isNan(z.re) and z.im == 0.0) return z;
+    const re2 = 2.0 * z.re;
+    const im2 = 2.0 * z.im;
+    const sc = libmSincosF32(im2);
+    const d = libmCoshF32(re2) + sc.c;
+    const rsh = libmSinhF32(re2);
+    if (std.math.isInf(rsh) and std.math.isInf(d)) {
+        return .{ .re = if (rsh > 0.0) 1.0 else -1.0, .im = if (im2 > 0.0) 0.0 else -0.0 };
+    }
+    return .{ .re = rsh / d, .im = sc.s / d };
+}
+
+/// libc++ `std::asinh<float>` (`<complex>`).
+inline fn cAsinh(z: C64) C64 {
+    const pi: f32 = @floatCast(std.math.pi);
+    if (std.math.isInf(z.re)) {
+        if (std.math.isNan(z.im)) return z;
+        if (std.math.isInf(z.im)) return .{ .re = z.re, .im = std.math.copysign(pi * 0.25, z.im) };
+        return .{ .re = z.re, .im = std.math.copysign(@as(f32, 0.0), z.im) };
+    }
+    if (std.math.isNan(z.re)) {
+        if (std.math.isInf(z.im)) return .{ .re = z.im, .im = z.re };
+        if (z.im == 0.0) return z;
+        return .{ .re = z.re, .im = z.re };
+    }
+    if (std.math.isInf(z.im)) {
+        return .{ .re = std.math.copysign(z.im, z.re), .im = std.math.copysign(pi / 2.0, z.im) };
+    }
+    const sq0 = cSqr(z);
+    const root = cSqrt(.{ .re = sq0.re + 1.0, .im = sq0.im });
+    const w = c64Log(.{ .re = z.re + root.re, .im = z.im + root.im });
+    return .{ .re = std.math.copysign(w.re, z.re), .im = std.math.copysign(w.im, z.im) };
+}
+
+/// libc++ `std::atanh<float>` (`<complex>`).
+inline fn cAtanh(z: C64) C64 {
+    const pi: f32 = @floatCast(std.math.pi);
+    if (std.math.isInf(z.im)) {
+        return .{ .re = std.math.copysign(@as(f32, 0.0), z.re), .im = std.math.copysign(pi / 2.0, z.im) };
+    }
+    if (std.math.isNan(z.im)) {
+        if (std.math.isInf(z.re) or z.re == 0.0) {
+            return .{ .re = std.math.copysign(@as(f32, 0.0), z.re), .im = z.im };
+        }
+        return .{ .re = z.im, .im = z.im };
+    }
+    if (std.math.isNan(z.re)) return .{ .re = z.re, .im = z.re };
+    if (std.math.isInf(z.re)) {
+        return .{ .re = std.math.copysign(@as(f32, 0.0), z.re), .im = std.math.copysign(pi / 2.0, z.im) };
+    }
+    if (@abs(z.re) == 1.0 and z.im == 0.0) {
+        return .{ .re = std.math.copysign(std.math.inf(f32), z.re), .im = std.math.copysign(@as(f32, 0.0), z.im) };
+    }
+    const q = cDiv(.{ .re = 1.0 + z.re, .im = z.im }, .{ .re = 1.0 - z.re, .im = -z.im });
+    const l = c64Log(q);
+    const w: C64 = .{ .re = l.re / 2.0, .im = l.im / 2.0 };
+    return .{ .re = std.math.copysign(w.re, z.re), .im = std.math.copysign(w.im, z.im) };
+}
+
+/// libc++ `std::acos<float>` (`<complex>`).
+inline fn cAcos(z: C64) C64 {
+    const pi: f32 = @floatCast(std.math.pi);
+    if (std.math.isInf(z.re)) {
+        if (std.math.isNan(z.im)) return .{ .re = z.im, .im = z.re };
+        if (std.math.isInf(z.im)) {
+            return .{ .re = (if (z.re < 0.0) @as(f32, 0.75) else @as(f32, 0.25)) * pi, .im = -z.im };
+        }
+        if (z.re < 0.0) {
+            return .{ .re = pi, .im = if (std.math.signbit(z.im)) -z.re else z.re };
+        }
+        return .{ .re = 0.0, .im = if (std.math.signbit(z.im)) z.re else -z.re };
+    }
+    if (std.math.isNan(z.re)) {
+        if (std.math.isInf(z.im)) return .{ .re = z.re, .im = -z.im };
+        return .{ .re = z.re, .im = z.re };
+    }
+    if (std.math.isInf(z.im)) return .{ .re = pi / 2.0, .im = -z.im };
+    if (z.re == 0.0 and (z.im == 0.0 or std.math.isNan(z.im))) return .{ .re = pi / 2.0, .im = -z.im };
+    const sq0 = cSqr(z);
+    const root = cSqrt(.{ .re = sq0.re - 1.0, .im = sq0.im });
+    const w = c64Log(.{ .re = z.re + root.re, .im = z.im + root.im });
+    if (std.math.signbit(z.im)) return .{ .re = @abs(w.im), .im = @abs(w.re) };
+    return .{ .re = @abs(w.im), .im = -@abs(w.re) };
+}
+
+/// Stock MLX `simd::log1p<complex64_t>` (`mlx/backend/cpu/simd/base_simd.h:141-160`).
+inline fn cLog1p(z: C64) C64 {
+    const zabs = libmHypotF32(z.re, z.im);
+    const theta = libmAtan2F32(z.im, z.re + 1.0);
+    if (zabs < 0.5) {
+        const r = z.re * (2.0 + z.re) + z.im * z.im;
+        if (r == 0.0) return .{ .re = z.re, .im = theta };
+        return .{ .re = 0.5 * libmLog1pF32(r), .im = theta };
+    }
+    const z0 = libmHypotF32(z.re + 1.0, z.im);
+    return .{ .re = libmLogF32(z0), .im = theta };
+}
+
+/// CPU complex64 unary math matching Stock MLX `unary_ops.h` + libc++ `std::complex<float>` (`#1484`).
 pub fn evalComplexUnaryCpu(op: CpuComplexUnaryOp, z: C64) C64 {
     return switch (op) {
-        .Abs => .{ .re = std.math.hypot(z.re, z.im), .im = 0 },
+        .Abs => .{ .re = libmHypotF32(z.re, z.im), .im = 0 },
         .Conjugate => .{ .re = z.re, .im = -z.im },
         .Negative => .{ .re = -z.re, .im = -z.im },
         .Square => cMul(z, z),
         .Sqrt => cSqrt(z),
         .Rsqrt => cDiv(.{ .re = 1.0, .im = 0.0 }, cSqrt(z)),
-        .Exp => blk: {
-            const e = cExp(f32, z.re);
-            break :blk .{ .re = e * @cos(z.im), .im = e * @sin(z.im) };
-        },
+        .Exp => cExp64(z),
         .Log => c64Log(z),
         .Log2 => blk: {
             const y = c64Log(z);
@@ -367,71 +599,34 @@ pub fn evalComplexUnaryCpu(op: CpuComplexUnaryOp, z: C64) C64 {
         },
         .Log10 => blk: {
             const y = c64Log(z);
-            const ln10: f32 = @floatCast(std.math.ln10);
+            const ln10 = libmLogF32(10.0);
             break :blk .{ .re = y.re / ln10, .im = y.im / ln10 };
         },
-        .Log1p => blk: {
-            const zabs = @sqrt(z.re * z.re + z.im * z.im);
-            const theta = std.math.atan2(z.im, z.re + 1.0);
-            if (zabs < 0.5) {
-                const r = z.re * (2.0 + z.re) + z.im * z.im;
-                if (r == 0.0) break :blk .{ .re = z.re, .im = theta };
-                break :blk .{ .re = 0.5 * std.math.log1p(r), .im = theta };
-            }
-            const z0 = std.math.hypot(z.re + 1.0, z.im);
-            break :blk .{ .re = cLog(f32, z0), .im = theta };
+        .Log1p => cLog1p(z),
+        .Sin => blk: {
+            const w = cSinh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
         },
-        .Sin => .{
-            .re = @sin(z.re) * std.math.cosh(z.im),
-            .im = @cos(z.re) * std.math.sinh(z.im),
-        },
-        .Cos => .{
-            .re = @cos(z.re) * std.math.cosh(z.im),
-            .im = -@sin(z.re) * std.math.sinh(z.im),
-        },
+        .Cos => cCosh(.{ .re = -z.im, .im = z.re }),
         .Tan => blk: {
-            const ta = @tan(z.re);
-            const tb = std.math.tanh(z.im);
-            const t1 = ta * tb;
-            const d = 1.0 + t1 * t1;
-            break :blk .{ .re = (ta - tb * t1) / d, .im = (tb + ta * t1) / d };
+            const w = cTanh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
         },
-        .Sinh => .{
-            .re = std.math.sinh(z.re) * @cos(z.im),
-            .im = std.math.cosh(z.re) * @sin(z.im),
-        },
-        .Cosh => .{
-            .re = std.math.cosh(z.re) * @cos(z.im),
-            .im = std.math.sinh(z.re) * @sin(z.im),
-        },
-        .Tanh => blk: {
-            const ta = std.math.tanh(z.re);
-            const tb = @tan(z.im);
-            const t1 = ta * tb;
-            const d = 1.0 + t1 * t1;
-            break :blk .{ .re = (ta + tb * t1) / d, .im = (tb - ta * t1) / d };
-        },
-        .ArcCos => blk: {
-            const z2 = cMul(z, z);
-            const sq = cSqrt(.{ .re = 1.0 - z2.re, .im = -z2.im });
-            const y = c64Log(.{ .re = z.re - sq.im, .im = z.im + sq.re });
-            break :blk .{ .re = y.im, .im = -y.re };
-        },
+        .Sinh => cSinh(z),
+        .Cosh => cCosh(z),
+        .Tanh => cTanh(z),
+        .ArcCos => cAcos(z),
         .ArcSin => blk: {
-            const z2 = cMul(z, z);
-            const sq = cSqrt(.{ .re = 1.0 - z2.re, .im = -z2.im });
-            const y = c64Log(.{ .re = -z.im + sq.re, .im = z.re + sq.im });
-            break :blk .{ .re = y.im, .im = -y.re };
+            const w = cAsinh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
         },
         .ArcTan => blk: {
-            const ix: C64 = .{ .re = -z.im, .im = z.re };
-            const q = cDiv(.{ .re = 1.0 + ix.re, .im = ix.im }, .{ .re = 1.0 - ix.re, .im = -ix.im });
-            const l = c64Log(q);
-            break :blk cDiv(l, .{ .re = 0.0, .im = 2.0 });
+            const w = cAtanh(.{ .re = -z.im, .im = z.re });
+            break :blk .{ .re = w.im, .im = -w.re };
         },
         .Sign => blk: {
             if (z.re == 0.0 and z.im == 0.0) break :blk z;
-            const r = std.math.hypot(z.re, z.im);
+            const r = libmHypotF32(z.re, z.im);
             break :blk .{ .re = z.re / r, .im = z.im / r };
         },
         .Round => .{ .re = rintF32(z.re), .im = rintF32(z.im) },
@@ -468,21 +663,17 @@ pub inline fn complexMax(a: C64, b: C64) C64 {
     return .{ .re = std.math.nan(f32), .im = std.math.nan(f32) };
 }
 
-/// Stock MLX `LogAddExp<complex64_t>` (`binary_ops.h:143-163`).
+/// Stock MLX `detail::LogAddExp<complex64_t>` (`mlx/backend/cpu/binary_ops.h:72-80`).
 pub inline fn complexLogAddExp(x: C64, y: C64) C64 {
-    if (std.math.isNan(x.re) or std.math.isNan(x.im) or std.math.isNan(y.re) or std.math.isNan(y.im)) {
-        return .{ .re = std.math.nan(f32), .im = std.math.nan(f32) };
-    }
-    const maxval = if (complexGreater(x, y)) x else y;
-    const minval = if (complexLess(x, y)) x else y;
-    if (minval.re == -std.math.inf(f32) or maxval.re == std.math.inf(f32)) {
+    const x_nan = std.math.isNan(x.re) or std.math.isNan(x.im);
+    const maxval = if (x_nan) x else if (complexGreater(x, y)) x else y;
+    const minval = if (x_nan) x else if (complexLess(x, y)) x else y;
+    const inf = std.math.inf(f32);
+    if ((minval.re == -inf and minval.im == 0.0) or (maxval.re == inf and maxval.im == 0.0)) {
         return maxval;
     }
-    const dr = minval.re - maxval.re;
-    const di = minval.im - maxval.im;
-    const e = cExp(f32, dr);
-    const dexp: C64 = .{ .re = e * @cos(di), .im = e * @sin(di) };
-    const lp = evalComplexUnaryCpu(.Log1p, dexp);
+    const dexp = cExp64(.{ .re = minval.re - maxval.re, .im = minval.im - maxval.im });
+    const lp = cLog1p(dexp);
     return .{ .re = maxval.re + lp.re, .im = maxval.im + lp.im };
 }
 
@@ -501,6 +692,10 @@ pub inline fn complexTruthy(z: C64) bool {
 
 pub inline fn complexMul(a: C64, b: C64) C64 {
     return cMul(a, b);
+}
+
+pub inline fn complexDiv(a: C64, b: C64) C64 {
+    return cDiv(a, b);
 }
 
 pub fn broadcastShapes(a: []const c_int, b: []const c_int, out: *[MAX_DIMS]c_int) !usize {

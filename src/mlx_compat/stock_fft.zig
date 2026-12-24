@@ -1356,47 +1356,24 @@ fn complexGe(a: Complex, b: Complex) bool {
 }
 
 fn complexDiv(a: Complex, b: Complex) Complex {
-    if (@abs(b.r) >= @abs(b.i)) {
-        const ratio = b.i / b.r;
-        const denom = b.r + b.i * ratio;
-        return .{ .r = (a.r + a.i * ratio) / denom, .i = (a.i - a.r * ratio) / denom };
-    }
-    const ratio = b.r / b.i;
-    const denom = b.i + b.r * ratio;
-    return .{ .r = (a.r * ratio + a.i) / denom, .i = (a.i * ratio - a.r) / denom };
-}
-
-fn complexLog1p(x: Complex) Complex {
-    const r = x.r + 1.0;
-    const im = x.i;
-    const mod = libm.hypotf(r, im);
-    return .{
-        .r = if (mod > 0.5 and mod < 1.5) 0.5 * std.math.log1p(x.r * (x.r + 2.0) + im * im) else @log(mod),
-        .i = std.math.atan2(im, r),
-    };
+    const res = linalg.complexDiv(.{ .re = a.r, .im = a.i }, .{ .re = b.r, .im = b.i });
+    return .{ .r = res.re, .i = res.im };
 }
 
 fn evalComplexBinaryCpu(comptime op: ComplexBinaryOp, va: Complex, vb: Complex) if (op.returnsBool()) bool else Complex {
     return switch (op) {
         .Add => .{ .r = va.r + vb.r, .i = va.i + vb.i },
         .Subtract => .{ .r = va.r - vb.r, .i = va.i - vb.i },
-        .Multiply => .{ .r = va.r * vb.r - va.i * vb.i, .i = va.r * vb.i + va.i * vb.r },
+        .Multiply => blk: {
+            const res = linalg.complexMul(.{ .re = va.r, .im = va.i }, .{ .re = vb.r, .im = vb.i });
+            break :blk .{ .r = res.re, .i = res.im };
+        },
         .Divide => complexDiv(va, vb),
         .Maximum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(va, vb)) va else vb,
         .Minimum => if (std.math.isNan(va.r) or std.math.isNan(va.i)) va else if (complexGt(vb, va)) va else vb,
         .LogAddExp => blk: {
-            if (std.math.isNan(va.r) or std.math.isNan(va.i) or std.math.isNan(vb.r) or std.math.isNan(vb.i)) {
-                const qnan = std.math.nan(f32);
-                break :blk .{ .r = qnan, .i = 0 };
-            }
-            const inf = std.math.inf(f32);
-            const maxval = if (complexGt(va, vb)) va else vb;
-            const minval = if (complexGt(vb, va)) va else vb;
-            if (minval.r == -inf or maxval.r == inf) break :blk maxval;
-            const m = @exp(minval.r - maxval.r);
-            const dexp = Complex{ .r = m * @cos(minval.i - maxval.i), .i = m * @sin(minval.i - maxval.i) };
-            const lp = complexLog1p(dexp);
-            break :blk .{ .r = maxval.r + lp.r, .i = maxval.i + lp.i };
+            const res = linalg.complexLogAddExp(.{ .re = va.r, .im = va.i }, .{ .re = vb.r, .im = vb.i });
+            break :blk .{ .r = res.re, .i = res.im };
         },
         .Power => blk: {
             if (va.r == 0 and va.i == 0) {
