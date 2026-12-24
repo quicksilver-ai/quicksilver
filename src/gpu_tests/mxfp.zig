@@ -889,3 +889,99 @@ test "gpu: #667 quickgroup-nax qs_mxfp all 31 remaining QMV/QMM/gather/affine/wi
         try case.finish();
     }
 }
+
+test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boundaries match Stock MLX" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    const mxfp = qs.mlx_mxfp;
+
+    const M: u32 = 16;
+    const N: u32 = 256;
+    const K: u32 = 64;
+    const kw: u32 = K / 4; // 16 u32 words per row (64 FP8 bytes, 2 groups of 32)
+    const ng: u32 = K / 32; // 2 MXFP8 groups per row (no unit dim)
+
+    // X[m, 0] = 1.0 (bf16 0x3F80), X[m, 1..63] = +0.0 (0x0000): isolates weight column k=0.
+    const x_h = try alloc.alloc(u16, M * K);
+    defer alloc.free(x_h);
+    @memset(x_h, 0x0000);
+    for (0..M) |m| x_h[m * K] = 0x3F80;
+
+    // W[n, 0] = FP8 E4M3 code `n` (0..255), W[n, 1..63] = 0x00 (+0.0).
+    const w_h = try alloc.alloc(u32, N * kw);
+    defer alloc.free(w_h);
+    @memset(w_h, 0);
+    for (0..N) |n| w_h[n * kw] = @intCast(n);
+
+    // Test s_code = 0 (FTZ boundary: sc256 bug bypassed DAZ on 2^-127) plus the fold boundaries
+    // 1 (first fast-fold), 246 (last fast-fold), 247 (first fallback), 254 (max finite), 255 (NaN).
+    const scale_codes = [_]u8{ 0, 1, 246, 247, 254, 255 };
+    const s_h = try alloc.alloc(u8, N * ng);
+    defer alloc.free(s_h);
+
+    const has_nax = try common.checkOptionalNaxSection(ctx.dev.info, "#922 qs_mxfp8_qmm_nax e8m0=0");
+
+    for (scale_codes, 0..) |sc, si| {
+        @memset(s_h, sc);
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0922_0080 + si });
+        defer case.deinit();
+
+        const x_op = try case.input("x", .bfloat16, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = x_h },
+        });
+        const w_op = try case.input("w", .uint32, &.{ @intCast(N), @intCast(kw) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = w_h },
+        });
+        const s_op = try case.input("s", .uint8, &.{ @intCast(N), @intCast(ng) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = s_h },
+        });
+        const deq_op = try case.output("deq", .bfloat16, &.{ @intCast(N), @intCast(K) }, .{ .layout = .packed_no_contract });
+        const qmv_op = try case.output("qmv", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const nax_op = try case.output("nax", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        // Reference 1: verbatim Stock MLX 0.33.0 `mxfp8_dequantize_bfloat16_t_gs_32_b_8_hgs_0`.
+        try mxfp.dequant(ctx.dev, &ctx.pipelines, &enc, .mxfp8, w_op.tensor, s_op.tensor, null, deq_op.tensor, N, K, .mlx);
+        // Reference 2: `qs_mxfp8_qmv` (uses single-owner `qs_fmt_e8m0_to_f32`).
+        try mxfp.qmv(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, qmv_op.tensor, 1, M, N, K, .mlx);
+        if (has_nax) {
+            // Under test: `qs_mxfp8_qmm_nax` (`qs_unpack_mxfp8_16_to_sm_code`).
+            try mxfp.qmmNax(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, nax_op.tensor, 1, M, N, K, .mlx);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const deq = try deq_op.logical(u16);
+        const want_deq = try alloc.alloc(u16, N * K);
+        defer alloc.free(want_deq);
+        @memcpy(want_deq, deq);
+        const want_dot = try alloc.alloc(u16, M * N);
+        defer alloc.free(want_dot);
+
+        for (0..N) |n| {
+            // Canonicalize -0.0 (0x8000) to +0.0 (0x0000) because dot accumulation adds 63*(0*0)=+0.0.
+            const raw_deq = deq[n * K];
+            const dot_bits: u16 = if (raw_deq == 0x8000) 0x0000 else raw_deq;
+            if (sc == 0) {
+                const want_s0: u16 = if (n == 0x7F or n == 0xFF) 0x7FC0 else 0x0000;
+                try std.testing.expectEqual(want_s0, dot_bits);
+            }
+            for (0..M) |m| want_dot[m * N + n] = dot_bits;
+        }
+        try deq_op.expectEqual(u16, want_deq);
+        try qmv_op.expectEqual(u16, want_dot);
+        if (has_nax) {
+            try nax_op.expectEqual(u16, want_dot);
+        } else {
+            // Non-NAX lane does not run qmmNax; compare nax_op against its untouched logical slice.
+            const nax_slice = try nax_op.logical(u16);
+            try nax_op.expectEqual(u16, nax_slice);
+        }
+        try case.finish();
+    }
+}

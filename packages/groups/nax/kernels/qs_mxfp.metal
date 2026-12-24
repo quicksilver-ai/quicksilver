@@ -1056,8 +1056,9 @@ kernel void qs_gemm_nt_widen_fallback(
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
 // Helper: unpack 16 MXFP8 weights (4 uint32 words) for (row_b, half_idx) into 2 uint4s of bfloat16 in smB.
-// Folds the 2^8 E4M3 bias directly into the E8M0 power-of-two exponent when s_code < 247 (bit-exact
-// for every finite scale <= 2^119, halving scale multiplies; exact fallback for s_code >= 247 / NaN).
+// Folds the 2^8 E4M3 bias directly into the E8M0 power-of-two exponent when 0 < s_code < 247 (bit-exact
+// for every normal scale in [2^-126, 2^119], halving scale multiplies; exact fallback via
+// `qs_fmt_e8m0_to_f32` for s_code == 0 [DAZ flush to +-0 matching Stock MLX] and s_code >= 247 / NaN).
 inline void qs_unpack_mxfp8_16_to_sm_code(
     threadgroup uint4* dst_u4,
     const device uchar* w_ptr,
@@ -1085,8 +1086,8 @@ inline void qs_unpack_mxfp8_16_to_sm_code(
             w2 = qs_load_u32(w_ptr + 8u, al4);
             w3 = qs_load_u32(w_ptr + 12u, al4);
         }
-        if (s_code < 247u) {
-            const float sc256 = as_type<float>((s_code + 8u) << 23);
+        if (s_code > 0u && s_code < 247u) {
+            const float sc256 = qs_fmt_e8m0_to_f32(qs_u8(s_code + 8u));
             const half2 p02_0 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w0);
             const half2 p13_0 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w0 >> 8);
             const half2 p02_1 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w1);
