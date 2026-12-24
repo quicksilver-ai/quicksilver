@@ -59,6 +59,17 @@ pub const Arena = struct {
         return &c.hold;
     }
 
+    /// Wire this arena's backing GPU buffer into its owning `HoldContext`'s residency set
+    /// under the single device `MemoryLedger` wired limit (`Buffer.wire`).
+    /// Idempotent; returns `false` if residency is unsupported, over budget, or closed.
+    pub fn wire(self: *Arena) bool {
+        return self.buf.wire();
+    }
+
+    pub fn isWired(self: *const Arena) bool {
+        return self.buf.isWired();
+    }
+
     pub fn deinit(self: *Arena) void {
         // Drop the CPU reference; if GPU CBs still hold this arena, `ArenaCore.drop` runs in
         // the last completed handler without blocking the caller.

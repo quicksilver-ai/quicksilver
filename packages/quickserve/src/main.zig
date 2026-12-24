@@ -295,6 +295,9 @@ pub fn main(init: std.process.Init) !void {
                 return;
             }
 
+            const diag_clock = qs.diag.Clock.monotonic();
+            const t_proc_start = diag_clock.nowNs(io);
+
             // Fail fast on malformed/mismatched/non-greedy workloads before loading the engine.
             var workloads_opt: ?qs.bench.WorkloadSet = if (bench_workloads_dir) |wdir| blk: {
                 var wdiag: qs.bench.LoadDiagnostic = .{};
@@ -310,6 +313,7 @@ pub fn main(init: std.process.Init) !void {
             defer if (workloads_opt) |*ws| ws.deinit(gpa);
 
             var backend_diag: qs.recipes.Diagnostic = .{};
+            const t_device_start = diag_clock.nowNs(io);
             var backend_res = qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = ".",
                 .home_dir = env_cfg.get(.home),
@@ -334,6 +338,7 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             defer backend_res.deinit(gpa);
+            const t_after_device = diag_clock.nowNs(io);
 
             var conflict: qd.devmatch.SealConflict = undefined;
             var load_detail: ?[]u8 = null;
@@ -379,6 +384,7 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             defer resolved.deinit(gpa);
+            const t_after_recipe = diag_clock.nowNs(io);
 
             var model_diag: qs.recipes.Diagnostic = .{};
             var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
@@ -440,6 +446,7 @@ pub fn main(init: std.process.Init) !void {
 
             qs.recipes.formatStartupLine(gpa, &stderr_writer.interface, &resolved) catch {};
             stderr_writer.interface.flush() catch {};
+            const t_after_model = diag_clock.nowNs(io);
 
             // Load single-owner pure-Zig host tokenizer/template runtime before opening the engine (D7).
             var qt_tok = qt.Tokenizer.openModelDir(io, gpa, resolved_model_dir) catch |err| {
@@ -449,6 +456,7 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             defer qt_tok.deinit();
+            const t_after_tok = diag_clock.nowNs(io);
 
             var default_tpl: ?qt.Template = null;
             defer if (default_tpl) |*t| t.deinit();
@@ -507,6 +515,8 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
+            const t_after_tpl = diag_clock.nowNs(io);
+
             if (is_bench and template_status != .available) {
                 std.debug.print("qsrv bench: a chat template is required (status={s}); pass --chat-template <path>\n", .{@tagName(template_status)});
                 std.process.exit(1);
@@ -523,24 +533,28 @@ pub fn main(init: std.process.Init) !void {
                 .served_model_name = parsed.served_model_name,
             };
 
-            const diag_clock = qs.diag.Clock.monotonic();
             const engine_lib_path: ?[]const u8 = if (backend_res.is_builtin_engine)
                 null
             else
                 backend_res.engine_library_path orelse parsed.engine;
 
             var verdict: qe.Verdict = .{};
+            var open_timing: qs.EngineHost.OpenTiming = .{};
             const t_load_start = diag_clock.nowNs(io);
             var host = if (engine_lib_path) |lib_p|
-                qs.EngineHost.openDynamic(gpa, lib_p, open_cfg, created, &verdict) catch |err| {
+                qs.EngineHost.openDynamicWithTiming(gpa, lib_p, open_cfg, created, &verdict, io, &open_timing) catch |err| {
                     std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ lib_p, @errorName(err), qe.items(u8, verdict.why) });
                     std.process.exit(1);
                 }
-            else
-                qs.EngineHost.open(gpa, &qe.qs_engine_v1, open_cfg, created, &verdict) catch |err| {
+            else blk_open: {
+                const h = qs.EngineHost.open(gpa, &qe.qs_engine_v1, open_cfg, created, &verdict) catch |err| {
                     std.debug.print("qsrv: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), qe.items(u8, verdict.why) });
                     std.process.exit(1);
                 };
+                const t_builtin_end = diag_clock.nowNs(io);
+                open_timing.open_ns = if (t_builtin_end >= t_load_start) t_builtin_end - t_load_start else 0;
+                break :blk_open h;
+            };
             const t_load_end = diag_clock.nowNs(io);
             defer host.close();
 
@@ -552,6 +566,7 @@ pub fn main(init: std.process.Init) !void {
             else
                 null;
             const fp_after_load = qs.diag.readFootprint();
+            const t_after_sha = diag_clock.nowNs(io);
             const load_s: f64 = if (t_load_end >= t_load_start)
                 @as(f64, @floatFromInt(t_load_end - t_load_start)) / 1_000_000_000.0
             else
@@ -662,7 +677,20 @@ pub fn main(init: std.process.Init) !void {
                 server.deinit();
             }
 
+            const t_ready = diag_clock.nowNs(io);
             diag_sink.writeListeningLine(io, parsed.host, server.boundPort());
+            diag_sink.writeStartupTimingLine(io, .{
+                .device_ms = qs.diag.elapsedMsNs(t_device_start, t_after_device),
+                .recipe_ms = qs.diag.elapsedMsNs(t_after_device, t_after_recipe),
+                .model_ms = qs.diag.elapsedMsNs(t_after_recipe, t_after_model),
+                .tok_ms = qs.diag.elapsedMsNs(t_after_model, t_after_tok),
+                .tpl_ms = qs.diag.elapsedMsNs(t_after_tok, t_after_tpl),
+                .dlopen_ms = qs.diag.elapsedMsNs(0, open_timing.dlopen_ns),
+                .open_ms = qs.diag.elapsedMsNs(0, open_timing.open_ns),
+                .sha_ms = qs.diag.elapsedMsNs(t_load_end, t_after_sha),
+                .bind_ms = qs.diag.elapsedMsNs(t_after_sha, t_ready),
+                .ready_ms = qs.diag.elapsedMsNs(t_proc_start, t_ready),
+            });
             server.serve();
         },
     }

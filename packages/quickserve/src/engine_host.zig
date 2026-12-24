@@ -221,6 +221,11 @@ pub const EngineHost = struct {
         };
     }
 
+    pub const OpenTiming = struct {
+        dlopen_ns: i128 = 0,
+        open_ns: i128 = 0,
+    };
+
     /// Dynamically load an engine shared library (`.dylib` / `.so`) exporting
     /// `qs_engine_v1` or `mlx_serve_engine_v1` and open it.
     pub fn openDynamic(
@@ -230,10 +235,27 @@ pub const EngineHost = struct {
         created_unix: i64,
         out_verdict: ?*qe.Verdict,
     ) OpenError!EngineHost {
+        return openDynamicWithTiming(allocator, lib_path, cfg, created_unix, out_verdict, null, null);
+    }
+
+    /// Like `openDynamic`, optionally recording separate monotonic durations for
+    /// `dlopen`+symbol lookup vs `table.open` when `io_opt` and `out_timing` are provided.
+    pub fn openDynamicWithTiming(
+        allocator: Allocator,
+        lib_path: []const u8,
+        cfg: OpenConfig,
+        created_unix: i64,
+        out_verdict: ?*qe.Verdict,
+        io_opt: ?std.Io,
+        out_timing: ?*OpenTiming,
+    ) OpenError!EngineHost {
         // Clear any caller-reused verdict up front so pre-`table.open` failures
         // (EngineLoadFailed, EngineSymbolNotFound, InvalidEngineAbi) never leak
         // stale `code`/`why` from an earlier call on the same thread (#918).
         if (out_verdict) |ov| ov.* = .{};
+        if (out_timing) |ot| ot.* = .{};
+
+        const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
 
         fsopen.checkLoadable(allocator, lib_path, .{
             .source = .typed,
@@ -262,10 +284,19 @@ pub const EngineHost = struct {
             _ = set_fn(0);
         };
 
+        const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
+
         // Never `dlclose` once plugin code (`table.open`) has been invoked: loaded plugins may
         // register static state, threads, or async callbacks (process-lifetime residency invariant).
         // `open()` already copies any refusal `verdict.why` into host-owned storage (Q05).
         var host = try open(allocator, table_ptr, cfg, created_unix, out_verdict);
+        const t2: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
+        if (out_timing) |ot| {
+            if (io_opt != null) {
+                ot.dlopen_ns = if (t1 >= t0) t1 - t0 else 0;
+                ot.open_ns = if (t2 >= t1) t2 - t1 else 0;
+            }
+        }
         host.dynlib = lib;
         host.budget_setter = budget_setter;
         return host;
