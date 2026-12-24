@@ -1389,3 +1389,216 @@ test "gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs 
         try case.finish();
     }
 }
+
+
+/// Fast SIMD host BF16 GEMM reference (`Y[M, N] = X[M, K] @ W[K, N]` when `!tb` else `X[M, K] @ W[N, K]^T`)
+/// with Higham analytical error floors (`2 * gamma_K * sum|x*w|`).
+fn hostRefBf16Gemm(
+    allocator: std.mem.Allocator,
+    x_bf16: []const u16,
+    w_bf16: []const u16,
+    out: []u16,
+    floors: []f32,
+    M: usize,
+    N: usize,
+    K: usize,
+    transpose_b: bool,
+) !void {
+    @setRuntimeSafety(false);
+    const Vec8 = @Vector(8, f32);
+    const k_pad = ((K + 7) / 8) * 8;
+    const floor_coeff: f64 = 2.0 * @as(f64, test_operands.fp32Gamma(K));
+
+    const x_f = try allocator.alloc(f32, M * k_pad);
+    defer allocator.free(x_f);
+    @memset(x_f, 0.0);
+    for (0..M) |m| {
+        for (0..K) |k| x_f[m * k_pad + k] = qs.bf16ToF32(x_bf16[m * K + k]);
+    }
+
+    const w_t = try allocator.alloc(f32, N * k_pad);
+    defer allocator.free(w_t);
+    @memset(w_t, 0.0);
+    if (transpose_b) {
+        for (0..N) |n| {
+            for (0..K) |k| w_t[n * k_pad + k] = qs.bf16ToF32(w_bf16[n * K + k]);
+        }
+    } else {
+        for (0..K) |k| {
+            for (0..N) |n| w_t[n * k_pad + k] = qs.bf16ToF32(w_bf16[k * N + n]);
+        }
+    }
+
+    for (0..M) |m| {
+        const xr = x_f[m * k_pad ..][0..k_pad];
+        for (0..N) |n| {
+            const wr = w_t[n * k_pad ..][0..k_pad];
+            var v_acc: Vec8 = @splat(0.0);
+            var v_abs: Vec8 = @splat(0.0);
+            var k: usize = 0;
+            while (k < k_pad) : (k += 8) {
+                const xv: Vec8 = xr[k..][0..8].*;
+                const wv: Vec8 = wr[k..][0..8].*;
+                v_acc = @mulAdd(Vec8, xv, wv, v_acc);
+                v_abs += @abs(xv * wv);
+            }
+            out[m * N + n] = qs.f32ToBf16(@reduce(.Add, v_acc));
+            floors[m * N + n] = @floatCast(floor_coeff * @as(f64, @reduce(.Add, v_abs)));
+        }
+    }
+}
+
+test "gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    try requireNax(ctx.dev.info, "#667 quickgroup-nax qs_mlx_nax_gemm");
+    const gemm = qs.mlx_nax_gemm;
+    const LS = test_operands.LayoutSpec;
+
+    // 1. All 8 thin kernels (sn in {1,2} x aligned_nk in {0,1} x {NN,NT}) + production fused & splitk end-to-end.
+    const ProdCase = struct {
+        M: u32,
+        N: u32,
+        K: u32,
+        tb: bool,
+        want_kind: gemm.DispatchKind,
+        seed: u64,
+    };
+    const prod_cases = [_]ProdCase{
+        // thin sn=1, ank=0 (NN, NT)
+        .{ .M = 19, .N = 37, .K = 140, .tb = false, .want_kind = .thin, .seed = 0x0667_6001 },
+        .{ .M = 19, .N = 37, .K = 140, .tb = true, .want_kind = .thin, .seed = 0x0667_6002 },
+        // thin sn=1, ank=1 (NN, NT)
+        .{ .M = 35, .N = 32, .K = 256, .tb = false, .want_kind = .thin, .seed = 0x0667_6003 },
+        .{ .M = 35, .N = 32, .K = 256, .tb = true, .want_kind = .thin, .seed = 0x0667_6004 },
+        // thin sn=2, ank=0 (NN, NT)
+        .{ .M = 2051, .N = 37, .K = 140, .tb = false, .want_kind = .thin, .seed = 0x0667_6005 },
+        .{ .M = 2051, .N = 37, .K = 140, .tb = true, .want_kind = .thin, .seed = 0x0667_6006 },
+        // thin sn=2, ank=1 (NN, NT)
+        .{ .M = 2048, .N = 64, .K = 128, .tb = false, .want_kind = .thin, .seed = 0x0667_6007 },
+        .{ .M = 2048, .N = 64, .K = 128, .tb = true, .want_kind = .thin, .seed = 0x0667_6008 },
+        // production selector splitk & fused end-to-end
+        .{ .M = 67, .N = 69, .K = 525, .tb = false, .want_kind = .splitk, .seed = 0x0667_6009 },
+        .{ .M = 67, .N = 69, .K = 525, .tb = true, .want_kind = .splitk, .seed = 0x0667_600A },
+        .{ .M = 131, .N = 129, .K = 140, .tb = false, .want_kind = .fused, .seed = 0x0667_600B },
+        .{ .M = 131, .N = 129, .K = 140, .tb = true, .want_kind = .fused, .seed = 0x0667_600C },
+    };
+
+    for (prod_cases) |pc| {
+        try std.testing.expectEqual(pc.want_kind, gemm.selectKind(pc.M, pc.N, pc.K, pc.tb));
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = pc.seed });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = @as(i32, @intCast(pc.M)), .N = @as(i32, @intCast(pc.N)), .K = @as(i32, @intCast(pc.K)) });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w = try case.input("w", .bfloat16, if (pc.tb) &.{ d.N, d.K } else &.{ d.K, d.N }, .{ .layout = .packed_no_contract });
+        const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const sc_elems = gemm.splitKScratchElemsFor(pc.M, pc.N, pc.K, pc.tb);
+        const sc_ten: ?qs.Tensor = if (sc_elems > 0) (try case.scratch("sc", .float32, &.{@intCast(sc_elems)}, .{ .layout = LS.packed_no_contract })).tensor else null;
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, sc_ten, pc.tb, .mlx);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const M: usize = pc.M;
+        const N: usize = pc.N;
+        const K: usize = pc.K;
+        const want = try alloc.alloc(u16, M * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, M * N);
+        defer alloc.free(fl);
+        try hostRefBf16Gemm(alloc, try x.logical(u16), try w.logical(u16), want, fl, M, N, K, pc.tb);
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+
+    // 2. All 40 fused tile variants (5 FusedTileCfg x {NN,NT} x {am0,am1} x {an0,an1}).
+    var seed_idx: u64 = 0x0667_6100;
+    for (std.enums.values(gemm.FusedTileCfg)) |cfg| {
+        const ti = gemm.fusedTileInfo(cfg);
+        const K: u32 = ti.bk + 13;
+        for ([_]bool{ false, true }) |tb| {
+            for ([_]bool{ false, true }) |am| {
+                for ([_]bool{ false, true }) |an| {
+                    seed_idx += 1;
+                    const M: u32 = if (am) ti.bm else ti.bm - 3;
+                    const N: u32 = if (an) (if (ti.bn == ti.bm and am) 2 * ti.bn else ti.bn) else ti.bn - 5;
+                    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = seed_idx });
+                    defer case.deinit();
+                    const d = try case.dims(.{ .M = @as(i32, @intCast(M)), .N = @as(i32, @intCast(N)), .K = @as(i32, @intCast(K)) });
+                    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+                    const w = try case.input("w", .bfloat16, if (tb) &.{ d.N, d.K } else &.{ d.K, d.N }, .{ .layout = .packed_no_contract });
+                    const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+                    const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+                    for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+                        var cb = try ctx.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        try gemm.dispatchFusedTileForTest(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, tb, cfg, .mlx);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    try y1.expectSameAs(u16, y2);
+
+                    const want = try alloc.alloc(u16, @as(usize, M) * @as(usize, N));
+                    defer alloc.free(want);
+                    const fl = try alloc.alloc(f32, @as(usize, M) * @as(usize, N));
+                    defer alloc.free(fl);
+                    try hostRefBf16Gemm(alloc, try x.logical(u16), try w.logical(u16), want, fl, M, N, K, tb);
+                    try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+                    try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+                    try case.finish();
+                }
+            }
+        }
+    }
+
+    // 3. All 32 split-K tile variants (4 SplitkTileCfg x {NN,NT} x {am0,am1} x {an0,an1}) + splitk_accum.
+    seed_idx = 0x0667_6200;
+    const sk_K: u32 = 1041; // part_size = 1024, partitions = 2 on all SKUs (main bk loops + 17-elem K-tail)
+    for (std.enums.values(gemm.SplitkTileCfg)) |cfg| {
+        const ti = gemm.splitkTileInfo(cfg);
+        for ([_]bool{ false, true }) |tb| {
+            for ([_]bool{ false, true }) |am| {
+                for ([_]bool{ false, true }) |an| {
+                    seed_idx += 1;
+                    const M: u32 = if (am) ti.bm else ti.bm - 3;
+                    const N: u32 = if (an) (if (ti.bn == ti.bm and am) 2 * ti.bn else ti.bn) else ti.bn - 5;
+                    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = seed_idx });
+                    defer case.deinit();
+                    const d = try case.dims(.{ .M = @as(i32, @intCast(M)), .N = @as(i32, @intCast(N)), .K = @as(i32, @intCast(sk_K)) });
+                    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+                    const w = try case.input("w", .bfloat16, if (tb) &.{ d.N, d.K } else &.{ d.K, d.N }, .{ .layout = .packed_no_contract });
+                    const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+                    const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+                    const sc = try case.scratch("sc", .float32, &.{@intCast(2 * M * N)}, .{ .layout = LS.packed_no_contract });
+
+                    for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+                        var cb = try ctx.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        try gemm.dispatchSplitkTileForTest(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, sc.tensor, tb, cfg, .mlx);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    try y1.expectSameAs(u16, y2);
+
+                    const want = try alloc.alloc(u16, @as(usize, M) * @as(usize, N));
+                    defer alloc.free(want);
+                    const fl = try alloc.alloc(f32, @as(usize, M) * @as(usize, N));
+                    defer alloc.free(fl);
+                    try hostRefBf16Gemm(alloc, try x.logical(u16), try w.logical(u16), want, fl, M, N, sk_K, tb);
+                    try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+                    try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+                    try case.finish();
+                }
+            }
+        }
+    }
+}

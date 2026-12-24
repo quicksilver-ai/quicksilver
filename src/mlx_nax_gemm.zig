@@ -678,7 +678,7 @@ fn dispatchBf16GemmMlxNaxThin(
     try enc.launchThreadgroups(t, .{ grid_x, 1, 1 }, .{ 32 * sn * ks, 1, 1 });
 }
 
-fn dispatchBf16GemmMlxNaxSplitK(
+fn dispatchBf16GemmMlxNaxSplitKWithTile(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -690,6 +690,7 @@ fn dispatchBf16GemmMlxNaxSplitK(
     v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
     order: MathOrder,
     caller: MathCaller,
+    tile_override: ?SplitkTileCfg,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -701,7 +702,7 @@ fn dispatchBf16GemmMlxNaxSplitK(
     const partitions = v.dims.partitions;
     const expected_y = v.dims.expected_y;
 
-    const tile_info = selectSplitkTile(dev_class, M, N, K);
+    const tile_info = if (tile_override) |cfg| splitkTileInfo(cfg) else selectSplitkTile(dev_class, M, N, K);
     const bm = tile_info.bm;
     const bn = tile_info.bn;
     const bk = tile_info.bk;
@@ -855,9 +856,91 @@ pub fn bf16GemmMlxNaxWithCaller(
     const v = try op_contract.validate(&bf16_gemm_mlx_nax_contract, r, &facts, scalars);
     switch (v.route) {
         .thin => try dispatchBf16GemmMlxNaxThin(dev, cache, enc, x, w, y, transpose_b, v, order, caller),
-        .splitk => try dispatchBf16GemmMlxNaxSplitK(dev, cache, enc, x, w, y, scratch_opt.?, transpose_b, v, order, caller),
+        .splitk => try dispatchBf16GemmMlxNaxSplitKWithTile(dev, cache, enc, x, w, y, scratch_opt.?, transpose_b, v, order, caller, null),
         .fused => try dispatchBf16GemmMlxNaxFused(dev, cache, enc, x, w, y, transpose_b, v, order, caller),
     }
+}
+
+pub fn dispatchFusedTileForTest(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w: Tensor,
+    y: Tensor,
+    transpose_b: bool,
+    cfg: FusedTileCfg,
+    order: MathOrder,
+) Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("dispatchFusedTileForTest is test-only");
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    const facts: op_contract.Facts(Bf16GemmMlxNaxArg) = .init(.{
+        .x = x.facts(),
+        .w = w.facts(),
+        .y = y.facts(),
+        .scratch = null,
+    });
+    const scalars: Bf16GemmMlxNaxScalars = .{
+        .transpose_b = transpose_b,
+        .dev_info = dev.info,
+        .route = .fused,
+    };
+    const v = try op_contract.validate(&bf16_gemm_mlx_nax_contract, .fused, &facts, scalars);
+    if (v.dims.M == 0 or v.dims.N == 0) return;
+    try dispatchFusedCoreWithTile(
+        Bf16GemmMlxNaxRoute,
+        Bf16GemmMlxNaxDims,
+        dev,
+        cache,
+        enc,
+        x,
+        w,
+        y,
+        1,
+        v.dims.M,
+        v.dims.N,
+        v.dims.K,
+        @intCast(v.dims.K),
+        @intCast(v.dims.ldb),
+        @intCast(v.dims.N),
+        0,
+        0,
+        0,
+        transpose_b,
+        v,
+        order,
+        .native,
+        cfg,
+    );
+}
+
+pub fn dispatchSplitkTileForTest(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w: Tensor,
+    y: Tensor,
+    scratch: Tensor,
+    transpose_b: bool,
+    cfg: SplitkTileCfg,
+    order: MathOrder,
+) Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("dispatchSplitkTileForTest is test-only");
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    const facts: op_contract.Facts(Bf16GemmMlxNaxArg) = .init(.{
+        .x = x.facts(),
+        .w = w.facts(),
+        .y = y.facts(),
+        .scratch = scratch.facts(),
+    });
+    const scalars: Bf16GemmMlxNaxScalars = .{
+        .transpose_b = transpose_b,
+        .dev_info = dev.info,
+        .route = .splitk,
+    };
+    const v = try op_contract.validate(&bf16_gemm_mlx_nax_contract, .splitk, &facts, scalars);
+    try dispatchBf16GemmMlxNaxSplitKWithTile(dev, cache, enc, x, w, y, scratch, transpose_b, v, order, .native, cfg);
 }
 
 fn dispatchFusedCore(
@@ -884,8 +967,60 @@ fn dispatchFusedCore(
     order: MathOrder,
     caller: MathCaller,
 ) Error!void {
+    return dispatchFusedCoreWithTile(
+        Route,
+        Dims,
+        dev,
+        cache,
+        enc,
+        a,
+        b,
+        out,
+        batch,
+        M,
+        N,
+        K,
+        lda,
+        ldb,
+        ldd,
+        a_batch_stride,
+        b_batch_stride,
+        d_batch_stride,
+        transpose_b,
+        v,
+        order,
+        caller,
+        null,
+    );
+}
+
+fn dispatchFusedCoreWithTile(
+    comptime Route: type,
+    comptime Dims: type,
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    a_batch_stride: i64,
+    b_batch_stride: i64,
+    d_batch_stride: i64,
+    transpose_b: bool,
+    v: op_contract.Validated(Route, Dims),
+    order: MathOrder,
+    caller: MathCaller,
+    tile_override: ?FusedTileCfg,
+) Error!void {
     const dev_class = detectDeviceClass(dev);
-    const tile_info = selectFusedTile(dev_class, M, N, K);
+    const tile_info = if (tile_override) |cfg| fusedTileInfo(cfg) else selectFusedTile(dev_class, M, N, K);
     const bm = tile_info.bm;
     const bn = tile_info.bn;
     const bk = tile_info.bk;
