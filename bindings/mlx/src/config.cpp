@@ -37,6 +37,14 @@ constexpr Accepted kAccepted[] = {
      "with the value set: tests/smoke_test.py case sdpa_pad_head_dim (oMLX's SDPA shapes); "
      "the parity case itself comes from the parity owners. On stock libmlxc mlx-c has no "
      "route either."},
+    {"MLX_ENABLE_INT8_QMM",
+     0,
+     "MLX's python/tests/conftest.py sets 0",
+     "Quicksilver has no int8-activation quantized_matmul route, so it is always off."},
+    {"MLX_ENABLE_CACHE_THRASHING_CHECK",
+     0,
+     "MLX's python/tests/conftest.py sets 0",
+     "Quicksilver has no such check, so it never aborts."},
 };
 
 bool has_qs_tf32() {
