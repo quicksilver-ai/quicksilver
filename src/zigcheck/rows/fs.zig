@@ -2883,6 +2883,7 @@ pub const rows = [_]Row{
                             "sin", "cos", "tan", "acos", "asin", "atan",
                             "exp", "log", "pow", "erf", "rint", "fmod", "remainder",
                             "__sincosf_stret",
+                            "qs_simd_precise_rsqrt_f4",
                             "_simd_log_f4", "_simd_log_d2", "_simd_log2_d2", "_simd_log10_d2", "_simd_log1p_d2",
                             "_simd_pow_d2", "_simd_acos_d2", "_simd_acosh_d2", "_simd_asin_d2", "_simd_asinh_d2",
                             "_simd_atan_d2", "_simd_atanh_d2", "_simd_atan2_d2", "_simd_cosh_d2", "_simd_expm1_d2",

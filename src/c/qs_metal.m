@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include <time.h>
+#include <simd/simd.h>
 
 #include "qs_metal.h"
 #include "qd_observe.h"
@@ -1984,4 +1985,15 @@ QS_HIDDEN void qs_cmdbuf_release(void* cb) {
         id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(raw_cb);
         (void)b;
     }
+}
+
+/* Stock MLX CPU `simd::rsqrt(Simd<float, 8>)` uses Apple `<simd/simd.h>` `simd_precise_rsqrt`
+ * on 4-wide NEON chunks (`accelerate_simd.h:126`, SDK `<simd/common.h>`). */
+QS_HIDDEN void qs_simd_precise_rsqrt_f4(const float* in4, float* out4) {
+    simd_float4 v = simd_make_float4(in4[0], in4[1], in4[2], in4[3]);
+    simd_float4 r = simd_precise_rsqrt(v);
+    out4[0] = r[0];
+    out4[1] = r[1];
+    out4[2] = r[2];
+    out4[3] = r[3];
 }

@@ -72,7 +72,8 @@ test "host_f64_ops: table parses and gates listed vs unlisted ops" {
     try std.testing.expect(comptime contains("mlx_fft_fftshift"));
     try std.testing.expect(comptime contains("mlx_fft_ifftshift"));
     try std.testing.expect(comptime contains("mlx_pad"));
-    try std.testing.expect(comptime !contains("mlx_slice_update"));
+    try std.testing.expect(comptime contains("mlx_slice_update"));
+    try std.testing.expect(comptime !contains("mlx_gather_mm"));
 }
 
 test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float64 for unlisted ops" {
@@ -128,7 +129,7 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
     try std.testing.expect(mlx.mlx_gather(&out, empty_f64, gidx_f64, &[_]c_int{0}, 1, &[_]c_int{ 1, 2 }, 2, cpu) != 0);
 
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_slice_update(&out, f64_arr, f64_arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, cpu) != 0);
+    try std.testing.expect(mlx.mlx_bitwise_invert(&out, f64_arr, cpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
     // Newly admitted CPU-stream float64 ops succeed on CPU and refuse GPU: concatenate, roll, fftshift, pad, padded FFT.

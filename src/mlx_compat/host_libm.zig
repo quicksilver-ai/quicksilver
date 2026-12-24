@@ -66,6 +66,7 @@ const sys = if (builtin.os.tag == .macos) struct {
 
     // Apple libSystem SIMD math matching Stock MLX `mlx/backend/cpu/simd/accelerate_simd.h`.
     extern "c" fn _simd_log_f4(x: @Vector(4, f32)) @Vector(4, f32);
+    extern "c" fn qs_simd_precise_rsqrt_f4(in4: *const [4]f32, out4: *[4]f32) void;
     extern "c" fn _simd_acos_d2(x: @Vector(2, f64)) @Vector(2, f64);
     extern "c" fn _simd_acosh_d2(x: @Vector(2, f64)) @Vector(2, f64);
     extern "c" fn _simd_asin_d2(x: @Vector(2, f64)) @Vector(2, f64);
@@ -297,6 +298,15 @@ pub inline fn remainderF64(x: f64, y: f64) f64 {
 pub inline fn simdLogF4(x: @Vector(4, f32)) @Vector(4, f32) {
     if (comptime builtin.os.tag == .macos) return sys._simd_log_f4(x);
     return .{ @log(x[0]), @log(x[1]), @log(x[2]), @log(x[3]) };
+}
+
+pub inline fn simdPreciseRsqrtF4(x: [4]f32) [4]f32 {
+    if (comptime builtin.os.tag == .macos) {
+        var out: [4]f32 = undefined;
+        sys.qs_simd_precise_rsqrt_f4(&x, &out);
+        return out;
+    }
+    return .{ 1.0 / @sqrt(x[0]), 1.0 / @sqrt(x[1]), 1.0 / @sqrt(x[2]), 1.0 / @sqrt(x[3]) };
 }
 
 pub inline fn simdAcosD2(x: @Vector(2, f64)) @Vector(2, f64) {
