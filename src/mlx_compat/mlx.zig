@@ -2745,6 +2745,10 @@ const Runtime = struct {
         self.ctx = ctx_val;
         if (self.ctx.id == 0) self.ctx.id = root.Context.nextId();
         errdefer self.ctx.deinit();
+        if (comptime builtin.os.tag == .macos) {
+            const spin_us = try root.config.capacitySpinUs();
+            self.ctx.holdContext().setCapacitySpinNs(spin_us * 1000);
+        }
         self.pool = try self.ctx.createPool(std.heap.c_allocator);
         errdefer self.pool.deinit();
         _ = self.pool.warmBufferPool(self.ctx.dev.env.warm_pool_bytes);

@@ -144,6 +144,9 @@ pub const VarId = enum(usize) {
     // ── libquicksilver KV cache buffers (#1514) ──────────────────────────────
     kv_trace = 28,
     kv_exact = 29,
+
+    // ── libquicksilver capacity wait spin (#1452) ────────────────────────────
+    capacity_spin_us = 30,
 };
 
 pub const VarSpec = struct {
@@ -496,9 +499,22 @@ pub const TABLE = [_]VarSpec{
         .consumer = "src/mlx_compat/mlx.zig (acquireKvOutput)",
         .doc = "Give the KV caches that the mlx_* layer detects page-exact buffers (`1`), or keep them in the buffer pool (`0`).",
     },
+    .{
+        .id = .capacity_spin_us,
+        .name = "QUICKSILVER_CAPACITY_SPIN_US",
+        .kind = .uint,
+        .images = .{ .libquicksilver = true },
+        .default_uint = 2000,
+        .min_uint = 0,
+        .max_uint = 10_000,
+        .grammar_hint = "u32 microseconds (`0`..=`10000`)",
+        .consumer = "src/mlx_compat/mlx.zig (Runtime.initInPlace -> HoldContext.setCapacitySpinNs)",
+        .doc = "Bounded spin duration in microseconds before sleeping in `HoldContext.waitForCapacity` on macOS (`0` = disabled, pure `pthread_cond_wait`). Prevents Apple Silicon CLPC GPU clock drops between decode command buffers (#1452).",
+    },
 };
 
 comptime {
+    @setEvalBranchQuota(10_000);
     const field_count = @typeInfo(VarId).@"enum".field_names.len;
     if (TABLE.len != field_count) {
         @compileError("qsenv.TABLE length must match VarId enum field count");
@@ -576,10 +592,10 @@ pub fn grammarDoc(comptime id: VarId) []const u8 {
             row.step_uint,
         });
     }
+    if (row.grammar_hint.len > 0) return row.grammar_hint;
     if (comptime row.kind == .uint) {
         return std.fmt.comptimePrint("u32 MiB (`{d}`..=`{d}`)", .{ row.min_uint, row.max_uint });
     }
-    if (row.grammar_hint.len > 0) return row.grammar_hint;
     return switch (row.kind) {
         .bool_01 => "`0` \\| `1`",
         .uint => unreachable,
@@ -677,6 +693,7 @@ pub const Config = struct {
     mlx_compile_wait: bool = defaultValue(.mlx_compile_wait),
     kv_trace: bool = defaultValue(.kv_trace),
     kv_exact: bool = defaultValue(.kv_exact),
+    capacity_spin_us: u64 = defaultValue(.capacity_spin_us),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -789,6 +806,7 @@ pub const Config = struct {
             .mlx_compile_wait => cfg.mlx_compile_wait = parsed,
             .kv_trace => cfg.kv_trace = parsed,
             .kv_exact => cfg.kv_exact = parsed,
+            .capacity_spin_us => cfg.capacity_spin_us = parsed,
         }
     }
 
@@ -826,6 +844,7 @@ pub const Config = struct {
             .mlx_compile_wait => self.mlx_compile_wait,
             .kv_trace => self.kv_trace,
             .kv_exact => self.kv_exact,
+            .capacity_spin_us => self.capacity_spin_us,
         };
     }
 
@@ -864,6 +883,7 @@ pub const Config = struct {
             .mlx_compile_wait => next.mlx_compile_wait = val,
             .kv_trace => next.kv_trace = val,
             .kv_exact => next.kv_exact = val,
+            .capacity_spin_us => next.capacity_spin_us = val,
         }
         return next;
     }

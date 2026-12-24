@@ -7728,3 +7728,82 @@ test "#962: NativeGraph.beginCapture releases both arenas on attachRecorder erro
         try std.testing.expect(qs.mlx.currentSession() == null);
     }
 }
+
+test "#1452: HoldContext.waitForCapacity bounded spin wakes cleanly, falls back to condvar, and defaults off outside mlx_compat" {
+    // 1. Default HoldContext (used by qsrv / quickbatch / direct Context) has spin disabled (0 ns).
+    const hc = try HoldContext.create();
+    defer hc.unref();
+    try std.testing.expectEqual(@as(u64, 0), hc.capacitySpinNs());
+    try std.testing.expectEqual(@as(u32, 0), hc.inflight_handlers_hint.load(.acquire));
+
+    // Helper: fill MAX_INFLIGHT_CBS + 1 handlers, spawn a releaser after `delay_ns`, call waitForCapacity.
+    const Releaser = struct {
+        ctx: *HoldContext,
+        delay_ns: u64,
+        fn run(self: *@This()) void {
+            var ts: std.c.timespec = .{
+                .sec = @intCast(self.delay_ns / 1_000_000_000),
+                .nsec = @intCast(self.delay_ns % 1_000_000_000),
+            };
+            _ = std.c.nanosleep(&ts, null);
+            self.ctx.endHandler();
+        }
+    };
+
+    const cases = [_]struct { spin_ns: u64, delay_ns: u64 }{
+        .{ .spin_ns = 0, .delay_ns = 1_000_000 }, // 0 = pure condvar wait
+        .{ .spin_ns = 5_000_000, .delay_ns = 300_000 }, // wakes inside spin window
+        .{ .spin_ns = 100_000, .delay_ns = 4_000_000 }, // exceeds 0.1 ms spin bound -> condvar fallback
+    };
+    for (cases) |c| {
+        hc.setCapacitySpinNs(c.spin_ns);
+        try std.testing.expectEqual(c.spin_ns, hc.capacitySpinNs());
+        var i: u32 = 0;
+        while (i <= HoldContext.MAX_INFLIGHT_CBS) : (i += 1) {
+            _ = hc.beginHandler() orelse return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(HoldContext.MAX_INFLIGHT_CBS + 1, hc.inflight_handlers_hint.load(.acquire));
+
+        var rel: Releaser = .{ .ctx = hc, .delay_ns = c.delay_ns };
+        const th = try std.Thread.spawn(.{}, Releaser.run, .{&rel});
+        hc.waitForCapacity();
+        th.join();
+
+        try std.testing.expectEqual(HoldContext.MAX_INFLIGHT_CBS, hc.inflightHandlers());
+        try std.testing.expectEqual(HoldContext.MAX_INFLIGHT_CBS, hc.inflight_handlers_hint.load(.acquire));
+
+        var j: u32 = 0;
+        while (j < HoldContext.MAX_INFLIGHT_CBS) : (j += 1) {
+            hc.endHandler();
+        }
+        try std.testing.expectEqual(@as(u32, 0), hc.inflight_handlers_hint.load(.acquire));
+    }
+
+    // 2. mlx_compat Runtime.initInPlace wires QUICKSILVER_CAPACITY_SPIN_US onto HoldContext on macOS.
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    defer qs.config.resetForTest();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    {
+        qs.config.resetForTest();
+        try qs.config.setForTest(qs.EnvConfig{});
+        const rt_ctx = try makeHeadlessCtx777();
+        const rt_hc = rt_ctx.holdContext();
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(rt_ctx);
+        const expected: u64 = if (comptime @import("builtin").os.tag == .macos) 2_000_000 else 0;
+        try std.testing.expectEqual(expected, rt_hc.capacitySpinNs());
+        qs.mlx.shutdown();
+    }
+    {
+        qs.config.resetForTest();
+        try qs.config.setForTest((qs.EnvConfig{}).withOverride(.capacity_spin_us, 0));
+        const rt_ctx = try makeHeadlessCtx777();
+        const rt_hc = rt_ctx.holdContext();
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(rt_ctx);
+        try std.testing.expectEqual(@as(u64, 0), rt_hc.capacitySpinNs());
+        qs.mlx.shutdown();
+    }
+}
