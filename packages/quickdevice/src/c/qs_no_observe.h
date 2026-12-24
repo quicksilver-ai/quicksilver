@@ -10,7 +10,8 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <sys/sysctl.h>
 
-#pragma GCC poison supportsFamily architecture
+#pragma GCC poison supportsFamily architecture maxBufferLength recommendedMaxWorkingSetSize maxThreadgroupMemoryLength maxThreadsPerThreadgroup hasUnifiedMemory sysctlbyname
 
 #endif

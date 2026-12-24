@@ -2791,8 +2791,8 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
         try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
         try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
-        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.select("NVIDIA GeForce RTX 3090", 100));
-        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.select("Apple M5 Max", 100));
+        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.select(100));
+        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.select(256));
 
         const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
         try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));

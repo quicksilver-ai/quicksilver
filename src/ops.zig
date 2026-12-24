@@ -1149,7 +1149,7 @@ fn dispatchRmsNormCuda(
         .float32 => "qs_rms_norm_f32",
         else => unreachable,
     };
-    const cuda_threads = dev.env.cuda_rms_formula.select(dev.info.name(), v.dims.H);
+    const cuda_threads = dev.env.cuda_rms_formula.select(v.dims.H);
     if (dev.env.trace_cuda) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, v.dims.H, cuda_threads });
     }
