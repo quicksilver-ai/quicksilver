@@ -13744,8 +13744,69 @@ pub fn mlx_slice(
     return 0;
 }
 
-/// `normalize_slice` + `ops.cpp:910-913`: no negative step and a slice shape equal to `src`'s shape.
-/// Such a slice_update is the update itself in MLX, never a SliceUpdate.
+const SliceUpdatePlan = struct {
+    slice_dims: [ext.types.MAX_DIMS]i32 = @splat(0),
+    starts: [ext.types.MAX_DIMS]i64 = @splat(0),
+    steps: [ext.types.MAX_DIMS]i64 = @splat(1),
+    total_elems: u64 = 1,
+    full_overwrite: bool = true,
+};
+
+/// Stock MLX `normalize_slice` + `ops.cpp:910-913` / `988-1001` whole-array check (including 0-d).
+/// Single owner shared by `sliceCoversSource`, `mlx_slice_update`, and `runSliceUpdateOp`.
+fn normalizeSliceUpdate(
+    shape: []const i32,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+) error{ InvalidArg, NullSlicePtr, NullStridesPtr, ZeroStep, Overflow }!SliceUpdatePlan {
+    const nd = shape.len;
+    if (start_num != nd or stop_num != nd or strides_num != nd) return error.InvalidArg;
+    var plan: SliceUpdatePlan = .{};
+    if (nd == 0) return plan;
+    const st_p = start orelse return error.NullSlicePtr;
+    const sp_p = stop orelse return error.NullSlicePtr;
+    const sr_p = strides orelse return error.NullStridesPtr;
+    for (0..nd) |d| {
+        const dim: i64 = shape[d];
+        var step: i64 = sr_p[d];
+        if (step == 0) return error.ZeroStep;
+        var s0: i64 = undefined;
+        var len: i64 = undefined;
+        if (step > 0) {
+            s0 = clampSliceIdx(st_p[d], dim);
+            const s1 = clampSliceIdx(sp_p[d], dim);
+            len = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
+            if (len != dim) plan.full_overwrite = false;
+        } else {
+            s0 = st_p[d];
+            if (s0 < 0) s0 += dim;
+            s0 = std.math.clamp(s0, -1, dim - 1);
+            var s1: i64 = sp_p[d];
+            if (s1 < 0) s1 += dim;
+            s1 = std.math.clamp(s1, -1, dim - 1);
+            const astep = -step;
+            len = if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
+            plan.full_overwrite = false;
+        }
+        // Match Stock `normalize_slice` (`ops.cpp:774-782`): simplify unused step on size-1 dims.
+        if (len == 1) {
+            step = if (step < 0 and s0 > 0) -1 else 1;
+        }
+        const len_i32 = std.math.cast(i32, len) orelse return error.InvalidArg;
+        plan.slice_dims[d] = len_i32;
+        plan.starts[d] = s0;
+        plan.steps[d] = step;
+        plan.total_elems = std.math.mul(u64, plan.total_elems, @intCast(len_i32)) catch return error.Overflow;
+    }
+    return plan;
+}
+
+/// `normalize_slice` + `ops.cpp:910-913`: no negative step and a slice shape equal to `src`'s shape
+/// (including 0-d arrays). Such a slice_update is the update itself in MLX, never a SliceUpdate.
 fn sliceCoversSource(
     src_arr: mlx_array,
     start: ?[*]const c_int,
@@ -13757,22 +13818,8 @@ fn sliceCoversSource(
 ) bool {
     const src = deviceBoxFromArr("slice_update", src_arr) orelse return false;
     if (src.storage == .empty) return false;
-    const m = src.meta();
-    const nd: usize = m.ndim;
-    if (nd == 0 or start_num != nd or stop_num != nd or strides_num != nd) return false;
-    const st_p = start orelse return false;
-    const sp_p = stop orelse return false;
-    const sr_p = strides orelse return false;
-    for (0..nd) |d| {
-        const dim: i64 = m.shape[d];
-        const step: i64 = sr_p[d];
-        if (step <= 0) return false;
-        const s0 = clampSliceIdx(st_p[d], dim);
-        const s1 = clampSliceIdx(sp_p[d], dim);
-        const len: i64 = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
-        if (len != dim) return false;
-    }
-    return true;
+    const plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch return false;
+    return plan.full_overwrite;
 }
 
 pub fn mlx_slice_update(
@@ -13797,11 +13844,13 @@ pub fn mlx_slice_update(
     const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
     if (src.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update", "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
-    if (nd == 0 and start_num == 0 and stop_num == 0 and strides_num == 0) return sliceUpdate0D("mlx_slice_update", res, src_arr, update_arr, null, s);
-    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
-    const st_p = start orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
-    const sp_p = stop orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
-    const sr_p = strides orelse return failOp("mlx_slice_update", "null strides pointer", &.{ src_arr, update_arr });
+    const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
+        error.InvalidArg => failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr }),
+        error.NullSlicePtr => failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr }),
+        error.NullStridesPtr => failOp("mlx_slice_update", "null strides pointer", &.{ src_arr, update_arr }),
+        error.ZeroStep => failOp("mlx_slice_update", "ndim exceeds MAX_DIMS", &.{ src_arr, update_arr }),
+        error.Overflow => failOpErr("mlx_slice_update", error.Overflow, &.{ src_arr, update_arr }),
+    };
 
     var upd_owned: ?*ArrayBox = null;
     defer if (upd_owned) |u| u.release();
@@ -13813,48 +13862,14 @@ pub fn mlx_slice_update(
         break :blk c;
     };
 
-    var slice_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    var starts_arr: [ext.types.MAX_DIMS]i64 = @splat(0);
-    var steps_arr: [ext.types.MAX_DIMS]i64 = @splat(1);
-    var total_elems: u64 = 1;
-    var full_overwrite = true;
-    for (0..nd) |d| {
-        const dim: i64 = src.meta().shape[d];
-        var step: i64 = sr_p[d];
-        if (step == 0) {
-            return failOp("mlx_slice_update", "ndim exceeds MAX_DIMS", &.{ src_arr, update_arr });
-        }
-        var s0: i64 = undefined;
-        var len: i64 = undefined;
-        if (step > 0) {
-            s0 = clampSliceIdx(st_p[d], dim);
-            const s1 = clampSliceIdx(sp_p[d], dim);
-            len = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
-            if (len != dim) full_overwrite = false;
-        } else {
-            s0 = st_p[d];
-            if (s0 < 0) s0 += dim;
-            s0 = std.math.clamp(s0, -1, dim - 1);
-            var s1: i64 = sp_p[d];
-            if (s1 < 0) s1 += dim;
-            s1 = std.math.clamp(s1, -1, dim - 1);
-            const astep = -step;
-            len = if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
-            full_overwrite = false;
-        }
-        // Match Stock `normalize_slice` (`ops.cpp:774-782`): simplify unused step on size-1 dims.
-        if (len == 1) {
-            step = if (step < 0 and s0 > 0) -1 else 1;
-        }
-        const len_i32 = std.math.cast(i32, len) orelse return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
-        slice_dims[d] = len_i32;
-        starts_arr[d] = s0;
-        steps_arr[d] = step;
-        total_elems = std.math.mul(u64, total_elems, @intCast(len_i32)) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-    }
+    const slice_dims = slice_plan.slice_dims;
+    const starts_arr = slice_plan.starts;
+    const steps_arr = slice_plan.steps;
+    const total_elems = slice_plan.total_elems;
+    const full_overwrite = slice_plan.full_overwrite;
     // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
     // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
-    // including on empty slices (`total_elems == 0`).
+    // including on empty slices (`total_elems == 0`) and 0-d arrays (`nd == 0`).
     if (!broadcastsInto(upd, slice_dims[0..nd])) {
         return failOp("mlx_slice_update", "cannot broadcast update into slice shape", &.{ src_arr, update_arr });
     }
@@ -13864,6 +13879,9 @@ pub fn mlx_slice_update(
         return 0;
     }
     if (res.ctx != null and res.ctx == src_arr.ctx and !full_overwrite and tls_compile_scope == null and tls_session == null) {
+        const st_p = start.?;
+        const sp_p = stop.?;
+        const sr_p = strides.?;
         if (appendSliceUpdate(src, upd, st_p, sp_p, sr_p)) return 0;
         if (src.mat_state.load(.acquire) != 0) {
             // A source made only now belongs to nobody else, so it needs no second buffer.
@@ -13885,7 +13903,7 @@ pub fn mlx_slice_update(
     if (full_overwrite) {
         var dst_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
         for (0..nd) |d| dst_shape[d] = @intCast(slice_dims[d]);
-        if (mlx_broadcast_to(res, arrFromBox(upd), &dst_shape, nd, s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
+        if (mlx_broadcast_to(res, arrFromBox(upd), if (nd > 0) &dst_shape else null, nd, s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
         return 0;
     }
 
@@ -13928,33 +13946,6 @@ pub fn mlx_slice_update(
     return 0;
 }
 
-/// Slice update of a 0-D source (ops.cpp:895-913, 988-1000): the empty slice covers the whole
-/// array, the update must broadcast to shape () (so it is 0-D too), and the result is the update
-/// cast to the source dtype, or `src op update` for the reducing modes.
-fn sliceUpdate0D(
-    comptime op_name: []const u8,
-    res: *mlx_array,
-    src_arr: mlx_array,
-    update_arr: mlx_array,
-    comptime op: ?stock_indexing.ScatterOp,
-    s: mlx_stream,
-) c_int {
-    if (mlx_array_ndim(update_arr) != 0) return failErr("[broadcast_to] Cannot broadcast the update into the shape () of a 0-D array.");
-    var upd = mlx_array_new();
-    defer _ = mlx_array_free(upd);
-    if (mlx_astype(&upd, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
-    const o = op orelse return mlx_array_set(res, upd);
-    const rc = switch (o) {
-        .sum => mlx_add(res, src_arr, upd, s),
-        .prod => mlx_multiply(res, src_arr, upd, s),
-        .max => mlx_maximum(res, src_arr, upd, s),
-        .min => mlx_minimum(res, src_arr, upd, s),
-        else => return failOp(op_name, "invalid argument", &.{ src_arr, update_arr }),
-    };
-    if (rc != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
-    return 0;
-}
-
 fn runSliceUpdateOp(
     comptime op_name: []const u8,
     res: *mlx_array,
@@ -13973,57 +13964,29 @@ fn runSliceUpdateOp(
     const upd_raw = deviceBoxFromArr(op_name, update_arr) orelse return failDeviceBox(op_name, update_arr);
     if (src.storage == .empty or upd_raw.storage == .empty) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
-    if (nd == 0 and start_num == 0 and stop_num == 0 and strides_num == 0) return sliceUpdate0D(op_name, res, src_arr, update_arr, op, s);
-    if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp(op_name, "invalid argument", &.{ src_arr, update_arr });
-    const st_p = start orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });
-    const sp_p = stop orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });
-    const sr_p = strides orelse return failOp(op_name, "null strides pointer", &.{ src_arr, update_arr });
-
-    var slice_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    var starts: [ext.types.MAX_DIMS]i64 = @splat(0);
-    var total: u32 = 1;
-    var has_neg_strides = false;
-    var full_slice = true;
-    for (0..nd) |d| {
-        const dim: i64 = src.meta().shape[d];
-        const step: i64 = sr_p[d];
-        if (step == 0) return failOp(op_name, "invalid slice step", &.{ src_arr, update_arr });
-        if (step < 0) has_neg_strides = true;
-        const len: i64 = if (step > 0) blk_p: {
-            const s0 = clampSliceIdx(st_p[d], dim);
-            const s1 = clampSliceIdx(sp_p[d], dim);
-            starts[d] = s0;
-            break :blk_p if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
-        } else blk_n: {
-            var s0: i64 = st_p[d];
-            if (s0 < 0) s0 += dim;
-            s0 = std.math.clamp(s0, -1, dim - 1);
-            var s1: i64 = sp_p[d];
-            if (s1 < 0) s1 += dim;
-            s1 = std.math.clamp(s1, -1, dim - 1);
-            starts[d] = s0;
-            const astep = -step;
-            break :blk_n if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
-        };
-        const len_u32 = std.math.cast(u32, len) orelse return failOp(op_name, "integer overflow", &.{ src_arr, update_arr });
-        slice_dims[d] = @intCast(len);
-        if (slice_dims[d] != src.meta().shape[d]) full_slice = false;
-        total = std.math.mul(u32, total, len_u32) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
-    }
+    const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
+        error.InvalidArg => failOp(op_name, "invalid argument", &.{ src_arr, update_arr }),
+        error.NullSlicePtr => failOp(op_name, "null slice pointer", &.{ src_arr, update_arr }),
+        error.NullStridesPtr => failOp(op_name, "null strides pointer", &.{ src_arr, update_arr }),
+        error.ZeroStep => failOp(op_name, "invalid slice step", &.{ src_arr, update_arr }),
+        error.Overflow => failOpErr(op_name, error.Overflow, &.{ src_arr, update_arr }),
+    };
+    const slice_dims = slice_plan.slice_dims;
 
     // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
-    // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`.
+    // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
+    // including 0-d arrays (`nd == 0`).
     if (!broadcastsInto(upd_raw, slice_dims[0..nd])) {
         return failErr("cannot broadcast update into slice shape");
     }
-    if (total == 0) {
+    if (slice_plan.total_elems == 0) {
         const out_empty = copyBoxForWrite(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
         assignResult(res, out_empty);
         return 0;
     }
 
-    // ops.cpp:988-1001: a full slice with positive steps is the plain binary op.
-    if (!has_neg_strides and full_slice) {
+    // ops.cpp:988-1001: a full slice with positive steps (including 0-d) is the plain binary op.
+    if (slice_plan.full_overwrite) {
         var upd_cast = mlx_array_new();
         defer _ = mlx_array_free(upd_cast);
         if (mlx_astype(&upd_cast, update_arr, fromQsDType(src.meta().dtype), s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
@@ -14048,8 +14011,8 @@ fn runSliceUpdateOp(
     var out_offset: i64 = 0;
     var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
     for (0..nd) |d| {
-        out_offset += starts[d] * out.meta().strides[d];
-        out_strides[d] = out.meta().strides[d] * sr_p[d];
+        out_offset += slice_plan.starts[d] * out.meta().strides[d];
+        out_strides[d] = out.meta().strides[d] * slice_plan.steps[d];
     }
     const plan = stock_indexing.decideSliceUpdateOp(
         src.meta().dtype,

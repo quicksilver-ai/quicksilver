@@ -860,6 +860,35 @@ static void f_slice_update_refusals(const row *r) {
     release(don3); release(don2); release(don1); release(extra5); release(extra1); release(big); release(out); release(src);
 }
 
+// 0-d mlx_slice_update matches Stock ops.cpp:910-913 (broadcast_to(astype(update), {})):
+// param 0 = same dtype, 1 = cast int32 -> float32, 2 = refusals (1-d update, non-zero slice len).
+// FORM: slice_update_0d seeds=0 rank=0..0 param=0..2
+static void f_slice_update_0d(const row *r) {
+    mlx_array src=mlx_array_new_float(1.5f);
+    if(r->param==0) {
+        mlx_array upd=mlx_array_new_float(-2.25f);
+        RUN(mlx_slice_update(&y,src,upd,NULL,0,NULL,0,NULL,0,s));
+        release(upd);
+    } else if(r->param==1) {
+        mlx_array upd=mlx_array_new_int(7);
+        RUN(mlx_slice_update(&y,src,upd,NULL,0,NULL,0,NULL,0,s));
+        release(upd);
+    } else {
+        static const float one[1]={7.0f};
+        mlx_array upd1=mlx_array_new_data(one,(int[]){1},1,MLX_FLOAT32);
+        mlx_array upd0=mlx_array_new_float(2.0f);
+        mlx_array out=mlx_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int32_t refused[2];
+        refused[0]=mlx_slice_update(&out,src,upd1,NULL,0,NULL,0,NULL,0,s)!=0;
+        refused[1]=mlx_slice_update(&out,src,upd0,(int[]){0},1,(int[]){1},1,(int[]){1},1,s)!=0;
+        mlx_set_error_handler(report_error,NULL,NULL);
+        emit_ints(r->id,refused,2);
+        release(out); release(upd0); release(upd1);
+    }
+    release(src);
+}
+
 // mlx_take_along_axis with bool and float16/bfloat16/float32 index dtypes (#1468): param 0..3.
 // FORM: taa_nonint_1468 seeds=1 rank=2..2 param=0..3
 static void f_taa_nonint_1468(const row *r) {

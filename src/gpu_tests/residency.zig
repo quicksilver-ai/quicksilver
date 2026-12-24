@@ -3088,8 +3088,14 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     // M6: alias check in qsSliceUpdateDonate on a PROVEN `.pooled_buf` source (2048 f32 = 8 KiB,
     // above tiny_const and below 64 KiB exact-alloc). First verify a non-aliasing sole-owner donate
     // reuses `alias_orig_ptr` in place (proving the source reaches the donate path), drop that
-    // handle to restore `refCount == 1`, then verify both self-alias (`update == src`) and
-    // slice-view alias (`update = mlx_slice(src, ...)`) COW to a fresh buffer matching `mlx_slice_update`.
+    // handle to restore `refCount == 1`, then verify:
+    // 1. Whole-array self-alias (`update == src`, `0..N:1`): `sliceUpdateDonated` refuses in-place
+    //    write (`upd.rootBox() == src.rootBox()`) and falls back to `mlx_slice_update`, which
+    //    returns the retained `update` (`ops.cpp:910-913`, same buffer, `refCount` 1 -> 2). A
+    //    subsequent `qsSliceUpdateDonate` through EITHER handle MUST see `refCount > 1`, COW to a
+    //    fresh buffer, and leave the other handle untouched.
+    // 2. Reversed self-alias (`update == src`, `step = -1`) and overlapping slice-view alias
+    //    (`update = mlx_slice(src, ...)`) both COW to a fresh buffer matching `mlx_slice_update`.
     var alias_vals: [N]f32 = undefined;
     for (&alias_vals, 0..) |*v, i| v.* = @floatFromInt(i);
     const alias_src = m.mlx_array_new_data(&alias_vals, &sh, 1, .float32);
@@ -3108,10 +3114,41 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     var self_alias_out = m.mlx_array_new();
     defer _ = m.mlx_array_free(self_alias_out);
     try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&self_alias_out, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
-    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(self_alias_out).?.mtlBuf().?);
+    try std.testing.expectEqual(alias_orig_ptr, m.arrayTensorForTest(self_alias_out).?.mtlBuf().?);
+
+    // Shared buffer from whole-array self-alias (`refCount == 2` across `alias_src` and
+    // `self_alias_out` alone) must stay isolated under later donation of either handle.
+    {
+        var donate_via_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(donate_via_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&donate_via_out, self_alias_out, patch2, &st0, 1, &sp4, 1, &str1, 1, gs));
+        try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(donate_via_out).?.mtlBuf().?);
+        var donate_via_src = m.mlx_array_new();
+        defer _ = m.mlx_array_free(donate_via_src);
+        try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&donate_via_src, alias_src, patch2, &st0, 1, &sp4, 1, &str1, 1, gs));
+        try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(donate_via_src).?.mtlBuf().?);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        try std.testing.expectApproxEqAbs(@as(f32, 7.0), m.mlx_array_data_float32(donate_via_out).?[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 7.0), m.mlx_array_data_float32(donate_via_src).?[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 9.0), m.mlx_array_data_float32(alias_src).?[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 9.0), m.mlx_array_data_float32(self_alias_out).?[0], 1e-5);
+    }
+
     var ref_self_alias = m.mlx_array_new();
     defer _ = m.mlx_array_free(ref_self_alias);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_self_alias, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
+
+    // Non-whole-array self-alias (reverse step = -1): must COW to a fresh buffer matching `mlx_slice_update`.
+    const rev_st = [_]c_int{@intCast(N - 1)};
+    const rev_sp = [_]c_int{@as(c_int, -@as(c_int, @intCast(N)) - 1)};
+    const rev_str = [_]c_int{-1};
+    var rev_self_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(rev_self_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&rev_self_out, alias_src, alias_src, &rev_st, 1, &rev_sp, 1, &rev_str, 1, gs));
+    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(rev_self_out).?.mtlBuf().?);
+    var ref_rev_self = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ref_rev_self);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_rev_self, alias_src, alias_src, &rev_st, 1, &rev_sp, 1, &rev_str, 1, gs));
 
     const sp8 = [_]c_int{8};
     const st4 = [_]c_int{4};
@@ -3128,6 +3165,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_view_alias, alias_src, alias_view, &st4, 1, &sp12, 1, &str1, 1, gs));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     try std.testing.expectEqualSlices(f32, m.mlx_array_data_float32(ref_self_alias).?[0..N], m.mlx_array_data_float32(self_alias_out).?[0..N]);
+    try std.testing.expectEqualSlices(f32, m.mlx_array_data_float32(ref_rev_self).?[0..N], m.mlx_array_data_float32(rev_self_out).?[0..N]);
     try std.testing.expectEqualSlices(f32, m.mlx_array_data_float32(ref_view_alias).?[0..N], m.mlx_array_data_float32(view_alias_out).?[0..N]);
 
     // 3a. Small `qsArrayFromHostMmap` + `mlx_stack_axis(axis=0)`.
