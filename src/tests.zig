@@ -17362,4 +17362,44 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
         try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, pnv.unit);
         try std.testing.expectEqualStrings("nvfp4_qmv_quad_bfloat16_t_gs_16_b_4_d_128_batch_0", pnv.kernel_name.slice());
     }
+
+    // 3. Odd scales byte offset (`s_offset % 2 != 0`) must decline `qmv_nax` / `qmv_mma`
+    //    matching Stock MLX `quantized.cpp:668` (`scales.offset() % 2 == 0`).
+    {
+        for ([_]sr.FloatDType{ .float16, .bfloat16 }) |dt| {
+            var c_ultra: sr.QmmCall = .{
+                .mode = .nvfp4,
+                .dtype = dt,
+                .bits = 4,
+                .group_size = 16,
+                .transpose = true,
+                .m = 16,
+                .n = 4128,
+                .k = 4224,
+                .x_offset = 0,
+                .w_offset = 0,
+                .s_offset = 0,
+                .supports_nax = true,
+                .arch_gen = 17,
+                .arch_size = 'd',
+                .gpu_cores = 80,
+            };
+            try std.testing.expectEqual(sr.MlxQmmChoice.qmv_nax, sr.chooseQmm(c_ultra));
+
+            c_ultra.s_offset = 1;
+            try std.testing.expect(sr.chooseQmm(c_ultra) != .qmv_nax);
+            try std.testing.expect(std.meta.activeTag(sr.chooseQmm(c_ultra)) != .qmv_mma);
+            const p_odd = sr.routeQmm(c_ultra).stock;
+            try std.testing.expect(!std.mem.containsAtLeast(u8, p_odd.kernel_name.slice(), 1, "qmv_nax"));
+
+            // Non-NAX (`qmv_mma`) also declines odd `s_offset`.
+            var c_non_nax = c_ultra;
+            c_non_nax.supports_nax = false;
+            c_non_nax.arch_gen = 16;
+            c_non_nax.s_offset = 0;
+            try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_mma, std.meta.activeTag(sr.chooseQmm(c_non_nax)));
+            c_non_nax.s_offset = 1;
+            try std.testing.expect(std.meta.activeTag(sr.chooseQmm(c_non_nax)) != .qmv_mma);
+        }
+    }
 }

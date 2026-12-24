@@ -19380,6 +19380,7 @@ fn qmmStockForMode(
     const dtype = stock_route.FloatDType.fromDType(spec.dt) orelse return null;
     const x_off = (try xb.gpuTensor()).byteOffset();
     const w_off = (try wb.gpuTensor()).byteOffset();
+    const s_off = (try sb.gpuTensor()).byteOffset();
     const plan = blk_route: {
         const ac = try activeContext();
         defer ac.release();
@@ -19398,6 +19399,7 @@ fn qmmStockForMode(
             .non_batched = non_batched,
             .x_offset = x_off,
             .w_offset = w_off,
+            .s_offset = s_off,
             .supports_nax = dev.info.supportsNax(),
             .enable_tf32 = mlxEnableTf32(),
             .arch_gen = root.capability.archGen(dev.info.observation),

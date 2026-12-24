@@ -1516,9 +1516,10 @@ pub const QmmCall = struct {
     b: u32 = 1,
     /// Stock MLX `non_batched = (w.ndim() == 2) && x.flags().row_contiguous`.
     non_batched: bool = true,
-    /// x's byte offset in its buffer (`x.offset()`).
+    /// x's, w's, and scales' byte offsets in their buffers (`x.offset()`, `w.offset()`, `scales.offset()`).
     x_offset: usize,
     w_offset: usize,
+    s_offset: usize = 0,
     supports_nax: bool,
     /// Stock MLX `env::enable_tf32()` (defaults to `true` in `mlx/utils.h:193`).
     enable_tf32: bool = true,
@@ -1677,7 +1678,7 @@ fn useQmvMma(call: QmmCall) bool {
         6;
     if (call.m < min_rows or call.k % 128 != 0) return false;
     const x_align: usize = 8 * @as(usize, call.dtype.byteSize());
-    if (call.x_offset % x_align != 0 or call.w_offset % 16 != 0) return false;
+    if (call.x_offset % x_align != 0 or call.w_offset % 16 != 0 or call.s_offset % 2 != 0) return false;
     if (is_affine) {
         if (call.bits < 2 or call.bits == 7) return false;
         if (call.supports_nax) {
