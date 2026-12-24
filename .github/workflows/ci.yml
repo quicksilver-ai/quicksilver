@@ -554,6 +554,8 @@ jobs:
           scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
           python3 -I bindings/mlx/tools/unexported.py --check
+          clang++ -std=c++20 -Wall -Werror bindings/mlx/tests/error_type_test.cpp -o "$RUNNER_TEMP/error_type_test"
+          "$RUNNER_TEMP/error_type_test"
           python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"
           parity_args=()
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PARITY_SCOPE" = "scoped" ]; then
