@@ -211,7 +211,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const sgpr_count: ?u32 = if (chip_spec.has_sgpr_granule) blk: {
         if (std.mem.eql(u8, sgpr_count_s, "-")) return HsacoError.MalformedContract;
         const sc = std.fmt.parseInt(u32, sgpr_count_s, 10) catch return HsacoError.MalformedContract;
-        if (sc == 0 or sc > 104) return HsacoError.MalformedContract;
+        if (sc == 0 or sc > chip_spec.max_sgpr_count) return HsacoError.MalformedContract;
         break :blk sc;
     } else blk: {
         if (!std.mem.eql(u8, sgpr_count_s, "-")) return HsacoError.MalformedContract;
@@ -1682,7 +1682,7 @@ fn checkMetadataMatchesKd(rec: metadata.KernelRecord, kd: DecodedKernelDescripto
     const want_gran: u32 = (aligned / step) - 1;
     if (want_gran != kd.vgpr_granule) return HsacoError.MetadataMismatch;
     if (chip.has_sgpr_granule) {
-        if (rec.sgpr_count == 0 or rec.sgpr_count > 104) return HsacoError.MetadataMismatch;
+        if (rec.sgpr_count == 0 or rec.sgpr_count > chip.max_sgpr_count) return HsacoError.MetadataMismatch;
         const aligned_sgpr = std.mem.alignForward(u32, rec.sgpr_count, 8);
         const want_sgpr_gran: u32 = (aligned_sgpr / 8) - 1;
         if (want_sgpr_gran != kd.sgpr_granule) return HsacoError.MetadataMismatch;
@@ -2135,7 +2135,7 @@ pub fn validateHsacoRoot(
 
     const expected_sgpr_gran: u4 = if (chip.has_sgpr_granule) blk: {
         const sc = contract.sgpr_count orelse return HsacoError.MalformedContract;
-        if (sc == 0 or sc > 104) return HsacoError.MalformedContract;
+        if (sc == 0 or sc > chip.max_sgpr_count) return HsacoError.MalformedContract;
         const aligned_sgprs = std.mem.alignForward(u32, sc, 8);
         const g: u32 = (aligned_sgprs / 8) - 1;
         break :blk @intCast(g);

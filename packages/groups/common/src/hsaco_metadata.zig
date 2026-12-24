@@ -426,7 +426,7 @@ const KernelBuilder = struct {
         }
     }
 
-    fn finish(self: *KernelBuilder, allocator: std.mem.Allocator) HsacoError!KernelRecord {
+    fn finish(self: *KernelBuilder, allocator: std.mem.Allocator, chip: claims.ChipSpec) HsacoError!KernelRecord {
         try self.flushArg(allocator);
         if (self.reqd_workgroup_size != null and self.reqd_wg_len != 3) return HsacoError.MetadataMismatch;
         if (self.language_version != null and self.lang_ver_len != 2) return HsacoError.MetadataMismatch;
@@ -442,12 +442,13 @@ const KernelBuilder = struct {
         const vgpr = self.vgpr_count orelse return HsacoError.MetadataMismatch;
         const max_wg = self.max_flat_workgroup_size orelse return HsacoError.MetadataMismatch;
         if (!self.saw_args) return HsacoError.MetadataMismatch;
+        if (ka > 0 and self.args.items.len == 0) return HsacoError.MetadataMismatch;
 
         // Required value invariants per AMDHSA COv6 spec.
         if (priv != 0) return HsacoError.ScratchSizeMismatch;
         if (ka_align < 4 or !std.math.isPowerOfTwo(ka_align)) return HsacoError.MetadataMismatch;
         if (wave != 32 and wave != 64) return HsacoError.WaveSizeMismatch;
-        if (sgpr == 0 or sgpr > claims.MAX_SGPR_COUNT or vgpr == 0 or vgpr > claims.MAX_VGPR_COUNT) return HsacoError.MetadataMismatch;
+        if (sgpr == 0 or sgpr > chip.max_sgpr_count or vgpr == 0 or vgpr > claims.MAX_VGPR_COUNT) return HsacoError.MetadataMismatch;
         if (max_wg == 0 or max_wg > 1024) return HsacoError.MetadataMismatch;
 
         // Every argument range [offset, offset+size) must fit inside kernarg_segment_size.
@@ -530,7 +531,7 @@ pub fn parseStrictYaml(allocator: std.mem.Allocator, yaml: []const u8, chip: cla
 
         if (indent == 0) {
             if (cur_k) |*kb| {
-                const rec = try kb.finish(allocator);
+                const rec = try kb.finish(allocator, chip);
                 try kernels.append(allocator, rec);
                 cur_k = null;
             }
@@ -559,7 +560,7 @@ pub fn parseStrictYaml(allocator: std.mem.Allocator, yaml: []const u8, chip: cla
             } else if (top_sec == .kernels) {
                 if (!std.mem.startsWith(u8, content, "- ")) return HsacoError.MetadataMismatch;
                 if (cur_k) |*kb| {
-                    const rec = try kb.finish(allocator);
+                    const rec = try kb.finish(allocator, chip);
                     try kernels.append(allocator, rec);
                 }
                 cur_k = .{};
@@ -645,7 +646,7 @@ pub fn parseStrictYaml(allocator: std.mem.Allocator, yaml: []const u8, chip: cla
     }
 
     if (cur_k) |*kb| {
-        const rec = try kb.finish(allocator);
+        const rec = try kb.finish(allocator, chip);
         try kernels.append(allocator, rec);
         cur_k = null;
     }

@@ -11,7 +11,6 @@ const std = @import("std");
 pub const KERNEL_DESCRIPTOR_BYTES: usize = 64;
 pub const KERNEL_DESCRIPTOR_BITS: usize = KERNEL_DESCRIPTOR_BYTES * 8; // 512
 pub const MAX_VGPR_COUNT: u32 = 512;
-pub const MAX_SGPR_COUNT: u32 = 128;
 pub const MAX_EXTRA_ENTRIES: usize = 64;
 
 /// Single-owner pinned `llvm-readobj` 19.1.1 flag list. Exported by `qs-kg-validate readobj-flags`
@@ -314,6 +313,10 @@ pub const ChipSpec = struct {
     /// Whether `compute_pgm_rsrc3` [5:0] encodes CDNA `ACCUM_OFFSET` granules `(align4(vgprs)/4 - 1)`
     /// (`true` on CDNA3 `gfx942`; `false` on RDNA `gfx1151`/`gfx1201`, which use `INST_PREF_SIZE`).
     has_cdna_accum_offset: bool,
+    /// Hardware upper bound on architectural SGPR count per wavefront (`106` on RDNA 3.5/4
+    /// `gfx1151`/`gfx1201`; `104` on CDNA 3 `gfx942`). Single owner for both metadata and
+    /// contract SGPR bounds (#1344).
+    max_sgpr_count: u32,
     vgpr_granule_w32: u32,
     vgpr_granule_w64: u32,
 };
@@ -333,6 +336,7 @@ pub const GFX1151_SPEC: ChipSpec = .{
     .supports_wave32 = true,
     .has_sgpr_granule = false,
     .has_cdna_accum_offset = false,
+    .max_sgpr_count = 106,
     .vgpr_granule_w32 = 8,
     .vgpr_granule_w64 = 4,
 };
@@ -352,6 +356,7 @@ pub const GFX1201_SPEC: ChipSpec = .{
     .supports_wave32 = true,
     .has_sgpr_granule = false,
     .has_cdna_accum_offset = false,
+    .max_sgpr_count = 106,
     .vgpr_granule_w32 = 8,
     .vgpr_granule_w64 = 4,
 };
@@ -371,6 +376,7 @@ pub const GFX942_SPEC: ChipSpec = .{
     .supports_wave32 = false,
     .has_sgpr_granule = true,
     .has_cdna_accum_offset = true,
+    .max_sgpr_count = 104,
     .vgpr_granule_w32 = 0,
     .vgpr_granule_w64 = 8,
 };
@@ -859,8 +865,9 @@ pub fn evalKdClaims(
     if (!exp.chip.has_sgpr_granule and exp.sgpr_granule != 0) {
         return HsacoError.KdRsrc1Mismatch;
     }
-    if (exp.chip.has_sgpr_granule and exp.sgpr_granule > 12) {
-        return HsacoError.KdRsrc1Mismatch;
+    if (exp.chip.has_sgpr_granule) {
+        const max_sgpr_gran: u32 = (std.mem.alignForward(u32, exp.chip.max_sgpr_count, 8) / 8) - 1;
+        if (exp.sgpr_granule > max_sgpr_gran) return HsacoError.KdRsrc1Mismatch;
     }
     if (!exp.chip.has_cdna_accum_offset and exp.accum_offset_granule != 0) {
         return HsacoError.KdRsrc3Mismatch;
