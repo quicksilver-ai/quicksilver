@@ -8584,6 +8584,414 @@ test "gpu: strided gather_qmm and gather_mm pass lhs/rhs indices without copy di
     try case.finish();
 }
 
+test "gpu: #1478 a lazy fill first materialized inside a compile trace stays off the tape" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const Fill = enum { normal, arange, loaded };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Same-dtype astype hands the lazy argument itself to the tape; `abs` of a view of it then
+    // needs the argument's bytes in the middle of the trace.
+    const closure_fn = struct {
+        fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, raw_s: ?*anyopaque) callconv(.c) c_int {
+            const st: *const m.mlx_stream = @ptrCast(@alignCast(raw_s.?));
+            var arrs: [4]m.mlx_array = undefined;
+            for (&arrs) |*a| a.* = m.mlx_array_new();
+            defer for (arrs) |a| {
+                _ = m.mlx_array_free(a);
+            };
+            const sh = [_]c_int{ -1, 4 };
+            if (m.mlx_vector_array_get(&arrs[0], inp, 0) != 0) return -1;
+            if (m.mlx_astype(&arrs[1], arrs[0], m.mlx_array_dtype(arrs[0]), st.*) != 0) return -1;
+            if (m.mlx_reshape(&arrs[2], arrs[1], &sh, 2, st.*) != 0) return -1;
+            if (m.mlx_abs(&arrs[3], arrs[2], st.*) != 0) return -1;
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+            res.* = m.mlx_vector_array_new_value(arrs[3]);
+            return 0;
+        }
+    }.call;
+
+    var stream = s;
+    const eager = m.mlx_closure_new_func_payload(closure_fn, &stream, null);
+    defer _ = m.mlx_closure_free(eager);
+
+    for ([_]m.mlx_dtype{ .float32, .float16, .bfloat16 }) |dt| {
+        const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/{s}.safetensors", .{ &tmp.sub_path, @tagName(dt) }, 0);
+        defer std.testing.allocator.free(path);
+        {
+            var x = m.mlx_array_new();
+            defer _ = m.mlx_array_free(x);
+            try ok(@as(c_int, 0), m.mlx_arange(&x, -48.0, 48.0, 1.0, dt, s));
+            try ok(@as(c_int, 0), m.mlx_reshape(&x, x, &[_]c_int{ 4, 24 }, 2, s));
+            const arrays = m.mlx_map_string_to_array_new();
+            defer _ = m.mlx_map_string_to_array_free(arrays);
+            const meta = m.mlx_map_string_to_string_new();
+            defer _ = m.mlx_map_string_to_string_free(meta);
+            try ok(@as(c_int, 0), m.mlx_map_string_to_array_insert(arrays, "x", x));
+            try ok(@as(c_int, 0), m.mlx_save_safetensors(path.ptr, arrays, meta));
+        }
+        for (std.enums.values(Fill)) |fill| for ([_]bool{ false, true }) |transposed| {
+            var bits: [2][96]u32 = undefined;
+            // Each side builds its own array, so neither sees one the other already materialized.
+            for (&bits, [_]bool{ false, true }) |*dst, compile| {
+                var x = m.mlx_array_new();
+                defer _ = m.mlx_array_free(x);
+                const sh = [_]c_int{ 4, 24 };
+                switch (fill) {
+                    .normal => {
+                        var key = m.mlx_array_new();
+                        defer _ = m.mlx_array_free(key);
+                        try ok(@as(c_int, 0), m.mlx_random_key(&key, 7));
+                        try ok(@as(c_int, 0), m.mlx_random_normal(&x, &sh, 2, dt, 0.0, 1.0, key, s));
+                    },
+                    .arange => {
+                        try ok(@as(c_int, 0), m.mlx_arange(&x, -48.0, 48.0, 1.0, dt, s));
+                        try ok(@as(c_int, 0), m.mlx_reshape(&x, x, &sh, 2, s));
+                    },
+                    .loaded => {
+                        var arrays = m.mlx_map_string_to_array_new();
+                        defer _ = m.mlx_map_string_to_array_free(arrays);
+                        var meta = m.mlx_map_string_to_string_new();
+                        defer _ = m.mlx_map_string_to_string_free(meta);
+                        try ok(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
+                        try ok(@as(c_int, 0), m.mlx_map_string_to_array_get(&x, arrays, "x"));
+                    },
+                }
+                if (transposed) try ok(@as(c_int, 0), m.mlx_transpose(&x, x, s));
+
+                var fun = m.mlx_closure{ .ctx = null };
+                defer if (fun.ctx != null) {
+                    _ = m.mlx_closure_free(fun);
+                };
+                if (compile) try ok(@as(c_int, 0), m.mlx_compile(&fun, eager, false));
+                const ins = m.mlx_vector_array_new_value(x);
+                defer _ = m.mlx_vector_array_free(ins);
+                var outs = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(outs);
+                try ok(@as(c_int, 0), m.mlx_closure_apply(&outs, if (compile) fun else eager, ins));
+                var got = m.mlx_array_new();
+                defer _ = m.mlx_array_free(got);
+                try ok(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, 0));
+                try ok(dt, m.mlx_array_dtype(got));
+                try ok(@as(c_int, 0), m.mlx_astype(&got, got, .float32, s));
+                try ok(@as(c_int, 0), m.mlx_array_eval(got));
+                try ok(@as(usize, 96), m.mlx_array_size(got));
+                const p = m.mlx_array_data_float32(got) orelse return error.NoData;
+                for (dst, 0..) |*d, i| d.* = @bitCast(p[i]);
+            }
+            try std.testing.expectEqualSlices(u32, &bits[0], &bits[1]);
+            try std.testing.expect(bits[0][0] != bits[0][1]);
+        };
+    }
+}
+
+test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output on sliced/transposed/broadcast/reversed inputs" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1478_beef });
+    defer case.deinit();
+
+    const OpKind = enum {
+        astype_same,
+        stop_grad,
+        astype_then_stop_grad,
+        identity,
+        return_twice,
+        escaped_slice_after_astype,
+        astype_mul_self,
+        abs_on_col_contig,
+    };
+    const Payload = struct {
+        kind: OpKind,
+        stream: m.mlx_stream,
+    };
+    const closure_fn = struct {
+        fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, raw_p: ?*anyopaque) callconv(.c) c_int {
+            const p: *const Payload = @ptrCast(@alignCast(raw_p.?));
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            if (m.mlx_vector_array_get(&a, inp, 0) != 0) return -1;
+            const out_vec: m.mlx_vector_array = switch (p.kind) {
+                .return_twice => blk: {
+                    const pair = [_]m.mlx_array{ a, a };
+                    break :blk m.mlx_vector_array_new_data(&pair, 2);
+                },
+                .identity => m.mlx_vector_array_new_value(a),
+                .astype_same => blk: {
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_astype(&out, a, .float32, p.stream) != 0) return -1;
+                    break :blk m.mlx_vector_array_new_value(out);
+                },
+                .stop_grad => blk: {
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_stop_gradient(&out, a, p.stream) != 0) return -1;
+                    break :blk m.mlx_vector_array_new_value(out);
+                },
+                .astype_then_stop_grad => blk: {
+                    var tmp = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(tmp);
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_astype(&tmp, a, .float32, p.stream) != 0) return -1;
+                    if (m.mlx_stop_gradient(&out, tmp, p.stream) != 0) return -1;
+                    break :blk m.mlx_vector_array_new_value(out);
+                },
+                .escaped_slice_after_astype => blk: {
+                    // Forces materializeSlow on `.compile_node` via a `.view_of` slice child.
+                    var tmp = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(tmp);
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_astype(&tmp, a, .float32, p.stream) != 0) return -1;
+                    const sh = m.mlx_array_shape(tmp);
+                    const st = [_]c_int{ 0, 0, 1, 0 };
+                    const sp = [_]c_int{ sh[0], sh[1], sh[2], sh[3] };
+                    const sr = [_]c_int{ 1, 1, 1, 1 };
+                    if (m.mlx_slice(&out, tmp, &st, 4, &sp, 4, &sr, 4, p.stream) != 0) return -1;
+                    break :blk m.mlx_vector_array_new_value(out);
+                },
+                .astype_mul_self => blk: {
+                    var t1 = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(t1);
+                    var t2 = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(t2);
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_astype(&t1, a, .float32, p.stream) != 0) return -1;
+                    if (m.mlx_astype(&t2, a, .float32, p.stream) != 0) return -1;
+                    if (m.mlx_multiply(&out, t1, t2, p.stream) != 0) return -1;
+                    break :blk m.mlx_vector_array_new_value(out);
+                },
+                .abs_on_col_contig => blk: {
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_abs(&out, a, p.stream) != 0) return -1;
+                    break :blk m.mlx_vector_array_new_value(out);
+                },
+            };
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+            res.* = out_vec;
+            return 0;
+        }
+    }.call;
+
+    // Helper: run compiled closure TWICE (Call 1 = traced/bindLazyToReal, Call 2 = cached plan)
+    // and check bit-exact equality against eager reference bits.
+    const checkCompiled = struct {
+        fn run(stream: m.mlx_stream, kind: OpKind, v: m.mlx_array, ref_bits: []const u32) !void {
+            var payload = Payload{ .kind = kind, .stream = stream };
+            const eager = m.mlx_closure_new_func_payload(closure_fn, &payload, null);
+            defer _ = m.mlx_closure_free(eager);
+            var compiled = m.mlx_closure{ .ctx = null };
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&compiled, eager, false));
+            defer _ = m.mlx_closure_free(compiled);
+
+            const ins = m.mlx_vector_array_new_value(v);
+            defer _ = m.mlx_vector_array_free(ins);
+
+            for (0..2) |_| {
+                var outs = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(outs);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs, compiled, ins));
+                const n_outs: usize = if (kind == .return_twice) 2 else 1;
+                try std.testing.expectEqual(n_outs, m.mlx_vector_array_size(outs));
+                for (0..n_outs) |oi| {
+                    var got = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(got);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, oi));
+                    var got_c = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(got_c);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&got_c, got, stream));
+                    const got_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(got_c).?);
+                    try std.testing.expectEqualSlices(u32, ref_bits, got_ptr[0..ref_bits.len]);
+                }
+            }
+        }
+    }.run;
+
+    const all_ops = [_]OpKind{
+        .astype_same,
+        .stop_grad,
+        .astype_then_stop_grad,
+        .identity,
+        .return_twice,
+    };
+
+    // 1. Sliced input (exact #1478 repro shape): y=[1,20,5,32], v=y[:, :, 1:, :] -> [1,20,4,32].
+    {
+        const n_base: usize = 1 * 20 * 5 * 32;
+        const vals = try std.testing.allocator.alloc(f32, n_base);
+        defer std.testing.allocator.free(vals);
+        for (vals, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 1600)) * 0.25;
+        const y = test_operands.mlxValues(vals, &[_]c_int{ 1, 20, 5, 32 }, .float32);
+        defer _ = m.mlx_array_free(y);
+        var v = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v, y, &[_]c_int{ 0, 0, 1, 0 }, 4, &[_]c_int{ 1, 20, 5, 32 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var ref_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ref_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
+        const ref_bits = ref_ptr[0 .. 1 * 20 * 4 * 32];
+        for (all_ops) |op| try checkCompiled(s, op, v, ref_bits);
+
+        // Also test escaped view over compile node (`materializeSlow` path): v.astype(f32)[:, :, 1:, :].
+        var esc_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(esc_ref);
+        var esc_ref_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(esc_ref_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&esc_ref, ref_c, &[_]c_int{ 0, 0, 1, 0 }, 4, &[_]c_int{ 1, 20, 4, 32 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&esc_ref_c, esc_ref, s));
+        const esc_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(esc_ref_c).?);
+        try checkCompiled(s, .escaped_slice_after_astype, v, esc_ptr[0 .. 1 * 20 * 3 * 32]);
+
+        // Also test downstream consumer of compiled same-dtype astype: astype(v) * astype(v).
+        var sq_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sq_ref);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&sq_ref, ref_c, ref_c, s));
+        const sq_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(sq_ref).?);
+        try checkCompiled(s, .astype_mul_self, v, sq_ptr[0 .. 1 * 20 * 4 * 32]);
+    }
+
+    // 2. Transposed input: y=[2,5,4,16], v=swapaxes(y, 1, 2) -> [2,4,5,16].
+    {
+        const n_base: usize = 2 * 5 * 4 * 16;
+        const vals = try std.testing.allocator.alloc(f32, n_base);
+        defer std.testing.allocator.free(vals);
+        for (vals, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 320)) * 0.5;
+        const y = test_operands.mlxValues(vals, &[_]c_int{ 2, 5, 4, 16 }, .float32);
+        defer _ = m.mlx_array_free(y);
+        var v = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&v, y, 1, 2, s));
+        var ref_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ref_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
+        for (all_ops) |op| try checkCompiled(s, op, v, ref_ptr[0..n_base]);
+
+        var sq_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sq_ref);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&sq_ref, ref_c, ref_c, s));
+        const sq_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(sq_ref).?);
+        try checkCompiled(s, .astype_mul_self, v, sq_ptr[0..n_base]);
+    }
+
+    // 3. Broadcast input: y=[1,4,1,16], v=broadcast_to(y, [2,4,5,16]) (stride=0, data_size < elemCount).
+    {
+        const n_base: usize = 1 * 4 * 1 * 16;
+        const n_out: usize = 2 * 4 * 5 * 16;
+        const vals = try std.testing.allocator.alloc(f32, n_base);
+        defer std.testing.allocator.free(vals);
+        for (vals, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 32)) * 0.75;
+        const y = test_operands.mlxValues(vals, &[_]c_int{ 1, 4, 1, 16 }, .float32);
+        defer _ = m.mlx_array_free(y);
+        var v = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&v, y, &[_]c_int{ 2, 4, 5, 16 }, 4, s));
+        var ref_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ref_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
+        for (all_ops) |op| try checkCompiled(s, op, v, ref_ptr[0..n_out]);
+    }
+
+    // 4. Reversed input (negative stride): y=[2,4,5,16], v=y[:, :, :, ::-1].
+    {
+        const n_base: usize = 2 * 4 * 5 * 16;
+        const vals = try std.testing.allocator.alloc(f32, n_base);
+        defer std.testing.allocator.free(vals);
+        for (vals, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 320)) * 0.125;
+        const y = test_operands.mlxValues(vals, &[_]c_int{ 2, 4, 5, 16 }, .float32);
+        defer _ = m.mlx_array_free(y);
+        var v = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v, y, &[_]c_int{ 0, 0, 0, 15 }, 4, &[_]c_int{ 2, 4, 5, -17 }, 4, &[_]c_int{ 1, 1, 1, -1 }, 4, s));
+        var ref_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ref_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, v, s));
+        const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
+        for (all_ops) |op| try checkCompiled(s, op, v, ref_ptr[0..n_base]);
+    }
+
+    // 5. 2-D column-contiguous transpose into compiled unary `abs` (catches col-contiguous unary output bound to row-contiguous compile node).
+    {
+        const n_base: usize = 7 * 11;
+        const vals = try std.testing.allocator.alloc(f32, n_base);
+        defer std.testing.allocator.free(vals);
+        for (vals, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 38)) * 0.5;
+        const y = test_operands.mlxValues(vals, &[_]c_int{ 7, 11 }, .float32);
+        defer _ = m.mlx_array_free(y);
+        var v = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&v, y, s));
+        var ref_abs = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ref_abs);
+        var ref_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ref_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_abs(&ref_abs, v, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&ref_c, ref_abs, s));
+        const ref_ptr: [*]const u32 = @ptrCast(m.mlx_array_data_float32(ref_c).?);
+        try checkCompiled(s, .abs_on_col_contig, v, ref_ptr[0..n_base]);
+    }
+
+    // 6. Row-contiguous slices with non-zero byte_offset (1-D x[2:5] and 2-D x[2:4, :]):
+    // read host_ptr directly via mlx_array_data_float32 WITHOUT mlx_copy to catch double-added byte_offset.
+    {
+        const checkDirectHostRead = struct {
+            fn run(stream: m.mlx_stream, kind: OpKind, v: m.mlx_array, expected: []const f32) !void {
+                var payload = Payload{ .kind = kind, .stream = stream };
+                const eager = m.mlx_closure_new_func_payload(closure_fn, &payload, null);
+                defer _ = m.mlx_closure_free(eager);
+                var compiled = m.mlx_closure{ .ctx = null };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&compiled, eager, false));
+                defer _ = m.mlx_closure_free(compiled);
+                const ins = m.mlx_vector_array_new_value(v);
+                defer _ = m.mlx_vector_array_free(ins);
+                for (0..2) |_| {
+                    var outs = m.mlx_vector_array_new();
+                    defer _ = m.mlx_vector_array_free(outs);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs, compiled, ins));
+                    var got = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(got);
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, 0));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(got));
+                    const got_ptr = m.mlx_array_data_float32(got).?;
+                    try std.testing.expectEqualSlices(f32, expected, got_ptr[0..expected.len]);
+                }
+            }
+        }.run;
+
+        const vals1 = [_]f32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+        const x1 = test_operands.mlxValues(&vals1, &[_]c_int{8}, .float32);
+        defer _ = m.mlx_array_free(x1);
+        var v1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v1, x1, &[_]c_int{2}, 1, &[_]c_int{5}, 1, &[_]c_int{1}, 1, s));
+        try checkDirectHostRead(s, .astype_same, v1, vals1[2..5]);
+        try checkDirectHostRead(s, .stop_grad, v1, vals1[2..5]);
+
+        var vals2: [5 * 4]f32 = undefined;
+        for (&vals2, 0..) |*p, i| p.* = @floatFromInt(i + 1);
+        const x2 = test_operands.mlxValues(&vals2, &[_]c_int{ 5, 4 }, .float32);
+        defer _ = m.mlx_array_free(x2);
+        var v2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&v2, x2, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 4, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try checkDirectHostRead(s, .astype_same, v2, vals2[2 * 4 .. 4 * 4]);
+        try checkDirectHostRead(s, .stop_grad, v2, vals2[2 * 4 .. 4 * 4]);
+    }
+
+    try case.finish();
+}
+
 test "gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copies only tail [dims..D)" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();

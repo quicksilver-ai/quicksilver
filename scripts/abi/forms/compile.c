@@ -630,3 +630,84 @@ static void f_compile_trace_once(const row *r) {
     }
     release(x);
 }
+
+typedef struct { int op_kind; mlx_dtype dt; } compile_1478_ctx;
+static int compile_1478_closure(mlx_vector_array *res, const mlx_vector_array inp, void *payload) {
+    const compile_1478_ctx *ctx=(const compile_1478_ctx*)payload;
+    mlx_array a=mlx_array_new();
+    int rc=mlx_vector_array_get(&a,inp,0);
+    if(rc!=0){ release(a); return rc; }
+    if(ctx->op_kind==3){
+        mlx_array pair[2]={a,a};
+        if(res->ctx) OK(mlx_vector_array_free(*res));
+        *res=mlx_vector_array_new_data(pair,2);
+        release(a);
+        return 0;
+    }
+    mlx_array out=mlx_array_new();
+    if(ctx->op_kind==0) rc=mlx_astype(&out,a,ctx->dt,s);
+    else if(ctx->op_kind==1) rc=mlx_stop_gradient(&out,a,s);
+    else rc=mlx_array_set(&out,a);
+    release(a);
+    if(rc!=0){ release(out); return rc; }
+    if(res->ctx) OK(mlx_vector_array_free(*res));
+    *res=mlx_vector_array_new_value(out);
+    release(out);
+    return 0;
+}
+// #1478: compiled same-dtype astype, stop_gradient, identity, and return-input-twice on
+// sliced, transposed, broadcast, and reversed inputs. param = input_kind*4 + op_kind.
+// FORM: compile_strided_1478 seeds=1 rank=4..4 param=0..15
+static void f_compile_strided_1478(const row *r) {
+    mlx_array x=in(r,0),v=mlx_array_new();
+    int in_kind=r->param/4, op_kind=r->param%4;
+    if(in_kind==0){
+        int st[4]={0,0,1,0}, sp[4]={r->dims[0],r->dims[1],r->dims[2],r->dims[3]}, sr[4]={1,1,1,1};
+        OK(mlx_slice(&v,x,st,4,sp,4,sr,4,s));
+    }else if(in_kind==1){
+        OK(mlx_swapaxes(&v,x,1,2,s));
+    }else if(in_kind==2){
+        int bshape[4]={2,r->dims[1],5,r->dims[3]};
+        OK(mlx_broadcast_to(&v,x,bshape,4,s));
+    }else{
+        int d3=r->dims[3];
+        int st[4]={0,0,0,d3-1}, sp[4]={r->dims[0],r->dims[1],r->dims[2],-(d3+1)}, sr[4]={1,1,1,-1};
+        OK(mlx_slice(&v,x,st,4,sp,4,sr,4,s));
+    }
+    compile_1478_ctx ctx={op_kind,r->dt};
+    mlx_closure eager=mlx_closure_new_func_payload(compile_1478_closure,&ctx,NULL),compiled={0};
+    OK(mlx_compile(&compiled,eager,false));
+    OK(mlx_closure_free(eager));
+    mlx_vector_array ins=mlx_vector_array_new_value(v),o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+    OK(mlx_closure_apply(&o1,compiled,ins));
+    OK(mlx_closure_apply(&o2,compiled,ins));
+    if(op_kind==3){
+        mlx_array a10=mlx_array_new(),a11=mlx_array_new(),a20=mlx_array_new(),a21=mlx_array_new();
+        mlx_array c1=mlx_array_new(),c2=mlx_array_new(),eq=mlx_array_new();
+        OK(mlx_vector_array_get(&a10,o1,0)); OK(mlx_vector_array_get(&a11,o1,1));
+        OK(mlx_vector_array_get(&a20,o2,0)); OK(mlx_vector_array_get(&a21,o2,1));
+        mlx_array p1[2]={a10,a11}, p2[2]={a20,a21};
+        mlx_vector_array v1=mlx_vector_array_new_data(p1,2), v2=mlx_vector_array_new_data(p2,2);
+        OK(mlx_concatenate_axis(&c1,v1,0,s));
+        OK(mlx_concatenate_axis(&c2,v2,0,s));
+        OK(mlx_array_equal(&eq,c1,c2,false,s));
+        OK(mlx_array_eval(eq));
+        assert(mlx_array_data_bool(eq)[0]);
+        RUN(mlx_array_set(&y,c1));
+        release(eq); release(c2); release(c1);
+        OK(mlx_vector_array_free(v2)); OK(mlx_vector_array_free(v1));
+        release(a21); release(a20); release(a11); release(a10);
+    }else{
+        mlx_array a1=mlx_array_new(),a2=mlx_array_new(),eq=mlx_array_new();
+        OK(mlx_vector_array_get(&a1,o1,0));
+        OK(mlx_vector_array_get(&a2,o2,0));
+        OK(mlx_array_equal(&eq,a1,a2,false,s));
+        OK(mlx_array_eval(eq));
+        assert(mlx_array_data_bool(eq)[0]);
+        RUN(mlx_array_set(&y,a1));
+        release(eq); release(a2); release(a1);
+    }
+    OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1)); OK(mlx_vector_array_free(ins));
+    OK(mlx_closure_free(compiled));
+    release(v); release(x);
+}
