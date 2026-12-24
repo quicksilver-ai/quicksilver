@@ -738,6 +738,9 @@ portable_clang_mm_flags_for_mode() {
     PORTABLE_MM_FLAGS=($raw)
 }
 
+portable_clang_mm_flags_for_mode "precise"
+PORTABLE_PRECISE_FLAGS=("${PORTABLE_MM_FLAGS[@]}")
+
 verify_metal_math_mode_probe() {
     local metal_bin="$1"
     local mstd="$2"
@@ -1384,7 +1387,7 @@ EOF
     SMOKE_DYN_JSON="${TMP_DIR}/smoke_et_dyn_gfx1151.json"
     "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
-        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -std=c++14 -O2 "${PORTABLE_PRECISE_FLAGS[@]}" \
         -I"$INC_DIR" -c "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$SMOKE_DYN"
     "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$SMOKE_DYN" > "$SMOKE_DYN_JSON"
     expect_validator_error "relobj rejects ET_DYN SharedObject" "NotRelocatableObject" "$SMOKE_DYN_JSON" \
@@ -1449,12 +1452,12 @@ EOF
     "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
-        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -std=c++14 -O2 "${PORTABLE_PRECISE_FLAGS[@]}" \
         -I"$REPRO_DIR_A" "${REPRO_DIR_A}/qs_smoke_kernel.qk.hpp" -o "${TMP_DIR}/repro_a.hsaco"
     "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
-        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -std=c++14 -O2 "${PORTABLE_PRECISE_FLAGS[@]}" \
         -I"$REPRO_DIR_B" "${REPRO_DIR_B}/qs_smoke_kernel.qk.hpp" -o "${TMP_DIR}/repro_b.hsaco"
     REPRO_SHA_A="$(sha256sum "${TMP_DIR}/repro_a.hsaco" | awk '{print $1}')"
     REPRO_SHA_B="$(sha256sum "${TMP_DIR}/repro_b.hsaco" | awk '{print $1}')"
@@ -1468,7 +1471,7 @@ EOF
     "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
-        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -std=c++14 -O2 "${PORTABLE_PRECISE_FLAGS[@]}" \
         -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$FIX_CPP_ASM"
     "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c -o "$FIX_CPP_OBJ" -- "$FIX_CPP_ASM"
     "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX_CPP_OBJ" > "$FIX_CPP_JSON"
@@ -1519,7 +1522,7 @@ EOF
     "$CLANG_BIN" -x hip --offload-arch=gfx942 -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
-        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -std=c++14 -O2 "${PORTABLE_PRECISE_FLAGS[@]}" \
         -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$FIX942_CPP_ASM"
     "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx942 -mcode-object-version=6 -c -o "$FIX942_CPP_OBJ" -- "$FIX942_CPP_ASM"
     "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX942_CPP_OBJ" > "$FIX942_CPP_JSON"
@@ -1730,7 +1733,7 @@ EOF
                 "$CLANG_BIN" -x hip --offload-arch="$C_CHIP" -mcode-object-version=6 \
                     --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
                     -cuid=0000000000000000 \
-                    -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+                    -std=c++14 -O2 "${PORTABLE_PRECISE_FLAGS[@]}" \
                     -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$CPP_ASM"
                 "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu="$C_CHIP" -mcode-object-version=6 -c -o "$CPP_OBJ" -- "$CPP_ASM"
                 "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$CPP_OBJ" > "$CPP_OBJ_JSON"
