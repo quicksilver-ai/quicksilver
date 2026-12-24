@@ -92,3 +92,54 @@ test "#922 PR R P1 CPU control: ocp_mx.dequantizeMxfp4 preserves exact format va
     try std.testing.expectEqual(@as(u32, 0x0080_0000), @as(u32, @bitCast(c.ftzMulF32(c.decodeE8M0(1), 1.0))));
     try std.testing.expectEqual(@as(u32, 0x8080_0000), @as(u32, @bitCast(c.ftzMulF32(c.decodeE8M0(2), -0.5))));
 }
+
+test "#922 PR 4 C02/C04/C05/C06 CPU: i32->bf16 RNE, f16->_sw/_hw, i8 general vs _turbonax, and u2/s4_bias8 quant twins" {
+    const c = qf.codecs.common;
+    const pos_nan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+    const neg_nan: f32 = @bitCast(@as(u32, 0xFFC1_0000));
+
+    // C02: single-rounded i32 -> bf16 (avoiding i32 -> f32 -> bf16 double-rounding on 0x0102_FFFF).
+    try std.testing.expectEqual(@as(u16, 0x0000), c.i32ToBf16Rne(0));
+    try std.testing.expectEqual(@as(u16, 0x3F80), c.i32ToBf16Rne(1));
+    try std.testing.expectEqual(@as(u16, 0xBF80), c.i32ToBf16Rne(-1));
+    try std.testing.expectEqual(@as(u16, 0x4380), c.i32ToBf16Rne(256));
+    try std.testing.expectEqual(@as(u16, 0x4380), c.i32ToBf16Rne(257)); // midpoint -> even (256)
+    try std.testing.expectEqual(@as(u16, 0x4381), c.i32ToBf16Rne(258));
+    try std.testing.expectEqual(@as(u16, 0x4382), c.i32ToBf16Rne(259)); // midpoint -> even (260)
+    try std.testing.expectEqual(@as(u16, 0x4B81), c.i32ToBf16Rne(0x0102_FFFF)); // < midpoint 0x0103_0000 -> 0x4B81
+    try std.testing.expectEqual(@as(u16, 0x4B82), c.i32ToBf16Rne(0x0103_0000)); // exact midpoint -> even 0x4B82
+    try std.testing.expectEqual(@as(u16, 0x4F00), c.i32ToBf16Rne(std.math.maxInt(i32)));
+    try std.testing.expectEqual(@as(u16, 0xCF00), c.i32ToBf16Rne(std.math.minInt(i32)));
+
+    // C04: f16 -> f32 SW preserves NaN sign/payload; HW canonicalizes NaN to +qNaN; identical on finite/Inf.
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), c.f16BitsToF32Sw(0x8000));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), c.f16BitsToF32Hw(0x8000));
+    try std.testing.expectEqual(@as(u32, 0x3380_0000), c.f16BitsToF32Sw(0x0001)); // min f16 subnormal 2^-24
+    try std.testing.expectEqual(@as(u32, 0x3380_0000), c.f16BitsToF32Hw(0x0001));
+    try std.testing.expectEqual(@as(u32, 0xFFC0_2000), c.f16BitsToF32Sw(0xFE01)); // -qNaN payload preserved
+    try std.testing.expectEqual(@as(u32, 0x7FC0_0000), c.f16BitsToF32Hw(0xFE01)); // HW canonical +qNaN
+
+    // C05 / RC5: symmetric i8 general (NaN -> 0) vs _turbonax (NaN -> -127), RNE ties & saturation.
+    try std.testing.expectEqual(@as(i8, 0), c.roundRneClampI8(pos_nan));
+    try std.testing.expectEqual(@as(i8, 0), c.roundRneClampI8(neg_nan));
+    try std.testing.expectEqual(@as(i8, -127), c.roundRneClampI8Turbonax(pos_nan));
+    try std.testing.expectEqual(@as(i8, -127), c.roundRneClampI8Turbonax(neg_nan));
+    try std.testing.expectEqual(@as(i8, 0), c.roundRneClampI8(0.5));
+    try std.testing.expectEqual(@as(i8, 2), c.roundRneClampI8(1.5));
+    try std.testing.expectEqual(@as(i8, 2), c.roundRneClampI8(2.5));
+    try std.testing.expectEqual(@as(i8, 127), c.roundRneClampI8(127.5));
+    try std.testing.expectEqual(@as(i8, -127), c.roundRneClampI8(-127.5));
+
+    // C06: u2 ([0, 3], NaN -> 0) and s4_bias8 ([-7, 7] + 8, NaN -> 8) block quantizers.
+    try std.testing.expectEqual(@as(u32, 0), c.quantRneU2(pos_nan));
+    try std.testing.expectEqual(@as(u32, 0), c.quantRneU2(-1.0));
+    try std.testing.expectEqual(@as(u32, 0), c.quantRneU2(0.5));
+    try std.testing.expectEqual(@as(u32, 2), c.quantRneU2(1.5));
+    try std.testing.expectEqual(@as(u32, 2), c.quantRneU2(2.5));
+    try std.testing.expectEqual(@as(u32, 3), c.quantRneU2(3.5));
+    try std.testing.expectEqual(@as(u32, 8), c.quantRneS4Bias8(pos_nan));
+    try std.testing.expectEqual(@as(u32, 1), c.quantRneS4Bias8(-8.0));
+    try std.testing.expectEqual(@as(u32, 8), c.quantRneS4Bias8(0.5));
+    try std.testing.expectEqual(@as(u32, 10), c.quantRneS4Bias8(1.5));
+    try std.testing.expectEqual(@as(u32, 15), c.quantRneS4Bias8(8.0));
+}

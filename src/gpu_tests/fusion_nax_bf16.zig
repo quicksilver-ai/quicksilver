@@ -3448,3 +3448,134 @@ test "gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
     }
     std.debug.print("[nax_bf16_mxfp4_split] 0-ULP bit-exact parity + occupancy gate passed across dense, narrow, and skewed MoE\n", .{});
 }
+
+test "gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit" {
+    const nax_bf16 = @import("quickgroup_nax_bf16");
+    const disp = nax_bf16.dispatch;
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "nax_bf16 NaxBf16SiluStore interior tile")) return;
+
+    const a = std.testing.allocator;
+    const K: usize = 64;
+    const N: usize = 65; // unaligned N (BN=64 -> col 0..63 full tile, col 64 edge tile)
+    const words_per_row: usize = K / 8;
+    const ng64: usize = K / 64;
+
+    // 65 distinct exact BF16 accumulators covering -100, -85, negative/positive decimals,
+    // and bf16 sweep values where single-rounded f32 silu differs from MLX's per-op bf16 silu.
+    var acc_bits: [N]u16 = undefined;
+    const edge_vals = [_]u16{
+        0xC2C8, // -100.0
+        0xC2AA, // -85.0
+        0xC120, // -10.0
+        0xC0A0, // -5.0
+        0xC000, // -2.0
+        0xBF80, // -1.0
+        0xBF00, // -0.5
+        0x0000, // +0.0
+        0x3F00, // +0.5
+        0x3F80, // +1.0
+        0x4000, // +2.0
+    };
+    for (0..N) |col| {
+        if (col < edge_vals.len) {
+            acc_bits[col] = edge_vals[col];
+        } else {
+            const off: u16 = @intCast(col - edge_vals.len);
+            // Sweep positive and negative bf16 values in [0.5, 4.0) / [-4.0, -0.5).
+            acc_bits[col] = if ((off & 1) == 0) (0x3F01 +% off) else (0xBF01 +% off);
+        }
+    }
+
+    // Exact Stock MLX bf16 SiLU reference (matching `qs_silu_mlx_bf16`):
+    //   y = bf16(1 / bf16(1 + bf16(exp(bf16(|x|))))); sig = x < 0 ? y : bf16(1 - y); silu = bf16(x * sig).
+    var want_silu: [N]u16 = undefined;
+    for (0..N) |col| {
+        const xf = qs.bf16ToF32(acc_bits[col]);
+        const ax = qs.bf16ToF32(qs.f32ToBf16(@abs(xf)));
+        const ex = qs.bf16ToF32(qs.f32ToBf16(@exp(ax)));
+        const den = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex));
+        const y = qs.bf16ToF32(qs.f32ToBf16(1.0 / den));
+        const sig_u16 = if (xf < 0.0) qs.f32ToBf16(y) else qs.f32ToBf16(1.0 - y);
+        want_silu[col] = qs.f32ToBf16(xf * qs.bf16ToF32(sig_u16));
+    }
+
+    // Exercise BOTH matmul_bm64 (M=65 -> BM=64 interior rows 0..63 vs edge row 64)
+    // and narrow_bm16 (M=17 -> BM=16 interior rows 0..15 vs edge row 16).
+    const cases = [_]struct { ck: disp.CoreKind, m: usize, bm: usize }{
+        .{ .ck = .matmul_bm64, .m = 65, .bm = 64 },
+        .{ .ck = .narrow_bm16, .m = 17, .bm = 16 },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        const M = tc.m;
+        const x_h = try a.alloc(u16, M * K);
+        defer a.free(x_h);
+        @memset(x_h, 0);
+        // Every row has X[m, 0] = 1.0, X[m, 1..63] = 0.0 -> dot(X[m], W[n]) == w_biases[n, 0] exactly!
+        for (0..M) |m_idx| x_h[m_idx * K] = 0x3F80;
+
+        const wq_h = try a.alloc(u32, N * words_per_row);
+        defer a.free(wq_h);
+        @memset(wq_h, 0);
+        const ws_h = try a.alloc(u16, N * ng64);
+        defer a.free(ws_h);
+        @memset(ws_h, 0);
+        const wb_h = try a.alloc(u16, N * ng64);
+        defer a.free(wb_h);
+        @memcpy(wb_h, &acc_bits);
+
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x9224_0100 + @as(u64, ci) });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+        const op_x = try case.input("x", .bfloat16, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = x_h },
+        });
+        const op_wq = try case.input("w_q", .uint32, &.{ @intCast(N), @intCast(words_per_row) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = wq_h },
+        });
+        const op_ws = try case.input("w_s", .bfloat16, &.{ @intCast(N), @intCast(ng64) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = ws_h },
+        });
+        const op_wb = try case.input("w_b", .bfloat16, &.{ @intCast(N), @intCast(ng64) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = wb_h },
+        });
+        const op_y = try case.output("y_silu", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try disp.encode(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            tc.ck,
+            op_x.tensor,
+            .{ .mlx_q4_g64 = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor, .biases = op_wb.tensor } },
+            .silu,
+            op_y.tensor,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = try op_y.logical(u16);
+        const edge_row = tc.bm; // row 64 (matmul_bm64) or row 16 (narrow_bm16): partial edge tile (:249)
+        // Interior row 0 (full interior tile :231) MUST equal edge row bit-for-bit and match Stock MLX bf16 SiLU.
+        for (0..N) |col| {
+            const got_edge = got[edge_row * N + col];
+            const got_interior = got[0 * N + col];
+            try std.testing.expectEqual(want_silu[col], got_edge);
+            try std.testing.expectEqual(got_edge, got_interior);
+        }
+        try markChecked(op_y);
+        try case.finish();
+    }
+}

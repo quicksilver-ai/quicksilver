@@ -25,7 +25,7 @@ struct Fp8E4m3WeightLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         const float v = qs_fmt_fp8_e4m3_to_f32(ctx.qs__op_w_fp8[ctx.k_idx]) * ctx.qs__op_w_scales[ctx.col_idx];
-        return qs_f32_to_bf16_rne(v);
+        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -103,12 +103,12 @@ struct Fp8E4m3WeightLoader {
             const float sc = s.row_scale;
 #pragma clang loop unroll(full)
             for (int j = 0; j < 16; ++j) {
-                dst[j] = bfloat(qs_fmt_fp8_e4m3_to_f32(r.q[j]) * sc);
+                dst[j] = qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(r.q[j]) * sc);
             }
         } else {
 #pragma clang loop unroll(full)
             for (int j = 0; j < 16; ++j) {
-                dst[j] = bfloat(0.0f);
+                dst[j] = qs_f32_to_nbf16(0.0f);
             }
         }
     }
@@ -131,7 +131,7 @@ struct GgufQ40WeightLoader {
         const qs_u32 blk = ctx.k_idx >> 5u;
         const qs_u32 elem = ctx.k_idx & 31u;
         const float v = qs_gguf_q4_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * 18u, elem);
-        return qs_f32_to_bf16_rne(v);
+        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -216,14 +216,14 @@ struct GgufQ40WeightLoader {
 #pragma clang loop unroll(full)
             for (int j = 0; j < 8; ++j) {
                 const QsGgufQ40Pair pair = qs_gguf_q4_0_decode_pair(r.q[j], d);
-                dst_lo[j] = bfloat(pair.lo);
-                dst_hi[j] = bfloat(pair.hi);
+                dst_lo[j] = qs_f32_to_nbf16(pair.lo);
+                dst_hi[j] = qs_f32_to_nbf16(pair.hi);
             }
         } else {
 #pragma clang loop unroll(full)
             for (int j = 0; j < 8; ++j) {
-                dst_lo[j] = bfloat(0.0f);
-                dst_hi[j] = bfloat(0.0f);
+                dst_lo[j] = qs_f32_to_nbf16(0.0f);
+                dst_hi[j] = qs_f32_to_nbf16(0.0f);
             }
         }
     }
@@ -246,7 +246,7 @@ struct GgufQ80WeightLoader {
         const qs_u32 blk = ctx.k_idx >> 5u;
         const qs_u32 elem = ctx.k_idx & 31u;
         const float v = qs_gguf_q8_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * 34u, elem);
-        return qs_f32_to_bf16_rne(v);
+        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -328,12 +328,12 @@ struct GgufQ80WeightLoader {
             const float d = qs_fmt_f16_bits_to_f32(r.d_bits);
 #pragma clang loop unroll(full)
             for (int j = 0; j < 16; ++j) {
-                dst[j] = bfloat(qs_gguf_q8_0_decode_val(r.q[j], d));
+                dst[j] = qs_f32_to_nbf16(qs_gguf_q8_0_decode_val(r.q[j], d));
             }
         } else {
 #pragma clang loop unroll(full)
             for (int j = 0; j < 16; ++j) {
-                dst[j] = bfloat(0.0f);
+                dst[j] = qs_f32_to_nbf16(0.0f);
             }
         }
     }
@@ -358,13 +358,13 @@ static QS_DEVICE QS_FORCEINLINE void qs_ocp4_store_tgp_bf16(
 #pragma clang loop unroll(full)
         for (int j = 0; j < 8; ++j) {
             const qs_u8 packed = q[j];
-            dst[j * 2 + 0] = bfloat(qs_fmt_e2m1_to_f32((qs_u8)(packed & 0x0Fu)) * scale);
-            dst[j * 2 + 1] = bfloat(qs_fmt_e2m1_to_f32((qs_u8)((packed >> 4u) & 0x0Fu)) * scale);
+            dst[j * 2 + 0] = qs_f32_to_nbf16(qs_fmt_e2m1_to_f32((qs_u8)(packed & 0x0Fu)) * scale);
+            dst[j * 2 + 1] = qs_f32_to_nbf16(qs_fmt_e2m1_to_f32((qs_u8)((packed >> 4u) & 0x0Fu)) * scale);
         }
     } else {
 #pragma clang loop unroll(full)
         for (int j = 0; j < 16; ++j) {
-            dst[j] = bfloat(0.0f);
+            dst[j] = qs_f32_to_nbf16(0.0f);
         }
     }
 }
@@ -386,7 +386,7 @@ struct Mxfp4WeightLoader {
         const qs_u32 blk = ctx.k_idx >> 5u;
         const qs_u32 elem = ctx.k_idx & 31u;
         const float v = qs_fmt_mxfp4_elem_to_f32(ctx.qs__op_w_blocks + (qs_u64)blk * 17u, elem);
-        return qs_f32_to_bf16_rne(v);
+        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -489,7 +489,7 @@ struct Mxfp4SplitWeightLoader {
         const qs_u8 packed = ctx.qs__op_w_nibbles[(qs_u64)blk * 16u + (qs_u64)(elem >> 1u)];
         const qs_u8 nib = ((elem & 1u) == 0u) ? (qs_u8)(packed & 0x0Fu) : (qs_u8)((packed >> 4u) & 0x0Fu);
         const float v = qs_fmt_mxfp4_scale_nib_f32(nib, ctx.qs__op_w_scales[blk]);
-        return qs_f32_to_bf16_rne(v);
+        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400

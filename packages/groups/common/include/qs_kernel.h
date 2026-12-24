@@ -759,6 +759,10 @@ QS_STATIC_ASSERT(sizeof(qs_bf16) == 2, "qs_bf16 must be 2 bytes");
 QS_STATIC_ASSERT(sizeof(qs_f16) == 2, "qs_f16 must be 2 bytes");
 
 // Bit-identical BF16/FP16 conversions across Metal, CUDA, and AMD (RNE + exact quiet-NaN payload).
+// Policy (#922 PD9):
+//   - `qs_f32_to_bf16_rne` / `qs_f32_to_bf16`: portable software IEEE-754 RNE preserving quiet-NaN payload.
+//   - `qs_bf16_from_f32_hw` / `qs_f32_to_nbf16` / `qs_i32_to_nbf16`: native hardware `bfloat(...)` on Metal
+//     (FP32 subnormal FTZ + canonical 0x7FC0 NaN on native-BF16 Apple GPUs), falling back to exact RNE elsewhere.
 QS_FUNC QS_FORCEINLINE float qs_bf16_to_f32(qs_bf16 v) {
     return qs_bits_to_f32(((qs_u32)v.bits) << 16u);
 }
@@ -778,8 +782,11 @@ QS_FUNC QS_FORCEINLINE qs_bf16 qs_bf16_mul(qs_bf16 a, qs_bf16 b) {
     return qs_f32_to_bf16_rne(qs_bf16_to_f32(a) * qs_bf16_to_f32(b));
 }
 
-QS_FUNC QS_FORCEINLINE float qs_f16_to_f32(qs_f16 v) {
-    qs_u16 bits = v.bits;
+// Single-owner FP16 -> FP32 conversions (#922 C04):
+//   - `qs_f16_bits_to_f32_sw` / `qs_f16_to_f32`: exact bitwise IEEE-754 conversion preserving NaN sign/payload.
+//   - `qs_f16_bits_to_f32_hw`: native hardware `half -> float` on Metal (canonicalizes NaN to +qNaN;
+//     bit-identical to `_sw` on all 63,488 finite/subnormal/Inf values), falling back to `_sw` elsewhere.
+QS_FUNC QS_FORCEINLINE float qs_f16_bits_to_f32_sw(qs_u16 bits) {
     qs_u32 sign = ((qs_u32)(bits & 0x8000u)) << 16u;
     qs_u32 exp  = (bits >> 10u) & 0x1fu;
     qs_u32 mant = bits & 0x03ffu;
@@ -802,6 +809,16 @@ QS_FUNC QS_FORCEINLINE float qs_f16_to_f32(qs_f16 v) {
         out = sign | ((exp + 112u) << 23u) | (mant << 13u);
     }
     return qs_bits_to_f32(out);
+}
+QS_FUNC QS_FORCEINLINE float qs_f16_to_f32(qs_f16 v) {
+    return qs_f16_bits_to_f32_sw(v.bits);
+}
+QS_FUNC QS_FORCEINLINE float qs_f16_bits_to_f32_hw(qs_u16 bits) {
+#if defined(__METAL_VERSION__)
+    return float(as_type<half>(bits));
+#else
+    return qs_f16_bits_to_f32_sw(bits);
+#endif
 }
 
 // Fixed 32-lane butterfly XOR trees: identical summation order on Wave32 AND Wave64!
@@ -1041,6 +1058,7 @@ typedef bfloat qs_native_bf16;
 typedef half   qs_native_f16;
 QS_FUNC QS_FORCEINLINE float          qs_nbf16_to_f32(qs_native_bf16 v) { return float(v); }
 QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_f32_to_nbf16(float v)          { return bfloat(v); }
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_i32_to_nbf16(qs_i32 v)         { return bfloat(v); }
 QS_FUNC QS_FORCEINLINE qs_bf16        qs_nbf16_to_bf16(qs_native_bf16 v) {
     qs_bf16 out;
     out.bits = as_type<qs_u16>(v);
@@ -1051,6 +1069,35 @@ typedef qs_bf16 qs_native_bf16;
 typedef qs_f16  qs_native_f16;
 QS_FUNC QS_FORCEINLINE float          qs_nbf16_to_f32(qs_native_bf16 v)  { return qs_bf16_to_f32(v); }
 QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_f32_to_nbf16(float v)           { return qs_f32_to_bf16_rne(v); }
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_i32_to_nbf16(qs_i32 v) {
+    qs_bf16 out;
+    if (v == 0) {
+        out.bits = 0u;
+        return out;
+    }
+    const qs_u32 sign = (v < 0) ? 0x8000u : 0u;
+    const qs_u32 mag = (v < 0) ? (0u - (qs_u32)v) : (qs_u32)v;
+    qs_u32 msb = 31u;
+    while (msb > 0u && ((mag >> msb) == 0u)) --msb;
+    qs_u32 exp = 127u + msb;
+    qs_u32 mant;
+    if (msb <= 7u) {
+        mant = (mag << (7u - msb)) & 0x7Fu;
+    } else {
+        const qs_u32 shift = msb - 7u;
+        const qs_u32 q = mag >> shift;
+        const qs_u32 rem = mag & ((1u << shift) - 1u);
+        const qs_u32 half_way = 1u << (shift - 1u);
+        qs_u32 rounded = q + ((rem > half_way || (rem == half_way && ((q & 1u) != 0u))) ? 1u : 0u);
+        if (rounded == 0x100u) {
+            rounded >>= 1u;
+            ++exp;
+        }
+        mant = rounded & 0x7Fu;
+    }
+    out.bits = (qs_u16)(sign | (exp << 7u) | mant);
+    return out;
+}
 QS_FUNC QS_FORCEINLINE qs_bf16        qs_nbf16_to_bf16(qs_native_bf16 v) { return v; }
 #endif
 
@@ -1213,12 +1260,52 @@ QS_FUNC QS_FORCEINLINE float qs_softmax_prob_fast_f32(float score, float max_val
 }
 #endif // !QS_FREESTANDING_NO_TRANSCENDENTALS
 
-// Symmetric INT8 RNE quantizer matching #111 / #177 policy (saturate to [-127, 127]).
+// Single-owner symmetric INT8 / INT2 / INT4 RNE quantizers (#922 C05/RC5, C06; #111 / #177):
+//   - `qs_round_rne_clamp_i8`: general finite-safe symmetric i8 RNE quantizer (saturates to
+//     `[-127, 127]`, maps `NaN -> 0` consistently across Metal, CUDA, and CPU).
+//   - `qs_round_rne_clamp_i8_turbonax`: TurboNAX / MOE-11 policy matching Metal `clamp(rint(v), -127, 127)`
+//     where `NaN -> -127` (permitted only in CTRL_FIDELITY-backed files).
+//   - `qs_quant_rne_u2`: unsigned 2-bit block-quantizer RNE clamp to `[0, 3]` (`NaN -> 0`).
+//   - `qs_quant_rne_s4_bias8`: symmetric signed 4-bit block-quantizer RNE clamp to `[-7, 7] + 8` (`[1, 15]`, `NaN -> 8`).
 QS_FUNC QS_FORCEINLINE qs_i8 qs_round_rne_clamp_i8(float v) {
+    if (qs_isnan_f32(v)) return (qs_i8)0;
     float r = qs_rint_rne(v);
     if (r > 127.0f) return (qs_i8)127;
     if (r < -127.0f) return (qs_i8)(-127);
     return (qs_i8)((int)r);
+}
+
+QS_FUNC QS_FORCEINLINE qs_i8 qs_round_rne_clamp_i8_turbonax(float v) {
+#if defined(__METAL_VERSION__)
+    return (qs_i8)(metal::clamp(metal::rint(v), -127.0f, 127.0f));
+#else
+    if (qs_isnan_f32(v)) return (qs_i8)(-127);
+    return qs_round_rne_clamp_i8(v);
+#endif
+}
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_quant_rne_u2(float v) {
+#if defined(__METAL_VERSION__)
+    return (qs_u32)(metal::clamp(int(metal::rint(v)), 0, 3));
+#else
+    if (qs_isnan_f32(v)) return 0u;
+    float r = qs_rint_rne(v);
+    if (r >= 3.0f) return 3u;
+    if (r <= 0.0f) return 0u;
+    return (qs_u32)((int)r);
+#endif
+}
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_quant_rne_s4_bias8(float v) {
+#if defined(__METAL_VERSION__)
+    return (qs_u32)(metal::clamp(int(metal::rint(v)), -7, 7) + 8);
+#else
+    if (qs_isnan_f32(v)) return 8u;
+    float r = qs_rint_rne(v);
+    if (r >= 7.0f) return 15u;
+    if (r <= -7.0f) return 1u;
+    return (qs_u32)((int)r + 8);
+#endif
 }
 
 // Single-owner SplitMix64 sign + orthonormal H256 FWHT + served Block-256 INT8 quantization tail.
@@ -1362,14 +1449,6 @@ QS_FUNC QS_FORCEINLINE Block256QuantScale block256_quant_scale(
     return out;
 }
 #endif
-
-QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
-#if defined(__METAL_VERSION__)
-    return (qs_i8)(metal::clamp(metal::rint(x), -127.0f, 127.0f));
-#else
-    return qs_round_rne_clamp_i8(x);
-#endif
-}
 
 } // namespace qs_fwht
 
@@ -1549,13 +1628,7 @@ QS_FUNC QS_FORCEINLINE qs_u16 qs_fmt_read_u16_le(QS_GLOBAL_CONST_PTR(qs_u8) p) {
 }
 
 QS_FUNC QS_FORCEINLINE float qs_fmt_f16_bits_to_f32(qs_u16 bits) {
-#if defined(__METAL_VERSION__)
-    return float(as_type<half>(bits));
-#else
-    qs_f16 h;
-    h.bits = bits;
-    return qs_f16_to_f32(h);
-#endif
+    return qs_f16_bits_to_f32_hw(bits);
 }
 
 // Single-owner OCP FP8 E4M3FN (1 sign, 4 exp bias=7, 3 mant, no Inf, 0x7F/0xFF=NaN) -> f32.
