@@ -464,6 +464,60 @@ def numpy_roundtrip(mx, np):
 
 # --- nn (pure-Python package on top) ----------------------------------------
 
+@case("numpy")
+def writes_through_views(mx, np):
+    # As in MLX, a view of an array's host memory is writable, and the array and later GPU work see
+    # the write.
+    import ctypes
+    p = os.path.join(tempfile.mkdtemp(), "w.safetensors")
+    write_safetensors(p, {"w": ("F32", (4,), np.arange(4, dtype=np.float32).tobytes())},
+                      {"format": "mlx"})
+    sources = {
+        "computed": lambda: mx.arange(4, dtype=mx.float32) + 1,
+        "from host": lambda: mx.array([1.0, 2.0, 3.0, 4.0]),
+        "filled": lambda: mx.zeros((4,)),
+        "loaded": lambda: mx.load(p)["w"],
+    }
+    views = {
+        "memoryview": memoryview,
+        "array copy=False": lambda x: np.array(x, copy=False),
+        "asarray": np.asarray,
+        "__array__": lambda x: x.__array__(),
+        "from_dlpack": lambda x: np.from_dlpack(x, device="cpu"),
+        "ctypes": lambda x: (ctypes.c_float * 4).from_buffer(x),
+    }
+    out = {}
+    for sn, source in sources.items():
+        for vn, view in views.items():
+            x = source()
+            try:
+                v = view(x)
+                v[1] = 9.0
+                del v
+                out[f"{sn} {vn}"] = x * 2
+            except Exception as e:  # noqa: BLE001 - the type is the result
+                out[f"{sn} {vn}"] = type(e).__name__
+    # Quicksilver runs each call at once, so an earlier result keeps the old values, also while the
+    # GPU is still reading them. On stock a write before eval changes a pending result, so this part
+    # compares nothing there.
+    if "quicksilver" in mx.__version__:
+        n = 2048
+        ws = [mx.random.normal((n, n), key=mx.random.key(k)) for k in range(6)]
+        mx.eval(ws)
+        for vn in ("memoryview", "asarray"):  # numpy makes a DLPack import read-only
+            for r in range(3):
+                x = mx.random.normal((n, n), key=mx.random.key(10 + r))
+                want = [np.array(mx.array(np.array(x)) @ w) for w in ws]
+                got = [x @ w for w in ws]
+                np.asarray(views[vn](x))[:] = 0
+                assert all(np.array_equal(np.array(g), h) for g, h in zip(got, want)), f"{vn} changed a running result"
+    with open(p, "rb") as f:
+        x = mx.zeros((2,))
+        f.seek(-8, os.SEEK_END)
+        out["readinto"] = (f.readinto(memoryview(x)), x * 2)
+    return out
+
+
 @case("nn")
 def nn_layers(mx, np):
     import mlx.nn as nn
@@ -718,28 +772,6 @@ def selfcheck(pkg):
     raises("update(SOME_OTHER_KEY, 1)", lambda: mx.config.update("SOME_OTHER_KEY", 1))
     accepted("update(MLX_SDPA_PAD_HEAD_DIM, 1)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1))
 
-    def read_only(label, view, write):
-        """A view of an mx.array's host buffer refuses a write, as numpy does for read-only
-        buffers; a refused export of a writable buffer counts too."""
-        try:
-            write(view())
-        except (ValueError, TypeError, BufferError) as e:
-            checks.append((label, True, f"raised {type(e).__name__}"))
-        else:
-            checks.append((label, False, "written, should be read-only"))
-
-    def set0(v):
-        v[0] = 9
-
-    x = mx.arange(4, dtype=mx.float32)
-    read_only("memoryview(x)", lambda: memoryview(x), set0)
-    read_only("np.array(x, copy=False)", lambda: np.array(x, copy=False), set0)
-    read_only("np.asarray(x)", lambda: np.asarray(x), set0)
-    read_only("x.__array__()", lambda: x.__array__(), set0)
-    read_only("x.__getstate__()", lambda: x.__getstate__()[0], set0)
-    read_only("np.from_dlpack(x, device='cpu')", lambda: np.from_dlpack(x, device="cpu"), set0)
-    read_only("ctypes from_buffer(x)", lambda: (ctypes.c_float * 4).from_buffer(x), set0)
-
     def copy_writable():
         y = mx.arange(4, dtype=mx.float32)
         for c in (np.array(y), np.array(y, copy=True)):
@@ -783,7 +815,7 @@ def selfcheck(pkg):
     accepted("x[::-1].__dlpack__(copy=True) is writable",
              dlpack_copy_writable(mx.arange(5, dtype=mx.float32)[::-2]))
 
-    # A loaded array: on Quicksilver, a view of a read-only file mapping.
+    # A loaded array.
     p = os.path.join(tempfile.mkdtemp(), "w.safetensors")
     write_safetensors(p, {"w": ("F32", (4,), np.arange(4, dtype=np.float32).tobytes())},
                       {"format": "mlx"})
@@ -794,8 +826,6 @@ def selfcheck(pkg):
             raise
         checks.append(("loaded arrays", None, str(e)))
     else:
-        read_only("np.array(loaded, copy=False)", lambda: np.array(w, copy=False), set0)
-        read_only("memoryview(loaded)", lambda: memoryview(w), set0)
         accepted("loaded.__dlpack__(copy=True) is writable", dlpack_copy_writable(w))
     print(f"selfcheck: {mx.__file__}")
     for label, ok, detail in checks:
