@@ -3934,7 +3934,7 @@ pub const ArrayBox = struct {
     }
 
     /// Single-owner materialization gate (`#1059` PR B). Fast path is a single acquire load on
-    /// `mat_state`; cold path materializes any `.lazy_init` root once (suspending `tls_session`)
+    /// `mat_state`; cold path materializes any `.lazy_init` root once (inside a `LazyFillScope`)
     /// and syncs all `.view_of` relative byte offsets and backing handles.
     inline fn materializeIfLazy(self: *ArrayBox) ext.Error!void {
         if (self.mat_state.load(.acquire) == 0) return;
@@ -4003,15 +4003,12 @@ pub const ArrayBox = struct {
                     _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
                     locked = false;
 
-                    // Suspend any active capture session so pre-existing lazy arrays materialize
-                    // into real pooled buffers on stream 0 rather than transient capture arenas.
-                    const saved_sess = tls_session;
-                    tls_session = null;
+                    const fill_scope = LazyFillScope.enter();
                     const real_res: ext.Error!*ArrayBox = blk_prep: {
                         const raw = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec) catch |err| break :blk_prep err;
                         break :blk_prep prepareRealBoxForLazyBind(rb, raw);
                     };
-                    tls_session = saved_sess;
+                    fill_scope.exit();
 
                     _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
                     locked = true;
@@ -4904,6 +4901,27 @@ fn makeLazyInitBoxWithLayout(dims: []const i32, dt: ext.DType, spec: *LazyInitSp
     }
     return box;
 }
+
+/// Filling a lazy array never records. The capture session is suspended so the bytes land in real
+/// pooled buffers on stream 0, not a transient capture arena. The compile tape is suspended because
+/// the ops a fill runs (e.g. `random.normal`'s) belong to that array: recorded, they would leave it
+/// waiting on itself. Every path that fills an array enters this scope; nothing else may suspend either.
+const LazyFillScope = struct {
+    session: ?*ActiveSession,
+    tape: ?*CompileTape,
+
+    fn enter() LazyFillScope {
+        const saved: LazyFillScope = .{ .session = tls_session, .tape = tls_compile_scope };
+        tls_session = null;
+        tls_compile_scope = null;
+        return saved;
+    }
+
+    fn exit(self: LazyFillScope) void {
+        tls_session = self.session;
+        tls_compile_scope = self.tape;
+    }
+};
 
 fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Error!*ArrayBox {
     return switch (spec.op) {
@@ -9179,9 +9197,6 @@ fn replayCompileNode(n: RecordedCompileNode) ext.Error!*ArrayBox {
 fn materializeCompileNode(tape: *CompileTape, target_idx: u16) ext.Error!*ArrayBox {
     if (tape.torn_down or target_idx >= tape.node_len) return ext.Error.InvalidShape;
     tape.escaped = true;
-    const saved = tls_compile_scope;
-    tls_compile_scope = null;
-    defer tls_compile_scope = saved;
 
     if (!tape.counted_unfused) {
         tape.counted_unfused = true;
