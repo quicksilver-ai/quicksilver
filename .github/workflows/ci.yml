@@ -814,6 +814,7 @@ jobs:
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
           scripts/ci/run-test scripts/test-vl-d-c04.sh
+          zig build zigcheck -Dprecompile-metal=false
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:static-checks-linux --event "${{ github.event_name }}"

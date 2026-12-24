@@ -2096,7 +2096,8 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize, core.metal_units_host.?, core_host.qsenv, core_host.qsgate, filters);
+    // `zigcheck` reads sources only, so CI runs it on Linux; `test-macos` keeps the build-graph audit of the macOS graph.
+    const zc_handles = addZigCheckHandles(b, test_all_step, optimize, core.metal_units_host.?, core_host.qsenv, core_host.qsgate, filters);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -5299,6 +5300,7 @@ pub fn build(b: *std.Build) void {
             "test",
             "test-portable",
             "test-macos",
+            "zigcheck",
             "verify-readonly-headless-test",
             "qs-test",
             "qsenv-test",
