@@ -2450,6 +2450,18 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         }));
     }
 
+    // 2b. Zero-copy embedded .metallib open + cached static SHA on a large stock unit (all_reduce).
+    {
+        const ar_src = qs.metal_units.get(.kg_ops_mlx_all_reduce).source;
+        const rt_before_ar = ctx.dev.runtimeCompileCount();
+        const p_ar1 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_sumfloat16", .mlx_stock, &.none);
+        const p_ar2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_maxfloat16", .mlx_stock, &.none);
+        try std.testing.expect(p_ar1.raw != p_ar2.raw);
+        if (comptime @import("precompiled_metallibs").precompile_enabled) {
+            try std.testing.expectEqual(rt_before_ar, ctx.dev.runtimeCompileCount());
+        }
+    }
+
     // 3. Unregistered MSL kernel triggers exactly one runtime compile and records its exact fn_name.
     const jit_src =
         \\#include <metal_stdlib>
