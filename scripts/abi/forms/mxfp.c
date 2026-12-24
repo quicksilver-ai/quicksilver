@@ -433,12 +433,14 @@ static void f_qqmm_ext(const row *r) {
     if(m==3) { release(gx); release(gw); }
 }
 
-// Extended gather_qqmm coverage (#1468): dims = {E, M, K, N}; param = kind*10 + mode:
+// Extended gather_qqmm coverage (#1468/#1484): dims = {E, M, K, N}; param = kind*10 + mode:
 // mode: 0=mxfp4, 1=mxfp8, 2=nvfp4, 3=nvfp4+global_scales.
 // kind: 0=float w + explicit lhs/rhs, 1=pre-quantized w + explicit lhs/rhs,
 //       2=pre-quantized w + sorted rhs only (M=1, B=16 -> rhs path when bf16+nvfp4+gs),
-//       3=pre-quantized w + 2-D batch indices [2,3].
-// FORM: gather_qqmm_ext seeds=2 rank=4..4 param=0..3,10..13,20..23,30..33
+//       3=pre-quantized w + 2-D batch indices [2,3],
+//       4=pre-quantized w + per-expert global_scale_w[E] + sorted rhs only (B=24, M=1),
+//       5=pre-quantized w + per-expert global_scale_w[E] + explicit lhs/rhs (large M).
+// FORM: gather_qqmm_ext seeds=2 rank=4..4 param=0..3,10..13,20..23,30..33,43,53
 static void f_gather_qqmm_ext(const row *r) {
     int E=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3];
     int kind=r->param/10, m=r->param%10;
@@ -448,16 +450,24 @@ static void f_gather_qqmm_ext(const row *r) {
     mlx_array gx=none, gw=none;
     if(m==3) {
         gx=mlx_array_new_data((float[]){12.5f},(int[]){1},1,MLX_FLOAT32);
-        gw=mlx_array_new_data((float[]){9.25f},(int[]){1},1,MLX_FLOAT32);
+        if(kind==4 || kind==5) {
+            float *gwd=malloc((size_t)E*sizeof(float));
+            for(int e=0;e<E;e++) gwd[e]=3.5f + 4.25f*(float)e;
+            gw=mlx_array_new_data(gwd,(int[]){E},1,MLX_FLOAT32);
+            free(gwd);
+        } else {
+            gw=mlx_array_new_data((float[]){9.25f},(int[]){1},1,MLX_FLOAT32);
+        }
     }
     mlx_array x, li=none, ri=none;
     bool sorted=false;
-    if(kind==2) {
-        int B=16;
+    if(kind==2 || kind==4) {
+        int B=(kind==4) ? 24 : 16;
         x=make_mixed_float(r->dt,(int[]){B,M,K},3,r->seeds[0]);
-        uint32_t rd[16];
+        uint32_t *rd=malloc((size_t)B*sizeof(uint32_t));
         for(int i=0;i<B;i++) rd[i]=(uint32_t)((i*E)/B);
         ri=mlx_array_new_data(rd,(int[]){B},1,MLX_UINT32);
+        free(rd);
         sorted=true;
     } else if(kind==3) {
         x=make_mixed_float(r->dt,(int[]){E,M,K},3,r->seeds[0]);
@@ -483,7 +493,7 @@ static void f_gather_qqmm_ext(const row *r) {
         release(wq); release(sc);
     }
     release(x);
-    if(kind!=2) release(li);
+    if(kind!=2 && kind!=4) release(li);
     release(ri);
     if(m==3) { release(gx); release(gw); }
 }

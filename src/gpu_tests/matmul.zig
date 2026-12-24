@@ -2173,6 +2173,177 @@ test "gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels
     }
 }
 
+test "gpu: #1484 mlx_gather_qqmm per-expert global_scale_w (rhs + qmm matrix paths)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    const def: m.mlx_optional_int = .{ .value = 0, .has_value = false };
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1484_AA01 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .M = 1 }, .{ .one = &.{.M} });
+
+    // E=3 experts, N=64, K=256 (matching test_gather_qqmm_global_scale_matrix_paths).
+    const E: usize = 3;
+    const N: usize = 64;
+    const K: usize = 256;
+    const gw_vals = [_]f32{ 2.0, 8.0, 20.0 };
+    const gx_val = [_]f32{6.0};
+    const gw_arr = (try case.mlxInput("gw_e", .float32, &.{E}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gw_vals } })).mlx_arr.?;
+    const gx_arr = (try case.mlxInput("gx_s", .float32, &.{}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gx_val } })).mlx_arr.?;
+
+    // Quantize identical weight slice across all E=3 experts without global_scale, then pass
+    // distinct per-expert global_scale_w = [2.0, 8.0, 20.0]. Any bug collapsing global_scale_w
+    // to scalar gw[0] diverges by 4x on expert 1 and 10x on expert 2.
+    var w_f32: [N * K]f32 = undefined;
+    for (0..N * K) |i| {
+        const v: i32 = @as(i32, @intCast((i * 17 + 5) % 29)) - 14;
+        w_f32[i] = @as(f32, @floatFromInt(v)) * 0.0625;
+    }
+    const w0_f32 = (try case.mlxInput("w0_f32", .float32, &.{ N, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &w_f32 } })).mlx_arr.?;
+    var w0_bf16 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(w0_bf16);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&w0_bf16, w0_f32, .bfloat16, s));
+
+    var qv0 = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(qv0);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&qv0, w0_bf16, def, def, "nvfp4", empty, s));
+    var wq0 = m.mlx_array_new();
+    var sc0 = m.mlx_array_new();
+    defer {
+        _ = m.mlx_array_free(wq0);
+        _ = m.mlx_array_free(sc0);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq0, qv0, 0));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc0, qv0, 1));
+
+    const wq_list = [_]m.mlx_array{ wq0, wq0, wq0 };
+    const sc_list = [_]m.mlx_array{ sc0, sc0, sc0 };
+    const wq_vec = m.mlx_vector_array_new_data(&wq_list, E);
+    defer _ = m.mlx_vector_array_free(wq_vec);
+    const sc_vec = m.mlx_vector_array_new_data(&sc_list, E);
+    defer _ = m.mlx_vector_array_free(sc_vec);
+    var w_q = m.mlx_array_new();
+    var sc_w = m.mlx_array_new();
+    defer {
+        _ = m.mlx_array_free(w_q);
+        _ = m.mlx_array_free(sc_w);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&w_q, wq_vec, 0, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&sc_w, sc_vec, 0, s));
+
+    // Path 1: sorted RHS matrix path (B=24, M=1, K=256), identical activation rows across all 3 experts
+    // so expert 1 outputs == 4x expert 0 and expert 2 outputs == 10x expert 0, and each matches 2-D mlx_qqmm.
+    {
+        var x_f32: [24 * K]f32 = undefined;
+        for (0..24) |b_i| {
+            const slot = b_i % 8;
+            for (0..K) |ki| {
+                const idx = slot * K + ki;
+                x_f32[b_i * K + ki] = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 13 + 7) % 23)) - 11)) * 0.125;
+            }
+        }
+        const x_in = (try case.mlxInput("x_rhs", .float32, &.{ 24, 1, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &x_f32 } })).mlx_arr.?;
+        var x_bf = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_bf);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x_bf, x_in, .bfloat16, s));
+        var rhs_ids: [24]u32 = undefined;
+        for (0..24) |i| rhs_ids[i] = @intCast(i / 8);
+        const ri = (try case.mlxInput("ri_rhs", .uint32, &.{24}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &rhs_ids } })).mlx_arr.?;
+
+        var actual = m.mlx_array_new();
+        defer _ = m.mlx_array_free(actual);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_qqmm(&actual, x_bf, w_q, sc_w, empty, ri, def, def, "nvfp4", gx_arr, gw_arr, true, s));
+
+        var act_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(act_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&act_f32, actual, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(act_f32));
+        const a_sl = m.mlx_array_data_float32(act_f32).?[0 .. 24 * N];
+
+        // Compare each expert's 8 rows against direct 2-D mlx_qqmm with scalar gw_vals[e], and check
+        // distinct per-expert scaling (4x for expert 1, 10x for expert 2 vs expert 0).
+        const x_e0 = (try case.mlxInput("x_e0", .float32, &.{ 8, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = x_f32[0 .. 8 * K] } })).mlx_arr.?;
+        var x_e0_bf = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_e0_bf);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x_e0_bf, x_e0, .bfloat16, s));
+
+        for (0..E) |e| {
+            var gs_e = m.mlx_array_new();
+            defer _ = m.mlx_array_free(gs_e);
+            const lo = [_]c_int{@intCast(e)};
+            const hi = [_]c_int{@intCast(e + 1)};
+            const st = [_]c_int{1};
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&gs_e, gw_arr, &lo, 1, &hi, 1, &st, 1, s));
+            var ref_e = m.mlx_array_new();
+            var ref_f32 = m.mlx_array_new();
+            defer {
+                _ = m.mlx_array_free(ref_e);
+                _ = m.mlx_array_free(ref_f32);
+            }
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_qqmm(&ref_e, x_e0_bf, wq0, sc0, def, def, "nvfp4", gx_arr, gs_e, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ref_f32, ref_e, .float32, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ref_f32));
+            const r_sl = m.mlx_array_data_float32(ref_f32).?[0 .. 8 * N];
+            const got_e = a_sl[e * 8 * N .. (e + 1) * 8 * N];
+            var max_ref: f32 = 1e-20;
+            var max_err: f32 = 0;
+            for (got_e, r_sl) |av, rv| {
+                max_ref = @max(max_ref, @abs(rv));
+                max_err = @max(max_err, @abs(av - rv));
+            }
+            try std.testing.expect(max_ref > 1e-5);
+            try std.testing.expect(max_err / max_ref < 3e-2);
+        }
+        // Verify expert 2 norm is ~10x expert 0 norm (confirming per-expert global_scale_w[e] indexing).
+        var norm0: f64 = 0;
+        var norm2: f64 = 0;
+        for (0..8 * N) |i| {
+            norm0 += @abs(@as(f64, a_sl[i]));
+            norm2 += @abs(@as(f64, a_sl[2 * 8 * N + i]));
+        }
+        try std.testing.expectApproxEqRel(@as(f64, 10.0), norm2 / norm0, 0.05);
+    }
+
+    // Path 2: large-M gathered matrix path (B=4, M=64, K=256) + mismatched global_scale_w refusal.
+    {
+        const x_in = (try case.mlxInput("x_qmm", .bfloat16, &.{ 2, 64, K }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+        const li = (try case.mlxInput("li_qmm", .uint32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &.{ 0, 1, 0, 1 } } })).mlx_arr.?;
+        const ri = (try case.mlxInput("ri_qmm", .uint32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &.{ 0, 1, 2, 0 } } })).mlx_arr.?;
+        var actual = m.mlx_array_new();
+        var act_f32 = m.mlx_array_new();
+        defer {
+            _ = m.mlx_array_free(actual);
+            _ = m.mlx_array_free(act_f32);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_qqmm(&actual, x_in, w_q, sc_w, li, ri, def, def, "nvfp4", gx_arr, gw_arr, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&act_f32, actual, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(act_f32));
+        try elemSlice5ExpectShape(actual, &[_]c_int{ 4, 64, N });
+        // Slot 0 (li=0, ri=0, gw=2.0) vs slot 2 (li=0, ri=2, gw=20.0): exact 10x ratio.
+        const q_sl = m.mlx_array_data_float32(act_f32).?[0 .. 4 * 64 * N];
+        var n0: f64 = 0;
+        var n2: f64 = 0;
+        for (0..64 * N) |i| {
+            n0 += @abs(@as(f64, q_sl[i]));
+            n2 += @abs(@as(f64, q_sl[2 * 64 * N + i]));
+        }
+        try std.testing.expectApproxEqRel(@as(f64, 10.0), n2 / n0, 0.05);
+
+        // Mismatched global_scale_w shape [4] != E=3 must be refused.
+        const bad_gw = (try case.mlxInput("gw_bad", .float32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{ 1, 2, 3, 4 } } })).mlx_arr.?;
+        var bad_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bad_out);
+        try std.testing.expect(m.mlx_gather_qqmm(&bad_out, x_in, w_q, sc_w, li, ri, def, def, "nvfp4", gx_arr, bad_gw, false, s) != 0);
+    }
+
+    try case.finish();
+}
+
 test "gpu: #1468 mlx_to_fp8 and mlx_from_fp8 via MLX unary kernels (contiguous, strided, empty)" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
