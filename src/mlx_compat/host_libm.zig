@@ -40,6 +40,7 @@ const sys = if (builtin.os.tag == .macos) struct {
     extern "c" fn cos(x: f64) f64;
     extern "c" fn exp(x: f64) f64;
     extern "c" fn log(x: f64) f64;
+    extern "c" fn log1p(x: f64) f64;
     extern "c" fn pow(x: f64, y: f64) f64;
     extern "c" fn erf(x: f64) f64;
 
@@ -55,6 +56,7 @@ const sys = if (builtin.os.tag == .macos) struct {
     // Apple libSystem complex multiplication (`(undefined) external ___mulsc3 (from libSystem)`).
     extern "c" fn __mulsc3(a: f32, b: f32, c: f32, d: f32) C64;
 } else struct {
+    extern "c" fn log1p(x: f64) f64;
     extern "c" fn pow(x: f64, y: f64) f64;
     extern "c" fn erf(x: f64) f64;
 };
@@ -160,6 +162,11 @@ pub inline fn expF64(x: f64) f64 {
 pub inline fn logF64(x: f64) f64 {
     if (comptime builtin.os.tag == .macos) return sys.log(x);
     return @log(x);
+}
+
+pub inline fn log1pF64(x: f64) f64 {
+    if (comptime builtin.os.tag == .macos) return sys.log1p(x);
+    return std.math.log1p(x);
 }
 
 pub inline fn powF64(x: f64, y: f64) f64 {

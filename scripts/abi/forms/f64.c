@@ -366,7 +366,8 @@ static void f_f64_gpu_refusals(const row *r) {
     mlx_optional_float no_opt={0};
     mlx_array u8=mlx_array_new_data((uint8_t[]){0x38,0x39,0x7E,0x7F},(int[]){4},1,MLX_UINT8);
     mlx_array q4=make_f64((int[]){1,1,2,4},4,11,false);
-    int32_t refused[96];
+    mlx_optional_dtype no_dt={0};
+    int32_t refused[158];
     refused[0]=check_f64_gpu_refused(mlx_add(&out,a,b,s));
     refused[1]=check_f64_gpu_refused(mlx_subtract(&out,a,b,s));
     refused[2]=check_f64_gpu_refused(mlx_multiply(&out,a,b,s));
@@ -467,9 +468,71 @@ static void f_f64_gpu_refusals(const row *r) {
 #else
     refused[95]=check_f64_gpu_refused(mlx_fast_scaled_dot_product_attention(&out,q4,q4,q4,0.5f,-1,"",none,none,false,s));
 #endif
+    refused[96]=check_f64_gpu_refused(mlx_log(&out,a,s));
+    refused[97]=check_f64_gpu_refused(mlx_sqrt(&out,a,s));
+    refused[98]=check_f64_gpu_refused(mlx_square(&out,a,s));
+    refused[99]=check_f64_gpu_refused(mlx_sum(&out,a,false,s));
+    refused[100]=check_f64_gpu_refused(mlx_sum_axis(&out,a,0,false,s));
+    refused[101]=check_f64_gpu_refused(mlx_sum_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[102]=check_f64_gpu_refused(mlx_prod(&out,a,false,s));
+    refused[103]=check_f64_gpu_refused(mlx_prod_axis(&out,a,0,false,s));
+    refused[104]=check_f64_gpu_refused(mlx_prod_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[105]=check_f64_gpu_refused(mlx_max(&out,a,false,s));
+    refused[106]=check_f64_gpu_refused(mlx_max_axis(&out,a,0,false,s));
+    refused[107]=check_f64_gpu_refused(mlx_max_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[108]=check_f64_gpu_refused(mlx_min(&out,a,false,s));
+    refused[109]=check_f64_gpu_refused(mlx_min_axis(&out,a,0,false,s));
+    refused[110]=check_f64_gpu_refused(mlx_min_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[111]=check_f64_gpu_refused(mlx_all(&out,a,false,s));
+    refused[112]=check_f64_gpu_refused(mlx_all_axis(&out,a,0,false,s));
+    refused[113]=check_f64_gpu_refused(mlx_all_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[114]=check_f64_gpu_refused(mlx_any(&out,a,false,s));
+    refused[115]=check_f64_gpu_refused(mlx_any_axis(&out,a,0,false,s));
+    refused[116]=check_f64_gpu_refused(mlx_any_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[117]=check_f64_gpu_refused(mlx_mean(&out,a,false,s));
+    refused[118]=check_f64_gpu_refused(mlx_mean_axis(&out,a,0,false,s));
+    refused[119]=check_f64_gpu_refused(mlx_mean_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[120]=check_f64_gpu_refused(mlx_var(&out,a,false,0,s));
+    refused[121]=check_f64_gpu_refused(mlx_var_axis(&out,a,0,false,1,s));
+    refused[122]=check_f64_gpu_refused(mlx_var_axes(&out,a,(int[]){0,1},2,false,0,s));
+    refused[123]=check_f64_gpu_refused(mlx_std(&out,a,false,0,s));
+    refused[124]=check_f64_gpu_refused(mlx_std_axis(&out,a,0,false,1,s));
+    refused[125]=check_f64_gpu_refused(mlx_std_axes(&out,a,(int[]){0,1},2,false,0,s));
+    refused[126]=check_f64_gpu_refused(mlx_logsumexp(&out,a,false,s));
+    refused[127]=check_f64_gpu_refused(mlx_logsumexp_axis(&out,a,0,false,s));
+    refused[128]=check_f64_gpu_refused(mlx_logsumexp_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[129]=check_f64_gpu_refused(mlx_argmax(&out,a,false,s));
+    refused[130]=check_f64_gpu_refused(mlx_argmax_axis(&out,a,0,false,s));
+    refused[131]=check_f64_gpu_refused(mlx_argmin(&out,a,false,s));
+    refused[132]=check_f64_gpu_refused(mlx_argmin_axis(&out,a,0,false,s));
+    refused[133]=check_f64_gpu_refused(mlx_cumsum(&out,a,false,true,no_dt,s));
+    refused[134]=check_f64_gpu_refused(mlx_cumsum_axis(&out,a,0,false,true,no_dt,s));
+    refused[135]=check_f64_gpu_refused(mlx_cumprod(&out,a,false,true,no_dt,s));
+    refused[136]=check_f64_gpu_refused(mlx_cumprod_axis(&out,a,0,false,true,no_dt,s));
+    refused[137]=check_f64_gpu_refused(mlx_cummax(&out,a,false,true,s));
+    refused[138]=check_f64_gpu_refused(mlx_cummax_axis(&out,a,0,false,true,s));
+    refused[139]=check_f64_gpu_refused(mlx_cummin(&out,a,false,true,s));
+    refused[140]=check_f64_gpu_refused(mlx_cummin_axis(&out,a,0,false,true,s));
+    refused[141]=check_f64_gpu_refused(mlx_logcumsumexp(&out,a,false,true,s));
+    refused[142]=check_f64_gpu_refused(mlx_logcumsumexp_axis(&out,a,0,false,true,s));
+    refused[143]=check_f64_gpu_refused(mlx_sort(&out,a,s));
+    refused[144]=check_f64_gpu_refused(mlx_sort_axis(&out,a,0,s));
+    refused[145]=check_f64_gpu_refused(mlx_argsort(&out,a,s));
+    refused[146]=check_f64_gpu_refused(mlx_argsort_axis(&out,a,0,s));
+    refused[147]=check_f64_gpu_refused(mlx_partition(&out,a,1,s));
+    refused[148]=check_f64_gpu_refused(mlx_partition_axis(&out,a,1,0,s));
+    refused[149]=check_f64_gpu_refused(mlx_argpartition(&out,a,1,s));
+    refused[150]=check_f64_gpu_refused(mlx_argpartition_axis(&out,a,1,0,s));
+    refused[151]=check_f64_gpu_refused(mlx_topk(&out,a,1,s));
+    refused[152]=check_f64_gpu_refused(mlx_topk_axis(&out,a,1,0,s));
+    refused[153]=check_f64_gpu_refused(mlx_median(&out,a,false,s));
+    refused[154]=check_f64_gpu_refused(mlx_median_axis(&out,a,0,false,s));
+    refused[155]=check_f64_gpu_refused(mlx_median_axes(&out,a,(int[]){0,1},2,false,s));
+    refused[156]=check_f64_gpu_refused(mlx_softmax(&out,a,false,s));
+    refused[157]=check_f64_gpu_refused(mlx_softmax_axis(&out,a,0,false,s));
     mlx_set_error_handler(report_error,NULL,NULL);
     OK(remove(npy_path));
-    emit_ints(r->id,refused,96);
+    emit_ints(r->id,refused,158);
     release(u8); release(q4);
     mlx_vector_array_free(bvout); mlx_vector_array_free(gidx); mlx_vector_array_free(catvin); mlx_vector_array_free(bvin);
     release(u64_cast); release(out); release(f32); release(rkey);
@@ -1103,4 +1166,288 @@ static void f_f64_softmax_sdpa_1484(const row *r) {
             break;
         }
     }
+}
+
+// FORM: f64_reduce_1295 seeds=0 rank=1..1 param=0..69
+static void f_f64_reduce_1295(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    mlx_optional_dtype no_dt={0};
+    mlx_array a=make_f64((int[]){3,7},2,11,false);
+    mlx_array ap=make_f64((int[]){3,7},2,17,true);
+    mlx_array a3=make_f64((int[]){2,3,5},3,23,false);
+    switch(r->param){
+        case 0: RUN(mlx_log(&y,ap,cpu_s)); break;
+        case 1: RUN(mlx_sqrt(&y,ap,cpu_s)); break;
+        case 2: RUN(mlx_square(&y,a,cpu_s)); break;
+        case 3: RUN(mlx_sum(&y,a,false,cpu_s)); break;
+        case 4: RUN(mlx_sum_axis(&y,a,1,false,cpu_s)); break;
+        case 5: RUN(mlx_sum_axis(&y,a,0,true,cpu_s)); break;
+        case 6: RUN(mlx_sum_axes(&y,a3,(int[]){0,2},2,false,cpu_s)); break;
+        case 7: {
+            mlx_array at=mlx_array_new();
+            OK(mlx_transpose(&at,a,cpu_s));
+            RUN(mlx_sum_axis(&y,at,0,false,cpu_s));
+            release(at);
+            break;
+        }
+        case 8: {
+            mlx_array ar=mlx_array_new();
+            OK(mlx_slice(&ar,a,(int[]){2,6},2,(int[]){-4,-8},2,(int[]){-1,-1},2,cpu_s));
+            RUN(mlx_sum_axis(&y,ar,1,false,cpu_s));
+            release(ar);
+            break;
+        }
+        case 9: RUN(mlx_prod(&y,ap,false,cpu_s)); break;
+        case 10: RUN(mlx_prod_axis(&y,ap,1,false,cpu_s)); break;
+        case 11: RUN(mlx_prod_axes(&y,a3,(int[]){0,2},2,true,cpu_s)); break;
+        case 12: RUN(mlx_max(&y,a,false,cpu_s)); break;
+        case 13: RUN(mlx_max_axis(&y,a,0,false,cpu_s)); break;
+        case 14: RUN(mlx_max_axes(&y,a3,(int[]){0,2},2,false,cpu_s)); break;
+        case 15: {
+            double v[6]={-0.0,0.0,1.0,(double)NAN,2.0,-3.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_max_axis(&y,x,1,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 16: RUN(mlx_min(&y,a,false,cpu_s)); break;
+        case 17: RUN(mlx_min_axis(&y,a,1,false,cpu_s)); break;
+        case 18: RUN(mlx_min_axes(&y,a3,(int[]){0,2},2,true,cpu_s)); break;
+        case 19: {
+            double v[6]={0.0,-0.0,-1.0,(double)NAN,-2.0,3.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_min_axis(&y,x,1,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 20: {
+            double v[6]={1.0,-0.0,2.0,1.0,(double)NAN,3.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_all(&y,x,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 21: {
+            double v[6]={1.0,-0.0,2.0,1.0,(double)NAN,3.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_all_axis(&y,x,1,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 22: {
+            double v[6]={1.0,-0.0,2.0,1.0,(double)NAN,3.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_all_axes(&y,x,(int[]){1},1,true,cpu_s));
+            release(x);
+            break;
+        }
+        case 23: {
+            double v[6]={0.0,-0.0,0.0,0.0,(double)NAN,0.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_any(&y,x,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 24: {
+            double v[6]={0.0,-0.0,0.0,0.0,(double)NAN,0.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_any_axis(&y,x,1,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 25: {
+            double v[6]={0.0,-0.0,0.0,0.0,(double)NAN,0.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_any_axes(&y,x,(int[]){1},1,true,cpu_s));
+            release(x);
+            break;
+        }
+        case 26: RUN(mlx_mean(&y,a,false,cpu_s)); break;
+        case 27: RUN(mlx_mean_axis(&y,a,0,false,cpu_s)); break;
+        case 28: RUN(mlx_mean_axes(&y,a3,(int[]){0,2},2,true,cpu_s)); break;
+        case 29: RUN(mlx_var(&y,a,false,0,cpu_s)); break;
+        case 30: RUN(mlx_var_axis(&y,a,1,false,1,cpu_s)); break;
+        case 31: RUN(mlx_var_axes(&y,a3,(int[]){0,2},2,true,1,cpu_s)); break;
+        case 32: RUN(mlx_std(&y,a,false,0,cpu_s)); break;
+        case 33: RUN(mlx_std_axis(&y,a,1,false,1,cpu_s)); break;
+        case 34: RUN(mlx_std_axes(&y,a3,(int[]){0,2},2,false,1,cpu_s)); break;
+        case 35: RUN(mlx_logsumexp(&y,a,false,cpu_s)); break;
+        case 36: RUN(mlx_logsumexp_axis(&y,a,1,false,cpu_s)); break;
+        case 37: RUN(mlx_logsumexp_axes(&y,a,(int[]){0},1,true,cpu_s)); break;
+        case 38: {
+            mlx_array at=mlx_array_new();
+            OK(mlx_transpose_axes(&at,a3,(int[]){1,0,2},3,cpu_s));
+            RUN(mlx_logsumexp_axis(&y,at,-1,false,cpu_s));
+            release(at);
+            break;
+        }
+        case 39: RUN(mlx_argmax(&y,a,false,cpu_s)); break;
+        case 40: {
+            double v[8]={1.0,(double)NAN,5.0,(double)NAN, 3.0,3.0,2.0,1.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,4},2,MLX_FLOAT64);
+            RUN(mlx_argmax_axis(&y,x,1,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 41: RUN(mlx_argmin(&y,a,true,cpu_s)); break;
+        case 42: {
+            double v[8]={1.0,(double)NAN,-5.0,(double)NAN, 3.0,1.0,1.0,2.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,4},2,MLX_FLOAT64);
+            RUN(mlx_argmin_axis(&y,x,1,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 43: RUN(mlx_cumsum(&y,a,false,true,no_dt,cpu_s)); break;
+        case 44: RUN(mlx_cumsum_axis(&y,a,0,true,false,no_dt,cpu_s)); break;
+        case 45: RUN(mlx_cumprod(&y,ap,false,true,no_dt,cpu_s)); break;
+        case 46: RUN(mlx_cumprod_axis(&y,ap,1,true,false,no_dt,cpu_s)); break;
+        case 47: RUN(mlx_cummax(&y,a,false,true,cpu_s)); break;
+        case 48: {
+            double v[6]={1.0,(double)NAN,2.0, 3.0,1.0,4.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_cummax_axis(&y,x,1,false,true,cpu_s));
+            release(x);
+            break;
+        }
+        case 49: RUN(mlx_cummin(&y,a,false,true,cpu_s)); break;
+        case 50: {
+            double v[6]={1.0,(double)NAN,2.0, 3.0,1.0,4.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_cummin_axis(&y,x,1,true,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 51: RUN(mlx_logcumsumexp(&y,a,false,true,cpu_s)); break;
+        case 52: {
+            double v[6]={-(double)INFINITY,1.0,2.0, (double)INFINITY,3.0,(double)NAN};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_logcumsumexp_axis(&y,x,1,false,true,cpu_s));
+            release(x);
+            break;
+        }
+        case 53: RUN(mlx_sort(&y,a,cpu_s)); break;
+        case 54: {
+            double v[8]={3.0,(double)NAN,-0.0,0.0, 2.0,1.0,(double)NAN,-1.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,4},2,MLX_FLOAT64);
+            RUN(mlx_sort_axis(&y,x,1,cpu_s));
+            release(x);
+            break;
+        }
+        case 55: RUN(mlx_argsort(&y,a,cpu_s)); break;
+        case 56: {
+            double v[8]={3.0,(double)NAN,1.0,1.0, 2.0,(double)NAN,2.0,-1.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,4},2,MLX_FLOAT64);
+            RUN(mlx_argsort_axis(&y,x,1,cpu_s));
+            release(x);
+            break;
+        }
+        case 57: {
+            double v[3]={3.0,1.0,2.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){3},1,MLX_FLOAT64);
+            RUN(mlx_partition(&y,x,1,cpu_s));
+            release(x);
+            break;
+        }
+        case 58: {
+            double v[6]={3.0,1.0,2.0, 9.0,5.0,7.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_partition_axis(&y,x,1,1,cpu_s));
+            release(x);
+            break;
+        }
+        case 59: {
+            double v[3]={3.0,1.0,2.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){3},1,MLX_FLOAT64);
+            RUN(mlx_argpartition(&y,x,1,cpu_s));
+            release(x);
+            break;
+        }
+        case 60: {
+            double v[6]={3.0,1.0,2.0, 9.0,5.0,7.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_argpartition_axis(&y,x,1,1,cpu_s));
+            release(x);
+            break;
+        }
+        case 61: RUN(mlx_topk(&y,a,1,cpu_s)); break;
+        case 62: RUN(mlx_topk_axis(&y,a,1,1,cpu_s)); break;
+        case 63: RUN(mlx_median(&y,a,false,cpu_s)); break;
+        case 64: RUN(mlx_median_axis(&y,a,1,false,cpu_s)); break;
+        case 65: {
+            double v[8]={4.0,1.0,3.0,2.0, 1.0,(double)NAN,3.0,2.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,4},2,MLX_FLOAT64);
+            RUN(mlx_median_axes(&y,x,(int[]){1},1,true,cpu_s));
+            release(x);
+            break;
+        }
+        case 66: RUN(mlx_softmax(&y,a,false,cpu_s)); break;
+        case 67: RUN(mlx_softmax_axis(&y,a,0,false,cpu_s)); break;
+        case 68: {
+            mlx_array at=mlx_array_new();
+            OK(mlx_transpose(&at,a,cpu_s));
+            RUN(mlx_softmax_axis(&y,at,0,false,cpu_s));
+            release(at);
+            break;
+        }
+        case 69: {
+            double v[6]={(double)NAN,-(double)INFINITY,1.0, 2.0,-(double)INFINITY,3.0};
+            mlx_array x=mlx_array_new_data(v,(int[]){2,3},2,MLX_FLOAT64);
+            RUN(mlx_softmax_axis(&y,x,0,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 70: {
+            uint64_t b[2]={0x8000000000000000ULL, 0x0000000000000000ULL};
+            double v[2]; memcpy(v,b,sizeof v);
+            mlx_array x=mlx_array_new_data(v,(int[]){2},1,MLX_FLOAT64);
+            RUN(mlx_max(&y,x,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 71: {
+            uint64_t b[8]={0x0000000000000000ULL,0xfff0000000000000ULL,0xfff0000000000000ULL,0xfff0000000000000ULL,
+                           0x8000000000000000ULL,0xfff0000000000000ULL,0xfff0000000000000ULL,0xfff0000000000000ULL};
+            double v[8]; memcpy(v,b,sizeof v);
+            mlx_array x=mlx_array_new_data(v,(int[]){8},1,MLX_FLOAT64);
+            RUN(mlx_max(&y,x,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 72: {
+            uint64_t b[8]={0x8000000000000000ULL,0x7ff0000000000000ULL,0x7ff0000000000000ULL,0x7ff0000000000000ULL,
+                           0x0000000000000000ULL,0x7ff0000000000000ULL,0x7ff0000000000000ULL,0x7ff0000000000000ULL};
+            double v[8]; memcpy(v,b,sizeof v);
+            mlx_array x=mlx_array_new_data(v,(int[]){8},1,MLX_FLOAT64);
+            RUN(mlx_min(&y,x,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 73: {
+            uint64_t b[2]={0x7ff8000000000000ULL, 0xfff8000000000000ULL};
+            double v[2]; memcpy(v,b,sizeof v);
+            mlx_array x=mlx_array_new_data(v,(int[]){2},1,MLX_FLOAT64);
+            RUN(mlx_max(&y,x,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 74: {
+            uint64_t b[10]={0x0000000000000000ULL,0x8000000000000000ULL,0x7ff8000000000042ULL,0xfff8000000000000ULL,0x8000000000000000ULL,
+                            0x8000000000000000ULL,0x0000000000000000ULL,0xfff8000000000000ULL,0x7ff8000000000000ULL,0x0000000000000000ULL};
+            double v[10]; memcpy(v,b,sizeof v);
+            mlx_array x=mlx_array_new_data(v,(int[]){2,5},2,MLX_FLOAT64);
+            RUN(mlx_max_axis(&y,x,0,false,cpu_s));
+            release(x);
+            break;
+        }
+        case 75: {
+            uint64_t b[10]={0x0000000000000000ULL,0x8000000000000000ULL,0x7ff8000000000042ULL,0xfff8000000000000ULL,0x8000000000000000ULL,
+                            0x8000000000000000ULL,0x0000000000000000ULL,0xfff8000000000000ULL,0x7ff8000000000000ULL,0x0000000000000000ULL};
+            double v[10]; memcpy(v,b,sizeof v);
+            mlx_array x=mlx_array_new_data(v,(int[]){2,5},2,MLX_FLOAT64);
+            RUN(mlx_min_axis(&y,x,0,false,cpu_s));
+            release(x);
+            break;
+        }
+    }
+    release(a3); release(ap); release(a);
 }
