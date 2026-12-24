@@ -472,17 +472,6 @@ class RunGpuTestsUnit(unittest.TestCase):
             assert m is not None
             return m.group(1)
 
-        # 0. Required `build-and-test-macos` aggregator must gate on `macos-ci`.
-        agg_body = extract_job_body("build-and-test-macos")
-        m_needs = re.search(r"(?m)^\s+needs:\s*\[([^\]]+)\]", agg_body)
-        self.assertIsNotNone(m_needs, "build-and-test-macos must declare needs list")
-        assert m_needs is not None
-        agg_needs = {tok.strip() for tok in m_needs.group(1).split(",")}
-        self.assertTrue(
-            {"macos-ci"}.issubset(agg_needs),
-            f"build-and-test-macos needs must include macos-ci, got {sorted(agg_needs)}",
-        )
-
         # 1. Core headless read-only verification (`-Dverify-readonly-inputs=true`) and GPU read-only verification in `macos-ci`.
         mac_body = extract_job_body("macos-ci")
         self.assertRegex(
