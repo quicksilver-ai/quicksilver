@@ -10,7 +10,7 @@ import sys
 ABI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ABI_DIR.parents[1]
 DEFAULT_COVERAGE = REPO_ROOT / "docs" / "MLX-COVERAGE.tsv"
-DEFAULT_CASES = ABI_DIR / "parity-cases.tsv"
+DEFAULT_CASES = ABI_DIR / "cases"
 
 if str(ABI_DIR) not in sys.path:
     sys.path.insert(0, str(ABI_DIR))

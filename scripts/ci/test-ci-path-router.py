@@ -605,9 +605,16 @@ class CiPathRouterTests(unittest.TestCase):
                 'pub const exports = .{ "mlx_fast_scaled_dot_product_attention", "mlx_softmax_axis" };\n',
                 encoding="utf-8",
             )
-            (repo / "scripts" / "abi" / "parity-cases.tsv").write_text(
+            (repo / "scripts" / "abi" / "cases").mkdir(parents=True)
+            (repo / "scripts" / "abi" / "forms").mkdir(parents=True)
+            (repo / "scripts" / "abi" / "known-red").mkdir(parents=True)
+            (repo / "scripts" / "abi" / "cases" / "sdpa.tsv").write_text(
                 "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
-                "attention.bf16\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tbfloat16\t1x1x5x64\t1,2,3\n"
+                "attention.bf16\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tbfloat16\t1x1x5x64\t1,2,3\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "cases" / "norm.tsv").write_text(
+                "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
                 "mlx_softmax_axis\tmlx_softmax_axis\taxis\t-\tfloat32\t2x17\t1\n",
                 encoding="utf-8",
             )
@@ -622,10 +629,15 @@ class CiPathRouterTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            (repo / "scripts" / "abi" / "parity.c").write_text(
+            (repo / "scripts" / "abi" / "forms" / "sdpa.c").write_text(
+                "// FORM: sdpa seeds=3 rank=4..4 param=-\n"
                 "static void f_sdpa(const row *r) {\n"
                 "    (void)r;\n"
-                "}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity.c").write_text(
+                '#include "forms.inc"\n'
                 "int main(void) {\n"
                 "    return 0;\n"
                 "}\n",
@@ -633,7 +645,7 @@ class CiPathRouterTests(unittest.TestCase):
             )
             base_sha = _commit_all(repo, "base", env)
 
-            # Edit inside sdpaMlxBf16Map + f_sdpa + add a parity row -> scoped to sdpa!
+            # Edit inside sdpaMlxBf16Map + forms/sdpa.c + add a new cases/sdpa_extra.tsv -> scoped!
             (repo / "src" / "ops.zig").write_text(
                 "pub fn sdpaMlxBf16Map() void {\n"
                 "    const x = 2;\n"
@@ -645,13 +657,16 @@ class CiPathRouterTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            (repo / "scripts" / "abi" / "parity.c").write_text(
+            (repo / "scripts" / "abi" / "forms" / "sdpa.c").write_text(
+                "// FORM: sdpa seeds=3 rank=4..4 param=-\n"
                 "static void f_sdpa(const row *r) {\n"
                 "    int k = 1; (void)k; (void)r;\n"
-                "}\n"
-                "int main(void) {\n"
-                "    return 0;\n"
                 "}\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "cases" / "sdpa_extra.tsv").write_text(
+                "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
+                "attention.extra\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tbfloat16\t1x1x5x64\t1,2,3\n",
                 encoding="utf-8",
             )
             scoped_sha = _commit_all(repo, "scoped sdpa edit", env)
@@ -700,9 +715,7 @@ class CiPathRouterTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (repo / "scripts" / "abi" / "parity.c").write_text(
-                "static void f_sdpa(const row *r) {\n"
-                "    int k = 1; (void)k; (void)r;\n"
-                "}\n"
+                '#include "forms.inc"\n'
                 "int main(void) {\n"
                 "    return 1;\n"
                 "}\n",

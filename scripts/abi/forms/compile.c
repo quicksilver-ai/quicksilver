@@ -1,0 +1,632 @@
+// Parity forms for compile (included via forms.inc; metadata parsed by parity.py).
+
+// The empty handle, the only one a consumer can pass, is refused by both providers.
+// FORM: compile_clear_cache_refusal seeds=0 rank=0..0 param=-
+static void f_compile_clear_cache_refusal(const row *r) {
+    REFUSAL(mlx_detail_compile_clear_cache((mlx_compile_cache){0}));
+}
+
+static int dependent_identity(mlx_vector_array *out, const mlx_vector_array input, void *payload) {
+    ++*(unsigned *)payload;
+    return mlx_depends(out,input,input);
+}
+
+// FORM: compile_closure seeds=1 rank=1..6 param=-
+static void f_compile_closure(const row *r) {
+    static unsigned calls;
+    mlx_array x=in(r,0);
+    mlx_closure identity=mlx_closure_new_func_payload(dependent_identity,&calls,NULL);
+    mlx_closure compiled={0};
+    OK(mlx_compile(&compiled,identity,false));
+    OK(mlx_closure_free(identity));
+    mlx_vector_array inputs=mlx_vector_array_new_value(x), outputs=mlx_vector_array_new();
+    OK(mlx_closure_apply(&outputs,compiled,inputs));
+    assert(calls && mlx_vector_array_size(outputs)==1);
+    RUN(mlx_vector_array_get(&y,outputs,0));
+    assert(mlx_array_nbytes(y)==mlx_array_nbytes(x));
+    assert(!memcmp(mlx_array_data_float32(y),mlx_array_data_float32(x),mlx_array_nbytes(x)));
+    OK(mlx_vector_array_free(inputs));
+    OK(mlx_vector_array_free(outputs));
+    OK(mlx_closure_free(compiled));
+    release(x);
+}
+
+// Compiled closures from the oMLX path. Stock fuses each one with mx.compile; each closure here
+// repeats its Python source op for op, so the two providers run the same graph.
+typedef struct { mlx_array a[64]; int n; } pool;
+
+static void keep(pool *p,mlx_array a) { assert(p->n<64); p->a[p->n++]=a; }
+
+static void drain(pool *p) { while(p->n) release(p->a[--p->n]); }
+
+#define ARG(name,k) mlx_array name=mlx_array_new(); OK(mlx_vector_array_get(&name,in,k)); keep(&p,name)
+
+#define OP(name,fn,...) mlx_array name=mlx_array_new(); OK(fn(&name,__VA_ARGS__,s)); keep(&p,name)
+
+#define YIELD(a) outs[count++]=(a)
+
+// Stock passes an empty handle for the outputs and Quicksilver the caller's vector: replace either.
+#define CLOSURE(name) static int name(mlx_vector_array *out,const mlx_vector_array in,void *payload) { \
+    (void)payload; pool p={0}; mlx_array outs[2]; size_t count=0;
+
+#define CLOSURE_END if(out->ctx) OK(mlx_vector_array_free(*out)); \
+    *out=mlx_vector_array_new_data(outs,count); drain(&p); return 0; }
+
+// A Python scalar operand: the binding makes it an array of the other operand's dtype.
+static mlx_array scalar_of(mlx_dtype dt,float v) {
+    uint16_t bf=bf16_bits(v);
+    _Float16 half=(_Float16)v;
+    assert(dt==MLX_BFLOAT16 || dt==MLX_FLOAT16 || dt==MLX_FLOAT32);
+    return mlx_array_new_data(dt==MLX_BFLOAT16 ? (void*)&bf : dt==MLX_FLOAT16 ? (void*)&half : (void*)&v,NULL,0,dt);
+}
+
+#define PY_SCALAR(name,like,v) mlx_array name=scalar_of(mlx_array_dtype(like),v); keep(&p,name)
+
+// mlx nn.silu (activations.py:140-147): x * sigmoid(x).
+static mlx_array silu(pool *pp,mlx_array x) {
+    pool p={0};
+    OP(sg,mlx_sigmoid,x);
+    mlx_array o=mlx_array_new();
+    OK(mlx_multiply(&o,x,sg,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+
+// qwen4_exp hc_fused.py:1072-1078 (_act): silu(y / 4).
+CLOSURE(hc_act)
+    ARG(yv,0);
+    PY_SCALAR(four,yv,4);
+    OP(t,mlx_divide,yv,four);
+    YIELD(silu(&p,t));
+CLOSURE_END
+
+// qwen4_exp hc_fused.py:1081-1096 (_tail, not shapeless): gate = sigmoid(up);
+// acc = gate[..., :H] * normed[..., :H]; acc = acc + gate[..., jH:(j+1)H] * normed[..., jH:(j+1)H]
+// for j = 1..3; return acc * (1.0 / 4).
+CLOSURE(hc_tail)
+    ARG(up,0); ARG(n,1);
+    OP(g,mlx_sigmoid,up);
+    int rows=mlx_array_dim(up,0),h=mlx_array_dim(up,1)/4;
+    mlx_array acc={0};
+    for(int j=0;j<4;j++) {
+        const int start[]={0,j*h},stop[]={rows,(j+1)*h},step[]={1,1};
+        OP(gj,mlx_slice,g,start,2,stop,2,step,2);
+        OP(nj,mlx_slice,n,start,2,stop,2,step,2);
+        OP(prod,mlx_multiply,gj,nj);
+        if(j==0) { acc=prod; continue; }
+        OP(sum,mlx_add,acc,prod);
+        acc=sum;
+    }
+    PY_SCALAR(quarter,acc,.25f);
+    OP(o,mlx_multiply,acc,quarter);
+    YIELD(o);
+CLOSURE_END
+
+// mlx nn.softplus (activations.py:98-104): logaddexp(x, 0).
+static mlx_array softplus(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(zero,x,0);
+    mlx_array o=mlx_array_new();
+    OK(mlx_logaddexp(&o,x,zero,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+
+// mlx-vlm qwen3_5/gated_delta.py:407-409 (compute_g): exp(-exp(A_log.astype(f32)) * softplus(a + dt_bias)).
+static mlx_array compute_g(pool *pp,mlx_array a_log,mlx_array a,mlx_array dt_bias) {
+    pool p={0};
+    OP(a32,mlx_astype,a_log,MLX_FLOAT32);
+    OP(e,mlx_exp,a32);
+    OP(ne,mlx_negative,e);
+    OP(x,mlx_add,a,dt_bias);
+    OP(prod,mlx_multiply,ne,softplus(&p,x));
+    mlx_array o=mlx_array_new();
+    OK(mlx_exp(&o,prod,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+
+// Arguments in the Python order: compute_g(A_log, a, dt_bias).
+CLOSURE(gdn_g)
+    ARG(a_log,0); ARG(a,1); ARG(dt_bias,2);
+    YIELD(compute_g(&p,a_log,a,dt_bias));
+CLOSURE_END
+
+// gated_delta.py:412-414 (_compute_g_beta(A_log, a, b, dt_bias)): compute_g(...), sigmoid(b).
+CLOSURE(gdn_g_beta)
+    ARG(a_log,0); ARG(a,1); ARG(b,2); ARG(dt_bias,3);
+    YIELD(compute_g(&p,a_log,a,dt_bias));
+    OP(beta,mlx_sigmoid,b);
+    YIELD(beta);
+CLOSURE_END
+
+// mlx-vlm activations.py:7-9 (swiglu(gate, x)): silu(gate) * x.
+CLOSURE(swiglu)
+    ARG(gate,0); ARG(x,1);
+    OP(o,mlx_multiply,silu(&p,gate),x);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(silu_closure)
+    ARG(x,0);
+    YIELD(silu(&p,x));
+CLOSURE_END
+
+CLOSURE(softplus_closure)
+    ARG(x,0);
+    YIELD(softplus(&p,x));
+CLOSURE_END
+
+// mlx nn.gelu (activations.py:167): x * (1 + erf(x / sqrt(2))) / 2.
+static mlx_array gelu_op(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(s2,x,1.4142135623730951f);
+    PY_SCALAR(one,x,1.0f);
+    PY_SCALAR(two,x,2.0f);
+    OP(t1,mlx_divide,x,s2);
+    OP(t2,mlx_erf,t1);
+    OP(t3,mlx_add,one,t2);
+    OP(t4,mlx_multiply,x,t3);
+    mlx_array o=mlx_array_new();
+    OK(mlx_divide(&o,t4,two,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+
+// mlx nn.gelu_approx (activations.py:187-190): clip + tanh + stop_gradient.
+static mlx_array gelu_approx_op(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(m10,x,-10.0f);
+    PY_SCALAR(p10,x,10.0f);
+    PY_SCALAR(three,x,3.0f);
+    PY_SCALAR(k,x,0.044715f);
+    PY_SCALAR(c,x,0.7978845608028654f);
+    PY_SCALAR(one,x,1.0f);
+    PY_SCALAR(half,x,0.5f);
+    OP(t,mlx_clip,x,m10,p10);
+    OP(t3,mlx_power,t,three);
+    OP(m1,mlx_multiply,k,t3);
+    OP(a1,mlx_add,t,m1);
+    OP(m2,mlx_multiply,c,a1);
+    OP(th,mlx_tanh,m2);
+    OP(u,mlx_add,one,th);
+    OP(v,mlx_stop_gradient,u);
+    OP(hx,mlx_multiply,half,x);
+    OP(p1,mlx_multiply,hx,v);
+    OP(ht,mlx_multiply,half,t);
+    OP(du,mlx_subtract,u,v);
+    OP(p2,mlx_multiply,ht,du);
+    mlx_array o=mlx_array_new();
+    OK(mlx_add(&o,p1,p2,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+
+// mlx nn.gelu_fast_approx (activations.py:210): x * sigmoid(1.702 * x).
+static mlx_array gelu_fast_op(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(k,x,1.702f);
+    OP(m,mlx_multiply,k,x);
+    OP(sg,mlx_sigmoid,m);
+    mlx_array o=mlx_array_new();
+    OK(mlx_multiply(&o,x,sg,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+
+CLOSURE(gelu_closure)
+    ARG(x,0);
+    YIELD(gelu_op(&p,x));
+CLOSURE_END
+
+CLOSURE(gelu_approx_closure)
+    ARG(x,0);
+    YIELD(gelu_approx_op(&p,x));
+CLOSURE_END
+
+CLOSURE(gelu_fast_closure)
+    ARG(x,0);
+    YIELD(gelu_fast_op(&p,x));
+CLOSURE_END
+
+// Gemma 3 / Gemma 4 geglu(gate, x): nn.gelu_approx(gate) * x.
+CLOSURE(geglu_closure)
+    ARG(gate,0); ARG(x,1);
+    OP(o,mlx_multiply,gelu_approx_op(&p,gate),x);
+    YIELD(o);
+CLOSURE_END
+
+// Additional mlx.nn compiled activations (#1351 PR 2).
+CLOSURE(relu_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    OP(o,mlx_maximum,x,zero);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(relu2_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    OP(r,mlx_maximum,x,zero);
+    OP(o,mlx_square,r);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(relu6_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    PY_SCALAR(six,x,6.0f);
+    OP(r,mlx_maximum,x,zero);
+    OP(o,mlx_minimum,r,six);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(log_sigmoid_closure)
+    ARG(x,0);
+    OP(nx,mlx_negative,x);
+    OP(o,mlx_negative,softplus(&p,nx));
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(softsign_closure)
+    ARG(x,0);
+    PY_SCALAR(one,x,1.0f);
+    OP(ax,mlx_abs,x);
+    OP(d,mlx_add,one,ax);
+    OP(o,mlx_divide,x,d);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(mish_closure)
+    ARG(x,0);
+    OP(th,mlx_tanh,softplus(&p,x));
+    OP(o,mlx_multiply,x,th);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(hardswish_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    PY_SCALAR(three,x,3.0f);
+    PY_SCALAR(six,x,6.0f);
+    OP(s3,mlx_add,x,three);
+    OP(mx,mlx_maximum,s3,zero);
+    OP(mn,mlx_minimum,mx,six);
+    OP(pr,mlx_multiply,x,mn);
+    OP(o,mlx_divide,pr,six);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(hard_tanh_closure)
+    ARG(x,0);
+    PY_SCALAR(m1,x,-1.0f);
+    PY_SCALAR(p1,x,1.0f);
+    OP(lo,mlx_maximum,x,m1);
+    OP(o,mlx_minimum,lo,p1);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(celu1_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    PY_SCALAR(one,x,1.0f);
+    OP(pos,mlx_maximum,x,zero);
+    OP(neg,mlx_minimum,x,zero);
+    OP(dv,mlx_divide,neg,one);
+    OP(ex,mlx_exp,dv);
+    OP(sb,mlx_subtract,ex,one);
+    OP(sc,mlx_multiply,one,sb);
+    OP(o,mlx_add,pos,sc);
+    YIELD(o);
+CLOSURE_END
+
+// Qwen3.5 GDN gated-RMSNorm: (silu(z.astype(f32)) * y.astype(f32)).astype(T).
+CLOSURE(swiglu_f32_closure)
+    ARG(z,0); ARG(y,1);
+    mlx_dtype dt=mlx_array_dtype(z);
+    OP(z32,mlx_astype,z,MLX_FLOAT32);
+    OP(y32,mlx_astype,y,MLX_FLOAT32);
+    OP(pr,mlx_multiply,silu(&p,z32),y32);
+    OP(o,mlx_astype,pr,dt);
+    YIELD(o);
+CLOSURE_END
+
+// GPT-OSS / MiniMax SwigluOAI(gate, x, alpha, limit) (mlx_lm/models/activations.py:21-27):
+//   gate = minimum(gate, limit); x = clip(x, -limit, limit);
+//   return (x + 1.0) * (gate * sigmoid(alpha * gate)).
+typedef struct { float alpha, limit; } swiglu_oai_cfg;
+
+static int swiglu_oai_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    const swiglu_oai_cfg *cfg=(const swiglu_oai_cfg*)payload;
+    pool p={0}; mlx_array outs[2]; size_t count=0;
+    ARG(gate,0); ARG(x,1);
+    PY_SCALAR(lim,gate,cfg->limit);
+    PY_SCALAR(nlim,gate,-cfg->limit);
+    PY_SCALAR(one,gate,1.0f);
+    PY_SCALAR(alpha,gate,cfg->alpha);
+    OP(g,mlx_minimum,gate,lim);
+    OP(x_cl,mlx_clip,x,nlim,lim);
+    OP(x_p1,mlx_add,x_cl,one);
+    OP(ag,mlx_multiply,alpha,g);
+    OP(sg,mlx_sigmoid,ag);
+    OP(glu,mlx_multiply,g,sg);
+    OP(o,mlx_multiply,x_p1,glu);
+    YIELD(o);
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_data(outs,count);
+    drain(&p);
+    return 0;
+}
+
+#undef ARG
+
+#undef OP
+
+#undef YIELD
+
+#undef CLOSURE
+
+#undef CLOSURE_END
+
+#undef PY_SCALAR
+
+// Compile fn (shapeless as at its Python site), apply it to args and emit output `which`.
+static void run_compiled_payload(const row *r,int (*fn)(mlx_vector_array*,const mlx_vector_array,void*),
+                                 void *payload,bool shapeless,const mlx_array *args,int count,int which) {
+    mlx_closure eager=mlx_closure_new_func_payload(fn,payload,NULL),compiled={0};
+    OK(mlx_compile(&compiled,eager,shapeless));
+    OK(mlx_closure_free(eager));
+    mlx_vector_array inputs=mlx_vector_array_new_data(args,count),outputs=mlx_vector_array_new();
+    OK(mlx_closure_apply(&outputs,compiled,inputs));
+    RUN(mlx_vector_array_get(&y,outputs,which));
+    OK(mlx_vector_array_free(inputs));
+    OK(mlx_vector_array_free(outputs));
+    OK(mlx_closure_free(compiled));
+    for(int k=0;k<count;k++) release(args[k]);
+}
+
+static void run_compiled(const row *r,int (*fn)(mlx_vector_array*,const mlx_vector_array,void*),
+                         bool shapeless,const mlx_array *args,int count,int which) {
+    run_compiled_payload(r,fn,NULL,shapeless,args,count,which);
+}
+
+// Per-head vectors of the row's last dim (seeds[k]).
+static mlx_array signed_heads(const row *r,int k) {
+    return make_with(r->dt,&r->dims[r->rank-1],1,r->seeds[k],signed_value);
+}
+
+// FORM: compile_hc_act seeds=1 rank=2..2 param=-
+static void f_compile_hc_act(const row *r) { run_compiled(r,hc_act,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// up: seeds[0], normed: seeds[1], both (rows, 4 x hidden).
+// FORM: compile_hc_tail seeds=2 rank=2..2 param=-
+static void f_compile_hc_tail(const row *r) {
+    run_compiled(r,hc_tail,false,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+
+// a: the row (seeds[0]); A_log, dt_bias: (heads) seeds[1], seeds[2]. param: 0 = A_log in r->dt, 1 = A_log in f32.
+// FORM: compile_gdn_g seeds=3 rank=3..3 param=0,1
+static void f_compile_gdn_g(const row *r) {
+    mlx_array a_log=(r->param==1)?make_with(MLX_FLOAT32,&r->dims[r->rank-1],1,r->seeds[1],signed_value):signed_heads(r,1);
+    run_compiled(r,gdn_g,true,(mlx_array[]){a_log,signed_in(r,0),signed_heads(r,2)},3,0);
+}
+
+// a, b: the row (seeds[0], seeds[1]); A_log, dt_bias: (heads) seeds[2], seeds[3].
+// param: 0/1 = g/beta with A_log in r->dt; 2/3 = g/beta with A_log in f32.
+// FORM: compile_gdn_g_beta seeds=4 rank=3..3 param=0..3
+static void f_compile_gdn_g_beta(const row *r) {
+    mlx_array a=signed_in(r,0),b=signed_in(r,1);
+    mlx_array a_log=(r->param>=2)?make_with(MLX_FLOAT32,&r->dims[r->rank-1],1,r->seeds[2],signed_value):signed_heads(r,2);
+    run_compiled(r,gdn_g_beta,true,(mlx_array[]){a_log,a,b,signed_heads(r,3)},4,r->param&1);
+}
+
+// gate: seeds[0], x: seeds[1].
+// FORM: compile_swiglu seeds=2 rank=1..6 param=-
+static void f_compile_swiglu(const row *r) {
+    run_compiled(r,swiglu,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+
+// FORM: compile_silu seeds=1 rank=1..6 param=-
+static void f_compile_silu(const row *r) { run_compiled(r,silu_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_softplus seeds=1 rank=1..6 param=-
+static void f_compile_softplus(const row *r) {
+    run_compiled(r,softplus_closure,true,(mlx_array[]){signed_in(r,0)},1,0);
+}
+
+// FORM: compile_gelu seeds=1 rank=1..6 param=-
+static void f_compile_gelu(const row *r) { run_compiled(r,gelu_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_gelu_approx seeds=1 rank=1..6 param=-
+static void f_compile_gelu_approx(const row *r) { run_compiled(r,gelu_approx_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_gelu_fast seeds=1 rank=1..6 param=-
+static void f_compile_gelu_fast(const row *r) { run_compiled(r,gelu_fast_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_geglu seeds=2 rank=1..6 param=-
+static void f_compile_geglu(const row *r) {
+    run_compiled(r,geglu_closure,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+
+// FORM: compile_relu seeds=1 rank=1..1 param=-
+static void f_compile_relu(const row *r) { run_compiled(r,relu_closure,true,(mlx_array[]){in_special(r,0)},1,0); }
+
+// FORM: compile_relu2 seeds=1 rank=1..6 param=-
+static void f_compile_relu2(const row *r) { run_compiled(r,relu2_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_relu6 seeds=1 rank=1..6 param=-
+static void f_compile_relu6(const row *r) { run_compiled(r,relu6_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_log_sigmoid seeds=1 rank=1..6 param=-
+static void f_compile_log_sigmoid(const row *r) { run_compiled(r,log_sigmoid_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_softsign seeds=1 rank=1..6 param=-
+static void f_compile_softsign(const row *r) { run_compiled(r,softsign_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_mish seeds=1 rank=1..6 param=-
+static void f_compile_mish(const row *r) { run_compiled(r,mish_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_hardswish seeds=1 rank=1..6 param=-
+static void f_compile_hardswish(const row *r) { run_compiled(r,hardswish_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_hard_tanh seeds=1 rank=1..6 param=-
+static void f_compile_hard_tanh(const row *r) { run_compiled(r,hard_tanh_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_celu1 seeds=1 rank=1..6 param=-
+static void f_compile_celu1(const row *r) { run_compiled(r,celu1_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+
+// FORM: compile_swiglu_f32 seeds=2 rank=1..6 param=-
+static void f_compile_swiglu_f32(const row *r) {
+    run_compiled(r,swiglu_f32_closure,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+
+// Mixed-sign values in [-10, 10] so SwigluOAI exercises both clamped and unclamped regions.
+static float swiglu_oai_value(size_t i,int seed) { return signed_value(i,seed)*5.0f; }
+
+// param: 0 = default (1.702, 7.0), 1 = custom captured (1.5, 5.0), 2 = broadcast (..., 1) x (..., cols) with (1.702, 7.0).
+// FORM: compile_swiglu_oai seeds=2 rank=1..6 param=0..2
+static void f_compile_swiglu_oai(const row *r) {
+    note_input(r,r->dt);
+    swiglu_oai_cfg cfg=(r->param==1)?(swiglu_oai_cfg){1.5f,5.0f}:(swiglu_oai_cfg){1.702f,7.0f};
+    int gdims[6];
+    for(int d=0;d<r->rank;d++) gdims[d]=r->dims[d];
+    if(r->param==2 && r->rank>=2) gdims[r->rank-1]=1;
+    mlx_array gate=make_with(r->dt,gdims,r->rank,r->seeds[0],swiglu_oai_value);
+    mlx_array x=make_with(r->dt,r->dims,r->rank,r->seeds[1],swiglu_oai_value);
+    run_compiled_payload(r,swiglu_oai_closure,&cfg,true,(mlx_array[]){gate,x},2,0);
+}
+
+// Edge matrix (15x15 = 225): NaN/-NaN/payload NaN, -0.0/+0.0, +/-1, +/-limit, +/-(limit+-0.5), +/-inf.
+// param: 0 = default (1.702, 7.0), 1 = custom captured (1.5, 5.0).
+// FORM: compile_swiglu_oai_edges seeds=0 rank=1..1 param=0,1
+static void f_compile_swiglu_oai_edges(const row *r) {
+    note_input(r,r->dt);
+    swiglu_oai_cfg cfg=(r->param==1)?(swiglu_oai_cfg){1.5f,5.0f}:(swiglu_oai_cfg){1.702f,7.0f};
+    const float qnan=order_val_at(6),nnan=order_val_at(7),pnan=order_val_at(8),lim=cfg.limit;
+    const float vals[15]={
+        -INFINITY,-(lim+0.5f),-lim,-(lim-0.5f),-1.f,-0.f,0.f,1.f,
+        lim-0.5f,lim,lim+0.5f,INFINITY,qnan,nnan,pnan
+    };
+    int n=r->dims[0];
+    float *gv=malloc((size_t)n*sizeof(float)),*xv=malloc((size_t)n*sizeof(float));
+    for(int i=0;i<n;i++){ gv[i]=vals[(i/15)%15]; xv[i]=vals[i%15]; }
+    mlx_array gate=make_float_bits(r->dt,r->dims,1,gv,(size_t)n);
+    mlx_array x=make_float_bits(r->dt,r->dims,1,xv,(size_t)n);
+    free(gv); free(xv);
+    run_compiled_payload(r,swiglu_oai_closure,&cfg,true,(mlx_array[]){gate,x},2,0);
+}
+
+typedef struct { mlx_array *w; int calls; } trace_cap_ctx;
+
+static int trace_cap_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    trace_cap_ctx *c=(trace_cap_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),sum=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_add(&sum,x,*c->w,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(sum);
+    release(sum); release(x);
+    return 0;
+}
+
+typedef struct { const int *dims; int rank; mlx_dtype dt; int calls; } trace_rand_ctx;
+
+static int trace_rand_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    trace_rand_ctx *c=(trace_rand_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),lo=mlx_array_new_float(0.0f),hi=mlx_array_new_float(1.0f);
+    mlx_array empty_key=mlx_array_new(),u=mlx_array_new(),sum=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_random_uniform(&u,lo,hi,c->dims,c->rank,c->dt,empty_key,s));
+    OK(mlx_add(&sum,x,u,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(sum);
+    release(sum); release(u); release(empty_key); release(hi); release(lo); release(x);
+    return 0;
+}
+
+// FORM: compile_trace_once seeds=1 rank=1..6 param=0..2
+static void f_compile_trace_once(const row *r) {
+    mlx_array x=in(r,0);
+    if(r->param==0){
+        float w10v[4]={10.0f,10.0f,10.0f,10.0f},w20v[4]={20.0f,20.0f,20.0f,20.0f};
+        mlx_array w10=mlx_array_new_data(w10v,(int[]){4},1,MLX_FLOAT32);
+        mlx_array w20=mlx_array_new_data(w20v,(int[]){4},1,MLX_FLOAT32);
+        trace_cap_ctx ctx={&w10,0};
+        mlx_closure eager=mlx_closure_new_func_payload(trace_cap_closure,&ctx,NULL),compiled={0};
+        OK(mlx_compile(&compiled,eager,false));
+        OK(mlx_closure_free(eager));
+        mlx_vector_array ins=mlx_vector_array_new_value(x),o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,compiled,ins));
+        ctx.w=&w20;
+        OK(mlx_closure_apply(&o2,compiled,ins));
+        assert(ctx.calls==1);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1)); OK(mlx_vector_array_free(ins));
+        OK(mlx_closure_free(compiled));
+        release(w20); release(w10);
+    }else if(r->param==1){
+        trace_rand_ctx ctx={r->dims,r->rank,r->dt,0};
+        mlx_closure eager=mlx_closure_new_func_payload(trace_rand_closure,&ctx,NULL),compiled={0};
+        OK(mlx_compile(&compiled,eager,false));
+        OK(mlx_closure_free(eager));
+        mlx_vector_array ins=mlx_vector_array_new_value(x),o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,compiled,ins));
+        OK(mlx_closure_apply(&o2,compiled,ins));
+        mlx_array a1=mlx_array_new(),a2=mlx_array_new(),eq=mlx_array_new();
+        OK(mlx_vector_array_get(&a1,o1,0));
+        OK(mlx_vector_array_get(&a2,o2,0));
+        OK(mlx_array_equal(&eq,a1,a2,false,s));
+        OK(mlx_array_eval(eq));
+        int32_t res[2]={ctx.calls,(int32_t)(mlx_array_data_bool(eq)[0]?1:0)};
+        emit_ints(r->id,res,2);
+        release(eq); release(a2); release(a1);
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1)); OK(mlx_vector_array_free(ins));
+        OK(mlx_closure_free(compiled));
+    }else{
+        float x1v[4]={1.0f,2.0f,3.0f,4.0f},w10v[4]={10.0f,10.0f,10.0f,10.0f},w20v[4]={20.0f,20.0f,20.0f,20.0f};
+        mlx_array x1=mlx_array_new_data(x1v,(int[]){4},1,MLX_FLOAT32);
+        mlx_array w10=mlx_array_new_data(w10v,(int[]){4},1,MLX_FLOAT32);
+        mlx_array w20=mlx_array_new_data(w20v,(int[]){4},1,MLX_FLOAT32);
+        mlx_vector_array ins=mlx_vector_array_new_value(x1);
+        OK(mlx_disable_compile());
+        trace_cap_ctx c1={&w10,0};
+        mlx_closure e1=mlx_closure_new_func_payload(trace_cap_closure,&c1,NULL),comp1={0};
+        OK(mlx_compile(&comp1,e1,false)); OK(mlx_closure_free(e1));
+        mlx_vector_array d1=mlx_vector_array_new(),d2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&d1,comp1,ins));
+        c1.w=&w20;
+        OK(mlx_closure_apply(&d2,comp1,ins));
+        mlx_array a_dis=mlx_array_new();
+        OK(mlx_vector_array_get(&a_dis,d2,0));
+        OK(mlx_array_eval(a_dis));
+        int32_t dis_v=(int32_t)mlx_array_data_float32(a_dis)[0];
+        OK(mlx_enable_compile());
+        trace_cap_ctx c2={&w10,0};
+        mlx_closure e2=mlx_closure_new_func_payload(trace_cap_closure,&c2,NULL),comp2={0};
+        OK(mlx_compile(&comp2,e2,false)); OK(mlx_closure_free(e2));
+        mlx_vector_array e_o1=mlx_vector_array_new(),e_o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&e_o1,comp2,ins));
+        c2.w=&w20;
+        OK(mlx_closure_apply(&e_o2,comp2,ins));
+        mlx_array a_en=mlx_array_new();
+        OK(mlx_vector_array_get(&a_en,e_o2,0));
+        OK(mlx_array_eval(a_en));
+        int32_t en_v=(int32_t)mlx_array_data_float32(a_en)[0];
+        int32_t res[4]={c1.calls,dis_v,c2.calls,en_v};
+        emit_ints(r->id,res,4);
+        release(a_en); release(a_dis);
+        OK(mlx_vector_array_free(e_o2)); OK(mlx_vector_array_free(e_o1)); OK(mlx_closure_free(comp2));
+        OK(mlx_vector_array_free(d2)); OK(mlx_vector_array_free(d1)); OK(mlx_closure_free(comp1));
+        OK(mlx_vector_array_free(ins));
+        release(w20); release(w10); release(x1);
+    }
+    release(x);
+}
