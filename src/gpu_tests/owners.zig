@@ -216,65 +216,65 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
 
-        enc.setPipeline(pso_fp8);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_fp8);
         try enc.setTensorReadOnly(in_fp8.tensor, 0);
         try enc.setTensor(out_fp8.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p256, 2);
-        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 64, 1, 1 });
 
-        enc.setPipeline(pso_f16);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_f16);
         try enc.setTensorReadOnly(in_f16.tensor, 0);
         try enc.setTensor(out_f16.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p65k, 2);
-        try enc.dispatchThreadgroups(.{ 256, 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 256, 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_f16_hw);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_f16_hw);
         try enc.setTensorReadOnly(in_f16.tensor, 0);
         try enc.setTensor(out_f16_hw.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p65k, 2);
-        try enc.dispatchThreadgroups(.{ 256, 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 256, 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_bf_rne);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_bf_rne);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_bf_rne.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_ord);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_ord);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_ord.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_i8r);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_i8r);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_i8r.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_i8t);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_i8t);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_i8t.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_u2);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_u2);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_u2.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_s4);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_s4);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_s4.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_i32_bf);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_i32_bf);
         try enc.setTensorReadOnly(in_i32.tensor, 0);
         try enc.setTensor(out_i32_bf.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pi32, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();
@@ -437,18 +437,18 @@ test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
 
-        enc.setPipeline(pso_ord);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_ord);
         try enc.setTensorReadOnly(in_a.tensor, 0);
         try enc.setTensorReadOnly(in_b.tensor, 1);
         try enc.setTensor(out_4.tensor, 2);
         try enc.setValue(OwnerProbeParams, &p_pairs, 3);
-        try enc.dispatchThreadgroups(.{ (N + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ (N + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
 
-        enc.setPipeline(pso_simd);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_simd);
         try enc.setTensorReadOnly(in_rows.tensor, 0);
         try enc.setTensor(out_simd.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p_rows, 2);
-        try enc.dispatchThreadgroups(.{ num_rows, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ num_rows, 1, 1 }, .{ 32, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();
@@ -502,11 +502,11 @@ test "gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_bf_hw);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_bf_hw);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_bf_hw.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -698,55 +698,55 @@ test "gpu: #922 PR 1a owners.zig: FP8/E5M2/E2M1/E8M0/MXFP4 device owners bit-exa
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
 
-        enc.setPipeline(pso_fp8_enc);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_fp8_enc);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_fp8_enc.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 64, 1, 1 });
 
-        enc.setPipeline(pso_e5m2);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_e5m2);
         try enc.setTensorReadOnly(in_u8_256.tensor, 0);
         try enc.setTensor(out_e5m2.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p256, 2);
-        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 64, 1, 1 });
 
-        enc.setPipeline(pso_e2m1_dec);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_e2m1_dec);
         try enc.setTensorReadOnly(in_e2m1.tensor, 0);
         try enc.setTensor(out_e2m1_dec.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p16, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_e2m1_enc);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_e2m1_enc);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_e2m1_enc.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 64, 1, 1 });
 
-        enc.setPipeline(pso_e8m0);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_e8m0);
         try enc.setTensorReadOnly(in_u8_256.tensor, 0);
         try enc.setTensor(out_e8m0.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p256, 2);
-        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 64, 1, 1 });
 
-        enc.setPipeline(pso_choose);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_choose);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_choose.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 64, 1, 1 });
 
         if (pso_mxfp4) |pso| {
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(in_pairs.?.tensor, 0);
             try enc.setTensor(out_mxfp4.?.tensor, 1);
             try enc.setValue(OwnerProbeParams, &p4096, 2);
-            try enc.dispatchThreadgroups(.{ 64, 1, 1 }, .{ 64, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 64, 1, 1 }, .{ 64, 1, 1 });
         }
 
-        enc.setPipeline(pso_sw_x4);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_sw_x4);
         try enc.setTensorReadOnly(in_u8_256.tensor, 0);
         try enc.setTensor(out_sw_x4.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p256, 2);
-        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 64, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();
@@ -877,20 +877,20 @@ test "gpu: #1190 PR B / #922 K01-K06 owners.zig: qs_f32_sort_key_mlx and qs_argm
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
 
-        enc.setPipeline(pso_sk);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_sk);
         try enc.setTensorReadOnly(in_v.tensor, 0);
         try enc.setTensor(out_sk.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p_sk, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_am);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_am);
         try enc.setTensorReadOnly(in_cv.tensor, 0);
         try enc.setTensorReadOnly(in_ci.tensor, 1);
         try enc.setTensorReadOnly(in_bv.tensor, 2);
         try enc.setTensorReadOnly(in_bi.tensor, 3);
         try enc.setTensor(out_am.tensor, 4);
         try enc.setValue(OwnerProbeParams, &p_am, 5);
-        try enc.dispatchThreadgroups(.{ (M + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ (M + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();

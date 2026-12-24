@@ -1190,6 +1190,45 @@ fn addOpContractNegChecks(
             ,
         },
         .{
+            .name = "deleted_set_pipeline",
+            .with_core = true,
+            .expected = "no field or member function named 'setPipeline'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(enc: *qs.Encoder, pso: qs.Pipeline) void {
+            \\    enc.setPipeline(pso);
+            \\}
+            \\comptime { _ = &runBad; }
+            \\
+            ,
+        },
+        .{
+            .name = "deleted_dispatch_threadgroups",
+            .with_core = true,
+            .expected = "no field or member function named 'dispatchThreadgroups'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(enc: *qs.Encoder) qs.Error!void {
+            \\    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+            \\}
+            \\comptime { _ = &runBad; }
+            \\
+            ,
+        },
+        .{
+            .name = "deleted_dispatch_threads",
+            .with_core = true,
+            .expected = "no field or member function named 'dispatchThreads'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(enc: *qs.Encoder) qs.Error!void {
+            \\    try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+            \\}
+            \\comptime { _ = &runBad; }
+            \\
+            ,
+        },
+        .{
             .name = "positive_control_registry_kernel_api",
             .with_core = true,
             .expected = null,

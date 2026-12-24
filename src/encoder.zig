@@ -276,7 +276,7 @@ const TestDispatchSet = struct {
 var g_test_dispatched_kernels: if (builtin.is_test) TestDispatchSet else void =
     if (builtin.is_test) .{} else {};
 
-/// Internal hook invoked on every live GPU dispatch (`dispatchThreadgroups`, `dispatchThreads`,
+/// Internal hook invoked on every live GPU dispatch (`launchThreadgroups`, `launchThreads`)
 /// and baked `ReplayGraph.replayWithMode`). Compiles to nothing outside `builtin.is_test`.
 pub inline fn recordLiveDispatchKernelId(kernel_id: u64) void {
     if (comptime builtin.is_test) {
@@ -1067,10 +1067,6 @@ pub const Encoder = struct {
     /// Fails closed with `Error.UnvalidatedDispatch` before touching the backend vtable.
     pub fn bindPipeline(self: *Encoder, ticket: op_contract.DispatchTicket, pso: Pipeline) Error!void {
         op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
-        self.setPipeline(pso);
-    }
-
-    pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
         if (self.raw) |raw| {
             const switched = self.last_pso_raw != pso.raw;
             const es = g_enc_states.resolve(self.enc_handle) orelse return;
@@ -1518,14 +1514,6 @@ pub const Encoder = struct {
         tg_threads: [3]u32,
     ) Error!void {
         op_contract.checkBind(ticket, self.bound_kernel_id) catch return Error.UnvalidatedDispatch;
-        return self.dispatchThreadgroups(grid_tg, tg_threads);
-    }
-
-    pub fn dispatchThreadgroups(
-        self: *Encoder,
-        grid_tg: [3]u32,
-        tg_threads: [3]u32,
-    ) Error!void {
         try self.verifyLive(true);
         try self.checkCustomKernelDispatchAllowed();
         if (grid_tg[0] == 0 or grid_tg[1] == 0 or grid_tg[2] == 0) return Error.InvalidShape;
@@ -1550,14 +1538,6 @@ pub const Encoder = struct {
         tg_threads: [3]u32,
     ) Error!void {
         op_contract.checkBind(ticket, self.bound_kernel_id) catch return Error.UnvalidatedDispatch;
-        return self.dispatchThreads(grid_threads, tg_threads);
-    }
-
-    pub fn dispatchThreads(
-        self: *Encoder,
-        grid_threads: [3]u32,
-        tg_threads: [3]u32,
-    ) Error!void {
         try self.verifyLive(true);
         try self.checkCustomKernelDispatchAllowed();
         if (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0) return Error.InvalidShape;
