@@ -581,17 +581,28 @@ fn expectEnumCDeclSweep(
     return expectEnumCDeclSweepIn(c_backend, E, prefix, exclude_prefixes, cOrdinal);
 }
 
-fn expectNamedCConstantsMatchPrefix(
+const NamedCConstant = struct {
+    suffix: []const u8,
+    host_val: i64,
+    c_val: i64,
+};
+
+fn expectNamedCConstantsMatchPrefixIn(
+    comptime CMod: type,
     comptime prefix: []const u8,
-    comptime expected: []const struct { suffix: []const u8, host_val: i64, c_val: i64 },
+    comptime exclude_prefixes: []const []const u8,
+    comptime expected: []const NamedCConstant,
 ) !void {
     inline for (expected) |row| {
         try std.testing.expectEqual(row.host_val, row.c_val);
     }
-    const c_decls: []const [:0]const u8 = @typeInfo(c_backend).@"struct".decl_names;
+    const c_decls: []const [:0]const u8 = @typeInfo(CMod).@"struct".decl_names;
     var c_count: usize = 0;
-    for (c_decls) |decl_name| {
+    outer: for (c_decls) |decl_name| {
         if (!std.mem.startsWith(u8, decl_name, prefix)) continue;
+        for (exclude_prefixes) |ex| {
+            if (std.mem.startsWith(u8, decl_name, ex)) continue :outer;
+        }
         c_count += 1;
         const suffix = decl_name[prefix.len..];
         var found = false;
@@ -607,6 +618,13 @@ fn expectNamedCConstantsMatchPrefix(
         }
     }
     try std.testing.expectEqual(expected.len, c_count);
+}
+
+fn expectNamedCConstantsMatchPrefix(
+    comptime prefix: []const u8,
+    comptime expected: []const NamedCConstant,
+) !void {
+    return expectNamedCConstantsMatchPrefixIn(c_backend, prefix, &.{}, expected);
 }
 
 test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI structs/constants match include/quicksilver_backend.h" {
@@ -1091,10 +1109,24 @@ test "abi-facts (#337 C7 #5): translate-c quickdevice.h layouts, constants, and 
             };
         }
     };
-    try expectEnumCDeclSweepIn(c_qdev, qdev.c_abi.Status, "QS_DEVICE_", &.{
+    // Bidirectional parity for `QsDeviceStatus` (`QS_DEVICE_OK`, `QS_DEVICE_ERR_*` <-> `c_abi.Status`):
+    // Direction 1 (exhaustive Zig enum -> C ordinal) + Direction 2 (every `QS_DEVICE_*` C decl outside ABI/PROBE).
+    inline for (@typeInfo(qdev.c_abi.Status).@"enum".field_values) |fval| {
+        const variant: qdev.c_abi.Status = @fromBackingInt(@intCast(fval));
+        try std.testing.expectEqual(@as(i64, @intCast(fval)), QdOrd.status(variant));
+    }
+    try std.testing.expectEqual(@as(usize, 6), @typeInfo(qdev.c_abi.Status).@"enum".field_names.len);
+    try expectNamedCConstantsMatchPrefixIn(c_qdev, "QS_DEVICE_", &.{
         "QS_DEVICE_ABI_",
         "QS_DEVICE_PROBE_",
-    }, QdOrd.status);
+    }, &.{
+        .{ .suffix = "OK", .host_val = @backingInt(qdev.c_abi.Status.ok), .c_val = c_qdev.QS_DEVICE_OK },
+        .{ .suffix = "ERR_INVALID_ARG", .host_val = @backingInt(qdev.c_abi.Status.invalid_arg), .c_val = c_qdev.QS_DEVICE_ERR_INVALID_ARG },
+        .{ .suffix = "ERR_PARSE", .host_val = @backingInt(qdev.c_abi.Status.parse_err), .c_val = c_qdev.QS_DEVICE_ERR_PARSE },
+        .{ .suffix = "ERR_IO", .host_val = @backingInt(qdev.c_abi.Status.io_err), .c_val = c_qdev.QS_DEVICE_ERR_IO },
+        .{ .suffix = "ERR_NOMEM", .host_val = @backingInt(qdev.c_abi.Status.nomem), .c_val = c_qdev.QS_DEVICE_ERR_NOMEM },
+        .{ .suffix = "ERR_PROBE", .host_val = @backingInt(qdev.c_abi.Status.probe_err), .c_val = c_qdev.QS_DEVICE_ERR_PROBE },
+    });
     try expectEnumCDeclSweepIn(c_qdev, qdev.Vendor, "QS_VENDOR_", &.{}, QdOrd.vendor);
     try expectEnumCDeclSweepIn(c_qdev, qdev.Arch, "QS_ARCH_", &.{}, QdOrd.arch);
     try expectEnumCDeclSweepIn(c_qdev, qdev.Os, "QS_OS_", &.{}, QdOrd.os);
