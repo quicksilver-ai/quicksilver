@@ -37,22 +37,9 @@ struct QsAlongAxisParams {
 };
 
 // ---------------------------------------------------------------------------
-// 9. Affine Bitstream Unpack Helper (exact MLX bit-for-bit affine format)
-//    group_size in {32, 64, 128}, bits in {2, 3, 4, 5, 6, 8}.
+// 9. Affine Bitstream Unpack & Scalar Dequant live in `qs_kernel.h`
+//    (`qs_affine_unpack_bits`, `qs_affine_dequant_f32`).
 // ---------------------------------------------------------------------------
-
-// Code k of a row stored as MLX's contiguous LSB-first bitstream. Exact for bits in
-// {2, 3, 4, 5, 6, 8}; for 2, 4 and 8 a code never crosses a word.
-inline uint qs_unpack_affine_bits(const device uint* w_row, uint k, uint bits, uint mask) {
-    const uint bit_pos = k * bits;
-    const uint word_idx = bit_pos >> 5;
-    const uint bit_off = bit_pos & 31u;
-    uint q = (w_row[word_idx] >> bit_off) & mask;
-    if (bit_off + bits > 32u) {
-        q |= (w_row[word_idx + 1u] << (32u - bit_off)) & mask;
-    }
-    return q;
-}
 
 // ---------------------------------------------------------------------------
 // 14. Deterministic Gather MM & Gather QMM (MoE reference / fallback paths)
@@ -151,8 +138,8 @@ kernel void qs_gather_qmm_affine_bf16(
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
-        const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
+        const uint q = qs_affine_unpack_bits(w_row, k, p.bits, mask);
+        const float wv = qs_affine_dequant_f32(q, float(s_row[g]), float(b_row[g]));
         acc = float(x_row[k]) * wv + acc;
     }
     acc += simd_shuffle_xor(acc, 4);
@@ -189,8 +176,8 @@ kernel void qs_qmm_affine_gen_bf16(
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
-        const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
+        const uint q = qs_affine_unpack_bits(w_row, k, p.bits, mask);
+        const float wv = qs_affine_dequant_f32(q, float(s_row[g]), float(b_row[g]));
         acc = float(x_row[k]) * wv + acc;
     }
     acc += simd_shuffle_xor(acc, 4);

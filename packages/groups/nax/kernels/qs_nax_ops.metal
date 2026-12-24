@@ -167,8 +167,6 @@ kernel void qs_q4_g64_gemm_nax_bf16(
     const int gn = n0 + int(row_b);
     const bool valid_n = (gn < N);
     const bool w_al16 = ((reinterpret_cast<ulong>(w_q) & 15ul) == 0ul);
-    const ushort4 q4_mask = ushort4(0x6400u);
-    const half4 q4_bias = half4(1024.0h);
 
     const device uint* w_row = w_q + size_t(gn) * size_t(k_words) + size_t(half_idx) * 4ul;
     const device bfloat16_t* s_row = scales + size_t(gn) * size_t(ng64);
@@ -185,14 +183,7 @@ kernel void qs_q4_g64_gemm_nax_bf16(
                 const uint4 w4 = w_al16 ? (*(const device uint4*)w_row) : uint4(w_row[0], w_row[1], w_row[2], w_row[3]);
                 #pragma clang loop unroll(full)
                 for (int wi = 0; wi < 4; ++wi) {
-                    const uint uv = w4[wi];
-                    const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                    const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                    const float4 q0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                    const float4 q1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
-                    const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(metal::fma(q0, ws, wb));
-                    const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(metal::fma(q1, ws, wb));
-                    dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                    dst_u4[wi] = qs_affine_q4_u32_to_bf16_u4(w4[wi], ws, wb);
                 }
             } else {
                 #pragma clang loop unroll(full)
@@ -218,14 +209,7 @@ kernel void qs_q4_g64_gemm_nax_bf16(
                     const uint4 w4 = w_al16 ? (*(const device uint4*)wp) : uint4(wp[0], wp[1], wp[2], wp[3]);
                     #pragma clang loop unroll(full)
                     for (int wi = 0; wi < 4; ++wi) {
-                        const uint uv = w4[wi];
-                        const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                        const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                        const float4 q0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                        const float4 q1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
-                        const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(metal::fma(q0, ws, wb));
-                        const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(metal::fma(q1, ws, wb));
-                        dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                        dst_u4[wi] = qs_affine_q4_u32_to_bf16_u4(w4[wi], ws, wb);
                     }
                 } else {
                     #pragma clang loop unroll(full)
@@ -342,8 +326,6 @@ kernel void qs_q4_g64_gemm_nax_smallm_bf16(
     const int gn = n0 + int(row_b);
     const bool valid_n = (gn < N);
     const bool w_al16 = ((reinterpret_cast<ulong>(w_q) & 15ul) == 0ul);
-    const ushort4 q4_mask = ushort4(0x6400u);
-    const half4 q4_bias = half4(1024.0h);
 
     const device uint* w_row = w_q + size_t(gn) * size_t(k_words) + size_t(half_idx) * 4ul;
     const device bfloat16_t* s_row = scales + size_t(gn) * size_t(ng64);
@@ -362,14 +344,7 @@ kernel void qs_q4_g64_gemm_nax_smallm_bf16(
                     : uint4(w_row[0], w_row[1], w_row[2], w_row[3]);
                 #pragma clang loop unroll(full)
                 for (int wi = 0; wi < 4; ++wi) {
-                    const uint uv = w4[wi];
-                    const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                    const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                    const float4 q0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                    const float4 q1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
-                    const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(metal::fma(q0, ws, wb));
-                    const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(metal::fma(q1, ws, wb));
-                    dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                    dst_u4[wi] = qs_affine_q4_u32_to_bf16_u4(w4[wi], ws, wb);
                 }
             } else {
                 #pragma clang loop unroll(full)
@@ -413,14 +388,7 @@ kernel void qs_q4_g64_gemm_nax_smallm_bf16(
                 if (valid_n) {
                     #pragma clang loop unroll(full)
                     for (int wi = 0; wi < 4; ++wi) {
-                        const uint uv = nxt_w4[wi];
-                        const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                        const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                        const float4 q0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                        const float4 q1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
-                        const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(metal::fma(q0, nxt_ws, nxt_wb));
-                        const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(metal::fma(q1, nxt_ws, nxt_wb));
-                        dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                        dst_u4[wi] = qs_affine_q4_u32_to_bf16_u4(nxt_w4[wi], nxt_ws, nxt_wb);
                     }
                 } else {
                     #pragma clang loop unroll(full)
@@ -675,10 +643,10 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
                 const uint q11 = w11 >> shift;
                 #pragma clang loop unroll(full)
                 for (short j = 0; j < 4; ++j) {
-                    ct_b[0  + j] = bfloat16_t(s00 * float((q00 >> (4 * j)) & 0xFu) + b00);
-                    ct_b[4  + j] = bfloat16_t(s01 * float((q01 >> (4 * j)) & 0xFu) + b01);
-                    ct_b[8  + j] = bfloat16_t(s10 * float((q10 >> (4 * j)) & 0xFu) + b10);
-                    ct_b[12 + j] = bfloat16_t(s11 * float((q11 >> (4 * j)) & 0xFu) + b11);
+                    ct_b[0  + j] = bfloat16_t(qs_affine_dequant_f32((q00 >> (4 * j)) & 0xFu, s00, b00));
+                    ct_b[4  + j] = bfloat16_t(qs_affine_dequant_f32((q01 >> (4 * j)) & 0xFu, s01, b01));
+                    ct_b[8  + j] = bfloat16_t(qs_affine_dequant_f32((q10 >> (4 * j)) & 0xFu, s10, b10));
+                    ct_b[12 + j] = bfloat16_t(qs_affine_dequant_f32((q11 >> (4 * j)) & 0xFu, s11, b11));
                 }
                 gemm_op.run(ct_a, ct_b, ct_c);
             }
@@ -829,10 +797,10 @@ kernel void qs_q4_g64_mlx_qmv_nax_m8_bf16(
                 const uint q11 = w11 >> shift;
                 #pragma clang loop unroll(full)
                 for (short j = 0; j < 4; ++j) {
-                    ct_b[0  + j] = bfloat16_t(s00 * float((q00 >> (4 * j)) & 0xFu) + b00);
-                    ct_b[4  + j] = bfloat16_t(s01 * float((q01 >> (4 * j)) & 0xFu) + b01);
-                    ct_b[8  + j] = bfloat16_t(s10 * float((q10 >> (4 * j)) & 0xFu) + b10);
-                    ct_b[12 + j] = bfloat16_t(s11 * float((q11 >> (4 * j)) & 0xFu) + b11);
+                    ct_b[0  + j] = bfloat16_t(qs_affine_dequant_f32((q00 >> (4 * j)) & 0xFu, s00, b00));
+                    ct_b[4  + j] = bfloat16_t(qs_affine_dequant_f32((q01 >> (4 * j)) & 0xFu, s01, b01));
+                    ct_b[8  + j] = bfloat16_t(qs_affine_dequant_f32((q10 >> (4 * j)) & 0xFu, s10, b10));
+                    ct_b[12 + j] = bfloat16_t(qs_affine_dequant_f32((q11 >> (4 * j)) & 0xFu, s11, b11));
                 }
                 gemm_op.run(ct_a, ct_b, ct_c);
             }

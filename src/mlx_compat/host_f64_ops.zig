@@ -51,8 +51,11 @@ test "host_f64_ops: table parses and gates listed vs unlisted ops" {
     try std.testing.expect(comptime contains("mlx_copy"));
     try std.testing.expect(comptime contains("mlx_array_tostring"));
     try std.testing.expect(comptime contains("mlx_pad_scalar"));
-    try std.testing.expect(comptime !contains("mlx_isfinite"));
+    try std.testing.expect(comptime contains("mlx_isfinite"));
     try std.testing.expect(comptime contains("mlx_isnan"));
+    try std.testing.expect(comptime contains("mlx_addmm"));
+    try std.testing.expect(comptime contains("mlx_searchsorted"));
+    try std.testing.expect(comptime contains("mlx_divmod"));
     try std.testing.expect(comptime !contains("mlx_bitwise_invert"));
     try std.testing.expect(comptime contains("mlx_sum"));
     try std.testing.expect(comptime contains("mlx_max_axes"));
@@ -107,16 +110,19 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
 
     // Every unlisted op refuses float64 (including 0-element float64) on CPU stream cleanly.
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_isfinite(&out, f64_arr, cpu) != 0);
-    try std.testing.expect(ErrState.saw_f64_msg);
-
-    ErrState.reset();
-    try std.testing.expect(mlx.mlx_isfinite(&out, empty_f64, cpu) != 0);
-    try std.testing.expect(ErrState.saw_f64_msg);
-
-    ErrState.reset();
     try std.testing.expect(mlx.mlx_bitwise_invert(&out, f64_arr, cpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
+
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_bitwise_invert(&out, empty_f64, cpu) != 0);
+    try std.testing.expect(ErrState.saw_f64_msg);
+
+    // mlx_isfinite now succeeds on CPU float64 and refuses GPU float64.
+    var fin_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fin_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_isfinite(&fin_out, f64_arr, cpu));
+    try std.testing.expectEqual(mlx.mlx_dtype.bool_, mlx.mlx_array_dtype(fin_out));
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_isfinite(&fin_out, empty_f64, cpu));
 
     // mlx_gather refuses float64 indices on CPU (indices must be integral) and refuses float64 on GPU.
     try std.testing.expect(mlx.mlx_gather(&out, empty_f64, gidx_f64, &[_]c_int{0}, 1, &[_]c_int{ 1, 2 }, 2, cpu) != 0);

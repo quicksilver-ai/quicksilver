@@ -344,7 +344,7 @@ struct GgufQ80WeightLoader {
 /// Shared OCP MXFP4 -> BF16 TGP dequant store helper used by both interleaved
 /// `Mxfp4WeightLoader` and zero-copy split `Mxfp4SplitWeightLoader` (zero duplicated codec math).
 template <qs_u32 SMB_STRIDE>
-static QS_DEVICE QS_FORCEINLINE void qs_mxfp4_store_tgp_bf16(
+static QS_DEVICE QS_FORCEINLINE void qs_ocp4_store_tgp_bf16(
     int row,
     int half_idx,
     bool valid,
@@ -463,7 +463,7 @@ struct Mxfp4WeightLoader {
         (void)BN;
         (void)BK;
         (void)NT;
-        qs_mxfp4_store_tgp_bf16<SMB_STRIDE>(s.row, s.half_idx, s.valid, r.e8m0, r.q, smB);
+        qs_ocp4_store_tgp_bf16<SMB_STRIDE>(s.row, s.half_idx, s.valid, r.e8m0, r.q, smB);
     }
 #endif
 };
@@ -585,7 +585,7 @@ struct Mxfp4SplitWeightLoader {
         (void)BN;
         (void)BK;
         (void)NT;
-        qs_mxfp4_store_tgp_bf16<SMB_STRIDE>(s.row, s.half_idx, s.valid, r.e8m0, r.q, smB);
+        qs_ocp4_store_tgp_bf16<SMB_STRIDE>(s.row, s.half_idx, s.valid, r.e8m0, r.q, smB);
     }
 #endif
 };

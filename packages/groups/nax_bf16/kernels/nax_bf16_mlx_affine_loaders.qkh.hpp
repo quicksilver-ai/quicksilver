@@ -30,7 +30,7 @@ struct MlxAffineG64LoaderImpl {
         const qs_u32 q = (word >> ((ctx.k_idx % pack_factor) * BITS)) & mask;
         const float ws = qs_bf16_to_f32(ctx.qs__op_w_scales[ctx.group_idx]);
         const float wb = qs_bf16_to_f32(ctx.qs__op_w_biases[ctx.group_idx]);
-        return qs_f32_to_bf16_rne((float)q * ws + wb);
+        return qs_f32_to_bf16_rne(qs_affine_dequant_fma_f32((float)q, ws, wb));
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -179,49 +179,23 @@ struct MlxAffineG64LoaderImpl {
         if (reg.valid) {
             const float ws = reg.ws;
             const float wb = reg.wb;
-            const ushort4 q_mask = ushort4(0x6400u);
-            const half4 q_bias = half4(1024.0h);
             if constexpr (BITS == 4u) {
                 #pragma clang loop unroll(full)
                 for (qs_u32 wi = 0u; wi < WORDS_PER_THREAD; ++wi) {
-                    const uint uv = reg.words[wi];
-                    const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                    const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                    const float4 q0 = float4(as_type<half4>(nl | q_mask) - q_bias);
-                    const float4 q1 = float4(as_type<half4>(nh | q_mask) - q_bias);
-                    const vec<bfloat, 4> b0 = vec<bfloat, 4>(metal::fma(q0, ws, wb));
-                    const vec<bfloat, 4> b1 = vec<bfloat, 4>(metal::fma(q1, ws, wb));
-                    dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                    dst_u4[wi] = qs_affine_q4_u32_to_bf16_u4(reg.words[wi], ws, wb);
                 }
             } else if constexpr (BITS == 8u) {
                 #pragma clang loop unroll(full)
                 for (qs_u32 si = 0u; si < U4_STORES; ++si) {
-                    const uchar4 c0 = as_type<uchar4>(reg.words[2u * si]);
-                    const uchar4 c1 = as_type<uchar4>(reg.words[2u * si + 1u]);
-                    const float4 q0 = float4(as_type<half4>(ushort4(c0) | q_mask) - q_bias);
-                    const float4 q1 = float4(as_type<half4>(ushort4(c1) | q_mask) - q_bias);
-                    const vec<bfloat, 4> b0 = vec<bfloat, 4>(metal::fma(q0, ws, wb));
-                    const vec<bfloat, 4> b1 = vec<bfloat, 4>(metal::fma(q1, ws, wb));
-                    dst_u4[si] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                    dst_u4[si] = qs_affine_q8_u32x2_to_bf16_u4(reg.words[2u * si], reg.words[2u * si + 1u], ws, wb);
                 }
             } else if constexpr (BITS == 2u) {
                 #pragma clang loop unroll(full)
                 for (qs_u32 wi = 0u; wi < WORDS_PER_THREAD; ++wi) {
-                    const uint uv = reg.words[wi];
-                    const ushort4 n0 = ushort4(uv, uv >> 2, uv >> 4, uv >> 6) & ushort4(0x3u);
-                    const ushort4 n1 = ushort4(uv >> 8, uv >> 10, uv >> 12, uv >> 14) & ushort4(0x3u);
-                    const ushort4 n2 = ushort4(uv >> 16, uv >> 18, uv >> 20, uv >> 22) & ushort4(0x3u);
-                    const ushort4 n3 = ushort4(uv >> 24, uv >> 26, uv >> 28, uv >> 30) & ushort4(0x3u);
-                    const float4 q0 = float4(as_type<half4>(n0 | q_mask) - q_bias);
-                    const float4 q1 = float4(as_type<half4>(n1 | q_mask) - q_bias);
-                    const float4 q2 = float4(as_type<half4>(n2 | q_mask) - q_bias);
-                    const float4 q3 = float4(as_type<half4>(n3 | q_mask) - q_bias);
-                    const vec<bfloat, 4> b0 = vec<bfloat, 4>(metal::fma(q0, ws, wb));
-                    const vec<bfloat, 4> b1 = vec<bfloat, 4>(metal::fma(q1, ws, wb));
-                    const vec<bfloat, 4> b2 = vec<bfloat, 4>(metal::fma(q2, ws, wb));
-                    const vec<bfloat, 4> b3 = vec<bfloat, 4>(metal::fma(q3, ws, wb));
-                    dst_u4[2u * wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
-                    dst_u4[2u * wi + 1u] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
+                    uint4 u0, u1;
+                    qs_affine_q2_u32_to_bf16_u4x2(reg.words[wi], ws, wb, u0, u1);
+                    dst_u4[2u * wi] = u0;
+                    dst_u4[2u * wi + 1u] = u1;
                 }
             }
         } else {

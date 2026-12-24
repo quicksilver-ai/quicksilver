@@ -448,7 +448,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
                 .name = "argv",
-                .count = 28,
+                .count = 29,
                 .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
                 .remover = "none: subprocess spawner owned by TL-1",
             },

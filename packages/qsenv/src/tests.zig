@@ -162,6 +162,36 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         try std.testing.expectEqualStrings(bad, diag.raw_value);
     }
 
+    // V2 (#1452): QUICKSILVER_CAPACITY_SPIN_US bounds (0..=10000, default 2000) fail closed on malformed values.
+    {
+        try std.testing.expectEqual(@as(u64, 2000), qsenv.Config.defaults.get(.capacity_spin_us));
+        const cfg_zero = try qsenv.Config.initFromLookup(
+            SingleVarLookup{ .key = "QUICKSILVER_CAPACITY_SPIN_US", .val = "0" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(u64, 0), cfg_zero.get(.capacity_spin_us));
+        const cfg_max = try qsenv.Config.initFromLookup(
+            SingleVarLookup{ .key = "QUICKSILVER_CAPACITY_SPIN_US", .val = "10000" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(u64, 10000), cfg_max.get(.capacity_spin_us));
+        for ([_][]const u8{ "10001", "-1", "2ms", " 2000" }) |bad| {
+            diag = .{};
+            try std.testing.expectError(
+                qsenv.Error.InvalidEnvValue,
+                qsenv.Config.initFromLookup(
+                    SingleVarLookup{ .key = "QUICKSILVER_CAPACITY_SPIN_US", .val = bad },
+                    SingleVarLookup.lookup,
+                    &diag,
+                ),
+            );
+            try std.testing.expectEqualStrings("QUICKSILVER_CAPACITY_SPIN_US", diag.var_name);
+            try std.testing.expectEqualStrings(bad, diag.raw_value);
+        }
+    }
+
     // V2: bool_01 rows reject "true", " 1", "2".
     for ([_][]const u8{
         "QS_TRACE_CUDA",

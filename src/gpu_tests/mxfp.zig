@@ -953,7 +953,7 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
         // Reference 2: `qs_mxfp8_qmv` (uses single-owner `qs_fmt_e8m0_to_f32`).
         try mxfp.qmv(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, qmv_op.tensor, 1, M, N, K, .mlx);
         if (nax_op) |op| {
-            // Under test: `qs_mxfp8_qmm_nax` (`qs_unpack_mxfp8_16_to_sm_code`).
+            // Under test: `qs_mxfp8_qmm_nax` (`qs_fmt_fp8_e4m3x16_e8m0_to_sm`).
             try mxfp.qmmNax(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, op.tensor, 1, M, N, K, .mlx);
         }
         enc.end();

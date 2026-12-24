@@ -359,6 +359,8 @@ pub const Args = struct {
     out_path: ?[]const u8 = null,
     /// Optional file size from HF tree JSON (`hf_download` `--max-filesize`).
     max_filesize: ?u64 = null,
+    /// Resume an existing `.part` download via `curl -C -` (`hf_download` only).
+    resume_partial: bool = false,
     /// Optional `-C <dir>` for git rows (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`, `git_publish_batch`).
     git_dir: ?[]const u8 = null,
     /// Git subcommand arguments (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`).
@@ -1586,6 +1588,9 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                 .loopback_http => try argv.appendSlice(allocator, &.{ "--proto", "=http", "--proto-redir", "=http", "--noproxy", "127.0.0.1" }),
             }
             if (purpose == .hf_download) {
+                if (args.resume_partial) {
+                    try argv.appendSlice(allocator, &.{ "-C", "-" });
+                }
                 if (args.max_filesize) |sz| {
                     if (sz > 0) {
                         const capped = sz +| HF_REDIRECT_BODY_HEADROOM;
@@ -1681,6 +1686,9 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         else => spec.stdout_mode,
     };
 
+    const return_nonzero = spec.return_nonzero_status or
+        (purpose == .hf_download and args.resume_partial and args.out_status != null);
+
     return spawnAndRun(
         allocator,
         io,
@@ -1691,7 +1699,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         effective_stdin,
         spec.inherit_stdin,
         spec.inherit_stdio,
-        spec.return_nonzero_status,
+        return_nonzero,
         purpose == .runner_script or purpose == .runner_argv,
         spec.isolate_process_group,
         effective_stdout_mode,

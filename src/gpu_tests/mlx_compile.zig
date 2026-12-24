@@ -1471,3 +1471,85 @@ test "gpu: #1351 a traced array that leaves its function has no value" {
     const text = m.takeError(&buf) orelse "";
     try expect(std.mem.indexOf(u8, text, "[eval] Attempting to eval an array without a primitive.") != null);
 }
+
+fn f64CpuTanhSigmoidAdd(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    const x = c.arg(in, 0);
+    const y = c.arg(in, 1);
+    const tx = c.out();
+    const sy = c.out();
+    const sum = c.out();
+    c.failed = c.failed or m.mlx_tanh(tx, x, cpu) != 0;
+    c.failed = c.failed or m.mlx_sigmoid(sy, y, cpu) != 0;
+    c.failed = c.failed or m.mlx_add(sum, tx.*, sy.*, cpu) != 0;
+    return c.give(res, &.{sum.*});
+}
+
+test "gpu: #1295 compiled float64 CPU ops match stock with no host work during tracing" {
+    var p: Pool = .{};
+    defer p.deinit();
+
+    const x1 = p.of(f64, &.{ 0.25, -0.5, 1.0, 2.0 }, &.{4}, .float64);
+    const y1 = p.of(f64, &.{ -1.0, 0.0, 0.5, 1.5 }, &.{4}, .float64);
+    const x2 = p.of(f64, &.{ 1.5, -2.0, 0.125, -0.75 }, &.{4}, .float64);
+    const y2 = p.of(f64, &.{ 0.75, -0.25, 2.5, -1.5 }, &.{4}, .float64);
+
+    // Stock MLX 0.33.0 CPU bit-exact reference for add(tanh(x), sigmoid(y)).
+    const stock1 = [_]u64{ 0x3fe0718ab3d0e464, 0x3fa36561454ba868, 0x3ff6251544f41b92, 0x3ffc817128629e74 };
+    const stock2 = [_]u64{ 0x3ff9596738088cb2, 0xbfe0d6a9f0d80f57, 0x3ff0c6a2819716ff, 0xbfdcf96baff8d678 };
+
+    const f = try Compiled.init(f64CpuTanhSigmoidAdd, null, false);
+    defer f.deinit();
+
+    var want1: [1]Array = undefined;
+    var want2: [1]Array = undefined;
+    var got1: [1]Array = undefined;
+    var got2: [1]Array = undefined;
+    _ = try p.apply(f.plain, &.{ x1, y1 }, &want1);
+    _ = try p.apply(f.plain, &.{ x2, y2 }, &want2);
+
+    const zeros_before = m.compile_trace.runs_on_zeros.load(.monotonic);
+    const k = try kernelsOf(&p, f64CpuTanhSigmoidAdd, &.{ x1, y1 }, &got1);
+    try expectEqual(0, k.prebuilt + k.generated);
+    try expectEqual(zeros_before, m.compile_trace.runs_on_zeros.load(.monotonic));
+    try sameArray(&p, want1[0], got1[0]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&stock1), try bytesOf(&p, got1[0]));
+
+    // Compiled trace + replay on cached plan.
+    _ = try p.apply(f.compiled, &.{ x1, y1 }, &got1);
+    _ = try p.apply(f.compiled, &.{ x2, y2 }, &got2);
+    try expectEqual(zeros_before, m.compile_trace.runs_on_zeros.load(.monotonic));
+    try sameArray(&p, want1[0], got1[0]);
+    try sameArray(&p, want2[0], got2[0]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&stock2), try bytesOf(&p, got2[0]));
+
+    // Shapeless compile across a second shape [3, 2].
+    const f_sl = try Compiled.init(f64CpuTanhSigmoidAdd, null, true);
+    defer f_sl.deinit();
+    const x3 = p.of(f64, &.{ 0.5, -0.5, 1.0, -1.0, 0.25, 2.0 }, &.{ 3, 2 }, .float64);
+    const y3 = p.of(f64, &.{ -0.25, 0.75, 0.0, 1.5, -1.0, 0.5 }, &.{ 3, 2 }, .float64);
+    var want3: [1]Array = undefined;
+    var got_sl1: [1]Array = undefined;
+    var got_sl2: [1]Array = undefined;
+    _ = try p.apply(f_sl.plain, &.{ x3, y3 }, &want3);
+    _ = try p.apply(f_sl.compiled, &.{ x1, y1 }, &got_sl1);
+    _ = try p.apply(f_sl.compiled, &.{ x3, y3 }, &got_sl2);
+    try expectEqual(zeros_before, m.compile_trace.runs_on_zeros.load(.monotonic));
+    try sameArray(&p, want1[0], got_sl1[0]);
+    try sameArray(&p, want3[0], got_sl2[0]);
+
+    // Refusal preserved during tracing: float64 op on GPU stream fails cleanly with no host work.
+    const gpuTanh = struct {
+        fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+            var c: Calc = .{};
+            const y = c.out();
+            c.failed = c.failed or m.mlx_tanh(y, c.arg(in, 0), gpu()) != 0;
+            return c.give(res, &.{y.*});
+        }
+    }.call;
+    const f_gpu = try Compiled.init(gpuTanh, null, false);
+    defer f_gpu.deinit();
+    try expectRefusal(f_gpu, &.{x1}, "[mlx_tanh] float64 is not supported on the GPU");
+    try expectEqual(zeros_before, m.compile_trace.runs_on_zeros.load(.monotonic));
+}

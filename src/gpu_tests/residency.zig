@@ -4048,3 +4048,185 @@ test "gpu: #1515 exact-weight mlx_concatenate_axis charges ri_phys_footprint and
     }
     try std.testing.expect(phys_post + 96 * 1024 * 1024 <= phys_after);
 }
+
+test "gpu: #1515 evictResident commits residency on free without clear_cache (unpooled, set_cache_limit(0), cache_limit=0)" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const Rusage = struct {
+        extern "c" fn proc_pid_rusage(pid: std.c.pid_t, flavor: c_int, buffer: *anyopaque) c_int;
+        extern "c" fn usleep(usec: c_uint) c_int;
+        fn readPhysFootprintBytes() !u64 {
+            var buf: [64]u64 = @splat(0);
+            if (proc_pid_rusage(std.c.getpid(), 4, @ptrCast(&buf)) != 0) return error.ProcPidRusageFailed;
+            return buf[9];
+        }
+        fn waitDrop(ref_bytes: u64, min_drop: u64) !u64 {
+            var cur = try readPhysFootprintBytes();
+            var tries: usize = 0;
+            while (cur + min_drop > ref_bytes and tries < 30) : (tries += 1) {
+                _ = usleep(50_000);
+                cur = try readPhysFootprintBytes();
+            }
+            return cur;
+        }
+    };
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const part_bytes: usize = 64 * 1024 * 1024;
+    const min_drop: u64 = 96 * 1024 * 1024;
+    const h0 = try std.testing.allocator.alloc(u8, part_bytes);
+    defer std.testing.allocator.free(h0);
+    const h1 = try std.testing.allocator.alloc(u8, part_bytes);
+    defer std.testing.allocator.free(h1);
+    @memset(h0, 0x21);
+    @memset(h1, 0x42);
+
+    const sh = [_]c_int{ 64 * 1024, 1024 };
+    const w0 = m.mlx_array_new_data(h0.ptr, &sh, 2, .uint8);
+    defer _ = m.mlx_array_free(w0);
+    const w1 = m.mlx_array_new_data(h1.ptr, &sh, 2, .uint8);
+    defer _ = m.mlx_array_free(w1);
+
+    // Warm concat and add pipelines once and settle transient Metal scratch.
+    {
+        var t0_buf = [_]u8{ 1, 2, 3, 4 };
+        const tsh = [_]c_int{4};
+        const t0 = m.mlx_array_new_data(&t0_buf, &tsh, 1, .uint8);
+        defer _ = m.mlx_array_free(t0);
+        const tv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ t0, t0 }, 2);
+        defer _ = m.mlx_vector_array_free(tv);
+        var tc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&tc, tv, 0, gs));
+        var ta = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ta);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&ta, tc, tc, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ta));
+    }
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    _ = m.mlx_clear_cache();
+    _ = Rusage.usleep(300_000);
+
+    const r_q = m.runtimeQueueForTest() orelse return error.TestUnexpectedResult;
+    const has_rs = qs.backend.metal.residencyStatsForTest(r_q.raw) != null;
+
+    // Part 1: Unpooled 128 MiB exact weight buffer freed without clear_cache.
+    // GpuHold.drop -> HoldContext.evictResident commits the removal synchronously on free.
+    {
+        const phys_before = try Rusage.readPhysFootprintBytes();
+        const vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ w0, w1 }, 2);
+        defer _ = m.mlx_vector_array_free(vec);
+        var wcat = m.mlx_array_new();
+        var freed = false;
+        defer if (!freed) {
+            _ = m.mlx_array_free(wcat);
+        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&wcat, vec, 0, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(wcat));
+        const phys_peak = try Rusage.readPhysFootprintBytes();
+        try std.testing.expect(phys_peak >= phys_before + min_drop);
+
+        const before_free = if (has_rs) qs.backend.metal.residencyStatsForTest(r_q.raw).? else null;
+        _ = m.mlx_array_free(wcat);
+        freed = true;
+        if (before_free) |st| {
+            const after_free = qs.backend.metal.residencyStatsForTest(r_q.raw).?;
+            try std.testing.expect(!after_free.dirty);
+            try std.testing.expect(after_free.commits > st.commits);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+        const phys_post = try Rusage.waitDrop(phys_peak, min_drop);
+        try std.testing.expect(phys_post + min_drop <= phys_peak);
+    }
+
+    // Part 2 & 3: Pooled 128 MiB buffer under set_cache_limit(0) without ever calling clear_cache.
+    var prev_limit: usize = 0;
+    var limit_changed = false;
+    defer if (limit_changed) {
+        var restore_prev: usize = 0;
+        _ = m.mlx_set_cache_limit(&restore_prev, prev_limit);
+    };
+
+    const big_sh = [_]c_int{ 128 * 1024, 1024 };
+    const one_u8 = m.mlx_array_new_int(1);
+    defer _ = m.mlx_array_free(one_u8);
+    var one_u8_typed = m.mlx_array_new();
+    defer _ = m.mlx_array_free(one_u8_typed);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&one_u8_typed, one_u8, .uint8, gs));
+
+    // Part 2: Free pooled 128 MiB buffer (cached in SlabPool), then evict via set_cache_limit(0) ONLY.
+    {
+        const phys_before = try Rusage.readPhysFootprintBytes();
+        var filled = m.mlx_array_new();
+        defer _ = m.mlx_array_free(filled);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&filled, &big_sh, 2, one_u8_typed, .uint8, gs));
+        var pooled = m.mlx_array_new();
+        var freed = false;
+        defer if (!freed) {
+            _ = m.mlx_array_free(pooled);
+        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&pooled, filled, one_u8_typed, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(pooled));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+        const phys_peak = try Rusage.readPhysFootprintBytes();
+        try std.testing.expect(phys_peak >= phys_before + min_drop);
+
+        _ = m.mlx_array_free(pooled);
+        freed = true;
+        var cache_mid: usize = 0;
+        _ = m.mlx_get_cache_memory(&cache_mid);
+        try std.testing.expect(cache_mid >= 128 * 1024 * 1024);
+
+        const before_limit = if (has_rs) qs.backend.metal.residencyStatsForTest(r_q.raw).? else null;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_cache_limit(&prev_limit, 0));
+        limit_changed = true;
+        var cache_post: usize = 0;
+        _ = m.mlx_get_cache_memory(&cache_post);
+        try std.testing.expectEqual(@as(usize, 0), cache_post);
+        if (before_limit) |st| {
+            const after_limit = qs.backend.metal.residencyStatsForTest(r_q.raw).?;
+            try std.testing.expect(!after_limit.dirty);
+            try std.testing.expect(after_limit.commits > st.commits);
+        }
+
+        const phys_post = try Rusage.waitDrop(phys_peak, min_drop);
+        try std.testing.expect(phys_post + min_drop <= phys_peak);
+    }
+
+    // Part 3: While cache_limit == 0, allocate/eval/free a fresh 128 MiB pooled buffer and sync ONLY.
+    {
+        const phys_before = try Rusage.readPhysFootprintBytes();
+        var filled = m.mlx_array_new();
+        defer _ = m.mlx_array_free(filled);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&filled, &big_sh, 2, one_u8_typed, .uint8, gs));
+        var pooled = m.mlx_array_new();
+        var freed = false;
+        defer if (!freed) {
+            _ = m.mlx_array_free(pooled);
+        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&pooled, filled, one_u8_typed, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(pooled));
+        const phys_peak = try Rusage.readPhysFootprintBytes();
+        try std.testing.expect(phys_peak >= phys_before + min_drop);
+
+        const before_free = if (has_rs) qs.backend.metal.residencyStatsForTest(r_q.raw).? else null;
+        _ = m.mlx_array_free(pooled);
+        freed = true;
+        var cache_post: usize = 0;
+        _ = m.mlx_get_cache_memory(&cache_post);
+        try std.testing.expectEqual(@as(usize, 0), cache_post);
+        if (before_free) |st| {
+            const after_free = qs.backend.metal.residencyStatsForTest(r_q.raw).?;
+            try std.testing.expect(!after_free.dirty);
+            try std.testing.expect(after_free.commits > st.commits);
+        }
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const phys_post = try Rusage.waitDrop(phys_peak, min_drop);
+        try std.testing.expect(phys_post + min_drop <= phys_peak);
+    }
+}

@@ -1541,3 +1541,57 @@ test "quickserve+quicktok: non-assistant reasoning_content and reasoning are dro
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, prompt, &.{4}));
     }
 }
+
+test "quickserve tokenizer: clear early diagnostic when weight directory lacks tokenizer.json" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Directory with `tiktoken.model` only (no `tokenizer.json`): openModelDir returns FileNotFound,
+    //    and formatOpenModelDirErrorAlloc explains clearly that tiktoken.model is not loaded directly.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "AA== 0\n" });
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(dir_path);
+
+        const open_err = if (qt.Tokenizer.openModelDir(io, gpa, dir_path)) |t| {
+            var mut_t = t;
+            mut_t.deinit();
+            return error.TestUnexpectedResult;
+        } else |e| e;
+        try std.testing.expectEqual(error.NotFound, open_err);
+        const msg = try qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, dir_path, open_err, "");
+        defer gpa.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "missing tokenizer.json") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "tiktoken.model") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "quickpack.yaml") != null);
+    }
+
+    // 2. Directory with `tokenizer.model` only (SentencePiece, no `tokenizer.json`).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.model", .data = "dummy" });
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(dir_path);
+
+        const msg = try qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, dir_path, error.NotFound, "");
+        defer gpa.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "missing tokenizer.json") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "tokenizer.model") != null);
+    }
+
+    // 3. Empty directory (no tokenizer files at all).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(dir_path);
+
+        const msg = try qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, dir_path, error.NotFound, "");
+        defer gpa.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "missing tokenizer.json") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "tiktoken.model") == null);
+    }
+}

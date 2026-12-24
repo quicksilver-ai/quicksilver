@@ -171,8 +171,8 @@ test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand poin
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4SplitInt8TgpWeightLoader") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4SplitInt8InlineScaleFold") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4SplitGemvScaleFold") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_byte_to_i8x2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_load_u64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_fmt_mxfp4_u64_to_i8x16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_ocp4_load_u64") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_fmt_mxfp4_e8m0_to_sw_x4") != null);
     try std.testing.expect(std.mem.indexOf(u8, moe_core, "struct NaxInt8MoeCore") != null);
     try std.testing.expect(std.mem.indexOf(u8, moe_core, "struct NaxInt8MoeWeightedScatterStore") != null);

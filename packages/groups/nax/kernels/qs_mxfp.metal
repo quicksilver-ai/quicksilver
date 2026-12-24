@@ -236,7 +236,7 @@ kernel void qs_mxfp8_qmv(
 // Reads `w_row` and `s_row` ONCE per 8 output columns across all RM rows while preserving the exact
 // per-lane K traversal and simd_shuffle_down(4/2/1) reduction order of `qs_mxfp8_qmv` (0-ULP bit-identical to M=1).
 template <uint RM>
-inline void qs_mxfp8_qmv_multi_impl(
+inline void qs_mx8_qmv_multi_impl(
     const device uchar* x_raw,
     const device uchar* w_raw,
     const device uchar* scales,
@@ -372,7 +372,7 @@ inline void qs_mxfp8_qmv_multi_impl(
     }
 }
 
-#define DEFINE_QS_MXFP8_QMV_MULTI(RM_VAL)                                         \
+#define DEFINE_QS_MX8_QMV_MULTI(RM_VAL)                                           \
 kernel void qs_mxfp8_qmv_multi_##RM_VAL(                                          \
     const device uchar* x_raw  [[buffer(0)]],                                     \
     const device uchar* w_raw  [[buffer(1)]],                                     \
@@ -384,19 +384,19 @@ kernel void qs_mxfp8_qmv_multi_##RM_VAL(                                        
     uint sgi                   [[simdgroup_index_in_threadgroup]],                \
     uint lane                  [[thread_index_in_simdgroup]]) {                   \
     (void)gscale;                                                                 \
-    qs_mxfp8_qmv_multi_impl<RM_VAL>(x_raw, w_raw, scales, y_raw, p, tgid, sgi, lane); \
+    qs_mx8_qmv_multi_impl<RM_VAL>(x_raw, w_raw, scales, y_raw, p, tgid, sgi, lane); \
 }
 
-DEFINE_QS_MXFP8_QMV_MULTI(2)
-DEFINE_QS_MXFP8_QMV_MULTI(3)
-DEFINE_QS_MXFP8_QMV_MULTI(4)
-DEFINE_QS_MXFP8_QMV_MULTI(5)
-DEFINE_QS_MXFP8_QMV_MULTI(6)
-DEFINE_QS_MXFP8_QMV_MULTI(7)
-DEFINE_QS_MXFP8_QMV_MULTI(8)
-DEFINE_QS_MXFP8_QMV_MULTI(9)
-DEFINE_QS_MXFP8_QMV_MULTI(10)
-#undef DEFINE_QS_MXFP8_QMV_MULTI
+DEFINE_QS_MX8_QMV_MULTI(2)
+DEFINE_QS_MX8_QMV_MULTI(3)
+DEFINE_QS_MX8_QMV_MULTI(4)
+DEFINE_QS_MX8_QMV_MULTI(5)
+DEFINE_QS_MX8_QMV_MULTI(6)
+DEFINE_QS_MX8_QMV_MULTI(7)
+DEFINE_QS_MX8_QMV_MULTI(8)
+DEFINE_QS_MX8_QMV_MULTI(9)
+DEFINE_QS_MX8_QMV_MULTI(10)
+#undef DEFINE_QS_MX8_QMV_MULTI
 
 kernel void qs_mxfp4_qmv(
     const device uchar* x_raw  [[buffer(0)]],
@@ -485,7 +485,7 @@ kernel void qs_mxfp4_qmv(
 }
 
 template <uint RM>
-inline void qs_mxfp4_qmv_multi_impl(
+inline void qs_mx4_qmv_multi_impl(
     const device uchar* x_raw,
     const device uchar* w_raw,
     const device uchar* scales,
@@ -588,7 +588,7 @@ inline void qs_mxfp4_qmv_multi_impl(
     }
 }
 
-#define DEFINE_QS_MXFP4_QMV_MULTI(RM_VAL)                                         \
+#define DEFINE_QS_MX4_QMV_MULTI(RM_VAL)                                           \
 kernel void qs_mxfp4_qmv_multi_##RM_VAL(                                          \
     const device uchar* x_raw  [[buffer(0)]],                                     \
     const device uchar* w_raw  [[buffer(1)]],                                     \
@@ -600,17 +600,17 @@ kernel void qs_mxfp4_qmv_multi_##RM_VAL(                                        
     uint sgi                   [[simdgroup_index_in_threadgroup]],                \
     uint lane                  [[thread_index_in_simdgroup]]) {                   \
     (void)gscale;                                                                 \
-    qs_mxfp4_qmv_multi_impl<RM_VAL>(x_raw, w_raw, scales, y_raw, p, tgid, sgi, lane); \
+    qs_mx4_qmv_multi_impl<RM_VAL>(x_raw, w_raw, scales, y_raw, p, tgid, sgi, lane); \
 }
 
-DEFINE_QS_MXFP4_QMV_MULTI(2)
-DEFINE_QS_MXFP4_QMV_MULTI(3)
-DEFINE_QS_MXFP4_QMV_MULTI(4)
-DEFINE_QS_MXFP4_QMV_MULTI(5)
-DEFINE_QS_MXFP4_QMV_MULTI(6)
-DEFINE_QS_MXFP4_QMV_MULTI(7)
-DEFINE_QS_MXFP4_QMV_MULTI(8)
-#undef DEFINE_QS_MXFP4_QMV_MULTI
+DEFINE_QS_MX4_QMV_MULTI(2)
+DEFINE_QS_MX4_QMV_MULTI(3)
+DEFINE_QS_MX4_QMV_MULTI(4)
+DEFINE_QS_MX4_QMV_MULTI(5)
+DEFINE_QS_MX4_QMV_MULTI(6)
+DEFINE_QS_MX4_QMV_MULTI(7)
+DEFINE_QS_MX4_QMV_MULTI(8)
+#undef DEFINE_QS_MX4_QMV_MULTI
 
 kernel void qs_nvfp4_qmv(
     const device uchar* x_raw  [[buffer(0)]],
@@ -1055,90 +1055,7 @@ kernel void qs_gemm_nt_widen_fallback(
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
-// Helper: unpack 16 MXFP8 weights (4 uint32 words) for (row_b, half_idx) into 2 uint4s of bfloat16 in smB.
-// Folds the 2^8 E4M3 bias directly into the E8M0 power-of-two exponent when 0 < s_code < 247 (bit-exact
-// for every normal scale in [2^-126, 2^119], halving scale multiplies; exact fallback via
-// `qs_fmt_e8m0_to_f32` for s_code == 0 [DAZ flush to +-0 matching Stock MLX] and s_code >= 247 / NaN).
-inline void qs_unpack_mxfp8_16_to_sm_code(
-    threadgroup uint4* dst_u4,
-    const device uchar* w_ptr,
-    uint s_code,
-    bool valid_n,
-    bool al4) {
-    if (valid_n) {
-        uint w0, w1, w2, w3;
-        if (((reinterpret_cast<ulong>(w_ptr) & 15ul) == 0ul)) {
-            const uint4 wv = *reinterpret_cast<const device uint4*>(w_ptr);
-            w0 = wv.x;
-            w1 = wv.y;
-            w2 = wv.z;
-            w3 = wv.w;
-        } else if (((reinterpret_cast<ulong>(w_ptr) & 7ul) == 0ul)) {
-            const uint2 wv0 = *reinterpret_cast<const device uint2*>(w_ptr);
-            const uint2 wv1 = *reinterpret_cast<const device uint2*>(w_ptr + 8u);
-            w0 = wv0.x;
-            w1 = wv0.y;
-            w2 = wv1.x;
-            w3 = wv1.y;
-        } else {
-            w0 = qs_load_u32(w_ptr + 0u, al4);
-            w1 = qs_load_u32(w_ptr + 4u, al4);
-            w2 = qs_load_u32(w_ptr + 8u, al4);
-            w3 = qs_load_u32(w_ptr + 12u, al4);
-        }
-        if (s_code > 0u && s_code < 247u) {
-            const float sc256 = qs_fmt_e8m0_to_f32(qs_u8(s_code + 8u));
-            const half2 p02_0 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w0);
-            const half2 p13_0 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w0 >> 8);
-            const half2 p02_1 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w1);
-            const half2 p13_1 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w1 >> 8);
-            const half2 p02_2 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w2);
-            const half2 p13_2 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w2 >> 8);
-            const half2 p02_3 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w3);
-            const half2 p13_3 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w3 >> 8);
-            const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(float4(float(p02_0.x), float(p13_0.x), float(p02_0.y), float(p13_0.y)) * sc256);
-            const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(float4(float(p02_1.x), float(p13_1.x), float(p02_1.y), float(p13_1.y)) * sc256);
-            const vec<bfloat16_t, 4> b2 = vec<bfloat16_t, 4>(float4(float(p02_2.x), float(p13_2.x), float(p02_2.y), float(p13_2.y)) * sc256);
-            const vec<bfloat16_t, 4> b3 = vec<bfloat16_t, 4>(float4(float(p02_3.x), float(p13_3.x), float(p02_3.y), float(p13_3.y)) * sc256);
-            dst_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
-            dst_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
-        } else {
-            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_code));
-            const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w0) * sc);
-            const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w1) * sc);
-            const vec<bfloat16_t, 4> b2 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w2) * sc);
-            const vec<bfloat16_t, 4> b3 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w3) * sc);
-            dst_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
-            dst_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
-        }
-    } else {
-        dst_u4[0] = uint4(0u);
-        dst_u4[1] = uint4(0u);
-    }
-}
-
-inline void qs_unpack_mxfp8_16_to_sm(
-    threadgroup uint4* dst_u4,
-    const device uchar* w_ptr,
-    float sc,
-    bool valid_n,
-    bool al4) {
-    if (valid_n) {
-        const uint w0 = qs_load_u32(w_ptr + 0u, al4);
-        const uint w1 = qs_load_u32(w_ptr + 4u, al4);
-        const uint w2 = qs_load_u32(w_ptr + 8u, al4);
-        const uint w3 = qs_load_u32(w_ptr + 12u, al4);
-        const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w0) * sc);
-        const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w1) * sc);
-        const vec<bfloat16_t, 4> b2 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w2) * sc);
-        const vec<bfloat16_t, 4> b3 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w3) * sc);
-        dst_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
-        dst_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
-    } else {
-        dst_u4[0] = uint4(0u);
-        dst_u4[1] = uint4(0u);
-    }
-}
+// MXFP8 16-byte threadgroup unpacker lives in qs_kernel.h (`qs_fmt_fp8_e4m3x16_e8m0_to_sm`).
 
 // Helper: unpack 16 FP4 E2M1 weights (2 uint32 words = 8 bytes) into 2 uint4s of bfloat16 in smB.
 inline void qs_unpack_fp4_16_to_sm(
@@ -1252,7 +1169,7 @@ kernel void qs_mxfp8_qmm_nax(
         {
             threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[0] + row_b * SMB_STRIDE + half_idx * 16u);
             const uint sc0 = valid_n ? uint(s_row[0]) : 127u;
-            qs_unpack_mxfp8_16_to_sm_code(dst_u4, w_row, sc0, valid_n, al4);
+            qs_fmt_fp8_e4m3x16_e8m0_to_sm(dst_u4, w_row, sc0, valid_n, al4);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1264,7 +1181,7 @@ kernel void qs_mxfp8_qmm_nax(
             if (has_nxt) {
                 threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[nxt_buf] + row_b * SMB_STRIDE + half_idx * 16u);
                 const uint sc_nxt = valid_n ? uint(s_row[g + 1]) : 127u;
-                qs_unpack_mxfp8_16_to_sm_code(dst_u4, w_row + size_t(g + 1) * 32ul, sc_nxt, valid_n, al4);
+                qs_fmt_fp8_e4m3x16_e8m0_to_sm(dst_u4, w_row + size_t(g + 1) * 32ul, sc_nxt, valid_n, al4);
             }
 
             auto tA = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
@@ -1309,149 +1226,6 @@ kernel void qs_mxfp8_qmm_nax(
     }
 }
 
-// Shape-optimized wide-tile MXFP8 NAX GEMM template (BN=128, BK=32, 8 simdgroups = 256 threads/TG,
-// double-buffered bank-conflict-free TG SRAM `2 * 128 * 40 bf16 = 20 KiB`).
-// Exact same BK=32 K-reduction order as `qs_mxfp8_qmm_nax` (0-ULP bit-identical).
-template <int BM_T>
-inline void qs_mxfp8_qmm_nax_bn128_impl(
-    device bfloat16_t* x,
-    const device uchar* w_raw,
-    const device uchar* scales,
-    device bfloat16_t* y,
-    constant QsMxfpQmmNaxParams& p,
-    threadgroup bfloat16_t* smB0,
-    threadgroup bfloat16_t* smB1,
-    uint3 tgid,
-    uint tid) {
-    const int M = int(p.M);
-    const int N = int(p.N);
-    const int K = int(p.K);
-    const uint b = tgid.z;
-    if (b >= p.B) return;
-
-    int m_tile = int(tgid.x);
-    int n_tile = int(tgid.y);
-    if (p.swizzle_log > 0u) {
-        const uint s = p.swizzle_log;
-        const uint tile = 1u << s;
-        n_tile = int(tgid.x >> s);
-        m_tile = int((tgid.y << s) + (tgid.x & (tile - 1u)));
-    }
-    const int m0 = m_tile * BM_T;
-    const int n0 = n_tile * 128;
-    if (m0 >= M || n0 >= N) return;
-
-    const int m_len = min(BM_T, M - m0);
-    const int n_len = min(128, N - n0);
-    const int ng32 = K >> 5;
-
-    constexpr uint SMB_STRIDE = 40u; // 32 + 8 bf16 pad = 5 uint4 (80B, odd banks)
-
-    constexpr auto desc = matmul2d_descriptor(
-        BM_T,
-        128,
-        32,
-        false,
-        true,
-        false,
-        matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<8>> op;
-
-    const size_t x_bs = (p.x_batch_stride != 0u) ? size_t(p.x_batch_stride) : (size_t(M) * size_t(K));
-    const int x_rs = (p.x_row_stride != 0u) ? int(p.x_row_stride) : K;
-    device bfloat16_t* x_b = x + size_t(b) * x_bs;
-    device bfloat16_t* y_b = y + size_t(b) * size_t(M) * size_t(N);
-    const device uchar* w_b = w_raw + size_t(b) * size_t(N) * size_t(K);
-    const device uchar* s_b = scales + size_t(b) * size_t(N) * size_t(ng32);
-
-    device bfloat16_t* x_m0 = x_b + size_t(m0) * size_t(x_rs);
-    auto tA0 = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
-        x_m0,
-        dextents<int32_t, 2>(32, m_len),
-        array<int32_t, 2>({1, x_rs}));
-    auto tB0 = tensor<threadgroup bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
-        smB0,
-        dextents<int32_t, 2>(32, 128),
-        array<int32_t, 2>({1, int(SMB_STRIDE)}));
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
-    for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
-        if (cT.is_valid_element(i)) {
-            cT[i] = 0.0f;
-        }
-    }
-
-    const uint row_b = tid >> 1;    // 0..127
-    const uint half_idx = tid & 1u; // 0..1 (16 elements per thread)
-    const int gn = n0 + int(row_b);
-    const bool valid_n = (gn < N);
-    const device uchar* w_row = valid_n ? (w_b + size_t(gn) * size_t(K) + size_t(half_idx) * 16ul) : w_b;
-    const device uchar* s_row = valid_n ? (s_b + size_t(gn) * size_t(ng32)) : s_b;
-    const bool al4 = ((reinterpret_cast<ulong>(w_row) & 3ul) == 0ul);
-
-    if (ng32 > 0) {
-        {
-            threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB0 + row_b * SMB_STRIDE + half_idx * 16u);
-            const uint sc0 = valid_n ? uint(s_row[0]) : 127u;
-            qs_unpack_mxfp8_16_to_sm_code(dst_u4, w_row, sc0, valid_n, al4);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (int g = 0; g < ng32; ++g) {
-            threadgroup bfloat16_t* cur_sm = ((g & 1) == 0) ? smB0 : smB1;
-            threadgroup bfloat16_t* nxt_sm = ((g & 1) == 0) ? smB1 : smB0;
-            const bool has_nxt = (g + 1 < ng32);
-
-            if (has_nxt) {
-                threadgroup uint4* dst_u4 = (threadgroup uint4*)(nxt_sm + row_b * SMB_STRIDE + half_idx * 16u);
-                const uint sc_nxt = valid_n ? uint(s_row[g + 1]) : 127u;
-                qs_unpack_mxfp8_16_to_sm_code(dst_u4, w_row + size_t(g + 1) * 32ul, sc_nxt, valid_n, al4);
-            }
-
-            auto tA = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
-                x_m0 + size_t(g) * 32ul,
-                dextents<int32_t, 2>(32, m_len),
-                array<int32_t, 2>({1, x_rs}));
-            auto tB = tensor<threadgroup bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
-                cur_sm,
-                dextents<int32_t, 2>(32, 128),
-                array<int32_t, 2>({1, int(SMB_STRIDE)}));
-            op.run(tA, tB, cT);
-
-            if (has_nxt) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-    }
-
-    if (m_len == BM_T && n_len == 128) {
-        auto dT = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), bfloat16_t>();
-        for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
-            if (cT.is_valid_element(i)) {
-                dT[i] = bfloat16_t(cT[i]);
-            }
-        }
-        auto tC = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
-            y_b + size_t(m0) * size_t(N) + size_t(n0),
-            dextents<int32_t, 2>(128, BM_T),
-            array<int32_t, 2>({1, N}));
-        dT.store(tC);
-    } else {
-        for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
-            if (cT.is_valid_element(i)) {
-                const auto ids = cT.get_multidimensional_index(i);
-                const int col = int(ids[0]);
-                const int row = int(ids[1]);
-                if (row < m_len && col < n_len) {
-                    y_b[size_t(m0 + row) * size_t(N) + size_t(n0 + col)] = bfloat16_t(cT[i]);
-                }
-            }
-        }
-    }
-}
-
-// Shape-optimized BM=128, BN=64, BK=32 MXFP8 NAX GEMM (4 simdgroups = 128 threads/TG,
-// double-buffered bank-conflict-free TG SRAM `2 * 64 * 40 bf16 = 10 KiB` — exact same SRAM footprint
-// as 64x64 for full 3-TG/core occupancy, while halving weight DRAM reads and dequant ALU per MMA!).
 // Shape-optimized BM=128, BN=64, BK=64 (2 MXFP8 groups per NAX op!), 8 simdgroups (256 threads/TG).
 // Single-buffered TG SRAM `64 * 72 bf16 = 9 KiB` -> 2+ TGs/core (16 SGs/core) AND each thread unpacks
 // only 16 MXFP8 weights (1 uint4 load) per BK=64 step (2x less dequant ALU per thread vs 4-SG)!
@@ -1536,7 +1310,7 @@ kernel void qs_mxfp8_qmm_nax_128x64_bk64_8sg(
         }
         for (int s = 0; s < nk64; ++s) {
             const uint sc = uint(s_row[s * 2]);
-            qs_unpack_mxfp8_16_to_sm_code(dst_u4, w_row + size_t(s) * 64ul, sc, true, al4);
+            qs_fmt_fp8_e4m3x16_e8m0_to_sm(dst_u4, w_row + size_t(s) * 64ul, sc, true, al4);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             auto tA = tensor<device bfloat16_t, extents<int32_t, 64, 128>, tensor_inline>(
@@ -1584,7 +1358,7 @@ kernel void qs_mxfp8_qmm_nax_128x64_bk64_8sg(
 
     for (int s = 0; s < nk64; ++s) {
         const uint sc = valid_n ? uint(s_row[s * 2]) : 127u;
-        qs_unpack_mxfp8_16_to_sm_code(dst_u4, w_row + size_t(s) * 64ul, sc, valid_n, al4);
+        qs_fmt_fp8_e4m3x16_e8m0_to_sm(dst_u4, w_row + size_t(s) * 64ul, sc, valid_n, al4);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         auto tA = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
@@ -1614,6 +1388,9 @@ kernel void qs_mxfp8_qmm_nax_128x64_bk64_8sg(
     }
 }
 
+// Shape-optimized wide-tile MXFP8 NAX GEMM (BM=64, BN=128, BK=32, 8 simdgroups = 256 threads/TG,
+// double-buffered bank-conflict-free TG SRAM `2 * 128 * 40 bf16 = 20 KiB`).
+// Exact same BK=32 K-reduction order as `qs_mxfp8_qmm_nax` (0-ULP bit-identical).
 kernel void qs_mxfp8_qmm_nax_64x128(
     device bfloat16_t* x         [[buffer(0)]],
     const device uchar* w_raw    [[buffer(1)]],
@@ -1624,9 +1401,132 @@ kernel void qs_mxfp8_qmm_nax_64x128(
     uint3 tgid                   [[threadgroup_position_in_grid]],
     uint tid                     [[thread_index_in_threadgroup]]) {
     (void)gscale;
-    alignas(16) threadgroup bfloat16_t smB0[128 * 40];
-    alignas(16) threadgroup bfloat16_t smB1[128 * 40];
-    qs_mxfp8_qmm_nax_bn128_impl<64>(x, w_raw, scales, y, p, smB0, smB1, tgid, tid);
+    const int M = int(p.M);
+    const int N = int(p.N);
+    const int K = int(p.K);
+    const uint b = tgid.z;
+    if (b >= p.B) return;
+
+    int m_tile = int(tgid.x);
+    int n_tile = int(tgid.y);
+    if (p.swizzle_log > 0u) {
+        const uint s = p.swizzle_log;
+        const uint tile = 1u << s;
+        n_tile = int(tgid.x >> s);
+        m_tile = int((tgid.y << s) + (tgid.x & (tile - 1u)));
+    }
+    const int m0 = m_tile * 64;
+    const int n0 = n_tile * 128;
+    if (m0 >= M || n0 >= N) return;
+
+    const int m_len = min(64, M - m0);
+    const int n_len = min(128, N - n0);
+    const int ng32 = K >> 5;
+
+    constexpr uint SMB_STRIDE = 40u; // 32 + 8 bf16 pad = 5 uint4 (80B, odd banks)
+    alignas(16) threadgroup bfloat16_t smB0[128 * SMB_STRIDE];
+    alignas(16) threadgroup bfloat16_t smB1[128 * SMB_STRIDE];
+
+    constexpr auto desc = matmul2d_descriptor(
+        64,
+        128,
+        32,
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+
+    const size_t x_bs = (p.x_batch_stride != 0u) ? size_t(p.x_batch_stride) : (size_t(M) * size_t(K));
+    const int x_rs = (p.x_row_stride != 0u) ? int(p.x_row_stride) : K;
+    device bfloat16_t* x_b = x + size_t(b) * x_bs;
+    device bfloat16_t* y_b = y + size_t(b) * size_t(M) * size_t(N);
+    const device uchar* w_b = w_raw + size_t(b) * size_t(N) * size_t(K);
+    const device uchar* s_b = scales + size_t(b) * size_t(N) * size_t(ng32);
+
+    device bfloat16_t* x_m0 = x_b + size_t(m0) * size_t(x_rs);
+    auto tA0 = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
+        x_m0,
+        dextents<int32_t, 2>(32, m_len),
+        array<int32_t, 2>({1, x_rs}));
+    auto tB0 = tensor<threadgroup bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
+        smB0,
+        dextents<int32_t, 2>(32, 128),
+        array<int32_t, 2>({1, int(SMB_STRIDE)}));
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
+        if (cT.is_valid_element(i)) {
+            cT[i] = 0.0f;
+        }
+    }
+
+    const uint row_b = tid >> 1;    // 0..127
+    const uint half_idx = tid & 1u; // 0..1 (16 elements per thread)
+    const int gn = n0 + int(row_b);
+    const bool valid_n = (gn < N);
+    const device uchar* w_row = valid_n ? (w_b + size_t(gn) * size_t(K) + size_t(half_idx) * 16ul) : w_b;
+    const device uchar* s_row = valid_n ? (s_b + size_t(gn) * size_t(ng32)) : s_b;
+    const bool al4 = ((reinterpret_cast<ulong>(w_row) & 3ul) == 0ul);
+
+    if (ng32 > 0) {
+        {
+            threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB0 + row_b * SMB_STRIDE + half_idx * 16u);
+            const uint sc0 = valid_n ? uint(s_row[0]) : 127u;
+            qs_fmt_fp8_e4m3x16_e8m0_to_sm(dst_u4, w_row, sc0, valid_n, al4);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int g = 0; g < ng32; ++g) {
+            threadgroup bfloat16_t* cur_sm = ((g & 1) == 0) ? smB0 : smB1;
+            threadgroup bfloat16_t* nxt_sm = ((g & 1) == 0) ? smB1 : smB0;
+            const bool has_nxt = (g + 1 < ng32);
+
+            if (has_nxt) {
+                threadgroup uint4* dst_u4 = (threadgroup uint4*)(nxt_sm + row_b * SMB_STRIDE + half_idx * 16u);
+                const uint sc_nxt = valid_n ? uint(s_row[g + 1]) : 127u;
+                qs_fmt_fp8_e4m3x16_e8m0_to_sm(dst_u4, w_row + size_t(g + 1) * 32ul, sc_nxt, valid_n, al4);
+            }
+
+            auto tA = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
+                x_m0 + size_t(g) * 32ul,
+                dextents<int32_t, 2>(32, m_len),
+                array<int32_t, 2>({1, x_rs}));
+            auto tB = tensor<threadgroup bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
+                cur_sm,
+                dextents<int32_t, 2>(32, 128),
+                array<int32_t, 2>({1, int(SMB_STRIDE)}));
+            op.run(tA, tB, cT);
+
+            if (has_nxt) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (m_len == 64 && n_len == 128) {
+        auto dT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), bfloat16_t>();
+        for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
+            if (cT.is_valid_element(i)) {
+                dT[i] = bfloat16_t(cT[i]);
+            }
+        }
+        auto tC = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
+            y_b + size_t(m0) * size_t(N) + size_t(n0),
+            dextents<int32_t, 2>(128, 64),
+            array<int32_t, 2>({1, N}));
+        dT.store(tC);
+    } else {
+        for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
+            if (cT.is_valid_element(i)) {
+                const auto ids = cT.get_multidimensional_index(i);
+                const int col = int(ids[0]);
+                const int row = int(ids[1]);
+                if (row < m_len && col < n_len) {
+                    y_b[size_t(m0 + row) * size_t(N) + size_t(n0 + col)] = bfloat16_t(cT[i]);
+                }
+            }
+        }
+    }
 }
 
 // MXFP4 NAX Tiled GEMM (`qs_mxfp4_qmm_nax`):

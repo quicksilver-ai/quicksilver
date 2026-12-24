@@ -4,14 +4,17 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
+const fetcher = @import("fetcher.zig");
 const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
-const history = ".qpk-history";
+const history = fetcher.HISTORY_DIR;
+const hf_partial_dir_name = fetcher.HF_PARTIAL_DIR_NAME;
 
 pub const Report = struct {
     eligible: usize = 0,
     removed: usize = 0,
     kept: usize = 0,
+    partials_removed: usize = 0,
 };
 
 const Slot = struct {
@@ -114,7 +117,7 @@ fn sweepTrashNonFatal(a: Allocator, dir_fd: fsopen.Fd) void {
 }
 
 pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
-    var gen = try @import("fetcher.zig").openGeneration(allocator, io);
+    var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -127,6 +130,46 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
 
     // Sweep leftover `.trash-*` entries before live-store checks; sweep errors are reported, not fatal.
     if (!dry_run) sweepTrashNonFatal(a, dir.fd);
+
+    // Sweep abandoned resumable HF partial download dirs under `.qpk-history/.partial/hf-*`
+    // (safe under the exclusive project generation lock; no concurrent install is running).
+    var report = Report{};
+    const partial_st = try fsopen.statOptional(a, dir.fd, hf_partial_dir_name, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory);
+    if (partial_st != null) {
+        var remaining_other: usize = 0;
+        {
+            var pdir = try fsopen.openDirBeneath(a, dir.fd, hf_partial_dir_name);
+            defer pdir.close();
+            var stale_partials: std.ArrayListUnmanaged([]u8) = .empty;
+            var pit = try fsopen.iterate(a, pdir.fd);
+            defer pit.deinit();
+            while (try pit.next()) |pentry| {
+                if (pentry.kind == .directory and std.mem.startsWith(u8, pentry.name, "hf-")) {
+                    try stale_partials.append(a, try a.dupe(u8, pentry.name));
+                } else {
+                    remaining_other += 1;
+                }
+            }
+            for (stale_partials.items) |pname| {
+                report.partials_removed += 1;
+                if (!dry_run) {
+                    _ = try fsopen.removeTreeAt(a, pdir.fd, pname);
+                }
+                std.debug.print("qpk gc: {s} {s}/{s}/{s}\n", .{
+                    if (dry_run) "would remove" else "removed",
+                    history,
+                    hf_partial_dir_name,
+                    pname,
+                });
+            }
+        }
+        if (!dry_run and remaining_other == 0) {
+            try fsopen.unlinkWithWritableParentAtZ(dir.fd, hf_partial_dir_name, true);
+        }
+    }
 
     var slots: Slots = .empty;
     {
@@ -142,7 +185,7 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
 
     // Whenever no valid `qpk-*` slot exists (missing live store or live store with no
     // `.qpk-previous`, e.g. `init` + `runtime use`), return the report with exit 0.
-    if (slots.count() == 0) return .{};
+    if (slots.count() == 0) return report;
 
     // No active pointer, no safe basis for deleting history slots.
     var opened_live = try store_mod.Store.open(a, ".", .live);
@@ -169,7 +212,6 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     while (roots.next()) |entry| {
         if (entry.value_ptr.keep) try protect(&slots, entry.value_ptr.parent);
     }
-    var report = Report{};
     var sweep = slots.iterator();
     while (sweep.next()) |entry| {
         const slot = entry.value_ptr.*;
