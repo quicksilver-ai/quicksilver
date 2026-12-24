@@ -123,6 +123,38 @@ test "fusion: single-owner type identity for MathOrder, BackendKind, DType, Tran
     try std.testing.expectEqual(contract.MAX_METAL_BUFFERS, contract.maxBufferBindings(.rdna4_hsa));
 }
 
+fn parseKernelHeaderUsizeDefine(src: []const u8, macro_name: []const u8) !usize {
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "#define ")) continue;
+        const rest = std.mem.trimStart(u8, line["#define ".len..], " \t");
+        if (!std.mem.startsWith(u8, rest, macro_name)) continue;
+        const after_name = rest[macro_name.len..];
+        if (after_name.len == 0 or (after_name[0] != ' ' and after_name[0] != '\t')) continue;
+        const tok_raw = std.mem.trimStart(u8, after_name, " \t");
+        const tok_end = std.mem.indexOfAny(u8, tok_raw, " \t/") orelse tok_raw.len;
+        const val_tok = std.mem.trimEnd(u8, tok_raw[0..tok_end], "uUlL");
+        return try std.fmt.parseInt(usize, val_tok, 10);
+    }
+    return error.MissingKernelHeaderDefine;
+}
+
+test "#922 PR 5: qs_kernel.h QS_BLOCK_BYTES_* and QS_FP8_BLOCK128_* match quickformats.registry" {
+    const hdr = @import("quickgroup_common_header").QS_KERNEL_HEADER;
+    try std.testing.expectEqual(qf.QuantFormat.gguf_q4_0.blockBytes(), try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_GGUF_Q4_0"));
+    try std.testing.expectEqual(qf.QuantFormat.gguf_q8_0.blockBytes(), try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_GGUF_Q8_0"));
+    try std.testing.expectEqual(qf.QuantFormat.q8_1_f32.blockBytes(), try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_Q8_1_F32"));
+    try std.testing.expectEqual(qf.QuantFormat.mxfp4.blockBytes(), try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_MXFP4"));
+    try std.testing.expectEqual(qf.QuantFormat.gguf_q4_k.blockBytes(), try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_GGUF_Q4_K"));
+    try std.testing.expectEqual(qf.QuantFormat.nvfp4.blockBytes(), try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_NVFP4"));
+    try std.testing.expectEqual(qf.QuantFormat.hint8_h256.blockBytes(), try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_HINT8_H256"));
+    try std.testing.expectEqual(qf.registry.HINT4XL_RECORD_BYTES, try parseKernelHeaderUsizeDefine(hdr, "QS_BLOCK_BYTES_HINT4XL_REC"));
+    try std.testing.expectEqual(qf.registry.FP8_E4M3_BLOCK128X128.block_n, try parseKernelHeaderUsizeDefine(hdr, "QS_FP8_BLOCK128_N"));
+    try std.testing.expectEqual(qf.registry.FP8_E4M3_BLOCK128X128.block_k, try parseKernelHeaderUsizeDefine(hdr, "QS_FP8_BLOCK128_K"));
+    try std.testing.expectEqual(@as(usize, 128 * 128 + 4), qf.registry.FP8_E4M3_BLOCK128X128.blockBytes());
+}
+
 test "fusion: slotKindForField pins every (core, field) mapping" {
     try std.testing.expectEqual(contract.SlotKind.act_prepass, comptime tree.slotKindForField(.gemv, "act_prepass"));
     try std.testing.expectEqual(contract.SlotKind.act, comptime tree.slotKindForField(.gemv, "act"));

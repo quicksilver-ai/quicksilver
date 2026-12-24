@@ -113,7 +113,7 @@ QS_KERNEL qs_fmt_decode_gguf_q4_0_bf16(
     const qs_u32 base = blk << 5u;
     if (base >= p.num_elems) return;
 
-    const qs_u64 boff = (qs_u64)blk * 18u;
+    const qs_u64 boff = (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_GGUF_Q4_0;
     const float d = qs_gguf_q4_0_read_scale(&blocks[boff]);
     const QsGgufQ40Pair pair = qs_gguf_q4_0_decode_pair(blocks[boff + 2u + t], d);
     out[base + t] = qs_f32_to_bf16_rne(pair.lo);
@@ -135,7 +135,7 @@ QS_KERNEL qs_fmt_decode_gguf_q8_0_bf16(
     const qs_u32 base = blk << 5u;
     if (base >= p.num_elems) return;
 
-    const qs_u64 boff = (qs_u64)blk * 34u;
+    const qs_u64 boff = (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_GGUF_Q8_0;
     const float d = qs_gguf_q8_0_read_scale(&blocks[boff]);
 
     const qs_u64 qoff = boff + 2u + (qs_u64)(t << 2u);
@@ -173,7 +173,7 @@ QS_KERNEL qs_fmt_decode_gguf_q4_k_bf16(
     const qs_u32 base = sb << 8u;
     if (base >= p.num_elems) return;
 
-    const qs_u64 boff = (qs_u64)sb * 144u;
+    const qs_u64 boff = (qs_u64)sb * (qs_u64)QS_BLOCK_BYTES_GGUF_Q4_K;
     const QsGgufQ4KHeader h = qs_gguf_q4_k_read_header(&blocks[boff]);
 
     QS_GLOBAL_CONST_PTR(qs_u8) qs_ptr = &blocks[boff + 16u];

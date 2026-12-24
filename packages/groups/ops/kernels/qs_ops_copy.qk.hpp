@@ -350,7 +350,7 @@ kernel void qs_cast_f32_to_bf16(
     constant QsElemParams& p [[buffer(2)]],
     uint tid                 [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
-    dst[tid] = bfloat16_t(src[tid]);
+    dst[tid] = qs_f32_to_nbf16(src[tid]);
 }
 
 struct QsTileParams {
@@ -504,7 +504,7 @@ kernel void qs_cast_i32_to_bf16(
     constant QsElemParams& p [[buffer(2)]],
     uint tid                 [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
-    dst[tid] = bfloat16_t(src[tid]);
+    dst[tid] = qs_i32_to_nbf16(src[tid]);
 }
 
 kernel void qs_cast_bf16_to_i32(

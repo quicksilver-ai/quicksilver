@@ -14,8 +14,8 @@ struct Fp8Block128Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;
-    QS_STATIC_CONSTEXPR qs_u32 block_n = 128u;
-    QS_STATIC_CONSTEXPR qs_u32 block_k = 128u;
+    QS_STATIC_CONSTEXPR qs_u32 block_n = QS_FP8_BLOCK128_N;
+    QS_STATIC_CONSTEXPR qs_u32 block_k = QS_FP8_BLOCK128_K;
 
     static constexpr qs_u32 tgp_stride(qs_u32 bk) {
         return bk + 8u;
@@ -24,7 +24,7 @@ struct Fp8Block128Bf16Loader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         const float v = qs_fmt_fp8_e4m3_to_f32(ctx.qs__op_w_fp8[ctx.col_idx]) * ctx.qs__op_w_scales[ctx.group_idx];
-        return qs_f32_to_bf16_rne(v);
+        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -123,28 +123,28 @@ struct Fp8Block128Bf16Loader {
             const uchar4 c2 = as_type<uchar4>(r.w4.z);
             const uchar4 c3 = as_type<uchar4>(r.w4.w);
             const vec<bfloat, 4> b0(
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c0.x) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c0.y) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c0.z) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c0.w) * sc)
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c0.x) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c0.y) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c0.z) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c0.w) * sc)
             );
             const vec<bfloat, 4> b1(
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c1.x) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c1.y) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c1.z) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c1.w) * sc)
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c1.x) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c1.y) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c1.z) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c1.w) * sc)
             );
             const vec<bfloat, 4> b2(
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c2.x) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c2.y) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c2.z) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c2.w) * sc)
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c2.x) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c2.y) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c2.z) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c2.w) * sc)
             );
             const vec<bfloat, 4> b3(
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c3.x) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c3.y) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c3.z) * sc),
-                bfloat(qs_fmt_fp8_e4m3_to_f32(c3.w) * sc)
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c3.x) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c3.y) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c3.z) * sc),
+                qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c3.w) * sc)
             );
             dst_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
             dst_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));

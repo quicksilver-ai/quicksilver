@@ -129,10 +129,10 @@ struct BlockQuantConvDispatch<true, StaticK> {
 #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i) {
                 const char4 c = as_type<char4>(ws_arr[i]);
-                const uint q0 = uint(metal::clamp(int(metal::rint((float(c.x) * s_blk - qb_f) * inv_s)), 0, 3));
-                const uint q1 = uint(metal::clamp(int(metal::rint((float(c.y) * s_blk - qb_f) * inv_s)), 0, 3));
-                const uint q2 = uint(metal::clamp(int(metal::rint((float(c.z) * s_blk - qb_f) * inv_s)), 0, 3));
-                const uint q3 = uint(metal::clamp(int(metal::rint((float(c.w) * s_blk - qb_f) * inv_s)), 0, 3));
+                const uint q0 = qs_quant_rne_u2((float(c.x) * s_blk - qb_f) * inv_s);
+                const uint q1 = qs_quant_rne_u2((float(c.y) * s_blk - qb_f) * inv_s);
+                const uint q2 = qs_quant_rne_u2((float(c.z) * s_blk - qb_f) * inv_s);
+                const uint q3 = qs_quant_rne_u2((float(c.w) * s_blk - qb_f) * inv_s);
                 const uint byte_v = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
                 p_word |= (byte_v << (i * 8));
             }
@@ -192,14 +192,14 @@ struct BlockQuantConvDispatch<false, StaticK> {
             for (int half_idx = 0; half_idx < 2; ++half_idx) {
                 const char4 ca = as_type<char4>(ws_arr[half_idx * 2 + 0]);
                 const char4 cb = as_type<char4>(ws_arr[half_idx * 2 + 1]);
-                const uint q0 = uint(metal::clamp(int(metal::rint(float(ca.x) * inv_s)), -7, 7) + 8);
-                const uint q1 = uint(metal::clamp(int(metal::rint(float(ca.y) * inv_s)), -7, 7) + 8);
-                const uint q2 = uint(metal::clamp(int(metal::rint(float(ca.z) * inv_s)), -7, 7) + 8);
-                const uint q3 = uint(metal::clamp(int(metal::rint(float(ca.w) * inv_s)), -7, 7) + 8);
-                const uint q4 = uint(metal::clamp(int(metal::rint(float(cb.x) * inv_s)), -7, 7) + 8);
-                const uint q5 = uint(metal::clamp(int(metal::rint(float(cb.y) * inv_s)), -7, 7) + 8);
-                const uint q6 = uint(metal::clamp(int(metal::rint(float(cb.z) * inv_s)), -7, 7) + 8);
-                const uint q7 = uint(metal::clamp(int(metal::rint(float(cb.w) * inv_s)), -7, 7) + 8);
+                const uint q0 = qs_quant_rne_s4_bias8(float(ca.x) * inv_s);
+                const uint q1 = qs_quant_rne_s4_bias8(float(ca.y) * inv_s);
+                const uint q2 = qs_quant_rne_s4_bias8(float(ca.z) * inv_s);
+                const uint q3 = qs_quant_rne_s4_bias8(float(ca.w) * inv_s);
+                const uint q4 = qs_quant_rne_s4_bias8(float(cb.x) * inv_s);
+                const uint q5 = qs_quant_rne_s4_bias8(float(cb.y) * inv_s);
+                const uint q6 = qs_quant_rne_s4_bias8(float(cb.z) * inv_s);
+                const uint q7 = qs_quant_rne_s4_bias8(float(cb.w) * inv_s);
                 packed_u32[q * 2 + half_idx] =
                     q0 | (q1 << 4) | (q2 << 8) | (q3 << 12) |
                     (q4 << 16) | (q5 << 20) | (q6 << 24) | (q7 << 28);

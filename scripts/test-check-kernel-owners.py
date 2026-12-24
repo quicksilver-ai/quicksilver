@@ -82,13 +82,26 @@ def main() -> int:
         assert any("EXEMPT-ENTRY-NO-K-OWNER[sigmoid]" in e for e in errs), f"missing sigmoid K-owner failure: {errs}"
         assert any("EXEMPT-ENTRY-NO-K-OWNER[argmax]" in e for e in errs), f"missing argmax K-owner failure: {errs}"
 
-    # 3. Owner file qs_kernel.h and E1 reference tree are exempt.
+    # 3. Owner header (`qs_kernel.h`) and E1 reference tree are exempt; `qs_rope_math.h` is exempt
+    #    ONLY for `to_bf16` (other families inside `qs_rope_math.h` and all other headers under
+    #    `packages/groups/common/include/` still fail).
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         make_fixture(root, mod.OWNER_HEADER, "inline float qs_safe_sigmoid(float x) { return x; }\n")
+        make_fixture(root, "packages/groups/common/include/qs_rope_math.h", "inline bfloat qs_rope_df_to_bf16(float x) { return bfloat(x); }\n")
         make_fixture(root, "packages/groups/qwen4/reference/ref.metal", "inline float qs_safe_sigmoid(float x) { return x; }\n")
         errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
-        assert not errs, f"owner header and E1 must be exempt: {errs}"
+        assert not errs, f"owner headers and E1 must be exempt: {errs}"
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_fixture(root, "packages/groups/common/include/qs_rope_math.h", "inline float rogue_sigmoid(float x) { return x; }\n")
+        errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
+        assert any("NAME-BAN[sigmoid]" in e for e in errs), f"qs_rope_math.h must still be checked for non-to_bf16 families: {errs}"
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_fixture(root, "packages/groups/common/include/other_helper.h", "inline bfloat rogue_to_bf16(float x) { return bfloat(x); }\n")
+        errs = mod.check_repo(root, enabled_families=("to_bf16",), e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
+        assert any("NAME-BAN[to_bf16]" in e for e in errs), f"non-owner header under common/include must be checked: {errs}"
 
     # 4. E2 hash tampering fails.
     with tempfile.TemporaryDirectory() as td:
@@ -130,7 +143,10 @@ def main() -> int:
         errs = mod.check_repo(root, enabled_families=(), e2_hashes={}, check_e2=False, require_ctrl_tsv=True)
         assert not errs, f"_turbonax with active CTRL_FIDELITY.tsv ID should pass: {errs}"
 
-    # 6. Live repository passes with ENABLED_FAMILIES, pinned E2 hashes, and live CTRL_FIDELITY.tsv.
+    # 6. All 19 families are enabled, and live repository passes with pinned E2 hashes and live CTRL_FIDELITY.tsv.
+    assert set(mod.ENABLED_FAMILIES) == set(mod.ALL_FAMILIES), (
+        f"expected all families enabled: missing {set(mod.ALL_FAMILIES) - set(mod.ENABLED_FAMILIES)}"
+    )
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     live_errs = mod.check_repo(repo_root)
     assert not live_errs, f"live repo check failed: {live_errs}"

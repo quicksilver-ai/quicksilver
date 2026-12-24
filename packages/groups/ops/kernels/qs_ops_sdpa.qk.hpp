@@ -437,7 +437,7 @@ kernel void qs_flash_sdpa_prefill_portable_bf16(
         acc[i] = 0.0f;
     }
 
-    const float scale_log2 = p.scale * 1.4426950408889634f;
+    const float scale_log2 = p.scale * QS_LOG2E_F;
     float m_max = -INFINITY;
     float l_sum = 0.0f;
 

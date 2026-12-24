@@ -16,7 +16,7 @@
 #define QS_ATTN_CONST static constant constexpr const
 #define QS_ATTN_UNROLL _Pragma("clang loop unroll(full)")
 #define QS_ATTN_NO_UNROLL _Pragma("clang loop unroll(disable)")
-#define QS_ATTN_LOG2E_F 1.4426950408889634f
+#define QS_ATTN_LOG2E_F QS_LOG2E_F
 
 // Safe iteration over valid cooperative-tensor elements owned by the current thread.
 #define QS_ATTN_FOR_HELD(c, i, row, col)                                                     \
@@ -129,6 +129,7 @@ struct MulOp {
 struct Exp2SubOp {
   template <typename T>
   METAL_FUNC static constexpr T apply(T x, T y) {
+    static_assert(metal::is_same_v<T, float>, "Exp2SubOp requires float tile (qs_fast_exp2_f32)");
     return (y <= T(-1e30f)) ? T(0) : T(qs_fast_exp2_f32(float(x - y)));
   }
 };

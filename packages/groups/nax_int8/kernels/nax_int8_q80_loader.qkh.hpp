@@ -58,7 +58,7 @@ struct GgufQ80Int8TgpWeightLoader {
             );
             if (n_global < N) {
                 const size_t blk_idx = (size_t)n_global * nb_total + k_blk;
-                const size_t src_off = blk_idx * 34ul + 2ul + k_in_blk + (size_t)k_ch * 16u;
+                const size_t src_off = blk_idx * (size_t)QS_BLOCK_BYTES_GGUF_Q8_0 + 2ul + k_in_blk + (size_t)k_ch * 16u;
                 const device qs_u16* src_u16 = reinterpret_cast<const device qs_u16*>(base_u8 + src_off);
                 const uint w0 = (uint)src_u16[0] | ((uint)src_u16[1] << 16u);
                 const uint w1 = (uint)src_u16[2] | ((uint)src_u16[3] << 16u);

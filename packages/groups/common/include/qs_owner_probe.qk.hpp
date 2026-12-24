@@ -34,6 +34,17 @@ QS_KERNEL qs_probe_f16_to_f32(
     out_f32_bits[idx] = qs_f32_to_bits(qs_f16_to_f32(h));
 }
 
+QS_KERNEL qs_probe_f16_bits_to_f32_hw(
+    QS_BUF_IN(qs_u16, in_bits, 0),
+    QS_BUF_OUT(qs_u32, out_f32_bits, 1),
+    QS_PARAM(QsOwnerProbeParams, p, 2)
+    QS_METAL_GRID2_ATTRS
+) {
+    const qs_u32 idx = QS_GRID2_X();
+    if (idx >= p.count) return;
+    out_f32_bits[idx] = qs_f32_to_bits(qs_f16_bits_to_f32_hw(in_bits[idx]));
+}
+
 QS_KERNEL qs_probe_f32_to_bf16_rne(
     QS_BUF_IN(qs_u32, in_bits, 0),
     QS_BUF_OUT(qs_u16, out_bf16, 1),
@@ -78,7 +89,7 @@ QS_KERNEL qs_probe_round_rne_clamp_i8(
     out_q[idx] = qs_round_rne_clamp_i8(qs_bits_to_f32(in_bits[idx]));
 }
 
-QS_KERNEL qs_probe_quant_i8_elem(
+QS_KERNEL qs_probe_round_rne_clamp_i8_turbonax(
     QS_BUF_IN(qs_u32, in_bits, 0),
     QS_BUF_OUT(qs_i8, out_q, 1),
     QS_PARAM(QsOwnerProbeParams, p, 2)
@@ -86,7 +97,40 @@ QS_KERNEL qs_probe_quant_i8_elem(
 ) {
     const qs_u32 idx = QS_GRID2_X();
     if (idx >= p.count) return;
-    out_q[idx] = qs_fwht::quant_i8_elem(qs_bits_to_f32(in_bits[idx]));
+    out_q[idx] = qs_round_rne_clamp_i8_turbonax(qs_bits_to_f32(in_bits[idx]));
+}
+
+QS_KERNEL qs_probe_quant_rne_u2(
+    QS_BUF_IN(qs_u32, in_bits, 0),
+    QS_BUF_OUT(qs_u32, out_q, 1),
+    QS_PARAM(QsOwnerProbeParams, p, 2)
+    QS_METAL_GRID2_ATTRS
+) {
+    const qs_u32 idx = QS_GRID2_X();
+    if (idx >= p.count) return;
+    out_q[idx] = qs_quant_rne_u2(qs_bits_to_f32(in_bits[idx]));
+}
+
+QS_KERNEL qs_probe_quant_rne_s4_bias8(
+    QS_BUF_IN(qs_u32, in_bits, 0),
+    QS_BUF_OUT(qs_u32, out_q, 1),
+    QS_PARAM(QsOwnerProbeParams, p, 2)
+    QS_METAL_GRID2_ATTRS
+) {
+    const qs_u32 idx = QS_GRID2_X();
+    if (idx >= p.count) return;
+    out_q[idx] = qs_quant_rne_s4_bias8(qs_bits_to_f32(in_bits[idx]));
+}
+
+QS_KERNEL qs_probe_i32_to_nbf16(
+    QS_BUF_IN(qs_i32, in_i32, 0),
+    QS_BUF_OUT(qs_u16, out_bf16, 1),
+    QS_PARAM(QsOwnerProbeParams, p, 2)
+    QS_METAL_GRID2_ATTRS
+) {
+    const qs_u32 idx = QS_GRID2_X();
+    if (idx >= p.count) return;
+    out_bf16[idx] = qs_nbf16_to_bf16(qs_i32_to_nbf16(in_i32[idx])).bits;
 }
 
 QS_KERNEL qs_probe_float_order_f32(

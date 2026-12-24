@@ -176,3 +176,33 @@ pub const QuantFormat = enum {
         return @tagName(self);
     }
 };
+
+/// 2D block-scaled split-tensor weight geometry (distinct from 1D packed `QuantFormat` blocks; #922 PD10).
+pub const Block2dFormatSpec = struct {
+    name: []const u8,
+    block_n: usize,
+    block_k: usize,
+    elem_bytes: usize,
+    scale_bytes: usize,
+
+    pub fn blockElems(self: Block2dFormatSpec) usize {
+        return self.block_n * self.block_k;
+    }
+
+    pub fn blockBytes(self: Block2dFormatSpec) usize {
+        return self.blockElems() * self.elem_bytes + self.scale_bytes;
+    }
+};
+
+/// DeepSeek / Qwen4 2D 128x128 block-scaled OCP FP8 E4M3FN weights (`[N, K] u8` + `[ceil(N/128), ceil(K/128)] f32`),
+/// distinct from 1D 132-byte `QuantFormat.fp8_e4m3`. Single owner for `Fp8Block128Bf16Loader` & `QS_FP8_BLOCK128_{N,K}`.
+pub const FP8_E4M3_BLOCK128X128: Block2dFormatSpec = .{
+    .name = "fp8_e4m3_block128x128",
+    .block_n = 128,
+    .block_k = 128,
+    .elem_bytes = 1,
+    .scale_bytes = 4,
+};
+
+/// Wave-2 HINT4XL table-lookup record size: 128B nibbles + 16B u8 group selectors + 4B F32 row scale.
+pub const HINT4XL_RECORD_BYTES: usize = 148;

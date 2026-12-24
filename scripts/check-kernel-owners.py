@@ -27,6 +27,12 @@ import re
 import sys
 
 OWNER_HEADER = "packages/groups/common/include/qs_kernel.h"
+# Sibling common owner header family exemptions (#922 Ruling 3: double-float deterministic
+# RoPE math owns `qs_rope_df_to_bf16` and stays separate from `qs_kernel.h`, but remains
+# checked against all other 18 owner families so rogue copies in `qs_rope_math.h` fail).
+SIBLING_OWNER_FAMILY_EXEMPTIONS: dict[str, frozenset[str]] = {
+    "packages/groups/common/include/qs_rope_math.h": frozenset({"to_bf16"}),
+}
 CTRL_FIDELITY_PATH = "packages/groups/qwen4/reference/CTRL_FIDELITY.tsv"
 E1_PREFIX = "packages/groups/qwen4/reference/"
 
@@ -46,9 +52,8 @@ E2_PINNED_HASHES: dict[str, str] = {
         "b157c7f9fe312ff6f4abad8dc5beff9bd1a4e385966103b0e3589cf8392e2dbf",
 }
 
-# Families turned ON through PR 1b (zero violations under BOTH non-kernel definitions
-# and the Design Section 7 exempt-kernel K-owner rule). Remaining family (`to_bf16`)
-# turns ON in PR 4 once `qs_rope_math.h` is registered and `qs_ops_copy.qk.hpp` is migrated.
+# All 19 design section 7 name families turned ON (zero violations under BOTH
+# non-kernel definitions and the Design Section 7 exempt-kernel K-owner rule).
 ENABLED_FAMILIES: tuple[str, ...] = (
     "e2m1",
     "e8m0",
@@ -67,6 +72,7 @@ ENABLED_FAMILIES: tuple[str, ...] = (
     "sort_key",
     "argmax",
     "topk",
+    "to_bf16",
     "to_i8",
 )
 
@@ -112,8 +118,8 @@ FAMILY_K_OWNERS: dict[str, tuple[str, ...]] = {
     "sort_key": ("qs_f32_to_ord", "qs_f32_sort_key_mlx", "qs_i32_to_ord"),
     "argmax": ("QS_GREEDY_ARGMAX_", "qs_argmax_"),
     "topk": ("qs_topk_", "qs_f32_to_ord"),
-    "to_bf16": ("qs_f32_to_bf16", "qs_bf16_from_f32"),
-    "to_i8": ("qs_round_rne_clamp_i8", "quant_i8_elem"),
+    "to_bf16": ("qs_f32_to_bf16", "qs_bf16_from_f32", "qs_f32_to_nbf16", "qs_i32_to_nbf16"),
+    "to_i8": ("qs_round_rne_clamp_i8",),
     "levels": ("qs_fmt_e2m1_",),
 }
 
@@ -298,9 +304,13 @@ def check_repo(
         text = (repo_root / rel).read_text(encoding="utf-8")
         clean = strip_comments(text)
 
+        exempt_fams = SIBLING_OWNER_FAMILY_EXEMPTIONS.get(rel, frozenset())
+
         for line, kind, name in find_definitions(text):
             norm = name.lower()
             for fam in enabled_families:
+                if fam in exempt_fams:
+                    continue
                 if fam in norm:
                     errors.append(
                         f"NAME-BAN[{fam}]: {rel}:{line}: {kind} '{name}' must live in {OWNER_HEADER}"
@@ -309,6 +319,8 @@ def check_repo(
         for line, kname, body in find_kernel_entries(text):
             norm = kname.lower()
             for fam in enabled_families:
+                if fam in exempt_fams:
+                    continue
                 if fam in norm:
                     owners = FAMILY_K_OWNERS.get(fam, ())
                     if not any(re.search(rf"\b{re.escape(ow)}[A-Za-z0-9_]*\s*\(", body) for ow in owners):
