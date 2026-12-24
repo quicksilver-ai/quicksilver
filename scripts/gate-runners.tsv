@@ -23,7 +23,7 @@ scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-lin
 scripts/check-kernel-groups-aot.sh	ci:ci.yml:macos-ci:gpu,ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir	always	kernel-groups	-
 scripts/check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-license.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
-scripts/check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	pull_request	air-equiv	-
+scripts/check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	always	air-equiv	-
 scripts/check-math-order.sh	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/check-metal-backend-files.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:quickpack-linux	always	quickpack	-
 scripts/check-mlx-abi.sh	ci:ci.yml:macos-ci:parity	always	metal	-
@@ -43,7 +43,7 @@ scripts/sync-mlx-stock-metal.py	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/test-adapters.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
-scripts/test-check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	pull_request	air-equiv	-
+scripts/test-check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	always	air-equiv	-
 scripts/test-check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-consumer-fixture.sh	ci:ci.yml:macos-ci:package-graph	always	ci	-
 scripts/test-cuda-recipe.sh	manual	-	cuda-rdna	Parked with CUDA/RDNA scope deferral (requires CUDA hardware / recipe target)
