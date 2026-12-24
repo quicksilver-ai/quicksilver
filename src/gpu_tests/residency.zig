@@ -2882,20 +2882,29 @@ test "gpu: a = mlx_slice_update(a, ...) writes in place, and copies while anythi
         };
         try std.testing.expectEqual(@as(c_int, 0), rc);
 
-        const whole = holder == .update_is_self;
+        const rev_self = holder == .update_is_self;
         const u = switch (holder) {
             .update_is_view => held,
             .update_is_self => a,
             else => upd,
         };
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&a, a, u, if (whole) &zero else &start, 4, if (whole) &sh else &stop, 4, &step, 4, gs));
+        // Reversing `a` into itself (`step = -1` on axis 2) cannot use the whole-slice return
+        // shortcut (`ops.cpp:910-913`) and would clobber rows if donated in place.
+        const rev_start = [_]c_int{ 0, 0, 63, 0 };
+        const rev_stop = [_]c_int{ 1, 2, -65, 32 };
+        const rev_step = [_]c_int{ 1, 1, -1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&a, a, u, if (rev_self) &rev_start else &start, 4, if (rev_self) &rev_stop else &stop, 4, if (rev_self) &rev_step else &step, 4, gs));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(a)); // a held source is updated at the eval
         const after = m.arrayTensorForTest(a).?.mtlBuf().?;
         // mlx_copy wrote its own buffer, so it does not hold a's.
         try std.testing.expectEqual(holder == .none or holder == .copy, before == after);
 
         var want = init;
-        if (!whole) for (0..2) |c| for (0..32) |x| {
+        if (rev_self) {
+            for (0..2) |c| for (0..64) |r| for (0..32) |x| {
+                want[(c * 64 + (63 - r)) * 32 + x] = init[(c * 64 + r) * 32 + x];
+            };
+        } else for (0..2) |c| for (0..32) |x| {
             const at = (c * 64 + 5) * 32 + x;
             want[at] = if (holder == .update_is_view) init[at - 32] else -1.0;
         };

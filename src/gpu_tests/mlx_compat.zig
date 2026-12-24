@@ -530,7 +530,17 @@ test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vector
         var full_upd = m.mlx_array_new();
         defer _ = m.mlx_array_free(full_upd);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&full_upd, a_raw, b_raw, &st2, 2, &sp2, 2, &sr2, 2, s));
-        try std.testing.expectEqualSlices(u16, &h_b, m.mlx_array_data_bfloat16(full_upd).?[0 .. 4 * 8]);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(full_upd));
+        // Stock `ops.cpp:910-913`: whole-array slice_update returns `upd` itself (preserving its strides).
+        const fu_st = m.mlx_array_strides(full_upd);
+        const b_st = m.mlx_array_strides(b_raw);
+        try std.testing.expectEqualSlices(usize, b_st[0..2], fu_st[0..2]);
+        const fu_ptr = m.mlx_array_data_bfloat16(full_upd).?;
+        for (0..4) |r| {
+            for (0..8) |c| {
+                try std.testing.expectEqual(h_b[r * 8 + c], fu_ptr[r * fu_st[0] + c * fu_st[1]]);
+            }
+        }
         try case_c.finish();
     }
 
@@ -11171,6 +11181,96 @@ test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on
         var got_f: f32 = 0;
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got_f, arr_sum));
         try std.testing.expectEqual(@as(u32, @bitCast(ref_f)), @as(u32, @bitCast(got_f)));
+    }
+}
+
+test "gpu: #1441 where keeps a transposed layout; slice_update over the whole array is the update itself (ops.cpp:910-913)" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+
+    var raw_vals: [24]f32 = undefined;
+    for (&raw_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 10)) * 0.25;
+    const base = test_operands.mlxValues(&raw_vals, &[_]c_int{ 6, 4 }, .float32);
+    defer _ = m.mlx_array_free(base);
+    var trans = m.mlx_array_new();
+    defer _ = m.mlx_array_free(trans);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&trans, base, s));
+
+    // 1. where(trans > 0, trans, -trans): all three operands share the transposed strides [1, 4], so
+    //    the result keeps them (set_ternary_op_output_data).
+    {
+        const zero = test_operands.mlxValues(&[_]f32{0.0}, &[_]c_int{1}, .float32);
+        defer _ = m.mlx_array_free(zero);
+        var cond = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cond);
+        var neg_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(neg_t);
+        var w = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_greater(&cond, trans, zero, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_negative(&neg_t, trans, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_where(&w, cond, trans, neg_t, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(w));
+        try expectLayout(w, &[_]c_int{ 4, 6 }, &[_]usize{ 1, 4 });
+    }
+
+    // 2. slice_update over all of a pooled row-major [4, 6] source with a transposed update: the result has the
+    //    update's strides and values, and assigning it back to the source handle does not write in place.
+    var src_vals: [24]f32 = undefined;
+    for (&src_vals, 0..) |*v, i| v.* = 100.0 + @as(f32, @floatFromInt(i));
+    {
+        const src_init = test_operands.mlxValues(&src_vals, &[_]c_int{ 4, 6 }, .float32);
+        defer _ = m.mlx_array_free(src_init);
+        var src = m.mlx_array_new();
+        defer _ = m.mlx_array_free(src);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&src, src_init, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+        const st = [_]c_int{ 0, 0 };
+        const sp = [_]c_int{ 4, 6 };
+        const sd = [_]c_int{ 1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&src, src, trans, &st, 2, &sp, 2, &sd, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(src));
+        try expectLayout(src, &[_]c_int{ 4, 6 }, &[_]usize{ 1, 4 });
+        var eq = m.mlx_array_new();
+        defer _ = m.mlx_array_free(eq);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&eq, src, trans, false, s));
+        var same = false;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_bool(&same, eq));
+        try std.testing.expect(same);
+    }
+
+    // 3. A step larger than a size-1 axis still covers it (normalize_slice), so the result is the update
+    //    too: [1, 4, 6] with the update's strides [_, 1, 4], not a row-major copy.
+    {
+        const src = test_operands.mlxValues(&src_vals, &[_]c_int{ 1, 4, 6 }, .float32);
+        defer _ = m.mlx_array_free(src);
+        var upd3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(upd3);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_expand_dims(&upd3, trans, 0, s));
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, upd3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, 6 }, 3, &[_]c_int{ 3, 1, 1 }, 3, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const os = m.mlx_array_strides(out);
+        try std.testing.expectEqual(@as(usize, 1), os[1]);
+        try std.testing.expectEqual(@as(usize, 4), os[2]);
+    }
+
+    // 4. A negative step is never "the whole array" in MLX: the result is a SliceUpdate on a copy of the
+    //    row-major source, so it is row-major and holds the update reversed along axis 0.
+    {
+        const src = test_operands.mlxValues(&src_vals, &[_]c_int{ 4, 6 }, .float32);
+        defer _ = m.mlx_array_free(src);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, trans, &[_]c_int{ -1, 0 }, 2, &[_]c_int{ -5, 6 }, 2, &[_]c_int{ -1, 1 }, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try expectLayout(out, &[_]c_int{ 4, 6 }, &[_]usize{ 6, 1 });
+        const got = m.mlx_array_data_float32(out) orelse return error.NullData;
+        // trans[i][j] = base[j][i] = raw_vals[j * 4 + i]; out[3 - i][j] = trans[i][j].
+        for (0..4) |i| for (0..6) |j| {
+            try std.testing.expectEqual(raw_vals[j * 4 + i], got[(3 - i) * 6 + j]);
+        };
     }
 }
 
