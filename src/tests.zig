@@ -16997,6 +16997,7 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
             const f = m.mlx_array_new_data(&vals, &[_]c_int{4}, 1, .float64);
             defer _ = m.mlx_array_free(f);
             self.inner_rc = m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new());
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
             res.* = m.mlx_vector_array_new();
             return self.ret_rc;
         }
@@ -17027,7 +17028,7 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         try std.testing.expect(m.errorPending());
     }
 
-    // (b) Direct closure: failing inner mlx_reshape, closure returns -1 -> rc==-1, calls==1 (no duplicate fallback).
+    // (b) Direct closure: failing inner mlx_reshape, closure returns -1 -> mlx-c normalizes to rc==1, calls==1 (no duplicate fallback).
     {
         var cctx: ClosureCtx = .{ .ret_rc = -1 };
         const cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
@@ -17036,14 +17037,14 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         defer _ = m.mlx_vector_array_free(out_v);
         cap.reset();
         const rc = m.mlx_closure_apply(&out_v, cls, empty_in);
-        try std.testing.expectEqual(@as(c_int, -1), rc);
+        try std.testing.expectEqual(@as(c_int, 1), rc);
         try std.testing.expect(cctx.saw_no_frame);
         try std.testing.expect(cctx.inner_rc != 0);
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
     }
 
-    // (c) Compiled closure (mlx_compile -> mlx_closure_apply): both ret_rc==0 and ret_rc==-1.
+    // (c) Compiled closure (mlx_compile -> mlx_closure_apply): ret_rc==0 -> 0, ret_rc==-1 -> 1 (mlx-c).
     for ([_]c_int{ 0, -1 }) |ret_rc| {
         var cctx: ClosureCtx = .{ .ret_rc = ret_rc };
         const raw_cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
@@ -17055,7 +17056,7 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
         defer _ = m.mlx_vector_array_free(out_v);
         cap.reset();
         const rc = m.mlx_closure_apply(&out_v, comp_cls, empty_in);
-        try std.testing.expectEqual(ret_rc, rc);
+        try std.testing.expectEqual(if (ret_rc == 0) @as(c_int, 0) else @as(c_int, 1), rc);
         try std.testing.expect(cctx.saw_no_frame);
         try std.testing.expect(cctx.inner_rc != 0);
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
@@ -17227,38 +17228,148 @@ test "#1450: fallible handle constructors, closure rc, re-entrant handler, long 
         try std.testing.expectEqualStrings("CommandBufferExecutionFailed: gpu timeout", cap.msg());
     }
 
-    // Item 3: mlx_closure_apply records non-zero closure rc when closure made no failing MLX call.
+    // Item 3: mlx_closure_apply matches mlx-c: normalizes non-zero callback return to 1, frees
+    // any callback output leaving caller's `out_v` untouched, records mlx-c's text when no inner
+    // MLX call failed, and rejects null input vectors before invoking the callback.
     {
         const PureFailClosure = struct {
-            fn fun(_: *m.mlx_vector_array, _: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-                const code: *const c_int = @ptrCast(@alignCast(payload.?));
-                return code.*;
+            code: c_int,
+            called: usize = 0,
+            fn fun(res: *m.mlx_vector_array, _: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(payload.?));
+                self.called += 1;
+                const a = m.mlx_array_new_int(99);
+                defer _ = m.mlx_array_free(a);
+                if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+                res.* = m.mlx_vector_array_new_value(a);
+                return self.code;
             }
         };
         const empty_in = m.mlx_vector_array_new();
         defer _ = m.mlx_vector_array_free(empty_in);
-        var out_v = m.mlx_vector_array_new();
+        const sentinel = m.mlx_array_new_int(42);
+        defer _ = m.mlx_array_free(sentinel);
+        var out_v = m.mlx_vector_array_new_value(sentinel);
         defer _ = m.mlx_vector_array_free(out_v);
+        const orig_ctx = out_v.ctx;
 
-        var code_direct: c_int = -7;
-        const cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &code_direct, null);
+        var st_direct: PureFailClosure = .{ .code = -7 };
+        const cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &st_direct, null);
         defer _ = m.mlx_closure_free(cls);
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -7), m.mlx_closure_apply(&out_v, cls, empty_in));
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, cls, empty_in));
+        try std.testing.expectEqual(@as(usize, 1), st_direct.called);
+        try std.testing.expectEqual(orig_ctx, out_v.ctx);
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
-        try std.testing.expectEqualStrings("mlx_closure_apply: closure returned -7", cap.msg());
+        try std.testing.expectEqualStrings("mlx_closure returned a non-zero value", cap.msg());
         try std.testing.expect(m.errorPending());
 
-        var code_comp: c_int = -5;
-        const raw_cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &code_comp, null);
+        // Null input vector fails with rc 1 before entering callback (direct).
+        st_direct.called = 0;
+        cap.reset();
+        const null_in: m.mlx_vector_array = .{ .ctx = null };
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, cls, null_in));
+        try std.testing.expectEqual(@as(usize, 0), st_direct.called);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_vector_array", cap.msg());
+
+        var st_comp: PureFailClosure = .{ .code = -5 };
+        const raw_cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &st_comp, null);
         defer _ = m.mlx_closure_free(raw_cls);
         var comp_cls: m.mlx_closure = .{};
         defer _ = m.mlx_closure_free(comp_cls);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp_cls, raw_cls, false));
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -5), m.mlx_closure_apply(&out_v, comp_cls, empty_in));
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, comp_cls, empty_in));
+        try std.testing.expectEqual(@as(usize, 1), st_comp.called);
+        try std.testing.expectEqual(orig_ctx, out_v.ctx);
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
-        try std.testing.expectEqualStrings("mlx_closure_apply: closure returned -5", cap.msg());
+        try std.testing.expectEqualStrings("mlx_closure returned a non-zero value", cap.msg());
+
+        // Null input vector fails with rc 1 before entering callback (compiled).
+        st_comp.called = 0;
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_closure_apply(&out_v, comp_cls, null_in));
+        try std.testing.expectEqual(@as(usize, 0), st_comp.called);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_vector_array", cap.msg());
+
+        // Callback receives a fresh non-null empty vector (mlx-c closure.cpp:45,78-79), so
+        // append-style callbacks work on both direct and compiled closures.
+        const AppendClosure = struct {
+            fn fun(res: *m.mlx_vector_array, _: m.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+                if (m.mlx_vector_array_size(res.*) != 0) return 1;
+                const y = m.mlx_array_new_int(123);
+                defer _ = m.mlx_array_free(y);
+                return m.mlx_vector_array_append_value(res.*, y);
+            }
+        };
+        {
+            const app_cls = m.mlx_closure_new_func_payload(&AppendClosure.fun, null, null);
+            defer _ = m.mlx_closure_free(app_cls);
+            var app_comp: m.mlx_closure = .{};
+            defer _ = m.mlx_closure_free(app_comp);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&app_comp, app_cls, false));
+            for ([_]m.mlx_closure{ app_cls, app_comp }) |c_handle| {
+                var app_out = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(app_out);
+                cap.reset();
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&app_out, c_handle, empty_in));
+                try std.testing.expectEqual(@as(usize, 0), cap.calls);
+                try std.testing.expectEqual(@as(usize, 1), m.mlx_vector_array_size(app_out));
+                var elem = m.mlx_array_new();
+                defer _ = m.mlx_array_free(elem);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&elem, app_out, 0));
+                var got_i: c_int = 0;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int32(&got_i, elem));
+                try std.testing.expectEqual(@as(c_int, 123), got_i);
+            }
+        }
+
+        // Map get on missing key returns 2 with no error; null map returns 1 with error (mlx-c map.cpp).
+        const amap = m.mlx_map_string_to_array_new();
+        defer _ = m.mlx_map_string_to_array_free(amap);
+        var got_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(got_arr);
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_map_string_to_array_get(&got_arr, amap, "absent"));
+        try std.testing.expectEqual(@as(usize, 0), cap.calls);
+        try std.testing.expect(!m.errorPending());
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_map_string_to_array_get(&got_arr, .{ .ctx = null }, "absent"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_map_string_to_array", cap.msg());
+
+        const smap = m.mlx_map_string_to_string_new();
+        defer _ = m.mlx_map_string_to_string_free(smap);
+        var got_str: [*:0]const u8 = "unchanged";
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_map_string_to_string_get(&got_str, smap, "absent"));
+        try std.testing.expectEqualStrings("unchanged", std.mem.span(got_str));
+        try std.testing.expectEqual(@as(usize, 0), cap.calls);
+        try std.testing.expect(!m.errorPending());
+        try std.testing.expectEqual(@as(c_int, 1), m.mlx_map_string_to_string_get(&got_str, .{ .ctx = null }, "absent"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("expected a non-empty mlx_map_string_to_string", cap.msg());
+
+        // random_split / random_split_num refuse empty / null key handles (mlx-c random.cpp:321-353).
+        const gpu_s = m.mlx_default_gpu_stream_new();
+        defer _ = m.mlx_stream_free(gpu_s);
+        const empty_key = m.mlx_array_new();
+        defer _ = m.mlx_array_free(empty_key);
+        var r0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r0);
+        var r1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r1);
+        for ([_]m.mlx_array{ empty_key, .{ .ctx = null } }) |k| {
+            cap.reset();
+            try std.testing.expect(m.mlx_random_split_num(&r0, k, 2, gpu_s) != 0);
+            try std.testing.expectEqual(@as(usize, 1), cap.calls);
+            try std.testing.expectEqualStrings("expected a non-empty mlx_array", cap.msg());
+            cap.reset();
+            try std.testing.expect(m.mlx_random_split(&r0, &r1, k, gpu_s) != 0);
+            try std.testing.expectEqual(@as(usize, 1), cap.calls);
+            try std.testing.expectEqualStrings("expected a non-empty mlx_array", cap.msg());
+        }
     }
 
     // Item 5: long inner message (>512 bytes) keeps outer op prefix and truncates cleanly at 1023 bytes.

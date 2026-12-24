@@ -344,7 +344,9 @@ pub fn clearRecoveredError() void {
 /// MLX's own error text: "[op] ..." from MLX, "expected a non-empty mlx_..." from mlx-c. Callers compare it,
 /// so it reaches the error handler as written.
 fn isMlxText(msg: []const u8) bool {
-    return std.mem.startsWith(u8, msg, "[") or std.mem.startsWith(u8, msg, "expected a non-empty mlx_");
+    return std.mem.startsWith(u8, msg, "[") or
+        std.mem.startsWith(u8, msg, "expected a non-empty mlx_") or
+        std.mem.eql(u8, msg, "mlx_closure returned a non-zero value");
 }
 
 /// True when this call already recorded MLX's text. As with a C++ throw, the first error is the one reported:
@@ -10690,18 +10692,43 @@ pub fn mlx_closure_free(cls: mlx_closure) callconv(.c) c_int {
 }
 
 pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) callconv(.c) c_int {
-    const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse return failOp("mlx_closure_apply", "invalid argument", &.{})));
+    const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse {
+        _ = failErr("expected a non-empty mlx_closure");
+        return 1;
+    }));
+    // Stock mlx-c (`closure.cpp:100`, `private/vector.h:48-53`) validates `input` before entering
+    // the callback so a null `mlx_vector_array` handle never reaches user code.
+    const in_vec: *VecArrayBox = @ptrCast(@alignCast(input.ctx orelse {
+        _ = failErr("expected a non-empty mlx_vector_array");
+        return 1;
+    }));
     const inner = cb.compiled_inner orelse {
+        // Stock mlx-c (`closure.cpp:45,78-79`) hands the callback a fresh empty vector (`mlx_vector_array_new_`).
+        var call_res = mlx_vector_array_new();
+        if (call_res.ctx == null) {
+            _ = failErr("expected a non-empty mlx_vector_array");
+            return 1;
+        }
         const seq_before = tls_err_commit_seq;
         const rc = blk: {
             const susp = SuspendedErrFrame.enter();
             defer susp.exit();
-            break :blk cb.fun(res, input, cb.payload);
+            break :blk cb.fun(&call_res, input, cb.payload);
         };
-        if (rc != 0 and tls_err_commit_seq == seq_before) {
-            _ = failErrFmt("mlx_closure_apply: closure returned {d}", .{rc});
+        if (rc != 0) {
+            if (call_res.ctx != null) _ = mlx_vector_array_free(call_res);
+            if (tls_err_commit_seq == seq_before) {
+                _ = failErr("mlx_closure returned a non-zero value");
+            }
+            return 1;
         }
-        return rc;
+        if (call_res.ctx == null) {
+            _ = failErr("expected a non-empty mlx_vector_array");
+            return 1;
+        }
+        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+        res.* = call_res;
+        return 0;
     };
 
     // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
@@ -10714,46 +10741,41 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     var in_boxes: [MAX_CACHED_ARGS]*ArrayBox = undefined;
     var n_in: usize = 0;
     var maybe_key: ?CompileCacheKey = null;
-    if (input.ctx) |vctx| {
-        const vec: *VecArrayBox = @ptrCast(@alignCast(vctx));
-        if (vec.items.items.len <= MAX_CACHED_ARGS) {
-            var key: CompileCacheKey = .{ .n_args = @intCast(vec.items.items.len) };
-            var key_ok = true;
-            for (vec.items.items, 0..) |item, i| {
-                const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
-                    key_ok = false;
-                    break;
-                }));
-                const ab = lb.asAnyBox();
-                if (ab.storage == .empty) {
-                    key_ok = false;
-                    break;
-                }
-                const dt = toQsDType(ab.logical_dtype) catch {
-                    key_ok = false;
-                    break;
-                };
-                in_boxes[i] = ab;
-                key.dtypes[i] = dt;
-                key.ndims[i] = ab.meta().ndim;
-                if (!cb.shapeless) {
-                    for (0..ab.meta().ndim) |d| key.shapes[i][d] = ab.meta().shape[d];
-                }
+    if (in_vec.items.items.len <= MAX_CACHED_ARGS) {
+        var key: CompileCacheKey = .{ .n_args = @intCast(in_vec.items.items.len) };
+        var key_ok = true;
+        for (in_vec.items.items, 0..) |item, i| {
+            const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
+                key_ok = false;
+                break;
+            }));
+            const ab = lb.asAnyBox();
+            if (ab.storage == .empty) {
+                key_ok = false;
+                break;
             }
-            if (key_ok) {
-                n_in = vec.items.items.len;
-                maybe_key = key;
+            const dt = toQsDType(ab.logical_dtype) catch {
+                key_ok = false;
+                break;
+            };
+            in_boxes[i] = ab;
+            key.dtypes[i] = dt;
+            key.ndims[i] = ab.meta().ndim;
+            if (!cb.shapeless) {
+                for (0..ab.meta().ndim) |d| key.shapes[i][d] = ab.meta().shape[d];
             }
         }
-    } else {
-        maybe_key = .{ .n_args = 0 };
+        if (key_ok) {
+            n_in = in_vec.items.items.len;
+            maybe_key = key;
+        }
     }
 
     // Trace-once fast path: reuse cached plan without re-invoking the user closure.
     if (maybe_key) |key| {
         if (cb.lookupPlan(key)) |plan| {
             if (executeCachedPlan(plan, in_boxes[0..n_in], res)) |cached_rc| {
-                return cached_rc;
+                return if (cached_rc == 0) 0 else 1;
             }
         }
     }
@@ -10800,11 +10822,10 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
         } else {
             tape.escaped = true;
         }
-    } else if (input.ctx) |vctx| {
-        const vec: *VecArrayBox = @ptrCast(@alignCast(vctx));
-        const n = @min(vec.items.items.len, MAX_CLOSURE_ARGS);
+    } else {
+        const n = @min(in_vec.items.items.len, MAX_CLOSURE_ARGS);
         for (0..n) |i| {
-            tape.closure_arg_ptrs[i] = @intFromPtr(vec.items.items[i].ctx);
+            tape.closure_arg_ptrs[i] = @intFromPtr(in_vec.items.items[i].ctx);
         }
         tape.closure_arg_len = n;
         tape.escaped = true;
@@ -10813,7 +10834,8 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     tls_compile_scope = tape;
     const rc = mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, call_input);
     tls_compile_scope = null;
-    return finishCompileTape(cb, tape, rc, res, maybe_key);
+    const fin_rc = finishCompileTape(cb, tape, rc, res, maybe_key);
+    return if (fin_rc == 0) 0 else 1;
 }
 
 pub fn mlx_disable_compile() callconv(.c) c_int {
@@ -10903,9 +10925,12 @@ pub fn mlx_map_string_to_array_insert(map: mlx_map_string_to_array, key: [*:0]co
 }
 
 pub fn mlx_map_string_to_array_get(value: *mlx_array, map: mlx_map_string_to_array, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_array_get", "null handle", &.{})));
-    const found = m.entries.get(std.mem.span(key)) orelse return failOp("mlx_map_string_to_array_get", "not found", &.{});
-    return mlx_array_set(value, found);
+    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse {
+        _ = failErr("expected a non-empty mlx_map_string_to_array");
+        return 1;
+    }));
+    const found = m.entries.get(std.mem.span(key)) orelse return 2;
+    return if (mlx_array_set(value, found) == 0) 0 else 1;
 }
 
 pub fn mlx_map_string_to_string_new() callconv(.c) mlx_map_string_to_string {
@@ -10953,8 +10978,11 @@ pub fn mlx_map_string_to_string_insert(map: mlx_map_string_to_string, key: [*:0]
 }
 
 pub fn mlx_map_string_to_string_get(value: *[*:0]const u8, map: mlx_map_string_to_string, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_string_get", "null handle", &.{})));
-    const found = m.entries.get(std.mem.span(key)) orelse return failOp("mlx_map_string_to_string_get", "not found", &.{});
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse {
+        _ = failErr("expected a non-empty mlx_map_string_to_string");
+        return 1;
+    }));
+    const found = m.entries.get(std.mem.span(key)) orelse return 2;
     value.* = found.ptr;
     return 0;
 }
@@ -15023,6 +15051,11 @@ pub fn mlx_median_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axe
 
 /// Stock's split(key, num) (random.cpp): bits of shape (num, 2), 4 bytes wide, from key.
 pub fn mlx_random_split_num(res: *mlx_array, key: mlx_array, num: c_int, s: mlx_stream) callconv(.c) c_int {
+    // Stock mlx-c (`random.cpp:327`) calls `mlx_array_get_(key)` unconditionally; an empty key
+    // handle fails rather than falling back to the default random sequence.
+    if (optionalDeviceBox("random_split", key)) |opt| {
+        if (opt == null) return failErr("expected a non-empty mlx_array");
+    } else |_| {}
     if (num < 0) return failErr("[random.split] num must not be negative");
     return mlx_random_bits(res, &[_]c_int{ num, 2 }, 2, 4, key, s);
 }
