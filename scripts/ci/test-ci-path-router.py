@@ -294,6 +294,7 @@ class CiPathRouterTests(unittest.TestCase):
 
         base_mac = {
             "EVENT_NAME": "pull_request",
+            "REF": "refs/pull/7/merge",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
             "RUN_MACOS": "false",
@@ -324,6 +325,7 @@ class CiPathRouterTests(unittest.TestCase):
         push_mac = {
             **base_mac,
             "EVENT_NAME": "push",
+            "REF": "refs/heads/main",
             "RUN_MACOS": "true",
             "PARITY_SCOPE": "full",
             "GPU_TEST_SCOPE": "full",
@@ -372,14 +374,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
         self.assertEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "schedule"}), 0)
 
-        # Only a full Mac run, or a tree a green batch already tested, may report the required check name. GitHub counts a
-        # skipped required check as passed, so the job must always run.
-        self.assertIn(
-            "    name: ${{ (github.event_name != 'pull_request' || github.run_attempt > 1"
-            " || needs.ci-plan.outputs.docs_only == 'true')"
-            " && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}\n",
-            macos_body,
-        )
+        # GitHub counts a skipped required check as passed, so the job must always run (test_25 covers its name).
         self.assertRegex(macos_body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
         # On a rerun of a pull request (docs-only apart) the batch verdict must run first and can fail the job.
         cond = "github.event_name == 'pull_request' && github.run_attempt > 1 && needs.ci-plan.outputs.docs_only != 'true'"
@@ -400,6 +395,8 @@ class CiPathRouterTests(unittest.TestCase):
                 0,
             )
 
+        # A batch push must run everything itself.
+        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "REF": "refs/heads/ci-batch/x"}), 0)
         # Non-PR events must fail closed if parity_scope or gpu_test_scope is not `full`,
         # or if batch_tree_verified is true on non-push/non-PR, or if batch_tree_verified=true with run_builds=true,
         # or if run_builds=false without batch_tree_verified=true.
@@ -408,7 +405,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "PARITY_SCOPE": "scoped"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "PARITY_SCOPE": ""}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "GPU_TEST_SCOPE": "bogus"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "merge_group"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "merge_group", "REF": "refs/heads/gh-readonly-queue/main/x"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "BATCH_TREE_VERIFIED": "false"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": "true"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_FAST_GATE": "skipped"}), 0)
@@ -444,6 +441,7 @@ class CiPathRouterTests(unittest.TestCase):
 
         base_lin = {
             "EVENT_NAME": "pull_request",
+            "REF": "refs/pull/7/merge",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
             "BATCH_TREE_VERIFIED": "false",
@@ -480,6 +478,7 @@ class CiPathRouterTests(unittest.TestCase):
         push_batch_verified_lin = {
             **docs_lin,
             "EVENT_NAME": "push",
+            "REF": "refs/heads/main",
             "BATCH_TREE_VERIFIED": "true",
         }
         self.assertEqual(run_agg(linux_script, base_lin), 0)
@@ -487,6 +486,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
         self.assertNotEqual(run_agg(linux_script, pr_batch_verified_lin), 0)
         self.assertEqual(run_agg(linux_script, push_batch_verified_lin), 0)
+        self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "REF": "refs/heads/ci-batch/x"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "BATCH_TREE_VERIFIED": "true"}), 0)
         # Non-PR events with run_builds=true must fail closed if any RUN_LINUX_* flag is false.
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "push"}), 0)
@@ -494,7 +494,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_LINUX_QPK": ""}), 0)
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "RES_QPK": "failure"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push"}), 0)
-        self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "EVENT_NAME": "merge_group"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "EVENT_NAME": "merge_group", "REF": "refs/heads/gh-readonly-queue/main/x"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
@@ -840,9 +840,10 @@ class CiPathRouterTests(unittest.TestCase):
                 "head_commit": {"tree_id": tree},
             }]
         }
-        good_jobs = lambda _rid: {"jobs": [
-            {"name": "build-and-test-macos", "conclusion": "success"},
+        good_jobs = lambda _rid: {"total_count": 3, "jobs": [
+            {"name": "macOS batch result", "conclusion": "success"},
             {"name": "fsopen Linux tests", "conclusion": "success"},
+            {"name": mod.MACOS_CI_JOB_NAME, "conclusion": "success", "steps": [{"conclusion": "success"}]},
         ]}
         good_statuses = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "success"}]
 
@@ -854,7 +855,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertFalse(mod.match_verified_batch_run(other_tree, good_runs, good_jobs, good_statuses)[0])
         non_batch = {"workflow_runs": [{**good_runs["workflow_runs"][0], "head_branch": "main"}]}
         self.assertFalse(mod.match_verified_batch_run(tree, non_batch, good_jobs, good_statuses)[0])
-        bad_jobs = lambda _rid: {"jobs": [{"name": "build-and-test-macos", "conclusion": "success"}]}
+        bad_jobs = lambda _rid: {"total_count": 2, "jobs": good_jobs(0)["jobs"][1:]}
         self.assertFalse(mod.match_verified_batch_run(tree, good_runs, bad_jobs, good_statuses)[0])
         bad_nax = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "pending"}]
         self.assertFalse(mod.match_verified_batch_run(tree, good_runs, good_jobs, bad_nax)[0])
@@ -1124,189 +1125,6 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("check_jit_alive", ci_text)
         self.assertIn("trap cleanup_jit EXIT", ci_text)
 
-    def test_22_verified_full_pr_reuse_on_ci_batch_and_fail_closed(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("ci_path_router_mod22", ROUTER)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        tree = "a" * 40
-        other_tree = "b" * 40
-        pr_sha = "c" * 40
-        repo_name = "quicksilver-ai/quicksilver"
-        good_receipt = mod.format_plan_receipt("pull_request", tree, "full", "full", True)
-
-        def make_jobs(
-            gpu_names=("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
-            overrides=None,
-            heavy_dylib_conclusion="success",
-        ):
-            overrides = overrides or {}
-            names = list(mod.PR_FULL_COMMON_JOBS) + list(gpu_names)
-            out = []
-            for idx, n in enumerate(names, start=100):
-                job = {"id": idx, "name": n, "conclusion": overrides.get(n, "success")}
-                if n == mod.MACOS_CPU_JOB_NAME:
-                    if heavy_dylib_conclusion is None:
-                        job["steps"] = []
-                    else:
-                        job["steps"] = [
-                            {
-                                "name": f"{mod.MACOS_HEAVY_DYLIB_STEP_PREFIX} (push or full-scope PR; full Linux suites run on every PR)",
-                                "conclusion": heavy_dylib_conclusion,
-                            }
-                        ]
-                out.append(job)
-            return {"jobs": out}
-
-        def make_runs(repo_full=repo_name, conclusion="success", event="pull_request"):
-            return {
-                "workflow_runs": [
-                    {
-                        "id": 9001,
-                        "event": event,
-                        "conclusion": conclusion,
-                        "head_sha": pr_sha,
-                        "head_repository": {"full_name": repo_full},
-                    }
-                ]
-            }
-
-        def make_consolidated_jobs(
-            overrides=None,
-            heavy_dylib_conclusion="success",
-            mac_pkg_conclusion="success",
-            portable_pkg_conclusion="success",
-            include_portable=True,
-        ):
-            overrides = overrides or {}
-            names = list(mod.PR_FULL_SHARED_JOBS) + [mod.MACOS_CI_JOB_NAME]
-            if include_portable:
-                names.append(mod.PORTABLE_LINUX_JOB_NAME)
-            out = []
-            for idx, n in enumerate(names, start=200):
-                job = {"id": idx, "name": n, "conclusion": overrides.get(n, "success")}
-                if n == mod.MACOS_CI_JOB_NAME:
-                    steps = []
-                    if heavy_dylib_conclusion is not None:
-                        steps.append({"name": f"{mod.MACOS_HEAVY_DYLIB_STEP_PREFIX} (push or full-scope PR)", "conclusion": heavy_dylib_conclusion})
-                    if mac_pkg_conclusion is not None:
-                        flag = "--macos-e-only" if include_portable else "--e-only"
-                        steps.append({"name": f"{mod.MACOS_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh {flag}`)", "conclusion": mac_pkg_conclusion})
-                    job["steps"] = steps
-                elif n == mod.PORTABLE_LINUX_JOB_NAME:
-                    steps = []
-                    if portable_pkg_conclusion is not None:
-                        steps.append({"name": f"{mod.PORTABLE_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh --portable-only`)", "conclusion": portable_pkg_conclusion})
-                    job["steps"] = steps
-                out.append(job)
-            return {"jobs": out}
-
-        # Happy path 0a: consolidated single-Mac + portable-Linux layout (#1427 Commit 2).
-        ok0a, reason0a = mod.match_verified_full_pr_run(
-            tree,
-            repo_name,
-            make_runs(),
-            lambda rid: make_consolidated_jobs(include_portable=True),
-            lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
-        )
-        self.assertTrue(ok0a, reason0a)
-
-        # Happy path 0b: consolidated single-Mac-only layout (#1427 Commit 1, full --e-only on Mac).
-        ok0b, reason0b = mod.match_verified_full_pr_run(
-            tree,
-            repo_name,
-            make_runs(),
-            lambda rid: make_consolidated_jobs(include_portable=False),
-            lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
-        )
-        self.assertTrue(ok0b, reason0b)
-
-        # Consolidated negative mutants MUST fail closed.
-        for label, jp in (
-            ("consolidated skipped portable-tests-linux", make_consolidated_jobs(overrides={mod.PORTABLE_LINUX_JOB_NAME: "skipped"})),
-            ("consolidated skipped macos-ci", make_consolidated_jobs(overrides={mod.MACOS_CI_JOB_NAME: "skipped"})),
-            ("consolidated skipped heavy dylib step", make_consolidated_jobs(heavy_dylib_conclusion="skipped")),
-            ("consolidated skipped mac package-graph step", make_consolidated_jobs(mac_pkg_conclusion="skipped")),
-            ("consolidated skipped portable package-graph step", make_consolidated_jobs(portable_pkg_conclusion="skipped")),
-            ("mac-only without portable refuses --macos-e-only", {
-                "jobs": [
-                    {**j, "steps": [
-                        {**s, "name": s["name"].replace("--e-only", "--macos-e-only")} for s in j.get("steps", [])
-                    ]} if j["name"] == mod.MACOS_CI_JOB_NAME else j
-                    for j in make_consolidated_jobs(include_portable=False)["jobs"]
-                ]
-            }),
-        ):
-            with self.subTest(mutant=label):
-                mok, _ = mod.match_verified_full_pr_run(
-                    tree, repo_name, make_runs(), lambda rid, p=jp: p, lambda jid: good_receipt
-                )
-                self.assertFalse(mok, f"mutant {label!r} unexpectedly matched")
-
-        # Happy path 1: split macOS GPU + parity jobs, all full-suite jobs green, exact receipt.
-        ok, reason = mod.match_verified_full_pr_run(
-            tree,
-            repo_name,
-            make_runs(),
-            lambda rid: make_jobs(),
-            lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
-        )
-        self.assertTrue(ok, reason)
-
-        # Happy path 2: legacy combined macOS GPU & parity job name also accepted.
-        ok2, reason2 = mod.match_verified_full_pr_run(
-            tree,
-            repo_name,
-            make_runs(),
-            lambda rid: make_jobs(gpu_names=("macOS library, GPU & parity",)),
-            lambda jid: good_receipt,
-        )
-        self.assertTrue(ok2, reason2)
-
-        # Negative mutants: every single one MUST fail closed.
-        negatives = [
-            ("wrong tree in receipt", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", other_tree, "full", "full", True)),
-            ("scoped parity", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "scoped", "full", True)),
-            ("scoped gpu", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "full", "scoped", True)),
-            ("run_builds=false", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "full", "full", False)),
-            ("skipped tsan-linux", make_runs(), make_jobs(overrides={"TSan & ReleaseSafe race tests (Linux)": "skipped"}), good_receipt),
-            ("skipped package-graph", make_runs(), make_jobs(overrides={"Package graph E1-E4 (macOS)": "skipped"}), good_receipt),
-            ("skipped macos-parity", make_runs(), make_jobs(overrides={"macOS MLX ABI & parity": "skipped"}), good_receipt),
-            ("skipped heavy macos dylib step", make_runs(), make_jobs(heavy_dylib_conclusion="skipped"), good_receipt),
-            ("missing heavy macos dylib step", make_runs(), make_jobs(heavy_dylib_conclusion=None), good_receipt),
-            ("fork PR", make_runs(repo_full="attacker/quicksilver"), make_jobs(), good_receipt),
-            ("failed PR run", make_runs(conclusion="failure"), make_jobs(), good_receipt),
-            ("missing job log", make_runs(), make_jobs(), None),
-        ]
-        for label, runs_p, jobs_p, log_p in negatives:
-            with self.subTest(mutant=label):
-                mok, _ = mod.match_verified_full_pr_run(
-                    tree, repo_name, runs_p, lambda rid, jp=jobs_p: jp, lambda jid, lp=log_p: lp
-                )
-                self.assertFalse(mok, f"mutant {label!r} unexpectedly matched")
-
-        # Main push still requires gpu-nax-batch=success (require_nax=True); ci-batch push can reuse green ci-batch without waiting on NAX.
-        batch_runs = {
-            "workflow_runs": [
-                {
-                    "id": 777,
-                    "event": "push",
-                    "conclusion": "success",
-                    "head_branch": "ci-batch/test-1",
-                    "head_sha": "d" * 40,
-                    "head_commit": {"tree_id": tree},
-                }
-            ]
-        }
-        batch_jobs = {"jobs": [{"name": n, "conclusion": "success"} for n in mod.BATCH_REQUIRED_JOBS]}
-        ok_main_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=True)
-        self.assertFalse(ok_main_no_nax)
-        ok_batch_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=False)
-        self.assertTrue(ok_batch_no_nax)
-
     def test_23_pr_required_check_only_for_next_merge_of_green_batch(self) -> None:
         import importlib.util
         import unittest.mock as mock
@@ -1447,6 +1265,62 @@ class CiPathRouterTests(unittest.TestCase):
         res = self._run("--event", "pull_request", "--pr-batch-verdict", "--repo-name", "o/r", "--head", "a" * 40)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("pr-batch-verdict: red", res.stdout)
+
+    def test_25_only_the_verdict_a_docs_change_or_main_can_report_the_required_mac_check(self) -> None:
+        import importlib.util
+        import unittest.mock as mock
+
+        spec = importlib.util.spec_from_file_location("ci_path_router_mod25", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # The rule has one owner: the `name:` of the job. Evaluate the real expression for every way a run can start.
+        ci_text = CI_YML.read_text(encoding="utf-8")
+        m = re.search(r"(?m)^  build-and-test-macos:\n    name: \$\{\{ (.+) \}\}$", ci_text)
+        self.assertIsNotNone(m)
+        assert m is not None
+        expr = m.group(1).replace("needs.ci-plan.outputs.docs_only", "docs").replace("github.", "gh_")
+        expr = re.sub(r"\bstartsWith\(", "starts_with(", expr).replace("&&", " and ").replace("||", " or ")
+
+        def job_name(event: str, ref: str, attempt: int = 1, docs: str = "false") -> str:
+            env = {"gh_event_name": event, "gh_ref": ref, "gh_run_attempt": attempt, "docs": docs}
+            return str(eval(expr, {"__builtins__": {}, "starts_with": lambda s, p: s.startswith(p)}, env))
+
+        required = "build-and-test-macos"
+        pr, main, batch = "refs/pull/7/merge", "refs/heads/main", "refs/heads/ci-batch/x"
+        self.assertEqual(job_name("pull_request", pr, 2), required)  # the verdict step decides the colour
+        self.assertEqual(job_name("pull_request", pr, 1, "true"), required)
+        self.assertEqual(job_name("push", main), required)
+        self.assertEqual(job_name("schedule", main), required)
+        self.assertEqual(job_name("merge_group", "refs/heads/gh-readonly-queue/main/pr-7-x"), required)
+        self.assertNotEqual(job_name("pull_request", pr, 1), required)
+        self.assertNotEqual(job_name("pull_request", pr, 1, ""), required)  # ci-plan failed
+        # A pull request head pushed as it is to a batch branch gets checks on its own commit: never the required one.
+        for attempt in (1, 2):
+            for docs in ("false", "true", ""):
+                self.assertNotEqual(job_name("push", batch, attempt, docs), required)
+        self.assertEqual(job_name("push", batch), mod.BATCH_REQUIRED_JOBS[0])
+
+        # Sequence: a batch is rebuilt on a tree that an earlier batch or a pull request run tested. It must run
+        # everything, because its own run is the evidence for its pull requests. GitHub is not even asked.
+        with mock.patch.object(mod, "_gh_api_json", side_effect=AssertionError("asked GitHub for reuse")):
+            ok, why = mod.verify_green_batch_for_tree(
+                REPO_ROOT, "o/r", "https://x", "tok", batch, event="push"
+            )
+        self.assertFalse(ok, why)
+
+        # Main reuses a batch only on the evidence that also turns a pull request green.
+        tree, sha = "a" * 40, "c" * 40
+        runs = {"workflow_runs": [{"id": 9, "event": "push", "conclusion": "success", "head_branch": "ci-batch/x",
+                                   "head_sha": sha, "head_commit": {"tree_id": tree}}]}
+        full = [{"name": n, "conclusion": "success", "steps": []} for n in mod.BATCH_REQUIRED_JOBS]
+        full.append({"name": mod.MACOS_CI_JOB_NAME, "conclusion": "success", "steps": [{"conclusion": "success"}]})
+        statuses = lambda _sha: [{"context": mod.BATCH_NAX_CONTEXT, "state": "success"}]
+        jobs = lambda js: (lambda _rid: {"total_count": len(js), "jobs": js})
+        self.assertTrue(mod.match_verified_batch_run(tree, runs, jobs(full), statuses)[0])
+        reused = full[:-1] + [{**full[-1], "conclusion": "skipped", "steps": []}]
+        self.assertFalse(mod.match_verified_batch_run(tree, runs, jobs(reused), statuses)[0])
 
     def test_24_release_workflows_and_dist_scripts_never_enable_aot_cache(self):
         # Release builds must never enable the qs-aot metallib disk cache (#1427 Step 3).

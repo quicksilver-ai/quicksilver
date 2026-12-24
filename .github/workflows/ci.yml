@@ -640,13 +640,15 @@ jobs:
     with:
       mac: true
 
-  # Required check. A pull request runs no Mac job, so its run reports under another name and the required check stays
-  # missing, which blocks the merge. The merge queue reruns this one job directly before it merges the pull request: a rerun
-  # always reports the required name, green only if this is the next merge of a green batch, else red. A change to
-  # documentation that no other file names needs no Mac test and reports the required name at once.
+  # Required check. The `name:` below is the only place that decides which run may report `build-and-test-macos`:
+  # - main itself and a merge group, after a full run or for a tree that a green batch tested;
+  # - a pull request that changes only documentation that no other file names;
+  # - a rerun of this job on a pull request: green only if it is the next merge of a live green batch, else red.
+  # The first run of a pull request and every batch push report another name. A missing required check blocks the merge, and
+  # a pull request head that someone pushes to a batch branch cannot turn itself green.
   # Never skip this job: GitHub counts a skipped required check as passed.
   build-and-test-macos:
-    name: ${{ (github.event_name != 'pull_request' || github.run_attempt > 1 || needs.ci-plan.outputs.docs_only == 'true') && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}
+    name: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && (github.run_attempt > 1 || needs.ci-plan.outputs.docs_only == 'true'))) && 'build-and-test-macos' || (startsWith(github.ref, 'refs/heads/ci-batch/') && 'macOS batch result' || 'macOS tests run in the merge batch') }}
     needs: [ci-plan, route, seed-mlx-wheel, macos-ci, air-equiv, quicktok, pr-fast-gate]
     if: ${{ always() }}
     timeout-minutes: 5
@@ -675,6 +677,7 @@ jobs:
       - name: Require every planned macOS part to succeed (fail-closed)
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
           RUN_MACOS: ${{ needs.ci-plan.outputs.run_macos }}
@@ -699,8 +702,8 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push or schedule (event=${EVENT_NAME})"
+          if [ "$REF" != "refs/heads/main" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on main (event=${EVENT_NAME}, ref=${REF:-missing})"
             failed=1
           fi
           if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then
@@ -1127,6 +1130,7 @@ jobs:
       - name: Require every planned Linux fsopen & Quickpack part to succeed (fail-closed)
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
           BATCH_TREE_VERIFIED: ${{ needs.ci-plan.outputs.batch_tree_verified }}
@@ -1150,8 +1154,8 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push or schedule (event=${EVENT_NAME})"
+          if [ "$REF" != "refs/heads/main" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on main (event=${EVENT_NAME}, ref=${REF:-missing})"
             failed=1
           fi
           if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then
