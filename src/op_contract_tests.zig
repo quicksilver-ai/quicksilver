@@ -4670,3 +4670,203 @@ test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per
     const r_non_metal = stock.forceFusedRefusalReason(non_metal_info, mk(1, 8, 8, 8, 128, 64), false, false, false, false, -1, false, false).?;
     try std.testing.expect(std.mem.indexOf(u8, r_non_metal, "require a GPU") != null);
 }
+
+test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
+    const alloc = std.testing.allocator;
+    var prof = qs.quickdevice.DeviceProfile{};
+    defer prof.deinit(alloc);
+    try prof.setField(alloc, .vendor, .apple, .host);
+    try prof.setField(alloc, .os, .macos, .host);
+    try prof.setField(alloc, .unified_memory, true, .host);
+    try prof.setField(alloc, .page_size, 16384, .host);
+    try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .total_memory_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .recommended_working_set_bytes, 64 * 1024 * 1024, .host);
+    const kv_facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(kv_facts);
+
+    var kv_vt = CountingMock.makeVTable(.metal);
+    var kv_ctx = try qs.Context.initForTest(alloc, &kv_vt, kv_facts);
+    defer kv_ctx.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 4,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    const pool_cfg: qs.kv.KvPoolConfig = .{
+        .num_layers = 1,
+        .num_kv_heads = 1,
+        .head_dim = 8,
+    };
+
+    // Failed init (bad shape / unsupported dtype) must leave the ledger cleanly unbound.
+    try std.testing.expectError(Error.InvalidShape, qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+        .num_layers = 0,
+        .num_kv_heads = 1,
+        .head_dim = 8,
+    }));
+    try std.testing.expectError(Error.UnsupportedDType, qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 1,
+        .head_dim = 8,
+        .dtype = .float32,
+    }));
+    try std.testing.expect(!ledger.pool_bound);
+
+    var pool1 = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+    {
+        // K11a: a second live KvPool on the same Ledger must be refused.
+        const res_live = qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+        if (res_live) |*p2| {
+            var tmp = p2.*;
+            tmp.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            try std.testing.expectEqual(qs.kv.Error.InvalidState, err);
+        }
+    }
+    try pool1.close();
+    try pool1.deinitChecked();
+    pool1.deinit(); // idempotent after deinitChecked
+
+    // K11b: after pool1.deinit(), a second KvPool on the same Ledger must still be refused
+    // (pool1 owned the GPU page bytes for this ledger's lifetime).
+    const res_after = qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+    if (res_after) |*p2| {
+        var tmp = p2.*;
+        tmp.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(qs.kv.Error.InvalidState, err);
+    }
+    try ledger.close();
+}
+
+test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Steps hold pool bindings" {
+    const alloc = std.testing.allocator;
+    var prof = qs.quickdevice.DeviceProfile{};
+    defer prof.deinit(alloc);
+    try prof.setField(alloc, .vendor, .apple, .host);
+    try prof.setField(alloc, .os, .macos, .host);
+    try prof.setField(alloc, .unified_memory, true, .host);
+    try prof.setField(alloc, .page_size, 16384, .host);
+    try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .total_memory_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .recommended_working_set_bytes, 64 * 1024 * 1024, .host);
+    const kv_facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(kv_facts);
+
+    var kv_vt = CountingMock.makeVTable(.metal);
+    kv_vt.cmdAddCompletedHandler = struct {
+        fn f(_: *anyopaque, cb_fn: hal.CmdCompletedFn, cb_ctx: ?*anyopaque) Error!void {
+            CountingMock.pending_cb_fn = cb_fn;
+            CountingMock.pending_cb_ctx = cb_ctx;
+        }
+    }.f;
+    kv_vt.cmdCommitAsync = struct {
+        fn f(_: *anyopaque) Error!void {
+            if (CountingMock.pending_cb_fn) |cb_fn| {
+                const cb_ctx = CountingMock.pending_cb_ctx;
+                CountingMock.pending_cb_fn = null;
+                cb_fn(cb_ctx, 0);
+            }
+        }
+    }.f;
+
+    var kv_ctx = try qs.Context.initForTest(alloc, &kv_vt, kv_facts);
+    defer kv_ctx.deinit();
+    var kv_arena = try kv_ctx.createArena(65536);
+    defer kv_arena.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 2,
+        .num_pages = 4,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 1,
+        .head_dim = 8,
+    });
+    defer pool.deinit();
+
+    // 1. Capture Step binding: close() and deinitChecked() refuse non-destructively until finish().
+    var graph = qs.ReplayGraph.init(alloc);
+    defer graph.deinit();
+    {
+        var cap = try qs.llm.Step.beginCapture(&kv_ctx, &kv_arena, &graph);
+        defer cap.deinit();
+        _ = try cap.bindKvForCapture(&pool, .{
+            .batch_size = 1,
+            .slot_mapping_len = 1,
+            .max_pages = 2,
+            .reserved_patch_base = 0,
+        });
+        try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.deinitChecked());
+        try std.testing.expect(!pool.closed);
+        try cap.finish();
+        try std.testing.expectEqual(@as(u32, 0), pool.activeStepBindings());
+    }
+
+    // 2. Live Step lease: close() and deinitChecked() refuse non-destructively; Step continues
+    //    safely (no UAF) and releases its binding on wait().
+    const seq = try pool.open();
+    var k_in_buf = try kv_ctx.allocBuffer(2 * 1 * 8 * 2);
+    defer k_in_buf.deinit();
+    var v_in_buf = try kv_ctx.allocBuffer(2 * 1 * 8 * 2);
+    defer v_in_buf.deinit();
+    const k_in = try k_in_buf.asTensor(&.{ 2, 1, 8 }, .bfloat16);
+    const v_in = try v_in_buf.asTensor(&.{ 2, 1, 8 }, .bfloat16);
+    const toks2 = [_]i32{ 1, 2 };
+
+    CountingMock.resetCounts();
+    {
+        var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+        defer st.deinit();
+        const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
+        try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.deinitChecked());
+        try std.testing.expect(!pool.closed);
+
+        // Pool buffers remain live and usable after refused deinitChecked().
+        try st.pagedAppend(lease, 0, k_in, v_in);
+        try st.submit();
+        _ = try st.wait();
+        try std.testing.expectEqual(@as(u32, 0), pool.activeStepBindings());
+    }
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // 3. Moved Step (submitAndTakeForScheduler) keeps binding count == 1 across move, drops to 0 on wait().
+    {
+        var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+        defer st.deinit();
+        _ = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
+        var moved = try st.submitAndTakeForScheduler(null, 0);
+        defer moved.deinit();
+        try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.deinitChecked());
+        _ = try moved.wait();
+        try std.testing.expectEqual(@as(u32, 0), pool.activeStepBindings());
+    }
+
+    // 4. Once idle, deinitChecked() succeeds and subsequent defer pool.deinit() is idempotent.
+    _ = try pool.end(seq, 0, null);
+    try pool.close();
+    try pool.deinitChecked();
+    try pool.deinitChecked();
+    try ledger.close();
+}
