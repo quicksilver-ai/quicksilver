@@ -1102,6 +1102,33 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     try case.finish();
 }
 
+test "gpu: #1484 einsum contracts through a scalar intermediate" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    const two = test_operands.mlxValues(&.{2}, &.{}, .float32);
+    defer _ = m.mlx_array_free(two);
+    const v = test_operands.mlxValues(&.{ 1, 2, 3 }, &.{3}, .float32);
+    defer _ = m.mlx_array_free(v);
+    const w = test_operands.mlxValues(&.{ 5, 7 }, &.{2}, .float32);
+    defer _ = m.mlx_array_free(w);
+    const cases = [_]struct { sub: [*:0]const u8, ops: [3]m.mlx_array, want: []const f32 }{
+        .{ .sub = ",,->", .ops = .{ two, two, two }, .want = &.{8} },
+        .{ .sub = "i,i,j->j", .ops = .{ v, v, w }, .want = &.{ 70, 98 } },
+        .{ .sub = "i,,j->", .ops = .{ v, two, w }, .want = &.{144} },
+    };
+    for (cases) |tc| {
+        const ops = m.mlx_vector_array_new_data(&tc.ops, tc.ops.len);
+        defer _ = m.mlx_vector_array_free(ops);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try ok(@as(c_int, 0), m.mlx_einsum(&out, tc.sub, ops, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(out));
+        try ok(tc.want.len, m.mlx_array_size(out));
+        try std.testing.expectEqualSlices(f32, tc.want, (m.mlx_array_data_float32(out) orelse return error.NoData)[0..tc.want.len]);
+    }
+}
+
 test "gpu: #1468 gather_mm takes 1-D operands and drops the dimension it adds" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;
