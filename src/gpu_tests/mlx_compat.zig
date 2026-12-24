@@ -8280,3 +8280,125 @@ test "gpu: strided gather_qmm and gather_mm pass lhs/rhs indices without copy di
 
     try case.finish();
 }
+
+test "gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copies only tail [dims..D)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x5d9a_0750 });
+    defer case.deinit();
+
+    const D: usize = 64;
+    const no_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(no_arr);
+    const rope_base: m.mlx_optional_float = .{ .value = 10000.0, .has_value = true };
+    const no_base: m.mlx_optional_float = .{ .value = 0.0, .has_value = false };
+
+    const factors = [_]struct { dims: c_int, use_freqs: bool, t_len: usize, b_len: usize, strided: bool, rev_last: bool }{
+        .{ .dims = 48, .use_freqs = true, .t_len = 7, .b_len = 1, .strided = false, .rev_last = false }, // 0.75 prefill freqs
+        .{ .dims = 48, .use_freqs = true, .t_len = 1, .b_len = 1, .strided = false, .rev_last = false }, // 0.75 decode single freqs
+        .{ .dims = 48, .use_freqs = true, .t_len = 5, .b_len = 2, .strided = true, .rev_last = false }, // 0.75 hs_transpose
+        .{ .dims = 32, .use_freqs = false, .t_len = 7, .b_len = 1, .strided = false, .rev_last = false }, // 0.50 prefill base
+        .{ .dims = 32, .use_freqs = false, .t_len = 1, .b_len = 1, .strided = false, .rev_last = false }, // 0.50 decode single
+        .{ .dims = 32, .use_freqs = true, .t_len = 5, .b_len = 1, .strided = true, .rev_last = false }, // 0.50 3D strided
+        .{ .dims = 48, .use_freqs = false, .t_len = 3, .b_len = 1, .strided = false, .rev_last = true }, // 0.75 negative last stride
+    };
+
+    for (factors, 0..) |f, fi| {
+        const B = f.b_len;
+        const H: usize = 4;
+        const T = f.t_len;
+        const total = B * H * T * D;
+        const raw_vals = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(raw_vals);
+        for (raw_vals, 0..) |*v, i| {
+            v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + fi * 31) % 251)) - 125)) * 0.03125;
+        }
+        const shape_src = if (f.strided) [_]c_int{ @intCast(B), @intCast(T), @intCast(H), @intCast(D) } else [_]c_int{ @intCast(B), @intCast(H), @intCast(T), @intCast(D) };
+        const x_f32 = test_operands.mlxValues(raw_vals, &shape_src, .float32);
+        defer _ = m.mlx_array_free(x_f32);
+        var x_src = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_src);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x_src, x_f32, .float16, s));
+
+        var x_in = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_in);
+        if (f.strided) {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&x_in, x_src, 1, 2, s));
+        } else if (f.rev_last) {
+            try std.testing.expectEqual(
+                @as(c_int, 0),
+                m.mlx_slice(&x_in, x_src, &[_]c_int{ 0, 0, 0, @intCast(D - 1) }, 4, &[_]c_int{ @intCast(B), @intCast(H), @intCast(T), -@as(c_int, @intCast(D + 1)) }, 4, &[_]c_int{ 1, 1, 1, -1 }, 4, s),
+            );
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x_in, x_src, s));
+        }
+
+        // Snapshot contiguous input bits before calling mlx_fast_rope so we prove input is never mutated.
+        var x_before = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_before);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x_before, x_in, s));
+        const before_ptr: [*]const u16 = @ptrCast(m.mlx_array_data_float16(x_before).?);
+        const before_bits = try std.testing.allocator.dupe(u16, before_ptr[0..total]);
+        defer std.testing.allocator.free(before_bits);
+
+        const half_d: usize = @intCast(@divExact(f.dims, 2));
+        var freqs_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(freqs_arr);
+        if (f.use_freqs) {
+            const fvals = try std.testing.allocator.alloc(f32, half_d);
+            defer std.testing.allocator.free(fvals);
+            for (fvals, 0..) |*fv, i| {
+                const exp = std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(f.dims)));
+                fv.* = @floatCast(exp * (1.0 + 0.05 * @as(f64, @floatFromInt(i))));
+            }
+            const f_sh = [_]c_int{@intCast(half_d)};
+            _ = m.mlx_array_free(freqs_arr);
+            freqs_arr = test_operands.mlxValues(fvals, &f_sh, .float32);
+        }
+
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_fast_rope(&y, x_in, f.dims, false, if (f.use_freqs) no_base else rope_base, 1.0, 19, if (f.use_freqs) freqs_arr else no_arr, s),
+        );
+
+        // Reference: full RoPE on sliced head [0..dims), exact copy on tail [dims..D).
+        var x_head = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_head);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_slice(&x_head, x_before, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ @intCast(B), @intCast(H), @intCast(T), f.dims }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s),
+        );
+        var y_head_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_head_ref);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_fast_rope(&y_head_ref, x_head, f.dims, false, if (f.use_freqs) no_base else rope_base, 1.0, 19, if (f.use_freqs) freqs_arr else no_arr, s),
+        );
+
+        // Verify input x_in was NOT mutated in place.
+        var x_after = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_after);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x_after, x_in, s));
+        const after_ptr: [*]const u16 = @ptrCast(m.mlx_array_data_float16(x_after).?);
+        const after_bits = after_ptr[0..total];
+        try std.testing.expectEqualSlices(u16, before_bits, after_bits);
+
+        // Verify bit-exact match on both rotated [0..dims) and unrotated tail [dims..D).
+        const got_ptr: [*]const u16 = @ptrCast(m.mlx_array_data_float16(y).?);
+        const got_bits = got_ptr[0..total];
+        const ref_head_ptr: [*]const u16 = @ptrCast(m.mlx_array_data_float16(y_head_ref).?);
+        const ref_head_bits = ref_head_ptr[0 .. B * H * T * @as(usize, @intCast(f.dims))];
+        const dims_u: usize = @intCast(f.dims);
+        const rows = B * H * T;
+        for (0..rows) |row| {
+            try std.testing.expectEqualSlices(u16, ref_head_bits[row * dims_u .. (row + 1) * dims_u], got_bits[row * D .. row * D + dims_u]);
+            try std.testing.expectEqualSlices(u16, before_bits[row * D + dims_u .. (row + 1) * D], got_bits[row * D + dims_u .. (row + 1) * D]);
+        }
+    }
+
+    try case.finish();
+}
