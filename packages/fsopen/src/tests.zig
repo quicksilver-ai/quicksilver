@@ -1128,3 +1128,29 @@ test "error-path: replaceFileTracked reports rename status across refusal and co
     defer a.free(got);
     try std.testing.expectEqualStrings("committed\n", got);
 }
+
+test "preadExact reads exact offsets, zero-length, and rejects short EOF (#1422)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    try fsopen.replaceFile(a, root_dir.fd, "data.bin", "0123456789abcdef", .{ .source = .project, .max_bytes = 64 });
+    var f = try fsopen.openFile(a, root_dir.fd, "data.bin", .{ .source = .project, .max_bytes = 64 });
+    defer f.close();
+
+    var empty: [0]u8 = .{};
+    try fsopen.preadExact(f.fd, 0, &empty);
+    try fsopen.preadExact(f.fd, 16, &empty);
+
+    var slice: [6]u8 = undefined;
+    try fsopen.preadExact(f.fd, 4, &slice);
+    try std.testing.expectEqualStrings("456789", &slice);
+
+    var too_long: [10]u8 = undefined;
+    try std.testing.expectError(fsopen.Error.Io, fsopen.preadExact(f.fd, 10, &too_long));
+    try std.testing.expectError(fsopen.Error.Io, fsopen.preadExact(f.fd, 16, too_long[0..1]));
+}

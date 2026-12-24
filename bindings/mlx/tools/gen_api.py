@@ -49,6 +49,11 @@ HAND = {
     "transforms_impl.cpp": "vmap is refused in src/refused.cpp",
 }
 
+# Individual mlx-c functions whose C++ wrapper is hand-written in src/overloads.cpp.
+HAND_FNS = {
+    "mlx_quantized_matmul": "global_scale routes to qs_mlx_quantized_matmul_global_scale in src/overloads.cpp",
+}
+
 
 def walk(node, fn):
     fn(node)
@@ -258,6 +263,8 @@ def generate(rec):
     core = rec["calls"]
     if rec["file"] in HAND:
         raise Skip(HAND[rec["file"]])
+    if rec["name"] in HAND_FNS:
+        raise Skip(HAND_FNS[rec["name"]])
     if len(core) != 1:
         raise Skip(f"{len(core)} mlx::core calls")
     call = core[0]

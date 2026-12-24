@@ -4322,15 +4322,15 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expect(qs.ops.use_fallback(m5_max, mk(1, 8, 4, 1, 64, 192, 192, .bfloat16), false, false, false, false, -1, false, false, false, false));
     try std.testing.expect(!qs.ops.use_fallback(m5_max, mk(1, 8, 4, 1, 64, 192, 128, .bfloat16), false, false, false, false, -1, false, false, false, false));
 
-    // 4. Separate mapping step & red test: mapping NEVER alters MLX's choice and counts unavailable hits.
+    // 4. Separate mapping step: D=96/192 split_nax and D=72/80 full_nax_pad96 are now available (#1468 Row 5).
     qs.ops.resetSdpaStockUnavailableCounts();
-    // D=96, SQ=4, GQA=16 (HQ=16, HKV=1), SK=256 on NAX: MLX chooses .split_nax; not vendored -> .unavailable(.split_nax, .unfused), NOT .available(.unfused)!
     const map_d96_split = qs.ops.sdpaMlxBf16Map(m5_max, 1, 16, 1, 4, 256, 96, false, false, false).?;
-    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_d96_split));
-    try std.testing.expectEqual(qs.ops.StockSdpaChoice.split_nax, map_d96_split.unavailable.mlx_choice);
-    try std.testing.expectEqualStrings("MLX chose split_nax, not available", map_d96_split.unavailable.message());
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_d96_split.unavailable.fallback);
-    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.split_nax));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_d96_split));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).split_nax, std.meta.activeTag(map_d96_split.available));
+    const map_d192_split = qs.ops.sdpaMlxBf16Map(m5_max, 1, 16, 1, 4, 256, 192, false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_d192_split));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).split_nax, std.meta.activeTag(map_d192_split.available));
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.split_nax));
 
     // Non-NAX SQ=6, HQ=16, HKV=2, SK=256, D=256: MLX chooses .split_metal -> .available(.split_steel).
     const map_non_nax_split = qs.ops.sdpaMlxBf16Map(m3_max, 1, 16, 2, 6, 256, 256, true, false, false).?;
@@ -4390,13 +4390,11 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_steel, qs.ops.stockSdpaChoice(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), false, false, false, false, -1, true, false, false));
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_steel, qs.ops.stockSdpaChoice(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .float32), false, false, false, false, -1, false, false, false));
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_steel, qs.ops.stockSdpaChoice(m3_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), false, false, false, false, -1, false, false, false));
-    // Mapping preserves .full_nax_pad96 as unavailable with today's .generic fallback and counts it.
+    // Mapping resolves .full_nax_pad96 to .available(.full_nax_pad96) (#1468 Row 5).
     const map_pad96 = qs.ops.sdpaMlxBf16Map(m5_max, 1, 8, 4, 512, 512, 80, false, false, false).?;
-    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_pad96));
-    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax_pad96, map_pad96.unavailable.mlx_choice);
-    try std.testing.expectEqualStrings("MLX chose full_nax_pad96, not available", map_pad96.unavailable.message());
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), map_pad96.unavailable.fallback);
-    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax_pad96));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_pad96));
+    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax_pad96, map_pad96.available);
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_nax_pad96));
 
     // Non-NAX SQ=12, SK=64, D=128: MLX chooses .full_steel -> .available(.full_steel) (#1260).
     const map_non_nax_steel = qs.ops.sdpaMlxBf16Map(m3_max, 1, 16, 2, 12, 64, 128, true, false, false).?;

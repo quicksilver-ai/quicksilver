@@ -333,7 +333,7 @@ mlx_prod_axis	mlx::core::prod	generated	array prod(const array & p0, int p1, boo
 mlx_put_along_axis	mlx::core::put_along_axis	generated	array put_along_axis(const array & p0, const array & p1, const array & p2, int p3, StreamOrDevice p4)
 mlx_qqmm	mlx::core::qqmm	generated	array qqmm(const array & p0, const array & p1, const std::optional<array> & p2, std::optional<int> p3, std::optional<int> p4, const std::string & p5, const std::optional<array> & p6, const std::optional<array> & p7, StreamOrDevice p8)
 mlx_quantize	mlx::core::quantize	generated	std::vector<array> quantize(const array & p0, std::optional<int> p1, std::optional<int> p2, const std::string & p3, const std::optional<array> & p4, StreamOrDevice p5)
-mlx_quantized_matmul	mlx::core::quantized_matmul	generated	array quantized_matmul(const array & p0, const array & p1, const array & p2, const std::optional<array> & p3, bool p4, std::optional<int> p5, std::optional<int> p6, const std::string & p7, const std::optional<array> & p8, StreamOrDevice p9)
+mlx_quantized_matmul	mlx::core::quantized_matmul	manual	global_scale routes to qs_mlx_quantized_matmul_global_scale in src/overloads.cpp
 mlx_radians	mlx::core::radians	generated	array radians(const array & p0, StreamOrDevice p1)
 mlx_real	mlx::core::real	generated	array real(const array & p0, StreamOrDevice p1)
 mlx_reciprocal	mlx::core::reciprocal	generated	array reciprocal(const array & p0, StreamOrDevice p1)

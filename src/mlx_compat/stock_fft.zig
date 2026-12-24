@@ -340,9 +340,10 @@ fn copyDimsFn(_: *const op_contract.Facts(CopyComplexArg), d: CopyDims) op_contr
 fn comptimeCopyComplexKernelNames(comptime in_name: []const u8, comptime out_name: []const u8) []const [:0]const u8 {
     comptime {
         const prefixes = [_][]const u8{
-            "s",   "s2",   "sn",   "v",    "v2",   "vn",
-            "g1",  "g2",   "g3",   "gn2",  "g1large", "g2large", "g3large", "gn4large",
-            "gg1", "gg2",  "gg3",  "ggn2", "gg1large", "gg2large", "gg3large", "ggn4large",
+            "s",        "s2",       "sn",       "v",         "v2",      "vn",
+            "g1",       "g2",       "g3",       "gn2",       "g1large", "g2large",
+            "g3large",  "gn4large", "gg1",      "gg2",       "gg3",     "ggn2",
+            "gg1large", "gg2large", "gg3large", "ggn4large",
         };
         var names: [prefixes.len][:0]const u8 = undefined;
         for (prefixes, 0..) |p, i| {
@@ -1189,17 +1190,21 @@ fn gpuMultiplyComplex64Inplace(a_in: *LogicalBox, b_in: *LogicalBox, out_opt: ?*
 
     const bc = try computeBroadcast2(a.layout(), b.layout());
     const out_shape = bc.shape[0..bc.ndim];
+    var bc_elems: usize = 1;
+    for (out_shape) |d| bc_elems *= @intCast(d);
+    const a_expanded = bc_elems > a.meta().elemCount();
+    const b_expanded = bc_elems > b.meta().elemCount();
     const a_lay = stock_binary.ArrayLayout{
         .data_size = a.meta().data_size,
         .contiguous = a.meta().flags.contiguous,
-        .row_contiguous = a.meta().flags.row_contiguous,
-        .col_contiguous = a.meta().flags.col_contiguous,
+        .row_contiguous = a.meta().flags.row_contiguous and !a_expanded,
+        .col_contiguous = a.meta().flags.col_contiguous and !a_expanded,
     };
     const b_lay = stock_binary.ArrayLayout{
         .data_size = b.meta().data_size,
         .contiguous = b.meta().flags.contiguous,
-        .row_contiguous = b.meta().flags.row_contiguous,
-        .col_contiguous = b.meta().flags.col_contiguous,
+        .row_contiguous = b.meta().flags.row_contiguous and !b_expanded,
+        .col_contiguous = b.meta().flags.col_contiguous and !b_expanded,
     };
     const bopt = stock_binary.get_binary_op_type(a_lay, b_lay);
 
