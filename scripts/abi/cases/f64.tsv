@@ -323,5 +323,5 @@ f64.bucket_a.searchsorted.left_right	mlx_searchsorted+mlx_stack_axis+mlx_vector_
 f64.bucket_a.addmm.flatten_4x1x256	mlx_addmm	f64_bucket_a_1295	64	float64	8	-
 f64.bucket_a.divmod.inf_zero_nan	mlx_divmod+mlx_stack_axis+mlx_vector_array_new+mlx_vector_array_free	f64_bucket_a_1295	65	float64	8	-
 f64.bucket_a.addmm.k0_beta1_snan	mlx_addmm	f64_bucket_a_1295	66	float64	8	-
-f64.probe1263.view_shares_buffer	mlx_view+mlx_array_eval+mlx_array_data_uint64+mlx_array_data_float64	f64_probe_1263	0	float64	2	-
-f64.probe1263.full_gpu_refuse	mlx_array_new_double+mlx_set_error_handler+mlx_full+mlx_array_eval+mlx_array_data_float32	f64_probe_1263	1	float32	4	-
+f64.probe1263.view_shares_buffer	mlx_view+mlx_array_eval+mlx_array_data_uint64+mlx_array_data_float64	f64_probe_1263	0	int32	4	-
+f64.probe1263.full_gpu_refuse	mlx_array_new_double+mlx_set_error_handler+mlx_full+mlx_array_eval+mlx_array_data_float32	f64_probe_1263	1	int32	2	-
