@@ -3982,7 +3982,11 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).full_steel, std.meta.activeTag(qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 96, true, false, false).?));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 192, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 8, 128, true, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 8, 128, true, false, true));
+    // #1484: causal SQ > SK with force_fused=true has no vendored stock kernel -> fails closed (no .generic fallback).
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 8, 128, true, false, true));
+    const map_q_gt_k = qs.ops.sdpaMlxBf16Map(m5_max, 1, 16, 2, 16, 8, 128, true, false, true).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_q_gt_k));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_q_gt_k.unavailable.mlx_choice);
     // Unsupported head dims fall back to .unfused on both full and vector paths (Stock use_fallback R2/R4).
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 16, 64, 32, false, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 1, 64, 80, false, false, false));
@@ -4448,37 +4452,73 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_d512_blocked));
     try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.blocked_d512, map_d512_blocked.available);
     try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_blocked_d512));
-    // D=512 decode with GQA=8 (SK=1024): MLX chooses .vector/.vector_2pass -> .unavailable(..., .unfused) so D>256 never enters D<=256 vector kernels.
-    const map_d512_vec = qs.ops.sdpaMlxBf16Map(m5_max, 1, 16, 2, 1, 1024, 512, false, false, false).?;
-    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_d512_vec));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_d512_vec.unavailable.fallback);
-
-    // Single dtype-aware map (`sdpaMlxMap`) counts unavailable f16/f32 choices too (#1395):
-    // - NAX f16 D=512 causal (1x32x1024x512): MLX chooses .full_nax -> .unavailable(.full_nax, .unfused), counted.
-    // - NAX f16/f32 D=512 decode (1x16x1x512, SK=1024): MLX chooses .vector_2pass -> .unavailable(.vector_2pass, .unfused), counted.
-    // - Non-NAX f16 D=512 causal (1x8x2048x512): MLX chooses .full_blocked_d512 -> .available(.blocked_d512), uncounted.
+    // #1484: D=512 decode (GQA=8, SK=1024) routes through Stock MLX sdpa_vector_2pass across bf16/f16/f32,
+    // and D=512 NAX causal prefill (1x32x1024x512) routes through Stock MLX steel_attention_dsplit across bf16/f16/f32.
     qs.ops.resetSdpaStockUnavailableCounts();
+    const map_d512_vec = qs.ops.sdpaMlxBf16Map(m5_max, 1, 16, 2, 1, 1024, 512, false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_d512_vec));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(map_d512_vec.available));
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
+
     const map_f16_nax512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 32, 4, 1024, 1024, 512, 512, .float16), true, false, false).?;
-    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f16_nax512));
-    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_f16_nax512.unavailable.mlx_choice);
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_f16_nax512.unavailable.fallback);
-    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_f16_nax512));
+    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax_stock, map_f16_nax512.available);
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_nax));
 
     const map_f16_vec512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 16, 2, 1, 1024, 512, 512, .float16), false, false, false).?;
-    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f16_vec512));
-    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, map_f16_vec512.unavailable.mlx_choice);
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), map_f16_vec512.unavailable.fallback);
-    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_f16_vec512));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(map_f16_vec512.available));
 
     const map_f32_vec512 = qs.ops.sdpaMlxMap(m5_max, mk(1, 16, 2, 1, 1024, 512, 512, .float32), false, false, false).?;
-    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_f32_vec512));
-    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, map_f32_vec512.unavailable.mlx_choice);
-    try std.testing.expectEqual(@as(u64, 2), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_f32_vec512));
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(map_f32_vec512.available));
+    try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.vector_2pass));
 
     const map_f16_blk512 = qs.ops.sdpaMlxMap(m3_max, mk(1, 8, 2, 2048, 2048, 512, 512, .float16), true, false, false).?;
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).available, std.meta.activeTag(map_f16_blk512));
     try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.blocked_d512, map_f16_blk512.available);
     try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_blocked_d512));
+
+    // #1484 fail-closed: genuinely unvendored Stock choices return .unavailable with no fallback
+    // (sdpaMlxKernel returns null) and increment sdpaStockUnavailableCount.
+    const map_unavail_nax = qs.ops.sdpaMlxMap(m5_max, mk(1, 16, 2, 16, 8, 128, 128, .float16), true, false, true).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_unavail_nax));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_unavail_nax.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxKernel(m5_max, mk(1, 16, 2, 16, 8, 128, 128, .float16), true, false, true));
+    try std.testing.expectEqual(@as(u64, 2), qs.ops.sdpaStockUnavailableCount(.full_nax));
+
+    const map_unavail_steel = qs.ops.sdpaMlxMap(m3_max, mk(1, 8, 2, 32, 64, 384, 384, .bfloat16), true, false, true).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_unavail_steel));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_steel, map_unavail_steel.unavailable.mlx_choice);
+    try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_steel));
+
+    // Verify `mlx_sdpa_stock.planStockSdpaF16F32` mirrors D=512 stock plans across bf16/f16/f32
+    // and fails closed with `.unavailable` rather than falling back to `.unfused`.
+    const p_nax512_bf16 = qs.mlx_sdpa_stock.planStockSdpaF16F32(m5_max, mk(1, 32, 4, 1024, 1024, 512, 512, .bfloat16), true, false, false, -1, false, false);
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaF16F32Plan).full_nax, std.meta.activeTag(p_nax512_bf16));
+    try std.testing.expectEqual(@as(u32, 32), p_nax512_bf16.full_nax.bq);
+    try std.testing.expectEqual(@as(u32, 2), p_nax512_bf16.full_nax.wm);
+    try std.testing.expectEqual(@as(u32, 4), p_nax512_bf16.full_nax.wn);
+    try std.testing.expect(p_nax512_bf16.full_nax.dsplit);
+
+    const p_nax512_f16 = qs.mlx_sdpa_stock.planStockSdpaF16F32(m5_max, mk(1, 32, 4, 1024, 1024, 512, 512, .float16), true, false, false, -1, false, false);
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaF16F32Plan).full_nax, std.meta.activeTag(p_nax512_f16));
+    try std.testing.expectEqual(@as(u32, 32), p_nax512_f16.full_nax.bq);
+    try std.testing.expectEqual(@as(u32, 4), p_nax512_f16.full_nax.wn);
+
+    const p_blk512_bf16 = qs.mlx_sdpa_stock.planStockSdpaF16F32(m3_max, mk(1, 8, 2, 2048, 2048, 512, 512, .bfloat16), true, false, false, -1, false, false);
+    try std.testing.expectEqual(qs.mlx_sdpa_stock.StockSdpaF16F32Plan.full_blocked_d512, p_blk512_bf16);
+
+    const p_vec512_f32 = qs.mlx_sdpa_stock.planStockSdpaF16F32(m5_max, mk(1, 16, 2, 1, 1024, 512, 512, .float32), false, false, false, -1, false, false);
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaF16F32Plan).vector_2pass, std.meta.activeTag(p_vec512_f32));
+
+    // When Stock's own `use_fallback` returns true, planStockSdpaF16F32 returns `.unfused` (intended).
+    const p_stock_unfused = qs.mlx_sdpa_stock.planStockSdpaF16F32(m5_max, mk(1, 8, 2, 32, 64, 384, 384, .bfloat16), true, false, false, -1, false, false);
+    try std.testing.expectEqual(qs.mlx_sdpa_stock.StockSdpaF16F32Plan.unfused, p_stock_unfused);
+    // When force_fused=true refuses a shape without a fused kernel, planStockSdpaF16F32 returns `.refuse_force_fused`.
+    const p_refuse_ff = qs.mlx_sdpa_stock.planStockSdpaF16F32(m5_max, mk(1, 8, 2, 32, 64, 384, 384, .bfloat16), true, false, false, -1, true, false);
+    try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaF16F32Plan).refuse_force_fused, std.meta.activeTag(p_refuse_ff));
+    try std.testing.expect(std.mem.indexOf(u8, p_refuse_ff.refuse_force_fused, "supports head dims") != null);
 
     // Direct `steel_matmul` caller (`allow_m1 = true`) accepts M=1 trailing blocked_d512 tiles,
     // while default `routeMatmul` (`allow_m1 = false`) keeps refusing M <= 1 (#1395).
@@ -4661,4 +4701,19 @@ test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector, qs.ops.stockSdpaChoice(m5_info, mk(2, 4, 2, 2, 4099, 128), true, false, true, false, 513, false, false, false));
     // Windowed visible_keys >= 1024 -> .vector_2pass.
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, qs.ops.stockSdpaChoice(m5_info, mk(2, 4, 2, 2, 4099, 128), true, false, true, false, 1500, false, false, false));
+
+    // Stock MLX `force_fused=True` refusal reasons (`test_sdpa_force_fused_metal`).
+    const r_d1024 = qs.ops.forceFusedRefusalReason(m5_info, mk(1, 8, 8, 16, 512, 1024), false, false, false, false, -1, false, false).?;
+    try std.testing.expect(std.mem.indexOf(u8, r_d1024, "supports head dims") != null);
+    const r_qgtk = qs.ops.forceFusedRefusalReason(m5_info, mk(1, 8, 8, 32, 16, 64), true, false, true, false, -1, false, false).?;
+    try std.testing.expect(std.mem.indexOf(u8, r_qgtk, "query sequence to be no longer than the key sequence") != null);
+    const r_vec72 = qs.ops.forceFusedRefusalReason(m5_info, mk(1, 8, 8, 1, 128, 72), false, false, false, false, -1, false, false).?;
+    try std.testing.expect(std.mem.indexOf(u8, r_vec72, "supports head dims") != null);
+    const r_gqa = qs.ops.forceFusedRefusalReason(m5_info, mk(1, 32, 1, 8, 128, 64), false, false, false, false, -1, false, false).?;
+    try std.testing.expect(std.mem.indexOf(u8, r_gqa, "GQA factor to be at most 32") != null);
+    const r_d512_kl = qs.ops.forceFusedRefusalReason(m5_info, mk(1, 32, 4, 1, 512, 512), false, false, false, false, -1, false, false).?;
+    try std.testing.expect(std.mem.indexOf(u8, r_d512_kl, "requires at least 1024 keys") != null);
+    const non_metal_info: qs.device.DeviceInfo = .{ .backend = .cuda };
+    const r_non_metal = qs.ops.forceFusedRefusalReason(non_metal_info, mk(1, 8, 8, 8, 128, 64), false, false, false, false, -1, false, false).?;
+    try std.testing.expect(std.mem.indexOf(u8, r_non_metal, "require a GPU") != null);
 }

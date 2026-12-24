@@ -13378,18 +13378,18 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
         call.bits = bits;
         switch (sr.routeQmm(call)) {
             .stock => |pl| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pl.unit).metal_std),
-            .legacy_fallback => {},
+            .unavailable => {},
         }
     };
     try std.testing.expectEqual(.metal3_2, qs.metal_units.get(sr.SPLITK_ACCUM_UNIT).metal_std);
 
-    // Invalid/unsupported calls still decline cleanly; valid bf16 calls across all group sizes,
+    // Invalid/unsupported calls fail closed as .unavailable; valid bf16 calls across all group sizes,
     // bit widths, and transpose modes now route through stock_route.zig.
     var calls: [3]sr.QmmCall = @splat(base);
     calls[0].m = 0;
     calls[1].group_size = 16;
     calls[2].bits = 7;
-    for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
+    for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .unavailable);
 }
 
 test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX decision/mapping split" {
@@ -13512,7 +13512,9 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         c_int8.enable_int8_qmm = true;
         const ch_int = sr.chooseQmm(c_int8);
         try std.testing.expect(ch_int == .qmm_int_nax);
-        try std.testing.expect(sr.mapQmmChoice(c_int8, ch_int) == .legacy_fallback);
+        const r_int = sr.mapQmmChoice(c_int8, ch_int);
+        try std.testing.expect(r_int == .unavailable);
+        try std.testing.expect(std.mem.indexOf(u8, r_int.unavailable.unavailableMessage(), "qmm_int_nax") != null);
 
         // All group sizes (32, 64, 128), bit widths (2, 3, 4, 5, 6, 8), and non-transposed
         // routes now map to .stock for bf16 (symmetric with f16 and f32).
