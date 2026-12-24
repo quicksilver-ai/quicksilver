@@ -8419,7 +8419,7 @@ pub fn mlx_string_set(dst: *mlx_string, src: mlx_string) callconv(.c) c_int {
 }
 
 pub fn mlx_version(str: *mlx_string) callconv(.c) c_int {
-    return setString(str, "quicksilver-0.1.0");
+    return setString(str, "quicksilver-" ++ root.version.VERSION);
 }
 
 /// Stock's array text (array_format.zig), read on the host through the view's strides once the

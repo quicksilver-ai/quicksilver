@@ -26,7 +26,7 @@ const MockModel = struct {
     const max_slots: usize = 8;
 
     mu: std.Io.Mutex = .init,
-    slots: [max_slots]MockSlot = @splat(.{}),
+    kv_slots: [max_slots]MockSlot = @splat(.{}),
     verify_logits: [runtime.max_draft_cap + 1][vocab_size]f32 = undefined,
 
     // Prefix cache (single saved sequence for testing cache hits, key-based restore & trim)
@@ -95,7 +95,7 @@ const MockModel = struct {
             _ = self.stale_handle_violations.fetchAdd(1, .monotonic);
             return null;
         }
-        const slot = &self.slots[idx];
+        const slot = &self.kv_slots[idx];
         if (!slot.in_use or slot.gen != gen) {
             _ = self.stale_handle_violations.fetchAdd(1, .monotonic);
             return null;
@@ -222,7 +222,7 @@ const MockModel = struct {
         const m = cast(raw);
         m.checkOwnerThread();
         const p = abi.items(u32, prompt);
-        for (&m.slots, 0..) |*slot, i| {
+        for (&m.kv_slots, 0..) |*slot, i| {
             if (!slot.in_use and !slot.retired) {
                 slot.in_use = true;
                 slot.len = 0;

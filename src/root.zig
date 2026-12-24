@@ -18,6 +18,7 @@ pub const capability = @import("capability");
 pub const quickdevice = @import("quickdevice");
 pub const qsenv = @import("qsenv");
 pub const config = @import("config.zig");
+pub const version = @import("version.zig");
 pub const ext = @import("ext/root.zig");
 pub const kernel_groups = struct {
     const kg_impl = @import("kernel_groups/registry.zig");

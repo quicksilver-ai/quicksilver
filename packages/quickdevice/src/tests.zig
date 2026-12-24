@@ -280,7 +280,7 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
 
     const rtx5090 = qd.probe.lookupCatalogByChip("NVIDIA GeForce RTX 5090").?;
     try std.testing.expectEqualStrings("nvidia-rtx-5090", rtx5090.device_id);
-    try std.testing.expectEqualStrings("sm_100", rtx5090.gpu_family);
+    try std.testing.expectEqualStrings("sm_120", rtx5090.gpu_family);
 
     // Live headless host probe (no Metal GPU call, no overlays).
     var host = try qd.probeHost(alloc, .{ .query_metal = false, .load_overlays = false });
@@ -6184,4 +6184,89 @@ test "applyMetalProbe (#301 G6): uncataloged Apple7+ GPU derives simdgroup_matri
     defer pv_p.deinit(a);
     try qd.probe.applyMetalProbe(a, &pv_p, pv_obs);
     try std.testing.expect(!pv_p.hasFeature("simdgroup_matrix"));
+}
+
+test "quickdevice.c_abi (#337 C7 #5): translate-c quickdevice.h layouts, constants, and enums match Zig owners" {
+    const c_qd = @import("c_quickdevice_h");
+    comptime {
+        const ZSum = qd.c_abi.QsDeviceSummary;
+        const CSum = c_qd.QsDeviceSummary;
+        if (@sizeOf(ZSum) != @sizeOf(CSum) or @alignOf(ZSum) != @alignOf(CSum)) {
+            @compileError("QsDeviceSummary size/align mismatch between quickdevice.h and c_abi.zig");
+        }
+        const zsum_info = @typeInfo(ZSum).@"struct";
+        const csum_info = @typeInfo(CSum).@"struct";
+        if (zsum_info.field_names.len != 13 or csum_info.field_names.len != 13) {
+            @compileError("QsDeviceSummary field count mismatch");
+        }
+        for (zsum_info.field_names, zsum_info.field_types, csum_info.field_names, csum_info.field_types) |zn, zt, cn, ct| {
+            if (!std.mem.eql(u8, zn, cn)) @compileError("QsDeviceSummary field name mismatch: " ++ zn);
+            if (@sizeOf(zt) != @sizeOf(ct)) @compileError("QsDeviceSummary field size mismatch: " ++ zn);
+        }
+        std.debug.assert(@offsetOf(ZSum, "size") == @offsetOf(CSum, "size"));
+        std.debug.assert(@offsetOf(ZSum, "schema_version") == @offsetOf(CSum, "schema_version"));
+        std.debug.assert(@offsetOf(ZSum, "vendor") == @offsetOf(CSum, "vendor"));
+        std.debug.assert(@offsetOf(ZSum, "arch") == @offsetOf(CSum, "arch"));
+        std.debug.assert(@offsetOf(ZSum, "os") == @offsetOf(CSum, "os"));
+        std.debug.assert(@offsetOf(ZSum, "unified_memory") == @offsetOf(CSum, "unified_memory"));
+        std.debug.assert(@offsetOf(ZSum, "gpu_cores") == @offsetOf(CSum, "gpu_cores"));
+        std.debug.assert(@offsetOf(ZSum, "cpu_cores") == @offsetOf(CSum, "cpu_cores"));
+        std.debug.assert(@offsetOf(ZSum, "vram_gb") == @offsetOf(CSum, "vram_gb"));
+        std.debug.assert(@offsetOf(ZSum, "memory_bandwidth_gbs") == @offsetOf(CSum, "memory_bandwidth_gbs"));
+        std.debug.assert(@offsetOf(ZSum, "shared_mem_kb") == @offsetOf(CSum, "shared_mem_kb"));
+        std.debug.assert(@offsetOf(ZSum, "max_threads_per_group") == @offsetOf(CSum, "max_threads_per_group"));
+        std.debug.assert(@offsetOf(ZSum, "reserved") == @offsetOf(CSum, "reserved"));
+
+        const ZMat = qd.c_abi.QsDeviceMatchResult;
+        const CMat = c_qd.QsDeviceMatchResult;
+        if (@sizeOf(ZMat) != @sizeOf(CMat) or @alignOf(ZMat) != @alignOf(CMat)) {
+            @compileError("QsDeviceMatchResult size/align mismatch between quickdevice.h and c_abi.zig");
+        }
+        const zmat_info = @typeInfo(ZMat).@"struct";
+        const cmat_info = @typeInfo(CMat).@"struct";
+        if (zmat_info.field_names.len != 6 or cmat_info.field_names.len != 6) {
+            @compileError("QsDeviceMatchResult field count mismatch");
+        }
+        for (zmat_info.field_names, zmat_info.field_types, cmat_info.field_names, cmat_info.field_types) |zn, zt, cn, ct| {
+            if (!std.mem.eql(u8, zn, cn)) @compileError("QsDeviceMatchResult field name mismatch: " ++ zn);
+            if (@sizeOf(zt) != @sizeOf(ct)) @compileError("QsDeviceMatchResult field size mismatch: " ++ zn);
+        }
+        std.debug.assert(@offsetOf(ZMat, "size") == @offsetOf(CMat, "size"));
+        std.debug.assert(@offsetOf(ZMat, "specificity_score") == @offsetOf(CMat, "specificity_score"));
+        std.debug.assert(@offsetOf(ZMat, "matched") == @offsetOf(CMat, "matched"));
+        std.debug.assert(@offsetOf(ZMat, "reserved") == @offsetOf(CMat, "reserved"));
+        std.debug.assert(@offsetOf(ZMat, "mismatch_reason") == @offsetOf(CMat, "mismatch_reason"));
+        std.debug.assert(@offsetOf(ZMat, "mismatch_reason_len") == @offsetOf(CMat, "mismatch_reason_len"));
+    }
+
+    try std.testing.expectEqual(@as(u32, qd.c_abi.ABI_VERSION), @as(u32, c_qd.QS_DEVICE_ABI_VERSION));
+    try std.testing.expectEqual(@as(u32, qd.c_abi.PROBE_DEFAULT), @as(u32, c_qd.QS_DEVICE_PROBE_DEFAULT));
+    try std.testing.expectEqual(@as(u32, qd.c_abi.PROBE_NO_METAL), @as(u32, c_qd.QS_DEVICE_PROBE_NO_METAL));
+    try std.testing.expectEqual(@as(u32, qd.c_abi.PROBE_NO_OVERLAY), @as(u32, c_qd.QS_DEVICE_PROBE_NO_OVERLAY));
+
+    try std.testing.expectEqual(@as(usize, 6), @typeInfo(qd.c_abi.Status).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(c_int, @backingInt(qd.c_abi.Status.ok)), @as(c_int, c_qd.QS_DEVICE_OK));
+    try std.testing.expectEqual(@as(c_int, @backingInt(qd.c_abi.Status.invalid_arg)), @as(c_int, c_qd.QS_DEVICE_ERR_INVALID_ARG));
+    try std.testing.expectEqual(@as(c_int, @backingInt(qd.c_abi.Status.parse_err)), @as(c_int, c_qd.QS_DEVICE_ERR_PARSE));
+    try std.testing.expectEqual(@as(c_int, @backingInt(qd.c_abi.Status.io_err)), @as(c_int, c_qd.QS_DEVICE_ERR_IO));
+    try std.testing.expectEqual(@as(c_int, @backingInt(qd.c_abi.Status.nomem)), @as(c_int, c_qd.QS_DEVICE_ERR_NOMEM));
+    try std.testing.expectEqual(@as(c_int, @backingInt(qd.c_abi.Status.probe_err)), @as(c_int, c_qd.QS_DEVICE_ERR_PROBE));
+
+    try std.testing.expectEqual(@as(usize, 5), @typeInfo(qd.Vendor).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Vendor.unknown)), @as(u8, @intCast(c_qd.QS_VENDOR_UNKNOWN)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Vendor.apple)), @as(u8, @intCast(c_qd.QS_VENDOR_APPLE)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Vendor.amd)), @as(u8, @intCast(c_qd.QS_VENDOR_AMD)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Vendor.nvidia)), @as(u8, @intCast(c_qd.QS_VENDOR_NVIDIA)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Vendor.intel)), @as(u8, @intCast(c_qd.QS_VENDOR_INTEL)));
+
+    try std.testing.expectEqual(@as(usize, 3), @typeInfo(qd.Arch).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Arch.unknown)), @as(u8, @intCast(c_qd.QS_ARCH_UNKNOWN)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Arch.arm64)), @as(u8, @intCast(c_qd.QS_ARCH_ARM64)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Arch.x86_64)), @as(u8, @intCast(c_qd.QS_ARCH_X86_64)));
+
+    try std.testing.expectEqual(@as(usize, 4), @typeInfo(qd.Os).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Os.unknown)), @as(u8, @intCast(c_qd.QS_OS_UNKNOWN)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Os.macos)), @as(u8, @intCast(c_qd.QS_OS_MACOS)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Os.linux)), @as(u8, @intCast(c_qd.QS_OS_LINUX)));
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Os.windows)), @as(u8, @intCast(c_qd.QS_OS_WINDOWS)));
 }

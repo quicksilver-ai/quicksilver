@@ -2249,6 +2249,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const c_ext_h = b.addTranslateC(.{
+        .root_source_file = b.path("include/quicksilver_ext.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const c_umbrella_h = b.addTranslateC(.{
         .root_source_file = b.path("include/quicksilver.h"),
         .target = target,
@@ -2279,6 +2284,11 @@ pub fn build(b: *std.Build) void {
     });
     const c_quickengine_h = b.addTranslateC(.{
         .root_source_file = b.path("packages/quickengine/include/quickengine.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_quickdevice_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickdevice/include/quickdevice.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -2326,14 +2336,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "c_abi", .module = abi_facts_cabi_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_serve_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "c_backend_h", .module = c_backend_h.createModule() },
+            .{ .name = "c_ext_h", .module = c_ext_h.createModule() },
             .{ .name = "c_umbrella_h", .module = c_umbrella_h.createModule() },
             .{ .name = "c_quickbatch_h", .module = c_quickbatch_h.createModule() },
+            .{ .name = "c_quickdevice_h", .module = c_quickdevice_h.createModule() },
             .{ .name = "c_quickdraft_h", .module = c_quickdraft_h.createModule() },
             .{ .name = "c_quickengine_h", .module = c_quickengine_h.createModule() },
             .{ .name = "quickquant_version", .module = quickquant_ver_mod },
@@ -4246,10 +4259,48 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit.addDirectoryArg(b.path("src/ext"));
     run_mlx_cabi_audit.addArg("--mlx-abi");
     test_step.dependOn(&run_mlx_cabi_audit.step);
-    const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) exported symbols");
+    const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) and libquickengine exported symbols");
     cabi_audit_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);
+
+    // #339 Test 5: audit `libquickengine` shared library via `nm` so `qs_engine_unregister_model`
+    // (or any unaudited symbol) can never be re-exported.
+    const quickengine_audit_lib = b.addLibrary(.{
+        .name = "quickengine_audit",
+        .linkage = .dynamic,
+        .root_module = qe_mod,
+    });
+    const run_qe_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
+    run_qe_cabi_audit.addArg("--quickengine");
+    run_qe_cabi_audit.addArtifactArg(quickengine_audit_lib);
+    test_step.dependOn(&run_qe_cabi_audit.step);
+    cabi_audit_step.dependOn(&run_qe_cabi_audit.step);
+
+    // Negative fixture (#339 Test 5): a shared library exporting `qs_engine_unregister_model`
+    // must fail `ext-cabi-audit --quickengine` with exit code 1.
+    const qe_rogue_wf = b.addWriteFiles();
+    const qe_rogue_src = qe_rogue_wf.add(
+        "qe_rogue_unregister.zig",
+        \\pub export fn qs_engine_unregister_model() callconv(.c) c_int { return 0; }
+        \\
+    );
+    const qe_rogue_lib = b.addLibrary(.{
+        .name = "quickengine_rogue_unregister_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = qe_rogue_src,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_qe_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
+    run_qe_cabi_audit_neg.addArg("--quickengine");
+    run_qe_cabi_audit_neg.addArtifactArg(qe_rogue_lib);
+    run_qe_cabi_audit_neg.expectExitCode(1);
+    run_qe_cabi_audit_neg.expectStdErrMatch("qs_engine_unregister_model");
+    test_step.dependOn(&run_qe_cabi_audit_neg.step);
+    cabi_audit_step.dependOn(&run_qe_cabi_audit_neg.step);
 
     // Negative fixtures proving `ext-cabi-audit` executes its `nm` symbol-table check on both
     // rogue text symbols (kills c5) and rogue data symbols such as `___dso_handle` (#863).

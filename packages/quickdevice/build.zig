@@ -557,6 +557,11 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    const c_quickdevice_h = b.addTranslateC(.{
+        .root_source_file = b.path("include/quickdevice.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const suite_mod = b.addModule("quickdevice_tests", .{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -566,6 +571,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickdevice", .module = qd_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "qsgate", .module = qsgate_mod },
+            .{ .name = "c_quickdevice_h", .module = c_quickdevice_h.createModule() },
         },
     });
     const suite_tests = b.addTest(.{
