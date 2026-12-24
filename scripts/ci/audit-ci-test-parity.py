@@ -43,7 +43,8 @@ import tempfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 INVENTORY_MARKER = "// Automatic build-graph derivation for `verify-readonly-headless-test` (#1427):"
 
-BASE_MAC_JOBS = ("package-graph", "macos-cpu", "macos-gpu", "macos-parity")
+# Every Mac job name a base can have: the four jobs before #1427 and the single job after it.
+BASE_MAC_JOBS = ("package-graph", "macos-cpu", "macos-gpu", "macos-parity", "macos-ci")
 LINUX_JOBS = (
     "pr-fast-gate",
     "static-checks-linux",
@@ -449,12 +450,14 @@ def audit_condition2_portable(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Audit CI test parity and Condition 2 between --base and working tree.")
     ap.add_argument("--repo-root", default=str(REPO_ROOT))
-    ap.add_argument("--base", default="0df21b7e4", help="Base git ref to compare against.")
+    ap.add_argument("--base", default=None, help="Base git ref to compare against (default: merge base with origin/main).")
     ap.add_argument("--zig", default=None, help="Path to zig 0.17.1 executable (defaults to PATH zig).")
     ap.add_argument("--out", default=None, help="Optional Markdown report output path.")
     args = ap.parse_args(argv)
 
     repo = pathlib.Path(args.repo_root).resolve()
+    if args.base is None:
+        args.base = subprocess.check_output(["git", "-C", str(repo), "merge-base", "origin/main", "HEAD"], text=True).strip()
     zig_bin = args.zig or shutil.which("zig")
     if not zig_bin:
         print("FAIL: zig binary not found (pass --zig or add zig 0.17.1 to PATH)", file=sys.stderr)
@@ -462,7 +465,6 @@ def main(argv: list[str] | None = None) -> int:
 
     qsyaml_bin = resolve_qsyaml_bin(repo, zig_bin)
     head_build_zig = (repo / "build.zig").read_text(encoding="utf-8")
-    inv_block = extract_base_inventory_block(head_build_zig)
 
     with tempfile.TemporaryDirectory(prefix="qs-ci-parity.") as td:
         td_path = pathlib.Path(td)
@@ -474,11 +476,10 @@ def main(argv: list[str] | None = None) -> int:
             check=True,
         )
         subprocess.run(["tar", "-xf", str(tar_path), "-C", str(base_dir)], check=True)
-        patched_base_bz = inject_inventory_into_base_build_zig(
-            (base_dir / "build.zig").read_text(encoding="utf-8"),
-            inv_block,
-        )
-        (base_dir / "build.zig").write_text(patched_base_bz, encoding="utf-8")
+        base_bz = (base_dir / "build.zig").read_text(encoding="utf-8")
+        if INVENTORY_MARKER not in base_bz:  # a base from before the inventory step existed
+            base_bz = inject_inventory_into_base_build_zig(base_bz, extract_base_inventory_block(head_build_zig))
+            (base_dir / "build.zig").write_text(base_bz, encoding="utf-8")
 
         base_default = run_inventory(
             base_dir,
@@ -553,6 +554,8 @@ def main(argv: list[str] | None = None) -> int:
     head_wf = parse_yaml(qsyaml_bin, (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8"), "HEAD:ci.yml")
 
     base_mac_cmds = extract_job_commands(base_wf, BASE_MAC_JOBS)
+    if not base_mac_cmds:  # comparing nothing would pass
+        raise RuntimeError(f"{args.base}:ci.yml has none of the known Mac jobs {BASE_MAC_JOBS}")
     head_mac_and_portable_cmds = extract_job_commands(head_wf, ("macos-ci", "portable-tests-linux"))
     head_cmd_locations: dict[str, list[tuple[str, str, str]]] = {}
     for jid, runner_label, sname, cmd in head_mac_and_portable_cmds:
