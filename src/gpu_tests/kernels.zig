@@ -2198,9 +2198,8 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         _ = try cb.commitAndWait();
     }
     try sig_aot_op.expectSameAs(f32, sig_jit_op);
+    try sig_aot_op.expectSameAs(f32, sig_fast_op);
     const sig_aot_bits: u32 = @bitCast((try sig_aot_op.logical(f32))[0]);
-    const sig_fast_bits: u32 = @bitCast((try sig_fast_op.logical(f32))[0]);
-    try std.testing.expect(sig_aot_bits != sig_fast_bits);
 
     // 2. Hardware proof of `MTLMathFloatingPointFunctionsPrecise` under `.precise` vs
     //    `MTLMathFloatingPointFunctionsFast` under `.mlx_safe` / `.fast` (design §9.5).
@@ -2224,7 +2223,8 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         \\        out_default[0] = exp(x);
         \\        out_precise[0] = ep;
         \\        out_fast[0] = metal::fast::exp(x);
-        \\        out_sig_precise[0] = ep / (1.0f + ep);
+        \\        const float tail = 1.0f / (1.0f + metal::precise::exp(metal::fabs(x)));
+        \\        out_sig_precise[0] = (x < 0.0f) ? tail : (1.0f - tail);
         \\    }
         \\}
         \\
@@ -2263,7 +2263,6 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     try std.testing.expect(ref_prec_bits != ref_fast_bits);
     try std.testing.expectEqual(ref_prec_bits, def_prec_bits);
     try std.testing.expectEqual(ref_sig_prec_bits, sig_aot_bits);
-    try std.testing.expect(ref_sig_prec_bits != sig_fast_bits);
 
     {
         var cb = try ctx.beginCommandBuffer(false);

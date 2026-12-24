@@ -15,16 +15,6 @@ const handleMissingDevice = common.handleMissingDevice;
 const fusionBufSlot = common.fusionBufSlot;
 const fusionParamsSlot = common.fusionParamsSlot;
 
-fn expectKnownRed(comptime T: type, want_mlx: T, observed_red: T, got: T) !void {
-    if (got == want_mlx) return error.UnexpectedPassFlipToExpectEqual;
-    try std.testing.expectEqual(observed_red, got);
-}
-
-fn expectKnownRedSlice(comptime T: type, want_mlx: []const T, observed_red: []const T, got: []const T) !void {
-    if (std.mem.eql(T, want_mlx, got)) return error.UnexpectedPassFlipToExpectEqual;
-    try std.testing.expectEqualSlices(T, observed_red, got);
-}
-
 test "gpu: #922 PR 1a D02: mlx_from_fp8(0x7F, 0xFF) returns stock MLX 0.33.0 +qNaN" {
     var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
     defer dev.deinit();
@@ -391,29 +381,126 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         _ = try cb.commitAndWait();
 
         const got_a02 = try silu_f32_out.logical(f32);
-        // A02: g=-100 -> MLX -0.0 (0x80000000), today +0.0 (0x00000000); g=-85 -> MLX 0x855bd723, today +0.0.
-        try expectKnownRed(u32, 0x8000_0000, 0x0000_0000, @as(u32, @bitCast(got_a02[0])));
-        try expectKnownRed(u32, 0x855B_D723, 0x0000_0000, @as(u32, @bitCast(got_a02[1])));
+        // A02 (#922 PR 3a): g=-100 -> MLX -0.0 (0x80000000); g=-85 -> MLX 0x855bd723.
+        try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(got_a02[0])));
+        try std.testing.expectEqual(@as(u32, 0x855B_D723), @as(u32, @bitCast(got_a02[1])));
         try silu_f32_out.checkPads();
         silu_f32_out.checked = true;
 
         const got_a01 = try swi_out.logical(u16);
-        // A01: bf16 g=-100 -> MLX -0.0 (0x8000), today +0.0 (0x0000); bf16 g=-85 -> MLX 0x855c (normal), today +0.0.
-        try expectKnownRed(u16, 0x8000, 0x0000, got_a01[0]);
-        try expectKnownRed(u16, 0x855C, 0x0000, got_a01[1]);
+        // A01 (#922 PR 3a): verified directly against stock MLX 0.33.0 libmlxc.dylib on M5 Max:
+        // bf16 g=-100 -> sigmoid 0x0000, silu -0.0 (0x8000);
+        // bf16 g=-85  -> sigmoid 0x0225, silu 0xC2AA * 0x0225 = 0x855B (PR R's 0x855C was
+        // bf16(f32_silu(-85)) = bf16(0x855BD723) rather than Stock MLX's per-op bf16 chain).
+        try std.testing.expectEqual(@as(u16, 0x8000), got_a01[0]);
+        try std.testing.expectEqual(@as(u16, 0x855B), got_a01[1]);
         try swi_out.checkPads();
         swi_out.checked = true;
 
         const got_a11 = try geg_out.logical(u16);
-        // A11: normal-range bf16 inputs where stock MLX 0.33.0 gelu_approx (per-op bf16 rounding,
-        // activations.py:191-194) diverges from llm fused_geglu (fp32 single-round):
-        // 0x3F01 -> MLX 0x3EB2 (llm 0x3EB3), 0x3F02 -> MLX 0x3EB5 (llm 0x3EB4), 0x3F07 -> MLX 0x3EBE (llm 0x3EBD).
-        try expectKnownRed(u16, 0x3EB2, 0x3EB3, got_a11[2]);
-        try expectKnownRed(u16, 0x3EB5, 0x3EB4, got_a11[3]);
-        try expectKnownRed(u16, 0x3EBE, 0x3EBD, got_a11[5]);
+        // A11 (#922 PR 3a): normal-range bf16 inputs matching stock MLX 0.33.0 gelu_approx
+        // (per-op bf16 rounding, activations.py:191-194):
+        // 0x3F01 -> 0x3EB2, 0x3F02 -> 0x3EB5, 0x3F07 -> 0x3EBE.
+        try std.testing.expectEqual(@as(u16, 0x3EB2), got_a11[2]);
+        try std.testing.expectEqual(@as(u16, 0x3EB5), got_a11[3]);
+        try std.testing.expectEqual(@as(u16, 0x3EBE), got_a11[5]);
         try geg_out.checkPads();
         geg_out.checked = true;
 
+        try case.finish();
+    }
+
+    // Exhaustive 65,536-pattern bf16 GeGLU parity (#922 PR 3a):
+    // Compares `qs.ext.llm.fusedGeglu` bit-for-bit against Stock MLX `FusedGeglu` (`Power()(t, 3)`
+    // in `qs_mlx_compiled_act.metal`) across every bf16 bit pattern 0x0000..0xFFFF (with u=1.0),
+    // catching single-vs-double-rounded cube differences (e.g. 0x3F68, 0xBF54, 0xBF68, 0xC008).
+    {
+        const binary = qs.mlx.stock_binary;
+        var ctx = try qs.Context.init(std.testing.allocator);
+        defer ctx.deinit();
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0A11 });
+        defer case.deinit();
+
+        const N: usize = 65536;
+        const B_ROWS: usize = 2;
+        const INTER: usize = N / B_ROWS;
+        const d = try case.dims(.{ .B = B_ROWS, .INTER = INTER, .TOTAL = N });
+        const gu_all = try std.testing.allocator.alloc(u16, 2 * N);
+        defer std.testing.allocator.free(gu_all);
+        const g_all = try std.testing.allocator.alloc(u16, N);
+        defer std.testing.allocator.free(g_all);
+        const u_all = try std.testing.allocator.alloc(u16, N);
+        defer std.testing.allocator.free(u_all);
+        const one_bf16 = qs.f32ToBf16(1.0);
+        for (0..B_ROWS) |r| {
+            for (0..INTER) |c| {
+                const i = r * INTER + c;
+                const bits: u16 = @intCast(i);
+                g_all[i] = bits;
+                u_all[i] = one_bf16;
+                gu_all[r * 2 * INTER + c] = bits;
+                gu_all[r * 2 * INTER + INTER + c] = one_bf16;
+            }
+        }
+
+        const gu_op = try case.input("geglu_all_gu", .bfloat16, &.{ d.B, d.TOTAL }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = gu_all },
+        });
+        const g_op = try case.input("geglu_all_g", .bfloat16, &.{d.TOTAL}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = g_all },
+        });
+        const u_op = try case.input("geglu_all_u", .bfloat16, &.{d.TOTAL}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = u_all },
+        });
+        const qs_out = try case.output("geglu_all_qs", .bfloat16, &.{ d.B, d.INTER }, .{ .layout = .packed_no_contract });
+        const stock_out = try case.output("geglu_all_stock", .bfloat16, &.{d.TOTAL}, .{ .layout = .packed_no_contract });
+
+        const flat: binary.ArrayLayout = .{ .data_size = N, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+        const stock_plan = binary.planBinary(.fused_geglu, .bfloat16, 1, &.{N}, &.{1}, &.{1}, flat, flat, N) orelse return error.NoStockKernel;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, qs_out.tensor);
+        try binary.encodeBinary(&ctx, &enc, g_op.tensor, u_op.tensor, stock_out.tensor, stock_plan);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_qs = try qs_out.logical(u16);
+        const got_stock = try stock_out.logical(u16);
+        // Pin the 4 inputs where bf16(bf16(t*t)*t) diverged from Stock MLX Power()(t, 3):
+        try std.testing.expectEqual(@as(u16, 0x3F3E), got_stock[0x3F68]);
+        try std.testing.expectEqual(@as(u16, 0xBE2E), got_stock[0xBF54]);
+        try std.testing.expectEqual(@as(u16, 0xBE29), got_stock[0xBF68]);
+        try std.testing.expectEqual(@as(u16, 0xBD08), got_stock[0xC008]);
+
+        // Also check CPU `qs.llm_ref.gated(.geglu)` across all non-subnormal patterns.
+        const ref_cpu = try std.testing.allocator.alloc(u16, N);
+        defer std.testing.allocator.free(ref_cpu);
+        try qs.llm_ref.gated(gu_all, ref_cpu, B_ROWS, INTER, .geglu);
+
+        for (0..N) |i| {
+            const want = got_stock[i];
+            const is_nan = (want & 0x7FFF) > 0x7F80;
+            if (is_nan) {
+                try std.testing.expect((got_qs[i] & 0x7FFF) > 0x7F80);
+                try std.testing.expect((ref_cpu[i] & 0x7FFF) > 0x7F80);
+            } else {
+                try std.testing.expectEqual(want, got_qs[i]);
+                // Skip inputs that hit Metal DAZ (exp == 0) or FTZ in `0.5 * x` (exp == 1)
+                // when comparing against host CPU `llm_ref` (which does not enable DAZ/FTZ).
+                const is_daz_ftz = (i & 0x7F80) <= 0x0080 and (i & 0x7FFF) != 0;
+                if (!is_daz_ftz) {
+                    try std.testing.expectEqual(want, ref_cpu[i]);
+                }
+            }
+        }
+        try qs_out.checkPads();
+        qs_out.checked = true;
+        try stock_out.checkPads();
+        stock_out.checked = true;
         try case.finish();
     }
 }

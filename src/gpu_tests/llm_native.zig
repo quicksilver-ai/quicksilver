@@ -1114,7 +1114,7 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
         const gu_host = try std.testing.allocator.alloc(u16, M * 2 * I);
         defer std.testing.allocator.free(gu_host);
         for (gu_host) |*v| v.* = qs.f32ToBf16(rng.nextUnitF32() * 4.0);
-        // Pin extreme negative gate value to verify the `g < -80.0f` clamp path.
+        // Pin extreme negative gate value to verify Stock MLX silu(-90.0) = -0.0 (0x8000).
         gu_host[0] = qs.f32ToBf16(-90.0);
 
         const gate_up = try case.input("gate_up", .bfloat16, &.{ d.M, d.I2 }, .{
@@ -1142,28 +1142,28 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqual(qs.f32ToBf16(0.0), (try out_sw1.logical(u16))[0]);
+        // Stock MLX 0.33.0 silu(-90.0) * u = (-90.0 * +0.0) * u = -0.0 (0x8000) when u > 0 (#922 PR 3a).
+        try std.testing.expectEqual(@as(u16, 0x8000), (try out_sw1.logical(u16))[0]);
         try out_sw1.expectSameAs(u16, out_sw2);
         try out_ge1.expectSameAs(u16, out_ge2);
 
         const sw_floors = try std.testing.allocator.alloc(f32, M * I);
         defer std.testing.allocator.free(sw_floors);
-        const ge_floors = try std.testing.allocator.alloc(f32, M * I);
-        defer std.testing.allocator.free(ge_floors);
         for (0..M) |m| {
             for (0..I) |c| {
                 const gv: f64 = qs.bf16ToF32(gu_host[m * 2 * I + c]);
                 const uv: f64 = qs.bf16ToF32(gu_host[m * 2 * I + I + c]);
                 sw_floors[m * I + c] = @floatCast(5.0 * test_operands.FP32_U * @abs(gv * uv));
-                const gc = std.math.clamp(gv, -20.0, 20.0);
-                const cval = std.math.clamp(0.7978845608 * (gc + 0.044715 * gc * gc * gc), -15.0, 15.0);
-                ge_floors[m * I + c] = @floatCast(0.5 * @abs(gv * uv) * 8.0 * test_operands.FP32_U * (1.0 + @abs(cval)));
             }
         }
         try out_sw1.expectBf16Floors(ref_sw, sw_floors, test_operands.BF16_1ULP_REL);
         try out_sw2.expectBf16Floors(ref_sw, sw_floors, test_operands.BF16_1ULP_REL);
-        try out_ge1.expectBf16Floors(ref_ge, ge_floors, test_operands.BF16_1ULP_REL);
-        try out_ge2.expectBf16Floors(ref_ge, ge_floors, test_operands.BF16_1ULP_REL);
+        try std.testing.expectEqualSlices(u16, ref_ge, try out_ge1.logical(u16));
+        try std.testing.expectEqualSlices(u16, ref_ge, try out_ge2.logical(u16));
+        try out_ge1.checkPads();
+        out_ge1.checked = true;
+        try out_ge2.checkPads();
+        out_ge2.checked = true;
         try case.finish();
     }
 

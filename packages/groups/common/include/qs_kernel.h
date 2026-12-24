@@ -199,6 +199,7 @@ QS_FUNC QS_FORCEINLINE float  qs_log_precise_f32(float x) { return metal::precis
 QS_FUNC QS_FORCEINLINE float  qs_exp2_f32(float x) { return metal::exp2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fast_exp_f32(float x) { return metal::fast::exp(x); }
 QS_FUNC QS_FORCEINLINE float  qs_tanh_f32(float x) { return metal::tanh(x); }
+QS_FUNC QS_FORCEINLINE float  qs_tanh_precise_f32(float x) { return metal::precise::tanh(x); }
 QS_FUNC QS_FORCEINLINE float  qs_clamp_f32(float x, float lo, float hi) { return metal::clamp(x, lo, hi); }
 QS_FUNC QS_FORCEINLINE float  qs_max_f32(float a, float b) { return metal::max(a, b); }
 QS_FUNC QS_FORCEINLINE float  qs_min_f32(float a, float b) { return metal::min(a, b); }
@@ -606,6 +607,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_max_u32(qs_u32 a, qs_u32 b) {
 // Option (c): Freestanding NVPTX (--nocudalib) and AMDGCN (-nogpulib) have no libdevice/ocml
 // math library. Refuse transcendental calls at compile time rather than silently lowering
 // precise or safe-mode helpers to hardware .approx instructions.
+#define QS_FREESTANDING_NO_TRANSCENDENTALS 1
 QS_FUNC float qs_exp_f32(float) = delete;
 QS_FUNC float qs_exp_precise_f32(float) = delete;
 QS_FUNC float qs_log_f32(float) = delete;
@@ -613,6 +615,7 @@ QS_FUNC float qs_log_precise_f32(float) = delete;
 QS_FUNC float qs_exp2_f32(float) = delete;
 QS_FUNC float qs_fast_exp_f32(float) = delete;
 QS_FUNC float qs_tanh_f32(float) = delete;
+QS_FUNC float qs_tanh_precise_f32(float) = delete;
 QS_FUNC float qs_cos_f32(float) = delete;
 QS_FUNC float qs_sin_f32(float) = delete;
 QS_FUNC float qs_exp2_precise_f32(float) = delete;
@@ -659,6 +662,9 @@ QS_FUNC QS_FORCEINLINE float qs_tanh_f32(float x) {
 #else
     return __builtin_tanhf(x);
 #endif
+}
+QS_FUNC QS_FORCEINLINE float qs_tanh_precise_f32(float x) {
+    return qs_tanh_f32(x);
 }
 QS_FUNC QS_FORCEINLINE float qs_cos_f32(float x) {
 #if defined(__CUDACC_RTC__)
@@ -1028,12 +1034,151 @@ typedef bfloat qs_native_bf16;
 typedef half   qs_native_f16;
 QS_FUNC QS_FORCEINLINE float          qs_nbf16_to_f32(qs_native_bf16 v) { return float(v); }
 QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_f32_to_nbf16(float v)          { return bfloat(v); }
+QS_FUNC QS_FORCEINLINE qs_bf16        qs_nbf16_to_bf16(qs_native_bf16 v) {
+    qs_bf16 out;
+    out.bits = as_type<qs_u16>(v);
+    return out;
+}
 #else
 typedef qs_bf16 qs_native_bf16;
 typedef qs_f16  qs_native_f16;
-QS_FUNC QS_FORCEINLINE float          qs_nbf16_to_f32(qs_native_bf16 v) { return qs_bf16_to_f32(v); }
-QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_f32_to_nbf16(float v)          { return qs_f32_to_bf16_rne(v); }
+QS_FUNC QS_FORCEINLINE float          qs_nbf16_to_f32(qs_native_bf16 v)  { return qs_bf16_to_f32(v); }
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_f32_to_nbf16(float v)           { return qs_f32_to_bf16_rne(v); }
+QS_FUNC QS_FORCEINLINE qs_bf16        qs_nbf16_to_bf16(qs_native_bf16 v) { return v; }
 #endif
+
+#if !defined(QS_FREESTANDING_NO_TRANSCENDENTALS)
+// Single-owner MLX 0.33.0 activation owners (#922 PR 3a, Ruling (a) + PD3b):
+//   - Sigmoid (`unary_ops.h:308-313`): `y = 1 / (1 + precise::exp(|x|)); x < 0 ? y : 1 - y`.
+//   - SiLU (`activations.py:141-147`): `x * sigmoid(x)` with per-op dtype rounding.
+//   - GeGLU / gelu_approx (`activations.py:191-194`): `t = clip(x, -10, 10)`,
+//     `u = 1 + tanh(sqrt(2/pi) * (t + 0.044715 * t^3))`, `0.5 * x * u + 0.5 * t * (u - u)`.
+// Contraction is disabled inside each MLX owner (`#pragma clang fp contract(off)`) so bits
+// never drift when invoked from `mlx_safe` (`-DQS_FP_CONTRACT_ON=1`) vs `precise` units.
+QS_FUNC QS_FORCEINLINE float qs_sigmoid_mlx_f32(float x) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+    const float tail = 1.0f / (1.0f + qs_exp_precise_f32(qs_fabs(x)));
+    return (x < 0.0f) ? tail : (1.0f - tail);
+}
+
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_sigmoid_mlx_bf16(qs_native_bf16 x) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+#if defined(__METAL_VERSION__)
+    const bfloat ax = bfloat(metal::fabs(float(x)));
+    const bfloat ex = bfloat(metal::precise::exp(float(ax)));
+    const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + ex);
+    return (x < bfloat(0.0f)) ? y : (bfloat(1.0f) - y);
+#else
+    const qs_native_bf16 ax = qs_f32_to_nbf16(qs_fabs(qs_nbf16_to_f32(x)));
+    const qs_native_bf16 ex = qs_f32_to_nbf16(qs_exp_precise_f32(qs_nbf16_to_f32(ax)));
+    const qs_native_bf16 den = qs_f32_to_nbf16(1.0f + qs_nbf16_to_f32(ex));
+    const qs_native_bf16 y = qs_f32_to_nbf16(1.0f / qs_nbf16_to_f32(den));
+    return (qs_nbf16_to_f32(x) < 0.0f) ? y : qs_f32_to_nbf16(1.0f - qs_nbf16_to_f32(y));
+#endif
+}
+
+QS_FUNC QS_FORCEINLINE float qs_silu_mlx_f32(float x) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+    return x * qs_sigmoid_mlx_f32(x);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_silu_mul_mlx_f32(float g, float u) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+    return qs_silu_mlx_f32(g) * u;
+}
+
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_silu_mlx_bf16(qs_native_bf16 x) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+#if defined(__METAL_VERSION__)
+    return x * qs_sigmoid_mlx_bf16(x);
+#else
+    return qs_bf16_mul(x, qs_sigmoid_mlx_bf16(x));
+#endif
+}
+
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_silu_mul_mlx_bf16(qs_native_bf16 g, qs_native_bf16 u) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+#if defined(__METAL_VERSION__)
+    return qs_silu_mlx_bf16(g) * u;
+#else
+    return qs_bf16_mul(qs_silu_mlx_bf16(g), u);
+#endif
+}
+
+// Stock MLX 0.33.0 `nn.gelu_approx` in bf16 (`activations.py:191-194`, `qs_mlx_compiled_act.metal`):
+// `t = clip(x, -10, 10); t3 = pow(t, 3); u = 1 + tanh(sqrt(2/pi) * (t + 0.044715 * t3));
+//  return 0.5 * x * u + 0.5 * t * (u - u)` with per-op bf16 rounding.
+// Because every bf16 value `t` has an 8-bit significand, `t^3` has at most 24 significand bits and
+// is exact in IEEE-754 float32 (`(tf * tf) * tf`), so `bfloat((tf * tf) * tf)` is 0-ULP bit-identical
+// to `bfloat(precise::pow(tf, 3.0f))` / Stock MLX `Power()(t, 3)` across all 65,536 bf16 inputs
+// (avoiding both double bf16 rounding and fast-math negative-base `pow` NaNs).
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_gelu_tanh_mlx_bf16(qs_native_bf16 x) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+#if defined(__METAL_VERSION__)
+    const bfloat lo = bfloat(-10.0f);
+    const bfloat hi = bfloat(10.0f);
+    const bfloat t_lo = (x < lo) ? lo : x;
+    const bfloat t = (t_lo > hi) ? hi : t_lo;
+    const float tf = float(t);
+    const bfloat t3 = bfloat((tf * tf) * tf);
+    const bfloat k0 = bfloat(0.044715f);
+    const bfloat k1 = bfloat(0.7978845608028654f);
+    const bfloat inner = k1 * (t + k0 * t3);
+    const bfloat u = bfloat(1.0f) + bfloat(metal::precise::tanh(float(inner)));
+    return (bfloat(0.5f) * x) * u + (bfloat(0.5f) * t) * (u - u);
+#else
+    const float xf = qs_nbf16_to_f32(x);
+    const qs_native_bf16 t = qs_f32_to_nbf16((xf < -10.0f) ? -10.0f : ((xf > 10.0f) ? 10.0f : xf));
+    const float tf = qs_nbf16_to_f32(t);
+    const qs_native_bf16 t3 = qs_f32_to_nbf16((tf * tf) * tf);
+    const qs_native_bf16 k0 = qs_f32_to_nbf16(0.044715f);
+    const qs_native_bf16 k1 = qs_f32_to_nbf16(0.7978845608028654f);
+    const qs_native_bf16 c0 = qs_f32_to_nbf16(qs_nbf16_to_f32(t) + qs_nbf16_to_f32(qs_bf16_mul(k0, t3)));
+    const qs_native_bf16 inner = qs_bf16_mul(k1, c0);
+    const qs_native_bf16 th = qs_f32_to_nbf16(qs_tanh_precise_f32(qs_nbf16_to_f32(inner)));
+    const qs_native_bf16 u = qs_f32_to_nbf16(1.0f + qs_nbf16_to_f32(th));
+    const qs_native_bf16 half_c = qs_f32_to_nbf16(0.5f);
+    const qs_native_bf16 p1 = qs_bf16_mul(qs_bf16_mul(half_c, x), u);
+    const qs_native_bf16 du = qs_f32_to_nbf16(qs_nbf16_to_f32(u) - qs_nbf16_to_f32(u));
+    const qs_native_bf16 p2 = qs_bf16_mul(qs_bf16_mul(half_c, t), du);
+    return qs_f32_to_nbf16(qs_nbf16_to_f32(p1) + qs_nbf16_to_f32(p2));
+#endif
+}
+
+QS_FUNC QS_FORCEINLINE qs_native_bf16 qs_geglu_mlx_bf16(qs_native_bf16 g, qs_native_bf16 u) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+#if defined(__METAL_VERSION__)
+    return qs_gelu_tanh_mlx_bf16(g) * u;
+#else
+    return qs_bf16_mul(qs_gelu_tanh_mlx_bf16(g), u);
+#endif
+}
+
+// Single-owner TurboNAX CTRL-pinned activation policies (#922 PD3a: A06 MOE-11, A07 DRF-04, A08 EPI-01).
+QS_FUNC QS_FORCEINLINE float qs_sigmoid_turbonax(float x) {
+    return 1.0f / (1.0f + qs_exp_f32(-x));
+}
+
+QS_FUNC QS_FORCEINLINE float qs_swiglu_turbonax(float g, float u) {
+    return (g / (1.0f + qs_exp_f32(-g))) * u;
+}
+#endif // !QS_FREESTANDING_NO_TRANSCENDENTALS
 
 // Symmetric INT8 RNE quantizer matching #111 / #177 policy (saturate to [-127, 127]).
 QS_FUNC QS_FORCEINLINE qs_i8 qs_round_rne_clamp_i8(float v) {

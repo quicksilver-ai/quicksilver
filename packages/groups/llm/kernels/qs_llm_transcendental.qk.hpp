@@ -181,12 +181,6 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_sb) == 72, "QsDenseAttnParams.
 QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_sh) == 80, "QsDenseAttnParams.v_sh offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_ss) == 88, "QsDenseAttnParams.v_ss offset");
 
-QS_FUNC QS_FORCEINLINE float qs_safe_sigmoid(float x) {
-    if (x >= 0.0f) return 1.0f / (1.0f + qs_exp_f32(-x));
-    const float ex = qs_exp_f32(x);
-    return ex / (1.0f + ex);
-}
-
 // ---------------------------------------------------------------------------
 // 1. Fused Gate+Up SwiGLU / GeGLU (`qs_llm_fused_gate_up_bf16`)
 //    Input: gate_up [M, 2 * I] (split layout [gate | up]); Output: out [M, I].
@@ -201,18 +195,11 @@ QS_KERNEL qs_llm_fused_gate_up_bf16(
     const qs_u32 m = QS_GRID2_Y();
     if (m >= p.M || col >= p.I) return;
     const qs_u64 in_row = (qs_u64)m * ((qs_u64)p.I * 2ull);
-    const float g = qs_nbf16_to_f32(gate_up[in_row + col]);
-    const float u = qs_nbf16_to_f32(gate_up[in_row + p.I + col]);
-    float act = 0.0f;
-    if (p.mode == 0u) {
-        const float silu = (g < -80.0f) ? 0.0f : (g * qs_safe_sigmoid(g));
-        act = silu * u;
-    } else {
-        const float gc = qs_clamp_f32(g, -20.0f, 20.0f);
-        const float c = qs_clamp_f32(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -15.0f, 15.0f);
-        act = 0.5f * g * (1.0f + qs_tanh_f32(c)) * u;
-    }
-    out[(qs_u64)m * (qs_u64)p.I + col] = qs_f32_to_nbf16(act);
+    const qs_native_bf16 g = gate_up[in_row + col];
+    const qs_native_bf16 u = gate_up[in_row + p.I + col];
+    out[(qs_u64)m * (qs_u64)p.I + col] = (p.mode == 0u)
+        ? qs_silu_mul_mlx_bf16(g, u)
+        : qs_geglu_mlx_bf16(g, u);
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +231,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16(
         for (qs_u32 i = 0u; i < epl; ++i) {
             const qs_u32 e = lane + (i << 5);
             if (e < E) {
-                const float pr = qs_safe_sigmoid(qs_nbf16_to_f32(row[e]));
+                const float pr = qs_sigmoid_mlx_f32(qs_nbf16_to_f32(row[e]));
                 probs[e] = pr;
                 mine[i] = (p.has_bias != 0u) ? (pr + bias[e]) : pr;
             } else {
