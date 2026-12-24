@@ -11491,7 +11491,7 @@ test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int32(&gt_cnt, gt_sum));
     try std.testing.expectEqual(@as(i32, 6), gt_cnt);
 
-    // 5. Out-of-range tril/triu and empty-axes edge pad on transposed input must return row-contiguous
+    // 5. Out-of-range tril/triu and empty-axes constant pad on transposed input must return row-contiguous
     //    (matching Stock MLX where tril/triu is a General where and Pad allocates a row-contiguous output).
     const n64x96: usize = 64 * 96;
     const vals64 = try std.testing.allocator.alloc(f32, n64x96);
@@ -11521,7 +11521,7 @@ test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on
     defer _ = m.mlx_array_free(pad_zero);
     var out_pad = m.mlx_array_new();
     defer _ = m.mlx_array_free(out_pad);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&out_pad, x64_t, null, 0, null, 0, null, 0, pad_zero, "edge", s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&out_pad, x64_t, null, 0, null, 0, null, 0, pad_zero, "constant", s));
 
     for ([_]m.mlx_array{ out_tril, out_triu, out_pad }) |arr| {
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
