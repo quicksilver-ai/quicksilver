@@ -13795,6 +13795,7 @@ pub fn mlx_slice_update(
     const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
     if (src.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update", "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
+    if (nd == 0 and start_num == 0 and stop_num == 0 and strides_num == 0) return sliceUpdate0D("mlx_slice_update", res, src_arr, update_arr, null, s);
     if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
     const st_p = start orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
     const sp_p = stop orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
@@ -13925,6 +13926,33 @@ pub fn mlx_slice_update(
     return 0;
 }
 
+/// Slice update of a 0-D source (ops.cpp:895-913, 988-1000): the empty slice covers the whole
+/// array, the update must broadcast to shape () (so it is 0-D too), and the result is the update
+/// cast to the source dtype, or `src op update` for the reducing modes.
+fn sliceUpdate0D(
+    comptime op_name: []const u8,
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    comptime op: ?stock_indexing.ScatterOp,
+    s: mlx_stream,
+) c_int {
+    if (mlx_array_ndim(update_arr) != 0) return failErr("[broadcast_to] Cannot broadcast the update into the shape () of a 0-D array.");
+    var upd = mlx_array_new();
+    defer _ = mlx_array_free(upd);
+    if (mlx_astype(&upd, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+    const o = op orelse return mlx_array_set(res, upd);
+    const rc = switch (o) {
+        .sum => mlx_add(res, src_arr, upd, s),
+        .prod => mlx_multiply(res, src_arr, upd, s),
+        .max => mlx_maximum(res, src_arr, upd, s),
+        .min => mlx_minimum(res, src_arr, upd, s),
+        else => return failOp(op_name, "invalid argument", &.{ src_arr, update_arr }),
+    };
+    if (rc != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+    return 0;
+}
+
 fn runSliceUpdateOp(
     comptime op_name: []const u8,
     res: *mlx_array,
@@ -13943,6 +13971,7 @@ fn runSliceUpdateOp(
     const upd_raw = deviceBoxFromArr(op_name, update_arr) orelse return failDeviceBox(op_name, update_arr);
     if (src.storage == .empty or upd_raw.storage == .empty) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
+    if (nd == 0 and start_num == 0 and stop_num == 0 and strides_num == 0) return sliceUpdate0D(op_name, res, src_arr, update_arr, op, s);
     if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp(op_name, "invalid argument", &.{ src_arr, update_arr });
     const st_p = start orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });
     const sp_p = stop orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });

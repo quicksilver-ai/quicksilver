@@ -14749,3 +14749,61 @@ test "gpu: #1457 repro: f64 [1, 2, 3, 4] reversed by a step -1 slice, then mlx_p
     try hvOk(m.mlx_array_eval(out));
     try std.testing.expectEqualSlices(f64, &.{ 0, 4, 3, 2, 1, 0 }, m.mlx_array_data_float64(out).?[0..6]);
 }
+
+test "gpu: 0-D slice_update and slice_update_add/prod/max/min return the update or src op update, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x511c_0d00_0001 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const src = (try case.mlxScalar("src", .float32, .{ .literal_f32 = &.{2.0} })).mlx_arr.?;
+    const upd = (try case.mlxScalar("upd", .float32, .{ .literal_f32 = &.{3.0} })).mlx_arr.?;
+    // A valid pointer with count 0, as mlx-c builds the empty Shape for a 0-D slice.
+    const none = [_]c_int{0};
+
+    const cases = .{
+        .{ m.mlx_slice_update, 3.0 },
+        .{ m.mlx_slice_update_add, 5.0 },
+        .{ m.mlx_slice_update_prod, 6.0 },
+        .{ m.mlx_slice_update_max, 3.0 },
+        .{ m.mlx_slice_update_min, 2.0 },
+    };
+    inline for (cases) |c| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), c[0](&out, src, upd, &none, 0, &none, 0, &none, 0, s));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(out));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+        var v: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, out));
+        try std.testing.expectEqual(@as(f32, c[1]), v);
+    }
+
+    // The update is cast to the source dtype; an update that is not 0-D does not broadcast to ().
+    const upd_i = (try case.mlxScalar("upd_i", .int32, .{ .literal_i32 = &.{7} })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, upd_i, &none, 0, &none, 0, &none, 0, s));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+        var v: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, out));
+        try std.testing.expectEqual(@as(f32, 7.0), v);
+    }
+    const upd_1d = (try case.mlxInput("upd_1d", .float32, &.{1}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &.{4.0} },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_slice_update(&out, src, upd_1d, &none, 0, &none, 0, &none, 0, s) != 0);
+        try std.testing.expect(m.mlx_slice_update_add(&out, src, upd_1d, &none, 0, &none, 0, &none, 0, s) != 0);
+    }
+    try case.finish();
+}
