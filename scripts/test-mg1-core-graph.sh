@@ -28,6 +28,10 @@
 #     C22: control — CLI `-Dqs-filter=ENV-O` does not falsely trigger fixed-filter `T-REACH` failure.
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$ROOT/scripts/ci/test-lib.sh"
+
 MACOS_ONLY=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -44,10 +48,6 @@ if [ "$MACOS_ONLY" -eq 1 ] && [ "$(uname -s)" != "Darwin" ]; then
   echo "FAIL: --macos-only requires Darwin (got $(uname -s))" >&2
   exit 1
 fi
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# shellcheck source=scripts/ci/test-lib.sh
-source "$ROOT/scripts/ci/test-lib.sh"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-mg1-core.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
