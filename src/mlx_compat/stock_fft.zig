@@ -342,15 +342,26 @@ fn copyDimsFn(_: *const op_contract.Facts(CopyComplexArg), d: CopyDims) op_contr
 
 fn comptimeCopyComplexKernelNames(comptime in_name: []const u8, comptime out_name: []const u8) []const [:0]const u8 {
     comptime {
-        const prefixes = [_][]const u8{
+        const same_type = std.mem.eql(u8, in_name, out_name);
+        const base_prefixes = [_][]const u8{
             "s",        "s2",       "sn",       "v",         "v2",      "vn",
             "g1",       "g2",       "g3",       "gn2",       "g1large", "g2large",
             "g3large",  "gn4large", "gg1",      "gg2",       "gg3",     "ggn2",
             "gg1large", "gg2large", "gg3large", "ggn4large",
         };
-        var names: [prefixes.len][:0]const u8 = undefined;
-        for (prefixes, 0..) |p, i| {
+        const dyn_prefixes = [_][]const u8{
+            "gg1_dynamic",      "gg2_dynamic",      "gg3_dynamic",      "ggn2_dynamic",
+            "gg1large_dynamic", "gg2large_dynamic", "gg3large_dynamic", "ggn4large_dynamic",
+        };
+        const total = base_prefixes.len + (if (same_type) dyn_prefixes.len else 0);
+        var names: [total][:0]const u8 = undefined;
+        for (base_prefixes, 0..) |p, i| {
             names[i] = p ++ "_copy" ++ in_name ++ out_name;
+        }
+        if (same_type) {
+            for (dyn_prefixes, 0..) |p, i| {
+                names[base_prefixes.len + i] = p ++ "_copy" ++ in_name ++ out_name;
+            }
         }
         const out = names;
         return &out;
@@ -391,6 +402,7 @@ const ComplexCopyPlan = struct {
     out_mlx: mlx_dtype,
     ctype: stock_copy.CopyType,
     large: bool,
+    dynamic: bool = false,
     wpt: u32,
     total: u64,
     collapsed: stock_binary.CollapsedBinary = .{},
@@ -412,6 +424,20 @@ fn planComplexCopy(
     out_data_size: u64,
     ctype: stock_copy.CopyType,
 ) ext.Error!ComplexCopyPlan {
+    return planComplexCopyOpt(in_mlx, out_mlx, data_shape, strides_in, strides_out, in_data_size, out_data_size, ctype, false);
+}
+
+fn planComplexCopyOpt(
+    in_mlx: mlx_dtype,
+    out_mlx: mlx_dtype,
+    data_shape: []const i32,
+    strides_in: []const i64,
+    strides_out: []const i64,
+    in_data_size: u64,
+    out_data_size: u64,
+    ctype: stock_copy.CopyType,
+    dynamic: bool,
+) ext.Error!ComplexCopyPlan {
     if (ctype == .GeneralGeneral and in_mlx != out_mlx) return ext.Error.InvalidDType;
     if (data_shape.len > MAX_DIMS) return ext.Error.InvalidShape;
 
@@ -420,6 +446,7 @@ fn planComplexCopy(
         .out_mlx = out_mlx,
         .ctype = ctype,
         .large = false,
+        .dynamic = dynamic,
         .wpt = 1,
         .total = out_data_size,
     };
@@ -482,6 +509,11 @@ fn planComplexCopy(
             @memcpy(pfx_buf[pfx_len .. pfx_len + lg.len], lg);
             pfx_len += lg.len;
         }
+        if (dynamic) {
+            const dyn = "_dynamic";
+            @memcpy(pfx_buf[pfx_len .. pfx_len + dyn.len], dyn);
+            pfx_len += dyn.len;
+        }
     } else {
         plan.large = out_data_size > std.math.maxInt(u32);
         const out_bs: u32 = @intCast(dtypeBytes(out_mlx));
@@ -519,6 +551,8 @@ fn dispatchComplexCopyValidated(
     src_t: ?ext.Tensor,
     scalar_u64: u64,
     dst_t: ext.Tensor,
+    dynamic_i_off: ?ext.Tensor,
+    dynamic_o_off: ?ext.Tensor,
     ticket: anytype,
 ) ext.Error!void {
     const pso = try ctx.pipelines.getOrCompileStaticFc(
@@ -546,6 +580,20 @@ fn dispatchComplexCopyValidated(
         if (nd > 3) {
             var nd_i: i32 = @intCast(nd);
             try enc.setValue(i32, &nd_i, 5);
+        }
+        if (plan.dynamic) {
+            if (dynamic_i_off) |io| {
+                try enc.setTensorReadOnly(io, 6);
+            } else {
+                var zero_off: i64 = 0;
+                try enc.setValue(i64, &zero_off, 6);
+            }
+            if (dynamic_o_off) |oo| {
+                try enc.setTensorReadOnly(oo, 7);
+            } else {
+                var zero_off: i64 = 0;
+                try enc.setValue(i64, &zero_off, 7);
+            }
         }
         const raw_dim0: u64 = if (nd > 0) @intCast(plan.collapsed.shape[nd - 1]) else 1;
         const dim1_u64: u64 = if (nd > 1) @intCast(plan.collapsed.shape[nd - 2]) else 1;
@@ -582,6 +630,19 @@ fn encodeComplexCopyKernel(
     scalar_u64: u64,
     dst_t: ext.Tensor,
 ) ext.Error!void {
+    return encodeComplexCopyKernelDynamic(ctx, enc, plan, src_t, scalar_u64, dst_t, null, null);
+}
+
+fn encodeComplexCopyKernelDynamic(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    plan: *const ComplexCopyPlan,
+    src_t: ?ext.Tensor,
+    scalar_u64: u64,
+    dst_t: ext.Tensor,
+    dynamic_i_off: ?ext.Tensor,
+    dynamic_o_off: ?ext.Tensor,
+) ext.Error!void {
     if (plan.total == 0) return;
     const facts: op_contract.Facts(CopyComplexArg) = .init(.{
         .src = if (src_t) |st| st.facts() else null,
@@ -591,7 +652,7 @@ fn encodeComplexCopyKernel(
         @setEvalBranchQuota(100_000);
         const contract = comptime copyComplexContract(.uint64, .uint64, "complex64", "complex64");
         const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
-        return dispatchComplexCopyValidated(ctx, enc, plan, src_t, scalar_u64, dst_t, v.ticket());
+        return dispatchComplexCopyValidated(ctx, enc, plan, src_t, scalar_u64, dst_t, dynamic_i_off, dynamic_o_off, v.ticket());
     }
     if (plan.in_mlx == .complex64) {
         const out_qs = try mlx.toQsDType(plan.out_mlx);
@@ -600,7 +661,7 @@ fn encodeComplexCopyKernel(
                 @setEvalBranchQuota(100_000);
                 const contract = comptime copyComplexContract(.uint64, c_out, "complex64", stock_binary.type_to_name(c_out));
                 const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
-                return dispatchComplexCopyValidated(ctx, enc, plan, src_t, scalar_u64, dst_t, v.ticket());
+                return dispatchComplexCopyValidated(ctx, enc, plan, src_t, scalar_u64, dst_t, dynamic_i_off, dynamic_o_off, v.ticket());
             },
         }
     }
@@ -611,7 +672,7 @@ fn encodeComplexCopyKernel(
                 @setEvalBranchQuota(100_000);
                 const contract = comptime copyComplexContract(c_in, .uint64, stock_binary.type_to_name(c_in), "complex64");
                 const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
-                return dispatchComplexCopyValidated(ctx, enc, plan, src_t, scalar_u64, dst_t, v.ticket());
+                return dispatchComplexCopyValidated(ctx, enc, plan, src_t, scalar_u64, dst_t, dynamic_i_off, dynamic_o_off, v.ticket());
             },
         }
     }
@@ -719,6 +780,92 @@ pub fn copyComplex64ContiguousGpu(src_in: *LogicalBox) ext.Error!*LogicalBox {
     const ctype: stock_copy.CopyType = if (src.meta().flags.row_contiguous) .Vector else .General;
     try gpuCopyInplace(src, out, ctype);
     return out;
+}
+
+/// GPU strided copy of `src_upd` (broadcast to `slice_shape` with `upd_strides`) into `dst` at
+/// `dst_byte_offset` with `dst_strides`, using Stock MLX's `gg*_copycomplex64complex64` kernel.
+pub fn gpuCopyComplex64SliceUpdate(
+    src_upd: *LogicalBox,
+    dst: *LogicalBox,
+    slice_shape: []const i32,
+    upd_strides: []const i64,
+    dst_strides: []const i64,
+    dst_byte_offset: usize,
+) ext.Error!void {
+    const src = try mlx.ensureGpuComplex64Box(src_upd);
+    defer src.release();
+    const plan = try planComplexCopyOpt(
+        .complex64,
+        .complex64,
+        slice_shape,
+        upd_strides,
+        dst_strides,
+        src.meta().data_size,
+        dst.meta().data_size,
+        .GeneralGeneral,
+        false,
+    );
+    if (plan.total == 0) return;
+    const sb = try src.asGpuComplexOrDevice();
+    const db = try dst.asGpuComplexOrDevice();
+    const dt_adv = try (try db.gpuTensorAllowComplex64()).advanceBytes(dst_byte_offset);
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, st: ext.Tensor, dt_t: ext.Tensor, pl: ComplexCopyPlan) ext.Error!void {
+            try encodeComplexCopyKernel(ctx, enc, &pl, st, 0, dt_t);
+        }
+    };
+    try mlx.encodeComplexOp(&.{sb}, &.{db}, Runner.run, .{
+        try sb.gpuTensorAllowComplex64(),
+        dt_adv,
+        plan,
+    });
+}
+
+/// GPU dynamic-offset copy (`gg*_dynamic_copycomplex64complex64`) for `mlx_slice_dynamic` and
+/// `mlx_slice_update_dynamic` on `complex64`.
+pub fn gpuCopyComplex64Dynamic(
+    src_in: *LogicalBox,
+    dst: *LogicalBox,
+    data_shape: []const i32,
+    strides_in: []const i64,
+    strides_out: []const i64,
+    off_in: ?*mlx.ArrayBox,
+    off_out: ?*mlx.ArrayBox,
+) ext.Error!void {
+    const src = try mlx.ensureGpuComplex64Box(src_in);
+    defer src.release();
+    const plan = try planComplexCopyOpt(
+        .complex64,
+        .complex64,
+        data_shape,
+        strides_in,
+        strides_out,
+        src.meta().data_size,
+        dst.meta().data_size,
+        .GeneralGeneral,
+        true,
+    );
+    if (plan.total == 0) return;
+    const sb = try src.asGpuComplexOrDevice();
+    const db = try dst.asGpuComplexOrDevice();
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, st: ext.Tensor, dt_t: ext.Tensor, io: ?ext.Tensor, oo: ?ext.Tensor, pl: ComplexCopyPlan) ext.Error!void {
+            try encodeComplexCopyKernelDynamic(ctx, enc, &pl, st, 0, dt_t, io, oo);
+        }
+    };
+    const io_t: ?ext.Tensor = if (off_in) |b| try b.gpuTensorAllowComplex64() else null;
+    const oo_t: ?ext.Tensor = if (off_out) |b| try b.gpuTensorAllowComplex64() else null;
+    if (off_in) |b| {
+        if (off_out) |bo| {
+            try mlx.encodeComplexOp(&.{ sb, b, bo }, &.{db}, Runner.run, .{ try sb.gpuTensorAllowComplex64(), try db.gpuTensorAllowComplex64(), io_t, oo_t, plan });
+        } else {
+            try mlx.encodeComplexOp(&.{ sb, b }, &.{db}, Runner.run, .{ try sb.gpuTensorAllowComplex64(), try db.gpuTensorAllowComplex64(), io_t, null, plan });
+        }
+    } else if (off_out) |bo| {
+        try mlx.encodeComplexOp(&.{ sb, bo }, &.{db}, Runner.run, .{ try sb.gpuTensorAllowComplex64(), try db.gpuTensorAllowComplex64(), null, oo_t, plan });
+    } else {
+        try mlx.encodeComplexOp(&.{sb}, &.{db}, Runner.run, .{ try sb.gpuTensorAllowComplex64(), try db.gpuTensorAllowComplex64(), null, null, plan });
+    }
 }
 
 pub fn allocFillComplex64Gpu(dims: []const i32, bits: u64) ext.Error!*LogicalBox {
@@ -1173,6 +1320,37 @@ fn gpuUnaryComplex64(src_in: *LogicalBox, comptime op: ComplexUnaryOp) ext.Error
         strides_buf,
     });
     return out;
+}
+
+/// CPU-only complex64 unary op (e.g. `arcsinh`, `arccosh`, `arctanh`, which Stock MLX refuses on GPU).
+pub fn unaryComplex64CpuOnly(res: *mlx_array, a: mlx_array, comptime op: linalg.CpuComplexUnaryOp, comptime op_name: []const u8, s: mlx_stream) c_int {
+    if (!mlx.isCpuStream(s)) return mlx.failErr("[" ++ op_name ++ "] Does not support complex64 on GPU");
+    const src = mlx.logicalBoxFromArrPub(a) orelse return mlx.failOp("unaryComplex64CpuOnly", "invalid argument", &.{a});
+    if (src.isEmpty()) return mlx.failOp("unaryComplex64CpuOnly", "invalid argument", &.{a});
+    src.ensureHostReadable() catch |err_val| return mlx.failOpErr("unaryComplex64CpuOnly", err_val, &.{a});
+    const sm = src.meta();
+    const total = sm.elemCount();
+    const out = allocLogicalGpuContiguous(sm.shapeSlice(), .complex64, false) catch |err_val| return mlx.failOpErr("unaryComplex64CpuOnly", err_val, &.{a});
+    if (total > 0) {
+        const src_view = mlx.hostViewOf(src) catch |err_val| {
+            out.release();
+            return mlx.failOpErr("unaryComplex64CpuOnly", err_val, &.{a});
+        };
+        var it = src_view.iter();
+        const dst_ptr = out.hostPtrAfterEnsure().?;
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) {
+            const z: linalg.C64 = .{
+                .re = @bitCast(std.mem.readInt(u32, p[0..4], .little)),
+                .im = @bitCast(std.mem.readInt(u32, p[4..8], .little)),
+            };
+            const y = linalg.evalComplexUnaryCpu(op, z);
+            std.mem.writeInt(u32, dst_ptr[i * 8 ..][0..4], @bitCast(y.re), .little);
+            std.mem.writeInt(u32, dst_ptr[i * 8 + 4 ..][0..4], @bitCast(y.im), .little);
+        }
+    }
+    mlx.assignLogicalResultPub(res, out);
+    return 0;
 }
 
 pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp, s: mlx_stream) c_int {

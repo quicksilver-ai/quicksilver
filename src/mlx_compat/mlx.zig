@@ -13524,6 +13524,15 @@ pub fn mlx_slice_update(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
+    if (mlx_array_dtype(src_arr) == .complex64) {
+        return runSliceUpdateComplex64(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
+    }
+    if (mlx_array_dtype(update_arr) == .complex64 and mlx_array_dtype(src_arr) != .float64) {
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
+        return mlx_slice_update(res, src_arr, upd_cast, start, start_num, stop, stop_num, strides, strides_num, s);
+    }
     // `a = slice_update(a, ...)`: assigning `res` ends the value `src_arr` holds, so its buffer can
     // take the update in place, as MLX donates it (SliceUpdate::eval). A slice that covers all of
     // `src` never reaches SliceUpdate in MLX (ops.cpp:910-913), so it is not donated either.
@@ -13652,6 +13661,15 @@ fn runSliceUpdateOp(
     comptime op: stock_indexing.ScatterOp,
     s: mlx_stream,
 ) c_int {
+    if (mlx_array_dtype(src_arr) == .complex64) {
+        return runSliceUpdateOpComplex64(op_name, res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, op, s);
+    }
+    if (mlx_array_dtype(update_arr) == .complex64 and mlx_array_dtype(src_arr) != .float64) {
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+        return runSliceUpdateOp(op_name, res, src_arr, upd_cast, start, start_num, stop, stop_num, strides, strides_num, op, s);
+    }
     const src = deviceBoxFromArr(op_name, src_arr) orelse return failDeviceBox(op_name, src_arr);
     const upd_raw = deviceBoxFromArr(op_name, update_arr) orelse return failDeviceBox(op_name, update_arr);
     if (src.storage == .empty or upd_raw.storage == .empty) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
@@ -13919,6 +13937,454 @@ fn computeDynamicOffsetBox(
     return encodeOpAlloc1(&.{st_contig}, .{ .dims = &.{1}, .dt = .int64 }, OffsetRunner.run, .{ (try st_contig.gpuTensor()), strides_arr, nd, norm });
 }
 
+/// Complex64 `mlx_slice_update` (GPU via Stock's `gg*_copycomplex64complex64`, CPU via `HostView`).
+fn runSliceUpdateComplex64(
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+    s: mlx_stream,
+) c_int {
+    const src = logicalBoxFromArrPub(src_arr) orelse return failDeviceBox("mlx_slice_update", src_arr);
+    const upd_raw = logicalBoxFromArrPub(update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
+    if (src.isEmpty() or upd_raw.isEmpty()) return failOp("mlx_slice_update", "empty array", &.{ src_arr, update_arr });
+    if (upd_raw.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
+    const nd: usize = src.meta().ndim;
+    const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
+        error.InvalidArg => failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr }),
+        error.NullSlicePtr => failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr }),
+        error.NullStridesPtr => failOp("mlx_slice_update", "null strides pointer", &.{ src_arr, update_arr }),
+        error.ZeroStep => failOp("mlx_slice_update", "invalid slice step", &.{ src_arr, update_arr }),
+        error.Overflow => failOpErr("mlx_slice_update", error.Overflow, &.{ src_arr, update_arr }),
+    };
+    const slice_dims = slice_plan.slice_dims;
+    if (!canBroadcastInto(upd_raw.meta(), slice_dims[0..nd])) {
+        return failErr("cannot broadcast update into slice shape");
+    }
+    if (slice_plan.full_overwrite) {
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, .complex64, s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
+        var bc_dims: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..nd) |d| bc_dims[d] = @intCast(slice_dims[d]);
+        return mlx_broadcast_to(res, upd_cast, if (nd > 0) &bc_dims else null, nd, s);
+    }
+    var upd_cast_arr = mlx_array_new();
+    defer _ = mlx_array_free(upd_cast_arr);
+    const upd_arr = if (upd_raw.meta().dtype == .complex64) update_arr else blk: {
+        if (mlx_astype(&upd_cast_arr, update_arr, .complex64, s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
+        break :blk upd_cast_arr;
+    };
+    const upd = logicalBoxFromArrPub(upd_arr).?;
+
+    if (isCpuStream(s)) {
+        src.ensureHostReadable() catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+        upd.ensureHostReadable() catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+        const out = allocHostComplex64Box(src.meta().shapeSlice()) catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+        var out_ok = false;
+        defer if (!out_ok) out.release();
+        if (src.meta().elemCount() > 0) {
+            const sv = hostViewOf(src) catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+            const dst_ptr = out.hostPtrAfterEnsure().?;
+            var it = sv.iter();
+            var idx: usize = 0;
+            while (it.next()) |p| : (idx += 1) @memcpy(dst_ptr[idx * 8 ..][0..8], p[0..8]);
+        }
+        if (slice_plan.total_elems > 0) {
+            const upd_bcast = broadcastLayout(upd.layout(), slice_dims[0..nd]);
+            const uv = hostViewWithLayout(upd, slice_dims[0..nd], upd_bcast.stridesSlice()) catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+            var out_elem_off: i64 = 0;
+            var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
+            for (0..nd) |d| {
+                out_elem_off += slice_plan.starts[d] * out.meta().strides[d];
+                out_strides[d] = out.meta().strides[d] * slice_plan.steps[d];
+            }
+            const out_off_u = std.math.cast(usize, out_elem_off) orelse return failOpErr("mlx_slice_update", ext.Error.InvalidShape, &.{ src_arr, update_arr });
+            const dst_base = out.hostPtrAfterEnsure().? + out_off_u * 8;
+            const dv = HostView.init(dst_base, 8, slice_dims[0..nd], out_strides[0..nd], hostBackingOf(out) catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr })) catch return failOpErr("mlx_slice_update", ext.Error.InvalidShape, &.{ src_arr, update_arr });
+            var ui = uv.iter();
+            var di = dv.iter();
+            while (ui.next()) |up| {
+                const dp = di.next().?;
+                @memcpy(dp[0..8], up[0..8]);
+            }
+        }
+        out_ok = true;
+        assignLogicalResult(res, out);
+        return 0;
+    }
+
+    const out = stock_fft.copyComplex64ContiguousGpu(src) catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+    var out_ok = false;
+    defer if (!out_ok) out.release();
+    if (slice_plan.total_elems > 0) {
+        const upd_gpu = ensureGpuComplex64Box(upd) catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+        defer upd_gpu.release();
+        const upd_bcast = broadcastLayout(upd_gpu.layout(), slice_dims[0..nd]);
+        var out_elem_off: i64 = 0;
+        var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
+        for (0..nd) |d| {
+            out_elem_off += slice_plan.starts[d] * out.meta().strides[d];
+            out_strides[d] = out.meta().strides[d] * slice_plan.steps[d];
+        }
+        const byte_off = std.math.cast(usize, std.math.mul(i64, out_elem_off, 8) catch return failOpErr("mlx_slice_update", ext.Error.InvalidShape, &.{ src_arr, update_arr })) orelse return failOpErr("mlx_slice_update", ext.Error.InvalidShape, &.{ src_arr, update_arr });
+        stock_fft.gpuCopyComplex64SliceUpdate(
+            upd_gpu,
+            out,
+            slice_dims[0..nd],
+            upd_bcast.stridesSlice(),
+            out_strides[0..nd],
+            byte_off,
+        ) catch |e| return failOpErr("mlx_slice_update", e, &.{ src_arr, update_arr });
+    }
+    out_ok = true;
+    assignLogicalResult(res, out);
+    return 0;
+}
+
+/// Complex64 `mlx_slice_update_{add,max,min,prod}` (GPU via Stock's `slice_update_op_impl<complex64_t>`, CPU via `HostView`).
+fn runSliceUpdateOpComplex64(
+    comptime op_name: []const u8,
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+    comptime op: stock_indexing.ScatterOp,
+    s: mlx_stream,
+) c_int {
+    const src = logicalBoxFromArrPub(src_arr) orelse return failDeviceBox(op_name, src_arr);
+    const upd_raw = logicalBoxFromArrPub(update_arr) orelse return failDeviceBox(op_name, update_arr);
+    if (src.isEmpty() or upd_raw.isEmpty()) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
+    if (upd_raw.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[" ++ op_name ++ "] float64 is not supported on the GPU");
+    const nd: usize = src.meta().ndim;
+    const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
+        error.InvalidArg => failOp(op_name, "invalid argument", &.{ src_arr, update_arr }),
+        error.NullSlicePtr => failOp(op_name, "null slice pointer", &.{ src_arr, update_arr }),
+        error.NullStridesPtr => failOp(op_name, "null strides pointer", &.{ src_arr, update_arr }),
+        error.ZeroStep => failOp(op_name, "invalid slice step", &.{ src_arr, update_arr }),
+        error.Overflow => failOpErr(op_name, error.Overflow, &.{ src_arr, update_arr }),
+    };
+    const slice_dims = slice_plan.slice_dims;
+    if (!canBroadcastInto(upd_raw.meta(), slice_dims[0..nd])) {
+        return failErr("cannot broadcast update into slice shape");
+    }
+    if (slice_plan.full_overwrite) {
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, .complex64, s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+        return switch (op) {
+            .sum => mlx_add(res, src_arr, upd_cast, s),
+            .max => mlx_maximum(res, src_arr, upd_cast, s),
+            .min => mlx_minimum(res, src_arr, upd_cast, s),
+            .prod => mlx_multiply(res, src_arr, upd_cast, s),
+            .none => comptime unreachable,
+        };
+    }
+
+    var upd_cast_arr = mlx_array_new();
+    defer _ = mlx_array_free(upd_cast_arr);
+    const upd_arr = if (upd_raw.meta().dtype == .complex64) update_arr else blk: {
+        if (mlx_astype(&upd_cast_arr, update_arr, .complex64, s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+        break :blk upd_cast_arr;
+    };
+    const upd = logicalBoxFromArrPub(upd_arr).?;
+
+    if (isCpuStream(s)) {
+        src.ensureHostReadable() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+        upd.ensureHostReadable() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+        const out = allocHostComplex64Box(src.meta().shapeSlice()) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+        var out_ok = false;
+        defer if (!out_ok) out.release();
+        if (src.meta().elemCount() > 0) {
+            const sv = hostViewOf(src) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+            const dst_ptr = out.hostPtrAfterEnsure().?;
+            var it = sv.iter();
+            var idx: usize = 0;
+            while (it.next()) |p| : (idx += 1) @memcpy(dst_ptr[idx * 8 ..][0..8], p[0..8]);
+        }
+        if (slice_plan.total_elems > 0) {
+            const upd_bcast = broadcastLayout(upd.layout(), slice_dims[0..nd]);
+            const uv = hostViewWithLayout(upd, slice_dims[0..nd], upd_bcast.stridesSlice()) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+            var out_elem_off: i64 = 0;
+            var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
+            for (0..nd) |d| {
+                out_elem_off += slice_plan.starts[d] * out.meta().strides[d];
+                out_strides[d] = out.meta().strides[d] * slice_plan.steps[d];
+            }
+            const out_off_u = std.math.cast(usize, out_elem_off) orelse return failOpErr(op_name, ext.Error.InvalidShape, &.{ src_arr, update_arr });
+            const dst_base = out.hostPtrAfterEnsure().? + out_off_u * 8;
+            const dv = HostView.init(dst_base, 8, slice_dims[0..nd], out_strides[0..nd], hostBackingOf(out) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr })) catch return failOpErr(op_name, ext.Error.InvalidShape, &.{ src_arr, update_arr });
+            var ui = uv.iter();
+            var di = dv.iter();
+            while (ui.next()) |up| {
+                const dp = di.next().?;
+                const cur: linalg.C64 = .{
+                    .re = @bitCast(std.mem.readInt(u32, dp[0..4], .little)),
+                    .im = @bitCast(std.mem.readInt(u32, dp[4..8], .little)),
+                };
+                const val: linalg.C64 = .{
+                    .re = @bitCast(std.mem.readInt(u32, up[0..4], .little)),
+                    .im = @bitCast(std.mem.readInt(u32, up[4..8], .little)),
+                };
+                // Stock CPU SliceUpdate uses simd::maximum / simd::minimum (matching stock_fft.zig:1513-1514):
+                // if `cur` has any NaN keep `cur`; else pick `cur` iff `cur > val` (max) or `val > cur` (min).
+                const cur_nan = std.math.isNan(cur.re) or std.math.isNan(cur.im);
+                const nxt: linalg.C64 = switch (op) {
+                    .sum => .{ .re = cur.re + val.re, .im = cur.im + val.im },
+                    .prod => linalg.complexMul(cur, val),
+                    .max => if (cur_nan) cur else if (linalg.complexGreater(cur, val)) cur else val,
+                    .min => if (cur_nan) cur else if (linalg.complexGreater(val, cur)) cur else val,
+                    .none => comptime unreachable,
+                };
+                std.mem.writeInt(u32, dp[0..4], @bitCast(nxt.re), .little);
+                std.mem.writeInt(u32, dp[4..8], @bitCast(nxt.im), .little);
+            }
+        }
+        out_ok = true;
+        assignLogicalResult(res, out);
+        return 0;
+    }
+
+    const out = stock_fft.copyComplex64ContiguousGpu(src) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+    var out_ok = false;
+    defer if (!out_ok) out.release();
+    if (slice_plan.total_elems > 0) {
+        const upd_gpu = ensureGpuComplex64Box(upd) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+        defer upd_gpu.release();
+        const upd_bcast = broadcastLayout(upd_gpu.layout(), slice_dims[0..nd]);
+        var out_offset: i64 = 0;
+        var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
+        for (0..nd) |d| {
+            out_offset += slice_plan.starts[d] * out.meta().strides[d];
+            out_strides[d] = out.meta().strides[d] * slice_plan.steps[d];
+        }
+        const plan = stock_indexing.decideSliceUpdateOpComplex64(
+            op,
+            slice_dims[0..nd],
+            upd_bcast.strides,
+            out_strides,
+            upd_bcast.flags.row_contiguous,
+            upd_bcast.data_size,
+            out.layout().data_size,
+            out.meta().elemCount(),
+        ) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+        const ub = upd_gpu.asGpuComplexOrDevice() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+        const ob = out.asGpuComplexOrDevice() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off: i64, pl: stock_indexing.SliceUpdateOpPlan) ext.Error!void {
+                return stock_indexing.encodeSliceUpdateOp(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, ot, off, &pl);
+            }
+        };
+        encodeComplexOp(&.{ub}, &.{ob}, Runner.run, .{
+            ub.gpuTensorAllowComplex64() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr }),
+            ob.gpuTensorAllowComplex64() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr }),
+            out_offset,
+            plan,
+        }) catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
+    }
+    out_ok = true;
+    assignLogicalResult(res, out);
+    return 0;
+}
+
+fn computeDynamicOriginHost(
+    st: *ArrayBox,
+    shape: []const i32,
+    slice_shape: []const i32,
+    norm: stock_slicing.NormalizedDynamicSlice,
+) ext.Error![ext.types.MAX_DIMS]i64 {
+    try st.toLogical().ensureHostReadable();
+    const sv = try hostViewOf(st.toLogical());
+    var origins: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (norm.axesSlice(), 0..) |ax_i32, i| {
+        const ax: usize = @intCast(ax_i32);
+        const raw: i64 = switch (st.meta().dtype) {
+            .uint8 => sv.get(u8, i),
+            .uint16 => sv.get(u16, i),
+            .uint32 => sv.get(u32, i),
+            .uint64 => std.math.cast(i64, sv.get(u64, i)) orelse return ext.Error.InvalidShape,
+            .int8 => sv.get(i8, i),
+            .int16 => sv.get(i16, i),
+            .int32 => sv.get(i32, i),
+            .int64 => sv.get(i64, i),
+            else => return ext.Error.InvalidDType,
+        };
+        const dim: i64 = shape[ax];
+        const sz: i64 = slice_shape[ax];
+        const max_start: i64 = @max(dim - sz, 0);
+        origins[ax] = if (raw < 0) 0 else if (raw > max_start) max_start else raw;
+    }
+    return origins;
+}
+
+/// Complex64 `mlx_slice_dynamic` (GPU via Stock's `gg*_dynamic_copycomplex64complex64`, CPU via `HostView`).
+fn runSliceDynamicComplex64(
+    res: *mlx_array,
+    a: mlx_array,
+    start: mlx_array,
+    axes: ?[*]const c_int,
+    axes_num: usize,
+    slice_size: ?[*]const c_int,
+    slice_size_num: usize,
+    s: mlx_stream,
+) c_int {
+    const src = logicalBoxFromArrPub(a) orelse return failDeviceBox("mlx_slice_dynamic", a);
+    const st_raw = deviceBoxFromArr("slice_dynamic", start) orelse return failDeviceBox("mlx_slice_dynamic", start);
+    if (src.isEmpty() or st_raw.storage == .empty) return failErr("the array handle is empty");
+
+    const nd: usize = src.meta().ndim;
+    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("axes pointer is null"))[0..axes_num];
+    const size_slice: []const c_int = if (slice_size_num == 0) &.{} else (slice_size orelse return failErr("slice_size pointer is null"))[0..slice_size_num];
+    const norm = stock_slicing.normalizeDynamicSliceInputs(nd, st_raw.meta().ndim, st_raw.meta().elemCount(), st_raw.meta().dtype, axes_slice) catch return failDynamicSlice("slice", axes_slice, nd);
+    const out_dims = stock_slicing.validateDynamicSliceSize(src.meta().shapeSlice(), size_slice) catch return failErr("[slice] invalid slice size");
+
+    var out_elems: u64 = 1;
+    for (out_dims[0..nd]) |d| out_elems *= @intCast(d);
+    if (out_elems == 0) {
+        const out_empty = (if (isCpuStream(s)) allocHostComplex64Box(out_dims[0..nd]) else allocGpuComplex64Box(out_dims[0..nd], false)) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+        assignLogicalResult(res, out_empty);
+        return 0;
+    }
+
+    if (isCpuStream(s)) {
+        src.ensureHostReadable() catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+        const origins = computeDynamicOriginHost(st_raw, src.meta().shapeSlice(), out_dims[0..nd], norm) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+        const out = allocHostComplex64Box(out_dims[0..nd]) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+        var out_ok = false;
+        defer if (!out_ok) out.release();
+        var win_sh: [ext.types.MAX_DIMS]i64 = @splat(0);
+        for (0..nd) |d| win_sh[d] = out_dims[d];
+        const sv0 = hostViewOf(src) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+        const sv = sv0.window(origins[0..nd], win_sh[0..nd]) catch return failOpErr("mlx_slice_dynamic", ext.Error.InvalidShape, &.{ a, start });
+        const dst_ptr = out.hostPtrAfterEnsure().?;
+        var it = sv.iter();
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) @memcpy(dst_ptr[i * 8 ..][0..8], p[0..8]);
+        out_ok = true;
+        assignLogicalResult(res, out);
+        return 0;
+    }
+
+    const src_gpu = ensureGpuComplex64Box(src) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+    defer src_gpu.release();
+    const out = allocGpuComplex64Box(out_dims[0..nd], true) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+    var out_ok = false;
+    defer if (!out_ok) out.release();
+    if (norm.n_axes > 0) {
+        const off_box = computeDynamicOffsetBox(st_raw, src_gpu.meta().strides, nd, norm) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+        defer off_box.release();
+        stock_fft.gpuCopyComplex64Dynamic(src_gpu, out, out_dims[0..nd], src_gpu.meta().stridesSlice(), out.meta().stridesSlice(), off_box, null) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+    } else {
+        stock_fft.gpuCopyComplex64Dynamic(src_gpu, out, out_dims[0..nd], src_gpu.meta().stridesSlice(), out.meta().stridesSlice(), null, null) catch |e| return failOpErr("mlx_slice_dynamic", e, &.{ a, start });
+    }
+    out_ok = true;
+    assignLogicalResult(res, out);
+    return 0;
+}
+
+/// Complex64 `mlx_slice_update_dynamic` (GPU via Stock's `gg*_dynamic_copycomplex64complex64`, CPU via `HostView`).
+fn runSliceUpdateDynamicComplex64(
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start_arr: mlx_array,
+    axes: ?[*]const c_int,
+    axes_num: usize,
+    s: mlx_stream,
+) c_int {
+    const src = logicalBoxFromArrPub(src_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", src_arr);
+    const upd_raw = logicalBoxFromArrPub(update_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", update_arr);
+    const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", start_arr);
+    if (src.isEmpty() or upd_raw.isEmpty() or st_raw.storage == .empty) return failErr("the array handle is empty");
+    if (upd_raw.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
+
+    const nd: usize = src.meta().ndim;
+    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("axes pointer is null"))[0..axes_num];
+    const norm = stock_slicing.normalizeDynamicSliceInputs(nd, st_raw.meta().ndim, st_raw.meta().elemCount(), st_raw.meta().dtype, axes_slice) catch return failDynamicSlice("slice_update", axes_slice, nd);
+    const up_shape = stock_slicing.computeDynamicSliceUpdateShape(src.meta().shapeSlice(), upd_raw.meta().shapeSlice(), norm.axesSlice()) catch return failErr("[slice_update] invalid update shape");
+    const lead = nd - upd_raw.meta().ndim;
+    for (lead..nd) |i| {
+        const sd = upd_raw.meta().shape[i - lead];
+        if (sd != up_shape[i] and sd != 1) return failErr("[slice_update] cannot broadcast update to slice shape");
+    }
+    if (src.meta().elemCount() == 0) {
+        const out_empty = (if (isCpuStream(s)) allocHostComplex64Box(src.meta().shapeSlice()) else allocGpuComplex64Box(src.meta().shapeSlice(), false)) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        assignLogicalResult(res, out_empty);
+        return 0;
+    }
+    var upd_total: u64 = 1;
+    for (up_shape[0..nd]) |d| upd_total *= @intCast(d);
+    if (upd_total == 0) {
+        src.retain();
+        assignLogicalResult(res, src);
+        return 0;
+    }
+
+    var upd_cast_arr = mlx_array_new();
+    defer _ = mlx_array_free(upd_cast_arr);
+    const upd_arr = if (upd_raw.meta().dtype == .complex64) update_arr else blk: {
+        if (mlx_astype(&upd_cast_arr, update_arr, .complex64, s) != 0) return failOpInner("mlx_slice_update_dynamic", &.{ src_arr, update_arr, start_arr });
+        break :blk upd_cast_arr;
+    };
+    const upd = logicalBoxFromArrPub(upd_arr).?;
+
+    if (isCpuStream(s)) {
+        const upd_bc = broadcastLayout(upd.layout(), up_shape[0..nd]);
+        src.ensureHostReadable() catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        upd.ensureHostReadable() catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        const out = allocHostComplex64Box(src.meta().shapeSlice()) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        var out_ok = false;
+        defer if (!out_ok) out.release();
+        const sv = hostViewOf(src) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        const dst_ptr = out.hostPtrAfterEnsure().?;
+        var it = sv.iter();
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) @memcpy(dst_ptr[i * 8 ..][0..8], p[0..8]);
+        const origins = computeDynamicOriginHost(st_raw, out.meta().shapeSlice(), up_shape[0..nd], norm) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        const uv = hostViewWithLayout(upd, up_shape[0..nd], upd_bc.stridesSlice()) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        var win_sh: [ext.types.MAX_DIMS]i64 = @splat(0);
+        for (0..nd) |d| win_sh[d] = up_shape[d];
+        const dv0 = hostViewOf(out) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        const dv = dv0.window(origins[0..nd], win_sh[0..nd]) catch return failOpErr("mlx_slice_update_dynamic", ext.Error.InvalidShape, &.{ src_arr, update_arr, start_arr });
+        var ui = uv.iter();
+        var di = dv.iter();
+        while (ui.next()) |up| {
+            const dp = di.next().?;
+            @memcpy(dp[0..8], up[0..8]);
+        }
+        out_ok = true;
+        assignLogicalResult(res, out);
+        return 0;
+    }
+
+    const upd_gpu = ensureGpuComplex64Box(upd) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+    defer upd_gpu.release();
+    const upd_bc = broadcastLayout(upd_gpu.layout(), up_shape[0..nd]);
+    const out = stock_fft.copyComplex64ContiguousGpu(src) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+    var out_ok = false;
+    defer if (!out_ok) out.release();
+    if (norm.n_axes > 0) {
+        const off_box = computeDynamicOffsetBox(st_raw, out.meta().strides, nd, norm) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+        defer off_box.release();
+        stock_fft.gpuCopyComplex64Dynamic(upd_gpu, out, up_shape[0..nd], upd_bc.stridesSlice(), out.meta().stridesSlice(), null, off_box) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+    } else {
+        stock_fft.gpuCopyComplex64Dynamic(upd_gpu, out, up_shape[0..nd], upd_bc.stridesSlice(), out.meta().stridesSlice(), null, null) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
+    }
+    out_ok = true;
+    assignLogicalResult(res, out);
+    return 0;
+}
+
 /// Stock MLX v0.33.0 `slice` dynamic (`mlx/ops.cpp:855-886`, `mlx/backend/gpu/primitives.cpp:93-118`).
 pub fn mlx_slice_dynamic(
     res: *mlx_array,
@@ -13928,8 +14394,11 @@ pub fn mlx_slice_dynamic(
     axes_num: usize,
     slice_size: ?[*]const c_int,
     slice_size_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64) {
+        return runSliceDynamicComplex64(res, a, start, axes, axes_num, slice_size, slice_size_num, s);
+    }
     const src = deviceBoxFromArr("slice_dynamic", a) orelse return failDeviceBox("mlx_slice_dynamic", a);
     const st_raw = deviceBoxFromArr("slice_dynamic", start) orelse return failDeviceBox("mlx_slice_dynamic", start);
     if (src.storage == .empty or st_raw.storage == .empty) return failErr("the array handle is empty");
@@ -13999,8 +14468,17 @@ pub fn mlx_slice_update_dynamic(
     start_arr: mlx_array,
     axes: ?[*]const c_int,
     axes_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    if (mlx_array_dtype(src_arr) == .complex64) {
+        return runSliceUpdateDynamicComplex64(res, src_arr, update_arr, start_arr, axes, axes_num, s);
+    }
+    if (mlx_array_dtype(update_arr) == .complex64 and mlx_array_dtype(src_arr) != .float64) {
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner("mlx_slice_update_dynamic", &.{ src_arr, update_arr, start_arr });
+        return mlx_slice_update_dynamic(res, src_arr, upd_cast, start_arr, axes, axes_num, s);
+    }
     const src = deviceBoxFromArr("slice_update_dynamic", src_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", src_arr);
     const upd_raw = deviceBoxFromArr("slice_update_dynamic", update_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", update_arr);
     const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", start_arr);
@@ -15106,6 +15584,20 @@ pub fn arrayBackingCapacityForTest(arr: mlx_array) usize {
 /// previous bytes verbatim (unspecified contents); callers must write every byte later read by GPU.
 pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     if (shape_num > ext.types.MAX_DIMS) return failOp("mlx_empty", "ndim exceeds MAX_DIMS", &.{});
+    if (dtype == .float64) {
+        if (!isCpuStream(s)) return failErr("[empty] float64 is not supported on the GPU");
+        var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        if (shape_num > 0) {
+            const sp = shape orelse return failOp("mlx_empty", "null shape pointer", &.{});
+            for (0..shape_num) |i| {
+                if (sp[i] < 0) return failOp("mlx_empty", "invalid argument", &.{});
+                dims[i] = @intCast(sp[i]);
+            }
+        }
+        const out = allocHostF64Box(dims[0..shape_num]) catch |err_val| return failOpErr("mlx_empty", err_val, &.{});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     if (dtype == .complex64) {
         var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
         if (shape_num > 0) {
@@ -15480,7 +15972,6 @@ pub fn mlx_flip(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
 pub fn mlx_diff(res: *mlx_array, a: mlx_array, n: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_diff", a) orelse return failDeviceBox("mlx_diff", a);
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .complex64) return failDeviceBox("mlx_diff", a);
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[diff] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[diff] Axis is out of bounds for the array.");
@@ -16029,19 +16520,21 @@ fn runTriMask(comptime is_upper: bool, res: *mlx_array, x: mlx_array, k: c_int, 
     const op_key = if (is_upper) "mlx_triu" else "mlx_tril";
     const src = logicalBoxFromArr(op_key, x) orelse return failDeviceBox("runTriMask", x);
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .complex64) return failDeviceBox("runTriMask", x);
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[" ++ op_name ++ "] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     if (nd < 2) return failErr("array must be at least 2-D");
-    // float64 (CPU only) has no device copy; its masked `where` gives the same values and layout.
-    const dev_src: ?*ArrayBox = if (src.meta().dtype == .float64) null else (src.asDevice(op_name) orelse return failDeviceBox("runTriMask", x));
+    // float64 (CPU only) and complex64 use masked `where`, which gives the same values and layout.
+    const dev_src: ?*ArrayBox = if (src.meta().dtype == .float64 or src.meta().dtype == .complex64) null else (src.asDevice(op_name) orelse return failDeviceBox("runTriMask", x));
     if (src.meta().elemCount() == 0) {
         if (dev_src) |d| {
             const out = copyBoxContiguous(d) catch |err_val| return failOpErr(op_name, err_val, &.{x});
             assignResult(res, out);
             return 0;
         }
-        const out_empty = allocHostF64Box(src.meta().shapeSlice()) catch |err_val| return failOpErr(op_name, err_val, &.{x});
+        const out_empty = if (src.meta().dtype == .complex64)
+            (if (isCpuStream(s)) allocHostComplex64Box(src.meta().shapeSlice()) else allocGpuComplex64Box(src.meta().shapeSlice(), false)) catch |err_val| return failOpErr(op_name, err_val, &.{x})
+        else
+            allocHostF64Box(src.meta().shapeSlice()) catch |err_val| return failOpErr(op_name, err_val, &.{x});
         assignLogicalResult(res, out_empty);
         return 0;
     }
@@ -16381,6 +16874,38 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
             var val = start;
             for (0..n) |i| {
                 dv.set(f64, i, val);
+                val += step_eff;
+            }
+        }
+        assignLogicalResult(res, out);
+        return 0;
+    }
+    if (dtype == .complex64) {
+        if (!isCpuStream(s)) return failErr("[Arange::eval_gpu] Does not support type.");
+        if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step)) return failErr("[arange] Cannot compute length.");
+        if (step == 0.0) return failErr("[arange] step must be nonzero.");
+        const start_f: f32 = @floatCast(start);
+        if (std.math.isInf(step) and ((step > 0 and start < stop) or (step < 0 and start > stop))) {
+            const out = allocHostComplex64Box(&.{1}) catch |err_val| return failOpErr("mlx_arange", err_val, &.{});
+            const dp = out.hostPtrAfterEnsure().?;
+            std.mem.writeInt(u32, dp[0..4], @bitCast(start_f), .little);
+            std.mem.writeInt(u32, dp[4..8], 0, .little);
+            assignLogicalResult(res, out);
+            return 0;
+        }
+        const real_size = @ceil((stop - start) / step);
+        if (real_size > std.math.maxInt(i32)) return failErr("[arange] Maximum size exceeded.");
+        const n_i32 = @max(safeFloatToInt(i32, real_size), 0);
+        const out = allocHostComplex64Box(&.{n_i32}) catch |err_val| return failOpErr("mlx_arange", err_val, &.{});
+        const n: usize = @intCast(n_i32);
+        if (n > 0) {
+            const dp = out.hostPtrAfterEnsure().?;
+            const sc = arangeScalars(.float32, start, step);
+            var val: f32 = @bitCast(@as(u32, @truncate(sc[0])));
+            const step_eff: f32 = @bitCast(@as(u32, @truncate(sc[1])));
+            for (0..n) |i| {
+                std.mem.writeInt(u32, dp[i * 8 ..][0..4], @bitCast(val), .little);
+                std.mem.writeInt(u32, dp[i * 8 + 4 ..][0..4], 0, .little);
                 val += step_eff;
             }
         }
@@ -17271,14 +17796,17 @@ pub fn mlx_cosh(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
     return runStockUnary("cosh", .Cosh, res, a, true);
 }
 pub fn mlx_arcsinh(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64CpuOnly(res, a, .ArcSinh, "arcsinh", s);
     if (mlx_array_dtype(a) == .float64) return runHostF64Unary("mlx_arcsinh", .arcsinh, res, a, s);
     return runStockUnary("arcsinh", .ArcSinh, res, a, true);
 }
 pub fn mlx_arccosh(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64CpuOnly(res, a, .ArcCosh, "arccosh", s);
     if (mlx_array_dtype(a) == .float64) return runHostF64Unary("mlx_arccosh", .arccosh, res, a, s);
     return runStockUnary("arccosh", .ArcCosh, res, a, true);
 }
 pub fn mlx_arctanh(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64CpuOnly(res, a, .ArcTanh, "arctanh", s);
     if (mlx_array_dtype(a) == .float64) return runHostF64Unary("mlx_arctanh", .arctanh, res, a, s);
     return runStockUnary("arctanh", .ArcTanh, res, a, true);
 }
@@ -20327,8 +20855,65 @@ fn runArgReduceAxisHostF64(comptime name: []const u8, res: *mlx_array, a: mlx_ar
     return 0;
 }
 
+fn runArgReduceAxisComplex64Cpu(comptime name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int {
+    const op_key = "mlx_" ++ name ++ "_axis";
+    const src = logicalBoxFromArr(op_key, a) orelse return failDeviceBox(op_key, a);
+    if (src.isEmpty()) return failOp(op_key, "invalid argument", &.{a});
+    if (src.meta().elemCount() == 0) {
+        return failErr("[" ++ name ++ "] Cannot " ++ name ++ " reduce zero size array.");
+    }
+    if (!isCpuStream(s)) return failErr("[" ++ name ++ "] Does not support complex64 on GPU");
+    const sm = src.meta();
+    const nd: usize = sm.ndim;
+    const ax = normAxis(axis, nd) orelse return failOp(op_key, "axis out of bounds", &.{a});
+
+    var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const out_nd = reduceOutputShape(sm.shapeSlice(), ax, keepdims, &out_dims);
+    const out_b = allocHostBox(out_dims[0..out_nd], .uint32) catch |e| return failOpErr(op_key, e, &.{a});
+    var out_ok = false;
+    defer if (!out_ok) out_b.release();
+
+    src.ensureHostReadable() catch |e| return failOpErr(op_key, e, &.{a});
+    const sv = hostViewOf(src) catch |e| return failOpErr(op_key, e, &.{a});
+    const dv = hostViewOf(out_b.toLogical()) catch |e| return failOpErr(op_key, e, &.{a});
+    const out_slice = dv.contiguous(u32) orelse return failOp(op_key, "unreadable buffer", &.{a});
+    const axis_size: u32 = @intCast(sm.shape[ax]);
+    const is_max = comptime std.mem.eql(u8, name, "argmax");
+
+    for (0..sv.lineCount(ax)) |i| {
+        const ln = sv.lineAt(ax, i);
+        var ind_v: u32 = 0;
+        const p0 = ln.bytes(0);
+        var v: linalg.C64 = .{
+            .re = @bitCast(std.mem.readInt(u32, p0[0..4], .little)),
+            .im = @bitCast(std.mem.readInt(u32, p0[4..8], .little)),
+        };
+        var j: u32 = 1;
+        while (j < axis_size) : (j += 1) {
+            const pj = ln.bytes(j);
+            const x: linalg.C64 = .{
+                .re = @bitCast(std.mem.readInt(u32, pj[0..4], .little)),
+                .im = @bitCast(std.mem.readInt(u32, pj[4..8], .little)),
+            };
+            const v_nan = std.math.isNan(v.re) or std.math.isNan(v.im);
+            const x_nan = std.math.isNan(x.re) or std.math.isNan(x.im);
+            // Stock MLX CPU `arg_reduce.cpp` (`(!std::isnan(cur) && std::isnan(x)) || op(x, cur)`).
+            const better = (!v_nan and x_nan) or (if (is_max) linalg.complexGreater(x, v) else linalg.complexLess(x, v));
+            if (better) {
+                v = x;
+                ind_v = j;
+            }
+        }
+        out_slice[i] = ind_v;
+    }
+    out_ok = true;
+    assignResult(res, out_b);
+    return 0;
+}
+
 fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int {
     if (mlx_array_dtype(a) == .float64) return runArgReduceAxisHostF64(name, res, a, axis, keepdims, s);
+    if (mlx_array_dtype(a) == .complex64) return runArgReduceAxisComplex64Cpu(name, res, a, axis, keepdims, s);
     const src_raw = deviceBoxFromArr(name, a) orelse return failDeviceBox(name, a);
     if (src_raw.storage == .empty) return failOp(name, "invalid argument", &.{a});
     if (src_raw.meta().elemCount() == 0) {
@@ -20358,7 +20943,7 @@ fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, ax
 fn runArgReduce(comptime name: []const u8, res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) c_int {
     const src = logicalBoxFromArr("mlx_" ++ name, a) orelse return failDeviceBox(name, a);
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .complex64) return failDeviceBox(name, a);
+    if (src.meta().dtype == .complex64 and !isCpuStream(s)) return failErr("[" ++ name ++ "] Does not support complex64 on GPU");
     if (src.meta().elemCount() == 0) return failErr("[" ++ name ++ "] Cannot " ++ name ++ " reduce zero size array.");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[" ++ name ++ "] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
@@ -29448,7 +30033,7 @@ pub fn mlx_random_bits(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize
     return 0;
 }
 
-fn canBroadcastInto(src_meta: TensorMeta, target_dims: []const i32) bool {
+fn canBroadcastInto(src_meta: anytype, target_dims: []const i32) bool {
     if (src_meta.ndim > target_dims.len) return false;
     const lead = target_dims.len - src_meta.ndim;
     for (0..src_meta.ndim) |i| {
@@ -30079,6 +30664,90 @@ pub fn mlx_random_categorical_num_samples(res: *mlx_array, logits_: mlx_array, a
 /// Stock's `searchsorted` (mlx/ops.cpp:2975-3004) and `SearchSorted::eval_gpu`
 /// (mlx/backend/metal/sort.cpp:391-441).
 pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx_array, side: ?[*:0]const u8, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(sorted_sequence) == .complex64 or mlx_array_dtype(values) == .complex64) {
+        const a_l = logicalBoxFromArr("mlx_searchsorted", sorted_sequence) orelse return failDeviceBox("mlx_searchsorted", sorted_sequence);
+        const v_l = logicalBoxFromArr("mlx_searchsorted", values) orelse return failDeviceBox("mlx_searchsorted", values);
+        if (a_l.isEmpty() or v_l.isEmpty()) return failErr("an array handle is empty");
+        if ((a_l.meta().dtype == .float64 or v_l.meta().dtype == .float64) and !isCpuStream(s)) {
+            return failErr("[searchsorted] float64 is not supported on the GPU");
+        }
+        const side_s = std.mem.span(side orelse return failErr("[searchsorted] the side is null"));
+        const right = std.mem.eql(u8, side_s, "right");
+        if (!right and !std.mem.eql(u8, side_s, "left")) return failErr("[searchsorted] Invalid side. Expected 'left' or 'right'.");
+        if (a_l.meta().ndim != 1) return failErr("[searchsorted] The sorted sequence must be 1-D.");
+        if (a_l.meta().elemCount() > std.math.maxInt(u32)) return failErr("[searchsorted] The sorted sequence has more elements than the uint32 output can index.");
+
+        const shape = v_l.meta().shapeSlice();
+        const v_elems = v_l.meta().elemCount();
+        if (v_elems == 0) {
+            const out_e = (if (isCpuStream(s)) allocHostBox(shape, .uint32) else allocOutputBox(shape, .uint32)) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            assignResult(res, out_e);
+            return 0;
+        }
+        if (a_l.meta().elemCount() == 0) {
+            var c_dims: [ext.types.MAX_DIMS]c_int = @splat(0);
+            for (shape, 0..) |d, i| c_dims[i] = @intCast(d);
+            return mlx_zeros(res, if (shape.len > 0) &c_dims else null, shape.len, .uint32, s);
+        }
+
+        var a_c_arr = mlx_array_new();
+        defer _ = mlx_array_free(a_c_arr);
+        const a_arr = if (a_l.meta().dtype == .complex64) sorted_sequence else blk: {
+            if (mlx_astype(&a_c_arr, sorted_sequence, .complex64, s) != 0) return failOpInner("mlx_searchsorted", &.{ sorted_sequence, values });
+            break :blk a_c_arr;
+        };
+        var v_c_arr = mlx_array_new();
+        defer _ = mlx_array_free(v_c_arr);
+        const v_arr = if (v_l.meta().dtype == .complex64) values else blk: {
+            if (mlx_astype(&v_c_arr, values, .complex64, s) != 0) return failOpInner("mlx_searchsorted", &.{ sorted_sequence, values });
+            break :blk v_c_arr;
+        };
+        const a_c = logicalBoxFromArrPub(a_arr).?;
+        const v_c = logicalBoxFromArrPub(v_arr).?;
+
+        if (isCpuStream(s)) {
+            a_c.ensureHostReadable() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            v_c.ensureHostReadable() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            const out = allocHostBox(shape, .uint32) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            var out_ok = false;
+            defer if (!out_ok) out.release();
+            const seq_v = hostViewOf(a_c) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            const val_v = hostViewOf(v_c) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            const dst_v = hostViewOf(out.toLogical()) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            linalg.evalSearchSortedC64Cpu(seq_v, val_v, dst_v, right);
+            out_ok = true;
+            assignResult(res, out);
+            return 0;
+        }
+
+        const a_gpu = ensureGpuComplex64Box(a_c) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+        defer a_gpu.release();
+        const v_gpu = if (v_c.meta().flags.row_contiguous)
+            (ensureGpuComplex64Box(v_c) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values }))
+        else
+            (stock_fft.copyComplex64ContiguousGpu(v_c) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values }));
+        defer v_gpu.release();
+
+        const ab = a_gpu.asGpuComplexOrDevice() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+        const vb = v_gpu.asGpuComplexOrDevice() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+        const out = allocOutputBox(shape, .uint32) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+        var out_ok = false;
+        defer if (!out_ok) out.release();
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, at: ext.Tensor, vt: ext.Tensor, ot: ext.Tensor, r: bool) ext.Error!void {
+                return stock_searchsorted.encodeSearchSortedComplex64(ctx, enc, at, vt, ot, r);
+            }
+        };
+        encodeComplexOp(&.{ ab, vb }, &.{out}, Runner.run, .{
+            ab.gpuTensorAllowComplex64() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values }),
+            vb.gpuTensorAllowComplex64() catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values }),
+            out.outputTensor(),
+            right,
+        }) catch |e| return failStockKernel(stock_searchsorted.kernelNameComplex64(right).sliceZ(), e);
+        out_ok = true;
+        assignResult(res, out);
+        return 0;
+    }
     if (mlx_array_dtype(sorted_sequence) == .float64 or mlx_array_dtype(values) == .float64) {
         const a_l = logicalBoxFromArr("mlx_searchsorted", sorted_sequence) orelse return failDeviceBox("mlx_searchsorted", sorted_sequence);
         const v_l = logicalBoxFromArr("mlx_searchsorted", values) orelse return failDeviceBox("mlx_searchsorted", values);
