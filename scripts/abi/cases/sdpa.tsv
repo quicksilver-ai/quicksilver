@@ -220,3 +220,8 @@ sdpa.unfused.transposed.f32	mlx_transpose+mlx_fast_scaled_dot_product_attention	
 sdpa.unfused.reversed.f32	mlx_as_strided+mlx_fast_scaled_dot_product_attention	sdpa_noncontig_1484	2	float32	2x2x4x16	11,23,37
 sdpa.unfused.scalar_bool_true.f32	mlx_fast_scaled_dot_product_attention	sdpa_scalar_bool_1484	1	float32	1x2x4x16	11,23,37
 sdpa.unfused.scalar_bool_false.f32	mlx_fast_scaled_dot_product_attention	sdpa_scalar_bool_1484	0	float32	1x2x4x16	11,23,37
+sdpa.rev_mask.d64.vec1p.bf16	mlx_as_strided+mlx_fast_scaled_dot_product_attention	sdpa_rev_mask_1512	0	bfloat16	1x2x64x64	11,19,31,37
+sdpa.rev_mask.d64.vec2p.bf16	mlx_as_strided+mlx_fast_scaled_dot_product_attention	sdpa_rev_mask_1512	0	bfloat16	1x2x1024x64	13,23,37,41
+sdpa.rev_mask.d128.vec1p.bf16	mlx_as_strided+mlx_fast_scaled_dot_product_attention	sdpa_rev_mask_1512	0	bfloat16	1x2x64x128	17,29,41,43
+sdpa.rev_mask.d128.vec2p.bf16	mlx_as_strided+mlx_fast_scaled_dot_product_attention	sdpa_rev_mask_1512	0	bfloat16	1x2x1024x128	19,31,43,47
+sdpa.rev_mask.d128.vec2p.bool.bf16	mlx_as_strided+mlx_fast_scaled_dot_product_attention	sdpa_rev_mask_1512	1	bfloat16	1x2x1024x128	23,37,47,53

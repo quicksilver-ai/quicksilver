@@ -504,3 +504,40 @@ static void f_sdpa_scalar_bool_1484(const row *r) {
     RUN(sdpa_call(q,k,v,scale,"array",mask,none,false));
     release(q); release(k); release(v); release(mask);
 }
+
+// Vector / 2-pass SDPA with a reversed (negative-stride) mask view and sinks (#1512):
+// k, v are (B, HKV, SK, D) (seeds[0], seeds[2]); q is (B, HQ=2*HKV, 1, D) (seeds[1]);
+// mask is a reversed-last-axis view of (B, HQ, 1, SK) via reverse_last (stride -1, offset SK-1).
+// param 0 = additive float/bf16 mask, param 1 = bool mask.
+// FORM: sdpa_rev_mask_1512 seeds=4 rank=4..4 param=0..1
+static void f_sdpa_rev_mask_1512(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2, sk=d[2];
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,1,d[3]},4,r->seeds[1],signed_value);
+    int mdims[4]={d[0],hq,1,sk};
+    size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sk;
+    mlx_array base=none, mask=mlx_array_new();
+    if(r->param==1) {
+        unsigned char *bdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) bdata[i]=(((i*7 + (size_t)r->seeds[3]) % 11) != 0) ? 1 : 0;
+        base=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+        free(bdata);
+    } else {
+        unsigned char *mdata=malloc(mn*4);
+        for(size_t i=0;i<mn;i++) {
+            float mv=(((i*5 + (size_t)r->seeds[3]) % 19) == 0) ? -INFINITY : (0.5f*signed_value(i,r->seeds[3]));
+            if(r->dt==MLX_FLOAT32) ((float*)mdata)[i]=mv;
+            else if(r->dt==MLX_FLOAT16) ((_Float16*)mdata)[i]=(_Float16)mv;
+            else ((uint16_t*)mdata)[i]=bf16_bits(mv);
+        }
+        base=mlx_array_new_data(mdata,mdims,4,r->dt);
+        free(mdata);
+    }
+    OK(reverse_last(&mask,base,mdims,4));
+    release(base);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3]+17,sk>=1024 ? sdpa_sink_value : signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,"array",mask,sinks,false));
+    release(q); release(k); release(v); release(mask); release(sinks);
+}
