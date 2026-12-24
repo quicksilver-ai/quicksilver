@@ -317,6 +317,34 @@ fn Outputs(comptime impl: anytype) type {
             return true;
         }
 
+        /// Whether every result is an array that the call was given, itself.
+        fn areAmong(self: *const @This(), args: Args) bool {
+            for (self.arrays) |x| if (!given(x, args)) return false;
+            for (h.vectorItems(self.vector)) |x| if (!given(x, args)) return false;
+            return true;
+        }
+
+        fn given(x: mlx_array, args: Args) bool {
+            inline for (args) |a| if (@TypeOf(a) == mlx_array and h.boxOf(a) != null and h.boxOf(a) == h.boxOf(x)) return true;
+            return false;
+        }
+
+        fn giveTo(self: *const @This(), args: Args) c_int {
+            var next: usize = 0;
+            inline for (args) |a| {
+                const rc = switch (@TypeOf(a)) {
+                    *mlx_array => blk: {
+                        defer next += 1;
+                        break :blk m.mlx_array_set(a, self.arrays[next]);
+                    },
+                    *mlx_vector_array => h.setVector(a, h.vectorItems(self.vector)),
+                    else => 0,
+                };
+                if (rc != 0) return rc;
+            }
+            return 0;
+        }
+
         fn same(x: mlx_array, y: mlx_array) bool {
             const want = Result.ofArray(x) catch return false;
             return want.eql(Result.ofArray(y) catch return false);
@@ -326,6 +354,15 @@ fn Outputs(comptime impl: anytype) type {
             for (self.arrays) |a| _ = m.mlx_array_free(a);
             if (self.vector.ctx != null) _ = m.mlx_vector_array_free(self.vector);
         }
+    };
+}
+
+/// `slice`, `split`, `view` and what MLX makes of them give their input itself if nothing changes (ops.cpp), and build no
+/// primitive. The direct calls do the same. The other primitives are built in any case, or have a recipe.
+fn canReturnInput(p: Primitive) bool {
+    return switch (p) {
+        .Slice, .Split, .View => true,
+        else => false,
     };
 }
 
@@ -499,6 +536,8 @@ pub const Trace = struct {
             }
         } else if (rc != 0) {
             return rc;
+        } else if (canReturnInput(node.primitive) and made_now.areAmong(args)) {
+            return made_now.giveTo(args);
         } else {
             for (made_now.arrays) |x| try results.append(a, try .ofArray(x));
             for (h.vectorItems(made_now.vector)) |x| try results.append(a, try .ofArray(x));
@@ -890,7 +929,7 @@ const Builder = struct {
                 s.* = of.get(from) orelse of.get(arrays[from].origin) orelse return error.UncapturedInput;
             }
             const slot = for (g.outputs, outs) |o, s| {
-                if (arrays[o].origin == arr.origin and self.kindOf(id) == .elementwise) break s;
+                if (self.madeBy(o) == id) break s;
             } else blk: {
                 defer self.n_slots += 1;
                 break :blk self.n_slots;
@@ -903,6 +942,12 @@ const Builder = struct {
         const step = try self.a.create(GroupStep);
         step.* = .{ .prebuilt = try self.prebuilt(g), .kernel = try self.generated(g), .separate = separate.items };
         return .{ .what = .{ .group = step }, .inputs = inputs, .outputs = outs };
+    }
+
+    /// The array of the group's tape that result `o` stands for: an operation, or a broadcast that is a result of the function.
+    /// A copy of that broadcast in the same tape has the same `origin` and another number.
+    fn madeBy(self: *const Builder, o: ArrayId) ArrayId {
+        return self.p.arrays[o].origin;
     }
 
     fn beforeBroadcast(self: *const Builder, g: groups.Group, id: ArrayId) ArrayId {
@@ -937,7 +982,9 @@ const Builder = struct {
         return true;
     }
 
+    /// Whether nothing needs broadcast `b` itself: it is no result, and its readers in the group broadcast what goes into it.
     fn readersBroadcast(self: *const Builder, g: groups.Group, b: ArrayId) bool {
+        for (g.outputs) |o| if (self.madeBy(o) == b) return false;
         for (g.tape) |id| {
             if (std.mem.indexOfScalar(ArrayId, self.p.arrays[id].inputs, b) == null) continue;
             switch (self.kindOf(id)) {
@@ -974,7 +1021,7 @@ const Builder = struct {
         }
         const outputs = try self.a.alloc(u16, g.outputs.len);
         for (g.outputs, outputs) |o, *x| x.* = for (g.tape, 0..) |id, k| {
-            if (arrays[id].origin == arrays[o].origin and self.kindOf(id) == .elementwise) break @intCast(k);
+            if (self.madeBy(o) == id) break @intCast(k);
         } else return error.UncapturedInput;
         const k = try self.a.create(compile_kernel.Kernel);
         k.* = .{ .inputs = inputs, .ops = ops, .outputs = outputs, .shape = if (self.t.shapeless) null else arrays[g.outputs[0]].shape };
@@ -1031,7 +1078,7 @@ const Builder = struct {
         }
         var at: [2]u16 = undefined;
         for (g.outputs, 0..) |o, k| at[k] = for (g.tape) |id| {
-            if (arrays[id].origin == arrays[o].origin and self.kindOf(id) == .elementwise) break node_of.get(id).?;
+            if (self.madeBy(o) == id) break node_of.get(id) orelse return .none; // none for a broadcast
         } else return .none;
         const ins = dtypes[0..g.inputs.len];
         if (g.outputs.len == 1) {

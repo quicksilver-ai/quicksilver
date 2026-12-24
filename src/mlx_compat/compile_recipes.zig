@@ -48,11 +48,11 @@ pub const operations = .{
     .{ .RandomBits, .{} },
     .{ .Reshape, .{ "mlx_atleast_1d", "mlx_atleast_2d", "mlx_atleast_3d", "mlx_einsum" } },
     .{ .Scan, .{ "mlx_cummax", "mlx_cummax_axis", "mlx_cummin", "mlx_cummin_axis" } },
-    .{ .Scatter, .{ "mlx_eye", "mlx_identity", "mlx_diag", "mlx_unique" } },
+    .{ .Scatter, .{ "mlx_eye", "mlx_identity", "mlx_unique" } },
     .{ .Slice, .{ "mlx_slice", "mlx_flip", "mlx_flip_axes", "mlx_flip_axis", "mlx_topk", "mlx_topk_axis" } },
     .{ .DynamicSlice, .{"mlx_slice_dynamic"} },
     .{ .Sort, .{"mlx_sort_axis"} },
-    .{ .Split, .{ "mlx_split", "mlx_split_sections", "mlx_unstack", "mlx_unstack_axis", "mlx_roll", "mlx_roll_axes", "mlx_roll_axis", "mlx_fft_fftshift", "mlx_fft_ifftshift" } },
+    .{ .Split, .{ "mlx_split", "mlx_split_sections", "mlx_roll", "mlx_roll_axes", "mlx_roll_axis", "mlx_fft_fftshift", "mlx_fft_ifftshift" } },
     .{ .Transpose, .{ "mlx_transpose", "mlx_transpose_axes", "mlx_swapaxes", "mlx_matrix_transpose" } },
     .{ .Unflatten, .{} },
     .{ .View, .{"mlx_view"} },
@@ -1051,6 +1051,23 @@ pub fn mlx_take(t: *Trace, res: *mlx_array, a: mlx_array, ids: mlx_array, s: mlx
     return o.give(res, o.do("mlx_take_axis", .{ o.do("mlx_flatten", .{ a, 0, -1 }), ids, 0 }));
 }
 
+pub fn mlx_diag(t: *Trace, res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) c_int {
+    if (h.shapeOf(a).len == 2) return mlx_diagonal(t, res, a, k, 0, 1, s);
+    return t.call(m.mlx_diag, .{ res, a, k, s }, .{ .primitive = if (sizeOf(a) == 0) .Full else .Scatter });
+}
+/// `split`, which builds nothing for one part, and a `squeeze` of each part.
+pub fn mlx_unstack_axis(t: *Trace, res: *mlx_vector_array, a: mlx_array, axis: c_int, s: mlx_stream) c_int {
+    const dims = h.shapeOf(a);
+    const n = dims[axisOf(axis, dims.len)];
+    if (n > 1) return t.call(m.mlx_unstack_axis, .{ res, a, axis, s }, .{ .primitive = .Split });
+    var o: Ops = .{ .t = t, .s = s };
+    defer o.deinit();
+    const parts: []const mlx_array = if (n == 0) &.{} else &.{o.do("mlx_squeeze_axis", .{ a, axis })};
+    return if (o.rc != 0) o.rc else h.setVector(res, parts);
+}
+pub fn mlx_unstack(t: *Trace, res: *mlx_vector_array, a: mlx_array, s: mlx_stream) c_int {
+    return mlx_unstack_axis(t, res, a, 0, s);
+}
 pub fn mlx_diagonal(t: *Trace, res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, axis2: c_int, s: mlx_stream) c_int {
     if (!t.shapeless) return t.call(m.mlx_diagonal, .{ res, a, offset, axis1, axis2, s }, .{ .primitive = .Gather });
     var o: Ops = .{ .t = t, .s = s };
@@ -1547,7 +1564,15 @@ pub fn mlx_pad(t: *Trace, res: *mlx_array, a: mlx_array, axes: Ints, n1: usize, 
     var o: Ops = .{ .t = t, .s = s };
     defer o.deinit();
     const constant = mode == null or std.mem.eql(u8, std.mem.span(mode.?), "constant");
-    o.one(m.mlx_pad, .{ res, a, axes, n1, lo, n2, hi, n3, if (constant) o.astype(value, dtypeOf(a)) else value, mode, s }, .{ .primitive = .Pad });
+    if (!constant) {
+        // `edge_pad` and `reflect_pad` copy slices of the result, and without widths they build nothing.
+        const any = for (0..n1) |i| {
+            if (lo.?[i] != 0 or hi.?[i] != 0) break true;
+        } else false;
+        if (!any) return m.mlx_array_set(res, a);
+        return t.call(m.mlx_pad, .{ res, a, axes, n1, lo, n2, hi, n3, value, mode, s }, .{ .primitive = .Slice });
+    }
+    o.one(m.mlx_pad, .{ res, a, axes, n1, lo, n2, hi, n3, o.astype(value, dtypeOf(a)), mode, s }, .{ .primitive = .Pad });
     return o.rc;
 }
 pub fn mlx_pad_symmetric(t: *Trace, res: *mlx_array, a: mlx_array, width: c_int, value: mlx_array, mode: ?[*:0]const u8, s: mlx_stream) c_int {
