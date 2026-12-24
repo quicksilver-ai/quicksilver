@@ -9967,14 +9967,15 @@ fn dispatchFusedGdnGInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchR
                 .mlx_safe,
                 &.none,
             );
-            enc.setPipeline(pso);
+            const ticket = root.op_contract.mintMlxCompatTicket();
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(al_t, 0);
             try enc.setTensorReadOnly(a_t, 1);
             try enc.setTensorReadOnly(db_t, 2);
             try enc.setTensor(outs[0].outputTensor(), 3);
             try enc.setValue(u32, &total, 4);
             try enc.setValue(u32, &heads, 5);
-            try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+            try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
         }
     };
     return encodeOpAlloc1(
@@ -10006,7 +10007,8 @@ fn dispatchFusedGdnGBeta(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutpu
                 .mlx_safe,
                 &.none,
             );
-            enc.setPipeline(pso);
+            const ticket = root.op_contract.mintMlxCompatTicket();
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(al_t, 0);
             try enc.setTensorReadOnly(a_t, 1);
             try enc.setTensorReadOnly(b_t, 2);
@@ -10015,7 +10017,7 @@ fn dispatchFusedGdnGBeta(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutpu
             try enc.setTensor(outs[1].outputTensor(), 5);
             try enc.setValue(u32, &total, 6);
             try enc.setValue(u32, &heads, 7);
-            try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+            try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
         }
     };
     return encodeOpAllocN(
@@ -10186,7 +10188,8 @@ pub const compile_host = struct {
 
     fn encodeGenerated(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: *const compile_kernel.Kernel, in: []const *ArrayBox, d: *const compile_kernel.Kernel.Dispatch) ext.Error!void {
         _ = ctx;
-        enc.setPipeline(d.pipe);
+        const ticket = root.op_contract.mintMlxCompatTicket();
+        try enc.bindPipeline(ticket, d.pipe);
         var slot: u32 = 0;
         for (in, k.inputs) |x, spec| if (spec.constant == null) {
             try enc.setTensorReadOnly(try tensorOf(x), slot);
@@ -10222,13 +10225,13 @@ pub const compile_host = struct {
             const threads = std.math.divCeil(u64, d.data_size, d.v.per_thread) catch unreachable;
             const group: u32 = @intCast(@min(threads, most));
             const grid: [3]u32 = if (d.v.large) .{ d.grid_2d[0], d.grid_2d[1], 1 } else .{ @intCast(threads), 1, 1 };
-            return enc.dispatchThreads(grid, .{ group, 1, 1 });
+            return enc.launchThreads(ticket, grid, .{ group, 1, 1 });
         }
         const dim0: u64 = @intCast(d.dims.shape[nd - 1]);
         const dim1: u64 = if (nd > 1) @intCast(d.dims.shape[nd - 2]) else 1;
         const grid: [3]u32 = .{ @intCast((dim0 + d.v.per_thread - 1) / d.v.per_thread), @intCast(dim1), @intCast(d.size / (dim0 * dim1)) };
         if (most <= 512) return ext.Error.UnsupportedOperation;
-        return enc.dispatchThreads(grid, stock_binary.get_block_dims_common(grid[0], grid[1], grid[2], if (most == 1024) 10 else 9));
+        return enc.launchThreads(ticket, grid, stock_binary.get_block_dims_common(grid[0], grid[1], grid[2], if (most == 1024) 10 else 9));
     }
     /// The bytes of an array of one element, widened.
     pub fn oneElement(box: *ArrayBox) ?u64 {
@@ -24222,7 +24225,8 @@ const QuantKernel = struct {
                     .msl_source = root.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
-                enc.setPipeline(pso);
+                const ticket = root.op_contract.mintMlxCompatTicket();
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(wt, 0);
                 try enc.setTensor(os[0].outputTensor(), 1);
                 try enc.setTensor(os[1].outputTensor(), 2);
@@ -24230,10 +24234,10 @@ const QuantKernel = struct {
                 if (nt_total <= std.math.maxInt(u32)) {
                     const nt: u32 = @intCast(nt_total);
                     const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), nt);
-                    try enc.dispatchThreads(.{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+                    try enc.launchThreads(ticket, .{ nt, 1, 1 }, .{ tg_x, 1, 1 });
                 } else {
                     const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), gx_2d);
-                    try enc.dispatchThreads(.{ gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
+                    try enc.launchThreads(ticket, .{ gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
                 }
             }
         };
@@ -24265,7 +24269,8 @@ const QuantKernel = struct {
                     .msl_source = root.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
-                enc.setPipeline(pso);
+                const ticket = root.op_contract.mintMlxCompatTicket();
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(qt, 0);
                 try enc.setTensorReadOnly(st, 1);
                 try enc.setTensorReadOnly(bt, 2);
@@ -24273,10 +24278,10 @@ const QuantKernel = struct {
                 if (nt_total <= std.math.maxInt(u32)) {
                     const nt: u32 = @intCast(nt_total);
                     const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), nt);
-                    try enc.dispatchThreads(.{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+                    try enc.launchThreads(ticket, .{ nt, 1, 1 }, .{ tg_x, 1, 1 });
                 } else {
                     const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), gx_2d);
-                    try enc.dispatchThreads(.{ gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
+                    try enc.launchThreads(ticket, .{ gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
                 }
             }
         };
@@ -28167,7 +28172,8 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
                 &.none,
             );
             const plan = try chooseStockRmsNorm(out_dt, ax, pso.max_tg_threads);
-            enc.setPipeline(pso);
+            const ticket = root.op_contract.mintMlxCompatTicket();
+            try enc.bindPipeline(ticket, pso);
             try bindStockNormParam(enc, in_w, out_dt, true, 1);
             try enc.setValue(f32, &e, 3);
             try enc.setValue(u32, &ax, 4);
@@ -28180,7 +28186,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
                 const row_off = std.math.mul(usize, row, row_bytes) catch return ext.Error.InvalidShape;
                 try enc.setTensorReadOnly(try in_x.advanceBytes(row_off), 0);
                 try enc.setTensor(try yt.advanceBytes(row_off), 2);
-                try enc.dispatchThreadgroups(.{ @intCast(chunk), 1, 1 }, .{ plan.tg_size, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ @intCast(chunk), 1, 1 }, .{ plan.tg_size, 1, 1 });
                 row += chunk;
             }
         }
@@ -28431,7 +28437,8 @@ fn runRopeImpl(
                 .mlx_stock,
                 &d.fc,
             );
-            enc.setPipeline(pso);
+            const ticket = root.op_contract.mintMlxCompatTicket();
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(d.xt, 0);
             try enc.setTensor(out_t, 1);
             if (d.off_t) |ot| {
@@ -28452,7 +28459,7 @@ fn runRopeImpl(
                 const gy = d.B * d.N;
                 const tg_x: u32 = @min(gx, 64);
                 const tg_y: u32 = @min(gy, @max(1, 256 / tg_x));
-                try enc.dispatchThreads(.{ gx, gy, 1 }, .{ tg_x, tg_y, 1 });
+                try enc.launchThreads(ticket, .{ gx, gy, 1 }, .{ tg_x, tg_y, 1 });
             } else {
                 try enc.setValue([3]i64, &d.strides, 4);
                 try enc.setValue([3]i64, &d.out_strides, 5);
@@ -28463,7 +28470,7 @@ fn runRopeImpl(
                 const gz = d.B * ceilDiv(d.N, 4);
                 const tg_x: u32 = @min(gx, 64);
                 const tg_y: u32 = @min(gy, @max(1, 256 / tg_x));
-                try enc.dispatchThreads(.{ gx, gy, gz }, .{ tg_x, tg_y, 1 });
+                try enc.launchThreads(ticket, .{ gx, gy, gz }, .{ tg_x, tg_y, 1 });
             }
             // Partial RoPE writes [0..dims) above and copies [dims..D) below into disjoint,
             // >=4-byte aligned ranges of `out_t`, so no intra-encoder barrier is required.
@@ -31982,7 +31989,8 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
                 &.none,
             );
             const plan = try chooseStockLayerNorm(out_dt, ax, pso.max_tg_threads);
-            enc.setPipeline(pso);
+            const ticket = root.op_contract.mintMlxCompatTicket();
+            try enc.bindPipeline(ticket, pso);
             try bindStockNormParam(enc, in_w, out_dt, true, 1);
             try bindStockNormParam(enc, in_b, out_dt, false, 2);
             try enc.setValue(f32, &e, 4);
@@ -31997,7 +32005,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
                 const row_off = std.math.mul(usize, row, row_bytes) catch return ext.Error.InvalidShape;
                 try enc.setTensorReadOnly(try in_x.advanceBytes(row_off), 0);
                 try enc.setTensor(try yt.advanceBytes(row_off), 3);
-                try enc.dispatchThreadgroups(.{ @intCast(chunk), 1, 1 }, .{ plan.tg_size, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ @intCast(chunk), 1, 1 }, .{ plan.tg_size, 1, 1 });
                 row += chunk;
             }
         }
