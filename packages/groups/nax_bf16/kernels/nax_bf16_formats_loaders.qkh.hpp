@@ -130,7 +130,7 @@ struct GgufQ40WeightLoader {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 blk = ctx.k_idx >> 5u;
         const qs_u32 elem = ctx.k_idx & 31u;
-        const float v = qs_gguf_q4_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * 18u, elem);
+        const float v = qs_gguf_q4_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_GGUF_Q4_0, elem);
         return qs_bf16_from_f32_hw(v);
     }
 
@@ -165,7 +165,7 @@ struct GgufQ40WeightLoader {
         const int global_n = n0 + s.row;
         const size_t k_blocks = (size_t)K >> 5u;
         s.valid = (global_n < N);
-        s.row_blk_off = s.valid ? ((size_t)global_n * k_blocks * 18u) : 0u;
+        s.row_blk_off = s.valid ? ((size_t)global_n * k_blocks * (size_t)QS_BLOCK_BYTES_GGUF_Q4_0) : 0u;
         return s;
     }
 
@@ -181,7 +181,7 @@ struct GgufQ40WeightLoader {
         (void)NT;
         Reg r;
         if (s.valid) {
-            const device qs_u8* blk = b.qs__op_w_blocks + s.row_blk_off + (size_t)step * 18u;
+            const device qs_u8* blk = b.qs__op_w_blocks + s.row_blk_off + (size_t)step * (size_t)QS_BLOCK_BYTES_GGUF_Q4_0;
             r.d_bits = qs_fmt_read_u16_le(blk);
             const device qs_u8* qsrc = blk + 2u + (size_t)(s.half_idx << 3);
 #pragma clang loop unroll(full)
@@ -245,7 +245,7 @@ struct GgufQ80WeightLoader {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 blk = ctx.k_idx >> 5u;
         const qs_u32 elem = ctx.k_idx & 31u;
-        const float v = qs_gguf_q8_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * 34u, elem);
+        const float v = qs_gguf_q8_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_GGUF_Q8_0, elem);
         return qs_bf16_from_f32_hw(v);
     }
 
@@ -280,7 +280,7 @@ struct GgufQ80WeightLoader {
         const int global_n = n0 + s.row;
         const size_t k_blocks = (size_t)K >> 5u;
         s.valid = (global_n < N);
-        s.row_blk_off = s.valid ? ((size_t)global_n * k_blocks * 34u) : 0u;
+        s.row_blk_off = s.valid ? ((size_t)global_n * k_blocks * (size_t)QS_BLOCK_BYTES_GGUF_Q8_0) : 0u;
         return s;
     }
 
@@ -296,7 +296,7 @@ struct GgufQ80WeightLoader {
         (void)NT;
         Reg r;
         if (s.valid) {
-            const device qs_u8* blk = b.qs__op_w_blocks + s.row_blk_off + (size_t)step * 34u;
+            const device qs_u8* blk = b.qs__op_w_blocks + s.row_blk_off + (size_t)step * (size_t)QS_BLOCK_BYTES_GGUF_Q8_0;
             r.d_bits = qs_fmt_read_u16_le(blk);
             const device qs_u8* qsrc = blk + 2u + (size_t)s.col_base;
 #pragma clang loop unroll(full)
@@ -385,7 +385,7 @@ struct Mxfp4WeightLoader {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 blk = ctx.k_idx >> 5u;
         const qs_u32 elem = ctx.k_idx & 31u;
-        const float v = qs_fmt_mxfp4_elem_to_f32(ctx.qs__op_w_blocks + (qs_u64)blk * 17u, elem);
+        const float v = qs_fmt_mxfp4_elem_to_f32(ctx.qs__op_w_blocks + (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_MXFP4, elem);
         return qs_bf16_from_f32_hw(v);
     }
 
@@ -420,7 +420,7 @@ struct Mxfp4WeightLoader {
         const int global_n = n0 + s.row;
         const size_t k_blocks = (size_t)K >> 5u;
         s.valid = (global_n < N);
-        s.row_blk_off = s.valid ? ((size_t)global_n * k_blocks * 17u) : 0u;
+        s.row_blk_off = s.valid ? ((size_t)global_n * k_blocks * (size_t)QS_BLOCK_BYTES_MXFP4) : 0u;
         return s;
     }
 
@@ -436,7 +436,7 @@ struct Mxfp4WeightLoader {
         (void)NT;
         Reg r;
         if (s.valid) {
-            const device qs_u8* blk = b.qs__op_w_blocks + s.row_blk_off + (size_t)step * 17u;
+            const device qs_u8* blk = b.qs__op_w_blocks + s.row_blk_off + (size_t)step * (size_t)QS_BLOCK_BYTES_MXFP4;
             r.e8m0 = blk[16u];
             const device qs_u8* qsrc = blk + (size_t)(s.half_idx << 3);
 #pragma clang loop unroll(full)

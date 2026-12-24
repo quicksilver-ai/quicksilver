@@ -83,7 +83,7 @@ QS_KERNEL qs_fmt_quant_q8_1_f32(
         QS_BARRIER_TG();
     }
 
-    const qs_u64 boff = (qs_u64)blk * 40u;
+    const qs_u64 boff = (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
     if (t == 0u) {
         QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out[boff];
         hdr[0] = sc.d;

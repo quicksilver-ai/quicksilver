@@ -707,6 +707,22 @@ QS_FUNC QS_FORCEINLINE float qs_softplus_thresh20_precise_f32(float x) { return 
 
 #endif // __METAL_VERSION__
 
+// Single-owner numeric and block-geometry constants (#922 PR 5: L01, L03, L06-L12, PD10).
+// Every `QS_BLOCK_BYTES_*` and `QS_FP8_BLOCK128_*` define is verified against
+// `packages/quickformats/src/registry.zig` in `quickgroup-fusion-test`.
+#define QS_LOG2E_F                   1.4426950408889634f
+#define QS_F32_LOWEST                (-3.402823466e+38f)
+#define QS_BLOCK_BYTES_GGUF_Q4_0     18u
+#define QS_BLOCK_BYTES_GGUF_Q8_0     34u
+#define QS_BLOCK_BYTES_Q8_1_F32      40u
+#define QS_BLOCK_BYTES_MXFP4         17u
+#define QS_BLOCK_BYTES_GGUF_Q4_K     144u
+#define QS_BLOCK_BYTES_NVFP4         148u
+#define QS_BLOCK_BYTES_HINT8_H256    260u
+#define QS_BLOCK_BYTES_HINT4XL_REC   148u
+#define QS_FP8_BLOCK128_N            128u
+#define QS_FP8_BLOCK128_K            128u
+
 // Portable bitwise IEEE-754 helpers (NaN check, -Inf constant, unaligned LE f32 read).
 QS_FUNC QS_FORCEINLINE bool qs_isnan_f32_bits(qs_u32 b) {
     return (b & 0x7FFFFFFFu) > 0x7F800000u;
@@ -1546,7 +1562,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_topk_simd32_pick_min_idx(
     bool have,
     qs_u32 limit
 ) {
-    const float gmax = qs_simd_max_fast(have ? local_best : -3.402823466e+38f);
+    const float gmax = qs_simd_max_fast(have ? local_best : QS_F32_LOWEST);
     const qs_u32 cand = (have && local_best == gmax) ? (lane + (bslot << 5u)) : 0xffffffffu;
     return qs_min_u32(qs_simd_min_u32_fast(cand), limit - 1u);
 }

@@ -14,8 +14,8 @@ struct Fp8Block128Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;
-    QS_STATIC_CONSTEXPR qs_u32 block_n = 128u;
-    QS_STATIC_CONSTEXPR qs_u32 block_k = 128u;
+    QS_STATIC_CONSTEXPR qs_u32 block_n = QS_FP8_BLOCK128_N;
+    QS_STATIC_CONSTEXPR qs_u32 block_k = QS_FP8_BLOCK128_K;
 
     static constexpr qs_u32 tgp_stride(qs_u32 bk) {
         return bk + 8u;
