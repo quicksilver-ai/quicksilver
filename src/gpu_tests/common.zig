@@ -3,6 +3,147 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
+
+pub const Fp32SubnormalMode = enum {
+    ftz,
+    ieee_subnormals,
+};
+
+/// Classify a 4-word GPU FP32 subnormal probe result (`mul2 = a * 2.0f`, `eq0 = (a == 0.0f)`,
+/// `gt0 = (a > 0.0f)`, `rcp = 1.0f / b` where `a = 0x0000_0001` and `b = 0x7E96_7699`).
+/// Fails closed with `error.MixedFp32SubnormalBehavior` if mul, compare, and reciprocal disagree.
+pub fn classifyFp32SubnormalProbe(mul2: u32, eq0: u32, gt0: u32, rcp: u32) !Fp32SubnormalMode {
+    const mul_ftz = (mul2 == 0);
+    const mul_ieee = (mul2 == 0x0000_0002);
+    const cmp_ftz = (eq0 == 1 and gt0 == 0);
+    const cmp_ieee = (eq0 == 0 and gt0 == 1);
+    const rcp_ftz = (rcp == 0);
+    const rcp_ieee = ((rcp & 0x7F80_0000) == 0 and (rcp & 0x007F_FFFF) != 0);
+    if (mul_ftz and cmp_ftz and rcp_ftz) return .ftz;
+    if (mul_ieee and cmp_ieee and rcp_ieee) return .ieee_subnormals;
+    return error.MixedFp32SubnormalBehavior;
+}
+
+var cached_fp32_subnormal_mode: ?Fp32SubnormalMode = null;
+
+const FP32_SUBNORMAL_PROBE_MSL =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\kernel void qs_probe_fp32_subnormals(
+    \\    device const uint *in_bits [[buffer(0)]],
+    \\    device uint *out_bits [[buffer(1)]],
+    \\    uint gid [[thread_position_in_grid]]) {
+    \\    if (gid != 0u) return;
+    \\    float a = as_type<float>(in_bits[0]);
+    \\    float b = as_type<float>(in_bits[1]);
+    \\    out_bits[0] = as_type<uint>(a * 2.0f);
+    \\    out_bits[1] = (a == 0.0f) ? 1u : 0u;
+    \\    out_bits[2] = (a > 0.0f) ? 1u : 0u;
+    \\    out_bits[3] = as_type<uint>(1.0f / b);
+    \\}
+;
+
+/// Single-owner live GPU probe of Metal FP32 subnormal execution (`ftz` vs `ieee_subnormals`).
+/// Probes mul, compare (`== 0` / `> 0`), and reciprocal separately in both `.mlx_safe` and `.fast`
+/// math modes, prints the probe result once per suite run, caches it, and fails closed if any
+/// operation or math mode disagrees.
+pub fn probeFp32SubnormalMode(ctx: *qs.Context, tt: anytype) !Fp32SubnormalMode {
+    if (cached_fp32_subnormal_mode) |mode| return mode;
+
+    var pipe_safe = try ctx.dev.compileKernel(.msl, FP32_SUBNORMAL_PROBE_MSL, "qs_probe_fp32_subnormals", .mlx_safe);
+    defer pipe_safe.deinit();
+    var pipe_fast = try ctx.dev.compileKernel(.msl, FP32_SUBNORMAL_PROBE_MSL, "qs_probe_fp32_subnormals", .fast);
+    defer pipe_fast.deinit();
+
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x50B0_0001 });
+    defer case.deinit();
+
+    const probe_in = [_]u32{ 0x0000_0001, 0x7E96_7699 };
+    const in_op = try case.input("fp32_probe_in", .uint32, &.{2}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u32 = &probe_in },
+    });
+    const out_safe = try case.output("fp32_probe_safe", .uint32, &.{4}, .{ .layout = .packed_no_contract });
+    const out_fast = try case.output("fp32_probe_fast", .uint32, &.{4}, .{ .layout = .packed_no_contract });
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pipe_safe);
+    try enc.setTensorReadOnly(in_op.tensor, 0);
+    try enc.setTensor(out_safe.tensor, 1);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    try enc.bindPipeline(tt, pipe_fast);
+    try enc.setTensorReadOnly(in_op.tensor, 0);
+    try enc.setTensor(out_fast.tensor, 1);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const s_got = try out_safe.logical(u32);
+    const f_got = try out_fast.logical(u32);
+    try out_safe.expectEqual(u32, s_got);
+    try out_fast.expectEqual(u32, f_got);
+    try case.finish();
+
+    const s_mode = classifyFp32SubnormalProbe(s_got[0], s_got[1], s_got[2], s_got[3]) catch |err| {
+        std.debug.print(
+            "[quicksilver] FAIL GPU FP32 subnormal probe (mixed in .mlx_safe, device={s}): mul2=0x{x:0>8}, eq0={d}, gt0={d}, rcp=0x{x:0>8}\n",
+            .{ ctx.dev.info.name(), s_got[0], s_got[1], s_got[2], s_got[3] },
+        );
+        return err;
+    };
+    const f_mode = classifyFp32SubnormalProbe(f_got[0], f_got[1], f_got[2], f_got[3]) catch |err| {
+        std.debug.print(
+            "[quicksilver] FAIL GPU FP32 subnormal probe (mixed in .fast, device={s}): mul2=0x{x:0>8}, eq0={d}, gt0={d}, rcp=0x{x:0>8}\n",
+            .{ ctx.dev.info.name(), f_got[0], f_got[1], f_got[2], f_got[3] },
+        );
+        return err;
+    };
+    if (s_mode != f_mode) {
+        std.debug.print(
+            "[quicksilver] FAIL GPU FP32 subnormal probe (.mlx_safe={s} != .fast={s}, device={s}): safe=[mul2=0x{x:0>8}, eq0={d}, gt0={d}, rcp=0x{x:0>8}] fast=[mul2=0x{x:0>8}, eq0={d}, gt0={d}, rcp=0x{x:0>8}]\n",
+            .{ @tagName(s_mode), @tagName(f_mode), ctx.dev.info.name(), s_got[0], s_got[1], s_got[2], s_got[3], f_got[0], f_got[1], f_got[2], f_got[3] },
+        );
+        return error.MixedFp32SubnormalBehavior;
+    }
+
+    std.debug.print(
+        "[quicksilver] GPU FP32 subnormal mode: {s} (device={s}, safe=[mul2=0x{x:0>8}, eq0={d}, gt0={d}, rcp=0x{x:0>8}], fast=[mul2=0x{x:0>8}, eq0={d}, gt0={d}, rcp=0x{x:0>8}])\n",
+        .{ @tagName(s_mode), ctx.dev.info.name(), s_got[0], s_got[1], s_got[2], s_got[3], f_got[0], f_got[1], f_got[2], f_got[3] },
+    );
+    cached_fp32_subnormal_mode = s_mode;
+    return s_mode;
+}
+
+/// Exact IEEE-754 f32 sort key under the probed GPU FP32 subnormal mode (NaN last, ±0 tied,
+/// subnormals either flushed to ±0 on `.ftz` or preserving strict IEEE order on `.ieee_subnormals`).
+pub fn floatToSortKeyForMode(bits: u32, mode: Fp32SubnormalMode) u32 {
+    return switch (mode) {
+        .ftz => qs.mlx.floatToSortKey(@bitCast(bits)),
+        .ieee_subnormals => blk: {
+            if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) break :blk 0xFFFF_FFFF;
+            if ((bits & 0x7FFF_FFFF) == 0) break :blk 0x8000_0000;
+            break :blk if ((bits & 0x8000_0000) != 0) ~bits else (bits ^ 0x8000_0000);
+        },
+    };
+}
+
+/// Exact MLX NaN-first argmax comparator under the probed GPU FP32 subnormal mode.
+pub fn argmaxBetterForMode(cand_v: f32, cand_i: usize, best_v: f32, best_i: usize, mode: Fp32SubnormalMode) bool {
+    return switch (mode) {
+        .ftz => qs.llm_ref.argmaxBetterMlx(cand_v, cand_i, best_v, best_i),
+        .ieee_subnormals => blk: {
+            const c_nan = std.math.isNan(cand_v);
+            const b_nan = std.math.isNan(best_v);
+            if (c_nan) break :blk !b_nan or (cand_i < best_i);
+            if (b_nan) break :blk false;
+            if (cand_v > best_v) break :blk true;
+            if (cand_v < best_v) break :blk false;
+            break :blk cand_i < best_i;
+        },
+    };
+}
 
 pub const RequireNaxMode = enum { optional, required };
 
@@ -231,4 +372,38 @@ test "requireRecordedHostFamily runs only on recorded chip family and skips all 
     );
     // Parity rows in the same TSV must not match gpu_test lookups.
     try std.testing.expect(lookupHostRecordedFamily(HOST_DEPENDENT_TSV, "mlx_log2") == null);
+}
+
+test "classifyFp32SubnormalProbe accepts pure ftz/ieee and fails closed on mixed behavior" {
+    try std.testing.expectEqual(Fp32SubnormalMode.ftz, try classifyFp32SubnormalProbe(0, 1, 0, 0));
+    try std.testing.expectEqual(Fp32SubnormalMode.ieee_subnormals, try classifyFp32SubnormalProbe(2, 0, 1, 0x006D_6B0D));
+
+    // Mixed behavior across mul, compare, and reciprocal must fail closed.
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(0, 0, 1, 0));
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(2, 1, 0, 0x006D_6B0D));
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(0, 1, 0, 0x006D_6B0D));
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(2, 0, 1, 0));
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(0, 1, 1, 0));
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(0, 0, 0, 0));
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(3, 0, 1, 0x006D_6B0D));
+    try std.testing.expectError(error.MixedFp32SubnormalBehavior, classifyFp32SubnormalProbe(2, 0, 1, 0x3F80_0000));
+
+    // Mode-dependent IEEE-754 sort-key and argmax ordering on +/-subnormal vs +/-0.
+    const pos_sub_bits: u32 = 0x0000_0001;
+    const neg_sub_bits: u32 = 0x8000_0001;
+    const pos_zero_bits: u32 = 0x0000_0000;
+    const neg_zero_bits: u32 = 0x8000_0000;
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), floatToSortKeyForMode(pos_sub_bits, .ftz));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), floatToSortKeyForMode(neg_sub_bits, .ftz));
+    try std.testing.expect(floatToSortKeyForMode(neg_sub_bits, .ieee_subnormals) < floatToSortKeyForMode(neg_zero_bits, .ieee_subnormals));
+    try std.testing.expectEqual(floatToSortKeyForMode(neg_zero_bits, .ieee_subnormals), floatToSortKeyForMode(pos_zero_bits, .ieee_subnormals));
+    try std.testing.expect(floatToSortKeyForMode(pos_zero_bits, .ieee_subnormals) < floatToSortKeyForMode(pos_sub_bits, .ieee_subnormals));
+
+    const pos_sub: f32 = @bitCast(pos_sub_bits);
+    const neg_sub: f32 = @bitCast(neg_sub_bits);
+    try std.testing.expect(!argmaxBetterForMode(pos_sub, 1, 0.0, 0, .ftz));
+    try std.testing.expect(!argmaxBetterForMode(0.0, 1, neg_sub, 0, .ftz));
+    try std.testing.expect(argmaxBetterForMode(pos_sub, 1, 0.0, 0, .ieee_subnormals));
+    try std.testing.expect(argmaxBetterForMode(0.0, 1, neg_sub, 0, .ieee_subnormals));
+    try std.testing.expect(argmaxBetterForMode(std.math.nan(f32), 1, pos_sub, 0, .ieee_subnormals));
 }

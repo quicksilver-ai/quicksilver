@@ -3231,6 +3231,7 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const mlx_ctx = try m.getContext();
+    const fp32_mode = try common.probeFp32SubnormalMode(mlx_ctx, qs.op_contract.mintTestTicket());
     var mlx_case = try test_operands.Case.init(mlx_ctx, std.testing.allocator, .{ .seed = 0x1190_0B00 });
     defer mlx_case.deinit();
 
@@ -3293,7 +3294,7 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
             var best_v: f32 = @bitCast(data_f32[r * R + 0]);
             for (1..R) |c| {
                 const fv: f32 = @bitCast(data_f32[r * R + c]);
-                if (qs.llm_ref.argmaxBetterMlx(fv, c, best_v, best_i)) {
+                if (common.argmaxBetterForMode(fv, c, best_v, best_i, fp32_mode)) {
                     best_v = fv;
                     best_i = c;
                 }
@@ -3480,7 +3481,7 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
 
         for (0..rows) |r| {
             for (0..N) |c| {
-                tmp_pairs[c] = .{ .key = m.floatToSortKey(@bitCast(data_f32[r * N + c])), .idx = @intCast(c) };
+                tmp_pairs[c] = .{ .key = common.floatToSortKeyForMode(data_f32[r * N + c], fp32_mode), .idx = @intCast(c) };
             }
             std.sort.pdq(Pair, tmp_pairs, {}, Pair.less);
             for (0..N) |c| {
@@ -3537,7 +3538,11 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
             defer std.testing.allocator.free(gbf);
             const gf16 = try evalAndReadIdxU32(of16, 4);
             defer std.testing.allocator.free(gf16);
-            try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, gbf);
+            const want_sub_bf: [4]u32 = switch (fp32_mode) {
+                .ftz => .{ 0, 1, 2, 3 },
+                .ieee_subnormals => .{ 1, 2, 3, 0 },
+            };
+            try std.testing.expectEqualSlices(u32, &want_sub_bf, gbf);
             try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 0 }, gf16);
         }
     }
