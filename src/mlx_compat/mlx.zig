@@ -13342,7 +13342,7 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
     const src = deviceBoxFromArr("repeat_axis", arr) orelse return failDeviceBox("mlx_repeat_axis", arr);
     if (src.storage == .empty or repeats < 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     const nd: usize = src.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_repeat_axis", "axis out of bounds", &.{arr});
     if (repeats == 0) {
         var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
         for (0..nd) |i| out_dims[i] = src.meta().shape[i];
@@ -16451,7 +16451,7 @@ fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, ax
         return failErr("[" ++ name ++ "] Cannot " ++ name ++ " reduce zero size array.");
     }
     const nd: usize = src_raw.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return failOp("mlx_argmax_axis", "invalid argument", &.{a});
+    const ax = normAxis(axis, nd) orelse return failOp("mlx_argmax_axis", "axis out of bounds", &.{a});
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const out_nd = reduceOutputShape(src_raw.meta().shapeSlice(), ax, keepdims, &out_dims);
@@ -23237,7 +23237,8 @@ pub fn mlx_fast_metal_kernel_config_free(c: mlx_fast_metal_kernel_config) callco
 
 pub fn mlx_fast_metal_kernel_config_set_grid(c: mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_set_grid", "null handle", &.{})));
-    if (x <= 0 or y <= 0 or z <= 0) return failOp("mlx_fast_metal_kernel_config_set_grid", "invalid argument", &.{});
+    // A 0 is valid: an empty input gives an empty grid, and MLX dispatches no threads.
+    if (x < 0 or y < 0 or z < 0) return failOp("mlx_fast_metal_kernel_config_set_grid", "negative grid size", &.{});
     cfg.grid = .{ @intCast(x), @intCast(y), @intCast(z) };
     return 0;
 }
@@ -23503,6 +23504,12 @@ pub fn mlx_fast_metal_kernel_apply(
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.outputTensor();
             const outs = out_ts[0..out_bs.len];
+            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) {
+                if (init_v) |v| for (outs) |o| {
+                    if (o.elemCount() > 0) try root.ops.fillAny(ctx.dev, &ctx.pipelines, enc, o, v);
+                };
+                return;
+            }
             return ext.custom_kernel.dispatchPsoRwNamed(
                 ctx.dev,
                 &ctx.pipelines,
@@ -23897,7 +23904,7 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
         const list = axes orelse return failOp("mlx_softmax_axes", "invalid argument", &.{a});
         var seen: [ext.types.MAX_DIMS]bool = @splat(false);
         for (list[0..n]) |axis| {
-            const d = normAxis(axis, shape.len) orelse return failOp("mlx_softmax_axes", "invalid argument", &.{a});
+            const d = normAxis(axis, shape.len) orelse return failOp("mlx_softmax_axes", "axis out of bounds", &.{a});
             if (seen[d]) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
             seen[d] = true;
         }

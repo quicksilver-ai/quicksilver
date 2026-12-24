@@ -2370,6 +2370,18 @@ test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and
         try std.testing.expect(p[2] != p[3]);
         try std.testing.expectEqual(p[3], p[1]);
     }
+
+    // An empty grid runs no thread, as in MLX: the output holds the init value.
+    try std.testing.expect(m.mlx_fast_metal_kernel_config_set_grid(cfg, -1, 1, 1) != 0);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 0, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_init_value(cfg, 7));
+    var idle = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(idle);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&idle, k, inputs, cfg, s));
+    var idle_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(idle_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&idle_out, idle, 0));
+    try std.testing.expectEqualSlices(u32, &.{ 7, 7, 7, 7 }, m.mlx_array_data_uint32(idle_out).?[0..4]);
     try case.finish();
 }
 
