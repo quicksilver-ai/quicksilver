@@ -4896,14 +4896,23 @@ pub const ArrayBox = struct {
         return eps;
     }
 
-    /// True iff this root box carries a write epoch belonging to the currently active `Runtime`.
+    /// True iff this box's root carries a write epoch belonging to the currently active `Runtime`.
     /// Any write epoch from a dead/shut-down runtime counts as finished (`#1317` D4).
     fn hasWriteEpochInActiveRuntime(self: *const ArrayBox) bool {
-        const we = self.write_epochs[0].load(.acquire);
-        if (we.isNone()) return false;
+        const rb = self.rootBoxConst();
+        var any_set = false;
+        var eps: RuntimeEpochVec = ZERO_RT_EPOCHS;
+        inline for (0..MAX_GPU_STREAMS) |k| {
+            eps[k] = rb.write_epochs[k].load(.acquire);
+            if (!eps[k].isNone()) any_set = true;
+        }
+        if (!any_set) return false;
         const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return false;
         defer lease.release();
-        return lease.rt.streams[0].belongsToStream(we);
+        inline for (0..MAX_GPU_STREAMS) |k| {
+            if (!eps[k].isNone() and lease.rt.streams[k].belongsToStream(eps[k])) return true;
+        }
+        return false;
     }
 
     /// Lazily wires `.managed_payload` (mmap'd model weights) buffers into the owning queue's
@@ -5937,44 +5946,50 @@ fn hostBackingOf(box: *const LogicalBox) ext.Error!host_view.Backing {
 }
 
 /// The host view of a box's elements, checked against its root's backing. Every host loop over an
-/// array's elements reads or writes through this view (#1457); call `ensureHostReadable` first.
-pub fn hostViewOf(box: *const LogicalBox) ext.Error!HostView {
+/// array's elements reads or writes through this view (#1457), synchronizing any pending GPU write
+/// epochs on the shared backing before returning the pointer (#1263).
+pub fn hostViewOf(box: *LogicalBox) ext.Error!HostView {
     const m = box.meta();
     if (m.elemCount() == 0) return HostView.init(null, m.byteSize(), m.shapeSlice(), m.stridesSlice(), null) catch ext.Error.InvalidShape;
+    try box.ensureHostReadable();
     const p = box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
     return HostView.init(p, m.byteSize(), m.shapeSlice(), m.stridesSlice(), try hostBackingOf(box)) catch ext.Error.InvalidShape;
 }
 
 /// Copies `src`'s elements into the block of `dst` at `origin` with `src`'s shape (#1457).
-pub fn copyIntoWindow(dst: HostView, origin: []const i64, src: *const LogicalBox) ext.Error!void {
+pub fn copyIntoWindow(dst: HostView, origin: []const i64, src: *LogicalBox) ext.Error!void {
     const sv = try hostViewOf(src);
     try HostView.copy(try dst.window(origin, sv.shapeSlice()), sv);
 }
 
 /// The host view of a box's data pointer under another layout of the same elements (a broadcast
-/// or collapsed layout of the box), checked against its root's backing (#1457).
-pub fn hostViewWithLayout(box: *const LogicalBox, shape: []const i32, strides: []const i64) ext.Error!HostView {
+/// or collapsed layout of the box), checked against its root's backing (#1457), synchronizing
+/// any pending GPU write epochs on the shared backing before returning the pointer (#1263).
+pub fn hostViewWithLayout(box: *LogicalBox, shape: []const i32, strides: []const i64) ext.Error!HostView {
     const m = box.meta();
+    try box.ensureHostReadable();
     const p = box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
     return HostView.init(p, m.byteSize(), shape, strides, try hostBackingOf(box)) catch ext.Error.InvalidShape;
 }
 
-/// `len` elements of a box in memory order from its data pointer, checked against its backing.
-fn hostBlockOf(box: *const LogicalBox, len: usize) ext.Error!HostView {
+/// `len` elements of a box in memory order from its data pointer, checked against its backing,
+/// synchronizing any pending GPU write epochs before returning the pointer (#1263).
+fn hostBlockOf(box: *LogicalBox, len: usize) ext.Error!HostView {
     const m = box.meta();
     if (len == 0) return HostView.block(null, m.byteSize(), 0, null) catch ext.Error.InvalidShape;
+    try box.ensureHostReadable();
     const p = box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
     return HostView.block(p, m.byteSize(), len, try hostBackingOf(box)) catch ext.Error.InvalidShape;
 }
 
 /// The `data_size` elements of a contiguous box in memory order (stock's contiguous fast paths).
-fn hostDataBlockOf(box: *const LogicalBox) ext.Error!HostView {
+fn hostDataBlockOf(box: *LogicalBox) ext.Error!HostView {
     std.debug.assert(box.meta().flags.contiguous);
     return hostBlockOf(box, box.meta().data_size);
 }
 
 /// The first element of a `len`-element f64 block of `box` (a dense or scalar binary operand).
-fn hostF64BlockPtr(box: *const LogicalBox, len: usize) ext.Error![*]const f64 {
+fn hostF64BlockPtr(box: *LogicalBox, len: usize) ext.Error![*]const f64 {
     std.debug.assert(len > 0);
     const v = try hostBlockOf(box, len);
     return (v.contiguous(f64) orelse return ext.Error.InvalidShape).ptr;
@@ -9515,6 +9530,7 @@ pub fn mlx_array_item_float32(res: *f32, arr: mlx_array) callconv(.c) c_int {
     const box = logicalBoxFromArr("mlx_array_item_float32", arr) orelse return failOp("mlx_array_item_float32", "null array handle", &.{arr});
     if (box.meta().dtype == .float64) {
         if (box.isEmpty() or box.meta().elemCount() != 1) return failOp("mlx_array_item_float32", "empty array", &.{arr});
+        box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_item_float32", err_val, &.{arr});
         const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_float32", "no host pointer", &.{arr});
         @memcpy(std.mem.asBytes(res), p[0..4]);
         return 0;
@@ -9543,13 +9559,12 @@ fn safeFloatToInt(comptime T: type, v: f64) T {
 pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) callconv(.c) c_int {
     const box = logicalBoxFromArr("mlx_array_item_int32", arr) orelse return failOp("mlx_array_item_int32", "null array handle", &.{arr});
     if (box.isEmpty() or box.meta().elemCount() != 1) return failOp("mlx_array_item_int32", "empty array", &.{arr});
+    box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_item_int32", err_val, &.{arr});
+    const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_int32", "no host pointer", &.{arr});
     if (box.meta().dtype == .float64) {
-        const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_int32", "no host pointer", &.{arr});
         @memcpy(std.mem.asBytes(res), p[0..4]);
         return 0;
     }
-    box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_item_int32", err_val, &.{arr});
-    const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_int32", "no host pointer", &.{arr});
     const dt = toQsDType(box.meta().dtype) catch |err_val| return failOpErr("mlx_array_item_int32", err_val, &.{arr});
     res.* = switch (dt) {
         .int32 => std.mem.readInt(i32, p[0..4], .little),
@@ -9574,6 +9589,7 @@ pub fn mlx_array_item_bool(res: *bool, arr: mlx_array) callconv(.c) c_int {
     }
     if (box.meta().dtype == .float64) {
         if (box.isEmpty() or box.meta().elemCount() != 1) return failOp("mlx_array_item_bool", "empty array", &.{arr});
+        box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_item_bool", err_val, &.{arr});
         const p = box.hostPtrAfterEnsure() orelse return failOp("mlx_array_item_bool", "no host pointer", &.{arr});
         res.* = p[0] != 0;
         return 0;
@@ -13141,10 +13157,10 @@ pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) 
         };
         // Only share storage zero-copy when the base already has an aligned MTLBuffer; host-only
         // bases (e.g. CPU complex64 or fallback host_buf float64) copy into a device-backed box below
-        // so downstream GPU ops never see a null MTLBuffer.
+        // so downstream GPU ops never see a null MTLBuffer. Host readers synchronize pending GPU
+        // writes on demand through `hostViewOf` / `hostBlockOf` / `ensureHostReadable`.
         if (!base_box.isHostOnlyBuf()) {
             base_box.raw().materializeIfLazy() catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-            base_box.ensureHostReadable() catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
             const raw_t = base_box.raw()._tensor_raw;
             if (raw_t.mtlBuf() != null and (raw_t.byteOffset() % new_bs) == 0) {
                 const view = makeLogicalViewWithOffset(base_box, out_layout, dtype, 0) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
@@ -17023,16 +17039,18 @@ fn padHostF64(
         }
     }
     const out = allocHostF64Box(out_dims) catch |err_val| return failOpErr("mlx_pad", err_val, &.{pad_value});
-    errdefer out.release();
+    var out_ok = false;
+    defer if (!out_ok) out.release();
     const out_elems = out.meta().elemCount();
     if (out_elems == 0) {
+        out_ok = true;
         assignLogicalResult(res, out);
         return 0;
     }
     padHostView(f64, out, src, low_arr, mode_id, pad_f64) catch |err_val| {
-        out.release();
         return failOpErr("mlx_pad", err_val, &.{});
     };
+    out_ok = true;
     assignLogicalResult(res, out);
     return 0;
 }
@@ -18059,9 +18077,16 @@ pub fn mlx_logical_not(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c
         if (ab.isEmpty()) return failOp("mlx_logical_not", "invalid argument", &.{a});
         if (!isCpuStream(s)) return failErr("[logical_not] float64 is not supported on the GPU");
         const l = ab.layout();
+        const preserve = l.flags.contiguous and l.data_size == l.elemCount();
+        if (compile_trace.shape_only != null) {
+            const out = (if (preserve) shapeOnlyLogicalBox(l, .bool_) else shapeOnlyContigLogicalBox(l.shapeSlice(), .bool_)) catch |err_val| return failOpErr("mlx_logical_not", err_val, &.{a});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostBox(l.shapeSlice(), .bool_) catch |err_val| return failOpErr("mlx_logical_not", err_val, &.{a});
-        errdefer out.release();
-        if (l.flags.contiguous and l.data_size == l.elemCount()) {
+        var out_ok = false;
+        defer if (!out_ok) out.release();
+        if (preserve) {
             out.setLayoutForAlloc(l);
             if (l.data_size > 0) {
                 const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr("mlx_logical_not", err_val, &.{a});
@@ -18079,6 +18104,7 @@ pub fn mlx_logical_not(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c
                 dv.set(u8, i, if (readElemAsF64(p, .float64) == 0.0) 1 else 0);
             }
         }
+        out_ok = true;
         assignResult(res, out);
         return 0;
     }
@@ -18108,9 +18134,16 @@ pub fn mlx_isfinite(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
         if (ab.isEmpty()) return failOp("mlx_isfinite", "empty array", &.{a});
         if (!isCpuStream(s)) return failErr("[isfinite] float64 is not supported on the GPU");
         const l = ab.layout();
+        const preserve = l.flags.contiguous and l.data_size == l.elemCount();
+        if (compile_trace.shape_only != null) {
+            const out = (if (preserve) shapeOnlyLogicalBox(l, .bool_) else shapeOnlyContigLogicalBox(l.shapeSlice(), .bool_)) catch |err_val| return failOpErr("mlx_isfinite", err_val, &.{a});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostBox(l.shapeSlice(), .bool_) catch |err_val| return failOpErr("mlx_isfinite", err_val, &.{a});
-        errdefer out.release();
-        if (l.flags.contiguous and l.data_size == l.elemCount()) {
+        var out_ok = false;
+        defer if (!out_ok) out.release();
+        if (preserve) {
             out.setLayoutForAlloc(l);
             if (l.data_size > 0) {
                 const sv = hostDataBlockOf(ab) catch |err_val| return failOpErr("mlx_isfinite", err_val, &.{a});
@@ -18128,6 +18161,7 @@ pub fn mlx_isfinite(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
                 dv.set(u8, i, if (std.math.isFinite(readElemAsF64(p, .float64))) 1 else 0);
             }
         }
+        out_ok = true;
         assignResult(res, out);
         return 0;
     }
@@ -18388,6 +18422,7 @@ fn getBinaryOpTypeHostF64(a: TensorLayout, b: TensorLayout) HostF64BinaryMode {
 
 fn ensureHostF64Box(box: *LogicalBox) ext.Error!*LogicalBox {
     if (box.meta().dtype == .float64) {
+        if (compile_trace.shape_only == null) try box.ensureHostReadable();
         box.retain();
         return box;
     }
@@ -18856,15 +18891,19 @@ fn runLogicalOp(comptime op_key: []const u8, res: *mlx_array, a: mlx_array, b: m
         const bb_l = logicalBoxFromArr(op_key, b) orelse return failDeviceBox(op_key, b);
         if (ab_l.isEmpty() or bb_l.isEmpty()) return failOp(op_key, "invalid argument", &.{ a, b });
         if (!isCpuStream(s)) return failErr("[" ++ op_key ++ "] float64 is not supported on the GPU");
-        ab_l.ensureHostReadable() catch |err_val| return failOpErr(op_key, err_val, &.{ a, b });
-        bb_l.ensureHostReadable() catch |err_val| return failOpErr(op_key, err_val, &.{ a, b });
         const bc = computeBroadcast2(ab_l.layout(), bb_l.layout()) catch |err_val| return failOpErr(op_key, err_val, &.{ a, b });
         const out_shape = bc.shape[0..bc.ndim];
         const a_bc = broadcastLayout(ab_l.layout(), out_shape);
         const b_bc = broadcastLayout(bb_l.layout(), out_shape);
         const total = a_bc.elemCount();
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(out_shape, .bool_) catch |err_val| return failOpErr(op_key, err_val, &.{ a, b });
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostBox(out_shape, .bool_) catch |err_val| return failOpErr(op_key, err_val, &.{ a, b });
-        errdefer out.release();
+        var out_ok = false;
+        defer if (!out_ok) out.release();
         if (total > 0) {
             const adt = ab_l.meta().dtype;
             const bdt = bb_l.meta().dtype;
@@ -18899,6 +18938,7 @@ fn runLogicalOp(comptime op_key: []const u8, res: *mlx_array, a: mlx_array, b: m
                 dv.set(u8, i, if (r) 1 else 0);
             }
         }
+        out_ok = true;
         assignResult(res, out);
         return 0;
     }
@@ -19831,9 +19871,16 @@ fn runReduceHostF64Axes(
     const OutT = if (is_bool_out) bool else f64;
     const init_val: OutT = reduceHostF64Init(op);
     if (is_bool_out) {
+        if (compile_trace.shape_only != null) {
+            const out_b = shapeOnlyContigLogicalBox(final_shape, .bool_) catch |e| return failOpErr(op_key, e, &.{a});
+            assignLogicalResult(res, out_b);
+            return 0;
+        }
         const out_b = allocHostBox(final_shape, .bool_) catch |e| return failOpErr(op_key, e, &.{a});
-        errdefer out_b.release();
+        var out_ok = false;
+        defer if (!out_ok) out_b.release();
         if (out_size == 0) {
+            out_ok = true;
             assignResult(res, out_b);
             return 0;
         }
@@ -19841,11 +19888,13 @@ fn runReduceHostF64Axes(
         const dst = dst_v.contiguous(bool) orelse return failOp(op_key, "unreadable buffer", &.{a});
         if (sm.elemCount() == 0) {
             @memset(dst, init_val);
+            out_ok = true;
             assignResult(res, out_b);
             return 0;
         }
         src.ensureHostReadable() catch |e| return failOpErr(op_key, e, &.{a});
         runReduceHostF64Kernel(op, src, dst, sorted_axes[0..n_sorted]) catch |e| return failOpErr(op_key, e, &.{a});
+        out_ok = true;
         assignResult(res, out_b);
         return 0;
     }
@@ -19856,8 +19905,10 @@ fn runReduceHostF64Axes(
         return 0;
     }
     const out_l = allocHostF64Box(final_shape) catch |e| return failOpErr(op_key, e, &.{a});
-    errdefer out_l.release();
+    var out_ok = false;
+    defer if (!out_ok) out_l.release();
     if (out_size == 0) {
+        out_ok = true;
         assignLogicalResult(res, out_l);
         return 0;
     }
@@ -19865,18 +19916,20 @@ fn runReduceHostF64Axes(
     const dst = dst_v.contiguous(f64) orelse return failOp(op_key, "unreadable buffer", &.{a});
     if (sm.elemCount() == 0) {
         @memset(dst, init_val);
+        out_ok = true;
         assignLogicalResult(res, out_l);
         return 0;
     }
     src.ensureHostReadable() catch |e| return failOpErr(op_key, e, &.{a});
     runReduceHostF64Kernel(op, src, dst, sorted_axes[0..n_sorted]) catch |e| return failOpErr(op_key, e, &.{a});
+    out_ok = true;
     assignLogicalResult(res, out_l);
     return 0;
 }
 
 fn runReduceHostF64Kernel(
     comptime op: stock_reduce.ReduceOp,
-    src: *const LogicalBox,
+    src: *LogicalBox,
     out_slice: []if (op == .and_ or op == .or_) bool else f64,
     sorted_axes: []const usize,
 ) ext.Error!void {
@@ -20348,6 +20401,10 @@ fn runLogSumExpHostF64Axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int,
                 l.flags.col_contiguous = col;
                 break :blk_ly (shapeOnlyLogicalBox(l, .float64) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a}));
             };
+            if (!keepdims) {
+                defer out_box.release();
+                return mlx_squeeze_axes(res, out_box.toArray(), axes, axes_num, s);
+            }
             assignLogicalResult(res, out_box);
             return 0;
         }
@@ -20363,7 +20420,8 @@ fn runLogSumExpHostF64Axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int,
             l.flags.col_contiguous = col;
             break :blk_ly (allocHostF64BoxWithLayout(l) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a}));
         };
-        errdefer out_box.release();
+        var out_ok = false;
+        defer if (!out_ok) out_box.release();
 
         in_box.ensureHostReadable() catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a});
         const sp_v = hostDataBlockOf(in_box) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a});
@@ -20402,9 +20460,9 @@ fn runLogSumExpHostF64Axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int,
             dp[row_i] = if (std.math.isInf(maximum)) maximum else (linalg.cpuLogF64(normalizer) + maximum);
         }
         if (!keepdims) {
-            defer out_box.release();
             return mlx_squeeze_axes(res, out_box.toArray(), axes, axes_num, s);
         }
+        out_ok = true;
         assignLogicalResult(res, out_box);
         return 0;
     }
@@ -20826,8 +20884,14 @@ fn runArgReduceAxisHostF64(comptime name: []const u8, res: *mlx_array, a: mlx_ar
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const out_nd = reduceOutputShape(sm.shapeSlice(), ax, keepdims, &out_dims);
+    if (compile_trace.shape_only != null) {
+        const out_b = shapeOnlyContigLogicalBox(out_dims[0..out_nd], .uint32) catch |e| return failOpErr(op_key, e, &.{a});
+        assignLogicalResult(res, out_b);
+        return 0;
+    }
     const out_b = allocHostBox(out_dims[0..out_nd], .uint32) catch |e| return failOpErr(op_key, e, &.{a});
-    errdefer out_b.release();
+    var out_ok = false;
+    defer if (!out_ok) out_b.release();
 
     src.ensureHostReadable() catch |e| return failOpErr(op_key, e, &.{a});
     const sv = hostViewOf(src) catch |e| return failOpErr(op_key, e, &.{a});
@@ -20851,6 +20915,7 @@ fn runArgReduceAxisHostF64(comptime name: []const u8, res: *mlx_array, a: mlx_ar
         }
         out_slice[i] = ind_v;
     }
+    out_ok = true;
     assignResult(res, out_b);
     return 0;
 }
@@ -21410,6 +21475,11 @@ fn runHostF64TakeAxis(
     for (0..id_nd) |d| out_dims[ax + d] = im.shape[d];
     for (ax + 1..nd) |d| out_dims[id_nd + d - 1] = tm.shape[d];
 
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_dims[0..out_nd], .float64) catch |e| return failOpErr("mlx_take_axis", e, &.{});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostF64Box(out_dims[0..out_nd]) catch |e| return failOpErr("mlx_take_axis", e, &.{});
     var out_ok = false;
     defer if (!out_ok) out.release();
@@ -21875,6 +21945,11 @@ fn runGatherHostF64(
 
     if (a_size == 0 and b_size != 0 and slice_total != 0)
         return failErr("[gather] If the input is empty, either the indices must be empty or the total slice size must be 0.");
+    if (compile_trace.shape_only != null) {
+        const out = shapeOnlyContigLogicalBox(out_dims[0..out_nd], .float64) catch |e| return failOpErr("mlx_gather", e, &.{a});
+        assignLogicalResult(res, out);
+        return 0;
+    }
     const out = allocHostF64Box(out_dims[0..out_nd]) catch |e| return failOpErr("mlx_gather", e, &.{a});
     var out_ok = false;
     defer if (!out_ok) out.release();
@@ -22163,6 +22238,11 @@ fn runTakeAlongAxisHostF64(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     }
     if (!stock_indexing.isIntegralIndexDType(idx_box.meta().dtype))
         return failErr("[GatherAxis::eval_cpu] Cannot gather with indices type.");
+    if (compile_trace.shape_only != null) {
+        const out_box = shapeOnlyContigLogicalBox(idx_box.meta().shapeSlice(), .float64) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
+        assignLogicalResult(res, out_box);
+        return 0;
+    }
     src_box.ensureHostReadable() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
     ensureHostReadable(idx_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
     const src_v = hostViewOf(src_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
@@ -23646,9 +23726,16 @@ fn runStockSortAxisHostF64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: 
     const total = sm.elemCount();
     const axis_u: usize = @intCast(axis_len);
     if (argsort) {
+        if (compile_trace.shape_only != null) {
+            const out_b = shapeOnlyContigLogicalBox(sm.shapeSlice(), .uint32) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
+            assignLogicalResult(res, out_b);
+            return 0;
+        }
         const out_b = allocHostBox(sm.shapeSlice(), .uint32) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
-        errdefer out_b.release();
+        var out_ok = false;
+        defer if (!out_ok) out_b.release();
         if (total == 0) {
+            out_ok = true;
             assignResult(res, out_b);
             return 0;
         }
@@ -23673,25 +23760,35 @@ fn runStockSortAxisHostF64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: 
             stableMergeArgsortF64(row_idx, tmp_idx, row_vals);
             for (0..axis_u) |j| dl.set(u32, j, row_idx[j]);
         }
+        out_ok = true;
         assignResult(res, out_b);
         return 0;
     }
 
+    const preserve_sort = sm.flags.contiguous and sm.strides[ax] != 0;
+    if (compile_trace.shape_only != null) {
+        const out_l = (if (preserve_sort and total > 0) shapeOnlyLogicalBox(src.layout(), .float64) else shapeOnlyContigLogicalBox(sm.shapeSlice(), .float64)) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
+        assignLogicalResult(res, out_l);
+        return 0;
+    }
     if (total == 0) {
         const out_empty = allocHostF64Box(sm.shapeSlice()) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
         assignLogicalResult(res, out_empty);
         return 0;
     }
-    const out_l = if (sm.flags.contiguous and sm.strides[ax] != 0) blk_v: {
+    const out_l = if (preserve_sort) blk_v: {
         const b = allocHostF64BoxWithLayout(src.layout()) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
-        errdefer b.release();
+        var b_ok = false;
+        defer if (!b_ok) b.release();
         src.ensureHostReadable() catch |e| return failOpErr("runStockSortAxis", e, &.{a});
         const sv_blk = hostDataBlockOf(src) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
         const dv_blk = hostDataBlockOf(b) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
         @memcpy(dv_blk.contiguous(f64).?, sv_blk.contiguous(f64).?);
+        b_ok = true;
         break :blk_v b;
     } else (copyHostF64Contiguous(src) catch |e| return failOpErr("runStockSortAxis", e, &.{a}));
-    errdefer out_l.release();
+    var out_ok = false;
+    defer if (!out_ok) out_l.release();
 
     const dv = hostViewOf(out_l) catch |e| return failOpErr("runStockSortAxis", e, &.{a});
     const row_vals = std.heap.c_allocator.alloc(f64, axis_u) catch return failErr("OutOfMemory");
@@ -23705,6 +23802,7 @@ fn runStockSortAxisHostF64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: 
         stableMergeSortF64(row_vals, tmp_vals);
         for (0..axis_u) |j| dl.set(f64, j, row_vals[j]);
     }
+    out_ok = true;
     assignLogicalResult(res, out_l);
     return 0;
 }
@@ -27831,6 +27929,11 @@ pub fn mlx_hadamard_transform(res: *mlx_array, a: mlx_array, scale_: mlx_optiona
     const in = ensureContiguousBox(cast) catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
     defer in.release();
     if (isCpuStream(s)) {
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(in.meta().shapeSlice(), fromQsDType(dt)) catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
+            assignLogicalResult(res, out);
+            return 0;
+        }
         ensureHostReadable(in) catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
         const out = allocHostBox(in.meta().shapeSlice(), dt) catch |e| return failOpErr("mlx_hadamard_transform", e, &.{a});
         var out_ok = false;
@@ -30144,6 +30247,11 @@ pub fn mlx_random_uniform(
                 return failErr("[uniform] Cannot generate random values of the shape from the broadcasted shape of low and high.");
         } else return failErr("[uniform] Cannot generate random values of the shape from the broadcasted shape of low and high.");
 
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(dims.slice(), .float64) catch |e| return failOpErr("mlx_random_uniform", e, &.{ low, high, key });
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostF64Box(dims.slice()) catch |e| return failOpErr("mlx_random_uniform", e, &.{ low, high, key });
         var out_ok = false;
         defer if (!out_ok) out.release();
@@ -30761,6 +30869,11 @@ pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx
         if (a_l.meta().elemCount() > std.math.maxInt(u32)) return failErr("[searchsorted] The sorted sequence has more elements than the uint32 output can index.");
 
         const shape = v_l.meta().shapeSlice();
+        if (compile_trace.shape_only != null) {
+            const out = shapeOnlyContigLogicalBox(shape, .uint32) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
+            assignLogicalResult(res, out);
+            return 0;
+        }
         const out = allocHostBox(shape, .uint32) catch |e| return failOpErr("mlx_searchsorted", e, &.{ sorted_sequence, values });
         var out_ok = false;
         defer if (!out_ok) out.release();
