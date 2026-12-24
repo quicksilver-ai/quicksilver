@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Package-graph single owner (#905 rev 5, Option 2):
-#   --e1     : E1 standalone `zig build` + `zig build test` for every packages/**/build.zig
-#   --e2     : E2 fetched archive builds (root consumer fixture + every standalone-fetchable package zon)
-#   --e3     : E3 qpk --from-source archive build rehearsal
-#   --e4     : E4 staged `files:` backend builds (backend:metal + any manifest `files:` stages)
-#   --static : A1 + A2 (`zig build package-deps-check -Dprecompile-metal=false`)
-#   --e-only : E1 + E2 + E3 + E4 (for macOS package-graph job; A1/A2 also run in pr-fast-gate)
-#   --all    : E1 + E2 + E3 + E4 + static (default)
+# Package-graph single owner (#905 rev 5, Option 2, #1427):
+#   --e1             : E1 standalone `zig build` + `zig build test` for every packages/**/build.zig
+#   --e2             : E2 fetched archive builds (root consumer fixture + every standalone-fetchable package zon)
+#   --e3             : E3 qpk --from-source archive build rehearsal
+#   --e4             : E4 staged `files:` backend builds (backend:metal + any manifest `files:` stages)
+#   --static         : A1 + A2 (`zig build package-deps-check -Dprecompile-metal=false`)
+#   --e-only         : E1 + E2 + E3 + E4 (full macOS E1-E4)
+#   --portable-only  : E1 + E2 for ONLY the strictly zero-macOS/zero-Metal portable packages (Linux)
+#   --macos-e-only   : Exact complement of --portable-only (remaining E1 + E2 packages, root consumer fixture, E3, E4)
+#   --all            : E1 + E2 + E3 + E4 + static (default)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,11 +18,26 @@ source "$ROOT/scripts/ci/test-lib.sh"
 
 ZIG="${ZIG:-zig}"
 
+# Single-owner portable package lists (strictly zero macOS/Metal branches in package & transitive deps):
+# `--portable-only` runs ONLY these E1/E2 packages on Linux; `--macos-e-only` runs EVERY OTHER
+# discovered package plus E2 root consumer fixture, E3, and E4 on macOS. Their union equals `--e-only`.
+PORTABLE_E1_PKGS=(
+  "packages/qsgate"
+  "packages/qslifecycle"
+  "packages/qsyaml"
+  "packages/quickcache"
+)
+PORTABLE_E2_PKGS=(
+  "packages/qsgate"
+  "packages/qslifecycle"
+)
+
 RUN_E1=0
 RUN_E2=0
 RUN_E3=0
 RUN_E4=0
 RUN_STATIC=0
+PKG_FILTER="all" # all | portable | macos
 
 E1_SKIP_ROWS=()
 
@@ -29,8 +46,10 @@ if [ "$#" -eq 0 ]; then
 else
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --all) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; RUN_STATIC=1 ;;
-      --e-only) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1 ;;
+      --all) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; RUN_STATIC=1; PKG_FILTER="all" ;;
+      --e-only) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; PKG_FILTER="all" ;;
+      --portable-only) RUN_E1=1; RUN_E2=1; RUN_E3=0; RUN_E4=0; RUN_STATIC=0; PKG_FILTER="portable" ;;
+      --macos-e-only) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; RUN_STATIC=0; PKG_FILTER="macos" ;;
       --e1) RUN_E1=1 ;;
       --e2) RUN_E2=1 ;;
       --e3) RUN_E3=1 ;;
@@ -38,24 +57,36 @@ else
       --static) RUN_STATIC=1 ;;
       --e1-extra-skip-row)
         if [ "$#" -lt 2 ]; then
-          echo "usage: $0 [--all|--e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
+          echo "usage: $0 [--all|--e-only|--portable-only|--macos-e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
           exit 2
         fi
         E1_SKIP_ROWS+=("$2")
         shift
         ;;
       *)
-        echo "usage: $0 [--all|--e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
+        echo "usage: $0 [--all|--e-only|--portable-only|--macos-e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
         exit 2
         ;;
     esac
     shift
   done
   if [ "$((RUN_E1 + RUN_E2 + RUN_E3 + RUN_E4 + RUN_STATIC))" -eq 0 ]; then
-    echo "error: no check mode selected; pass --all, --e-only, or one of --e1..--e4/--static" >&2
+    echo "error: no check mode selected; pass --all, --e-only, --portable-only, --macos-e-only, or one of --e1..--e4/--static" >&2
     exit 2
   fi
 fi
+
+in_list() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [ "$item" = "$needle" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 # Explicit E1 skip table: format `<repo_rel_dir>|<reason>`.
 # Empty on clean macOS (every discovered package builds standalone).
@@ -131,10 +162,25 @@ run_e1() {
     echo "E1 skip (verified red): $sdir ($reason)"
   done
 
-  echo "E1 discovered packages (${#dirs[@]}): ${dirs[*]}"
-  local d
+  # Validate every PORTABLE_E1_PKGS entry exists in discovered dirs (fail-closed against drift).
+  local p
+  for p in "${PORTABLE_E1_PKGS[@]}"; do
+    if ! in_list "$p" "${dirs[@]}"; then
+      echo "FAIL E1 stale PORTABLE_E1_PKGS entry: '$p' not found in discovered packages" >&2
+      exit 1
+    fi
+  done
+
+  echo "E1 discovered packages (${#dirs[@]}, filter=${PKG_FILTER}): ${dirs[*]}"
+  local d checked=0
   for d in "${dirs[@]}"; do
     if is_e1_skipped "$d"; then
+      continue
+    fi
+    if [ "$PKG_FILTER" = "portable" ] && ! in_list "$d" "${PORTABLE_E1_PKGS[@]}"; then
+      continue
+    fi
+    if [ "$PKG_FILTER" = "macos" ] && in_list "$d" "${PORTABLE_E1_PKGS[@]}"; then
       continue
     fi
     echo "E1 building & testing: $d"
@@ -143,14 +189,17 @@ run_e1() {
       exit 1
     fi
     echo "PASS E1 $d"
+    checked=$((checked + 1))
   done
-  echo "PASS E1 (${#dirs[@]} packages checked)"
+  echo "PASS E1 (${checked}/${#dirs[@]} packages checked, filter=${PKG_FILTER})"
 }
 
 run_e2() {
-  echo "=== E2: Fetched archive builds (root + standalone packages) ==="
-  # 1. Root consumer fixture (iterates qs_dep.builder.modules, asserts >= 20 exports).
-  "$ROOT/scripts/ci/run-test" "$ROOT/scripts/test-consumer-fixture.sh"
+  echo "=== E2: Fetched archive builds (root + standalone packages, filter=${PKG_FILTER}) ==="
+  # 1. Root consumer fixture (iterates qs_dep.builder.modules, asserts >= 20 exports; exercises Metal precompile).
+  if [ "$PKG_FILTER" != "portable" ]; then
+    "$ROOT/scripts/ci/run-test" "$ROOT/scripts/test-consumer-fixture.sh"
+  fi
 
   # 2. Per-package archive fetches for every packages/**/build.zig.zon without `../` deps.
   local zons=()
@@ -177,12 +226,27 @@ run_e2() {
     fetchable+=("$d")
   done
 
-  echo "E2 per-package fetchable (${#fetchable[@]}): ${fetchable[*]+"${fetchable[*]}"}"
+  local p
+  for p in "${PORTABLE_E2_PKGS[@]}"; do
+    if ! in_list "$p" ${fetchable[@]+"${fetchable[@]}"}; then
+      echo "FAIL E2 stale PORTABLE_E2_PKGS entry: '$p' not in fetchable packages" >&2
+      exit 1
+    fi
+  done
+
+  echo "E2 per-package fetchable (${#fetchable[@]}, filter=${PKG_FILTER}): ${fetchable[*]+"${fetchable[*]}"}"
   echo "E2 per-package non-fetchable (${#non_fetchable[@]}): ${non_fetchable[*]+"${non_fetchable[*]}"}"
 
   local gc="$TMP/e2-gc"
   mkdir -p "$gc"
+  local checked_e2=0
   for d in ${fetchable[@]+"${fetchable[@]}"}; do
+    if [ "$PKG_FILTER" = "portable" ] && ! in_list "$d" "${PORTABLE_E2_PKGS[@]}"; then
+      continue
+    fi
+    if [ "$PKG_FILTER" = "macos" ] && in_list "$d" "${PORTABLE_E2_PKGS[@]}"; then
+      continue
+    fi
     local slug
     slug="$(printf '%s' "$d" | tr '/ ' '__')"
     local pkg_tmp="$TMP/e2-$slug"
@@ -227,8 +291,9 @@ run_e2() {
       exit 1
     fi
     echo "PASS E2 per-package $d"
+    checked_e2=$((checked_e2 + 1))
   done
-  echo "PASS E2 (root + ${#fetchable[@]} fetched packages)"
+  echo "PASS E2 (checked ${checked_e2}/${#fetchable[@]} fetched packages, filter=${PKG_FILTER})"
 }
 
 run_e3() {
@@ -265,19 +330,19 @@ run_timed() {
   echo "TIMING $label: $((t1 - t0))s"
 }
 
-[ "$RUN_STATIC" -eq 1 ] && run_timed "A1+A2" run_static
+if [ "$RUN_STATIC" -eq 1 ]; then run_timed "A1+A2" run_static; fi
 
-# When both lanes have work (e.g. --e-only / --all), run Lane A (E1+E4) and Lane B (E2+E3)
-# concurrently: E1 uses per-package $TMP caches, E2/E3 use isolated $TMP dirs, and E4 is the
-# only consumer of root .zig-cache. Receipt files are isolated per lane and merged on completion.
+# When both lanes have work (e.g. --e-only / --portable-only / --all), run Lane A (E1+E4) and
+# Lane B (E2+E3) concurrently: E1 uses per-package $TMP caches, E2/E3 use isolated $TMP dirs,
+# and E4 is the only consumer of root .zig-cache. Receipt files are isolated per lane and merged.
 run_lane_a() {
-  [ "$RUN_E1" -eq 1 ] && run_timed "E1" run_e1
-  [ "$RUN_E4" -eq 1 ] && run_timed "E4" run_e4
+  if [ "$RUN_E1" -eq 1 ]; then run_timed "E1" run_e1; fi
+  if [ "$RUN_E4" -eq 1 ]; then run_timed "E4" run_e4; fi
 }
 
 run_lane_b() {
-  [ "$RUN_E2" -eq 1 ] && run_timed "E2" run_e2
-  [ "$RUN_E3" -eq 1 ] && run_timed "E3" run_e3
+  if [ "$RUN_E2" -eq 1 ]; then run_timed "E2" run_e2; fi
+  if [ "$RUN_E3" -eq 1 ]; then run_timed "E3" run_e3; fi
 }
 
 LANE_A_WORK=$((RUN_E1 + RUN_E4))
@@ -305,10 +370,10 @@ if [ "$LANE_A_WORK" -gt 0 ] && [ "$LANE_B_WORK" -gt 0 ]; then
     exit 1
   fi
 else
-  [ "$RUN_E1" -eq 1 ] && run_timed "E1" run_e1
-  [ "$RUN_E2" -eq 1 ] && run_timed "E2" run_e2
-  [ "$RUN_E3" -eq 1 ] && run_timed "E3" run_e3
-  [ "$RUN_E4" -eq 1 ] && run_timed "E4" run_e4
+  if [ "$RUN_E1" -eq 1 ]; then run_timed "E1" run_e1; fi
+  if [ "$RUN_E2" -eq 1 ]; then run_timed "E2" run_e2; fi
+  if [ "$RUN_E3" -eq 1 ]; then run_timed "E3" run_e3; fi
+  if [ "$RUN_E4" -eq 1 ]; then run_timed "E4" run_e4; fi
 fi
 
 END_TS="$(date +%s)"

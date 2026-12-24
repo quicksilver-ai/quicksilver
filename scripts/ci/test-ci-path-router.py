@@ -274,6 +274,7 @@ class CiPathRouterTests(unittest.TestCase):
             "fsopen-linux",
             {
                 "static-checks-linux": "RES_STATIC",
+                "portable-tests-linux": "RES_PORTABLE",
                 "tsan-linux": "RES_TSAN",
                 "fsopen-core-linux": "RES_FSOPEN",
                 "quickpack-linux": "RES_QPK",
@@ -399,6 +400,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RUN_LINUX_FSOPEN": "true",
             "RUN_LINUX_TSAN": "true",
             "RES_STATIC": "success",
+            "RES_PORTABLE": "success",
             "RES_TSAN": "success",
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
@@ -418,6 +420,7 @@ class CiPathRouterTests(unittest.TestCase):
             **scoped_lin,
             "RUN_BUILDS": "false",
             "RES_STATIC": "skipped",
+            "RES_PORTABLE": "skipped",
         }
         pr_batch_verified_lin = {
             **docs_lin,
@@ -445,6 +448,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_STATIC": bad}), 0)
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_PORTABLE": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_TSAN": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad}), 0)
 
@@ -462,6 +466,7 @@ class CiPathRouterTests(unittest.TestCase):
             "seed-mlx-wheel",
             "macos-ci",
             "static-checks-linux",
+            "portable-tests-linux",
             "tsan-linux",
             "fsopen-core-linux",
             "quickpack-linux",
@@ -1099,9 +1104,13 @@ class CiPathRouterTests(unittest.TestCase):
             overrides=None,
             heavy_dylib_conclusion="success",
             mac_pkg_conclusion="success",
+            portable_pkg_conclusion="success",
+            include_portable=True,
         ):
             overrides = overrides or {}
             names = list(mod.PR_FULL_SHARED_JOBS) + [mod.MACOS_CI_JOB_NAME]
+            if include_portable:
+                names.append(mod.PORTABLE_LINUX_JOB_NAME)
             out = []
             for idx, n in enumerate(names, start=200):
                 job = {"id": idx, "name": n, "conclusion": overrides.get(n, "success")}
@@ -1110,26 +1119,52 @@ class CiPathRouterTests(unittest.TestCase):
                     if heavy_dylib_conclusion is not None:
                         steps.append({"name": f"{mod.MACOS_HEAVY_DYLIB_STEP_PREFIX} (push or full-scope PR)", "conclusion": heavy_dylib_conclusion})
                     if mac_pkg_conclusion is not None:
-                        steps.append({"name": f"{mod.MACOS_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh --e-only`)", "conclusion": mac_pkg_conclusion})
+                        flag = "--macos-e-only" if include_portable else "--e-only"
+                        steps.append({"name": f"{mod.MACOS_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh {flag}`)", "conclusion": mac_pkg_conclusion})
+                    job["steps"] = steps
+                elif n == mod.PORTABLE_LINUX_JOB_NAME:
+                    steps = []
+                    if portable_pkg_conclusion is not None:
+                        steps.append({"name": f"{mod.PORTABLE_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh --portable-only`)", "conclusion": portable_pkg_conclusion})
                     job["steps"] = steps
                 out.append(job)
             return {"jobs": out}
 
-        # Happy path 0: consolidated single-Mac-job layout (#1427).
-        ok0, reason0 = mod.match_verified_full_pr_run(
+        # Happy path 0a: consolidated single-Mac + portable-Linux layout (#1427 Commit 2).
+        ok0a, reason0a = mod.match_verified_full_pr_run(
             tree,
             repo_name,
             make_runs(),
-            lambda rid: make_consolidated_jobs(),
+            lambda rid: make_consolidated_jobs(include_portable=True),
             lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
         )
-        self.assertTrue(ok0, reason0)
+        self.assertTrue(ok0a, reason0a)
+
+        # Happy path 0b: consolidated single-Mac-only layout (#1427 Commit 1, full --e-only on Mac).
+        ok0b, reason0b = mod.match_verified_full_pr_run(
+            tree,
+            repo_name,
+            make_runs(),
+            lambda rid: make_consolidated_jobs(include_portable=False),
+            lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
+        )
+        self.assertTrue(ok0b, reason0b)
 
         # Consolidated negative mutants MUST fail closed.
         for label, jp in (
+            ("consolidated skipped portable-tests-linux", make_consolidated_jobs(overrides={mod.PORTABLE_LINUX_JOB_NAME: "skipped"})),
             ("consolidated skipped macos-ci", make_consolidated_jobs(overrides={mod.MACOS_CI_JOB_NAME: "skipped"})),
             ("consolidated skipped heavy dylib step", make_consolidated_jobs(heavy_dylib_conclusion="skipped")),
             ("consolidated skipped mac package-graph step", make_consolidated_jobs(mac_pkg_conclusion="skipped")),
+            ("consolidated skipped portable package-graph step", make_consolidated_jobs(portable_pkg_conclusion="skipped")),
+            ("mac-only without portable refuses --macos-e-only", {
+                "jobs": [
+                    {**j, "steps": [
+                        {**s, "name": s["name"].replace("--e-only", "--macos-e-only")} for s in j.get("steps", [])
+                    ]} if j["name"] == mod.MACOS_CI_JOB_NAME else j
+                    for j in make_consolidated_jobs(include_portable=False)["jobs"]
+                ]
+            }),
         ):
             with self.subTest(mutant=label):
                 mok, _ = mod.match_verified_full_pr_run(
