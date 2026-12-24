@@ -330,12 +330,13 @@ const dequant_contract = op_contract.OpContract(DEQUANT_ARG, Mode, QuantDequantS
     }.check,
 };
 
-const QUANT_ARG = enum { x, w_q, scales };
+const QUANT_ARG = enum { x, w_q, scales, global_scale };
 const quant_contract = op_contract.OpContract(QUANT_ARG, Mode, QuantDequantScalars, void){
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .w_q = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .scales = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .global_scale = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{
         .mxfp8 = &.{
@@ -367,7 +368,7 @@ const quant_contract = op_contract.OpContract(QUANT_ARG, Mode, QuantDequantScala
             const s_elems = try op_contract.checkedMulU64(s.rows, s.K / s.mode.groupSize());
             return .{
                 .dims = {},
-                .elems = .init(.{ .x = x_elems, .w_q = w_elems, .scales = s_elems }),
+                .elems = .init(.{ .x = x_elems, .w_q = w_elems, .scales = s_elems, .global_scale = 1 }),
             };
         }
     }.check,
@@ -633,11 +634,12 @@ pub fn quant(
     x: Tensor,
     w_q: Tensor,
     scales: Tensor,
+    global_scale: ?Tensor,
     rows: u32,
     K: u32,
     order: MathOrder,
 ) Error!void {
-    return quantWithCaller(dev, cache, enc, mode, x, w_q, scales, rows, K, order, .native);
+    return quantWithCaller(dev, cache, enc, mode, x, w_q, scales, global_scale, rows, K, order, .native);
 }
 
 fn quantWithCaller(
@@ -648,6 +650,7 @@ fn quantWithCaller(
     x: Tensor,
     w_q: Tensor,
     scales: Tensor,
+    global_scale: ?Tensor,
     rows: u32,
     K: u32,
     order: MathOrder,
@@ -661,17 +664,20 @@ fn quantWithCaller(
         .x = x.facts(),
         .w_q = w_q.facts(),
         .scales = scales.facts(),
+        .global_scale = if (global_scale) |g| g.facts() else null,
     });
     const v = try op_contract.validate(&quant_contract, mode, &facts, .{ .rows = rows, .K = K, .mode = mode });
     const ticket = v.ticket();
-    const fn_name = try stockFpQuantKernelName(v.route, x.dtype, false);
+    const has_gs: bool = (mode == .nvfp4 and global_scale != null);
+    const fn_name = try stockFpQuantKernelName(v.route, x.dtype, has_gs);
     const pso = try getFpQuantPso(dev, cache, fn_name);
     const dims = stockQuantizeDims(rows, K, mode.groupSize());
+    const gs_t = global_scale orelse x;
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(w_q, 1);
     try enc.setTensor(scales, 2);
-    try enc.setTensorReadOnly(x, 3);
+    try enc.setTensorReadOnly(gs_t, 3);
     if (!dims.use_2d) {
         const nt: u32 = @intCast(dims.nthreads);
         const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), nt);
@@ -1247,8 +1253,8 @@ pub const mlx_abi = struct {
     pub fn dequant(dev: Device, cache: *PipelineCache, enc: *Encoder, mode: Mode, w: Tensor, scales: Tensor, global_scale: ?Tensor, out: Tensor, rows: u32, K: u32, order: MathOrder) Error!void {
         return dequantWithCaller(dev, cache, enc, mode, w, scales, global_scale, out, rows, K, order, .mlx_abi);
     }
-    pub fn quant(dev: Device, cache: *PipelineCache, enc: *Encoder, mode: Mode, x: Tensor, w_q: Tensor, scales: Tensor, rows: u32, K: u32, order: MathOrder) Error!void {
-        return quantWithCaller(dev, cache, enc, mode, x, w_q, scales, rows, K, order, .mlx_abi);
+    pub fn quant(dev: Device, cache: *PipelineCache, enc: *Encoder, mode: Mode, x: Tensor, w_q: Tensor, scales: Tensor, global_scale: ?Tensor, rows: u32, K: u32, order: MathOrder) Error!void {
+        return quantWithCaller(dev, cache, enc, mode, x, w_q, scales, global_scale, rows, K, order, .mlx_abi);
     }
     pub fn qmv(dev: Device, cache: *PipelineCache, enc: *Encoder, mode: Mode, x: Tensor, w: Tensor, scales: Tensor, global_scale: ?Tensor, y: Tensor, B: u32, M: u32, N: u32, K: u32, order: MathOrder) Error!void {
         return qmvWithCaller(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K, order, .mlx_abi);

@@ -7073,13 +7073,25 @@ test "residency #777 D4/T6: custom ActiveSession isolation without RuntimeOwner 
         const bad_arr = qs.mlx.mlx_array_new_data_managed_payload(null, &bad_sh, 2, .float32, &sentinel_payload, Dtor.run);
         try std.testing.expect(bad_arr.ctx == null);
 
-        // 0-byte with data == null.
+        // 0-byte with data == null, plus 0-element views (reshape / broadcast_to).
         const zero_sh = [_]c_int{ 0, 4 };
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
         const z_null = qs.mlx.mlx_array_new_data_managed_payload(null, &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
         try std.testing.expect(z_null.ctx != null);
         try std.testing.expectEqual(@as(usize, 0), qs.mlx.mlx_array_nbytes(z_null));
         try std.testing.expect(qs.mlx.arrayTensorForTest(z_null).?.mtlBuf() == null);
+        {
+            const cpu_s = qs.mlx.mlx_default_cpu_stream_new();
+            defer _ = qs.mlx.mlx_stream_free(cpu_s);
+            var z_view = qs.mlx.mlx_array_new();
+            defer _ = qs.mlx.mlx_array_free(z_view);
+            try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_reshape(&z_view, z_null, &[_]c_int{0}, 1, cpu_s));
+            try std.testing.expectEqual(@as(usize, 0), qs.mlx.mlx_array_size(z_view));
+            var z_bc = qs.mlx.mlx_array_new();
+            defer _ = qs.mlx.mlx_array_free(z_bc);
+            try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_broadcast_to(&z_bc, z_null, &[_]c_int{ 2, 0, 4 }, 3, cpu_s));
+            try std.testing.expectEqual(@as(usize, 0), qs.mlx.mlx_array_size(z_bc));
+        }
         _ = qs.mlx.mlx_array_free(z_null);
         try std.testing.expectEqual(@as(u32, 1), Dtor.calls.load(.acquire));
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));

@@ -90,3 +90,10 @@ mlx_divide	binary	f64_stream
 mlx_minimum	binary	f64_stream
 mlx_maximum	binary	f64_stream
 mlx_power	binary	f64_stream
+mlx_concatenate_axis	shape	f64_stream
+mlx_roll	shape	f64_stream
+mlx_roll_axis	shape	f64_stream
+mlx_roll_axes	shape	f64_stream
+mlx_fft_fftshift	fft	f64_stream
+mlx_fft_ifftshift	fft	f64_stream
+mlx_pad	shape	f64_stream

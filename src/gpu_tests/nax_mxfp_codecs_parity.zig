@@ -442,6 +442,7 @@ fn runQuantCase(
         x_op.tensor,
         wq_op.tensor,
         sc_op.tensor,
+        null,
         ROWS,
         K,
         .mlx,
