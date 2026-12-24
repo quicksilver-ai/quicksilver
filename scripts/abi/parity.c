@@ -7167,6 +7167,152 @@ static void f_stock_edges_1369(const row *r) {
         release(a);
     }
 }
+static void f_c64_shape_1468(const row *r) {
+    int p=r->param;
+    static const float c12[12]={1.0f,-2.0f,3.5f,0.25f,-4.0f,5.0f,0.0f,-0.0f,6.25f,-7.5f,-1.0f,2.0f};
+    static const float c24[24]={
+        1.0f,-2.0f,3.5f,0.25f,-4.0f,5.0f,0.0f,-0.0f,6.25f,-7.5f,-1.0f,2.0f,
+        -0.5f,1.25f,2.5f,-3.0f,4.0f,0.5f,-2.25f,-1.5f,0.75f,3.0f,-5.0f,1.0f
+    };
+    if(p==0) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_reshape(&y,a,(int[]){3,-1},2,s));
+        release(a);
+    } else if(p==1) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64), tr=mlx_array_new();
+        OK(mlx_transpose(&tr,a,s));
+        RUN(mlx_reshape(&y,tr,(int[]){6},1,s));
+        release(tr); release(a);
+    } else if(p==2) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_transpose(&y,a,s));
+        release(a);
+    } else if(p==3) {
+        mlx_array a=mlx_array_new_data(c24,(int[]){2,2,3},3,MLX_COMPLEX64);
+        RUN(mlx_transpose_axes(&y,a,(int[]){2,0,1},3,s));
+        release(a);
+    } else if(p==4) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_swapaxes(&y,a,0,1,s));
+        release(a);
+    } else if(p==5) {
+        mlx_array a=mlx_array_new_data(c24,(int[]){2,2,3},3,MLX_COMPLEX64);
+        RUN(mlx_moveaxis(&y,a,2,0,s));
+        release(a);
+    } else if(p==6) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_expand_dims(&y,a,1,s));
+        release(a);
+    } else if(p==7) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_expand_dims_axes(&y,a,(int[]){0,3},2,s));
+        release(a);
+    } else if(p==8) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){1,2,1,3},4,MLX_COMPLEX64);
+        RUN(mlx_squeeze(&y,a,s));
+        release(a);
+    } else if(p==9) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){1,2,1,3},4,MLX_COMPLEX64);
+        RUN(mlx_squeeze_axis(&y,a,2,s));
+        release(a);
+    } else if(p==10) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,1},2,MLX_COMPLEX64);
+        RUN(mlx_broadcast_to(&y,a,(int[]){2,3},2,s));
+        release(a);
+    } else if(p==11 || p==12) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2},1,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(c12+4,(int[]){3},1,MLX_COMPLEX64);
+        mlx_vector_array inv=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        mlx_vector_array outv=mlx_vector_array_new();
+        OK(mlx_meshgrid(&outv,inv,p==12,p==11?"xy":"ij",s));
+        RUN(mlx_vector_array_get(&y,outv,p==11?0:1));
+        OK(mlx_vector_array_free(outv)); OK(mlx_vector_array_free(inv));
+        release(b); release(a);
+    } else if(p==13) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){6},1,MLX_COMPLEX64);
+        RUN(mlx_as_strided(&y,a,(int[]){2,2},2,(int64_t[]){2,1},2,1,s));
+        release(a);
+    } else if(p==14) {
+        static const float f8[8]={1.0f,2.0f,3.0f,4.0f,5.0f,6.0f,7.0f,8.0f};
+        mlx_array a=mlx_array_new_data(f8,(int[]){2,4},2,MLX_FLOAT32);
+        RUN(mlx_view(&y,a,MLX_COMPLEX64,s));
+        release(a);
+    } else if(p==15) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_view(&y,a,MLX_FLOAT32,s));
+        release(a);
+    } else if(p==16) {
+        static const float f5[5]={99.0f,1.5f,-2.5f,3.5f,-4.5f};
+        mlx_array a=mlx_array_new_data(f5,(int[]){5},1,MLX_FLOAT32), sl=mlx_array_new();
+        OK(mlx_slice(&sl,a,(int[]){1},1,(int[]){5},1,(int[]){1},1,s));
+        RUN(mlx_view(&y,sl,MLX_COMPLEX64,s));
+        release(sl); release(a);
+    } else if(p==17) {
+        mlx_array a=mlx_array_new_data(c24,(int[]){2,2,3},3,MLX_COMPLEX64);
+        RUN(mlx_flatten(&y,a,0,1,s));
+        release(a);
+    } else if(p==18) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){6},1,MLX_COMPLEX64);
+        RUN(mlx_unflatten(&y,a,0,(int[]){2,3},2,s));
+        release(a);
+    } else if(p==19) {
+        mlx_array a=mlx_array_new_data(c24,(int[]){2,2,3},3,MLX_COMPLEX64);
+        RUN(mlx_matrix_transpose(&y,a,s));
+        release(a);
+    } else if(p==20) {
+        mlx_array sc=mlx_array_new_data(c12,NULL,0,MLX_COMPLEX64);
+        mlx_array d1=mlx_array_new(), d2=mlx_array_new();
+        OK(mlx_atleast_1d(&d1,sc,s));
+        OK(mlx_atleast_2d(&d2,d1,s));
+        RUN(mlx_atleast_3d(&y,d2,s));
+        release(d2); release(d1); release(sc);
+    } else if(p==21) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_flip(&y,a,s));
+        release(a);
+    } else if(p==22) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_flip_axis(&y,a,1,cpu_s));
+        release(a);
+    } else if(p==23) {
+        static const float scv[2]={1.5f,-2.25f};
+        mlx_array sc=mlx_array_new_data(scv,NULL,0,MLX_COMPLEX64);
+        RUN(mlx_full(&y,(int[]){2,3},2,sc,MLX_COMPLEX64,s));
+        release(sc);
+    } else if(p==24) {
+        static const float scv[2]={-0.5f,3.0f};
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        mlx_array sc=mlx_array_new_data(scv,NULL,0,MLX_COMPLEX64);
+        RUN(mlx_full_like(&y,a,sc,MLX_COMPLEX64,s));
+        release(sc); release(a);
+    } else if(p==25) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_negative(&y,a,s));
+        release(a);
+    } else if(p==26) {
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_stop_gradient(&y,a,s));
+        release(a);
+    } else if(p==27) {
+        mlx_array o=mlx_array_new(), tl=mlx_array_new();
+        OK(mlx_ones(&o,(int[]){1,2},2,MLX_COMPLEX64,s));
+        OK(mlx_tile(&tl,o,(int[]){2,1},2,s));
+        RUN(mlx_repeat_axis(&y,tl,2,1,s));
+        release(tl); release(o);
+    } else {
+        static const float f4[4]={10.0f,20.0f,30.0f,40.0f};
+        mlx_array a=mlx_array_new_data(c12,(int[]){2,2},2,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(f4,(int[]){2,2},2,MLX_FLOAT32);
+        mlx_vector_array v1=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        mlx_array cat=mlx_array_new(), st=mlx_array_new();
+        OK(mlx_concatenate_axis(&cat,v1,1,s));
+        mlx_vector_array v2=mlx_vector_array_new_data((mlx_array[]){cat,cat},2);
+        OK(mlx_stack_axis(&st,v2,0,s));
+        RUN(mlx_roll_axis(&y,st,(int[]){1},1,2,s));
+        OK(mlx_vector_array_free(v2)); OK(mlx_vector_array_free(v1));
+        release(st); release(cat); release(b); release(a);
+    }
+}
 static void f_slice_update_neg(const row *r) {
     mlx_array src=signed_in(r,0);
     if(r->param==0){
