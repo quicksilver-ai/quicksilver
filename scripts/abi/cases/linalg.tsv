@@ -86,3 +86,5 @@ linalg.cross_ax0.f32	mlx_linalg_cross	linalg_gpu_1369	17	float32	3x4	17,23
 linalg.gpu_refusals	mlx_linalg_cholesky+mlx_linalg_cholesky_inv+mlx_linalg_det+mlx_linalg_eig+mlx_linalg_eigh+mlx_linalg_eigvals+mlx_linalg_eigvalsh+mlx_linalg_inv+mlx_linalg_lu+mlx_linalg_lu_factor+mlx_linalg_norm+mlx_linalg_norm_matrix+mlx_linalg_pinv+mlx_linalg_qr+mlx_linalg_slogdet+mlx_linalg_solve+mlx_linalg_solve_triangular+mlx_linalg_svd+mlx_linalg_tri_inv+mlx_random_key+mlx_random_multivariate_normal+mlx_set_error_handler+mlx_vector_array_free+mlx_vector_array_new	linalg_refuse_1369	0	-	-	42
 mvnormal.single.f32	mlx_random_key+mlx_random_multivariate_normal	mvnormal_1369	0	-	-	7
 mvnormal.batch.f32	mlx_random_key+mlx_random_multivariate_normal	mvnormal_1369	1	-	-	13
+linalg.slogdet.nan_2x2.f32	mlx_linalg_slogdet	slogdet_nan_1457	0	-	-	-
+linalg.slogdet.nan_3x3.f32	mlx_linalg_slogdet	slogdet_nan_1457	1	-	-	-

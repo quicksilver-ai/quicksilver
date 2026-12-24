@@ -2,6 +2,7 @@
 //! Stock MLX 0.33.0 `SearchSorted` on Metal: `mlx/backend/metal/sort.cpp:391-441`, run from MLX's
 //! own `searchsorted.metal` (unit `kg_ops_mlx_searchsorted`).
 
+const std = @import("std");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_binary = @import("stock_binary.zig");
@@ -23,7 +24,7 @@ pub fn encodeSearchSorted(ctx: *root.Context, enc: *ext.Encoder, a: ext.Tensor, 
                 "searchsorted_" ++ tn ++ "_right",
             });
             const bound = try K.bind(ctx, enc, name.sliceZ(), .{ a, v }, .{out}, out.elemCount());
-            const n: u32 = @intCast(a.elemCount());
+            const n: u32 = std.math.cast(u32, a.elemCount()) orelse return ext.Error.InvalidShape;
             const a_stride: i64 = a.strides[0];
             try enc.setTensorReadOnly(a, 0);
             try enc.setTensorReadOnly(v, 1);

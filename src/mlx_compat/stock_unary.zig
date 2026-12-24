@@ -10,6 +10,7 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_binary = @import("stock_binary.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 /// The tag is stock's primitive name, which is also the kernel's name part.
 pub const UnaryOp = enum {
@@ -171,11 +172,11 @@ pub fn planUnaryPair(
             plan.grid[0] = @intCast((data_size + plan.wpt - 1) / plan.wpt);
         }
     } else {
-        const c = stock_binary.collapse_contiguous_dims(shape, strides, strides, strides, std.math.maxInt(i32));
+        const c = stock_kernel.collapse_contiguous_dims_1(shape, strides, std.math.maxInt(i32));
         plan.large = data_size > std.math.maxInt(i32) or size > std.math.maxInt(i32);
         plan.wpt = if (plan.large) 4 else 1;
         prefix = if (plan.large) "gn4large" else "gn1";
-        const nd = c.ndim;
+        const nd = c.len;
         const dim0: u64 = if (nd > 0) @intCast(c.shape[nd - 1]) else 1;
         const dim1: u64 = if (nd > 1) @intCast(c.shape[nd - 2]) else 1;
         plan.grid = .{
@@ -188,7 +189,7 @@ pub fn planUnaryPair(
         plan.ndim = @intCast(nd + pad);
         @memset(plan.shape[0..pad], 1);
         @memcpy(plan.shape[pad..][0..nd], c.shape[0..nd]);
-        @memcpy(plan.strides[pad..][0..nd], c.a_strides[0..nd]);
+        @memcpy(plan.strides[pad..][0..nd], c.strides[0..nd]);
     }
     const ti = stock_binary.type_to_name(in_dt);
     const to = stock_binary.type_to_name(out_dt);
@@ -198,79 +199,9 @@ pub fn planUnaryPair(
     return plan;
 }
 
-/// Mirrors Stock MLX 0.33.0 `get_2d_grid_dims_common(shape, strides, divisor)` for `unary_v2`.
-/// When `work_per_thread == 1` (`int64`/`uint64`), `unary_v2` performs no bounds check, so this
-/// either factors `shape` into an exact `(gx, gy)` with `gx * gy == total` or returns `null`
-/// (refusing to launch out-of-bounds threads). When `work_per_thread > 1`, `unary_v2` guards
-/// `offset + N > size`, so non-divisible shapes may round `gx` up safely within `u32` bounds.
+/// Delegates to Stock MLX 0.33.0 `get_2d_grid_dims_common(shape, strides, divisor)` (`stock_kernel`).
 pub fn computeUnaryV2Grid(shape: []const i32, strides: []const i64, work_per_thread: u64) ?[2]u32 {
-    if (work_per_thread == 0 or shape.len != strides.len or shape.len > ext.types.MAX_DIMS) return null;
-    var divided: [ext.types.MAX_DIMS]u64 = undefined;
-    var rem_div: u64 = work_per_thread;
-    var total: u64 = 1;
-    for (shape, strides, 0..) |dim_i, st, i| {
-        if (dim_i <= 0) return null;
-        const dim: u64 = @intCast(dim_i);
-        divided[i] = dim;
-        if (st == 0) continue;
-        total = std.math.mul(u64, total, dim) catch return null;
-        const g = std.math.gcd(dim, rem_div);
-        divided[i] = @divExact(dim, g);
-        rem_div = @divExact(rem_div, g);
-    }
-    if (rem_div == 1) {
-        var gx: u64 = 1;
-        var gy: u64 = 1;
-        for (divided[0..shape.len], strides) |dim, st| {
-            if (st == 0) continue;
-            const prod_x = std.math.mul(u64, gx, dim) catch null;
-            if (prod_x != null and prod_x.? <= std.math.maxInt(u32)) {
-                gx = prod_x.?;
-            } else {
-                gy = std.math.mul(u64, gy, dim) catch return null;
-            }
-        }
-        if (gx > std.math.maxInt(u32) or gy > std.math.maxInt(u32)) return null;
-        if (gy > gx) std.mem.swap(u64, &gx, &gy);
-        const cov = std.math.mul(u64, gx * gy, work_per_thread) catch return null;
-        if (cov != total) return null;
-        return .{ @intCast(gx), @intCast(gy) };
-    }
-    // `work_per_thread > 1` (since `rem_div == 1` whenever `work_per_thread == 1`).
-    var gx: u64 = 1;
-    var gy: u64 = 1;
-    var div_left: u64 = work_per_thread;
-    for (shape, strides) |dim_i, st| {
-        if (st == 0) continue;
-        const dim: u64 = @intCast(dim_i);
-        if (div_left % dim == 0) {
-            div_left /= dim;
-            continue;
-        }
-        const prod_x = std.math.mul(u64, gx, dim) catch null;
-        if (prod_x != null and prod_x.? <= std.math.maxInt(u32)) {
-            gx = prod_x.?;
-        } else {
-            gy = std.math.mul(u64, gy, dim) catch return null;
-        }
-        if (div_left > 1) {
-            if (gx % div_left == 0) {
-                gx /= div_left;
-                div_left = 1;
-            } else if (gy % div_left == 0) {
-                gy /= div_left;
-                div_left = 1;
-            }
-        }
-    }
-    if (div_left > 1) {
-        gx = (gx + div_left - 1) / div_left;
-    }
-    if (gx == 0 or gy == 0 or gx > std.math.maxInt(u32) or gy > std.math.maxInt(u32)) return null;
-    if (gy > gx) std.mem.swap(u64, &gx, &gy);
-    const cov_elems = std.math.mul(u64, gx * gy, work_per_thread) catch return null;
-    if (cov_elems < total or cov_elems > @as(u64, @intCast(std.math.maxInt(i64)))) return null;
-    return .{ @intCast(gx), @intCast(gy) };
+    return stock_kernel.get_2d_grid_dims_divisor(shape, strides, work_per_thread) catch null;
 }
 
 const Arg = enum { in, out };

@@ -2891,8 +2891,9 @@ test "gpu: a = mlx_slice_update(a, ...) writes in place, and copies while anythi
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&a, a, u, if (whole) &zero else &start, 4, if (whole) &sh else &stop, 4, &step, 4, gs));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(a)); // a held source is updated at the eval
         const after = m.arrayTensorForTest(a).?.mtlBuf().?;
-        // mlx_copy wrote its own buffer, so it does not hold a's.
-        try std.testing.expectEqual(holder == .none or holder == .copy, before == after);
+        // Stock `mlx_copy` shares `a`'s buffer (`Copy::eval`), and full-overwrite `update_is_self`
+        // returns a shared view of `u == a` (`ops.cpp:931`), so `.none` and `.update_is_self` keep `before`.
+        try std.testing.expectEqual(holder == .none or holder == .update_is_self, before == after);
 
         var want = init;
         if (!whole) for (0..2) |c| for (0..32) |x| {
@@ -3028,7 +3029,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     const small_wide = [_]usize{32 * 1024};
     try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(16 * 1024, &small_wide, small_wide.len));
     var w_busy = m.mlx_array_new();
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&w_busy, sw_src, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&w_busy, sw_src, sw_src, gs));
     const busy_ptr = m.arrayTensorForTest(w_busy).?.mtlBuf().?;
     // Free while GPU copy is still open/in-flight (no synchronize yet).
     _ = m.mlx_array_free(w_busy);
@@ -3099,7 +3100,8 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     var self_alias_out = m.mlx_array_new();
     defer _ = m.mlx_array_free(self_alias_out);
     try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&self_alias_out, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
-    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(self_alias_out).?.mtlBuf().?);
+    // Full-overwrite (`0..N`, stride 1) follows Stock `ops.cpp:931` and returns a view of `upd == alias_src`.
+    try std.testing.expectEqual(alias_orig_ptr, m.arrayTensorForTest(self_alias_out).?.mtlBuf().?);
     var ref_self_alias = m.mlx_array_new();
     defer _ = m.mlx_array_free(ref_self_alias);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_self_alias, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
@@ -3324,13 +3326,16 @@ fn resExpectTakenError(want: []const u8) !void {
 const res_slice_update_refusal = "mlx_slice_update_inplace: ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant";
 const res_replay_refusal = "ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant";
 
-/// A writable float32 array holding `vals`: a copy of a host-made one, which is `.tiny_const`.
+/// A writable float32 array holding `vals`: a fresh pooled GPU output (not `.tiny_const`).
 fn resPooledF32(vals: []const f32) !qs.mlx.mlx_array {
     const m = qs.mlx;
     const host = m.mlx_array_new_data(@ptrCast(vals.ptr), &[_]c_int{@intCast(vals.len)}, 1, .float32);
     defer _ = m.mlx_array_free(host);
+    var zero = m.mlx_array_new();
+    defer _ = m.mlx_array_free(zero);
+    if (m.mlx_zeros(&zero, &.{}, 0, .float32, m.gpuStream()) != 0) return error.CopyFailed;
     var out = m.mlx_array_new();
-    if (m.mlx_copy(&out, host, m.gpuStream()) != 0) return error.CopyFailed;
+    if (m.mlx_add(&out, host, zero, m.gpuStream()) != 0) return error.CopyFailed;
     if (m.tinyConstSlotIdxForTest(out) != null) return error.StillTinyConst;
     return out;
 }
@@ -3785,13 +3790,16 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     try std.testing.expectEqualSlices(u8, &c_host, m.mlx_array_data_uint8(arr_c).?[0..c_bytes]);
 
     // Verify GPU reads of siblings `b` and `c` remain bit-exact after `a`'s interior madvise.
+    var zero_u8 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(zero_u8);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&zero_u8, &.{}, 0, .uint8, gs));
     {
         var b_copy = m.mlx_array_new();
         defer _ = m.mlx_array_free(b_copy);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&b_copy, arr_b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&b_copy, arr_b, zero_u8, gs));
         var c_copy = m.mlx_array_new();
         defer _ = m.mlx_array_free(c_copy);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&c_copy, arr_c, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&c_copy, arr_c, zero_u8, gs));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
         try std.testing.expectEqualSlices(u8, b_host, m.mlx_array_data_uint8(b_copy).?[0..b_bytes]);
         try std.testing.expectEqualSlices(u8, &c_host, m.mlx_array_data_uint8(c_copy).?[0..c_bytes]);
@@ -3805,10 +3813,10 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     try std.testing.expectEqual(active_before + b_bytes, active_after_c);
     try std.testing.expectEqualSlices(u8, b_host, m.mlx_array_data_uint8(arr_b).?[0..b_bytes]);
 
-    // 5. Free `arr_b` while a GPU copy from `arr_b` is in flight: active memory and mapping ref
+    // 5. Free `arr_b` while a GPU read from `arr_b` is in flight: active memory and mapping ref
     //    drop cleanly on completion and `b_inflight` gets bit-exact bytes.
     var b_inflight = m.mlx_array_new();
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&b_inflight, arr_b, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&b_inflight, arr_b, zero_u8, gs));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(arr_b));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     try std.testing.expectEqual(@as(usize, 0), owner.refs.load(.acquire));

@@ -1847,7 +1847,12 @@ pub const Case = struct {
             defer _ = qs.mlx.mlx_stream_free(stream);
             var copy = qs.mlx.mlx_array_new();
             defer _ = qs.mlx.mlx_array_free(copy);
-            if (opts.gpu_writable and qs.mlx.mlx_copy(&copy, flat, stream) != 0) return Error.MlxCreateFailed;
+            if (opts.gpu_writable) {
+                var zero = qs.mlx.mlx_array_new();
+                defer _ = qs.mlx.mlx_array_free(zero);
+                if (qs.mlx.mlx_zeros(&zero, null, 0, mlx_dt, stream) != 0) return Error.MlxCreateFailed;
+                if (qs.mlx.mlx_add(&copy, flat, zero, stream) != 0) return Error.MlxCreateFailed;
+            }
             const root = if (opts.gpu_writable) copy else flat;
             var view = qs.mlx.mlx_array_new();
             const rc = qs.mlx.mlx_as_strided(

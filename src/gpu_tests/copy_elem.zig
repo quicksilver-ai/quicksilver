@@ -2150,7 +2150,7 @@ test "gpu: #667 qs_elem_slice1 copy_strided_u64 (uint64 + int64) padded 3D trans
 
     var out_i64 = m.mlx_array_new();
     defer _ = m.mlx_array_free(out_i64);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&out_i64, sl2, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&out_i64, sl2, false, s));
 
     const got_i64 = try elemSlice1EvalAndRead(i64, out_i64, 2 * 3 * 4);
     for (0..2) |b| for (0..3) |r| for (0..4) |c| {

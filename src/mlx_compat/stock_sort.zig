@@ -16,6 +16,7 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_binary = @import("stock_binary.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 pub const TN: u32 = 4;
 
@@ -68,16 +69,14 @@ pub const SortPlan = struct {
 /// Stock MLX v0.33.0 `single_dim` helper (`mlx/backend/metal/sort.cpp:45-54`).
 fn singleDimStride(nc_shape: []const i32, nc_str: []const i64) ?i32 {
     if (nc_shape.len == 0) return 0;
-    const c = stock_binary.collapse_contiguous_dims(
+    const c = stock_kernel.collapse_contiguous_dims_1(
         nc_shape,
-        nc_str,
-        nc_str,
         nc_str,
         std.math.maxInt(i32),
     );
-    if (c.ndim > 1) return null;
-    if (c.ndim == 0) return 0;
-    return std.math.cast(i32, c.a_strides[0]);
+    if (c.len > 1) return null;
+    if (c.len == 0) return 0;
+    return std.math.cast(i32, c.strides[0]);
 }
 
 /// Stock MLX v0.33.0 `gpu_merge_sort` + `single_block_sort` + `multi_block_sort` planning
@@ -234,7 +233,7 @@ fn comptimeConcatZ(comptime parts: []const []const u8) [:0]const u8 {
     comptime {
         var total: usize = 0;
         for (parts) |p| total += p.len;
-        var buf: [total :0]u8 = undefined;
+        var buf: [total:0]u8 = undefined;
         var off: usize = 0;
         for (parts) |p| {
             @memcpy(buf[off .. off + p.len], p);

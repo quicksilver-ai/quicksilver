@@ -528,11 +528,14 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&j34, br3, br4, st));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&joined, j12, j34, st));
 
-            // 3. WAR + WAW hazard sequence: copy `mut_buf` -> `snap` (READ), then in-place mutate
-            //    overlapping tiles twice (WRITE after READ, then WRITE after WRITE) at seeded starts.
+            // 3. WAR + WAW hazard sequence: materialize a separate writable `mut_buf` -> `snap` (READ),
+            //    then in-place mutate overlapping tiles twice (WRITE after READ, then WRITE after WRITE).
+            var zero_bf = m.mlx_array_new();
+            defer _ = m.mlx_array_free(zero_bf);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&zero_bf, &.{}, 0, .bfloat16, st));
             var mut_buf = m.mlx_array_new();
             defer _ = m.mlx_array_free(mut_buf);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&mut_buf, joined, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&mut_buf, joined, zero_bf, st));
 
             var snap = m.mlx_array_new();
             defer _ = m.mlx_array_free(snap);
@@ -2332,7 +2335,7 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
             \\auto pe_auto = metal::precise::exp(-v);
             \\out_silu[i] = v / (bfloat16_t(1.0f) + pe);
             \\out_fast[i] = (i == 3u) ? metal::fast::exp(v) : bfloat16_t(pe_auto);
-            ,
+        ,
             "",
             true,
             false,
@@ -2391,7 +2394,7 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
             \\             + metal::sinh(v) + metal::rint(v);
             \\complex64_t z = complex64_t(float(m), 1.0f) * complex64_t(1.0f, -1.0f);
             \\dst[i] = bfloat16_t(z.real);
-            ,
+        ,
             "",
             true,
             false,
