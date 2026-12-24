@@ -712,6 +712,53 @@ static void f_layout_sum(const row *r) {
 // FORM: layout_value seeds=1 rank=3..3 param=0..8
 static void f_layout_value(const row *r) { mlx_array y=layout_op(r,r->param); emit(r->id,y); release(y); }
 
+// Two-call op-then-sum parity across transposed, broadcast and reversed inputs (#1441).
+// op = param / 3: 0=copy, 1=compare(less), 2=logical(logical_and), 3=unary(exp), 4=binary(add), 5=cast(astype).
+// lay = param % 3: 0=transposed, 1=broadcast, 2=reversed.
+// FORM: layout_op_sum seeds=1 rank=3..3 param=0..17
+static void f_layout_op_sum(const row *r) {
+    note_input(r,r->dt);
+    int op=r->param/3, lay=r->param%3;
+    mlx_array x=mlx_array_new(), v=mlx_array_new(), y=mlx_array_new(), f=mlx_array_new(), t=mlx_array_new();
+    if(lay==0) {
+        x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value);
+        OK(mlx_transpose(&v,x,s));
+    } else if(lay==1) {
+        int bdims[3]={1,r->dims[1],r->dims[2]};
+        x=make_with(r->dt,bdims,3,r->seeds[0],signed_value);
+        OK(mlx_broadcast_to(&v,x,r->dims,3,s));
+    } else {
+        x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value);
+        int64_t st[3]={-(int64_t)r->dims[1]*r->dims[2],r->dims[2],1};
+        size_t off=(size_t)(r->dims[0]-1)*(size_t)r->dims[1]*(size_t)r->dims[2];
+        OK(mlx_as_strided(&v,x,r->dims,3,st,3,off,s));
+    }
+    switch(op) {
+        case 0: OK(mlx_copy(&y,v,s)); break;
+        case 1: {
+            mlx_array z=mlx_array_new_float(0.0f);
+            OK(mlx_less(&y,v,z,s));
+            release(z);
+            break;
+        }
+        case 2: {
+            mlx_array b=mlx_array_new(), z=mlx_array_new_float(0.0f);
+            OK(mlx_greater(&b,v,z,s));
+            OK(mlx_logical_and(&y,b,b,s));
+            release(b); release(z);
+            break;
+        }
+        case 3: OK(mlx_exp(&y,v,s)); break;
+        case 4: OK(mlx_add(&y,v,v,s)); break;
+        case 5: OK(mlx_astype(&y,v,r->dt==MLX_FLOAT32?MLX_BFLOAT16:MLX_FLOAT32,s)); break;
+        default: exit(3);
+    }
+    OK(mlx_astype(&f,y,MLX_FLOAT32,s));
+    OK(mlx_sum(&t,f,false,s));
+    emit(r->id,t);
+    release(x); release(v); release(y); release(f); release(t);
+}
+
 // FORM: flatten seeds=1 rank=3..3 param=0..4
 static void f_flatten(const row *r) {
     static const int cases[][2]={{0,-1},{1,2},{-2,-1},{1,1},{-10,10}};

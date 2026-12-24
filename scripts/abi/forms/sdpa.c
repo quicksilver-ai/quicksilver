@@ -82,8 +82,11 @@ static void sdpa_gqa8_mode(const row *r,const char *mask,mlx_array mask_arr,bool
     release(q); release(k); release(v);
 }
 
-// FORM: sdpa_gqa8_causal seeds=3 rank=4..4 param=1,2,4,6,12,64,512
+// FORM: sdpa_gqa8_causal seeds=3 rank=4..4 param=1,2,4,6,12,64,512,2051
 static void f_sdpa_gqa8_causal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,false,false); }
+
+// FORM: sdpa_gqa8_fused seeds=3 rank=4..4 param=17,8192
+static void f_sdpa_gqa8_fused(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,true,false); }
 
 // FORM: sdpa_gqa4_causal seeds=3 rank=4..4 param=1,12,1024,1025,2048
 static void f_sdpa_gqa4_causal(const row *r) {
