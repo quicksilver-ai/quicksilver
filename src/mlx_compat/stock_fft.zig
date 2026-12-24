@@ -717,7 +717,7 @@ pub fn copyComplex64ContiguousGpu(src_in: *LogicalBox) ext.Error!*LogicalBox {
     return out;
 }
 
-pub fn allocZeroComplex64Gpu(dims: []const i32) ext.Error!*LogicalBox {
+pub fn allocFillComplex64Gpu(dims: []const i32, bits: u64) ext.Error!*LogicalBox {
     const out = try mlx.allocGpuComplex64Box(dims, true);
     errdefer out.release();
     const total = out.meta().elemCount();
@@ -725,12 +725,109 @@ pub fn allocZeroComplex64Gpu(dims: []const i32) ext.Error!*LogicalBox {
     const plan = try planComplexCopy(.complex64, .complex64, dims, &.{}, &.{}, 1, total, .Scalar);
     const db = try out.asGpuComplexOrDevice();
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, dt_t: ext.Tensor, pl: ComplexCopyPlan) ext.Error!void {
-            try encodeComplexCopyKernel(ctx, enc, &pl, null, 0, dt_t);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, dt_t: ext.Tensor, pl: ComplexCopyPlan, fill_bits: u64) ext.Error!void {
+            try encodeComplexCopyKernel(ctx, enc, &pl, null, fill_bits, dt_t);
         }
     };
-    try mlx.encodeComplexOp(&.{}, &.{db}, Runner.run, .{ try db.gpuTensorAllowComplex64(), plan });
+    try mlx.encodeComplexOp(&.{}, &.{db}, Runner.run, .{ try db.gpuTensorAllowComplex64(), plan, bits });
     return out;
+}
+
+pub fn allocZeroComplex64Gpu(dims: []const i32) ext.Error!*LogicalBox {
+    return allocFillComplex64Gpu(dims, 0);
+}
+
+pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize, s: mlx_stream) c_int {
+    const first = mlx.logicalBoxFromArrPub(items[0]) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{items[0]});
+    const nd: usize = first.meta().ndim;
+    var out_dims = first.meta().shape;
+    var sum_ax: i64 = 0;
+    for (items) |a| {
+        const b = mlx.logicalBoxFromArrPub(a) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{a});
+        if (b.isEmpty() or b.meta().ndim != nd) return mlx.failOp("mlx_concatenate_axis", "empty array", &.{a});
+        if (b.meta().dtype == .float64 and !mlx.isCpuStream(s)) return mlx.failErr("[concatenate] float64 is not supported on the GPU");
+        for (0..nd) |d| {
+            if (d != ax and b.meta().shape[d] != out_dims[d]) return mlx.failOp("mlx_concatenate_axis", "shape mismatch", &.{a});
+        }
+        sum_ax += b.meta().shape[ax];
+    }
+    out_dims[ax] = std.math.cast(i32, sum_ax) orelse return mlx.failOp("mlx_concatenate_axis", "integer overflow", &.{});
+
+    const out_layout = contiguousLayout(out_dims[0..nd]) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
+    const out_elems = out_layout.elemCount();
+    if (mlx.isCpuStream(s)) {
+        const out = mlx.allocHostComplex64BoxPub(out_dims[0..nd]) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
+        errdefer out.release();
+        if (out_elems == 0) {
+            mlx.assignLogicalResultPub(res, out);
+            return 0;
+        }
+        const dst_u64: [*]u64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+        const out_str = out_layout.strides[0..nd];
+        var ax_off: usize = 0;
+        for (items) |a| {
+            var casted = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(casted);
+            const cur_arr = if (mlx.mlx_array_dtype(a) == .complex64) a else blk: {
+                if (mlx.mlx_astype(&casted, a, .complex64, s) != 0) return mlx.failOpInner("mlx_concatenate_axis", &.{a});
+                break :blk casted;
+            };
+            const ib = mlx.logicalBoxFromArrPub(cur_arr) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{a});
+            const in_elems = ib.meta().elemCount();
+            if (in_elems > 0) {
+                ib.ensureHostReadable() catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+                const src_u64: [*]const u64 = @ptrCast(@alignCast(ib.hostPtrAfterEnsure().?));
+                const in_shp = ib.meta().shapeSlice();
+                const in_str = ib.meta().stridesSlice();
+                for (0..in_elems) |flat| {
+                    var rem = flat;
+                    var src_off: i64 = 0;
+                    var dst_off: usize = 0;
+                    var d = nd;
+                    while (d > 0) {
+                        d -= 1;
+                        const dim: usize = @intCast(in_shp[d]);
+                        const coord = rem % dim;
+                        rem /= dim;
+                        src_off += @as(i64, @intCast(coord)) * in_str[d];
+                        const dst_coord = if (d == ax) ax_off + coord else coord;
+                        dst_off += dst_coord * @as(usize, @intCast(out_str[d]));
+                    }
+                    dst_u64[dst_off] = (if (src_off >= 0) src_u64 + @as(usize, @intCast(src_off)) else src_u64 - @as(usize, @intCast(-src_off)))[0];
+                }
+            }
+            ax_off += @intCast(ib.meta().shape[ax]);
+        }
+        mlx.assignLogicalResultPub(res, out);
+        return 0;
+    }
+
+    const out = mlx.allocGpuComplex64Box(out_dims[0..nd], true) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
+    errdefer out.release();
+    if (out_elems == 0) {
+        mlx.assignLogicalResultPub(res, out);
+        return 0;
+    }
+    const ax_stride: usize = @intCast(out_layout.strides[ax]);
+    var ax_off: usize = 0;
+    for (items) |a| {
+        var casted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(casted);
+        const cur_arr = if (mlx.mlx_array_dtype(a) == .complex64) a else blk: {
+            if (mlx.mlx_astype(&casted, a, .complex64, s) != 0) return mlx.failOpInner("mlx_concatenate_axis", &.{a});
+            break :blk casted;
+        };
+        const ib = mlx.logicalBoxFromArrPub(cur_arr) orelse return mlx.failOp("mlx_concatenate_axis", "null handle", &.{a});
+        const in_elems = ib.meta().elemCount();
+        if (in_elems > 0) {
+            const off_elems = std.math.mul(usize, ax_off, ax_stride) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+            const off_bytes = std.math.mul(usize, off_elems, 8) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+            gpuCopyInplaceWithByteOffset(ib, out, off_bytes, .GeneralGeneral) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
+        }
+        ax_off += @intCast(ib.meta().shape[ax]);
+    }
+    mlx.assignLogicalResultPub(res, out);
+    return 0;
 }
 
 pub fn astypeComplex64(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype, s: mlx_stream) c_int {
@@ -1077,19 +1174,21 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
             if (comptime op.keepsComplex()) {
                 const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
                 for (0..total) |i| {
-                    const off: usize = @intCast(if (sm.flags.row_contiguous) @as(i64, @intCast(i)) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i));
+                    const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
+                    const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
                     dp[i] = switch (op) {
-                        .Conjugate => .{ .r = sp[off].r, .i = -sp[off].i },
-                        .Abs => .{ .r = libm.hypotf(sp[off].r, sp[off].i), .i = 0 },
-                        .Negative => .{ .r = -sp[off].r, .i = -sp[off].i },
+                        .Conjugate => .{ .r = elem.r, .i = -elem.i },
+                        .Abs => .{ .r = libm.hypotf(elem.r, elem.i), .i = 0 },
+                        .Negative => .{ .r = -elem.r, .i = -elem.i },
                         else => unreachable,
                     };
                 }
             } else {
                 const dp: [*]f32 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
                 for (0..total) |i| {
-                    const off: usize = @intCast(if (sm.flags.row_contiguous) @as(i64, @intCast(i)) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i));
-                    dp[i] = if (op == .Real) sp[off].r else sp[off].i;
+                    const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
+                    const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
+                    dp[i] = if (op == .Real) elem.r else elem.i;
                 }
             }
         }
