@@ -1817,6 +1817,23 @@ def match_verified_batch_run(
     return False, f"no green ci-batch run matching tree {head_tree[:12]}"
 
 
+def match_verified_scheduled_run(head_sha: str, runs_payload: object) -> tuple[bool, str]:
+    """Pure verifier: True iff an earlier scheduled run already passed on this exact main commit. Fail-closed."""
+    runs = runs_payload.get("workflow_runs") if isinstance(runs_payload, dict) else None
+    if not SHA40_RE.match(head_sha) or not isinstance(runs, list):
+        return False, "invalid commit or scheduled runs payload"
+    for run in runs:
+        if (
+            isinstance(run, dict)
+            and run.get("event") == "schedule"
+            and run.get("conclusion") == "success"
+            and run.get("head_branch") == "main"
+            and run.get("head_sha") == head_sha
+        ):
+            return True, f"main is unchanged since the green scheduled run {run.get('id')}"
+    return False, "main changed since the last green scheduled run"
+
+
 PR_MERGE_REF_RE = re.compile(r"^refs/pull/[1-9][0-9]*/merge$")
 
 
@@ -1837,6 +1854,14 @@ def verify_green_batch_for_tree(
       on `head_tree` (so Mac/Linux builds skip while `gpu-nax-trigger.yml` still queues `gpu-nax-batch`).
     - `pull_request` (same repo, `refs/pull/<N>/merge`): requires a green `ci-batch/*` push run AND
       `quicksilver/gpu-nax-batch=success` on the exact tested merge tree (`HEAD^{tree}`)."""
+    if event == "schedule":
+        if ref != "refs/heads/main" or not REPO_RE.match(repo_name) or not token:
+            return False, "scheduled run without main ref, repository name or GITHUB_TOKEN"
+        proc = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+        return match_verified_scheduled_run(
+            proc.stdout.strip() if proc.returncode == 0 else "",
+            _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=schedule&status=success&per_page=10", token),
+        )
     is_pr = event == "pull_request"
     is_main = event == "push" and ref == "refs/heads/main"
     is_batch = event == "push" and ref.startswith(f"refs/heads/{BATCH_BRANCH_PREFIX}")
@@ -2056,7 +2081,7 @@ def decide(
     batch_tree_verified: bool = False,
     batch_reason: str = "",
 ) -> dict[str, object]:
-    batch_ok = bool(event in ("push", "pull_request") and batch_tree_verified)
+    batch_ok = bool(event in ("push", "pull_request", "schedule") and batch_tree_verified)
     run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = False
     linux_reason = ""
     if event != "pull_request":
@@ -2118,6 +2143,8 @@ def decide(
     outputs = {
         "docs_only": "true" if docs_only else "false",
         "run_builds": "true" if run_builds else "false",
+        # A pull request never starts a Mac job: the full Mac suite runs once, on the merge batch.
+        "run_macos": "true" if run_builds and event != "pull_request" else "false",
         "batch_tree_verified": "true" if batch_ok else "false",
         "parity_scope": parity_scope,
         "parity_exports": ",".join(parity_exports),
@@ -2133,6 +2160,7 @@ def decide(
         "event": event,
         "docs_only": docs_only,
         "run_builds": run_builds,
+        "run_macos": run_builds and event != "pull_request",
         "batch_tree_verified": batch_ok,
         "parity_scope": parity_scope,
         "parity_exports": parity_exports,
@@ -2186,7 +2214,7 @@ def main(argv: list[str] | None = None) -> int:
                     event="pull_request",
                     head_repo=args.head_repo,
                 )
-        elif args.event == "push" and args.check_batch_tree:
+        elif args.event in ("push", "schedule") and args.check_batch_tree:
             batch_ok, batch_reason = verify_green_batch_for_tree(
                 args.repo,
                 args.repo_name,
@@ -2194,7 +2222,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.get("GITHUB_TOKEN", ""),
                 args.ref,
                 args.head,
-                event="push",
+                event=args.event,
             )
         plan = decide(
             args.repo,

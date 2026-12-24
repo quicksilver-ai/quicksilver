@@ -12,12 +12,13 @@ name: Quicksilver CI
     # Daily full 8-arm parity run on main (catches any math-order arm divergence within 24h).
     - cron: '0 8 * * *'
 
+# A new push to a pull request, or a newer merge batch, cancels the older run at once: all ci-batch/* branches share one group.
 # Pushes to main share one group: the running build finishes, and only the newest merge waits behind it.
 # GitHub cancels a waiting build when a newer merge replaces it. cancel-in-progress stays false for pushes,
 # so frequent merges cannot starve main of a finished build.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || ((github.event_name == 'merge_group' || github.event_name == 'push') && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (startsWith(github.ref, 'refs/heads/ci-batch/') && 'ci-batch') || ((github.event_name == 'merge_group' || github.event_name == 'push') && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci-batch/') }}
 
 permissions:
   contents: read
@@ -38,6 +39,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.plan.outputs.docs_only }}
       run_builds: ${{ steps.plan.outputs.run_builds }}
+      run_macos: ${{ steps.plan.outputs.run_macos }}
       batch_tree_verified: ${{ steps.plan.outputs.batch_tree_verified }}
       parity_scope: ${{ steps.plan.outputs.parity_scope }}
       parity_exports: ${{ steps.plan.outputs.parity_exports }}
@@ -72,7 +74,7 @@ jobs:
 
   route:
     needs: [ci-plan]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_macos == 'true' }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -83,7 +85,7 @@ jobs:
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
     needs: [ci-plan]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_macos == 'true' }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -202,7 +204,7 @@ jobs:
   macos-ci:
     name: macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)
     needs: [ci-plan, route, seed-mlx-wheel, pr-fast-gate]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || needs.pr-fast-gate.result == 'success') }}
+    if: ${{ !cancelled() && needs.ci-plan.outputs.run_macos == 'true' }}
     timeout-minutes: 105
     runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-ci']) || 'ubuntu-24.04' }}
     env:
@@ -626,9 +628,13 @@ jobs:
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true') }}
         run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.package-graph" --runner ci:ci.yml:macos-ci:package-graph --event "${{ github.event_name }}"
 
+  # Required check. A pull request runs no Mac job, so its run reports under another name and the required check stays
+  # missing, which blocks the merge. It reports the required name only when a green merge batch tested the identical tree.
+  # Never skip this job: GitHub counts a skipped required check as passed.
   build-and-test-macos:
+    name: ${{ (github.event_name != 'pull_request' || needs.ci-plan.outputs.batch_tree_verified == 'true') && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}
     needs: [ci-plan, route, seed-mlx-wheel, macos-ci, pr-fast-gate]
-    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
@@ -637,6 +643,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          RUN_MACOS: ${{ needs.ci-plan.outputs.run_macos }}
           BATCH_TREE_VERIFIED: ${{ needs.ci-plan.outputs.batch_tree_verified }}
           PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
           GPU_TEST_SCOPE: ${{ needs.ci-plan.outputs.gpu_test_scope }}
@@ -656,8 +663,8 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push or pull_request (event=${EVENT_NAME})"
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push, pull_request or schedule (event=${EVENT_NAME})"
             failed=1
           fi
           if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then
@@ -684,17 +691,23 @@ jobs:
             echo "::error::Invalid ci-plan run_builds flag (${RUN_BUILDS:-missing})"
             failed=1
           fi
+          want_macos="$RUN_BUILDS"
+          [ "$EVENT_NAME" != "pull_request" ] || want_macos=false
+          if [ "$RUN_MACOS" != "$want_macos" ]; then
+            echo "::error::Invalid ci-plan run_macos flag (${RUN_MACOS:-missing}, expected ${want_macos:-missing} for event=${EVENT_NAME})"
+            failed=1
+          fi
           for entry in \
             "route:${RES_ROUTE}" \
             "seed-mlx-wheel:${RES_SEED}" \
             "macos-ci:${RES_MACOS_CI}"; do
             name="${entry%%:*}"
             res="${entry#*:}"
-            echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
-            if [ "$RUN_BUILDS" = "true" ] && [ "$res" != "success" ]; then
+            echo "  ${name}: run_macos=${RUN_MACOS:-missing} result=${res:-missing}"
+            if [ "$RUN_MACOS" = "true" ] && [ "$res" != "success" ]; then
               echo "::error::macOS CI part '${name}' did not succeed (result=${res:-missing})"
               failed=1
-            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ]; then
+            elif [ "$RUN_MACOS" != "true" ] && [ "$res" != "skipped" ]; then
               echo "::error::Skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
               failed=1
             fi
@@ -1098,8 +1111,8 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push or pull_request (event=${EVENT_NAME})"
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push, pull_request or schedule (event=${EVENT_NAME})"
             failed=1
           fi
           if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then

@@ -295,12 +295,13 @@ class CiPathRouterTests(unittest.TestCase):
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
+            "RUN_MACOS": "false",
             "BATCH_TREE_VERIFIED": "false",
             "PARITY_SCOPE": "scoped",
             "GPU_TEST_SCOPE": "scoped",
-            "RES_ROUTE": "success",
-            "RES_SEED": "success",
-            "RES_MACOS_CI": "success",
+            "RES_ROUTE": "skipped",
+            "RES_SEED": "skipped",
+            "RES_MACOS_CI": "skipped",
             "RES_FAST_GATE": "success",
             "RUN_E_CHECKS": "true",
         }
@@ -318,14 +319,19 @@ class CiPathRouterTests(unittest.TestCase):
         push_mac = {
             **base_mac,
             "EVENT_NAME": "push",
+            "RUN_MACOS": "true",
             "PARITY_SCOPE": "full",
             "GPU_TEST_SCOPE": "full",
+            "RES_ROUTE": "success",
+            "RES_SEED": "success",
+            "RES_MACOS_CI": "success",
             "RES_FAST_GATE": "skipped",
             "RUN_E_CHECKS": "",
         }
         push_batch_verified_mac = {
             **push_mac,
             "RUN_BUILDS": "false",
+            "RUN_MACOS": "false",
             "BATCH_TREE_VERIFIED": "true",
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
@@ -352,6 +358,27 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(run_agg(macos_script, push_mac), 0)
         self.assertEqual(run_agg(macos_script, push_batch_verified_mac), 0)
         self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
+        self.assertEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "schedule"}), 0)
+
+        # Only a full Mac run, or a tree a green batch already tested, may report the required check name. GitHub counts a
+        # skipped required check as passed, so the job must always run.
+        self.assertIn(
+            "    name: ${{ (github.event_name != 'pull_request' || needs.ci-plan.outputs.batch_tree_verified == 'true')"
+            " && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}\n",
+            macos_body,
+        )
+        self.assertRegex(macos_body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
+        # A pull request must not run a Mac job, and every other event must not drop it.
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_MACOS": "true"}), 0)
+        for bad in ("false", "", "maybe"):
+            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RUN_MACOS": bad}), 0)
+            self.assertNotEqual(
+                run_agg(
+                    macos_script,
+                    {**push_mac, "RUN_MACOS": bad, "RES_ROUTE": "skipped", "RES_SEED": "skipped", "RES_MACOS_CI": "skipped"},
+                ),
+                0,
+            )
 
         # Non-PR events must fail closed if parity_scope or gpu_test_scope is not `full`,
         # or if batch_tree_verified is true on non-push/non-PR, or if batch_tree_verified=true with run_builds=true,
@@ -372,10 +399,13 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "EVENT_NAME": "push"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PLAN": "failure"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_BUILDS": ""}), 0)
-        for bad in ("failure", "cancelled", "skipped", ""):
+        for bad in ("failure", "cancelled", "success", ""):
             self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_ROUTE": bad}), 0)
             self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_SEED": bad}), 0)
             self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_MACOS_CI": bad}), 0)
+        for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_ROUTE": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_SEED": bad}), 0)
             self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_MACOS_CI": bad}), 0)
             self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "RES_MACOS_CI": bad}), 0)
         for bad in ("failure", "cancelled", "success", ""):
@@ -481,10 +511,11 @@ class CiPathRouterTests(unittest.TestCase):
                 assert m_needs is not None
                 needs = {tok.strip() for tok in m_needs.group(1).split(",")}
                 self.assertIn("ci-plan", needs, f"{job_id} must depend on ci-plan")
+                flag = "run_macos" if job_id in ("route", "seed-mlx-wheel", "macos-ci") else "run_builds"
                 self.assertRegex(
                     body,
-                    r"(?m)^\s+if:.*needs\.ci-plan\.outputs\.run_builds\s*==\s*'true'",
-                    f"{job_id} if: must gate on needs.ci-plan.outputs.run_builds == 'true'",
+                    rf"(?m)^\s+if:.*needs\.ci-plan\.outputs\.{flag}\s*==\s*'true'",
+                    f"{job_id} if: must gate on needs.ci-plan.outputs.{flag} == 'true'",
                 )
 
         fast_body = job_body("pr-fast-gate")
@@ -1043,6 +1074,26 @@ class CiPathRouterTests(unittest.TestCase):
         ci_text = CI_YML.read_text(encoding="utf-8")
         self.assertIn("schedule:", ci_text)
         self.assertIn("--all-arms", ci_text)
+        # The Mac suite runs for every full event and never for a pull request.
+        self.assertEqual(p["outputs"]["run_macos"], "true", p)
+        for ev in ("push", "merge_group"):
+            self.assertEqual(self._decide([], event=ev)["outputs"]["run_macos"], "true")
+        for files in (["src/ops.zig"], ["build.zig"], [], ["docs/x.md"]):
+            self.assertEqual(self._decide(files, event="pull_request")["outputs"]["run_macos"], "false")
+        # A scheduled run is skipped only when an earlier scheduled run passed on the same main commit.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("ci_path_router_mod21", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sha = "a" * 40
+        good = {"id": 1, "event": "schedule", "conclusion": "success", "head_branch": "main", "head_sha": sha}
+        self.assertTrue(mod.match_verified_scheduled_run(sha, {"workflow_runs": [good]})[0])
+        for bad in ({"event": "push"}, {"conclusion": "cancelled"}, {"head_branch": "x"}, {"head_sha": "b" * 40}):
+            self.assertFalse(mod.match_verified_scheduled_run(sha, {"workflow_runs": [{**good, **bad}]})[0])
+        self.assertFalse(mod.match_verified_scheduled_run(sha, None)[0])
+        self.assertFalse(mod.match_verified_scheduled_run("", {"workflow_runs": [good]})[0])
         self.assertIn("macos-ci macos_arm64 xcode-27", ci_text)
         self.assertIn("zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true", ci_text)
         self.assertIn("scripts/test-mg1-core-graph.sh --macos-only", ci_text)
