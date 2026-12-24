@@ -81,7 +81,7 @@ const rows = [_]Row{
     c("D2 bits < 0", .{ .op = .dequantize, .bits = -4 }),
     c("D4 bits 7", .{ .op = .dequantize, .bits = 7 }),
     c("D4 bits 7, w [8,14] unpacks to K 64", .{ .op = .dequantize, .bits = 7, .w_shape = &.{ 8, 14 } }),
-    c("D3 bits 1, w [8,2] unpacks to K 64", .{ .op = .dequantize, .bits = 1, .w_shape = &.{ 8, 2 } }),
+    c("D3 bits 1, w [8,2] unpacks to K 64", .{ .op = .dequantize, .bits = 1, .w_shape = &.{ 8, 2 }, .want = .bfloat16 }),
     c("D5 group_size < 0", .{ .op = .dequantize, .gs = -64 }),
     c("D6 group_size 0", .{ .op = .dequantize, .gs = 0 }),
     c("D7 group_size 16", .{ .op = .dequantize, .gs = 16 }),
@@ -122,8 +122,8 @@ const rows = [_]Row{
     c("M1 mode empty", .{ .op = .qmm, .mode = "" }),
     c("M3 bits < 0", .{ .op = .qmm, .bits = -4 }),
     c("M4 bits 0", .{ .op = .qmm, .bits = 0 }),
-    c("M6 bits 1", .{ .op = .qmm, .bits = 1 }),
-    c("M6 bits 1, w [8,2] unpacks to K 64", .{ .op = .qmm, .bits = 1, .w_shape = &.{ 8, 2 } }),
+    c("M6 bits 1", .{ .op = .qmm, .bits = 1, .want = .bfloat16 }),
+    c("M6 bits 1, w [8,2] unpacks to K 64", .{ .op = .qmm, .bits = 1, .w_shape = &.{ 8, 2 }, .want = .bfloat16 }),
     c("M7 bits 7", .{ .op = .qmm, .bits = 7 }),
     c("M7 bits 7, w [8,14] unpacks to K 64", .{ .op = .qmm, .bits = 7, .w_shape = &.{ 8, 14 } }),
     c("M7 bits 16", .{ .op = .qmm, .bits = 16 }),
@@ -140,8 +140,8 @@ const rows = [_]Row{
     c("M18 scales [1,1]", .{ .op = .qmm, .bits = 8, .s_shape = &.{ 1, 1 }, .b_shape = &.{ 1, 1 } }),
     c("M19 K % group_size", .{ .op = .qmm, .bits = 8, .gs = 128, .K = 192 }),
     c("M20 group_size > K", .{ .op = .qmm, .bits = 8, .gs = 128, .s_shape = &.{ 8, 1 }, .b_shape = &.{ 8, 1 } }),
-    c("M24 3-D w", .{ .op = .qmm, .lead = &.{ 2, 8 } }),
-    c("M25 1-D x", .{ .op = .qmm, .x_shape = &.{64} }),
+    c("M24 3-D w", .{ .op = .qmm, .lead = &.{ 2, 8 }, .want = .bfloat16 }),
+    c("M25 1-D x", .{ .op = .qmm, .x_shape = &.{64}, .want = .bfloat16 }),
     c("M22 K 0", .{ .op = .qmm, .bits = 8, .gs = 32, .w_shape = &.{ 8, 0 }, .s_shape = &.{ 8, 0 }, .b_shape = &.{ 8, 0 }, .x_shape = &.{ 2, 0 } }),
     c("M27 f32 x, scales [1,1]", .{ .op = .qmm, .x_dt = .float32, .s_shape = &.{ 1, 1 }, .b_shape = &.{ 1, 1 } }),
     c("M28 int32 x with f32 scales gives f32", .{ .op = .qmm, .x_dt = .int32, .s_dt = .float32, .b_dt = .float32, .want = .float32 }),
@@ -333,7 +333,7 @@ fn seedOf(id: []const u8) u64 {
 /// and every partial sum exact in f32, so a correct kernel rounds only once, at the output.
 fn makeProblem(cs: Case, seed: u64) Problem {
     const bits: u32 = switch (cs.bits) {
-        2, 3, 4, 5, 6, 8 => @intCast(cs.bits),
+        1, 2, 3, 4, 5, 6, 8 => @intCast(cs.bits),
         else => 4,
     };
     const gs: usize = switch (cs.gs) {
@@ -501,7 +501,9 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
             try ref_shape.append(alloc, cs.K);
             for (0..p.rows) |r| for (0..p.K) |k| try ref.append(alloc, p.weight(r, k));
         },
-        .qmm => {
+        .qmm => if (x_shape.len > 2 and cs.lead.len > 1)
+            try gatherReference(cs, p, x_shape, x_vals, &ref_shape, &ref)
+        else {
             const inner: usize = @intCast(x_shape[x_shape.len - 1]);
             const outer = count(x_shape) / @max(inner, 1);
             const n_out: usize = if (cs.transpose) @intCast(N) else p.K;
