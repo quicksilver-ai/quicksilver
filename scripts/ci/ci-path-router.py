@@ -61,9 +61,11 @@ PR_FULL_GPU_JOB_SETS = (
     ("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
     ("macOS library, GPU & parity",),
 )
-# Consolidated single-Mac-job layout (#1427).
+# Consolidated single-Mac-job (+ portable-Linux) layout (#1427).
 MACOS_CI_JOB_NAME = "macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)"
+PORTABLE_LINUX_JOB_NAME = "Portable Zig & package tests (Linux)"
 MACOS_PKG_GRAPH_STEP_PREFIX = "Run package-graph E1-E4 checks"
+PORTABLE_PKG_GRAPH_STEP_PREFIX = "Run portable package-graph E1/E2 checks"
 CI_PLAN_JOB_NAME = "Plan CI parts from changed paths"
 MACOS_CPU_JOB_NAME = "macOS CPU tests & macOS Quickpack"
 MACOS_HEAVY_DYLIB_STEP_PREFIX = "Heavy macOS `.dylib` Quickpack suites"
@@ -1729,13 +1731,28 @@ def match_verified_full_pr_run(
                 for st in steps
             )
 
-        # Accept either the consolidated single-Mac-job layout (#1427)
-        # or the legacy split Mac job layouts (for in-flight PRs before merge).
-        consolidated_ok = (
-            conclusions.get(MACOS_CI_JOB_NAME) == "success"
+        # Accept:
+        # 1. Consolidated single-Mac + portable-Linux layout (#1427 Commit 2):
+        #    macos-ci + portable-tests-linux green, including Heavy dylib, Mac E1-E4, and portable E1/E2 steps.
+        # 2. Consolidated single-Mac-only layout (#1427 Commit 1, in-flight PRs without portable-tests-linux job):
+        #    macos-ci green with Heavy dylib + full `--e-only` package-graph step.
+        # 3. Legacy split Mac job layouts (in-flight PRs before merge).
+        has_portable_job = PORTABLE_LINUX_JOB_NAME in conclusions
+        consolidated_with_portable_ok = (
+            has_portable_job
+            and conclusions.get(MACOS_CI_JOB_NAME) == "success"
+            and conclusions.get(PORTABLE_LINUX_JOB_NAME) == "success"
             and has_green_step(MACOS_CI_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
             and has_green_step(MACOS_CI_JOB_NAME, MACOS_PKG_GRAPH_STEP_PREFIX)
+            and has_green_step(PORTABLE_LINUX_JOB_NAME, PORTABLE_PKG_GRAPH_STEP_PREFIX)
         )
+        consolidated_mac_only_ok = (
+            (not has_portable_job)
+            and conclusions.get(MACOS_CI_JOB_NAME) == "success"
+            and has_green_step(MACOS_CI_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
+            and has_green_step(MACOS_CI_JOB_NAME, f"{MACOS_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh --e-only`)")
+        )
+        consolidated_ok = consolidated_with_portable_ok or consolidated_mac_only_ok
         legacy_ok = (
             all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS)
             and any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS)

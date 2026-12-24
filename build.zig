@@ -2025,7 +2025,7 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_portable_step, optimize, core.metal_units_host.?, core_host.qsenv, core_host.qsgate, filters);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core.metal_units_host.?, core_host.qsenv, core_host.qsgate, filters);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -2218,7 +2218,7 @@ pub fn build(b: *std.Build) void {
     });
     const qd_tests = addQsTest(b, "quickdraft-test", qd_test_mod, filters);
     const run_qd_tests = b.addRunArtifact(qd_tests);
-    test_portable_step.dependOn(&run_qd_tests.step);
+    test_step.dependOn(&run_qd_tests.step);
     b.step("quickdraft-test", "Run quickdraft headless CPU unit tests").dependOn(&run_qd_tests.step);
 
     const qb_test_mod = b.createModule(.{
@@ -2238,7 +2238,7 @@ pub fn build(b: *std.Build) void {
     });
     const qb_tests = addQsTest(b, "quickbatch-test", qb_test_mod, filters);
     const run_qb_tests = b.addRunArtifact(qb_tests);
-    test_portable_step.dependOn(&run_qb_tests.step);
+    test_step.dependOn(&run_qb_tests.step);
     b.step("quickbatch-test", "Run quickbatch headless CPU unit tests").dependOn(&run_qb_tests.step);
 
     const c_backend_h = b.addTranslateC(.{
@@ -2365,8 +2365,8 @@ pub fn build(b: *std.Build) void {
     });
     const qf_tests = addQsTest(b, "quickformats-test", qf_test_mod, filters);
     const run_formats = b.addRunArtifact(qf_tests);
-    test_portable_step.dependOn(&run_formats_unit.step);
-    test_portable_step.dependOn(&run_formats.step);
+    test_step.dependOn(&run_formats_unit.step);
+    test_step.dependOn(&run_formats.step);
     const qf_test_step = b.step("quickformats-test", "Run Quickformats headless tests");
     qf_test_step.dependOn(&run_formats_unit.step);
     qf_test_step.dependOn(&run_formats.step);
@@ -2618,7 +2618,7 @@ pub fn build(b: *std.Build) void {
     const qe_test_step = b.step("quickengine-test", "Run headless CPU unit and end-to-end contract tests for quickengine");
     qe_test_step.dependOn(&b.addRunArtifact(qe_unit_tests).step);
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
-    test_portable_step.dependOn(qe_test_step);
+    test_step.dependOn(qe_test_step);
 
     const cabi_error_unit_tests = addQsTest(b, "cabi-error-unit-test", cabi_error_mod, filters);
     const qe_tsan_mod = b.createModule(.{
@@ -2986,7 +2986,7 @@ pub fn build(b: *std.Build) void {
     const qf_containers_tests = addQsTest(b, "quickformats-containers-test", qf_containers_test_mod, filters);
     const qf_containers_test_step = b.step("quickformats-containers-test", "Run headless container and config parser tests for quickformats");
     qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
-    test_portable_step.dependOn(qf_containers_test_step);
+    test_step.dependOn(qf_containers_test_step);
 
     // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
     const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
@@ -3214,7 +3214,7 @@ pub fn build(b: *std.Build) void {
             "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), and package graph (A1/A2)",
         );
         kg_check_step.dependOn(pkg_deps_step);
-        test_portable_step.dependOn(pkg_deps_step);
+        test_step.dependOn(pkg_deps_step);
     }
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -5091,6 +5091,61 @@ pub fn build(b: *std.Build) void {
             }
             return false;
         }
+
+        fn relRootSource(b_root: *std.Build, lp: std.Build.LazyPath) []const u8 {
+            return switch (lp) {
+                .src_path => |sp| blk: {
+                    if (sp.owner == b_root) break :blk sp.sub_path;
+                    if (sp.owner.root.root_dir.path) |owner_root| {
+                        if (b_root.root.root_dir.path) |root_path| {
+                            if (std.mem.startsWith(u8, owner_root, root_path) and owner_root.len > root_path.len and owner_root[root_path.len] == '/') {
+                                break :blk b_root.fmt("{s}/{s}", .{ owner_root[root_path.len + 1 ..], sp.sub_path });
+                            }
+                        }
+                    }
+                    break :blk sp.sub_path;
+                },
+                else => "<generated>",
+            };
+        }
+
+        fn collectImports(
+            alloc: std.mem.Allocator,
+            mod: *std.Build.Module,
+            seen_mods: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
+            names: *std.StringHashMapUnmanaged(void),
+        ) void {
+            const gop = seen_mods.getOrPut(alloc, mod) catch @panic("OOM");
+            if (gop.found_existing) return;
+            var it = mod.import_table.iterator();
+            while (it.next()) |ent| {
+                names.put(alloc, ent.key_ptr.*, {}) catch @panic("OOM");
+                collectImports(alloc, ent.value_ptr.*, seen_mods, names);
+            }
+        }
+
+        fn formatTransitiveImports(alloc: std.mem.Allocator, mod: *std.Build.Module) []const u8 {
+            var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+            var names: std.StringHashMapUnmanaged(void) = .empty;
+            collectImports(alloc, mod, &seen_mods, &names);
+            if (names.count() == 0) return "-";
+            var list: std.ArrayListUnmanaged([]const u8) = .empty;
+            var nit = names.keyIterator();
+            while (nit.next()) |kp| {
+                list.append(alloc, kp.*) catch @panic("OOM");
+            }
+            std.mem.sort([]const u8, list.items, {}, struct {
+                fn less(_: void, a: []const u8, c: []const u8) bool {
+                    return std.mem.lessThan(u8, a, c);
+                }
+            }.less);
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            for (list.items, 0..) |nm, ni| {
+                if (ni > 0) out.append(alloc, ',') catch @panic("OOM");
+                out.appendSlice(alloc, nm) catch @panic("OOM");
+            }
+            return out.items;
+        }
     };
 
     var qs_step_memo: std.AutoHashMapUnmanaged(*std.Build.Step, bool) = .empty;
@@ -5138,7 +5193,7 @@ pub fn build(b: *std.Build) void {
             "metal-plugin-gpu-test-build",
         };
         var inv_buf: std.ArrayListUnmanaged(u8) = .empty;
-        inv_buf.appendSlice(b.allocator, "top_step\tstep_name\tstep_kind\tcompile_name\troot_source\tfilter_mode\tfilters\timports_quicksilver\n") catch @panic("OOM");
+        inv_buf.appendSlice(b.allocator, "top_step\tstep_name\tstep_kind\tcompile_name\troot_source\tfilter_mode\tfilters\timports_quicksilver\ttransitive_imports\n") catch @panic("OOM");
         for (inv_steps) |top_name| {
             const tls = b.top_level_steps.get(top_name) orelse continue;
             var vis: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
@@ -5154,15 +5209,14 @@ pub fn build(b: *std.Build) void {
                     var cname: []const u8 = "-";
                     var rsrc: []const u8 = "-";
                     var fmode: []const u8 = "none";
+                    var timps: []const u8 = "-";
                     var fbuf: std.ArrayListUnmanaged(u8) = .empty;
                     if (st.tag == .compile) {
                         const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
                         cname = c.name;
+                        timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
                         if (c.root_module.root_source_file) |lp| {
-                            rsrc = switch (lp) {
-                                .src_path => |sp| sp.sub_path,
-                                else => "<generated>",
-                            };
+                            rsrc = GraphQuery.relRootSource(b, lp);
                         }
                         if (c.filters.len > 0) {
                             fmode = "compile";
@@ -5179,11 +5233,9 @@ pub fn build(b: *std.Build) void {
                             if (arg == .artifact) {
                                 const c = arg.artifact.artifact;
                                 cname = c.name;
+                                timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
                                 if (c.root_module.root_source_file) |lp| {
-                                    rsrc = switch (lp) {
-                                        .src_path => |sp| sp.sub_path,
-                                        else => "<generated>",
-                                    };
+                                    rsrc = GraphQuery.relRootSource(b, lp);
                                 }
                                 if (c.filters.len > 0) {
                                     fmode = "compile";
@@ -5211,7 +5263,7 @@ pub fn build(b: *std.Build) void {
                     }
                     const uses_qs = GraphQuery.stepUsesQuicksilver(b.allocator, st, &qs_flag_roots, &qs_step_memo, &qs_step_stack);
                     const fstr = if (fbuf.items.len > 0) fbuf.items else "-";
-                    const row = b.fmt("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
+                    const row = b.fmt("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
                         top_name,
                         st.name,
                         @tagName(st.tag),
@@ -5220,6 +5272,7 @@ pub fn build(b: *std.Build) void {
                         fmode,
                         fstr,
                         if (uses_qs) "true" else "false",
+                        timps,
                     });
                     inv_buf.appendSlice(b.allocator, row) catch @panic("OOM");
                 }
