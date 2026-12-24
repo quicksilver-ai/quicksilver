@@ -2078,22 +2078,15 @@ pub fn build(b: *std.Build) void {
     b.step("registry-test", "Run Registry lifecycle & backend write-once tests").dependOn(&run_registry.step);
 
     // Focused headless verification under `-Dverify-readonly-inputs=true` (#1066, #1427):
-    // runs ONLY the core headless test suites that import `quicksilver` (which owns the 5 files
-    // reading `build_options.verify_readonly_inputs`: backend/metal.zig, custom_kernel.zig,
-    // device.zig, encoder.zig, replay.zig), failing closed if invoked without the flag.
+    // wired automatically at the end of `build()` by walking the `test` dependency graph and
+    // selecting EVERY step whose transitive build/module graph imports `quicksilver` / `qs_image_opts`
+    // (no hand-picked list; fails closed if invoked without the flag).
     const verify_ro_headless_step = b.step(
         "verify-readonly-headless-test",
-        "Run core headless unit tests exercising -Dverify-readonly-inputs=true (fails closed unless flag is enabled)",
+        "Run every headless test step importing quicksilver under -Dverify-readonly-inputs=true (fails closed unless flag is enabled)",
     );
     if (!verify_readonly_inputs) {
         verify_ro_headless_step.dependOn(&b.addFail("verify-readonly-headless-test requires -Dverify-readonly-inputs=true").step);
-    } else {
-        verify_ro_headless_step.dependOn(&run_cpu.step);
-        verify_ro_headless_step.dependOn(&run_core_unit.step);
-        verify_ro_headless_step.dependOn(&run_op_contract.step);
-        verify_ro_headless_step.dependOn(&run_residency_hold.step);
-        verify_ro_headless_step.dependOn(&run_slice_a.step);
-        verify_ro_headless_step.dependOn(&run_registry.step);
     }
 
     // Isolated fresh-process tests for the single-owner write-once QS_EAGER_V2 toggle
@@ -5014,6 +5007,233 @@ pub fn build(b: *std.Build) void {
             run_kg_check.addArg("--imports");
             run_kg_check.addFileArg(pg_imports.imports_tsv);
         }
+    }
+
+    // Automatic build-graph derivation for `verify-readonly-headless-test` (#1427):
+    // walk the entire `test` DAG and attach every execution step (`run`, or `compile` with
+    // `expect_errors`) whose transitive module/dependency graph imports `quicksilver` or
+    // `qs_image_opts` (the single option module carrying `verify_readonly_inputs`).
+    const qs_flag_roots = [_]*std.Build.Module{
+        qs_mod,
+        qs_test_mod,
+        core.qs_image_opts,
+        core_plugin.root,
+        core_plugin.qs_image_opts,
+    };
+    const GraphQuery = struct {
+        fn moduleUsesAny(
+            alloc: std.mem.Allocator,
+            mod: *std.Build.Module,
+            targets: []const *std.Build.Module,
+            seen: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
+        ) bool {
+            for (targets) |t| {
+                if (mod == t) return true;
+            }
+            const gop = seen.getOrPut(alloc, mod) catch @panic("OOM");
+            if (gop.found_existing) return false;
+            var it = mod.import_table.iterator();
+            while (it.next()) |ent| {
+                if (moduleUsesAny(alloc, ent.value_ptr.*, targets, seen)) return true;
+            }
+            return false;
+        }
+
+        fn stepUsesQuicksilver(
+            alloc: std.mem.Allocator,
+            st: *std.Build.Step,
+            targets: []const *std.Build.Module,
+            memo: *std.AutoHashMapUnmanaged(*std.Build.Step, bool),
+            in_stack: *std.AutoHashMapUnmanaged(*std.Build.Step, void),
+        ) bool {
+            if (memo.get(st)) |cached| return cached;
+            if (in_stack.contains(st)) return false;
+            in_stack.put(alloc, st, {}) catch @panic("OOM");
+            defer _ = in_stack.remove(st);
+
+            var uses = false;
+            if (st.tag == .compile) {
+                const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
+                var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+                if (moduleUsesAny(alloc, c.root_module, targets, &seen)) {
+                    uses = true;
+                }
+            }
+            if (!uses and st.tag == .run) {
+                const run: *std.Build.Step.Run = @fieldParentPtr("step", st);
+                for (run.argv.items) |arg| {
+                    if (arg == .artifact) {
+                        if (stepUsesQuicksilver(alloc, &arg.artifact.artifact.step, targets, memo, in_stack)) {
+                            uses = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!uses) {
+                for (st.dependencies.items) |dep| {
+                    if (stepUsesQuicksilver(alloc, dep, targets, memo, in_stack)) {
+                        uses = true;
+                        break;
+                    }
+                }
+            }
+            memo.put(alloc, st, uses) catch @panic("OOM");
+            return uses;
+        }
+
+        fn isLeafExecStep(st: *std.Build.Step) bool {
+            if (st.tag == .run) return true;
+            if (st.tag == .compile) {
+                const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
+                if (c.expect_errors != null) return true;
+            }
+            return false;
+        }
+    };
+
+    var qs_step_memo: std.AutoHashMapUnmanaged(*std.Build.Step, bool) = .empty;
+    var qs_step_stack: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    if (verify_readonly_inputs) {
+        var visited: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+        var queue: std.ArrayListUnmanaged(*std.Build.Step) = .empty;
+        visited.put(b.allocator, test_all_step, {}) catch @panic("OOM");
+        queue.append(b.allocator, test_all_step) catch @panic("OOM");
+        var qi: usize = 0;
+        var attached_count: usize = 0;
+        while (qi < queue.items.len) : (qi += 1) {
+            const st = queue.items[qi];
+            if (GraphQuery.isLeafExecStep(st) and GraphQuery.stepUsesQuicksilver(b.allocator, st, &qs_flag_roots, &qs_step_memo, &qs_step_stack)) {
+                verify_ro_headless_step.dependOn(st);
+                attached_count += 1;
+            }
+            for (st.dependencies.items) |dep| {
+                const gop = visited.getOrPut(b.allocator, dep) catch @panic("OOM");
+                if (!gop.found_existing) {
+                    queue.append(b.allocator, dep) catch @panic("OOM");
+                }
+            }
+        }
+        if (attached_count == 0) {
+            verify_ro_headless_step.dependOn(&b.addFail("verify-readonly-headless-test discovered 0 quicksilver-importing test steps").step);
+        }
+    }
+
+    // Configure-time CI test inventory (`zig build ci-test-inventory -Dprecompile-metal=false [-Dverify-readonly-inputs=true]`):
+    // writes every reachable execution step from CI top-level build targets into
+    // `zig-out/share/ci-test-inventory.tsv` without compiling any test binaries.
+    {
+        const inv_steps = [_][]const u8{
+            "test",
+            "test-portable",
+            "test-macos",
+            "verify-readonly-headless-test",
+            "qs-test",
+            "qsenv-test",
+            "registry-test",
+            "eager-v2-toggle-test",
+            "env-load-order-test",
+            "gpu-test-build",
+            "metal-plugin-gpu-test-build",
+        };
+        var inv_buf: std.ArrayListUnmanaged(u8) = .empty;
+        inv_buf.appendSlice(b.allocator, "top_step\tstep_name\tstep_kind\tcompile_name\troot_source\tfilter_mode\tfilters\timports_quicksilver\n") catch @panic("OOM");
+        for (inv_steps) |top_name| {
+            const tls = b.top_level_steps.get(top_name) orelse continue;
+            var vis: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+            var q: std.ArrayListUnmanaged(*std.Build.Step) = .empty;
+            vis.put(b.allocator, &tls.step, {}) catch @panic("OOM");
+            q.append(b.allocator, &tls.step) catch @panic("OOM");
+            var idx: usize = 0;
+            while (idx < q.items.len) : (idx += 1) {
+                const st = q.items[idx];
+                const record = GraphQuery.isLeafExecStep(st) or
+                    ((std.mem.eql(u8, top_name, "gpu-test-build") or std.mem.eql(u8, top_name, "metal-plugin-gpu-test-build")) and st.tag == .compile);
+                if (record) {
+                    var cname: []const u8 = "-";
+                    var rsrc: []const u8 = "-";
+                    var fmode: []const u8 = "none";
+                    var fbuf: std.ArrayListUnmanaged(u8) = .empty;
+                    if (st.tag == .compile) {
+                        const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
+                        cname = c.name;
+                        if (c.root_module.root_source_file) |lp| {
+                            rsrc = switch (lp) {
+                                .src_path => |sp| sp.sub_path,
+                                else => "<generated>",
+                            };
+                        }
+                        if (c.filters.len > 0) {
+                            fmode = "compile";
+                            for (c.filters, 0..) |flt, fi| {
+                                if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
+                                fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
+                            }
+                        } else if (c.kind.isTest()) {
+                            fmode = "unfiltered";
+                        }
+                    } else if (st.tag == .run) {
+                        const run: *std.Build.Step.Run = @fieldParentPtr("step", st);
+                        for (run.argv.items) |arg| {
+                            if (arg == .artifact) {
+                                const c = arg.artifact.artifact;
+                                cname = c.name;
+                                if (c.root_module.root_source_file) |lp| {
+                                    rsrc = switch (lp) {
+                                        .src_path => |sp| sp.sub_path,
+                                        else => "<generated>",
+                                    };
+                                }
+                                if (c.filters.len > 0) {
+                                    fmode = "compile";
+                                    for (c.filters, 0..) |flt, fi| {
+                                        if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
+                                        fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
+                                    }
+                                } else if (c.kind.isTest()) {
+                                    fmode = "unfiltered";
+                                }
+                                break;
+                            }
+                        }
+                        var ri: usize = 0;
+                        while (ri + 1 < run.argv.items.len) : (ri += 1) {
+                            const a = run.argv.items[ri];
+                            const ba = run.argv.items[ri + 1];
+                            if (a == .bytes and std.mem.eql(u8, a.bytes, "--qs-test-filter") and ba == .bytes) {
+                                fmode = "runtime";
+                                if (fbuf.items.len > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
+                                fbuf.appendSlice(b.allocator, ba.bytes) catch @panic("OOM");
+                                ri += 1;
+                            }
+                        }
+                    }
+                    const uses_qs = GraphQuery.stepUsesQuicksilver(b.allocator, st, &qs_flag_roots, &qs_step_memo, &qs_step_stack);
+                    const fstr = if (fbuf.items.len > 0) fbuf.items else "-";
+                    const row = b.fmt("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
+                        top_name,
+                        st.name,
+                        @tagName(st.tag),
+                        cname,
+                        rsrc,
+                        fmode,
+                        fstr,
+                        if (uses_qs) "true" else "false",
+                    });
+                    inv_buf.appendSlice(b.allocator, row) catch @panic("OOM");
+                }
+                for (st.dependencies.items) |dep| {
+                    const gop = vis.getOrPut(b.allocator, dep) catch @panic("OOM");
+                    if (!gop.found_existing) {
+                        q.append(b.allocator, dep) catch @panic("OOM");
+                    }
+                }
+            }
+        }
+        const inv_wf = b.addWriteFiles();
+        const inv_lp = inv_wf.add("ci-test-inventory.tsv", inv_buf.items);
+        const inv_install = b.addInstallFile(inv_lp, "share/ci-test-inventory.tsv");
+        b.step("ci-test-inventory", "Write configure-time CI build-graph test inventory to zig-out/share/ci-test-inventory.tsv").dependOn(&inv_install.step);
     }
 }
 
