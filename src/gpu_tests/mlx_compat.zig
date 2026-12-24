@@ -11253,6 +11253,26 @@ test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on
     }
 }
 
+test "gpu: complex64 sign on a CPU stream divides as stock's x / simd::abs(x) does (#1484)" {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const in = [_]f32{ 0.5, -0.25, -0.4, 0.3, 0.6, 0.2, -0.25, -0.5, 1.25, -0.75, -0.75, 0.5, 0.0, 0.0 };
+    const x = test_operands.mlxValues(&in, &.{7}, .complex64);
+    defer _ = m.mlx_array_free(x);
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sign(&y, x, cpu));
+    var bits = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bits);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&bits, y, .uint32, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bits));
+    const got = m.mlx_array_data_uint32(bits) orelse return error.NullData;
+    // MLX 0.33.0 on a CPU stream. A division of each part by the length gives 0x3ea1e89b for the third value.
+    try std.testing.expectEqualSlices(u32, &.{ 0x3f72dce9, 0x3ea1e89c }, got[4..6]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, got[12..14]);
+}
+
 test "gpu: #1441 where keeps a transposed layout; slice_update over the whole array is the update itself (ops.cpp:910-913)" {
     const m = qs.mlx;
     const s = m.gpuStream();
