@@ -1244,6 +1244,56 @@ QS_FUNC QS_FORCEINLINE bool qs_argmax_better_mlx(
         } \
     } while (0)
 
+// Single-owner total, associative, commutative partial-argmax order on `(f32 bits, u32 id)` (#207, #922):
+//   1. Non-NaN beats every NaN (NaN -> 0; -inf -> 0x007fffff).
+//   2. Higher IEEE-754 value wins (`-inf < negative < -0.0 == +0.0 < positive < +inf`),
+//      preserving subnormals bit-for-bit.
+//   3. Value ties break to lowest `id`, then lowest raw `u32` bit pattern (`+0.0` beats `-0.0`).
+QS_FUNC QS_FORCEINLINE qs_u32 qs_argmax_partials_ord(qs_u32 bits) {
+    const qs_u32 mag = bits & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0u;
+    if (mag == 0u) return 0x80000000u;
+    return ((bits & 0x80000000u) != 0u) ? (~bits) : (bits ^ 0x80000000u);
+}
+
+QS_FUNC QS_FORCEINLINE bool qs_argmax_partials_beats(
+    qs_u32 ord_a,
+    qs_u32 id_a,
+    qs_u32 bits_a,
+    qs_u32 ord_b,
+    qs_u32 id_b,
+    qs_u32 bits_b
+) {
+    if (ord_a != ord_b) return ord_a > ord_b;
+    if (id_a != id_b) return id_a < id_b;
+    return bits_a < bits_b;
+}
+
+// Single-owner TurboNAX sampling argmax comparator (#922 K07, SMP-05 / SMP-07):
+// Caller filters NaN before comparing; higher value wins, lowest signed index breaks ties.
+QS_FUNC QS_FORCEINLINE bool qs_argmax_better_turbonax(
+    float cand_v,
+    qs_i32 cand_i,
+    float best_v,
+    qs_i32 best_i
+) {
+    return (cand_v > best_v) || ((cand_v == best_v) && (cand_i < best_i));
+}
+
+// Single-owner 32-lane simdgroup Top-K argmax selection step with strict lowest-index tie break
+// (#922 K08/K09: `qs_llm_moe_route_topk_bf16`, `qs_llm_moe_route_topk_bf16_out_bf16`, `MoeRouterCore`).
+QS_FUNC QS_FORCEINLINE qs_u32 qs_topk_simd32_pick_min_idx(
+    float local_best,
+    qs_u32 lane,
+    qs_u32 bslot,
+    bool have,
+    qs_u32 limit
+) {
+    const float gmax = qs_simd_max_fast(have ? local_best : -3.402823466e+38f);
+    const qs_u32 cand = (have && local_best == gmax) ? (lane + (bslot << 5u)) : 0xffffffffu;
+    return qs_min_u32(qs_simd_min_u32_fast(cand), limit - 1u);
+}
+
 // Single-owner IEEE-754 order-preserving f32 <-> u32 key bijection.
 // Shared by `pr2_sampling_cores.qkh.hpp` (SMP-05) and fusion `RowBoundedTopKMapCore`.
 QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_ord(float x) {
