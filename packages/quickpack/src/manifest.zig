@@ -2187,10 +2187,15 @@ fn isSafePinnedFilePath(p: []const u8) bool {
     return true;
 }
 
+fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (haystack.len < needle.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
 fn pinnedPathsOverlap(a_path: []const u8, b_path: []const u8) bool {
-    if (std.mem.eql(u8, a_path, b_path)) return true;
-    if (a_path.len < b_path.len and std.mem.startsWith(u8, b_path, a_path) and b_path[a_path.len] == '/') return true;
-    if (b_path.len < a_path.len and std.mem.startsWith(u8, a_path, b_path) and a_path[b_path.len] == '/') return true;
+    if (std.ascii.eqlIgnoreCase(a_path, b_path)) return true;
+    if (a_path.len < b_path.len and startsWithIgnoreCase(b_path, a_path) and b_path[a_path.len] == '/') return true;
+    if (b_path.len < a_path.len and startsWithIgnoreCase(a_path, b_path) and a_path[b_path.len] == '/') return true;
     return false;
 }
 

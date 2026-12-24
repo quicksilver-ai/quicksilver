@@ -28,11 +28,13 @@ const store_tests = @import("store_tests.zig");
 const receipt_tests = @import("receipt.zig");
 const global_store_tests = @import("global_store.zig");
 const resolution_mod = @import("resolution.zig");
+const project_lock = @import("project_lock.zig");
 
 comptime {
     _ = receipt_tests;
     _ = global_store_tests;
     _ = resolution_mod;
+    _ = project_lock;
 }
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
@@ -3347,7 +3349,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(stage1);
     try Helpers.writeGen(alloc, io, stage1, "gen1");
     {
-        var g1 = try activation.Generation.open(alloc, io, cfg);
+        var g1 = try activation.Generation.openWrite(alloc, io, cfg);
         defer g1.deinit();
         try std.testing.expect((try g1.lock()) == null);
         const res = g1.publish(stage1, .{ .replace = .{ .bytes = "gen1" } });
@@ -3367,7 +3369,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(stage2);
     try Helpers.writeGen(alloc, io, stage2, "gen2");
     {
-        var g2 = try activation.Generation.open(alloc, io, cfg);
+        var g2 = try activation.Generation.openWrite(alloc, io, cfg);
         defer g2.deinit();
         try std.testing.expectEqualStrings("gen1", (try g2.lock()).?);
         const res = g2.publishWithHooks(stage2, .{ .replace = .{ .bytes = "gen2" } }, .{ .on_crash_pending = Helpers.abort });
@@ -3376,7 +3378,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
         try std.testing.expectError(error.PublishNotCommitted, g2.writeManifest("should-not-write"));
     }
     {
-        var rec = try activation.Generation.open(alloc, io, cfg);
+        var rec = try activation.Generation.openWrite(alloc, io, cfg);
         defer rec.deinit();
         try std.testing.expectEqualStrings("gen1", (try rec.lock()).?);
     }
@@ -3386,14 +3388,14 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
 
     // (c) Crash at exchanged (healthy live): outcome .recovery_required; Generation.open verifies gen2 and commits ext_lock.
     {
-        var g2 = try activation.Generation.open(alloc, io, cfg);
+        var g2 = try activation.Generation.openWrite(alloc, io, cfg);
         defer g2.deinit();
         const res = g2.publishWithHooks(stage2, .{ .replace = .{ .bytes = "gen2" } }, .{ .on_crash_exchanged = Helpers.abort });
         try std.testing.expectEqual(activation.Generation.Outcome.recovery_required, res.outcome);
         try std.testing.expectEqual(error.SimulatedCrash, res.err.?);
     }
     {
-        var rec = try activation.Generation.open(alloc, io, cfg);
+        var rec = try activation.Generation.openWrite(alloc, io, cfg);
         defer rec.deinit();
         try std.testing.expectEqualStrings("gen2", (try rec.lock()).?);
     }
@@ -3409,7 +3411,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(prior_lock_file);
     try activation.writeFileDurable(alloc, io, prior_lock_file, "gen2");
     {
-        var g3 = try activation.Generation.open(alloc, io, cfg);
+        var g3 = try activation.Generation.openWrite(alloc, io, cfg);
         defer g3.deinit();
         const res = g3.publishWithHooks(
             stage3,
@@ -3420,7 +3422,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     }
     try cwd.writeFile(io, .{ .sub_path = live_data, .data = "corrupted" });
     {
-        var rec = try activation.Generation.open(alloc, io, cfg);
+        var rec = try activation.Generation.openWrite(alloc, io, cfg);
         defer rec.deinit();
         try std.testing.expectEqualStrings("gen2", (try rec.lock()).?);
     }
@@ -3435,7 +3437,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(stage4);
     try Helpers.writeGen(alloc, io, stage4, "gen4");
     {
-        var g4 = try activation.Generation.open(alloc, io, cfg);
+        var g4 = try activation.Generation.openWrite(alloc, io, cfg);
         defer g4.deinit();
         activation.test_post_exchange_hook = Helpers.failAfterExchange;
         defer activation.test_post_exchange_hook = null;
@@ -3446,7 +3448,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     _ = try cwd.statFile(io, pending_path, .{});
     _ = try cwd.statFile(io, journal_path, .{});
     {
-        var rec = try activation.Generation.open(alloc, io, cfg);
+        var rec = try activation.Generation.openWrite(alloc, io, cfg);
         defer rec.deinit();
         try std.testing.expectEqualStrings("gen4", (try rec.lock()).?);
     }
@@ -3461,7 +3463,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(stage5);
     try Helpers.writeGen(alloc, io, stage5, "gen5");
     {
-        var g5 = try activation.Generation.open(alloc, io, cfg);
+        var g5 = try activation.Generation.openWrite(alloc, io, cfg);
         defer g5.deinit();
         activation.test_post_move_hook = Helpers.failAfterCommitMove;
         defer activation.test_post_move_hook = null;
@@ -3476,7 +3478,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(ext_f);
     try std.testing.expectEqualStrings("gen5", ext_f);
     {
-        var rec = try activation.Generation.open(alloc, io, cfg);
+        var rec = try activation.Generation.openWrite(alloc, io, cfg);
         defer rec.deinit();
         try std.testing.expectEqualStrings("gen5", (try rec.lock()).?);
     }
@@ -3487,7 +3489,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(stage6);
     try Helpers.writeGen(alloc, io, stage6, "gen5");
     {
-        var g6 = try activation.Generation.open(alloc, io, cfg);
+        var g6 = try activation.Generation.openWrite(alloc, io, cfg);
         defer g6.deinit();
         activation.test_post_delete_hook = Helpers.failAfterCommitDelete;
         defer activation.test_post_delete_hook = null;
@@ -3512,7 +3514,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     defer alloc.free(live_z);
     try fsopen.exchangeZ(stage7, live_z);
     {
-        var rec = try activation.Generation.open(alloc, io, cfg);
+        var rec = try activation.Generation.openWrite(alloc, io, cfg);
         defer rec.deinit();
         try std.testing.expectEqualStrings("gen7", (try rec.lock()).?);
     }
@@ -3623,7 +3625,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     }
     // Recover via Generation.open; .qpk-previous must still resolve and gc.collect must succeed.
     {
-        var rec = try fetcher.openGeneration(alloc, io);
+        var rec = try fetcher.openGenerationWrite(alloc, io);
         defer rec.deinit();
     }
     const prev_p05 = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
@@ -3661,7 +3663,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     _ = try cwd.statFile(io, ".qpk-history/pending", .{});
     _ = try cwd.statFile(io, ".qpk-history/journal", .{});
     {
-        var rec = try fetcher.openGeneration(alloc, io);
+        var rec = try fetcher.openGenerationWrite(alloc, io);
         defer rec.deinit();
     }
     const prev_unk = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
@@ -3800,7 +3802,7 @@ test "quickpack.fetcher: sha256Path covers symlinks, nested .git, file modes, de
     try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.sha256Path(alloc, deep));
 }
 
-test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink, FIFO, and non-dir history" {
+test "quickpack.project_lock: hasPendingRecovery handles missing, regular, symlink, FIFO, and non-dir history" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -3811,45 +3813,45 @@ test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink
     defer alloc.free(root);
     const missing_hist = try std.fmt.allocPrint(alloc, "{s}/does-not-exist", .{root});
     defer alloc.free(missing_hist);
-    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, missing_hist));
+    try std.testing.expect(!(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, missing_hist)));
 
-    // Non-directory history_rel -> true (ENOTDIR is refused, never absent).
+    // Non-directory history_rel -> fails closed with IoFailed (never treated as absent).
     const file_hist = try std.fmt.allocPrint(alloc, "{s}/not-a-dir", .{root});
     defer alloc.free(file_hist);
     try cwd.writeFile(io, .{ .sub_path = file_hist, .data = "x" });
-    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, file_hist));
+    try std.testing.expectError(project_lock.LockError.IoFailed, project_lock.hasPendingRecovery(alloc, fsopen.CWD, file_hist));
 
     // Empty history dir -> false.
     const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
     defer alloc.free(hist);
     try cwd.createDirPath(io, hist);
-    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
+    try std.testing.expect(!(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, hist)));
 
-    // Symlinked history_rel -> true (fail closed so recovery/open refuses symlink).
+    // Symlinked history_rel -> fails closed with PathEscape.
     const sym_hist = try std.fmt.allocPrint(alloc, "{s}/sym-history", .{root});
     defer alloc.free(sym_hist);
     try cwd.symLink(io, ".qpk-history", sym_hist, .{});
-    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, sym_hist));
+    try std.testing.expectError(project_lock.LockError.PathEscape, project_lock.hasPendingRecovery(alloc, fsopen.CWD, sym_hist));
 
     // Regular pending file -> true, then removed -> false.
     const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
     defer alloc.free(pending);
     try cwd.writeFile(io, .{ .sub_path = pending, .data = "p" });
-    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
+    try std.testing.expect(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, pending);
-    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
+    try std.testing.expect(!(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, hist)));
 
     // Regular journal file -> true, then removed -> false.
     const journal = try std.fmt.allocPrint(alloc, "{s}/journal", .{hist});
     defer alloc.free(journal);
     try cwd.writeFile(io, .{ .sub_path = journal, .data = "j" });
-    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
+    try std.testing.expect(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, journal);
-    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
+    try std.testing.expect(!(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, hist)));
 
     // Dangling symlink pending -> true (no-follow stat sees the symlink itself).
     try cwd.symLink(io, "nonexistent-target", pending, .{});
-    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
+    try std.testing.expect(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, pending);
 
     // FIFO pending -> true without blocking.
@@ -3859,17 +3861,17 @@ test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
     try std.testing.expectEqual(@as(c_int, 0), c_fifo.mkfifo(pending_z.ptr, 0o600));
-    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
+    try std.testing.expect(try project_lock.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, pending);
 
     // Anchored history_rel below an opened root dir -> false when empty, true when journal exists (even dangling symlink).
     var root_dir = try fsopen.openDir(alloc, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
     defer root_dir.close();
-    try std.testing.expect(!activation.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history"));
+    try std.testing.expect(!(try project_lock.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history")));
     try cwd.symLink(io, "missing-journal-target", journal, .{});
-    try std.testing.expect(activation.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history"));
+    try std.testing.expect(try project_lock.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history"));
     try cwd.deleteFile(io, journal);
-    try std.testing.expect(!activation.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history"));
+    try std.testing.expect(!(try project_lock.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history")));
 }
 
 test "quickpack.activation: journalPathBelowHistory normalizes project, absolute runtime, and realpath forms and rejects escapes" {
@@ -3993,7 +3995,7 @@ test "quickpack.activation: ScanView preserves refused live store while Generati
     // Without pending: Generation.open refuses symlinked live dir (T3b), while openScanView
     // returns a read-only ScanView exposing lock() -> IsSymlink (L01) and manifest() -> real bytes
     // (T3); live-store classification is owned exclusively by `store.Store.open`.
-    try std.testing.expectError(error.PathEscape, activation.Generation.open(alloc, io, cfg));
+    try std.testing.expectError(error.PathEscape, activation.Generation.openWrite(alloc, io, cfg));
     {
         var view = try activation.Generation.openScanView(alloc, io, cfg);
         defer view.deinit();
@@ -4007,7 +4009,7 @@ test "quickpack.activation: ScanView preserves refused live store while Generati
     const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
     defer alloc.free(pending);
     try cwd.writeFile(io, .{ .sub_path = pending, .data = "pending-keep" });
-    try std.testing.expectError(error.RecoveryRequired, activation.Generation.open(alloc, io, cfg));
+    try std.testing.expectError(error.RecoveryRequired, activation.Generation.openWrite(alloc, io, cfg));
     try std.testing.expectError(error.RecoveryRequired, activation.Generation.openScanView(alloc, io, cfg));
     const after_pending = try cwd.readFileAlloc(io, pending, alloc, .limited(64));
     defer alloc.free(after_pending);
@@ -4059,7 +4061,7 @@ test "#976: mode-000 live dir refuses Generation.open (IoFailed), allows openSca
 
     // Without pending: Generation.open refuses mode-000 live dir with IoFailed; openScanView succeeds
     // so `qpk scan` can report the unreadable store as a HIGH finding via store.Store.open.
-    try std.testing.expectError(error.IoFailed, activation.Generation.open(alloc, io, cfg));
+    try std.testing.expectError(error.IoFailed, activation.Generation.openWrite(alloc, io, cfg));
     {
         var view = try activation.Generation.openScanView(alloc, io, cfg);
         defer view.deinit();
@@ -11850,7 +11852,7 @@ test "qpk publication class (T7): post-rename fsync fault in setPin returns .com
 
     // Select v1 cleanly first.
     {
-        var gen = try fetcher.openGeneration(alloc, io);
+        var gen = try fetcher.openGenerationWrite(alloc, io);
         defer gen.deinit();
         try runtime_mod.useVersion(alloc, io, home_env, "v1", &gen);
     }
@@ -11869,7 +11871,7 @@ test "qpk publication class (T7): post-rename fsync fault in setPin returns .com
 
     // 1. Direct Generation.setPin with post-rename fsync fault returns .committed + error.SyncFailed.
     {
-        var gen = try fetcher.openGeneration(alloc, io);
+        var gen = try fetcher.openGenerationWrite(alloc, io);
         defer gen.deinit();
         Hook.calls = 0;
         activation.test_post_move_hook = Hook.failOnPin;
@@ -11881,7 +11883,7 @@ test "qpk publication class (T7): post-rename fsync fault in setPin returns .com
     }
     // Reset pin back to v1 and exercise full useVersion order rule under post-rename fsync fault.
     {
-        var gen = try fetcher.openGeneration(alloc, io);
+        var gen = try fetcher.openGenerationWrite(alloc, io);
         defer gen.deinit();
         const reset_res = gen.setPin(v1_target);
         try std.testing.expectEqual(activation.Generation.Outcome.committed, reset_res.outcome);
@@ -11891,7 +11893,7 @@ test "qpk publication class (T7): post-rename fsync fault in setPin returns .com
     // 2. runtime.useVersion v2 under post-rename fsync fault: pin moves to v2, error returned,
     //    and `~/.quickpack/current` is NOT switched (stays v1; setCurrent not called).
     {
-        var gen = try fetcher.openGeneration(alloc, io);
+        var gen = try fetcher.openGenerationWrite(alloc, io);
         defer gen.deinit();
         Hook.calls = 0;
         activation.test_post_move_hook = Hook.failOnPin;
@@ -11911,7 +11913,7 @@ test "qpk publication class (T7): post-rename fsync fault in setPin returns .com
 
     // 3. Generation.setPin refuses when publish_state == .failed.
     {
-        var gen = try fetcher.openGeneration(alloc, io);
+        var gen = try fetcher.openGenerationWrite(alloc, io);
         defer gen.deinit();
         gen.publish_state = .failed;
         const refused = gen.setPin(v1_target);
@@ -14064,10 +14066,12 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
             }
         }
         try std.testing.expect(hf_sub_name != null);
-        const cfg_part = try std.fmt.allocPrint(alloc, "{s}/{s}/config.json.part", .{ partial_root, hf_sub_name.? });
+        const cfg_part_rel = fetcher.hfPartRelPath("config.json");
+        const cfg_part = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}", .{ partial_root, hf_sub_name.?, &cfg_part_rel });
         defer alloc.free(cfg_part);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_part, .data = "CORRUPT!" });
-        const tok_part = try std.fmt.allocPrint(alloc, "{s}/{s}/tokenizer.json.part", .{ partial_root, hf_sub_name.? });
+        const tok_part_rel = fetcher.hfPartRelPath("tokenizer.json");
+        const tok_part = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}", .{ partial_root, hf_sub_name.?, &tok_part_rel });
         defer alloc.free(tok_part);
         try std.Io.Dir.cwd().writeFile(io, .{
             .sub_path = tok_part,
@@ -14309,7 +14313,7 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
         const foreign = try alloc.alloc(u8, config_bytes.len);
         defer alloc.free(foreign);
         @memset(foreign, 'X');
-        const planted = try std.fmt.allocPrint(alloc, "{s}/{s}/config.json", .{ partial_root, hf_sub.? });
+        const planted = try std.fmt.allocPrint(alloc, "{s}/{s}/tree/config.json", .{ partial_root, hf_sub.? });
         defer alloc.free(planted);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = planted, .data = foreign });
 
@@ -14895,4 +14899,904 @@ test "E2E Bug 5: HashMismatch preflight diagnostic names package and recovery co
     try std.testing.expect(std.mem.indexOf(u8, msg, "HashMismatch") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "qpk verify") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "qpk clean && qpk install --frozen") != null);
+}
+
+test "#1522: SIGKILLed parent leaves orphan curl holding project LOCK_EX until curl exits" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const tools = @import("tools.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    // Local loopback HTTP server that signals readiness once curl starts reading, then holds
+    // the connection open until `/__release__` is requested.
+    const port_file = try std.fmt.allocPrint(a, "{s}/port.txt", .{root_abs});
+    defer a.free(port_file);
+    const connected_file = try std.fmt.allocPrint(a, "{s}/connected.txt", .{root_abs});
+    defer a.free(connected_file);
+    const srv_py = try std.fmt.allocPrint(a, "{s}/slow_srv.py", .{root_abs});
+    defer a.free(srv_py);
+    const py = try std.fmt.allocPrint(a,
+        \\import http.server, sys, threading
+        \\ev = threading.Event()
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *a): pass
+        \\    def do_GET(self):
+        \\        if self.path == "/__release__":
+        \\            ev.set()
+        \\            self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+        \\        elif self.path == "/slow":
+        \\            self.send_response(200); self.send_header("Content-Length", "10"); self.end_headers()
+        \\            self.wfile.write(b"12345"); self.wfile.flush()
+        \\            open(sys.argv[2], "w").write("1")
+        \\            ev.wait(timeout=15)
+        \\            try:
+        \\                self.wfile.write(b"67890"); self.wfile.flush()
+        \\            except OSError:
+        \\                pass
+        \\        else:
+        \\            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+        \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\s.serve_forever()
+    , .{});
+    defer a.free(py);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
+
+    var srv_child = try std.process.spawn(io, .{
+        .argv = &.{ "python3", srv_py, port_file, connected_file },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer srv_child.kill(io);
+
+    var port_str: ?[]u8 = null;
+    defer if (port_str) |ps| a.free(ps);
+    var tries: usize = 0;
+    while (tries < 400) : (tries += 1) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
+            port_str = s;
+            break;
+        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(port_str != null);
+    const port = std.mem.trim(u8, port_str.?, " \t\r\n");
+    const dl_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}/slow", .{port});
+    defer a.free(dl_url);
+    const rel_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}/__release__", .{port});
+    defer a.free(rel_url);
+    const out_file = try std.fmt.allocPrint(a, "{s}/slow.part", .{root_abs});
+    defer a.free(out_file);
+
+    // Fork a child process simulating `qpk`: acquires LOCK_EX on `.qpk-history/.lock`
+    // and launches `.hf_download` (`curl`) inheriting the lock fd.
+    const c_proc = struct {
+        extern "c" fn fork() std.c.pid_t;
+        extern "c" fn _exit(status: c_int) noreturn;
+    };
+    const pid = c_proc.fork();
+    if (pid == 0) {
+        var root_d = fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 }) catch c_proc._exit(2);
+        var lock = project_lock.acquireWrite(a, root_d.fd, project_lock.DEFAULT_HISTORY_REL, project_lock.DEFAULT_HISTORY_REL) catch c_proc._exit(3);
+        _ = tools.runVoid(a, io, .hf_download, .{
+            .url = dl_url,
+            .out_path = out_file,
+            .inherit_lock_fd = lock.fd,
+            .env_lookup = .{},
+        }) catch {};
+        lock.release();
+        root_d.close();
+        c_proc._exit(0);
+    }
+    try std.testing.expect(pid > 0);
+
+    // Wait until curl is actively streaming bytes from the server.
+    var saw_connected = false;
+    tries = 0;
+    while (tries < 400) : (tries += 1) {
+        if (std.Io.Dir.cwd().statFile(io, connected_file, .{})) |_| {
+            saw_connected = true;
+            break;
+        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(saw_connected);
+
+    // SIGKILL the simulated `qpk` parent while `curl` is mid-download, and reap it!
+    _ = std.c.kill(pid, std.c.SIG.KILL);
+    var status: c_int = 0;
+    while (std.c.waitpid(pid, &status, 0) < 0) {}
+
+    // Even though the `qpk` parent is dead and reaped, the orphan `curl` MUST still hold LOCK_EX!
+    const hist_path = try std.fmt.allocPrint(a, "{s}/.qpk-history", .{root_abs});
+    defer a.free(hist_path);
+    var hdir = try fsopen.openDir(a, fsopen.CWD, hist_path, .{ .source = .typed, .max_bytes = 0 });
+    defer hdir.close();
+    const probe_fd = (try fsopen.openLockFileAt(a, hdir.fd, project_lock.LOCK_FILE_NAME, false)).?;
+    defer _ = std.c.close(probe_fd);
+    try std.testing.expect(!(try fsopen.flockTry(probe_fd, true)));
+
+    // Release the HTTP stream so the orphan `curl` finishes and exits; LOCK_EX must then become free!
+    var rel_res = try tools.run(a, io, .hf_api, .{ .url = rel_url, .env_lookup = .{} });
+    rel_res.deinit(a);
+    var unlocked = false;
+    tries = 0;
+    while (tries < 200) : (tries += 1) {
+        if (try fsopen.flockTry(probe_fd, true)) {
+            unlocked = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(unlocked);
+}
+
+test "#1522: mid-read lock creation retries unlocked openRead and lookup under LOCK_SH (ok and error)" {
+    const lookup = @import("lookup.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    const HookState = struct {
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        root_fd: fsopen.Fd,
+        yaml_path: ?[]const u8 = null,
+        yaml_v2: ?[]const u8 = null,
+        lock_path: []const u8,
+        lock_v2: []const u8,
+        fired: usize = 0,
+
+        fn onAfterUnlockedRead(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.fired += 1;
+            var wlock = project_lock.acquireWrite(
+                self.alloc,
+                self.root_fd,
+                project_lock.DEFAULT_HISTORY_REL,
+                project_lock.DEFAULT_HISTORY_REL,
+            ) catch unreachable;
+            defer wlock.release();
+            if (self.yaml_path) |yp| {
+                std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = yp, .data = self.yaml_v2.? }) catch unreachable;
+            }
+            std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = self.lock_path, .data = self.lock_v2 }) catch unreachable;
+        }
+    };
+
+    const lock_v1 =
+        \\version: 5
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    build_mode: build
+        \\    resolution: null
+        \\    provided_backends:
+        \\      - metal
+        \\    packages: {}
+        \\
+    ;
+    const lock_v2 =
+        \\version: 5
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    build_mode: build
+        \\    resolution: null
+        \\    provided_backends:
+        \\      - cuda
+        \\      - metal
+        \\    packages: {}
+        \\
+    ;
+
+    // Case A: `activation.Generation.openRead` starts unlocked (no `.qpk-history/.lock`),
+    // a first writer creates `.lock` and updates `quickpack.yaml` + `quickpack.lock` mid-read;
+    // `openRead` must retry under LOCK_SH and return the post-change bytes while holding LOCK_SH.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer a.free(root_rel);
+        const yaml_p = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{root_rel});
+        defer a.free(yaml_p);
+        const lock_p = try std.fmt.allocPrint(a, "{s}/quickpack.lock", .{root_rel});
+        defer a.free(lock_p);
+        try tmp.dir.createDirPath(io, ".quickpack");
+        try cwd.writeFile(io, .{ .sub_path = yaml_p, .data = "package:\n  name: v1\n" });
+        try cwd.writeFile(io, .{ .sub_path = lock_p, .data = lock_v1 });
+
+        var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .project, .max_bytes = 0 });
+        defer root_dir.close();
+
+        var hstate = HookState{
+            .alloc = a,
+            .io = io,
+            .root_fd = root_dir.fd,
+            .yaml_path = yaml_p,
+            .yaml_v2 = "package:\n  name: v2\n",
+            .lock_path = lock_p,
+            .lock_v2 = lock_v2,
+        };
+        project_lock.test_after_unlocked_read_ctx = &hstate;
+        project_lock.test_after_unlocked_read_hook = HookState.onAfterUnlockedRead;
+        defer {
+            project_lock.test_after_unlocked_read_hook = null;
+            project_lock.test_after_unlocked_read_ctx = null;
+        }
+
+        const cfg = activation.JournalConfig{
+            .anchor_fd = root_dir.fd,
+            .anchor_path = root_rel,
+            .history_rel = project_lock.DEFAULT_HISTORY_REL,
+            .live_rel = ".quickpack",
+            .marker_name = ".qpk-lock",
+            .external_target = "quickpack.lock",
+            .manifest_target = "quickpack.yaml",
+            .verify_fn = struct {
+                fn v(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8) anyerror!void {}
+            }.v,
+        };
+        var gen = try activation.Generation.openRead(a, io, cfg);
+        defer gen.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), hstate.fired);
+        try std.testing.expect(gen.lockFd() != null);
+        try std.testing.expectEqualStrings("package:\n  name: v2\n", (try gen.manifest()).?);
+        try std.testing.expectEqualStrings(lock_v2, (try gen.lock()).?);
+    }
+
+    // Case B: `lookup.lockProvidedBackends` starts unlocked (ok result on attempt 0),
+    // writer creates `.lock` and publishes `lock_v2` mid-read -> must retry and return `["cuda", "metal"]`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root_abs);
+        const lock_p = try std.fmt.allocPrint(a, "{s}/quickpack.lock", .{root_abs});
+        defer a.free(lock_p);
+        try cwd.writeFile(io, .{ .sub_path = lock_p, .data = lock_v1 });
+
+        var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
+        defer root_dir.close();
+
+        var hstate = HookState{
+            .alloc = a,
+            .io = io,
+            .root_fd = root_dir.fd,
+            .lock_path = lock_p,
+            .lock_v2 = lock_v2,
+        };
+        project_lock.test_after_unlocked_read_ctx = &hstate;
+        project_lock.test_after_unlocked_read_hook = HookState.onAfterUnlockedRead;
+        defer {
+            project_lock.test_after_unlocked_read_hook = null;
+            project_lock.test_after_unlocked_read_ctx = null;
+        }
+
+        const backends = try lookup.lockProvidedBackends(a, io, root_abs);
+        defer lookup.freeStringSlice(a, backends);
+        try std.testing.expectEqual(@as(usize, 1), hstate.fired);
+        try std.testing.expectEqual(@as(usize, 2), backends.len);
+        try std.testing.expectEqualStrings("cuda", backends[0]);
+        try std.testing.expectEqualStrings("metal", backends[1]);
+    }
+
+    // Case C: `lookup.lockProvidedBackends` starts unlocked on a torn project (no `quickpack.lock` yet,
+    // so attempt 0 returns `error.LockfileMissing`), writer creates `.lock` and publishes `lock_v2` mid-read
+    // -> error path must ALSO re-check `lockAppeared` and retry under LOCK_SH, returning `["cuda", "metal"]`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root_abs);
+        const lock_p = try std.fmt.allocPrint(a, "{s}/quickpack.lock", .{root_abs});
+        defer a.free(lock_p);
+
+        var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
+        defer root_dir.close();
+
+        var hstate = HookState{
+            .alloc = a,
+            .io = io,
+            .root_fd = root_dir.fd,
+            .lock_path = lock_p,
+            .lock_v2 = lock_v2,
+        };
+        project_lock.test_after_unlocked_read_ctx = &hstate;
+        project_lock.test_after_unlocked_read_hook = HookState.onAfterUnlockedRead;
+        defer {
+            project_lock.test_after_unlocked_read_hook = null;
+            project_lock.test_after_unlocked_read_ctx = null;
+        }
+
+        const backends = try lookup.lockProvidedBackends(a, io, root_abs);
+        defer lookup.freeStringSlice(a, backends);
+        try std.testing.expectEqual(@as(usize, 1), hstate.fired);
+        try std.testing.expectEqual(@as(usize, 2), backends.len);
+        try std.testing.expectEqualStrings("cuda", backends[0]);
+        try std.testing.expectEqualStrings("metal", backends[1]);
+    }
+}
+
+test "#1523 item 2: preserve .part on transient/503 error during resume, reset only on HTTP 416" {
+    const tools = @import("tools.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const commit_main = "1111111111111111111111111111111111111111";
+    const payload = try a.alloc(u8, 65536);
+    defer a.free(payload);
+    for (payload, 0..) |*b, idx| b.* = @truncate((idx * 31 + 7) & 0xff);
+    var raw_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &raw_sha, .{});
+    const payload_sha = std.fmt.bytesToHex(raw_sha, .lower);
+
+    const payload_file = try std.fmt.allocPrint(a, "{s}/payload.bin", .{root_abs});
+    defer a.free(payload_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = payload_file, .data = payload });
+
+    const port_file = try std.fmt.allocPrint(a, "{s}/port.txt", .{root_abs});
+    defer a.free(port_file);
+    const srv_py = try std.fmt.allocPrint(a, "{s}/item2_srv.py", .{root_abs});
+    defer a.free(srv_py);
+
+    const py =
+        \\import http.server, json, sys
+        \\DATA = open(sys.argv[2], "rb").read()
+        \\COMMIT = "1111111111111111111111111111111111111111"
+        \\STATE = {"mode": "drop16k", "log": []}
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *args): pass
+        \\    def do_GET(self):
+        \\        if self.path.startswith("/__mode__/"):
+        \\            STATE["mode"] = self.path.split("/__mode__/", 1)[1]
+        \\            self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+        \\            return
+        \\        if self.path == "/__clear__":
+        \\            STATE["log"] = []
+        \\            self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+        \\            return
+        \\        if self.path == "/__log__":
+        \\            body = json.dumps(STATE["log"]).encode()
+        \\            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        \\            return
+        \\        if self.path.startswith(f"/api/models/org/item2/tree/{COMMIT}"):
+        \\            body = json.dumps([{"type": "file", "path": "model.bin", "size": len(DATA)}]).encode()
+        \\            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        \\            return
+        \\        if self.path == f"/org/item2/resolve/{COMMIT}/model.bin":
+        \\            rng = self.headers.get("Range")
+        \\            mode = STATE["mode"]
+        \\            STATE["log"].append({"range": rng, "mode": mode})
+        \\            if mode == "drop16k":
+        \\                self.send_response(200); self.send_header("Content-Length", str(len(DATA))); self.end_headers()
+        \\                self.wfile.write(DATA[:16384]); self.wfile.flush()
+        \\                self.close_connection = True
+        \\                return
+        \\            if mode == "fail503":
+        \\                self.send_response(503); self.send_header("Content-Length", "0"); self.end_headers()
+        \\                return
+        \\            if mode == "fail416_once" and rng:
+        \\                STATE["mode"] = "ok"
+        \\                self.send_response(416); self.send_header("Content-Length", "0"); self.end_headers()
+        \\                return
+        \\            if rng and rng.startswith("bytes="):
+        \\                off = int(rng.split("=", 1)[1].split("-", 1)[0])
+        \\                chunk = DATA[off:]
+        \\                self.send_response(206)
+        \\                self.send_header("Content-Range", f"bytes {off}-{len(DATA)-1}/{len(DATA)}")
+        \\                self.send_header("Content-Length", str(len(chunk)))
+        \\                self.end_headers()
+        \\                self.wfile.write(chunk)
+        \\                return
+        \\            self.send_response(200); self.send_header("Content-Length", str(len(DATA))); self.end_headers(); self.wfile.write(DATA)
+        \\            return
+        \\        self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+        \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\s.serve_forever()
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
+
+    var srv = try std.process.spawn(io, .{
+        .argv = &.{ "python3", srv_py, port_file, payload_file },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer srv.kill(io);
+
+    var port_str: ?[]u8 = null;
+    defer if (port_str) |ps| a.free(ps);
+    var tries: usize = 0;
+    while (tries < 400) : (tries += 1) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
+            port_str = s;
+            break;
+        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(port_str != null);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    defer a.free(base_url);
+
+    const yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: item2-test
+        \\  version: 0.1.0
+        \\weights:
+        \\  m:
+        \\    source: hf://org/item2@{s}
+        \\    files:
+        \\      model.bin: {s}
+        \\
+    , .{ commit_main, payload_sha });
+    defer a.free(yaml);
+    var m = try manifest.Manifest.parseFromYaml(a, yaml);
+    defer m.deinit();
+    const dep = &m.deps.items[0];
+    const triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" };
+
+    // Part A: 16 KiB partial downloaded -> resume hits HTTP 503 -> MUST preserve .part (no byte-0 retry!)
+    //         and next run with mode=ok MUST resume from bytes=16384-.
+    const store_a = try std.fmt.allocPrint(a, "{s}/store_a", .{root_abs});
+    defer a.free(store_a);
+    try std.testing.expectError(
+        fetcher.FetchError.Exited,
+        fetcher.installDepWithOptions(a, io, dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_a,
+            .hf_api_base = base_url,
+        }),
+    );
+
+    const u_503 = try std.fmt.allocPrint(a, "{s}/__mode__/fail503", .{base_url});
+    defer a.free(u_503);
+    var r1 = try tools.run(a, io, .hf_api, .{ .url = u_503, .env_lookup = .{} });
+    r1.deinit(a);
+    const u_clr = try std.fmt.allocPrint(a, "{s}/__clear__", .{base_url});
+    defer a.free(u_clr);
+    var r2 = try tools.run(a, io, .hf_api, .{ .url = u_clr, .env_lookup = .{} });
+    r2.deinit(a);
+
+    try std.testing.expectError(
+        fetcher.FetchError.Exited,
+        fetcher.installDepWithOptions(a, io, dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_a,
+            .hf_api_base = base_url,
+        }),
+    );
+
+    const u_log = try std.fmt.allocPrint(a, "{s}/__log__", .{base_url});
+    defer a.free(u_log);
+    var rlog1 = try tools.run(a, io, .hf_api, .{ .url = u_log, .env_lookup = .{} });
+    defer rlog1.deinit(a);
+    // Must NOT have unlinked .part and fallen back to an un-ranged byte-0 request!
+    try std.testing.expect(std.mem.indexOf(u8, rlog1.stdout, "\"range\": \"bytes=16384-\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlog1.stdout, "\"range\": null") == null);
+
+    // Now switch server to ok -> must resume from byte 16384 (proving .part survived the 503!).
+    const u_ok = try std.fmt.allocPrint(a, "{s}/__mode__/ok", .{base_url});
+    defer a.free(u_ok);
+    var r3 = try tools.run(a, io, .hf_api, .{ .url = u_ok, .env_lookup = .{} });
+    r3.deinit(a);
+    var r4 = try tools.run(a, io, .hf_api, .{ .url = u_clr, .env_lookup = .{} });
+    r4.deinit(a);
+
+    var le_a = try fetcher.installDepWithOptions(a, io, dep, "metal", .{
+        .target_triple = triple,
+        .store_root = store_a,
+        .hf_api_base = base_url,
+    });
+    defer le_a.deinit(a);
+
+    var rlog2 = try tools.run(a, io, .hf_api, .{ .url = u_log, .env_lookup = .{} });
+    defer rlog2.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, rlog2.stdout, "\"range\": \"bytes=16384-\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlog2.stdout, "\"range\": null") == null);
+
+    // Part B: HTTP 416 Range Not Satisfiable MUST still unlink .part and retry cleanly from byte 0.
+    const store_b = try std.fmt.allocPrint(a, "{s}/store_b", .{root_abs});
+    defer a.free(store_b);
+    const u_drop = try std.fmt.allocPrint(a, "{s}/__mode__/drop16k", .{base_url});
+    defer a.free(u_drop);
+    var r5 = try tools.run(a, io, .hf_api, .{ .url = u_drop, .env_lookup = .{} });
+    r5.deinit(a);
+    try std.testing.expectError(
+        fetcher.FetchError.Exited,
+        fetcher.installDepWithOptions(a, io, dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_b,
+            .hf_api_base = base_url,
+        }),
+    );
+    const u_416 = try std.fmt.allocPrint(a, "{s}/__mode__/fail416_once", .{base_url});
+    defer a.free(u_416);
+    var r6 = try tools.run(a, io, .hf_api, .{ .url = u_416, .env_lookup = .{} });
+    r6.deinit(a);
+    var r7 = try tools.run(a, io, .hf_api, .{ .url = u_clr, .env_lookup = .{} });
+    r7.deinit(a);
+
+    var le_b = try fetcher.installDepWithOptions(a, io, dep, "metal", .{
+        .target_triple = triple,
+        .store_root = store_b,
+        .hf_api_base = base_url,
+    });
+    defer le_b.deinit(a);
+
+    var rlog3 = try tools.run(a, io, .hf_api, .{ .url = u_log, .env_lookup = .{} });
+    defer rlog3.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, rlog3.stdout, "\"mode\": \"fail416_once\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlog3.stdout, "\"range\": null") != null);
+}
+
+test "#1523 item 3: symlinked .partial or hf-* dir fails closed without writing outside" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const outside_dir = try std.fmt.allocPrint(a, "{s}/outside", .{root_abs});
+    defer a.free(outside_dir);
+    try std.Io.Dir.cwd().createDirPath(io, outside_dir);
+
+    const store_a = try std.fmt.allocPrint(a, "{s}/store_a", .{root_abs});
+    defer a.free(store_a);
+    try std.Io.Dir.cwd().createDirPath(io, store_a);
+    const partial_sym = try std.fmt.allocPrint(a, "{s}/.partial", .{store_a});
+    defer a.free(partial_sym);
+    try std.Io.Dir.cwd().symLink(io, outside_dir, partial_sym, .{ .is_directory = true });
+
+    const commit_main = "2222222222222222222222222222222222222222";
+    const yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: item3-test
+        \\  version: 0.1.0
+        \\weights:
+        \\  m:
+        \\    source: hf://org/item3@{s}
+        \\    files:
+        \\      config.json: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\
+    , .{commit_main});
+    defer a.free(yaml);
+    var m = try manifest.Manifest.parseFromYaml(a, yaml);
+    defer m.deinit();
+    const dep = &m.deps.items[0];
+    const triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" };
+
+    // Case A: `.partial` itself is a symlink to `outside/` -> must fail closed with PathEscape before network/writes.
+    try std.testing.expectError(
+        fetcher.FetchError.PathEscape,
+        fetcher.installDepWithOptions(a, io, dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_a,
+            .hf_api_base = "http://127.0.0.1:1",
+        }),
+    );
+
+    // Outside directory must remain completely empty!
+    var odir = try std.Io.Dir.cwd().openDir(io, outside_dir, .{ .iterate = true });
+    defer odir.close(io);
+    var oit = odir.iterate();
+    try std.testing.expect((try oit.next(io)) == null);
+
+    // Case B: `.partial` is a real directory, but `.partial/hf-<repo_tag>-<key>` is a symlink -> PathEscape.
+    const store_b = try std.fmt.allocPrint(a, "{s}/store_b", .{root_abs});
+    defer a.free(store_b);
+    const partial_b = try std.fmt.allocPrint(a, "{s}/.partial", .{store_b});
+    defer a.free(partial_b);
+    try std.Io.Dir.cwd().createDirPath(io, partial_b);
+    const rtag = fetcher.computeHfRepoTag("org/item3", null);
+    const pkey = try fetcher.computeHfPartialKey(a, "org/item3", commit_main, null, dep.files.items, dep.pinned_files.items);
+    const hf_sym = try std.fmt.allocPrint(a, "{s}/hf-{s}-{s}", .{ partial_b, rtag, pkey });
+    defer a.free(hf_sym);
+    try std.Io.Dir.cwd().symLink(io, outside_dir, hf_sym, .{ .is_directory = true });
+
+    try std.testing.expectError(
+        fetcher.FetchError.PathEscape,
+        fetcher.installDepWithOptions(a, io, dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_b,
+            .hf_api_base = "http://127.0.0.1:1",
+        }),
+    );
+}
+
+test "#1523 item 7: pinned foo.part + foo coexist without collision and case-aliases are rejected" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Part A: case-alias collisions in manifest `files:` must be rejected at parse time (APFS safety).
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: case-dup-1
+        \\  version: 0.1.0
+        \\weights:
+        \\  w:
+        \\    source: hf://org/m@3333333333333333333333333333333333333333
+        \\    files:
+        \\      Config.json: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\      config.json: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        \\
+    ));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: case-dup-2
+        \\  version: 0.1.0
+        \\weights:
+        \\  w:
+        \\    source: hf://org/m@3333333333333333333333333333333333333333
+        \\    files:
+        \\      Dir: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\      dir/a.json: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        \\
+    ));
+
+    // Part B: pinned `foo.part` and `foo` in the same HF pack must BOTH install cleanly with exact bytes!
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const commit_main = "3333333333333333333333333333333333333333";
+    const foo_bytes = "real-foo-contents";
+    const part_bytes = "real-foo-dot-part-contents";
+    var foo_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(foo_bytes, &foo_raw, .{});
+    const foo_sha = std.fmt.bytesToHex(foo_raw, .lower);
+    var part_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(part_bytes, &part_raw, .{});
+    const part_sha = std.fmt.bytesToHex(part_raw, .lower);
+
+    const port_file = try std.fmt.allocPrint(a, "{s}/port.txt", .{root_abs});
+    defer a.free(port_file);
+    const srv_py = try std.fmt.allocPrint(a, "{s}/item7_srv.py", .{root_abs});
+    defer a.free(srv_py);
+    const py =
+        \\import http.server, json, sys
+        \\COMMIT = "3333333333333333333333333333333333333333"
+        \\FILES = {"foo": b"real-foo-contents", "foo.part": b"real-foo-dot-part-contents"}
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *args): pass
+        \\    def do_GET(self):
+        \\        if self.path.startswith(f"/api/models/org/item7/tree/{COMMIT}"):
+        \\            body = json.dumps([{"type": "file", "path": k, "size": len(v)} for k, v in FILES.items()]).encode()
+        \\            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        \\            return
+        \\        prefix = f"/org/item7/resolve/{COMMIT}/"
+        \\        if self.path.startswith(prefix):
+        \\            name = self.path[len(prefix):]
+        \\            if name in FILES:
+        \\                b = FILES[name]
+        \\                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        \\                return
+        \\        self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+        \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\s.serve_forever()
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
+
+    var srv = try std.process.spawn(io, .{
+        .argv = &.{ "python3", srv_py, port_file },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer srv.kill(io);
+
+    var port_str: ?[]u8 = null;
+    defer if (port_str) |ps| a.free(ps);
+    var tries: usize = 0;
+    while (tries < 400) : (tries += 1) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
+            port_str = s;
+            break;
+        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(port_str != null);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    defer a.free(base_url);
+
+    // Order `foo.part` BEFORE `foo` so downloading `foo` would clobber `foo.part` if `.part` shared its namespace!
+    const yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: item7-test
+        \\  version: 0.1.0
+        \\weights:
+        \\  w:
+        \\    source: hf://org/item7@{s}
+        \\    files:
+        \\      foo.part: {s}
+        \\      foo: {s}
+        \\
+    , .{ commit_main, part_sha, foo_sha });
+    defer a.free(yaml);
+    var m = try manifest.Manifest.parseFromYaml(a, yaml);
+    defer m.deinit();
+    const store_root = try std.fmt.allocPrint(a, "{s}/store", .{root_abs});
+    defer a.free(store_root);
+
+    var le = try fetcher.installDepWithOptions(a, io, &m.deps.items[0], "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .store_root = store_root,
+        .hf_api_base = base_url,
+    });
+    defer le.deinit(a);
+
+    const p_foo = try std.fmt.allocPrint(a, "{s}/weights/w/foo", .{store_root});
+    defer a.free(p_foo);
+    const got_foo = try std.Io.Dir.cwd().readFileAlloc(io, p_foo, a, .limited(1024));
+    defer a.free(got_foo);
+    const p_part = try std.fmt.allocPrint(a, "{s}/weights/w/foo.part", .{store_root});
+    defer a.free(p_part);
+    const got_part = try std.Io.Dir.cwd().readFileAlloc(io, p_part, a, .limited(1024));
+    defer a.free(got_part);
+    try std.testing.expectEqualStrings(foo_bytes, got_foo);
+    try std.testing.expectEqualStrings(part_bytes, got_part);
+}
+
+test "#1523 item 8: exact HF max_filesize cap post-download rejects +1 byte overshoot and chunked overshoot" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const commit_main = "4444444444444444444444444444444444444444";
+    const commit_extra = "5555555555555555555555555555555555555555";
+    const chunked_body = "0123456789abcdef0123456789abcdef"; // 32 bytes > tree size 16
+    var chunked_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(chunked_body, &chunked_raw, .{});
+    const chunked_sha = std.fmt.bytesToHex(chunked_raw, .lower);
+
+    // SHA-256 of (64 MiB + 1) zero bytes:
+    var h64 = std.crypto.hash.sha2.Sha256.init(.{});
+    const zero_block: [4096]u8 = @splat(0);
+    var rem: usize = fetcher.HF_EXTRA_FILE_MAX_BYTES + 1;
+    while (rem >= zero_block.len) : (rem -= zero_block.len) {
+        h64.update(&zero_block);
+    }
+    if (rem > 0) h64.update(zero_block[0..rem]);
+    var extra_raw: [32]u8 = undefined;
+    h64.final(&extra_raw);
+    const extra_sha = std.fmt.bytesToHex(extra_raw, .lower);
+
+    const port_file = try std.fmt.allocPrint(a, "{s}/port.txt", .{root_abs});
+    defer a.free(port_file);
+    const srv_py = try std.fmt.allocPrint(a, "{s}/item8_srv.py", .{root_abs});
+    defer a.free(srv_py);
+    const py =
+        \\import http.server, json, sys
+        \\C_MAIN = "4444444444444444444444444444444444444444"
+        \\C_EXTRA = "5555555555555555555555555555555555555555"
+        \\EXTRA_LEN = 64 * 1024 * 1024 + 1
+        \\CHUNKED = b"0123456789abcdef0123456789abcdef"
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    protocol_version = "HTTP/1.1"
+        \\    def log_message(self, *args): pass
+        \\    def do_GET(self):
+        \\        if self.path.startswith(f"/api/models/org/item8/tree/{C_MAIN}"):
+        \\            body = json.dumps([{"type": "file", "path": "chunked.bin", "size": 16}]).encode()
+        \\            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        \\            return
+        \\        if self.path == f"/org/item8/resolve/{C_MAIN}/chunked.bin":
+        \\            self.send_response(200)
+        \\            self.send_header("Transfer-Encoding", "chunked")
+        \\            self.end_headers()
+        \\            self.wfile.write(f"{len(CHUNKED):x}\r\n".encode() + CHUNKED + b"\r\n0\r\n\r\n")
+        \\            return
+        \\        if self.path == f"/org/extra/resolve/{C_EXTRA}/big.json":
+        \\            self.send_response(200)
+        \\            self.send_header("Content-Length", str(EXTRA_LEN))
+        \\            self.end_headers()
+        \\            blk = b"\x00" * (1024 * 1024)
+        \\            rem = EXTRA_LEN
+        \\            while rem >= len(blk):
+        \\                self.wfile.write(blk)
+        \\                rem -= len(blk)
+        \\            if rem:
+        \\                self.wfile.write(b"\x00" * rem)
+        \\            return
+        \\        self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+        \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\s.serve_forever()
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
+
+    var srv = try std.process.spawn(io, .{
+        .argv = &.{ "python3", srv_py, port_file },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer srv.kill(io);
+
+    var port_str: ?[]u8 = null;
+    defer if (port_str) |ps| a.free(ps);
+    var tries: usize = 0;
+    while (tries < 400) : (tries += 1) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
+            port_str = s;
+            break;
+        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(port_str != null);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    defer a.free(base_url);
+    const triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" };
+
+    // Case A: chunked response (no Content-Length) sends 32 bytes > tree size 16 -> OutputTooLarge.
+    {
+        const yaml_a = try std.fmt.allocPrint(a,
+            \\package:
+            \\  name: item8-chunked
+            \\  version: 0.1.0
+            \\weights:
+            \\  w:
+            \\    source: hf://org/item8@{s}
+            \\    files:
+            \\      chunked.bin: {s}
+            \\
+        , .{ commit_main, chunked_sha });
+        defer a.free(yaml_a);
+        var m_a = try manifest.Manifest.parseFromYaml(a, yaml_a);
+        defer m_a.deinit();
+        const store_a = try std.fmt.allocPrint(a, "{s}/store_a", .{root_abs});
+        defer a.free(store_a);
+        try std.testing.expectError(
+            fetcher.FetchError.OutputTooLarge,
+            fetcher.installDepWithOptions(a, io, &m_a.deps.items[0], "metal", .{
+                .target_triple = triple,
+                .store_root = store_a,
+                .hf_api_base = base_url,
+            }),
+        );
+    }
+
+    // Case B: extra-repo file sends exact 64 MiB + 1 byte (within curl's +64 KiB redirect headroom) -> OutputTooLarge.
+    {
+        const yaml_b = try std.fmt.allocPrint(a,
+            \\package:
+            \\  name: item8-extra64
+            \\  version: 0.1.0
+            \\weights:
+            \\  w:
+            \\    source: hf://org/item8@{s}
+            \\    files:
+            \\      big.json:
+            \\        source: hf://org/extra@{s}
+            \\        sha256: {s}
+            \\
+        , .{ commit_main, commit_extra, extra_sha });
+        defer a.free(yaml_b);
+        var m_b = try manifest.Manifest.parseFromYaml(a, yaml_b);
+        defer m_b.deinit();
+        const store_b = try std.fmt.allocPrint(a, "{s}/store_b", .{root_abs});
+        defer a.free(store_b);
+        try std.testing.expectError(
+            fetcher.FetchError.OutputTooLarge,
+            fetcher.installDepWithOptions(a, io, &m_b.deps.items[0], "metal", .{
+                .target_triple = triple,
+                .store_root = store_b,
+                .hf_api_base = base_url,
+            }),
+        );
+    }
 }

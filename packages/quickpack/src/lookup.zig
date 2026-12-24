@@ -14,8 +14,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const backend_catalog = @import("backend_catalog");
+const fsopen = @import("fsopen");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
+const project_lock = @import("project_lock.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const target_triple = @import("target_triple.zig");
@@ -58,6 +60,8 @@ pub const LookupError = error{
     LockSectionMissing,
     /// Project manifest (`quickpack.yaml`, patches, or adapters) drifted from lock -> run `qpk lock && qpk install`.
     ResolutionDrift,
+    /// Interrupted `qpk` transaction (`pending`/`journal`) detected -> run `qpk recover`.
+    RecoveryRequired,
     IoFailed,
     FileTooBig,
     OutOfMemory,
@@ -146,6 +150,7 @@ pub fn errorHint(err: anyerror) []const u8 {
         error.LockSectionMissing,
         error.ResolutionDrift,
         => "run `qpk lock && qpk install`",
+        error.RecoveryRequired => "run `qpk recover`",
         else => "check project manifest and `.quickpack/` integrity",
     };
 }
@@ -202,6 +207,54 @@ fn openProjectDir(a: Allocator, project_dir: []const u8, missing_err: LookupErro
         error.PathEscape => error.PathEscape,
         error.IoFailed => error.IoFailed,
     };
+}
+
+/// Single thin adapter delegating all `lookup.zig` read-locking, pending-recovery checks,
+/// and unlocked mid-read retries (on both ok and error results) to `project_lock.readScoped`.
+fn readProjectScoped(
+    comptime T: type,
+    a: Allocator,
+    project_dir: []const u8,
+    missing_err: LookupError,
+    ctx: anytype,
+    comptime readFn: fn (@TypeOf(ctx), Allocator, *const store.Dir) LookupError!T,
+    comptime deinitFn: ?fn (*T, Allocator) void,
+) LookupError!T {
+    var proj_dir = try openProjectDir(a, project_dir, missing_err);
+    defer proj_dir.close();
+
+    const Adapter = struct {
+        proj_dir: *const store.Dir,
+        inner: @TypeOf(ctx),
+
+        fn call(self: @This(), alloc: Allocator) LookupError!T {
+            return readFn(self.inner, alloc, self.proj_dir);
+        }
+    };
+    return project_lock.readScoped(
+        T,
+        LookupError,
+        a,
+        proj_dir.fd,
+        project_lock.DEFAULT_HISTORY_REL,
+        project_lock.DEFAULT_HISTORY_REL,
+        null,
+        Adapter{ .proj_dir = &proj_dir, .inner = ctx },
+        Adapter.call,
+        deinitFn,
+    );
+}
+
+fn deinitStringSlicePtr(s: *[][]u8, a: Allocator) void {
+    freeStringSlice(a, s.*);
+}
+
+fn deinitOptionalEntrypointPtr(ep: *?ResolvedEntrypoint, a: Allocator) void {
+    if (ep.*) |*v| v.deinit(a);
+}
+
+fn deinitOptionalWeightsPtr(ws: *[]OptionalWeight, a: Allocator) void {
+    freeOptionalWeights(a, ws.*);
 }
 
 fn readOptionalProjectManifest(a: Allocator, proj_dir: *const store.Dir) LookupError!?manifest.Manifest {
@@ -272,58 +325,63 @@ pub fn resolvePackage(
 ) LookupError!InstalledPackage {
     _ = io;
     if (!manifest.isSafeName(name)) return error.InvalidName;
-    var opened_st = try store.Store.openOptional(a, project_dir, .live);
-    defer opened_st.deinit(a);
-    const st = switch (opened_st) {
-        .ok => |*s| s,
-        .missing => return error.StoreMissing,
-        .wrong_type => return error.PathEscape,
-        .unreadable => return error.IoFailed,
-    };
+    const Ctx = struct { project_dir: []const u8, kind: DepKind, name: []const u8 };
+    return readProjectScoped(
+        InstalledPackage,
+        a,
+        project_dir,
+        error.StoreMissing,
+        Ctx{ .project_dir = project_dir, .kind = kind, .name = name },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, _: *const store.Dir) LookupError!InstalledPackage {
+                var opened_st = try store.Store.openOptional(alloc, ctx.project_dir, .live);
+                defer opened_st.deinit(alloc);
+                const st = switch (opened_st) {
+                    .ok => |*s| s,
+                    .missing => return error.StoreMissing,
+                    .wrong_type => return error.PathEscape,
+                    .unreadable => return error.IoFailed,
+                };
 
-    var opened_dir = try st.openPackage(kind, name);
-    var dir = switch (opened_dir) {
-        .ok => |d| d,
-        .missing => |*issue| {
-            issue.deinit(a);
-            return error.NotInstalled;
-        },
-        .wrong_type => |*issue| {
-            issue.deinit(a);
-            return error.PathEscape;
-        },
-        .unreadable => |*issue| {
-            issue.deinit(a);
-            return error.IoFailed;
-        },
-    };
-    errdefer dir.close();
+                var opened_dir = try st.openPackage(ctx.kind, ctx.name);
+                var dir = switch (opened_dir) {
+                    .ok => |d| d,
+                    .missing => |*issue| {
+                        issue.deinit(alloc);
+                        return error.NotInstalled;
+                    },
+                    .wrong_type => |*issue| {
+                        issue.deinit(alloc);
+                        return error.PathEscape;
+                    },
+                    .unreadable => |*issue| {
+                        issue.deinit(alloc);
+                        return error.IoFailed;
+                    },
+                };
+                errdefer dir.close();
 
-    const owned_name = try a.dupe(u8, name);
-    errdefer a.free(owned_name);
-    const root_path = try store.packagePath(a, st.root_path, kind, name);
-    return .{
-        .kind = kind,
-        .name = owned_name,
-        .root_path = root_path,
-        .dir = dir,
-    };
+                const owned_name = try alloc.dupe(u8, ctx.name);
+                errdefer alloc.free(owned_name);
+                const root_path = try store.packagePath(alloc, st.root_path, ctx.kind, ctx.name);
+                errdefer alloc.free(root_path);
+                return .{
+                    .kind = ctx.kind,
+                    .name = owned_name,
+                    .root_path = root_path,
+                    .dir = dir,
+                };
+            }
+        }.read,
+        InstalledPackage.deinit,
+    );
 }
 
-/// Lists installed package names under `<project_dir>/.quickpack/<kind>/` in sorted order,
-/// using only the project's `.quickpack/` store (`fsopen` containment; never searches any
-/// global store or process CWD).
-/// - Returns `error.StoreMissing` if `<project_dir>/.quickpack/` does not exist.
-/// - Returns an empty slice if `.quickpack/` exists but `<kind>/` does not exist.
-/// - Fails closed with `error.PathEscape` if `<kind>/` or any entry inside it is a symlink.
-/// Caller frees with `freeStringSlice`.
-pub fn listPackages(
+fn listPackagesUnlocked(
     a: Allocator,
-    io: std.Io,
     project_dir: []const u8,
     kind: DepKind,
 ) LookupError![][]u8 {
-    _ = io;
     var opened_st = try store.Store.openOptional(a, project_dir, .live);
     defer opened_st.deinit(a);
     const st = switch (opened_st) {
@@ -384,6 +442,29 @@ pub fn listPackages(
     return names.toOwnedSlice(a);
 }
 
+pub fn listPackages(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    kind: DepKind,
+) LookupError![][]u8 {
+    _ = io;
+    const Ctx = struct { project_dir: []const u8, kind: DepKind };
+    return readProjectScoped(
+        [][]u8,
+        a,
+        project_dir,
+        error.StoreMissing,
+        Ctx{ .project_dir = project_dir, .kind = kind },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, _: *const store.Dir) LookupError![][]u8 {
+                return listPackagesUnlocked(alloc, ctx.project_dir, ctx.kind);
+            }
+        }.read,
+        deinitStringSlicePtr,
+    );
+}
+
 /// Lists installed packages under `<project_dir>/.quickpack/<kind>/` whose effective manifest
 /// (or consumer `quickpack.yaml` override) declares a matching entrypoint for `endpoint`, in
 /// sorted order. Packages with no matching entrypoint for `endpoint` are skipped; symlink
@@ -398,15 +479,35 @@ pub fn listEntrypointPackages(
     endpoint: []const u8,
 ) LookupError![][]u8 {
     if (!manifest.isSafeEndpointName(endpoint)) return error.InvalidName;
+    const Ctx = struct { io: std.Io, project_dir: []const u8, kind: DepKind, endpoint: []const u8 };
+    return readProjectScoped(
+        [][]u8,
+        a,
+        project_dir,
+        error.StoreMissing,
+        Ctx{ .io = io, .project_dir = project_dir, .kind = kind, .endpoint = endpoint },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError![][]u8 {
+                return listEntrypointPackagesInScope(alloc, ctx.io, ctx.project_dir, proj_dir, ctx.kind, ctx.endpoint);
+            }
+        }.read,
+        deinitStringSlicePtr,
+    );
+}
 
-    const all_names = try listPackages(a, io, project_dir, kind);
+fn listEntrypointPackagesInScope(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    proj_dir: *const store.Dir,
+    kind: DepKind,
+    endpoint: []const u8,
+) LookupError![][]u8 {
+    const all_names = try listPackagesUnlocked(a, project_dir, kind);
     defer freeStringSlice(a, all_names);
     if (all_names.len == 0) return a.alloc([]u8, 0);
 
-    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
-    defer proj_dir.close();
-
-    var proj_manifest_opt = try readOptionalProjectManifest(a, &proj_dir);
+    var proj_manifest_opt = try readOptionalProjectManifest(a, proj_dir);
     defer if (proj_manifest_opt) |*pm| pm.deinit();
 
     var lf_read = lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
@@ -499,11 +600,41 @@ pub fn resolveRootEntrypoint(
     if (expected_name) |n| {
         if (!manifest.isSafeName(n)) return error.InvalidName;
     }
+    const Ctx = struct {
+        project_dir: []const u8,
+        required_kind: ?DepKind,
+        expected_name: ?[]const u8,
+        endpoint: []const u8,
+    };
+    return readProjectScoped(
+        ?ResolvedEntrypoint,
+        a,
+        project_dir,
+        error.StoreMissing,
+        Ctx{
+            .project_dir = project_dir,
+            .required_kind = required_kind,
+            .expected_name = expected_name,
+            .endpoint = endpoint,
+        },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError!?ResolvedEntrypoint {
+                return resolveRootEntrypointInScope(alloc, ctx.project_dir, proj_dir, ctx.required_kind, ctx.expected_name, ctx.endpoint);
+            }
+        }.read,
+        deinitOptionalEntrypointPtr,
+    );
+}
 
-    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
-    defer proj_dir.close();
-
-    var m = (try readOptionalProjectManifest(a, &proj_dir)) orelse return null;
+fn resolveRootEntrypointInScope(
+    a: Allocator,
+    project_dir: []const u8,
+    proj_dir: *const store.Dir,
+    required_kind: ?DepKind,
+    expected_name: ?[]const u8,
+    endpoint: []const u8,
+) LookupError!?ResolvedEntrypoint {
+    var m = (try readOptionalProjectManifest(a, proj_dir)) orelse return null;
     defer m.deinit();
 
     if (required_kind) |rk| {
@@ -563,129 +694,138 @@ pub fn resolveEntrypoint(
 ) LookupError!ResolvedEntrypoint {
     if (!manifest.isSafeName(name)) return error.InvalidName;
     if (!manifest.isSafeEndpointName(endpoint)) return error.InvalidName;
+    const Ctx = struct { io: std.Io, project_dir: []const u8, name: []const u8, endpoint: []const u8 };
+    return readProjectScoped(
+        ResolvedEntrypoint,
+        a,
+        project_dir,
+        error.StoreMissing,
+        Ctx{ .io = io, .project_dir = project_dir, .name = name, .endpoint = endpoint },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError!ResolvedEntrypoint {
+                var proj_manifest_opt = try readOptionalProjectManifest(alloc, proj_dir);
+                defer if (proj_manifest_opt) |*pm| pm.deinit();
 
-    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
-    defer proj_dir.close();
+                var root_matched_without_endpoint = false;
+                if (proj_manifest_opt) |*pm| {
+                    if (pm.name.len > 0 and std.mem.eql(u8, pm.name, ctx.name) and pm.entrypoints.count() > 0) {
+                        if (try resolveRootEntrypointInScope(alloc, ctx.project_dir, proj_dir, null, ctx.name, ctx.endpoint)) |root_ep| {
+                            return root_ep;
+                        }
+                        root_matched_without_endpoint = true;
+                    }
+                }
 
-    var proj_manifest_opt = try readOptionalProjectManifest(a, &proj_dir);
-    defer if (proj_manifest_opt) |*pm| pm.deinit();
+                const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(ctx.name) else null;
 
-    var root_matched_without_endpoint = false;
-    if (proj_manifest_opt) |*pm| {
-        if (pm.name.len > 0 and std.mem.eql(u8, pm.name, name) and pm.entrypoints.count() > 0) {
-            if (try resolveRootEntrypoint(a, io, project_dir, null, name, endpoint)) |root_ep| {
-                return root_ep;
+                var opened_st = try store.Store.openOptional(alloc, ctx.project_dir, .live);
+                defer opened_st.deinit(alloc);
+                const st = switch (opened_st) {
+                    .ok => |*s| s,
+                    .missing => return if (root_matched_without_endpoint) error.EntrypointNotFound else error.StoreMissing,
+                    .wrong_type => return error.PathEscape,
+                    .unreadable => return error.IoFailed,
+                };
+
+                var found_kind: DepKind = undefined;
+                var pkg_dir: store.Dir = undefined;
+                if (dep_opt) |dep| {
+                    found_kind = dep.kind;
+                    var opened_pkg = try st.openPackage(dep.kind, ctx.name);
+                    pkg_dir = switch (opened_pkg) {
+                        .ok => |d| d,
+                        .missing => |*issue| {
+                            issue.deinit(alloc);
+                            return error.NotInstalled;
+                        },
+                        .wrong_type => |*issue| {
+                            issue.deinit(alloc);
+                            return error.PathEscape;
+                        },
+                        .unreadable => |*issue| {
+                            issue.deinit(alloc);
+                            return error.IoFailed;
+                        },
+                    };
+                } else {
+                    var opened = false;
+                    for (DepKind.ALL) |k| {
+                        var opened_pkg = try st.openPackage(k, ctx.name);
+                        switch (opened_pkg) {
+                            .ok => |d| {
+                                found_kind = k;
+                                pkg_dir = d;
+                                opened = true;
+                                break;
+                            },
+                            .missing => |*issue| {
+                                issue.deinit(alloc);
+                                continue;
+                            },
+                            .wrong_type => |*issue| {
+                                issue.deinit(alloc);
+                                return error.PathEscape;
+                            },
+                            .unreadable => |*issue| {
+                                issue.deinit(alloc);
+                                return error.IoFailed;
+                            },
+                        }
+                    }
+                    if (!opened) return error.NotInstalled;
+                }
+                defer pkg_dir.close();
+
+                var lf_read = lock_reader.read(alloc, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
+                    .command = "",
+                    .missing = .empty,
+                    .legacy_v1 = .refuse,
+                    .earlier_v4 = .refuse,
+                    .v4 = .refuse,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.LegacyLockfile => return error.LegacyLockfile,
+                    error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
+                    error.LockfileMalformed => return error.LockfileMalformed,
+                    else => return error.IoFailed,
+                };
+                defer lf_read.deinit(alloc);
+                const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
+
+                const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, ctx.name);
+                var ep = (dep_manifest.loadDepEntrypoint(alloc, ctx.io, dep_opt, &pkg_dir, ctx.endpoint, backend_catalog.osNameFromTag(builtin.os.tag), adapter_kind) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.FileTooBig => return error.FileTooBig,
+                    error.PathEscape => return error.PathEscape,
+                    error.NotInstalled => return error.NotInstalled,
+                    error.IoFailed => return error.IoFailed,
+                    else => return error.ManifestMalformed,
+                }) orelse return error.EntrypointNotFound;
+                defer ep.deinit(alloc);
+
+                try validateLibraryRelPath(ep.library);
+                const lib_fd = pkg_dir.openTreeFile(ep.library) catch |err| return mapStoreOpenErr(err);
+                _ = std.c.close(lib_fd);
+
+                const package_dir = try store.packagePath(alloc, st.root_path, found_kind, ctx.name);
+                errdefer alloc.free(package_dir);
+                const library_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ package_dir, ep.library });
+                errdefer alloc.free(library_path);
+                const symbol = if (ep.symbol) |s| try alloc.dupe(u8, s) else null;
+                errdefer if (symbol) |s| alloc.free(s);
+                const shutdown_symbol = if (ep.shutdown_symbol) |s| try alloc.dupe(u8, s) else null;
+
+                return .{
+                    .kind = found_kind,
+                    .package_dir = package_dir,
+                    .library_path = library_path,
+                    .symbol = symbol,
+                    .shutdown_symbol = shutdown_symbol,
+                };
             }
-            root_matched_without_endpoint = true;
-        }
-    }
-
-    const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
-
-    var opened_st = try store.Store.openOptional(a, project_dir, .live);
-    defer opened_st.deinit(a);
-    const st = switch (opened_st) {
-        .ok => |*s| s,
-        .missing => return if (root_matched_without_endpoint) error.EntrypointNotFound else error.StoreMissing,
-        .wrong_type => return error.PathEscape,
-        .unreadable => return error.IoFailed,
-    };
-
-    var found_kind: DepKind = undefined;
-    var pkg_dir: store.Dir = undefined;
-    if (dep_opt) |dep| {
-        found_kind = dep.kind;
-        var opened_pkg = try st.openPackage(dep.kind, name);
-        pkg_dir = switch (opened_pkg) {
-            .ok => |d| d,
-            .missing => |*issue| {
-                issue.deinit(a);
-                return error.NotInstalled;
-            },
-            .wrong_type => |*issue| {
-                issue.deinit(a);
-                return error.PathEscape;
-            },
-            .unreadable => |*issue| {
-                issue.deinit(a);
-                return error.IoFailed;
-            },
-        };
-    } else {
-        var opened = false;
-        for (DepKind.ALL) |k| {
-            var opened_pkg = try st.openPackage(k, name);
-            switch (opened_pkg) {
-                .ok => |d| {
-                    found_kind = k;
-                    pkg_dir = d;
-                    opened = true;
-                    break;
-                },
-                .missing => |*issue| {
-                    issue.deinit(a);
-                    continue;
-                },
-                .wrong_type => |*issue| {
-                    issue.deinit(a);
-                    return error.PathEscape;
-                },
-                .unreadable => |*issue| {
-                    issue.deinit(a);
-                    return error.IoFailed;
-                },
-            }
-        }
-        if (!opened) return error.NotInstalled;
-    }
-    defer pkg_dir.close();
-
-    var lf_read = lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
-        .command = "",
-        .missing = .empty,
-        .legacy_v1 = .refuse,
-        .earlier_v4 = .refuse,
-        .v4 = .refuse,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LegacyLockfile => return error.LegacyLockfile,
-        error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
-        error.LockfileMalformed => return error.LockfileMalformed,
-        else => return error.IoFailed,
-    };
-    defer lf_read.deinit(a);
-    const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
-
-    const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, name);
-    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, backend_catalog.osNameFromTag(builtin.os.tag), adapter_kind) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FileTooBig => return error.FileTooBig,
-        error.PathEscape => return error.PathEscape,
-        error.NotInstalled => return error.NotInstalled,
-        error.IoFailed => return error.IoFailed,
-        else => return error.ManifestMalformed,
-    }) orelse return error.EntrypointNotFound;
-    defer ep.deinit(a);
-
-    try validateLibraryRelPath(ep.library);
-    const lib_fd = pkg_dir.openTreeFile(ep.library) catch |err| return mapStoreOpenErr(err);
-    _ = std.c.close(lib_fd);
-
-    const package_dir = try store.packagePath(a, st.root_path, found_kind, name);
-    errdefer a.free(package_dir);
-    const library_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ package_dir, ep.library });
-    errdefer a.free(library_path);
-    const symbol = if (ep.symbol) |s| try a.dupe(u8, s) else null;
-    errdefer if (symbol) |s| a.free(s);
-    const shutdown_symbol = if (ep.shutdown_symbol) |s| try a.dupe(u8, s) else null;
-
-    return .{
-        .kind = found_kind,
-        .package_dir = package_dir,
-        .library_path = library_path,
-        .symbol = symbol,
-        .shutdown_symbol = shutdown_symbol,
-    };
+        }.read,
+        ResolvedEntrypoint.deinit,
+    );
 }
 
 /// Reads `<project_dir>/quickpack.lock` (v4) and returns the deduplicated, sorted union of
@@ -697,13 +837,21 @@ pub fn lockProvidedBackends(
     project_dir: []const u8,
 ) LookupError![][]u8 {
     _ = io;
-    var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
-    defer proj_dir.close();
-
-    var lf = try readLockfileV5(a, &proj_dir);
-    defer lf.deinit();
-
-    return lf.providedBackendsUnionAlloc(a);
+    return readProjectScoped(
+        [][]u8,
+        a,
+        project_dir,
+        error.LockfileMissing,
+        {},
+        struct {
+            fn read(_: void, alloc: Allocator, proj_dir: *const store.Dir) LookupError![][]u8 {
+                var lf = try readLockfileV5(alloc, proj_dir);
+                defer lf.deinit();
+                return lf.providedBackendsUnionAlloc(alloc);
+            }
+        }.read,
+        deinitStringSlicePtr,
+    );
 }
 
 /// Validates `<project_dir>/quickpack.lock` (v4) against `<project_dir>/quickpack.yaml`
@@ -723,53 +871,62 @@ pub fn checkLock(
     _ = io;
     if (!manifest.isSafeEndpointName(triple.backend)) return error.InvalidName;
     if (triple.os.len == 0 or triple.arch.len == 0) return error.InvalidName;
+    const Ctx = struct { triple: TargetTriple };
+    return readProjectScoped(
+        LockCheckResult,
+        a,
+        project_dir,
+        error.LockfileMissing,
+        Ctx{ .triple = triple },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError!LockCheckResult {
+                var lf = try readLockfileV5(alloc, proj_dir);
+                defer lf.deinit();
 
-    var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
-    defer proj_dir.close();
+                var m = (try readOptionalProjectManifest(alloc, proj_dir)) orelse return error.ManifestMalformed;
+                defer m.deinit();
 
-    var lf = try readLockfileV5(a, &proj_dir);
-    defer lf.deinit();
+                const sec = lf.sectionFor(ctx.triple) orelse return error.LockSectionMissing;
 
-    var m = (try readOptionalProjectManifest(a, &proj_dir)) orelse return error.ManifestMalformed;
-    defer m.deinit();
+                if (sec.resolution == null) return error.ResolutionDrift;
+                for (sec.entries.items) |*e| {
+                    _ = manifest.validateLockedPin(e) catch return error.LockfileMalformed;
+                }
 
-    const sec = lf.sectionFor(triple) orelse return error.LockSectionMissing;
+                const match_opt = sec.checkFingerprintInDir(alloc, &m, proj_dir.fd, null) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.IncompleteResolution => return error.ResolutionDrift,
+                    error.PathEscape => return error.PathEscape,
+                    error.TooLarge => return error.FileTooBig,
+                    error.NotFound, error.NotRegular, error.InvalidAdapter, error.DuplicateDependency => return error.ResolutionDrift,
+                    else => return error.IoFailed,
+                };
+                if (match_opt == null) return error.ResolutionDrift;
 
-    if (sec.resolution == null) return error.ResolutionDrift;
-    for (sec.entries.items) |*e| {
-        _ = manifest.validateLockedPin(e) catch return error.LockfileMalformed;
-    }
+                const section_key = try alloc.dupe(u8, sec.key);
+                errdefer alloc.free(section_key);
+                const out_backend = try alloc.dupe(u8, sec.backend);
+                errdefer alloc.free(out_backend);
+                const prov = try alloc.alloc([]u8, sec.provided_backends.items.len);
+                var filled: usize = 0;
+                errdefer {
+                    for (prov[0..filled]) |s| alloc.free(s);
+                    alloc.free(prov);
+                }
+                for (sec.provided_backends.items, 0..) |b, i| {
+                    prov[i] = try alloc.dupe(u8, b);
+                    filled += 1;
+                }
 
-    const match_opt = sec.checkFingerprintInDir(a, &m, proj_dir.fd, null) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.IncompleteResolution => return error.ResolutionDrift,
-        error.PathEscape => return error.PathEscape,
-        error.TooLarge => return error.FileTooBig,
-        error.NotFound, error.NotRegular, error.InvalidAdapter, error.DuplicateDependency => return error.ResolutionDrift,
-        else => return error.IoFailed,
-    };
-    if (match_opt == null) return error.ResolutionDrift;
-
-    const section_key = try a.dupe(u8, sec.key);
-    errdefer a.free(section_key);
-    const out_backend = try a.dupe(u8, sec.backend);
-    errdefer a.free(out_backend);
-    const prov = try a.alloc([]u8, sec.provided_backends.items.len);
-    var filled: usize = 0;
-    errdefer {
-        for (prov[0..filled]) |s| a.free(s);
-        a.free(prov);
-    }
-    for (sec.provided_backends.items, 0..) |b, i| {
-        prov[i] = try a.dupe(u8, b);
-        filled += 1;
-    }
-
-    return .{
-        .section_key = section_key,
-        .backend = out_backend,
-        .provided_backends = prov,
-    };
+                return .{
+                    .section_key = section_key,
+                    .backend = out_backend,
+                    .provided_backends = prov,
+                };
+            }
+        }.read,
+        LockCheckResult.deinit,
+    );
 }
 
 fn checkWeightInstalled(
@@ -839,9 +996,40 @@ fn collectDeclaredWeights(
     optional_only: bool,
     filter_name: ?[]const u8,
 ) LookupError![]OptionalWeight {
-    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
-    defer proj_dir.close();
+    const Ctx = struct {
+        project_dir: []const u8,
+        engine_pkg_dir: ?[]const u8,
+        optional_only: bool,
+        filter_name: ?[]const u8,
+    };
+    return readProjectScoped(
+        []OptionalWeight,
+        a,
+        project_dir,
+        error.StoreMissing,
+        Ctx{
+            .project_dir = project_dir,
+            .engine_pkg_dir = engine_pkg_dir,
+            .optional_only = optional_only,
+            .filter_name = filter_name,
+        },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError![]OptionalWeight {
+                return collectDeclaredWeightsInScope(alloc, ctx.project_dir, proj_dir, ctx.engine_pkg_dir, ctx.optional_only, ctx.filter_name);
+            }
+        }.read,
+        deinitOptionalWeightsPtr,
+    );
+}
 
+fn collectDeclaredWeightsInScope(
+    a: Allocator,
+    project_dir: []const u8,
+    proj_dir: *const store.Dir,
+    engine_pkg_dir: ?[]const u8,
+    optional_only: bool,
+    filter_name: ?[]const u8,
+) LookupError![]OptionalWeight {
     var opened_st = try store.Store.openOptional(a, project_dir, .live);
     defer opened_st.deinit(a);
     const st_opt: ?*const store.Store = switch (opened_st) {
@@ -858,7 +1046,7 @@ fn collectDeclaredWeights(
     }
 
     // 1. Root `<project_dir>/quickpack.yaml` always takes precedence on name ties.
-    var root_m_opt = try readOptionalProjectManifest(a, &proj_dir);
+    var root_m_opt = try readOptionalProjectManifest(a, proj_dir);
     defer if (root_m_opt) |*rm| rm.deinit();
     if (root_m_opt) |*rm| {
         try appendWeightsFromManifest(a, rm, null, optional_only, filter_name, st_opt, &out);
@@ -1923,4 +2111,28 @@ test "error-path: normalizedProjectDir, listPackages, listEntrypointPackages, re
         }
     }.run, .{ io, proj });
     try std.testing.expect(r_root >= 2);
+}
+
+test "#1522: lookup fails closed with RecoveryRequired on legacy pending/journal without .lock and creates nothing" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    try tmp.dir.createDirPath(io, ".quickpack/models/m");
+    try tmp.dir.createDirPath(io, ".qpk-history");
+    const j_body = "v1\nstage=.qpk-history/qpk-legacy\ninode=1\nprior=\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/journal", .data = j_body });
+
+    try std.testing.expectError(error.RecoveryRequired, listPackages(a, io, root_abs, .model));
+    try std.testing.expectError(error.RecoveryRequired, resolvePackage(a, io, root_abs, .model, "m"));
+
+    // Must not have modified journal or created `.lock`.
+    const after_j = try tmp.dir.readFileAlloc(io, ".qpk-history/journal", a, .limited(1024));
+    defer a.free(after_j);
+    try std.testing.expectEqualStrings(j_body, after_j);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".qpk-history/.lock", .{}));
 }

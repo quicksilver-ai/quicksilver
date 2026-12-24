@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
+const project_lock = @import("project_lock.zig");
 const approval = @import("approval.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
@@ -312,7 +313,14 @@ fn resolveLinkSlot(
     defer tc_dir.close();
     const history_rel = try runtimeHistoryRel(allocator, ver_part);
     defer allocator.free(history_rel);
-    if (activation.hasPendingRecovery(allocator, tc_dir.fd, history_rel)) {
+    const pending_recovery = project_lock.hasPendingRecovery(allocator, tc_dir.fd, history_rel) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathEscape, error.IoFailed => {
+            try recordCandidate(allocator, invalid_candidate, full_link_path);
+            return error.RecoveryPending;
+        },
+    };
+    if (pending_recovery) {
         try recordCandidate(allocator, invalid_candidate, full_link_path);
         return error.RecoveryPending;
     }
@@ -670,7 +678,7 @@ pub fn installVersion(
     try cwd.createDirPath(io, versions);
     var anchor = try openRuntimeAnchor(allocator, io, root);
     defer anchor.close(allocator);
-    var gen = try activation.Generation.open(
+    var gen = try activation.Generation.openWrite(
         allocator,
         io,
         runtimeJournalConfig(&anchor, root, history_rel, version, "crash:runtime-locked"),
@@ -929,7 +937,7 @@ pub fn useVersion(
     };
     defer anchor.close(allocator);
 
-    var rt_gen = try activation.Generation.open(
+    var rt_gen = try activation.Generation.openWrite(
         allocator,
         io,
         runtimeJournalConfig(&anchor, root, history_rel, version, null),
@@ -1046,7 +1054,7 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, vers
     const versions = try runtimeHistoryDir(a, root, version);
     var anchor = try openRuntimeAnchor(a, io, root);
     defer anchor.close(a);
-    var gen = try activation.Generation.open(
+    var gen = try activation.Generation.openWrite(
         a,
         io,
         runtimeJournalConfig(&anchor, root, history_rel, version, "crash:runtime-locked"),

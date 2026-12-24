@@ -32,6 +32,7 @@ const graph = @import("graph.zig");
 const patch_command = @import("patch_command.zig");
 const gc_mod = @import("gc.zig");
 const global_store = @import("global_store.zig");
+const project_lock = @import("project_lock.zig");
 const receipt_mod = @import("receipt.zig");
 
 const version = @import("version.zig");
@@ -181,6 +182,8 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
     defer allocator.free(full_yaml);
     _ = io;
+    var proj_lock = try project_lock.acquireWrite(allocator, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
+    defer proj_lock.release();
     try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
         .source = .project,
         .max_bytes = 0,
@@ -215,7 +218,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const no_install = parsed.has("--no-install");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationWrite(allocator, io);
     defer gen.deinit();
 
     var m = try parseManifestFromGen(allocator, &gen);
@@ -350,7 +353,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationWrite(allocator, io);
     defer gen.deinit();
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
@@ -417,7 +420,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_dev = parsed.get("--device");
     const keep_cache = parsed.has("--keep-cache");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationWrite(allocator, io);
     defer gen.deinit();
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
@@ -597,7 +600,7 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
-    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
+    var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io);
     defer gen.deinit();
     return runInstallWithGen(ctx, &gen, null, null, opts);
 }
@@ -883,9 +886,25 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     if (adapted.synthesized_yaml) |yaml_text| {
         if (write_manifest) {
+            const clean_dir = std.mem.trimEnd(u8, dir, "/");
+            var adapt_lock: ?fsopen.FileLock = null;
+            defer if (adapt_lock) |*l| l.release();
+            if (clean_dir.len > 0) {
+                var target_d = try store.Dir.openPath(allocator, clean_dir);
+                defer target_d.close();
+                const has_hist = (try fsopen.statOptional(allocator, target_d.fd, fetcher.HISTORY_DIR, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, .directory)) != null;
+                if (has_hist) {
+                    const hist_disp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, fetcher.HISTORY_DIR });
+                    defer allocator.free(hist_disp);
+                    adapt_lock = try project_lock.acquireWrite(allocator, target_d.fd, fetcher.HISTORY_DIR, hist_disp);
+                }
+            }
             try adapter.writeStandaloneManifest(allocator, io, dir, &adapted);
             std.debug.print("qpk adapt: wrote '{s}/{s}' (adapter={s})\n", .{
-                std.mem.trimEnd(u8, dir, "/"),
+                clean_dir,
                 manifest.MANIFEST_FILE,
                 adapted.kind.asString(),
             });
@@ -902,7 +921,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
     var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve));
@@ -1130,7 +1149,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
     const resolution = @import("resolution.zig");
@@ -1476,7 +1495,10 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = if (write_notices)
+        try fetcher.openGenerationWrite(allocator, io)
+    else
+        try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
@@ -1578,7 +1600,10 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = if (write_file)
+        try fetcher.openGenerationWrite(allocator, io)
+    else
+        try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
@@ -2466,7 +2491,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
     var m = if (ctx.global_dir != null)
@@ -2620,7 +2645,7 @@ fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const ver = parsed.positional(0).?;
-    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
+    var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io);
     defer gen.deinit();
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(ctx.gpa, &gen);
     defer if (m_opt) |*m| m.deinit();
@@ -2641,7 +2666,7 @@ fn cmdRuntimeApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     var ver: []const u8 = "main";
     var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
@@ -2665,7 +2690,7 @@ fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     var ver: []const u8 = "main";
     var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = try fetcher.openGenerationWrite(allocator, io);
     defer gen.deinit();
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
@@ -3174,6 +3199,16 @@ fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     return fetcher.rollback(ctx.gpa, ctx.io);
 }
 
+fn cmdRecover(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    const recovered = try fetcher.recoverProject(ctx.gpa, ctx.io);
+    if (recovered) {
+        std.debug.print("qpk recover: recovered interrupted transaction\n", .{});
+    } else {
+        std.debug.print("qpk recover: no interrupted transaction found\n", .{});
+    }
+}
+
 fn cmdTree(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
     return graph.run(ctx.gpa, ctx.io, .tree, null, null, ctx.cli_env.targetEnv(), null);
@@ -3210,7 +3245,10 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     const dep = parsed.positional(0).?;
     const target_or_path = parsed.positional(1);
     if (!manifest.isSafeName(dep)) return error.InvalidArgs;
-    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
+    var gen = if (op == .list)
+        try fetcher.openGenerationRead(ctx.gpa, ctx.io)
+    else
+        try fetcher.openGenerationWrite(ctx.gpa, ctx.io);
     defer gen.deinit();
     var project = try parseManifestFromGen(ctx.gpa, &gen);
     defer project.deinit();
@@ -3290,10 +3328,12 @@ fn cmdBuild(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(gpa, io);
+    var gen = try fetcher.openGenerationRead(gpa, io);
     defer gen.deinit();
     var m_opt = try parseOptionalManifest(gpa, &gen);
     defer if (m_opt) |*m| m.deinit();
+    // Release LOCK_SH BEFORE spawning the build child so a script calling `qpk install` cannot deadlock.
+    gen.releaseLock();
     var rc = try target_context.resolveTargetContext(
         gpa,
         io,
@@ -3328,10 +3368,12 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGeneration(gpa, io);
+    var gen = try fetcher.openGenerationRead(gpa, io);
     defer gen.deinit();
     var m = try parseManifestFromGen(gpa, &gen);
     defer m.deinit();
+    // Release LOCK_SH BEFORE spawning the script child so a script calling `qpk install` cannot deadlock.
+    gen.releaseLock();
     var rc = try target_context.resolveTargetContext(gpa, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(gpa);
     recipe.printDeviceSummaryLine(rc.triple(), &rc.probe);
@@ -3388,6 +3430,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .runtime_install => cmdRuntimeInstall,
         .runtime_update => cmdRuntimeInstall,
         .rollback => cmdRollback,
+        .recover => cmdRecover,
         .gc => cmdGc,
         .clean => cmdClean,
         .store_gc => cmdStoreGc,
@@ -3522,9 +3565,9 @@ pub fn main(init: std.process.Init) !void {
 
     // npm-style shorthand: if `cmd` is not a flag and matches a `scripts:` entry in `quickpack.yaml`, run it.
     if (cmd.len > 0 and cmd[0] != '-') {
-        var shorthand_gen = try fetcher.openGeneration(gpa, io);
-        defer shorthand_gen.deinit();
         const is_script = blk_s: {
+            var shorthand_gen = try fetcher.openGenerationRead(gpa, io);
+            defer shorthand_gen.deinit();
             var m = (try parseOptionalManifest(gpa, &shorthand_gen)) orelse break :blk_s false;
             defer m.deinit();
             break :blk_s m.findScript(cmd) != null;

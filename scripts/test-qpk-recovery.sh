@@ -278,6 +278,7 @@ def p08_add_and_remove_manifest_after_commit(root):
             require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
                     "install did not repair post-commit manifest window")
         else:
+            run(("recover",))
             run(("list",))
             require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
                     f"store/lock diverged after recovery from {point}")
@@ -316,40 +317,70 @@ def p05_frozen_after_swap_keeps_previous(root):
 
 
 def readers_recover_after_exchange(root):
-    cases = (
+    # Read-only commands NEVER run recovery (#1522): on an unrecovered `crash:exchanged`,
+    # every reader fails closed with `RecoveryRequired` leaving `pending`/`journal`
+    # byte-identical; `qpk recover` then converges cleanly.
+    ro_cases = (
         ("verify", ("verify",), None),
-        ("offline", ("install", "--offline"), None),
         ("run", ("run", "show"), "new\n"),
         ("tree", ("tree",), "fixture"),
-        ("gc", ("gc", "--dry-run"), "qpk gc:"),
+        ("gc-dry", ("gc", "--dry-run"), "qpk gc:"),
         ("scan", ("scan",), None),
+        ("list", ("list",), None),
     )
-    for label, cmd, want in cases:
-        old = seed(root, f"reader-recover-{label}")
+    for label, cmd, want in ro_cases:
+        old = seed(root, f"reader-refuse-{label}")
         run(install, "crash:exchanged")
-        require(pending.exists() and journal_meta.exists(), "missing journal before reader recovery")
+        require(pending.exists() and journal_meta.exists(), "missing journal before reader check")
+        p_bytes = pending.read_bytes()
+        j_bytes = journal_meta.read_bytes()
         exchanged = live()
         require(exchanged[0] == b"new\n" and exchanged[1] != old[1], "unexpected exchanged state")
-        require(lock.read_bytes() == old[1], "external lock changed before reader recovery")
+        require(lock.read_bytes() == old[1], "external lock changed before reader check")
         proc = start(cmd)
         out, _ = proc.communicate(timeout=30)
-        require(proc.returncode == 0, f"{cmd} failed after crash:exchanged (rc={proc.returncode})\n{out}")
-        if want is not None:
-            require(want in out, f"{cmd} output missing {want!r}:\n{out}")
+        require(proc.returncode != 0 and "RecoveryRequired" in out,
+                f"{cmd} must fail with RecoveryRequired (rc={proc.returncode})\n{out}")
+        require(pending.read_bytes() == p_bytes and journal_meta.read_bytes() == j_bytes,
+                f"{cmd} modified pending/journal on read-only path!")
+        require(lock.read_bytes() == old[1], f"{cmd} modified quickpack.lock on read-only path!")
+        run(("recover",))
         consistent(exchanged)
-        print(f"PASS reader-recover-{label}", flush=True)
+        proc2 = start(cmd)
+        out2, _ = proc2.communicate(timeout=30)
+        require(proc2.returncode == 0, f"{cmd} failed after recover (rc={proc2.returncode})\n{out2}")
+        if want is not None:
+            require(want in out2, f"{cmd} output missing {want!r}:\n{out2}")
+        print(f"PASS reader-refuse-then-recover-{label}", flush=True)
 
-    # Corrupt exchanged generation recovered by a reader (qpk list) restores prior snapshot.
-    old = seed(root, "reader-recover-corrupt-list")
+    # Writer command (`install --offline`) takes LOCK_EX and recovers directly.
+    old = seed(root, "writer-recover-offline")
+    run(install, "crash:exchanged")
+    exchanged = live()
+    proc_off = start(("install", "--offline"))
+    out_off, _ = proc_off.communicate(timeout=30)
+    require(proc_off.returncode == 0, f"install --offline failed after crash:exchanged\n{out_off}")
+    consistent(exchanged)
+    print("PASS writer-recover-offline", flush=True)
+
+    # Corrupt exchanged generation: reader returns RecoveryRequired leaving files intact;
+    # `qpk recover` restores prior snapshot.
+    old = seed(root, "corrupt-exchanged-recover")
     run(install, "crash:exchanged")
     (Path(".quickpack") / data).write_bytes(b"corrupted\n")
+    p_bytes = pending.read_bytes()
+    j_bytes = journal_meta.read_bytes()
     proc = start(("list",))
     out, _ = proc.communicate(timeout=30)
-    require(proc.returncode == 0, f"list failed on corrupt exchanged recovery (rc={proc.returncode})\n{out}")
+    require(proc.returncode != 0 and "RecoveryRequired" in out,
+            f"list must return RecoveryRequired on corrupt exchanged state (rc={proc.returncode})\n{out}")
+    require(pending.read_bytes() == p_bytes and journal_meta.read_bytes() == j_bytes,
+            "list modified pending/journal!")
+    run(("recover",))
     consistent(old)
-    print("PASS reader-recover-corrupt-list", flush=True)
+    print("PASS corrupt-exchanged-recover", flush=True)
 
-    # Recovery errors MUST propagate on runtime approve/install and script shorthand (never silently swallowed).
+    # Recovery errors MUST propagate on runtime approve and script shorthand (never silently swallowed).
     seed(root, "runtime-propagates-recovery-err")
     Path(".qpk-history").mkdir(exist_ok=True)
     pending.write_bytes(b"corrupt-unrecoverable-pending\n")
@@ -390,7 +421,7 @@ def property_single_process(root):
 
     def verify_invariants(case_id, old_yaml, expect_prev_gen):
         # One recovery command converges any pending transaction.
-        run(("list",))
+        run(("recover",))
         require(not pending.exists(), f"{case_id}: pending survived recovery")
         require(not journal_meta.exists(), f"{case_id}: journal survived recovery")
         require(not epoch_file.exists(), f"{case_id}: epoch file written")
@@ -477,7 +508,7 @@ def property_single_process(root):
         run(("install", "--frozen"), fault)
         # Note: the manually emptied live store cannot be rolled back into if displaced;
         # verify lock/store agreement, .qpk-previous slot retention, gc, and frozen repair.
-        run(("list",))
+        run(("recover",))
         require(not pending.exists() and not journal_meta.exists(), f"{cid}: journal survived")
         require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(), f"{cid}: lock mismatch")
         check_previous_slot_exists()
@@ -513,13 +544,13 @@ def t6_optional_read_recovery(root):
     j_bytes = journal_meta.read_bytes()
     os.chmod(journal_meta, 0o000)
     try:
-        expect_recovery_required("t6-journal-chmod000", ("list",))
+        expect_recovery_required("t6-journal-chmod000", ("recover",))
         require(pending.read_bytes() == p_bytes, "t6-journal-chmod000: pending modified")
         require(live() == exchanged, "t6-journal-chmod000: live modified")
     finally:
         os.chmod(journal_meta, 0o644)
     require(journal_meta.read_bytes() == j_bytes, "t6-journal-chmod000: journal modified")
-    run(("list",))
+    run(("recover",))
     consistent(exchanged)
     print("PASS t6-journal-chmod000", flush=True)
 
@@ -529,7 +560,7 @@ def t6_optional_read_recovery(root):
     exchanged = live()
     p_bytes = pending.read_bytes()
     journal_meta.write_text("v1\nstage=")
-    expect_recovery_required("t6-journal-truncated", ("list",))
+    expect_recovery_required("t6-journal-truncated", ("recover",))
     require(pending.read_bytes() == p_bytes, "t6-journal-truncated: pending modified")
     require(live() == exchanged, "t6-journal-truncated: live modified")
     print("PASS t6-journal-truncated", flush=True)
@@ -541,7 +572,7 @@ def t6_optional_read_recovery(root):
     marker = Path(".quickpack/.qpk-lock")
     os.chmod(marker, 0o000)
     try:
-        expect_recovery_required("t6-live-marker-chmod000", ("list",))
+        expect_recovery_required("t6-live-marker-chmod000", ("recover",))
         require(pending.read_bytes() == b"legacy-pending\n", "t6-live-marker-chmod000: pending deleted")
     finally:
         os.chmod(marker, 0o644)
@@ -552,7 +583,7 @@ def t6_optional_read_recovery(root):
     Path(".qpk-history").mkdir(exist_ok=True)
     os.symlink("does-not-exist", pending)
     journal_meta.write_text("v1\nstage=.qpk-history/fake\ninode=1\nprior=\n")
-    expect_recovery_required("t6-dangling-pending", ("list",))
+    expect_recovery_required("t6-dangling-pending", ("recover",))
     require(pending.is_symlink() and journal_meta.exists(), "t6-dangling-pending: journal deleted")
     print("PASS t6-dangling-pending", flush=True)
 
@@ -569,7 +600,7 @@ def t6_optional_read_recovery(root):
         Path(".qpk-history").mkdir(exist_ok=True)
         pending.write_bytes(b"pending-stay\n")
         journal_meta.write_text(body)
-        expect_recovery_required(f"t6-bad-{tag}", ("list",))
+        expect_recovery_required(f"t6-bad-{tag}", ("recover",))
         require(pending.read_bytes() == b"pending-stay\n", f"t6-bad-{tag}: pending modified")
         print(f"PASS t6-bad-{tag}", flush=True)
 
@@ -582,7 +613,7 @@ def t6_optional_read_recovery(root):
     prior_path = Path(prior_line[len("prior="):])
     require(prior_path.exists(), "expected prior= file to exist after crash:exchanged")
     prior_path.unlink()
-    expect_recovery_required("t6-missing-prior", ("list",))
+    expect_recovery_required("t6-missing-prior", ("recover",))
     require(pending.exists() and journal_meta.exists(), "t6-missing-prior: journal/pending deleted")
     print("PASS t6-missing-prior", flush=True)
 
@@ -1022,6 +1053,91 @@ def t17_patch_edit_post_rename_sync_preserves_overlay(root):
     print("PASS t17-patch-edit-post-rename-sync", flush=True)
 
 
+def t18_project_lock_concurrency_and_reclaim(root):
+    import fcntl
+    import time
+
+    # (a) Reader started while LOCK_EX is held waits, prints holder PID, then succeeds on unlock.
+    seed(root, "t18-lock-wait-reader-and-writer")
+    lock_path = Path(".qpk-history/.lock")
+    require(lock_path.exists(), "expected .qpk-history/.lock after install")
+    lf_fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(lf_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(lf_fd, 0)
+        os.pwrite(lf_fd, b"999999\n", 0)
+
+        p_read = start(("list",))
+        p_write = start(("install", "--no-build"))
+        time.sleep(0.35)
+        require(p_read.poll() is None, "reader did not wait on held LOCK_EX")
+        require(p_write.poll() is None, "writer did not wait on held LOCK_EX")
+    finally:
+        fcntl.flock(lf_fd, fcntl.LOCK_UN)
+        os.close(lf_fd)
+
+    out_r, _ = p_read.communicate(timeout=30)
+    out_w, _ = p_write.communicate(timeout=30)
+    require(p_read.returncode == 0, f"reader failed after unlock: {out_r}")
+    require("waiting for project lock held by pid 999999 (or a download it started)" in out_r,
+            f"reader missing wait message:\n{out_r}")
+    require(p_write.returncode == 0, f"writer failed after unlock: {out_w}")
+    require("waiting for project lock held by another qpk process (last writer pid 999999, or a download it started)" in out_w,
+            f"writer missing wait message:\n{out_w}")
+    print("PASS t18a-lock-wait-reader-and-writer", flush=True)
+
+    # (b) Legacy project with crashed `journal` and NO `.lock` file: `qpk list` returns
+    #     RecoveryRequired and leaves journal byte-identical.
+    seed(root, "t18-legacy-journal-no-lock")
+    lock_path = Path(".qpk-history/.lock")
+    if lock_path.exists():
+        lock_path.unlink()
+    j_body = b"v1\nstage=.qpk-history/qpk-legacy1\ninode=12345\nprior=\n"
+    journal_meta.write_bytes(j_body)
+    p_leg = start(("list",))
+    out_leg, _ = p_leg.communicate(timeout=30)
+    require(p_leg.returncode != 0 and "RecoveryRequired" in out_leg,
+            f"expected RecoveryRequired on legacy journal without .lock:\n{out_leg}")
+    require(journal_meta.read_bytes() == j_body, "reader modified legacy journal!")
+    require(not lock_path.exists(), "read-only list created .qpk-history/.lock!")
+    print("PASS t18b-legacy-journal-no-lock", flush=True)
+
+    # (c) `qpk run` script invoking `qpk install --frozen` MUST NOT deadlock (LOCK_SH dropped before spawn).
+    seed(root, "t18-run-script-calls-install")
+    cur_yaml = manifest_file.read_text()
+    reinstall_cmd = f"{shlex.quote(str(binary))} install --frozen --no-build"
+    manifest_file.write_text(cur_yaml.replace(
+        "  show: 'cat \"$QPK_KERNEL_FIXTURE/data\"'",
+        f"  show: 'cat \"$QPK_KERNEL_FIXTURE/data\"'\n  reinstall: {json.dumps(reinstall_cmd)}",
+    ))
+    run(("install", "--no-build"))
+    p_run = start(("run", "reinstall"))
+    out_run, _ = p_run.communicate(timeout=30)
+    require(p_run.returncode == 0, f"qpk run calling qpk install failed or deadlocked:\n{out_run}")
+    print("PASS t18c-run-script-no-deadlock", flush=True)
+
+    # (d) `qpk gc` reclaims abandoned unpublished `qpk-*` slots (missing store/.qpk-lock)
+    #     both with an active store and when first install crashed before `.quickpack` existed.
+    seed(root, "t18-gc-reclaim-unpublished")
+    abandoned = Path(".qpk-history/qpk-ABAND1/store/weights/big")
+    abandoned.mkdir(parents=True)
+    (abandoned / "shard.bin").write_bytes(b"abandoned-bytes")
+    run(("gc",))
+    require(not Path(".qpk-history/qpk-ABAND1").exists(), "gc failed to reclaim abandoned unpublished slot")
+
+    # First-ever install crashed before `.quickpack` existed: gc still reclaims unpublished slot.
+    first_crash = root / "t18-gc-first-crash"
+    first_crash.mkdir()
+    os.chdir(first_crash)
+    ab2 = first_crash / ".qpk-history/qpk-CRASH1/store/weights/big"
+    ab2.mkdir(parents=True)
+    (ab2 / "shard.bin").write_bytes(b"first-crash")
+    run(("gc",))
+    require(not (first_crash / ".qpk-history/qpk-CRASH1").exists(),
+            "gc failed to reclaim abandoned slot when .quickpack does not exist yet")
+    print("PASS t18d-gc-reclaim-unpublished", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -1045,6 +1161,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t15_enospc_gc_and_clean(root)
         t16_enospc_patch_edit_manifest(root)
         t17_patch_edit_post_rename_sync_preserves_overlay(root)
+        t18_project_lock_concurrency_and_reclaim(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

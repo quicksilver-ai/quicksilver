@@ -306,7 +306,7 @@ YAML
     grep -q 'invalid package\.name' lock.log
     grep -Fq '[A-Za-z0-9._-]' lock.log
     test ! -e .quickpack
-    test ! -e .qpk-history
+    test -z "$(find .qpk-history -maxdepth 1 -name 'qpk-*' 2>/dev/null)"
     test ! -e quickpack.lock
 
     # Row 3: hand-written name: "a b" is refused with InvalidName and allowed-characters message,
@@ -326,7 +326,7 @@ YAML
     grep -q 'invalid package\.name' lock.log
     grep -Fq '[A-Za-z0-9._-]' lock.log
     test ! -e .quickpack
-    test ! -e .qpk-history
+    test -z "$(find .qpk-history -maxdepth 1 -name 'qpk-*' 2>/dev/null)"
     test ! -e quickpack.lock
 
     # Row 4: control valid name still locks cleanly.

@@ -672,12 +672,16 @@ libs:
 YAML
 mkfifo .qpk-history/pending
 reject_fast "$qpk" tree
+grep -q RecoveryRequired log
+reject_fast "$qpk" recover
 grep -q NotRegular log
 rm .qpk-history/pending
 
 printf 'pending\n' > .qpk-history/pending
 mkfifo .qpk-history/journal
 reject_fast "$qpk" tree
+grep -q RecoveryRequired log
+reject_fast "$qpk" recover
 grep -q NotRegular log
 rm .qpk-history/journal .qpk-history/pending
 

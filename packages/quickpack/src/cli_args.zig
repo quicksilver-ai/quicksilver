@@ -92,6 +92,7 @@ pub const CommandId = enum {
     runtime_install,
     runtime_update,
     rollback,
+    recover,
     gc,
     clean,
     store_group,
@@ -537,6 +538,12 @@ pub const COMMANDS = [_]Spec{
         .name = "rollback",
         .flags = &GLOBAL_FLAGS,
         .summary = "Restore the previous project installation offline",
+    },
+    .{
+        .id = .recover,
+        .name = "recover",
+        .flags = &GLOBAL_FLAGS,
+        .summary = "Recover an interrupted project transaction",
     },
     .{
         .id = .gc,
