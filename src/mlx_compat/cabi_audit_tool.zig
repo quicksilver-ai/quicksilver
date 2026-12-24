@@ -214,20 +214,23 @@ pub fn main(init: std.process.Init) !void {
     while (it.next()) |a| try arg_list.append(gpa, a);
 
     const args = arg_list.items;
-    if (args.len != 7 and !(args.len == 8 and std.mem.eql(u8, args[7], "--mlx-abi"))) {
+    const math_audit_only = (args.len == 3 and std.mem.eql(u8, args[1], "--math-audit-only"));
+    if (!math_audit_only and args.len != 7 and !(args.len == 8 and std.mem.eql(u8, args[7], "--mlx-abi"))) {
         std.debug.print(
-            "usage: ext-cabi-audit <lib_path> <c_abi_zig> <quicksilver_h> <quicksilver_ext_h> <quicksilver_backend_h> <ext_src_dir> [--mlx-abi]\n",
+            "usage: ext-cabi-audit <lib_path> <c_abi_zig> <quicksilver_h> <quicksilver_ext_h> <quicksilver_backend_h> <ext_src_dir> [--mlx-abi]\n" ++
+                "       ext-cabi-audit --math-audit-only <lib_path>\n",
             .{},
         );
         std.process.exit(1);
     }
-    const lib_path = args[1];
-    const c_abi_path = args[2];
-    const umbrella_h = args[3];
-    const ext_h = args[4];
-    const backend_h = args[5];
-    const ext_src_dir = args[6];
-    const allow_mlx_abi = args.len == 8;
+    const lib_path = if (math_audit_only) args[2] else args[1];
+
+    if (!math_audit_only) {
+        const c_abi_path = args[2];
+        const umbrella_h = args[3];
+        const ext_h = args[4];
+        const backend_h = args[5];
+        const ext_src_dir = args[6];
 
     // 1. Audit `src/mlx_compat/c_abi.zig` exports and infallible allowlist.
     // Audit contract for the optional `-Dexport-mlx-abi=true` `mlx_*` table (#396):
@@ -301,62 +304,188 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
     }
+    }
 
-    // 4. Audit the built shared library's actual exported symbol table via POSIX `nm`.
-    const nm_argv: []const []const u8 = if (builtin.os.tag == .linux)
+    // 4. Audit the built shared library's symbol table via POSIX `nm`:
+    //    - pass 0 (default & `--mlx-abi`): global defined exports (`nm -gP` / `nm -D -gP`)
+    //    - pass 1 (macOS & `--math-audit-only`): ALL symbols (`nm -P`, including private `t`)
+    //      proving no `libm`, complex `compiler_rt`, or Apple SIMD math symbol is defined inside
+    //      the dylib (#1484).
+    const global_nm_argv: []const []const u8 = if (builtin.os.tag == .linux)
         &.{ "nm", "-D", "-gP", lib_path }
     else
         &.{ "nm", "-gP", lib_path };
-    const nm_res = std.process.run(gpa, io, .{
-        .argv = nm_argv,
-        .stdout_limit = .limited(8 * 1024 * 1024),
-        .stderr_limit = .limited(1 * 1024 * 1024),
-    }) catch |err| {
-        std.debug.print("ext-cabi-audit FAIL: unable to run nm on {s}: {s}\n", .{ lib_path, @errorName(err) });
-        std.process.exit(1);
-    };
-    defer gpa.free(nm_res.stdout);
-    defer gpa.free(nm_res.stderr);
-    switch (nm_res.term) {
-        .exited => |code| if (code != 0) {
-            std.debug.print("ext-cabi-audit FAIL: nm exited {d} on {s}: {s}\n", .{ code, lib_path, nm_res.stderr });
-            std.process.exit(1);
-        },
-        else => {
-            std.debug.print("ext-cabi-audit FAIL: nm terminated abnormally on {s}\n", .{lib_path});
-            std.process.exit(1);
-        },
-    }
-    // Every `qs_*` export (including `qs_mlx_*`) now lives in `c_abi.exported_symbols` with zero
-    // `allowed_extra_symbols` (#396). When `--mlx-abi` is passed, audit the `-Dexport-mlx-abi=true`
-    // artifact: every defined global symbol (text OR data) must be an expected `qs_*` export in
-    // `c_abi.exported_symbols` or a drop-in `mlx_*` export (which keeps upstream `mlx-c`
-    // error-handler parity rather than `cabi_error`), so linker artifacts such as `___dso_handle` /
-    // `__mh_dylib_header` or stray exports fail closed (#863).
-    var offending: []const u8 = "";
-    const mlx_prefixes = [_][]const u8{"mlx_"};
-    const required_mlx_sentinels = [_][]const u8{ "mlx_empty", "mlx_slice_update_inplace", "mlx_add" };
-    const expected_syms: []const []const u8 = if (allow_mlx_abi) blk: {
-        var combined = try gpa.alloc([]const u8, c_abi.exported_symbols.len + required_mlx_sentinels.len);
-        @memcpy(combined[0..c_abi.exported_symbols.len], &c_abi.exported_symbols);
-        @memcpy(combined[c_abi.exported_symbols.len..], &required_mlx_sentinels);
-        break :blk combined;
-    } else &c_abi.exported_symbols;
-    defer if (allow_mlx_abi) gpa.free(expected_syms);
+    const all_nm_argv: []const []const u8 = &.{ "nm", "-P", lib_path };
+    const Pass = struct { check_math: bool, cmd: []const []const u8 };
+    const passes: []const Pass = if (math_audit_only)
+        &.{.{ .check_math = true, .cmd = all_nm_argv }}
+    else if (builtin.os.tag == .macos)
+        &.{
+            .{ .check_math = false, .cmd = global_nm_argv },
+            .{ .check_math = true, .cmd = all_nm_argv },
+        }
+    else
+        &.{.{ .check_math = false, .cmd = global_nm_argv }};
 
-    _ = cabi_error.auditNmPortableOutput(gpa, nm_res.stdout, .{
-        .strip_leading_underscore = (builtin.os.tag == .macos),
-        .expected_exports = expected_syms,
-        .allowed_prefixes = if (allow_mlx_abi) &mlx_prefixes else &.{},
-        .out_offending_symbol = &offending,
-    }) catch |err| {
-        std.debug.print("ext-cabi-audit FAIL ({s}): artifact symbol table mismatch ({s}: '{s}')\n", .{
-            lib_path,
-            @errorName(err),
-            offending,
-        });
-        std.process.exit(1);
+    for (passes) |pass| {
+        const nm_res = std.process.run(gpa, io, .{
+            .argv = pass.cmd,
+            .stdout_limit = .limited(32 * 1024 * 1024),
+            .stderr_limit = .limited(1 * 1024 * 1024),
+        }) catch |err| {
+            std.debug.print("ext-cabi-audit FAIL: unable to run nm on {s}: {s}\n", .{ lib_path, @errorName(err) });
+            std.process.exit(1);
+        };
+        defer gpa.free(nm_res.stdout);
+        defer gpa.free(nm_res.stderr);
+        switch (nm_res.term) {
+            .exited => |code| if (code != 0) {
+                std.debug.print("ext-cabi-audit FAIL: nm exited {d} on {s}: {s}\n", .{ code, lib_path, nm_res.stderr });
+                std.process.exit(1);
+            },
+            else => {
+                std.debug.print("ext-cabi-audit FAIL: nm terminated abnormally on {s}\n", .{lib_path});
+                std.process.exit(1);
+            },
+        }
+        if (pass.check_math) {
+            var math_offending: []const u8 = "";
+            auditNoDefinedMathSymbols(nm_res.stdout, &math_offending) catch |err| {
+                std.debug.print("ext-cabi-audit FAIL ({s}): {s}: '{s}'\n", .{
+                    lib_path,
+                    @errorName(err),
+                    math_offending,
+                });
+                std.process.exit(1);
+            };
+        } else {
+            // Every `qs_*` export (including `qs_mlx_*`) now lives in `c_abi.exported_symbols` with zero
+            // `allowed_extra_symbols` (#396). When `--mlx-abi` is passed, audit the `-Dexport-mlx-abi=true`
+            // artifact: every defined global symbol (text OR data) must be an expected `qs_*` export in
+            // `c_abi.exported_symbols` or a drop-in `mlx_*` export (which keeps upstream `mlx-c`
+            // error-handler parity rather than `cabi_error`), so linker artifacts such as `___dso_handle` /
+            // `__mh_dylib_header` or stray exports fail closed (#863).
+            const allow_mlx_abi = args.len == 8;
+            var offending: []const u8 = "";
+            const mlx_prefixes = [_][]const u8{"mlx_"};
+            const required_mlx_sentinels = [_][]const u8{ "mlx_empty", "mlx_slice_update_inplace", "mlx_add" };
+            const expected_syms: []const []const u8 = if (allow_mlx_abi) blk: {
+                var combined = try gpa.alloc([]const u8, c_abi.exported_symbols.len + required_mlx_sentinels.len);
+                @memcpy(combined[0..c_abi.exported_symbols.len], &c_abi.exported_symbols);
+                @memcpy(combined[c_abi.exported_symbols.len..], &required_mlx_sentinels);
+                break :blk combined;
+            } else &c_abi.exported_symbols;
+            defer if (allow_mlx_abi) gpa.free(expected_syms);
+
+            _ = cabi_error.auditNmPortableOutput(gpa, nm_res.stdout, .{
+                .strip_leading_underscore = (builtin.os.tag == .macos),
+                .expected_exports = expected_syms,
+                .allowed_prefixes = if (allow_mlx_abi) &mlx_prefixes else &.{},
+                .out_offending_symbol = &offending,
+            }) catch |err| {
+                std.debug.print("ext-cabi-audit FAIL ({s}): artifact symbol table mismatch ({s}: '{s}')\n", .{
+                    lib_path,
+                    @errorName(err),
+                    offending,
+                });
+                std.process.exit(1);
+            };
+        }
+    }
+}
+
+const forbidden_libm_roots = [_][]const u8{
+    "sin",   "cos",   "tan",   "asin",  "acos",   "atan",  "atan2",
+    "sinh",  "cosh",  "tanh",  "asinh", "acosh",  "atanh", "exp",
+    "exp2",  "expm1", "log",   "log2",  "log10",  "log1p", "logb",
+    "pow",   "sqrt",  "cbrt",  "hypot", "erf",    "erfc",  "lgamma",
+    "tgamma", "fmod", "remainder", "rint", "round", "floor", "ceil",
+    "trunc", "fma",   "scalbn", "sincos",
+    "csin",  "ccos",  "ctan",  "casin", "cacos",  "catan",
+    "csinh", "ccosh", "ctanh", "casinh", "cacosh", "catanh",
+    "cexp",  "clog",  "cpow",  "csqrt", "cabs",   "carg",
+};
+
+const forbidden_exact_math_symbols = [_][]const u8{
+    "__mulsc3",        "__divsc3",       "__muldc3",       "__divdc3",
+    "__mulxc3",        "__divxc3",       "__multc3",       "__divtc3",
+    "__sincos_stret",  "__sincosf_stret", "__sincospi_stret", "__sincospif_stret",
+};
+
+fn isForbiddenMathSymbol(raw_name: []const u8) bool {
+    // Mach-O C symbols carry a leading underscore.
+    const name = if (raw_name.len > 0 and raw_name[0] == '_') raw_name[1..] else raw_name;
+    if (name.len == 0) return false;
+    if (std.mem.startsWith(u8, name, "_simd_")) return true;
+    for (forbidden_exact_math_symbols) |ex| {
+        if (std.mem.eql(u8, name, ex)) return true;
+    }
+    for (forbidden_libm_roots) |root| {
+        if (std.mem.eql(u8, name, root)) return true;
+        if (name.len == root.len + 1 and std.mem.startsWith(u8, name, root)) {
+            const suf = name[root.len];
+            if (suf == 'f' or suf == 'l') return true;
+        }
+    }
+    return false;
+}
+
+/// Inspects POSIX `nm -P` output (including local/private-external symbols such as `t`) and
+/// returns `error.ForbiddenDefinedMathSymbol` if any defined symbol matches `isForbiddenMathSymbol`.
+fn auditNoDefinedMathSymbols(nm_portable_output: []const u8, offending_out: *[]const u8) !void {
+    var lines = std.mem.splitScalar(u8, nm_portable_output, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const sym = toks.next() orelse continue;
+        const kind = toks.next() orelse continue;
+        if (kind.len == 0) continue;
+        // Undefined ('U'/'u') symbols resolve externally (e.g. from Apple libSystem) and are allowed.
+        if (kind[0] == 'U' or kind[0] == 'u') continue;
+        if (isForbiddenMathSymbol(sym)) {
+            offending_out.* = sym;
+            return error.ForbiddenDefinedMathSymbol;
+        }
+    }
+}
+
+test "cabi_audit_tool: auditNoDefinedMathSymbols rejects private/global math defs and allows external libSystem refs" {
+    var off: []const u8 = "";
+    const clean_nm =
+        \\_expf U 0 0
+        \\_logf U 0 0
+        \\_sinf U 0 0
+        \\_cosf U 0 0
+        \\___mulsc3 U 0 0
+        \\___sincosf_stret U 0 0
+        \\__simd_log_f4 U 0 0
+        \\___extenddftf2 t 100 0
+        \\___extendxftf2 t 200 0
+        \\_mlx_add T 300 0
+        \\
+    ;
+    try auditNoDefinedMathSymbols(clean_nm, &off);
+
+    const bad_cases = [_][]const u8{
+        "_expf t 100 0\n",
+        "_logf t 100 0\n",
+        "_sinf t 100 0\n",
+        "_cosf t 100 0\n",
+        "_pow T 100 0\n",
+        "_sinl t 100 0\n",
+        "___divsc3 t 100 0\n",
+        "___mulsc3 t 100 0\n",
+        "___divdc3 t 100 0\n",
+        "___muldc3 t 100 0\n",
+        "__simd_log_f4 t 100 0\n",
+        "___sincosf_stret t 100 0\n",
     };
+    for (bad_cases) |nm_out| {
+        off = "";
+        try std.testing.expectError(error.ForbiddenDefinedMathSymbol, auditNoDefinedMathSymbols(nm_out, &off));
+        try std.testing.expect(off.len > 0);
+    }
 }
 
 test "cabi_audit_tool: abiTypesMatch rejects width, signedness, const, field-order, field-type, and fn-ptr mismatches" {

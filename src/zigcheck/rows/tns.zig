@@ -155,9 +155,125 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        // Single host libSystem math owner (#1484): forbid Zig transcendental builtins in
+        // `src/mlx_compat/` outside `src/mlx_compat/host_libm.zig` so CPU paths never silently
+        // bind to Zig's compiler_rt math instead of Apple libSystem.
+        .id = "MLX-MATH-1",
+        .added_by = "host-libm-owner-1484",
+        .scope = &.{"src/mlx_compat/"},
+        .owners = &.{
+            .{ .path = "src/mlx_compat/host_libm.zig" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .no_builtin = &.{
+                "@sin",  "@cos",  "@tan",
+                "@exp",  "@exp2",
+                "@log",  "@log2", "@log10",
+            },
+        },
+    },
+    .{
+        // Single host libSystem math owner (#1484): forbid `std.math` transcendental calls
+        // anywhere in `src/mlx_compat/` outside `src/mlx_compat/host_libm.zig`.
+        .id = "MLX-MATH-2",
+        .added_by = "host-libm-owner-1484",
+        .scope = &.{"src/mlx_compat/"},
+        .owners = &.{
+            .{ .path = "src/mlx_compat/host_libm.zig" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{},
+                .method_calls = &.{
+                    "sin",   "cos",   "tan",   "asin",  "acos",   "atan",  "atan2",
+                    "sinh",  "cosh",  "tanh",  "asinh", "acosh",  "atanh",
+                    "exp",   "exp2",  "expm1",
+                    "log",   "log2",  "log10", "log1p",
+                    "pow",   "hypot", "erf",   "erfc",  "cbrt",   "gamma", "lgamma",
+                },
+            },
+        },
+    },
 };
 
+test "MLX-MATH-1 and MLX-MATH-2 forbid transcendental builtins and std.math calls outside host_libm.zig" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectCleanParse = th.expectCleanParse;
+    const hasFindingId = th.hasFindingId;
+    const findLiveRow = th.findLiveRow;
+
+    const a = std.testing.allocator;
+    const r1 = findLiveRow("MLX-MATH-1") orelse return error.MissingMlxMath1Row;
+    const r2 = findLiveRow("MLX-MATH-2") orelse return error.MissingMlxMath2Row;
+    try std.testing.expectEqual(@as(usize, 0), r1.allow.len);
+    try std.testing.expectEqual(@as(usize, 0), r2.allow.len);
+    const pair = [_]zc.Row{ r1, r2 };
+
+    const bad_builtins = [_][]const u8{
+        "pub fn f(x: f32) f32 { return @sin(x); }\n",
+        "pub fn f(x: f32) f32 { return @cos(x); }\n",
+        "pub fn f(x: f32) f32 { return @exp(x); }\n",
+        "pub fn f(x: f32) f32 { return @log(x); }\n",
+        "pub fn f(x: f32) f32 { return @log2(x); }\n",
+    };
+    for (bad_builtins) |src| {
+        try expectCleanParse(a, src);
+        var rep = try zc.checkSource(a, "src/mlx_compat/linalg.zig", src, &pair, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expect(hasFindingId(&rep, "MLX-MATH-1"));
+    }
+
+    const bad_std_math = [_][]const u8{
+        "const std = @import(\"std\"); pub fn f(x: f64) f64 { return std.math.pow(f64, 10.0, x); }\n",
+        "const std = @import(\"std\"); pub fn f(x: f32) f32 { return std.math.tanh(x); }\n",
+        "const std = @import(\"std\"); pub fn f(x: f32, y: f32) f32 { return std.math.hypot(x, y); }\n",
+        "const std = @import(\"std\"); pub fn f(x: f32, y: f32) f32 { return std.math.atan2(y, x); }\n",
+        "const std = @import(\"std\"); pub fn f(x: f32) f32 { return std.math.log1p(x); }\n",
+    };
+    for (bad_std_math) |src| {
+        try expectCleanParse(a, src);
+        var rep = try zc.checkSource(a, "src/mlx_compat/linalg.zig", src, &pair, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expect(hasFindingId(&rep, "MLX-MATH-2"));
+    }
+
+    // Owner `host_libm.zig` and `std.log.warn` in non-owner files pass cleanly.
+    const green_owner =
+        \\const std = @import("std");
+        \\pub fn f(x: f32) f32 { return @exp(x) + std.math.tanh(x); }
+        \\
+    ;
+    const green_caller =
+        \\const std = @import("std");
+        \\const host_libm = @import("host_libm.zig");
+        \\pub fn f(x: f32) f32 {
+        \\    std.log.warn("ok {d}", .{x});
+        \\    return host_libm.expF32(x) + host_libm.sinhF32(x);
+        \\}
+        \\
+    ;
+    try expectCleanParse(a, green_owner);
+    try expectCleanParse(a, green_caller);
+    var rep: zc.Report = .{};
+    defer rep.deinit(a);
+    var st = try zc.rules.RunState.init(a, &pair, NO_ALLOW);
+    defer st.deinit(a);
+    try zc.rules.checkBytes(a, "src/mlx_compat/host_libm.zig", green_owner, &pair, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/mlx_compat/linalg.zig", green_caller, &pair, NO_ALLOW, &st, &rep);
+    try st.finalize(a, &pair, NO_ALLOW, &rep);
+    try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+}
+
 test "TNS-LOC-1 confines TensorLoc and tensor_loc to src/types.zig outside test blocks" {
+
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");

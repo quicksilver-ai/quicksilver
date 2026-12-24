@@ -28,6 +28,7 @@ const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
 pub const host_f64_ops = @import("host_f64_ops.zig");
+const host_libm = @import("host_libm.zig");
 pub const stock_route = @import("stock_route.zig");
 pub const stock_gather_qmm = @import("stock_gather_qmm.zig");
 pub const stock_matmul_ext = @import("stock_matmul_ext.zig");
@@ -5523,11 +5524,6 @@ fn readElemAsF64(box: *const LogicalBox, elem_off: i64) f64 {
         .complex64 => 0.0,
     };
 }
-
-const libm = struct {
-    extern "c" fn pow(x: f64, y: f64) f64;
-    extern "c" fn _simd_pow_d2(x: @Vector(2, f64), y: @Vector(2, f64)) @Vector(2, f64);
-};
 
 fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64) void {
     // Match stock MLX ARM64 C++ `static_cast<DstT>(double)`: sub-64-bit integer targets convert
@@ -16950,7 +16946,7 @@ pub fn mlx_stop_gradient(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(
 pub fn mlx_round(res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) {
         if (decimals == 0) return stock_fft.unaryComplex64(res, a, .Round, s);
-        const scale_f: f32 = @floatCast(std.math.pow(f64, 10.0, @floatFromInt(decimals)));
+        const scale_f: f32 = @floatCast(host_libm.powF64(10.0, @floatFromInt(decimals)));
         const inv_scale_f: f32 = 1.0 / scale_f;
         var scale_arr = mlx_array_new();
         defer _ = mlx_array_free(scale_arr);
@@ -16983,7 +16979,7 @@ pub fn mlx_round(res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) 
     const target_dt: ext.DType = if (!isFloatDType(orig_dt)) .float32 else orig_dt;
     const ab = castBox(ab_raw, target_dt) catch |err_val| return failOpErr("mlx_round", err_val, &.{a});
     defer ab.release();
-    const scale_f: f32 = @floatCast(std.math.pow(f64, 10.0, @floatFromInt(decimals)));
+    const scale_f: f32 = @floatCast(host_libm.powF64(10.0, @floatFromInt(decimals)));
     const inv_scale_f: f32 = 1.0 / scale_f;
     var scale_f32 = mlx_array_new_float(scale_f);
     defer _ = mlx_array_free(scale_f32);
@@ -17215,7 +17211,7 @@ inline fn opScalarF64(op: u32, va: f64, vb: f64) f64 {
         3 => va / vb,
         5 => if (std.math.isNan(va)) va else if (va > vb) va else vb,
         6 => if (std.math.isNan(va)) va else if (va < vb) va else vb,
-        8 => libm.pow(va, vb),
+        8 => host_libm.powF64(va, vb),
         else => unreachable,
     };
 }
@@ -17243,7 +17239,7 @@ fn applyVecOpF64(op: u32, a_ptr: [*]const f64, b_ptr: [*]const f64, dst: [*]f64,
             const a1 = if (mode == .scalar_vector) a_ptr[0] else a_ptr[i + 1];
             const b0 = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i];
             const b1 = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i + 1];
-            const r = libm._simd_pow_d2(.{ a0, a1 }, .{ b0, b1 });
+            const r = host_libm.simdPowD2(.{ a0, a1 }, .{ b0, b1 });
             dst[i] = r[0];
             dst[i + 1] = r[1];
         }
@@ -17251,7 +17247,7 @@ fn applyVecOpF64(op: u32, a_ptr: [*]const f64, b_ptr: [*]const f64, dst: [*]f64,
         while (i < simd_end) : (i += 1) {
             const va = if (mode == .scalar_vector) a_ptr[0] else a_ptr[i];
             const vb = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i];
-            dst[i] = libm.pow(va, vb);
+            dst[i] = host_libm.powF64(va, vb);
         }
     } else {
         while (i < simd_end) : (i += 1) {
@@ -24959,7 +24955,7 @@ fn runRopeImpl(
     if (!single) fc.putBool(3, hs_transpose) catch unreachable;
 
     const base_f: f32 = if (base.has_value) base.value else 10000.0;
-    const log2_base: f32 = @log2(base_f);
+    const log2_base: f32 = host_libm.log2F32(base_f);
     const off_stride: i64 = if (off_i32) |ob| (if (ob.meta().ndim > 0 and ob.meta().elemCount() > 1) ob.meta().strides[0] else 0) else 0;
     const freq_stride: i64 = if (fb_f32) |fb| fb.meta().strides[0] else 0;
     const half_dims: u32 = @intCast(@divExact(dims, 2));
