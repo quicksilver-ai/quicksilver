@@ -1422,6 +1422,10 @@ class CiPathRouterTests(unittest.TestCase):
             for label, kw in bad_verdicts.items():
                 with self.subTest(verdict=label):
                     self.assertFalse(verdict(**kw))
+            git("branch", "-f", "ci-batch/x", base)
+            self.assertFalse(verdict(), "batch branch moved")
+            git("branch", "-D", "ci-batch/x")
+            self.assertFalse(verdict(), "batch withdrawn by deleting its branch")
 
         # Command line: an unexpected error is red, never green.
         res = self._run("--event", "pull_request", "--pr-batch-verdict", "--repo-name", "o/r", "--head", "a" * 40)

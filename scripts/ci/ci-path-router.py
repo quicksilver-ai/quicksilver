@@ -1982,10 +1982,13 @@ def verify_pr_next_in_green_batch(
             or not isinstance(run.get("id"), int)
         ):
             continue
+        # The live branch is the permission to merge: the merge queue deletes it to withdraw the batch.
         try:
-            fetch(batch_sha)
+            branch_sha = fetch(f"refs/heads/{run['head_branch']}")
         except subprocess.CalledProcessError:
-            reasons.append(f"{batch_sha[:12]}: commit not found")
+            branch_sha = ""
+        if branch_sha != batch_sha:
+            reasons.append(f"{batch_sha[:12]}: batch branch is gone or moved")
             continue
         ok, why = pr_is_next_in_batch(repo, head_sha, main_sha, batch_sha)
         if ok:
