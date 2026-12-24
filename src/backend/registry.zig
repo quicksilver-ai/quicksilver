@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 7`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 8`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -31,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 7;
+pub const QS_BACKEND_ABI_VERSION: u32 = 8;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -1680,7 +1680,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             return failBackendLoad(
                 declared,
                 &local_diag,
-                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 7 (PluginAbiMismatch): ",
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 8 (PluginAbiMismatch): ",
                 path_z,
                 Error.PluginAbiMismatch,
             );

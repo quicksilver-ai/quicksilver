@@ -18441,3 +18441,151 @@ test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2
         try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{4}, &.{1}, 0));
     }
 }
+
+test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and passes inline-scalar patches to encReplayBatch" {
+    const hal = qs.backend;
+    const Spy = struct {
+        var batch_calls: usize = 0;
+        var last_n_cmds: u32 = 0;
+        var last_n_binds: u32 = 0;
+        var last_n_patches: u32 = 0;
+        var last_cmds: [4]hal.ReplayCmd = undefined;
+        var last_binds: [8]hal.ReplayBind = undefined;
+        var last_patches: [4]hal.ReplayPatchTensor = undefined;
+        var fallback_dispatches: usize = 0;
+
+        fn encReplayBatch(
+            _: *anyopaque,
+            cmds: [*]const hal.ReplayCmd,
+            n_cmds: u32,
+            binds: [*]const hal.ReplayBind,
+            n_binds: u32,
+            _: ?[*]const u8,
+            _: usize,
+            patches: ?[*]const hal.ReplayPatchTensor,
+            n_patches: u32,
+            _: u8,
+        ) qs.Error!void {
+            batch_calls += 1;
+            last_n_cmds = n_cmds;
+            last_n_binds = n_binds;
+            last_n_patches = n_patches;
+            for (0..@min(n_cmds, 4)) |i| last_cmds[i] = cmds[i];
+            for (0..@min(n_binds, 8)) |i| last_binds[i] = binds[i];
+            if (patches) |ps| {
+                for (0..@min(n_patches, 4)) |i| last_patches[i] = ps[i];
+            }
+        }
+
+        var fake_cb_obj: u8 = 0;
+        var fake_enc_obj: u8 = 0;
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrCast(&fake_cb_obj);
+        }
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&fake_enc_obj);
+        }
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdRelease(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            fallback_dispatches += 1;
+        }
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            fallback_dispatches += 1;
+        }
+    };
+    Spy.batch_calls = 0;
+    Spy.fallback_dispatches = 0;
+
+    var vt = qs.backend.stubVTable(.metal);
+    vt.cmdBegin = Spy.cmdBegin;
+    vt.cmdBeginCompute = Spy.cmdBeginCompute;
+    vt.encEnd = Spy.encEnd;
+    vt.cmdRelease = Spy.cmdRelease;
+    vt.encReplayBatch = Spy.encReplayBatch;
+    vt.encLaunchBlocks = Spy.encLaunchBlocks;
+    vt.encLaunchThreads = Spy.encLaunchThreads;
+
+    var fake_pso_obj: u8 = 0;
+    var fake_buf_obj: u8 = 0;
+    var fake_stream_obj: u8 = 0;
+    const pso: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrCast(&fake_pso_obj),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .static_tg_memory_bytes = 0,
+        .math_mode = .fast,
+    };
+
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    // Record 3 commands:
+    // cmd 0: divisible dispatchThreads (1024, 8, 1) with tg (256, 4, 1) -> promoted to threadgroups (4, 2, 1), tg (256, 4, 1)
+    // cmd 1: non-divisible dispatchThreads (1000, 1, 1) with tg (256, 1, 1) -> stays dispatchThreads (1000, 1, 1), tg (256, 1, 1)
+    // cmd 2: small dispatchThreads (16, 1, 1) with tg (256, 1, 1) -> clamped tg (16, 1, 1), divisible -> promoted to threadgroups (1, 1, 1), tg (16, 1, 1)
+    const cap_scalar_bytes = std.mem.toBytes(@as(f32, 2.5));
+    const cap_inline = try (try qs.Tensor.initInline(&cap_scalar_bytes, &.{1}, .float32)).withPatch(1);
+    const cap_buf = try (try qs.Tensor.initContiguous(@ptrCast(&fake_buf_obj), 0, null, &.{16}, .float32)).withPatch(0);
+
+    {
+        var b0 = graph.beginCmd();
+        try b0.bindTensor(0, cap_buf);
+        try b0.bindTensorReadOnly(1, cap_inline);
+        try b0.finish(pso, .{ 1024, 8, 1 }, .{ 256, 4, 1 }, false, false);
+    }
+    {
+        var b1 = graph.beginCmd();
+        try b1.bindTensor(0, cap_buf);
+        try b1.finish(pso, .{ 1000, 1, 1 }, .{ 256, 1, 1 }, false, true);
+    }
+    {
+        var b2 = graph.beginCmd();
+        try b2.bindTensor(0, cap_buf);
+        try b2.finish(pso, .{ 16, 1, 1 }, .{ 256, 1, 1 }, false, false);
+    }
+
+    try graph.bakeReplayBatch();
+    try std.testing.expect(graph.baked_valid);
+    try std.testing.expectEqual(@as(usize, 3), graph.baked_cmds.items.len);
+
+    // cmd 0 promoted to dispatchThreadgroups
+    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[0].use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 4, 2, 1 }, graph.baked_cmds.items[0].grid);
+    try std.testing.expectEqual([3]u32{ 256, 4, 1 }, graph.baked_cmds.items[0].tg);
+    // cmd 1 kept as dispatchThreads (1000 % 256 != 0)
+    try std.testing.expectEqual(@as(u8, 0), graph.baked_cmds.items[1].use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 1000, 1, 1 }, graph.baked_cmds.items[1].grid);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, graph.baked_cmds.items[1].tg);
+    // cmd 2 clamped tg to (16,1,1) and promoted to dispatchThreadgroups (1,1,1)
+    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[2].use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, graph.baked_cmds.items[2].grid);
+    try std.testing.expectEqual([3]u32{ 16, 1, 1 }, graph.baked_cmds.items[2].tg);
+    // Inline patch binding carries recorded span_len (4 bytes) in bytes_pool_off
+    try std.testing.expectEqual(@as(u32, 4), graph.baked_binds.items[1].bytes_pool_off);
+
+    // Replay with mixed buffer patch + inline scalar patch MUST hit encReplayBatch (0 fallback dispatches).
+    const live_scalar = std.mem.toBytes(@as(f32, 7.25));
+    const live_buf = try qs.Tensor.initContiguous(@ptrCast(&fake_buf_obj), 64, null, &.{16}, .float32);
+    const live_inline = try qs.Tensor.initInline(&live_scalar, &.{1}, .float32);
+
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_obj) };
+    var cb = try qs.CommandBuffer.begin(stream, false);
+    defer cb.release();
+    var live_enc = try cb.beginCompute();
+    try graph.replayWithMode(&live_enc, &.{ live_buf, live_inline }, .scheduled);
+    live_enc.end();
+
+    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        try std.testing.expectEqual(@as(usize, 1), Spy.batch_calls);
+        try std.testing.expectEqual(@as(usize, 0), Spy.fallback_dispatches);
+        try std.testing.expectEqual(@as(u32, 2), Spy.last_n_patches);
+        try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&fake_buf_obj)), Spy.last_patches[0].mtl_buf);
+        try std.testing.expectEqual(@as(usize, 64), Spy.last_patches[0].byte_offset);
+        try std.testing.expect(Spy.last_patches[0].inline_ptr == null);
+        try std.testing.expect(Spy.last_patches[1].mtl_buf == null);
+        try std.testing.expectEqual(@as(?[*]const u8, &live_scalar), Spy.last_patches[1].inline_ptr);
+        try std.testing.expectEqual(@as(usize, 4), Spy.last_patches[1].inline_len);
+    }
+}

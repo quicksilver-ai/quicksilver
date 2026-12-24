@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 7`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 8`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 7u
+#define QS_BACKEND_ABI_VERSION 8u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -212,6 +212,8 @@ typedef struct QsBackendReplayCmd {
 typedef struct QsBackendReplayBind {
     void* mtl_buf;
     size_t offset_or_len;
+    // For kind == 1 (inline_bytes): byte offset into `bytes_pool`.
+    // For kind == 2 (patch_tensor): recorded inline `span_len` (0 = full `inline_len`).
     uint32_t bytes_pool_off;
     uint16_t patch_id;
     uint8_t slot;
@@ -221,6 +223,10 @@ typedef struct QsBackendReplayBind {
 typedef struct QsBackendReplayPatchTensor {
     void* mtl_buf;
     size_t byte_offset;
+    // Non-NULL when patching inline scalar/parameter bytes (`mtl_buf == NULL`, `<= 4096 B`, #484).
+    // Setting both `mtl_buf != NULL` and `inline_ptr != NULL` is invalid (`QS_BACKEND_RC_BAD_SHAPE`).
+    const uint8_t* inline_ptr;
+    size_t inline_len;
 } QsBackendReplayPatchTensor;
 
 // Command-buffer completion status indicating the backend could not prove the GPU stopped
@@ -362,9 +368,11 @@ typedef struct QsBackendVTable {
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
     int (*enc_set_buffers)(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_slot, uint32_t count);
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
-    // Checked-overflow contract (`#1155`): for every `.patch_tensor` bind, implementations MUST
-    // add `patches[b->patch_id].byte_offset + b->offset_or_len` with overflow checking and return
-    // `QS_BACKEND_REPLAY_BAD_SHAPE` (`-4`) on `size_t` overflow.
+    // Checked-overflow & inline-patch contract (`#1155`, `#484`): for every `.patch_tensor` bind,
+    // implementations MUST reject `mtl_buf != NULL && inline_ptr != NULL` with `QS_BACKEND_RC_BAD_SHAPE`,
+    // check `patches[b->patch_id].byte_offset + b->offset_or_len` for `size_t` overflow on buffer
+    // patches, and on inline patches (`mtl_buf == NULL && inline_ptr != NULL`) bounds-check
+    // `b->offset_or_len` and `span_len = b->bytes_pool_off` against `inline_len` before `setBytes`.
     int (*enc_replay_batch)(
         void* enc,
         const QsBackendReplayCmd* cmds,

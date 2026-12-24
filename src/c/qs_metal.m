@@ -1807,10 +1807,35 @@ QS_HIDDEN int qs_encoder_replay_batch(
             } else if (b->kind == 2u) {
                 if ((uint32_t)b->patch_id >= n_patches) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
                 const QsMetalPatchTensor* pt = &patches[b->patch_id];
-                if (pt->mtl_buf == NULL) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
-                if (b->offset_or_len > SIZE_MAX - pt->byte_offset) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
-                resolved_buf = pt->mtl_buf;
-                resolved_off = pt->byte_offset + b->offset_or_len;
+                if (pt->mtl_buf != NULL && pt->inline_ptr != NULL) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                if (pt->mtl_buf != NULL) {
+                    if (b->offset_or_len > SIZE_MAX - pt->byte_offset) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    resolved_buf = pt->mtl_buf;
+                    resolved_off = pt->byte_offset + b->offset_or_len;
+                } else if (pt->inline_ptr != NULL) {
+                    if (run_len == 1u) {
+                        fn_set_buf(e, sel_set_buf, run_bufs[0], run_offs[0], (NSUInteger)run_start);
+                        run_len = 0u;
+                    } else if (run_len > 1u) {
+                        fn_set_bufs(e, sel_set_bufs, run_bufs, run_offs, NSMakeRange((NSUInteger)run_start, (NSUInteger)run_len));
+                        run_len = 0u;
+                    }
+                    const size_t delta = b->offset_or_len;
+                    if (delta > pt->inline_len) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    size_t rem = pt->inline_len - delta;
+                    const size_t span_len = (size_t)b->bytes_pool_off;
+                    if (delta > 0u && span_len == 0u) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    if (span_len > 0u) {
+                        if (span_len > rem) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                        rem = span_len;
+                    }
+                    if (rem == 0u || rem > QS_METAL_MAX_INLINE_BYTES) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                    fn_set_bytes(e, sel_set_bytes, pt->inline_ptr + delta, (NSUInteger)rem, (NSUInteger)b->slot);
+                    continue;
+                } else {
+                    rc = QS_METAL_RC_BAD_SHAPE;
+                    goto cleanup;
+                }
             } else {
                 rc = QS_METAL_RC_BAD_SHAPE;
                 goto cleanup;

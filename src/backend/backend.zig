@@ -403,8 +403,10 @@ pub const ReplayBind = extern struct {
 };
 
 pub const ReplayPatchTensor = extern struct {
-    mtl_buf: ?*anyopaque,
-    byte_offset: usize,
+    mtl_buf: ?*anyopaque = null,
+    byte_offset: usize = 0,
+    inline_ptr: ?[*]const u8 = null,
+    inline_len: usize = 0,
 };
 
 /// Backend VTable: 1-to-1 portable abstraction over Apple Metal, NVIDIA CUDA, and AMD ROCm/HIP.
