@@ -1316,7 +1316,7 @@ test "gpu: #1484 a slice update writes in place into an array made lazily, unles
     const s = m.mlx_default_gpu_stream_new();
     const ones = test_operands.mlxValues(&.{ 7, 7, 7, 7 }, &.{ 1, 4 }, .float32);
     defer _ = m.mlx_array_free(ones);
-    const Holder = enum { none, handle, view };
+    const Holder = enum { none, handle, view, view_dropped };
     for ([_]bool{ false, true }) |random| for (std.enums.values(Holder)) |holder| {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
@@ -1327,20 +1327,25 @@ test "gpu: #1484 a slice update writes in place into an array made lazily, unles
         try ok(@as(c_int, 0), m.mlx_array_eval(a));
         const before = m.mlx_array_data_float32(a) orelse return error.NoData;
         const old = before[4];
+        const first = before[0];
 
         var other = m.mlx_array_new();
         defer _ = m.mlx_array_free(other);
         switch (holder) {
             .none => {},
             .handle => try ok(@as(c_int, 0), m.mlx_array_set(&other, a)),
-            .view => try ok(@as(c_int, 0), m.mlx_slice(&other, a, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s)),
+            .view, .view_dropped => try ok(@as(c_int, 0), m.mlx_slice(&other, a, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s)),
         }
         try ok(@as(c_int, 0), m.mlx_slice_update(&a, a, ones, &[_]c_int{ 1, 0 }, 2, &[_]c_int{ 2, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        // A holder that is gone before the eval does not force a copy.
+        if (holder == .view_dropped) try ok(@as(c_int, 0), m.mlx_array_set(&other, ones));
         try ok(@as(c_int, 0), m.mlx_array_eval(a));
         const after = m.mlx_array_data_float32(a) orelse return error.NoData;
         try ok(@as(f32, 7), after[4]);
-        try ok(holder == .none, before == after);
-        if (holder != .none) {
+        try ok(first, after[0]);
+        const in_place = holder == .none or holder == .view_dropped;
+        try ok(in_place, before == after);
+        if (!in_place) {
             // The other holder still sees the old value.
             try ok(@as(c_int, 0), m.mlx_array_eval(other));
             try ok(old, (m.mlx_array_data_float32(other) orelse return error.NoData)[4]);
