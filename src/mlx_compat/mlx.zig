@@ -15334,6 +15334,57 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
 /// via `mlx_array_data_raw` (which calls `ensureHostWritable` -> `Hold.waitForReuse()`) and MUST
 /// NEVER cast a read-only typed accessor such as `mlx_array_data_uint8`. Warm bucket hits return
 /// previous bytes verbatim (unspecified contents); callers must write every byte later read by GPU.
+/// Explicit page-exact GPU array allocation (`#1514`): allocates an uninitialized GPU array
+/// backed by `SlabPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
+/// 16 KiB page-rounded, full ledger admission + backpressure + residency, freed on release).
+pub fn qs_mlx_empty_exact(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype) callconv(.c) c_int {
+    if (shape_num > ext.types.MAX_DIMS) return failOp("qs_mlx_empty_exact", "ndim exceeds MAX_DIMS", &.{});
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    if (shape_num > 0) {
+        const sp = shape orelse return failOp("qs_mlx_empty_exact", "null shape pointer", &.{});
+        for (0..shape_num) |i| {
+            if (sp[i] < 0) return failOp("qs_mlx_empty_exact", "invalid argument", &.{});
+            dims[i] = @intCast(sp[i]);
+        }
+    }
+    const lease = RuntimeOwner.acquireOrInit() catch |err_val| return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    defer lease.release();
+    const rt = lease.rt;
+    const tmp_t = ext.Tensor.initContiguous(null, 0, null, dims[0..shape_num], dt) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    const need_bytes = pooledMinBytes(tmp_t.nbytes());
+    const pb = rt.pool.acquireExact(need_bytes, .idle) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    const out = wrapPooledBox(rt, pb, dims[0..shape_num], dt) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    assignResult(res, out);
+    return 0;
+}
+
+/// Returns true iff `arr`'s backing buffer was allocated on the `#1514` page-exact path (`PooledBuf.exact`).
+pub fn arrayIsExact(arr: mlx_array) bool {
+    const box = deviceBoxFromArr("arrayIsExact", arr) orelse return false;
+    const rb = box.rootBox();
+    return switch (rb.storage) {
+        .pooled_buf => |p| p.pb.exact,
+        else => false,
+    };
+}
+
+/// Returns the backing GPU buffer capacity in bytes for `arr`, or `0` if not backed by a pooled/exact buffer.
+pub fn arrayBackingCapacityForTest(arr: mlx_array) usize {
+    comptime {
+        if (!builtin.is_test) @compileError("arrayBackingCapacityForTest is test-only");
+    }
+    const box = deviceBoxFromArr("arrayBackingCapacityForTest", arr) orelse return 0;
+    const rb = box.rootBox();
+    return switch (rb.storage) {
+        .pooled_buf => |p| p.pb.capacity,
+        else => 0,
+    };
+}
+
 pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     if (shape_num > ext.types.MAX_DIMS) return failOp("mlx_empty", "ndim exceeds MAX_DIMS", &.{});
     if (dtype == .complex64) {

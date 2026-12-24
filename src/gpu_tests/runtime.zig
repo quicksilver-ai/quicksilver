@@ -2858,3 +2858,60 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
     try y_baked_op.expectEqual(f32, &want_last);
     try case.finish();
 }
+
+test "gpu: #1514 qs_mlx_empty_exact allocates page-exact exact-marked GPU arrays and frees on release" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 16K + 256 tokens KV shape: [1, 8, 16640, 128] float16 = 34,078,720 bytes (32.5 MiB).
+    // Normal SlabPool rounds up to 48 MiB (+47.7%); qs_mlx_empty_exact stays page-exact (32.5 MiB).
+    const shape = [_]c_int{ 1, 8, 16640, 128 };
+    const logical_bytes: usize = 1 * 8 * 16640 * 128 * 2;
+    const expected_exact: usize = std.mem.alignForward(usize, logical_bytes, 16 * 1024);
+
+    var exact_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(exact_arr);
+    try std.testing.expectEqual(@as(c_int, 0), m.qs_mlx_empty_exact(&exact_arr, &shape, shape.len, .float16));
+    try std.testing.expect(m.arrayIsExact(exact_arr));
+    try std.testing.expectEqual(expected_exact, m.arrayBackingCapacityForTest(exact_arr));
+
+    var pooled_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(pooled_arr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&pooled_arr, &shape, shape.len, .float16, s));
+    try std.testing.expect(!m.arrayIsExact(pooled_arr));
+    try std.testing.expectEqual(@as(usize, 48 * 1024 * 1024), m.arrayBackingCapacityForTest(pooled_arr));
+
+    // Verify small exact array is host-writable and usable on GPU, and releasing it does not grow pool cache.
+    const small_shape = [_]c_int{4};
+    var small_exact = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.qs_mlx_empty_exact(&small_exact, &small_shape, 1, .float32));
+    try std.testing.expect(m.arrayIsExact(small_exact));
+    const raw_ptr = m.arrayDataRaw(small_exact, true) orelse return error.TestExpectedEqual;
+    const f32_ptr: [*]f32 = @ptrCast(@alignCast(raw_ptr));
+    f32_ptr[0] = 2.0;
+    f32_ptr[1] = 3.0;
+    f32_ptr[2] = 5.0;
+    f32_ptr[3] = 7.0;
+
+    var doubled = m.mlx_array_new();
+    defer _ = m.mlx_array_free(doubled);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&doubled, small_exact, small_exact, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(doubled));
+    const out_ptr = m.mlx_array_data_float32(doubled) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualSlices(f32, &.{ 4.0, 6.0, 10.0, 14.0 }, out_ptr[0..4]);
+
+    var cache_before: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cache_before));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(small_exact));
+    var cache_after: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cache_after));
+    try std.testing.expectEqual(cache_before, cache_after);
+
+    // Negative argument checks fail closed cleanly.
+    const bad_shape = [_]c_int{-1};
+    var bad_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bad_arr);
+    try std.testing.expect(m.qs_mlx_empty_exact(&bad_arr, &bad_shape, 1, .float32) != 0);
+    try std.testing.expect(m.qs_mlx_empty_exact(&bad_arr, null, 1, .float32) != 0);
+}
