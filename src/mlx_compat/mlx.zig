@@ -20680,6 +20680,118 @@ fn runGatherHostF64(
     return 0;
 }
 
+/// Rows of an array whose slice updates still wait, for a source somebody else also holds. Running the updates first would
+/// copy every row. Here the rows come from the source, and each update then writes only its part of the kept rows.
+const WaitingRows = struct {
+    updates: LazySliceUpdate,
+    nd: usize,
+    /// The part of the source that the gathered array shows.
+    origin: [ext.types.MAX_DIMS]c_int = @splat(0),
+    end: [ext.types.MAX_DIMS]c_int = @splat(0),
+
+    /// Null when no update waits, when the updates can run in place, or when one does not cover all rows with step 1.
+    fn init(src: *ArrayBox) ?WaitingRows {
+        if (src.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null or tls_session != null) return null;
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        var root_box = src;
+        var byte_off: isize = 0;
+        while (root_box.storage == .view_of) {
+            byte_off = std.math.add(isize, byte_off, root_box.storage.view_of.rel_byte_offset) catch return null;
+            root_box = root_box.storage.view_of.parent;
+        }
+        if (root_box.storage != .lazy_init) return null;
+        const spec = root_box.storage.lazy_init;
+        if (spec.in_progress or spec.op != .slice_update) return null;
+        const u = &spec.op.slice_update;
+        if (ownsPooledBufferAlone(u.src)) return null;
+
+        const rt = root_box.meta();
+        const vt = src.meta();
+        if (rt.ndim != vt.ndim or rt.dtype != vt.dtype or byte_off < 0) return null;
+        var self = WaitingRows{ .updates = .{ .src = u.src }, .nd = rt.ndim };
+        var rest = std.math.divExact(i64, byte_off, @intCast(rt.dtype.byteSize())) catch return null;
+        for (0..self.nd) |d| {
+            if (vt.shape[d] != 1 and vt.strides[d] != rt.strides[d]) return null;
+            if (rt.strides[d] <= 0) return null;
+            const first = @divTrunc(rest, rt.strides[d]);
+            rest -= first * rt.strides[d];
+            if (first + vt.shape[d] > rt.shape[d]) return null;
+            self.origin[d] = @intCast(first);
+            self.end[d] = @intCast(first + vt.shape[d]);
+        }
+        if (rest != 0 or vt.shape[0] != rt.shape[0]) return null;
+        for (u.items.items) |item| {
+            if (item.upd.meta().ndim != self.nd) return null;
+            for (0..self.nd) |d| {
+                const dim: i64 = rt.shape[d];
+                const lo = clampSliceIdx(item.start[d], dim);
+                const hi = clampSliceIdx(item.stop[d], dim);
+                if (item.strides[d] != 1 or hi - lo != item.upd.meta().shape[d]) return null;
+                if (d == 0 and hi - lo != dim) return null;
+            }
+        }
+        for (u.items.items) |*item| self.updates.append(item.upd, &item.start, &item.stop, &item.strides) catch {
+            for (self.updates.items.items) |kept| kept.upd.release();
+            self.updates.items.deinit(std.heap.c_allocator);
+            return null;
+        };
+        u.src.retain();
+        return self;
+    }
+
+    fn release(self: *const WaitingRows) void {
+        self.updates.release();
+    }
+
+    fn gather(self: *const WaitingRows, res: *mlx_array, a: mlx_array, indices: mlx_vector_array, s: mlx_stream) c_int {
+        const nd = self.nd;
+        const src = self.updates.src;
+        var rows = mlx_array_new();
+        defer _ = mlx_array_free(rows);
+        if (self.gatherPart(&rows, arrFromBox(src), self.origin, self.end, indices, s) != 0) return failOpInner("mlx_gather", &.{a});
+        const lead = deviceBoxFromArr("gather", rows).?.meta().ndim - nd;
+
+        for (self.updates.items.items) |item| {
+            var from: [ext.types.MAX_DIMS]c_int = @splat(0);
+            var to: [ext.types.MAX_DIMS]c_int = @splat(0);
+            var start: [ext.types.MAX_DIMS]c_int = @splat(0);
+            var stop: [ext.types.MAX_DIMS]c_int = @splat(0);
+            for (0..lead) |d| stop[d] = deviceBoxFromArr("gather", rows).?.meta().shape[d];
+            const outside = for (0..nd) |d| {
+                const first: c_int = @intCast(clampSliceIdx(item.start[d], src.meta().shape[d]));
+                const lo = @max(first, self.origin[d]);
+                const hi = @min(first + item.upd.meta().shape[d], self.end[d]);
+                if (hi <= lo) break true;
+                from[d] = lo - first;
+                to[d] = hi - first;
+                start[lead + d] = if (d == 0) 0 else lo - self.origin[d];
+                stop[lead + d] = if (d == 0) 1 else hi - self.origin[d];
+            } else false;
+            if (outside) continue;
+            var part = mlx_array_new();
+            defer _ = mlx_array_free(part);
+            if (self.gatherPart(&part, arrFromBox(item.upd), from, to, indices, s) != 0) return failOpInner("mlx_gather", &.{a});
+            const ones: [ext.types.MAX_DIMS]c_int = @splat(1);
+            if (mlx_slice_update_inplace(rows, part, &start, lead + nd, &stop, lead + nd, &ones, lead + nd, s) != 0) return failOpInner("mlx_gather", &.{a});
+        }
+        return mlx_array_set(res, rows);
+    }
+
+    /// Whole rows of `arr[from..to]`.
+    fn gatherPart(self: *const WaitingRows, res: *mlx_array, arr: mlx_array, from: [ext.types.MAX_DIMS]c_int, to: [ext.types.MAX_DIMS]c_int, indices: mlx_vector_array, s: mlx_stream) c_int {
+        const ones: [ext.types.MAX_DIMS]c_int = @splat(1);
+        const axes = [1]c_int{0};
+        var sizes: [ext.types.MAX_DIMS]c_int = @splat(1);
+        for (1..self.nd) |d| sizes[d] = to[d] - from[d];
+        var part = mlx_array_new();
+        defer _ = mlx_array_free(part);
+        const rc = mlx_slice(&part, arr, &from, self.nd, &to, self.nd, &ones, self.nd, s);
+        if (rc != 0) return rc;
+        return mlx_gather(res, part, indices, &axes, 1, &sizes, self.nd, s);
+    }
+};
+
 /// Stock `ops.cpp:3821-3911` + `indexing.cpp:62-237` (`Gather::eval_gpu`):
 /// routes through `stock_indexing.decideGather` / `encodeGather` (`gather_front` or `gather`).
 pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes: ?[*]const c_int, axes_num: usize, slice_sizes: ?[*]const c_int, slice_sizes_num: usize, s: mlx_stream) callconv(.c) c_int {
@@ -20739,6 +20851,12 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     // `keys[batch_indices]`: whole rows of a KV array. A gather inside a row is a read for attention, not a new cache.
     const whole_rows = n_idx == 1 and axes_i32[0] == 0 and slice_i32[0] == 1 and nd > 1 and
         std.mem.eql(i32, slice_i32[1..nd], src.meta().shape[1..nd]);
+    if (whole_rows) {
+        if (WaitingRows.init(src)) |waiting| {
+            defer waiting.release();
+            return waiting.gather(res, a, indices, s);
+        }
+    }
     const kv_scope = kv_alloc.enter(if (whole_rows and readsKvBox(src)) .rows else null);
     defer kv_alloc.leave(kv_scope);
 
