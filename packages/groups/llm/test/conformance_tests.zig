@@ -84,6 +84,15 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.ARGMAX_PARTIALS_MATH_MODE);
     try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, kg_llm.TRANSCENDENTAL_MATH_MODE);
 
+    // Single-owner header tracking (#1364): `.headers` comes from the same `assembleStaticUnit` value as `.source`.
+    try std.testing.expectEqual(@as(usize, 1), kg_llm.CORE_HEADERS.len);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.CORE_HEADERS[0].path);
+    try std.testing.expectEqual(@as(usize, 1), kg_llm.ARGMAX_PARTIALS_HEADERS.len);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.ARGMAX_PARTIALS_HEADERS[0].path);
+    try std.testing.expectEqual(@as(usize, 2), kg_llm.TRANSCENDENTAL_HEADERS.len);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.TRANSCENDENTAL_HEADERS[0].path);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_rope_math.h", kg_llm.TRANSCENDENTAL_HEADERS[1].path);
+
     // Negative manifest checks: parser fails closed on malformed, unknown, duplicate, missing, or non-Metal mlx_safe rows.
     try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\n", "kernels/a.qk.hpp"));
     try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\textra\n", "kernels/a.qk.hpp"));

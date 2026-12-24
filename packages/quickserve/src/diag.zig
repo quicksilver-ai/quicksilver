@@ -384,6 +384,29 @@ pub fn formatRequestLine(w: *std.Io.Writer, rec: RequestRecord) !void {
     try w.writeByte('\n');
 }
 
+/// Resolve a sibling executable next to `argv0` (e.g. `qpk` beside `qsrv`) using `fsopen`,
+/// falling back to the bare `exe_name` on `PATH` when no executable sibling exists.
+pub fn findSiblingExeAlloc(
+    allocator: std.mem.Allocator,
+    argv0: ?[]const u8,
+    exe_name: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    if (argv0) |exe| {
+        if (std.fs.path.dirname(exe)) |dir| {
+            const sibling = try std.fs.path.join(allocator, &.{ dir, exe_name });
+            const st_opt = fsopen.statOptional(allocator, fsopen.CWD, sibling, .{
+                .source = .typed,
+                .max_bytes = 0,
+            }, .file) catch null;
+            if (st_opt) |st| {
+                if ((st.mode & 0o111) != 0) return sibling;
+            }
+            allocator.free(sibling);
+        }
+    }
+    return allocator.dupe(u8, exe_name);
+}
+
 pub const StartupInfo = struct {
     engine: []const u8,
     sha256_hex: ?[]const u8 = null,

@@ -109,6 +109,30 @@ pub const LockCheckResult = struct {
     }
 };
 
+pub const OptionalWeight = struct {
+    name: []u8,
+    source: []u8,
+    size: ?[]u8 = null,
+    /// `null` when declared in root `quickpack.yaml`, or `<model_pkg_name>` when declared
+    /// in an installed model package's `quickpack.yaml`.
+    declared_by: ?[]u8 = null,
+    installed: bool = false,
+
+    pub fn deinit(self: *OptionalWeight, a: Allocator) void {
+        a.free(self.name);
+        a.free(self.source);
+        if (self.size) |s| a.free(s);
+        if (self.declared_by) |d| a.free(d);
+        self.* = undefined;
+    }
+};
+
+/// Frees a slice of `OptionalWeight` returned by `listOptionalWeights`.
+pub fn freeOptionalWeights(a: Allocator, items: []OptionalWeight) void {
+    for (items) |*item| item.deinit(a);
+    a.free(items);
+}
+
 /// Returns the canonical remediation hint for a `LookupError`.
 pub fn errorHint(err: anyerror) []const u8 {
     return switch (err) {
@@ -748,6 +772,205 @@ pub fn checkLock(
     };
 }
 
+fn checkWeightInstalled(
+    a: Allocator,
+    st_opt: ?*const store.Store,
+    name: []const u8,
+) LookupError!bool {
+    const st = st_opt orelse return false;
+    var opened = try st.openPackage(.weight, name);
+    defer opened.deinit(a);
+    return switch (opened) {
+        .ok => true,
+        .missing => false,
+        .wrong_type => error.PathEscape,
+        .unreadable => error.IoFailed,
+    };
+}
+
+fn appendWeightsFromManifest(
+    a: Allocator,
+    m: *const manifest.Manifest,
+    declared_by: ?[]const u8,
+    optional_only: bool,
+    filter_name: ?[]const u8,
+    st_opt: ?*const store.Store,
+    out: *std.ArrayListUnmanaged(OptionalWeight),
+) LookupError!void {
+    for (m.deps.items) |*dep| {
+        if (dep.kind != .weight) continue;
+        if (optional_only and !dep.optional) continue;
+        if (filter_name) |want| {
+            if (!std.mem.eql(u8, dep.name, want)) continue;
+        }
+        // Deduplicate: earlier sources (root quickpack.yaml, then sorted models) win.
+        var duplicate = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing.name, dep.name)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+
+        const is_installed = try checkWeightInstalled(a, st_opt, dep.name);
+        const name_d = try a.dupe(u8, dep.name);
+        errdefer a.free(name_d);
+        const src_d = try dep.formatSourceDisplayAlloc(a);
+        errdefer a.free(src_d);
+        const sz_d = if (dep.size) |s| try a.dupe(u8, s) else null;
+        errdefer if (sz_d) |s| a.free(s);
+        const decl_d = if (declared_by) |d| try a.dupe(u8, d) else null;
+        errdefer if (decl_d) |d| a.free(d);
+        try out.append(a, .{
+            .name = name_d,
+            .source = src_d,
+            .size = sz_d,
+            .declared_by = decl_d,
+            .installed = is_installed,
+        });
+    }
+}
+
+fn collectDeclaredWeights(
+    a: Allocator,
+    project_dir: []const u8,
+    engine_pkg_dir: ?[]const u8,
+    optional_only: bool,
+    filter_name: ?[]const u8,
+) LookupError![]OptionalWeight {
+    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
+    defer proj_dir.close();
+
+    var opened_st = try store.Store.openOptional(a, project_dir, .live);
+    defer opened_st.deinit(a);
+    const st_opt: ?*const store.Store = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+
+    var out: std.ArrayListUnmanaged(OptionalWeight) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(a);
+        out.deinit(a);
+    }
+
+    // 1. Root `<project_dir>/quickpack.yaml` always takes precedence on name ties.
+    var root_m_opt = try readOptionalProjectManifest(a, &proj_dir);
+    defer if (root_m_opt) |*rm| rm.deinit();
+    if (root_m_opt) |*rm| {
+        try appendWeightsFromManifest(a, rm, null, optional_only, filter_name, st_opt, &out);
+    }
+
+    // 2. Explicit `engine_pkg_dir` if provided, otherwise every installed model under `.quickpack/models/`.
+    if (engine_pkg_dir) |epd| {
+        const trimmed = std.mem.trimEnd(u8, epd, "/");
+        var eng_dir = store.Dir.openPath(a, if (trimmed.len == 0) epd else trimmed) catch |err| return mapStoreOpenErr(err);
+        defer eng_dir.close();
+        var eng_m_opt = try readOptionalProjectManifest(a, &eng_dir);
+        defer if (eng_m_opt) |*em| em.deinit();
+        if (eng_m_opt) |*em| {
+            const base = std.fs.path.basename(trimmed);
+            const label: ?[]const u8 = if (base.len > 0 and !std.mem.eql(u8, base, ".")) base else em.name;
+            try appendWeightsFromManifest(a, em, label, optional_only, filter_name, st_opt, &out);
+        }
+    } else if (st_opt) |st| {
+        var opened_kind = try st.openKind(.model);
+        defer opened_kind.deinit(a);
+        switch (opened_kind) {
+            .ok => |*kind_dir| {
+                var model_names: std.ArrayListUnmanaged([]u8) = .empty;
+                defer {
+                    for (model_names.items) |n| a.free(n);
+                    model_names.deinit(a);
+                }
+                {
+                    var it = kind_dir.iterate() catch return error.IoFailed;
+                    defer it.deinit();
+                    while (it.next() catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.IoFailed,
+                    }) |ent| {
+                        if (ent.kind != .directory) continue;
+                        if (!manifest.isSafeName(ent.name)) continue;
+                        const dup_name = try a.dupe(u8, ent.name);
+                        errdefer a.free(dup_name);
+                        try model_names.append(a, dup_name);
+                    }
+                }
+                std.mem.sort([]u8, model_names.items, {}, struct {
+                    fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
+                        return std.mem.lessThan(u8, lhs, rhs);
+                    }
+                }.lessThan);
+
+                for (model_names.items) |slot_name| {
+                    var opened_pkg = try st.openPackage(.model, slot_name);
+                    defer opened_pkg.deinit(a);
+                    const pkg_dir = switch (opened_pkg) {
+                        .ok => |*d| d,
+                        .missing => continue,
+                        .wrong_type => return error.PathEscape,
+                        .unreadable => return error.IoFailed,
+                    };
+                    var pkg_m_opt = try readOptionalProjectManifest(a, pkg_dir);
+                    defer if (pkg_m_opt) |*pm| pm.deinit();
+                    if (pkg_m_opt) |*pm| {
+                        try appendWeightsFromManifest(a, pm, slot_name, optional_only, filter_name, st_opt, &out);
+                    }
+                }
+            },
+            .missing => {},
+            .wrong_type => return error.PathEscape,
+            .unreadable => return error.IoFailed,
+        }
+    }
+
+    std.mem.sort(OptionalWeight, out.items, {}, struct {
+        fn lessThan(_: void, lhs: OptionalWeight, rhs: OptionalWeight) bool {
+            return std.mem.lessThan(u8, lhs.name, rhs.name);
+        }
+    }.lessThan);
+    return out.toOwnedSlice(a);
+}
+
+/// Lists all `optional: true` weight packs declared in `<project_dir>/quickpack.yaml` and
+/// `engine_pkg_dir` (or every installed model package under `<project_dir>/.quickpack/models/`
+/// when `engine_pkg_dir` is `null`), strictly read-only with zero network access.
+/// Deduplicates by name (root manifest wins) and returns entries sorted by `name`.
+/// Caller frees with `freeOptionalWeights`.
+pub fn listOptionalWeights(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    engine_pkg_dir: ?[]const u8,
+) LookupError![]OptionalWeight {
+    _ = io;
+    return collectDeclaredWeights(a, project_dir, engine_pkg_dir, true, null);
+}
+
+/// Finds metadata (`source`, `size`, `declared_by`, `installed`) for a declared weight pack
+/// named `name` (optional or required) in `<project_dir>/quickpack.yaml` and `engine_pkg_dir`
+/// (or installed `.quickpack/models/*` when `engine_pkg_dir` is `null`), strictly read-only.
+/// Returns `null` if no weight named `name` is declared.
+pub fn findDeclaredWeight(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    engine_pkg_dir: ?[]const u8,
+    name: []const u8,
+) LookupError!?OptionalWeight {
+    _ = io;
+    if (!manifest.isSafeName(name)) return error.InvalidName;
+    const found = try collectDeclaredWeights(a, project_dir, engine_pkg_dir, false, name);
+    defer a.free(found);
+    if (found.len == 0) return null;
+    for (found[1..]) |*extra| extra.deinit(a);
+    return found[0];
+}
+
 // ============================================================================
 // Isolated unit tests proving `quickpack_lookup` compiles & runs with zero
 // fetcher/tools/runner/approval/network/write imports.
@@ -1366,6 +1589,142 @@ test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay f
     defer ep.deinit(a);
     try std.testing.expect(std.mem.endsWith(u8, ep.library_path, "/.quickpack/libs/trans_pkg/liboverlay.so"));
     try std.testing.expectEqualStrings("overlay_init", ep.symbol.?);
+}
+
+test "quickpack_lookup: listOptionalWeights and findDeclaredWeight (#1456)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_optw", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj_optw/.quickpack/models/qwen4");
+    try tmp.dir.createDirPath(io, "proj_optw/.quickpack/weights/qwen4-hint8");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_optw/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\weights:
+        \\  root-opt:
+        \\    source: hf://org/root-opt@rev0
+        \\    optional: true
+        \\    size: 10737418240
+        \\  root-req:
+        \\    source: hf://org/root-req@rev1
+        \\    size: 2 GiB
+        \\  qwen4-hint8:
+        \\    source: hf://org/root-override@rev9
+        \\    optional: true
+        \\    size: 25 GiB
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_optw/.quickpack/models/qwen4/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: qwen4
+        \\  kind: model
+        \\  version: 0.1.0
+        \\weights:
+        \\  qwen4-hint8:
+        \\    source: hf://org/qwen4-hint8@rev2
+        \\    optional: true
+        \\    size: 24 GiB
+        \\  qwen4-oq4e:
+        \\    source: hf://org/qwen4-oq4e@rev3
+        \\    optional: true
+        \\    size: 16 GiB
+        \\
+        ,
+    });
+
+    const list = try listOptionalWeights(a, io, proj, null);
+    defer freeOptionalWeights(a, list);
+    try std.testing.expectEqual(@as(usize, 3), list.len);
+
+    // Sorted by name: qwen4-hint8 (root override wins, installed=true), qwen4-oq4e (model, installed=false), root-opt (root, 10 GiB)
+    try std.testing.expectEqualStrings("qwen4-hint8", list[0].name);
+    try std.testing.expectEqualStrings("hf://org/root-override@rev9", list[0].source);
+    try std.testing.expectEqualStrings("25 GiB", list[0].size.?);
+    try std.testing.expect(list[0].declared_by == null);
+    try std.testing.expect(list[0].installed);
+
+    try std.testing.expectEqualStrings("qwen4-oq4e", list[1].name);
+    try std.testing.expectEqualStrings("hf://org/qwen4-oq4e@rev3", list[1].source);
+    try std.testing.expectEqualStrings("16 GiB", list[1].size.?);
+    try std.testing.expectEqualStrings("qwen4", list[1].declared_by.?);
+    try std.testing.expect(!list[1].installed);
+
+    try std.testing.expectEqualStrings("root-opt", list[2].name);
+    try std.testing.expectEqualStrings("hf://org/root-opt@rev0", list[2].source);
+    try std.testing.expectEqualStrings("10 GiB", list[2].size.?);
+    try std.testing.expect(list[2].declared_by == null);
+    try std.testing.expect(!list[2].installed);
+
+    // findDeclaredWeight finds both optional and non-optional weights, and returns null on unknown.
+    var req_w = (try findDeclaredWeight(a, io, proj, null, "root-req")).?;
+    defer req_w.deinit(a);
+    try std.testing.expectEqualStrings("hf://org/root-req@rev1", req_w.source);
+    try std.testing.expectEqualStrings("2 GiB", req_w.size.?);
+    try std.testing.expect(!req_w.installed);
+
+    var mod_w = (try findDeclaredWeight(a, io, proj, null, "qwen4-oq4e")).?;
+    defer mod_w.deinit(a);
+    try std.testing.expectEqualStrings("qwen4", mod_w.declared_by.?);
+
+    try std.testing.expect((try findDeclaredWeight(a, io, proj, null, "does-not-exist")) == null);
+    try std.testing.expectError(error.InvalidName, findDeclaredWeight(a, io, proj, null, "../bad"));
+
+    // Symlinked weight directory fails closed with PathEscape.
+    try tmp.dir.symLink(io, "/tmp", "proj_optw/.quickpack/weights/qwen4-oq4e", .{});
+    try std.testing.expectError(error.PathEscape, listOptionalWeights(a, io, proj, null));
+}
+
+test "error-path: listOptionalWeights, findDeclaredWeight" {
+    const qsgate = @import("qsgate");
+    const a0 = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a0, ".zig-cache/tmp/{s}/proj_ep", .{&tmp.sub_path});
+    defer a0.free(proj);
+    try tmp.dir.createDirPath(io, "proj_ep/.quickpack/models/m1");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_ep/quickpack.yaml",
+        .data = "package:\n  name: ep\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_ep/.quickpack/models/m1/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: m1
+        \\  version: 0.1.0
+        \\weights:
+        \\  w1:
+        \\    source: hf://org/w1@abc
+        \\    optional: true
+        \\    size: 4 GiB
+        \\
+        ,
+    });
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, io_in: std.Io, p: []const u8) !void {
+            const list = try listOptionalWeights(a, io_in, p, null);
+            freeOptionalWeights(a, list);
+            if (try findDeclaredWeight(a, io_in, p, null, "w1")) |w_val| {
+                var w = w_val;
+                w.deinit(a);
+            }
+        }
+    }.runCheck, .{ io, proj });
+    try std.testing.expect(runs >= 2);
 }
 
 test "quickpack_lookup: listPackages handles missing store, 0/1/>1 sorted entries, non-dir files, and symlink escape (#1455)" {

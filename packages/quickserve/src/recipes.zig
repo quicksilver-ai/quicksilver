@@ -47,6 +47,7 @@ pub const SERVE_ALLOWED_KEYS = [_][]const u8{
     "context",
     "max_concurrent",
     "memory_budget_mb",
+    "weight",
     "engine_options",
     "defaults",
 };
@@ -79,11 +80,14 @@ pub const ServeOverlay = struct {
     context: ?u32 = null,
     max_concurrent: ?u32 = null,
     memory_budget_mb: ?u64 = null,
+    /// Optional weight package name bound to this serving recipe (`serve.weight`, #1456).
+    weight: ?[]u8 = null,
     /// Canonical JSON object string for `Open.options_json` (null if unset by this overlay).
     engine_options_json: ?[]u8 = null,
     defaults: PartialSamplingDefaults = .{},
 
     pub fn deinit(self: *ServeOverlay, allocator: Allocator) void {
+        if (self.weight) |w| allocator.free(w);
         if (self.engine_options_json) |s| allocator.free(s);
         self.* = .{};
     }
@@ -159,6 +163,8 @@ pub const ResolvedServe = struct {
     memory_budget_source: []u8,
     /// Non-null when the requested budget exceeded the device `alloc_ceiling` and was narrowed.
     memory_budget_clamped_from_mb: ?u64 = null,
+    /// Optional weight package name selected by the matched recipe chain (`serve.weight`, #1456).
+    weight: ?[]u8 = null,
     /// Passed to `Open.options_json`. `Open.settings_json` stays empty (#827).
     options_json: []u8,
     sampling_defaults: qe.Sampling = .{},
@@ -181,6 +187,7 @@ pub const ResolvedServe = struct {
         for (self.traces) |*t| t.deinit(allocator);
         allocator.free(self.traces);
         allocator.free(self.memory_budget_source);
+        if (self.weight) |w| allocator.free(w);
         allocator.free(self.options_json);
         self.* = undefined;
     }
@@ -478,6 +485,20 @@ pub fn parseServeBlock(
             return error.InvalidServeValue;
         };
         out.memory_budget_mb = v;
+    }
+
+    if (serve_map.get("weight")) |n| {
+        if (!n.isNull()) {
+            const w = n.asString("weight", &ydiag) catch {
+                if (diag) |d| d.set("serve.weight must be a string package name", .{});
+                return error.InvalidServeValue;
+            };
+            if (!isSafeWeightName(w)) {
+                if (diag) |d| d.set("serve.weight '{s}' is not a valid package name", .{w});
+                return error.InvalidServeValue;
+            }
+            out.weight = try allocator.dupe(u8, w);
+        }
     }
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -909,6 +930,9 @@ pub fn resolveServeConfig(
     var mb_val: u64 = device_ceiling_mb;
     var mb_src: []const u8 = if (device_ceiling_mb > 0) "device-alloc-ceiling" else "default";
     var mb_clamped_from: ?u64 = null;
+    var weight_val: ?[]u8 = null;
+    errdefer if (weight_val) |w| allocator.free(w);
+    var weight_src: []const u8 = "default";
     var opt_json: []u8 = try allocator.alloc(u8, 0);
     errdefer allocator.free(opt_json);
 
@@ -1028,6 +1052,12 @@ pub fn resolveServeConfig(
                 mb_val = v;
                 mb_src = r.name;
             }
+        }
+        if (ov.weight) |w| {
+            const next_w = try allocator.dupe(u8, w);
+            if (weight_val) |prev_w| allocator.free(prev_w);
+            weight_val = next_w;
+            weight_src = r.name;
         }
         if (ov.engine_options_json) |eo| {
             const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
@@ -1186,6 +1216,14 @@ pub fn resolveServeConfig(
         .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{mb_val}),
         .source = try allocator.dupe(u8, mb_src),
     });
+    if (weight_val) |w| {
+        try traces.append(allocator, .{
+            .key = try allocator.dupe(u8, "weight"),
+            .default_value = try allocator.dupe(u8, "(unset)"),
+            .effective_value = try allocator.dupe(u8, w),
+            .source = try allocator.dupe(u8, weight_src),
+        });
+    }
     if (opt_key_traces.count() == 0) {
         try traces.append(allocator, .{
             .key = try allocator.dupe(u8, "engine_options"),
@@ -1301,6 +1339,7 @@ pub fn resolveServeConfig(
         .memory_budget_mb = mb_val,
         .memory_budget_source = try allocator.dupe(u8, mb_src),
         .memory_budget_clamped_from_mb = mb_clamped_from,
+        .weight = weight_val,
         .options_json = opt_json,
         .sampling_defaults = sd,
     };
@@ -1567,11 +1606,166 @@ pub const ProjectModelResolution = struct {
     }
 };
 
+pub const WeightInstallFn = *const fn (
+    allocator: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    weight_name: []const u8,
+    endpoint: ?[]const u8,
+) anyerror!void;
+
 pub const ResolveProjectModelOptions = struct {
     project_dir: []const u8 = ".",
     model_arg: ?[]const u8 = null,
+    /// Optional weight package name bound by the matched serving recipe (`serve.weight`, #1456).
+    recipe_weight: ?[]const u8 = null,
+    /// Optional matched recipe chain label for prompts/diagnostics (e.g. `"metal/apple10@hint8"`).
+    recipe_label: ?[]const u8 = null,
+    /// Optional owning engine package directory (e.g. `.quickpack/models/qwen4`) for optional-weight lookup.
+    engine_package_dir: ?[]const u8 = null,
+    /// Active backend endpoint forwarded to `qpk install --weight <name> --endpoint <ep>`.
+    endpoint: ?[]const u8 = null,
     picker: ?PickerIo = null,
+    /// Callback invoked ONLY after explicit interactive `y`/`yes` confirmation on a TTY (#1456).
+    install_weight_fn: ?WeightInstallFn = null,
 };
+
+fn isSafeWeightName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    if (name[0] == '-') return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    if (std.ascii.eqlIgnoreCase(name, ".git")) return false;
+    for (name) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn confirmYesNo(reader: *std.Io.Reader, writer: *std.Io.Writer, prompt: []const u8) !bool {
+    try writer.writeAll(prompt);
+    try writer.flush();
+    const raw = reader.takeDelimiter('\n') catch |err| switch (err) {
+        error.StreamTooLong => return false,
+        else => return err,
+    } orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
+}
+
+fn formatWeightMeta(buf: []u8, w: *const qpl.OptionalWeight) []const u8 {
+    const sz = w.size orelse "size unknown";
+    return std.fmt.bufPrint(buf, "{s}, {s}", .{ sz, w.source }) catch sz;
+}
+
+fn formatOptionalWeightList(buf: []u8, weights: []const qpl.OptionalWeight) []const u8 {
+    var pos: usize = 0;
+    for (weights, 0..) |w, i| {
+        const sep: []const u8 = if (i == 0) "" else ", ";
+        var item_buf: [160]u8 = undefined;
+        const item = if (w.size) |sz|
+            (std.fmt.bufPrint(&item_buf, "{s} ({s})", .{ w.name, sz }) catch w.name)
+        else
+            w.name;
+        if (pos + sep.len + item.len > buf.len) {
+            const ell = "...";
+            if (pos + ell.len <= buf.len) {
+                @memcpy(buf[pos .. pos + ell.len], ell);
+                pos += ell.len;
+            }
+            break;
+        }
+        @memcpy(buf[pos .. pos + sep.len], sep);
+        pos += sep.len;
+        @memcpy(buf[pos .. pos + item.len], item);
+        pos += item.len;
+    }
+    return buf[0..pos];
+}
+
+fn promptAndInstallDeclaredWeight(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectModelOptions,
+    w: *const qpl.OptionalWeight,
+    context_prefix: []const u8,
+    diag: ?*Diagnostic,
+) !ProjectModelResolution {
+    var meta_buf: [256]u8 = undefined;
+    const meta = formatWeightMeta(&meta_buf, w);
+
+    const pk = opts.picker orelse {
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
+            context_prefix,
+            w.name,
+            meta,
+            w.name,
+        });
+        return error.ModelPackMissing;
+    };
+    const install_fn = opts.install_weight_fn orelse {
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
+            context_prefix,
+            w.name,
+            meta,
+            w.name,
+        });
+        return error.ModelPackMissing;
+    };
+    if (!pk.is_tty) {
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
+            context_prefix,
+            w.name,
+            meta,
+            w.name,
+        });
+        return error.ModelPackMissing;
+    }
+
+    var prompt_buf: [512]u8 = undefined;
+    const prompt = std.fmt.bufPrint(
+        &prompt_buf,
+        "{s}weight pack '{s}' ({s}) is not installed.\nInstall via `qpk install --weight {s}` now? [y/N] ",
+        .{ context_prefix, w.name, meta, w.name },
+    ) catch "Install weight pack via qpk now? [y/N] ";
+
+    const accepted = try confirmYesNo(pk.reader, pk.writer, prompt);
+    if (!accepted) {
+        setDiag(diag, "declined installing weight pack '{s}'; run `qpk install --weight {s}` or pass --model <dir>", .{
+            w.name,
+            w.name,
+        });
+        return error.WeightInstallDeclined;
+    }
+
+    install_fn(allocator, io, opts.project_dir, w.name, opts.endpoint) catch |err| {
+        setDiag(diag, "`qpk install --weight {s}` failed ({s}); run `qpk install --weight {s}` manually", .{
+            w.name,
+            @errorName(err),
+            w.name,
+        });
+        return err;
+    };
+
+    var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, w.name) catch |err| {
+        setDiag(diag, "weight pack '{s}' was not found in .quickpack/weights/ after install ({s}): {s}", .{
+            w.name,
+            @errorName(err),
+            qpl.errorHint(err),
+        });
+        return err;
+    };
+    defer pkg.deinit(allocator);
+    const dir_copy = try allocator.dupe(u8, pkg.root_path);
+    errdefer allocator.free(dir_copy);
+    const name_copy = try allocator.dupe(u8, pkg.name);
+    return .{
+        .model_dir = dir_copy,
+        .package_name = name_copy,
+        .from_qpk = true,
+    };
+}
 
 fn formatPackageList(buf: []u8, names: []const []u8) []const u8 {
     var pos: usize = 0;
@@ -1847,15 +2041,22 @@ pub fn resolveProjectBackend(
     };
 }
 
-/// Resolve the model/weight pack directory from either an explicit `--model <dir|pkg>` argument
-/// or the project's `.quickpack/weights/` store via `quickpack_lookup` (#1455):
-/// - Explicit path (contains `/`, starts with `.`, or exists on disk as a directory) -> raw path.
-/// - Explicit bare package name -> `quickpack_lookup.resolvePackage(project_dir, .weight, name)`.
-/// - Omitted `--model` -> `quickpack_lookup.listPackages(project_dir, .weight)`:
-///   - 1 installed -> auto-select.
-///   - >1 installed -> interactive `quickterm` picker on a TTY (saves nothing, asks each time),
-///     or `error.ModelChoiceNeeded` listing all found packages on non-TTY.
-///   - 0 installed (or missing `.quickpack/`) -> `error.ModelPackMissing` with exact `qpk` command.
+/// Resolve the model/weight pack directory with precedence (#1455, #1456):
+/// 1. Explicit `--model <dir|pkg>` flag always wins:
+///    - Path (contains `/`, starts with `.`, or exists on disk as a directory) -> raw path.
+///    - Bare package name -> `.quickpack/weights/<name>` (or if declared in `quickpack.yaml`
+///      / model manifest and uninstalled, prompts `[y/N]` on TTY before invoking `qpk`).
+/// 2. Matched serving recipe's `serve.weight: <name>` (when `--model` is omitted):
+///    - Installed -> returns `.quickpack/weights/<name>` (disambiguates multiple installed packs).
+///    - Uninstalled & declared -> on TTY shows size + source and prompts `[y/N]` before calling
+///      `install_weight_fn`; off TTY fails closed naming the exact `qpk install --weight <name>` command.
+/// 3. Project `.quickpack/weights/` auto-lookup via `quickpack_lookup.listPackages`:
+///    - 1 installed -> auto-select.
+///    - >1 installed -> interactive `quickterm` picker on a TTY (saves nothing, asks each time),
+///      or `error.ModelChoiceNeeded` listing all found packages on non-TTY.
+///    - 0 installed -> checks declared `optional: true` weights via `quickpack_lookup.listOptionalWeights`
+///      (on TTY picks with no default + confirms `[y/N]` showing size; off TTY fails closed listing
+///      available names/sizes and exact `qpk install --weight <name>` command).
 pub fn resolveProjectModel(
     allocator: Allocator,
     io: std.Io,
@@ -1872,11 +2073,27 @@ pub fn resolveProjectModel(
                 };
             }
             var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, arg) catch |err| switch (err) {
-                error.StoreMissing => {
-                    setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run `qpk install` or pass --model <dir>", .{arg});
-                    return error.StoreMissing;
-                },
-                error.NotInstalled => {
+                error.StoreMissing, error.NotInstalled => {
+                    const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, arg) catch |ferr| switch (ferr) {
+                        error.StoreMissing => null,
+                        else => {
+                            setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
+                                arg,
+                                @errorName(ferr),
+                                qpl.errorHint(ferr),
+                            });
+                            return ferr;
+                        },
+                    };
+                    if (decl_opt) |decl_val| {
+                        var decl = decl_val;
+                        defer decl.deinit(allocator);
+                        return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, "", diag);
+                    }
+                    if (err == error.StoreMissing) {
+                        setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run `qpk install` or pass --model <dir>", .{arg});
+                        return error.StoreMissing;
+                    }
                     const installed_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch null;
                     defer if (installed_opt) |list| qpl.freeStringSlice(allocator, list);
                     if (installed_opt) |list| {
@@ -1907,20 +2124,122 @@ pub fn resolveProjectModel(
         }
     }
 
-    const weights = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch |err| switch (err) {
-        error.StoreMissing => {
-            setDiag(diag, "no --model specified and no '.quickpack/' store found; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
-            return error.ModelPackMissing;
-        },
+    if (opts.recipe_weight) |want_name| {
+        var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, want_name) catch |err| switch (err) {
+            error.StoreMissing, error.NotInstalled => {
+                var ctx_buf: [160]u8 = undefined;
+                const ctx_prefix = if (opts.recipe_label) |rl|
+                    (std.fmt.bufPrint(&ctx_buf, "recipe '{s}' requires ", .{rl}) catch "recipe requires ")
+                else
+                    "recipe requires ";
+                const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, want_name) catch |ferr| switch (ferr) {
+                    error.StoreMissing => null,
+                    else => {
+                        setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
+                            want_name,
+                            @errorName(ferr),
+                            qpl.errorHint(ferr),
+                        });
+                        return ferr;
+                    },
+                };
+                if (decl_opt) |decl_val| {
+                    var decl = decl_val;
+                    defer decl.deinit(allocator);
+                    return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, ctx_prefix, diag);
+                }
+                setDiag(diag, "{s}weight pack '{s}', which is neither installed nor declared in quickpack.yaml; run `qpk add hf://<org>/<repo> --name {s} && qpk install` or pass --model <dir>", .{
+                    ctx_prefix,
+                    want_name,
+                    want_name,
+                });
+                return error.ModelPackMissing;
+            },
+            else => {
+                setDiag(diag, "failed to open recipe weight pack '{s}' ({s}): {s}", .{
+                    want_name,
+                    @errorName(err),
+                    qpl.errorHint(err),
+                });
+                return err;
+            },
+        };
+        defer pkg.deinit(allocator);
+        const dir_copy = try allocator.dupe(u8, pkg.root_path);
+        errdefer allocator.free(dir_copy);
+        const name_copy = try allocator.dupe(u8, pkg.name);
+        return .{
+            .model_dir = dir_copy,
+            .package_name = name_copy,
+            .from_qpk = true,
+        };
+    }
+
+    const weights_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch |err| switch (err) {
+        error.StoreMissing => null,
         else => {
             setDiag(diag, "failed to list .quickpack/weights/ ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
             return err;
         },
     };
-    defer qpl.freeStringSlice(allocator, weights);
+    defer if (weights_opt) |ws| qpl.freeStringSlice(allocator, ws);
+    const weights: []const []u8 = if (weights_opt) |ws| ws else &.{};
 
     if (weights.len == 0) {
-        setDiag(diag, "no weight packages installed in .quickpack/weights/; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
+        const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir) catch |err| switch (err) {
+            error.StoreMissing => try allocator.alloc(qpl.OptionalWeight, 0),
+            else => {
+                setDiag(diag, "failed to inspect declared optional weights ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+                return err;
+            },
+        };
+        defer qpl.freeOptionalWeights(allocator, declared);
+
+        if (declared.len > 0) {
+            var list_buf: [256]u8 = undefined;
+            const avail = formatOptionalWeightList(&list_buf, declared);
+            const pk = opts.picker orelse {
+                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install --weight <name>` or pass --model <dir>", .{avail});
+                return error.ModelPackMissing;
+            };
+            if (!pk.is_tty or opts.install_weight_fn == null) {
+                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install --weight <name>` or pass --model <dir>", .{avail});
+                return error.ModelPackMissing;
+            }
+            if (declared.len == 1) {
+                return promptAndInstallDeclaredWeight(allocator, io, opts, &declared[0], "", diag);
+            }
+            const items = try allocator.alloc(qterm.ChoiceItem, declared.len);
+            defer allocator.free(items);
+            const details = try allocator.alloc([]u8, declared.len);
+            var built_details: usize = 0;
+            defer {
+                for (details[0..built_details]) |d| allocator.free(d);
+                allocator.free(details);
+            }
+            for (declared, 0..) |*w, idx| {
+                const sz = w.size orelse "size unknown";
+                details[idx] = try std.fmt.allocPrint(allocator, "{s} - {s}", .{ sz, w.source });
+                built_details += 1;
+                items[idx] = .{
+                    .label = w.name,
+                    .detail = details[idx],
+                    .selectable = true,
+                };
+            }
+            const sections = [_]qterm.ChoiceSection{
+                .{ .heading = "Available optional weight packs (not installed)", .items = items },
+            };
+            // No default on Enter so pressing Enter never triggers a multi-GB download (#1456).
+            const picked = try qterm.readChoiceOptional(pk.reader, pk.writer, "Choose a weight pack to install", &sections, null, true);
+            return promptAndInstallDeclaredWeight(allocator, io, opts, &declared[picked.item_index], "", diag);
+        }
+
+        if (weights_opt == null) {
+            setDiag(diag, "no --model specified and no '.quickpack/' store found; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
+        } else {
+            setDiag(diag, "no weight packages installed in .quickpack/weights/; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
+        }
         return error.ModelPackMissing;
     }
 
