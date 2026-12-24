@@ -890,10 +890,13 @@ test "gpu: #667 quickgroup-nax qs_mxfp all 31 remaining QMV/QMM/gather/affine/wi
     }
 }
 
-test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boundaries match Stock MLX" {
-    const alloc = std.testing.allocator;
-    var ctx = try qs.Context.init(alloc);
-    defer ctx.deinit();
+fn runMxfp8QmmNaxE8m0Case(
+    ctx: *qs.Context,
+    alloc: std.mem.Allocator,
+    dev_info: qs.backend.DeviceInfo,
+    nax_mode: common.RequireNaxMode,
+) !void {
+    if (!try common.checkOptionalNaxSectionWithMode(dev_info.supportsNax(), nax_mode, "#922 qs_mxfp8_qmm_nax e8m0=0")) return;
     const mxfp = qs.mlx_mxfp;
 
     const M: u32 = 16;
@@ -920,11 +923,9 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
     const s_h = try alloc.alloc(u8, N * ng);
     defer alloc.free(s_h);
 
-    const has_nax = try common.checkOptionalNaxSection(ctx.dev.info, "#922 qs_mxfp8_qmm_nax e8m0=0");
-
     for (scale_codes, 0..) |sc, si| {
         @memset(s_h, sc);
-        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0922_0080 + si });
+        var case = try test_operands.Case.init(ctx, alloc, .{ .seed = 0x0922_0080 + si });
         defer case.deinit();
 
         const x_op = try case.input("x", .bfloat16, &.{ @intCast(M), @intCast(K) }, .{
@@ -941,10 +942,7 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
         });
         const deq_op = try case.output("deq", .bfloat16, &.{ @intCast(N), @intCast(K) }, .{ .layout = .packed_no_contract });
         const qmv_op = try case.output("qmv", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
-        const nax_op = if (has_nax)
-            try case.output("nax", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract })
-        else
-            null;
+        const nax_op = try case.output("nax", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -952,10 +950,8 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
         try mxfp.dequant(ctx.dev, &ctx.pipelines, &enc, .mxfp8, w_op.tensor, s_op.tensor, null, deq_op.tensor, N, K, .mlx);
         // Reference 2: `qs_mxfp8_qmv` (uses single-owner `qs_fmt_e8m0_to_f32`).
         try mxfp.qmv(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, qmv_op.tensor, 1, M, N, K, .mlx);
-        if (nax_op) |op| {
-            // Under test: `qs_mxfp8_qmm_nax` (`qs_fmt_fp8_e4m3x16_e8m0_to_sm`).
-            try mxfp.qmmNax(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, op.tensor, 1, M, N, K, .mlx);
-        }
+        // Under test: `qs_mxfp8_qmm_nax` (`qs_fmt_fp8_e4m3x16_e8m0_to_sm`).
+        try mxfp.qmmNax(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, nax_op.tensor, 1, M, N, K, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -976,11 +972,25 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
         try deq_op.checkPads();
         deq_op.checked = true;
         try qmv_op.expectEqual(u16, want_dot);
-        if (nax_op) |op| {
-            try op.expectEqual(u16, want_dot);
-        }
+        try nax_op.expectEqual(u16, want_dot);
         try case.finish();
     }
+}
+
+test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boundaries match Stock MLX" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    // Verify the no-NAX path directly even on NAX-capable hardware: `.optional` returns cleanly
+    // with zero allocations/leaks (avoiding Paravirtual's emulated `bfloat(NaN) == 0x7FFF`),
+    // while `.required` fails closed with `error.NaxRequired`.
+    var non_nax_info = ctx.dev.info;
+    non_nax_info.matrix_accel = .none;
+    try std.testing.expectError(error.NaxRequired, runMxfp8QmmNaxE8m0Case(&ctx, alloc, non_nax_info, .required));
+    try runMxfp8QmmNaxE8m0Case(&ctx, alloc, non_nax_info, .optional);
+
+    try runMxfp8QmmNaxE8m0Case(&ctx, alloc, ctx.dev.info, try common.requireNaxFromEnv());
 }
 
 test "gpu: nvfp4 global_scale epilogue (large, tiny, normal) across qmmNax, qmv, gatherQmm" {
