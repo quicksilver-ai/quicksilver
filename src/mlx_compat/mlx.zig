@@ -17086,8 +17086,8 @@ pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
         if (stock_fft.unaryComplex64(&mag, a, .Abs, s) != 0) return failOpInner("mlx_abs", &.{a});
         return stock_fft.unaryComplex64(res, mag, .Real, s);
     }
-    const ab = deviceBoxFromArr("abs", a) orelse return failDeviceBox("mlx_exp", a);
-    if (ab.storage == .empty) return failOp("mlx_exp", "invalid argument", &.{a});
+    const ab = deviceBoxFromArr("abs", a) orelse return failDeviceBox("mlx_abs", a);
+    if (ab.storage == .empty) return failOp("mlx_abs", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.abs, res, a)) |rc| return rc;
@@ -17104,8 +17104,8 @@ pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 }
 pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Sign, s);
-    const ab = deviceBoxFromArr("sign", a) orelse return failDeviceBox("mlx_sqrt", a);
-    if (ab.storage == .empty) return failOp("mlx_sqrt", "invalid argument", &.{a});
+    const ab = deviceBoxFromArr("sign", a) orelse return failDeviceBox("mlx_sign", a);
+    if (ab.storage == .empty) return failOp("mlx_sign", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     return runStockUnary("sign", .Sign, res, a, false);
 }
@@ -17159,8 +17159,8 @@ pub fn mlx_sin(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
 }
 pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Square, s);
-    const ab = deviceBoxFromArr("square", a) orelse return failDeviceBox("mlx_cos", a);
-    if (ab.storage == .empty) return failOp("mlx_cos", "invalid argument", &.{a});
+    const ab = deviceBoxFromArr("square", a) orelse return failDeviceBox("mlx_square", a);
+    if (ab.storage == .empty) return failOp("mlx_square", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.square, res, a)) |rc| return rc;
@@ -17916,7 +17916,12 @@ pub fn mlx_outer(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) cal
     return mlx_multiply(res, a_col, b, s);
 }
 pub fn mlx_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_divide", res, a, b, 3, true, s); }
-pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("floor_divide", res, a, b, 4, false); }
+pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) {
+        return stock_fft.binaryComplex64(.Divide, res, a, b, s);
+    }
+    return runBinaryOp("floor_divide", res, a, b, 4, false);
+}
 pub fn mlx_maximum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_maximum", res, a, b, 5, false, s); }
 pub fn mlx_minimum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_minimum", res, a, b, 6, false, s); }
 pub fn mlx_logaddexp(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -19130,8 +19135,8 @@ fn logSumExpLastAxis(x: *ArrayBox) ext.Error!*ArrayBox {
 
 /// Stock's `logsumexp(a, axes, keepdims)` (mlx/ops.cpp:3211-3257).
 pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("logsumexp_axes", a) orelse return failDeviceBox("mlx_logsumexp_axes", a);
-    if (src.storage == .empty) return failErr("the array handle is empty");
+    const src = complexOrDeviceBoxFromArr(a) orelse return failDeviceBox("mlx_logsumexp_axes", a);
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().elemCount() == 0) return failErr("[logsumexp] Received empty array.");
     const nd: usize = src.meta().ndim;
     if (nd == 0 and axes_num > 0) return failErr("[logsumexp] Received non-empty axes for array with 0 dimensions.");
@@ -19149,8 +19154,10 @@ pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, 
             }
         }
     }
-    if (reduce_last_dim) {
-        const x = castBox(src, if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a});
+    const is_complex = src.meta().dtype == .complex64;
+    if (!is_complex and reduce_last_dim) {
+        const dev = src.asDevice("logsumexp_axes") orelse return failDeviceBox("mlx_logsumexp_axes", a);
+        const x = castBox(dev, if (isFloatDType(dev.meta().dtype)) dev.meta().dtype else .float32) catch |e| return failOpErr("mlx_logsumexp_axes", e, &.{a});
         defer x.release();
         const out = logSumExpLastAxis(x) catch |err_val| return failOpErr("mlx_logsumexp_axes", err_val, &.{a});
         defer out.release();
@@ -19241,8 +19248,8 @@ const Chain = struct {
 };
 
 pub fn mlx_logsumexp(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("logsumexp", a) orelse return failDeviceBox("mlx_logsumexp", a);
-    if (src.storage == .empty) return failErr("the array handle is empty");
+    const src = complexOrDeviceBoxFromArr(a) orelse return failDeviceBox("mlx_logsumexp", a);
+    if (src.isEmpty()) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -29851,18 +29858,11 @@ fn softmaxRowHostF64(src: []const f64, dst: []f64) void {
 /// Stock `Softmax::eval_cpu` for a float64 input (CPU stream only): a last axis that is contiguous
 /// with unit stride keeps the input's layout, anything else is copied row-contiguous first.
 /// Stock's other axes go through `max`/`sum` reductions, which have no float64 route here yet.
-fn runSoftmaxHostF64(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n: usize, s: mlx_stream) c_int {
-    const ab = logicalBoxFromArr("mlx_softmax_axes", a) orelse return failDeviceBox("mlx_softmax_axes", a);
-    if (ab.isEmpty()) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
-    if (ab.meta().elemCount() == 0) return mlx_array_set(out, a);
-    const shape = ab.meta().shapeSlice();
-    if (shape.len == 0 and n > 0) {
-        return failErr("[softmax] Received non-empty axes for array with 0 dimensions.");
-    }
-    const reduce_last_dim = softmaxReducesLastDim(shape, axes, n) catch |e| return failSoftmaxAxes(e, a);
+fn runSoftmaxHostF64(out: *mlx_array, ab: *LogicalBox, a: mlx_array, reduce_last_dim: bool, s: mlx_stream) c_int {
     if (!isCpuStream(s)) return failErr("[softmax] float64 is not supported on the GPU");
     if (!reduce_last_dim) return failErr("[softmax] float64 softmax is supported over the last axis only");
 
+    const shape = ab.meta().shapeSlice();
     const nd = shape.len;
     const m = ab.meta();
     const keep_layout = m.flags.contiguous and m.strides[nd - 1] == 1;
@@ -29887,25 +29887,30 @@ fn runSoftmaxHostF64(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n: us
 }
 
 pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n: usize, precise: bool, s: mlx_stream) callconv(.c) c_int {
-    if (mlx_array_dtype(a) == .float64) return runSoftmaxHostF64(out, a, axes, n, s);
-    const src_raw = deviceBoxFromArr("softmax", a) orelse return failDeviceBox("mlx_softmax_axes", a);
-    if (src_raw.storage == .empty) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
+    const src_raw = logicalBoxFromArr("mlx_softmax_axes", a) orelse return failDeviceBox("mlx_softmax_axes", a);
+    if (src_raw.isEmpty()) return failOp("mlx_softmax_axes", "invalid argument", &.{a});
     if (src_raw.meta().elemCount() == 0) return mlx_array_set(out, a);
     const shape = src_raw.meta().shapeSlice();
     if (shape.len == 0 and n > 0) {
         return failErr("[softmax] Received non-empty axes for array with 0 dimensions.");
     }
 
-    // Match Stock MLX 0.33.0 (`mlx/ops.cpp:softmax`): dispatch the verbatim Metal Softmax kernel
-    // iff `axes` is non-empty, ends at the last dim (`nd - 1` or `-1`), and any preceding axes in
-    // `axes` are contiguous with unit extent (`shape[axes[i]] == 1`).
+    // Match Stock MLX 0.33.0 (`mlx/ops.cpp:softmax`): dispatch the fused Softmax kernel iff
+    // `!is_complex` and `axes` is non-empty, ends at the last dim (`nd - 1` or `-1`), and any
+    // preceding axes in `axes` are contiguous with unit extent (`shape[axes[i]] == 1`).
     const reduce_last_dim = softmaxReducesLastDim(shape, axes, n) catch |e| return failSoftmaxAxes(e, a);
-    if (reduce_last_dim) return softmaxLastDimKernel(out, src_raw, precise);
+    const orig_mlx_dt = src_raw.meta().dtype;
+    switch (orig_mlx_dt) {
+        .float64 => return runSoftmaxHostF64(out, src_raw, a, reduce_last_dim, s),
+        .complex64 => {},
+        else => if (reduce_last_dim) {
+            const dev = src_raw.asDevice("softmax") orelse return failDeviceBox("mlx_softmax_axes", a);
+            return softmaxLastDimKernel(out, dev, precise);
+        },
+    }
 
     // General path (`mlx/ops.cpp:softmax`): `astype(divide(ex, sum(ex, axes, keepdims=true)), a.dtype())`.
-    const orig_dt = src_raw.meta().dtype;
-    const orig_mlx_dt = fromQsDType(orig_dt);
-    const upcast = precise and orig_dt != .float32;
+    const upcast = precise and orig_mlx_dt != .complex64 and orig_mlx_dt != .float32;
     var work = mlx_array_new();
     defer _ = mlx_array_free(work);
     if (upcast) {
