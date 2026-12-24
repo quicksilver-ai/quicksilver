@@ -1132,6 +1132,46 @@ test "gpu: #1484 clip and random apply or refuse a float64 operand, never drop i
     try std.testing.expect(m.mlx_random_normal(&out, &[_]c_int{4}, 1, .float32, 0, 1, x, gpu) != 0);
 }
 
+test "gpu: #1484 quantized calls refuse a float64 biases or global_scale instead of ignoring it" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const gpu = m.mlx_default_gpu_stream_new();
+    const cpu = m.mlx_default_cpu_stream_new();
+    const none: m.mlx_array = .{ .ctx = null };
+    const no_int: m.mlx_optional_int = .{ .value = 0, .has_value = false };
+    const no_dt: m.mlx_optional_dtype = .{ .value = .float32, .has_value = false };
+    var vals: [64]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @floatFromInt(i % 7);
+    const w = test_operands.mlxValues(&vals, &.{ 2, 32 }, .float32);
+    defer _ = m.mlx_array_free(w);
+    const one = test_operands.mlxValues(&.{1}, &.{}, .float32);
+    defer _ = m.mlx_array_free(one);
+    var f64_one = m.mlx_array_new();
+    defer _ = m.mlx_array_free(f64_one);
+    try ok(@as(c_int, 0), m.mlx_astype(&f64_one, one, .float64, cpu));
+    for ([_][*:0]const u8{ "mxfp8", "nvfp4" }) |mode| {
+        var q = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(q);
+        try ok(@as(c_int, 0), m.mlx_quantize(&q, w, no_int, no_int, mode, none, gpu));
+        var qw = m.mlx_array_new();
+        defer _ = m.mlx_array_free(qw);
+        var qs_ = m.mlx_array_new();
+        defer _ = m.mlx_array_free(qs_);
+        try ok(@as(c_int, 0), m.mlx_vector_array_get(&qw, q, 0));
+        try ok(@as(c_int, 0), m.mlx_vector_array_get(&qs_, q, 1));
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        // Without the extra operand each call works.
+        try ok(@as(c_int, 0), m.mlx_dequantize(&out, qw, qs_, none, no_int, no_int, mode, none, no_dt, gpu));
+        try ok(@as(c_int, 0), m.mlx_quantized_matmul(&out, w, qw, qs_, none, true, no_int, no_int, mode, gpu));
+        try std.testing.expect(m.mlx_quantize(&q, w, no_int, no_int, mode, f64_one, gpu) != 0);
+        try std.testing.expect(m.mlx_dequantize(&out, qw, qs_, f64_one, no_int, no_int, mode, none, no_dt, gpu) != 0);
+        try std.testing.expect(m.mlx_dequantize(&out, qw, qs_, none, no_int, no_int, mode, f64_one, no_dt, gpu) != 0);
+        try std.testing.expect(m.mlx_quantized_matmul(&out, w, qw, qs_, f64_one, true, no_int, no_int, mode, gpu) != 0);
+        try std.testing.expect(m.mlx_quantized_matmul_global_scale(&out, w, qw, qs_, none, true, no_int, no_int, mode, f64_one, gpu) != 0);
+    }
+}
+
 test "gpu: #1484 a shapeless compiled function returns constants of the shape it is called with" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;

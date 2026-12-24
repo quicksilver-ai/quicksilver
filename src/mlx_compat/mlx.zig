@@ -17165,9 +17165,8 @@ pub fn mlx_clip(res: *mlx_array, a: mlx_array, a_min: mlx_array, a_max: mlx_arra
     defer _ = mlx_array_free(cur);
     if (mlx_array_set(&cur, a) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
     for ([_]mlx_array{ a_min, a_max }, [_]bool{ true, false }) |bound, lower| {
-        // Only an empty handle means "no bound". A bound of any other kind is applied or the call fails.
-        const b: *const LogicalBox = @ptrCast(@alignCast(bound.ctx orelse continue));
-        if (b.isEmpty()) continue;
+        // A bound of any dtype is applied or the call fails.
+        if (!isGiven(bound)) continue;
         var tmp = mlx_array_new();
         defer _ = mlx_array_free(tmp);
         const rc = if (lower) mlx_maximum(&tmp, cur, bound, s) else mlx_minimum(&tmp, cur, bound, s);
@@ -19791,9 +19790,7 @@ pub fn mlx_quantize(
             return mxfpQuantize(res, w, group_size, bits, fp_mode, global_scale);
         }
     }
-    if (deviceBoxFromArr("quantize", global_scale)) |gs_box| {
-        if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
-    }
+    if (isGiven(global_scale)) return failErr("mlx_quantize: global_scale is unsupported");
     const qd = quantAdmit(.{ .op = .quantize, .w = w, .group_size = group_size, .bits = bits, .mode = mode }) orelse return failOpInner("mlx_quantize", &.{ w, global_scale });
 
     const wb_raw = deviceBoxFromArr("quantize", w).?;
@@ -19888,15 +19885,11 @@ pub fn mlx_dequantize(
 ) callconv(.c) c_int {
     if (mode) |m_ptr| {
         if (root.mlx_mxfp.Mode.parse(std.mem.span(m_ptr))) |fp_mode| {
-            if (deviceBoxFromArr("dequantize", biases)) |bb| {
-                if (bb.storage != .empty) return failErr("mlx_dequantize: Biases must be null for quantization mode");
-            }
+            if (isGiven(biases)) return failErr("mlx_dequantize: Biases must be null for quantization mode");
             return mxfpDequantize(res, w, scales, group_size, bits, fp_mode, global_scale, dtype);
         }
     }
-    if (deviceBoxFromArr("dequantize", global_scale)) |gs_box| {
-        if (gs_box.storage != .empty) return failErr("mlx_dequantize: global_scale is unsupported");
-    }
+    if (isGiven(global_scale)) return failErr("mlx_dequantize: global_scale is unsupported");
     const qd = quantAdmit(.{ .op = .dequantize, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .dtype = dtype }) orelse return failOpInner("mlx_dequantize", &.{ w, scales, biases, global_scale });
     const out = dequantizeAdmitted(qd, w, scales, biases) catch |err_val| return failOpErr("mlx_dequantize", err_val, &.{ w, scales, biases, global_scale });
     assignResult(res, out);
@@ -19977,12 +19970,10 @@ pub fn mlx_quantized_matmul_global_scale(
     global_scale: mlx_array,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const has_gs = if (deviceBoxFromArr("quantized_matmul", global_scale)) |gsb| gsb.storage != .empty else false;
+    const has_gs = isGiven(global_scale);
     if (mode) |m_ptr| {
         if (root.mlx_mxfp.Mode.parse(std.mem.span(m_ptr))) |fp_mode| {
-            if (deviceBoxFromArr("quantized_matmul", biases)) |bb| {
-                if (bb.storage != .empty) return failErr("mlx_quantized_matmul: Biases must be null for quantization mode");
-            }
+            if (isGiven(biases)) return failErr("mlx_quantized_matmul: Biases must be null for quantization mode");
             return mxfpQuantizedMatmul(res, x, w, scales, transpose, group_size, bits, fp_mode, global_scale, s);
         }
     }
@@ -25674,6 +25665,13 @@ pub fn mlx_metal_stop_capture() callconv(.c) c_int {
     return 0;
 }
 
+/// Whether the caller passed an optional array. Only an empty handle means "not given": asking
+/// `deviceBoxFromArr` instead treats a dtype without GPU arrays (float64, complex64) as absent.
+fn isGiven(a: mlx_array) bool {
+    const b: *const LogicalBox = @ptrCast(@alignCast(a.ctx orelse return false));
+    return !b.isEmpty();
+}
+
 fn optionalDeviceBox(comptime _: []const u8, a: mlx_array) ext.Error!?*ArrayBox {
     const b = rawBoxFromArr(a) orelse return null;
     _ = toQsDType(b.logical_dtype) catch {
@@ -27827,8 +27825,8 @@ fn prepareNvfp4GlobalScale(
     mode: root.mlx_mxfp.Mode,
     global_scale: mlx_array,
 ) union(enum) { none, box: *ArrayBox, err: c_int } {
-    const gs_box = deviceBoxFromArr(op_name, global_scale) orelse return .none;
-    if (gs_box.storage == .empty) return .none;
+    if (!isGiven(global_scale)) return .none;
+    const gs_box = deviceBoxFromArr(op_name, global_scale) orelse return .{ .err = failDeviceBox(op_name, global_scale) };
     if (mode != .nvfp4) {
         return .{ .err = failErr(op_name ++ ": global_scale is only supported for nvfp4") };
     }
@@ -28088,19 +28086,18 @@ fn mxfpQuantizedMatmul(
 
     var gs_box_opt: ?*ArrayBox = null;
     defer if (gs_box_opt) |gb| gb.release();
-    if (deviceBoxFromArr("mxfpQuantizedMatmul", global_scale)) |gsb| {
-        if (gsb.storage != .empty) {
-            if (mode != .nvfp4) {
-                return failErr("[quantized_matmul] Global scale is only supported for 'nvfp4' quantization mode.");
-            }
-            if (gsb.meta().dtype != .float32) {
-                return failErr("[quantized_matmul] Global scale must have dtype float32.");
-            }
-            if (gsb.meta().elemCount() != 1) {
-                return failErr("[quantized_matmul] Global scale must be a scalar.");
-            }
-            gs_box_opt = ensureContiguousBox(gsb) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales, global_scale });
+    if (isGiven(global_scale)) {
+        if (mode != .nvfp4) {
+            return failErr("[quantized_matmul] Global scale is only supported for 'nvfp4' quantization mode.");
         }
+        const gsb = deviceBoxFromArr("mxfpQuantizedMatmul", global_scale) orelse return failErr("[quantized_matmul] Global scale must have dtype float32.");
+        if (gsb.meta().dtype != .float32) {
+            return failErr("[quantized_matmul] Global scale must have dtype float32.");
+        }
+        if (gsb.meta().elemCount() != 1) {
+            return failErr("[quantized_matmul] Global scale must be a scalar.");
+        }
+        gs_box_opt = ensureContiguousBox(gsb) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales, global_scale });
     }
 
     const xb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", x) orelse return failErr("mlx_quantized_matmul: null x");
