@@ -2139,6 +2139,7 @@ test "live table invariants: unique row ids, sorted families, non-empty allow .n
 
 test {
     _ = @import("ep1.zig");
+    _ = @import("kernel_coverage.zig");
     _ = @import("resolved_graph.zig");
     _ = @import("root.zig");
     _ = @import("rules.zig");

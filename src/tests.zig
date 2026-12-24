@@ -8965,16 +8965,9 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .fast));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_reduce_tile).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .mlx_safe));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .fast));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_layout).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
@@ -8997,9 +8990,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
     // and elemUnitFor resolves every quickgroup-elem entry to its single-owner Unit.
     for ([_]mu.UnitId{
-        .kg_elem_movement,
         .kg_elem_index_sort_quant,
-        .kg_elem_nn_sdpa,
         .kg_ops_copy,
         .kg_ops_layout,
         .kg_ops_matmul,
@@ -9016,11 +9007,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(std.mem.indexOf(u8, src, "QS_KERNEL_H") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "#include \"qs_kernel.h\"") == null);
     }
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_pad_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_gather_mm_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_encode_fp8").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_tile_general_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_gather_qmm_affine_bf16").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
 
     // Getter mode enforcement (#922 PR 1a / #1210 / #919 / #520 MM-2a): ops SDPA forwards its
@@ -9035,19 +9023,11 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_pad_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_gather_mm_bf16")).math_mode,
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_decode_fp8")).math_mode,
-    );
-    try std.testing.expectEqual(
-        qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_isfinite_bf16")).math_mode,
-    );
-    try std.testing.expectEqual(
-        qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_tile_general_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_gather_qmm_affine_bf16")).math_mode,
     );
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
@@ -9138,7 +9118,7 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         native_fast: T.MathMode,
         native_mlx: T.MathMode,
     };
-    var sites: [14]Site = undefined;
+    var sites: [13]Site = undefined;
     var n: usize = 0;
     // Order-independent ops bundles (same native mode in .fast_lossless and .mlx).
     inline for (.{
@@ -9197,29 +9177,17 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         .native_mlx = mu.primaryMode(.qs_mlx_nax_gemm_thin),
     };
     n += 1;
-    // Cover both primary-mode classes in quickgroup-elem (.mlx_safe and .precise).
+    // Cover live quickgroup-elem unit (.mlx_safe).
     sites[n] = .{
         .name = "mlx.getElemPso (mlx_safe unit)",
         .bundles = .{
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .mlx, .native),
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_isfinite_bf16", .mlx, .mlx_abi),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .native),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .mlx_abi),
         },
         .native_fast = .mlx_safe,
         .native_mlx = .mlx_safe,
-    };
-    n += 1;
-    sites[n] = .{
-        .name = "mlx.getElemPso (precise unit)",
-        .bundles = .{
-            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .native),
-            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .mlx_abi),
-        },
-        .native_fast = .precise,
-        .native_mlx = .precise,
     };
     n += 1;
     try std.testing.expectEqual(sites.len, n);
@@ -9500,11 +9468,10 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", active_order);
     try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax(nax_dev, &ctx.pipelines, &enc, q_pre, k_pre, v_pre, o_pre, 0.125, false, qs.mlx.abi_order);
-    // Sites 13 & 14: mlx.getElemPso (both .mlx_safe and .precise unit classes), also checked under .fast_lossless
+    // Site 13: mlx.getElemPso (live quickgroup-elem unit), also checked under .fast_lossless
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_isfinite_bf16");
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_tile_general_u8");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_gather_mm_bf16");
     enc.end();
 
     const expected_modes = [_]qs.MathMode{
@@ -9537,8 +9504,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
         // Site 12 (MM-2b Site 7): mlx_nax_sdpa (native .fast_lossless, native .mlx, mlx_abi)
         .fast,
         .precise,   .mlx_stock,
-        // Sites 13 & 14: mlx.getElemPso (mlx_safe unit, precise unit) under process .fast_lossless
-        .mlx_stock, .mlx_stock,
+        // Site 13: mlx.getElemPso (live quickgroup-elem unit) under process .fast_lossless
+        .mlx_stock,
     };
     try std.testing.expectEqual(expected_modes.len, Rec.count);
     for (expected_modes, 0..) |want, i| {

@@ -536,7 +536,7 @@ fn run(init: std.process.Init) !void {
         if (std.mem.eql(u8, u.source.?, "flatten")) {
             try gen.appendSlice(gpa, "@embedFile(\"");
             try gen.appendSlice(gpa, u.basename);
-            try gen.appendSlice(gpa, "\")");
+            try gen.appendSlice(gpa, "\"),\n            .is_stock_mlx = true");
         } else {
             try appendDepsPrefixed(gpa, &gen, u.source.?);
         }

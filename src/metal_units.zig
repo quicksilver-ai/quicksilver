@@ -62,6 +62,7 @@ pub const Unit = struct {
     aot: AotPolicy = .precompiled,
     jit_reason: ?[]const u8 = null,
     is_generated: bool = false,
+    is_stock_mlx: bool = false,
 };
 
 /// Single-owner mapping from `quickgroup_llm.UnitMathMode` to `MathMode`.
@@ -282,11 +283,7 @@ pub fn primaryMode(id: UnitId) MathMode {
 pub fn elemUnitFor(fn_name: []const u8) ?Unit {
     const src = kg_elem.sourceFor(fn_name) orelse return null;
     for ([_]UnitId{
-        .kg_elem_unary_binary,
-        .kg_elem_movement,
-        .kg_elem_reduce_tile,
         .kg_elem_index_sort_quant,
-        .kg_elem_nn_sdpa,
     }) |id| {
         const u = get(id);
         if (u.source.ptr == src.ptr and u.source.len == src.len) return u;
