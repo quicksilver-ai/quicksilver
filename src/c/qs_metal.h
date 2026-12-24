@@ -52,7 +52,7 @@ QS_HIDDEN void qs_device_release(void* dev);
 QS_HIDDEN int qs_metal_start_capture(void* dev, const char* path);
 QS_HIDDEN void qs_metal_stop_capture(void* dev);
 
-QS_HIDDEN void* qs_queue_create(void* dev);
+QS_HIDDEN void* qs_queue_create(void* dev, int enable_residency_sets);
 QS_HIDDEN void qs_queue_release(void* queue);
 QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf);
