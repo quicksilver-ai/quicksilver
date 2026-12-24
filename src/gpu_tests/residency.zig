@@ -3334,7 +3334,32 @@ fn resPooledF32(vals: []const f32) !qs.mlx.mlx_array {
     return out;
 }
 
-test "gpu: a loaded array's read-only file mapping is never written in place" {
+/// Wraps a read-only file mapping of `name` (containing raw `f32[4]`) as an immutable
+/// `.managed_payload` array (`mlx_array_new_data_managed_payload`), unmapping it on drop.
+fn resMappedManagedF32(tmp: anytype, name: []const u8, w_vals: *const [4]f32) !qs.mlx.mlx_array {
+    const m = qs.mlx;
+    try fsopen.replaceFile(std.testing.allocator, tmp.dir.handle, name, std.mem.sliceAsBytes(w_vals), .{ .source = .project, .max_bytes = 4096 });
+    const mapped = try fsopen.mapReadOnly(std.testing.allocator, tmp.dir.handle, name, .{ .source = .project, .max_bytes = 4096 });
+    const Box = struct {
+        mapped: fsopen.MappedFile,
+        fn drop(p: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(p orelse return));
+            self.mapped.close();
+            std.testing.allocator.destroy(self);
+        }
+    };
+    const holder = try std.testing.allocator.create(Box);
+    holder.* = .{ .mapped = mapped };
+    const sh = [_]c_int{4};
+    const arr = m.mlx_array_new_data_managed_payload(@ptrCast(@constCast(holder.mapped.data.ptr)), &sh, 1, .float32, holder, Box.drop);
+    if (arr.ctx == null) {
+        Box.drop(holder);
+        return error.WrapFailed;
+    }
+    return arr;
+}
+
+test "gpu: a managed_payload read-only file mapping is never written in place" {
     const m = qs.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
@@ -3343,21 +3368,10 @@ test "gpu: a loaded array's read-only file mapping is never written in place" {
     defer tmp.cleanup();
 
     const w_vals = [_]f32{ 1.5, -2.0, 3.25, 4.0 };
-    try resWriteMappedW(tmp, "ro.safetensors", &w_vals);
-    const path = try resLoadTmpPath(tmp, "ro.safetensors");
-    defer alloc.free(path);
+    const w = try resMappedManagedF32(tmp, "ro.safetensors", &w_vals);
+    defer _ = m.mlx_array_free(w);
     const file_before = try fsopen.readAlloc(alloc, tmp.dir.handle, "ro.safetensors", .{ .source = .project, .max_bytes = 4096 });
     defer alloc.free(file_before);
-
-    var arrays: m.mlx_map_string_to_array = .{};
-    defer _ = m.mlx_map_string_to_array_free(arrays);
-    var meta: m.mlx_map_string_to_string = .{};
-    defer _ = m.mlx_map_string_to_string_free(meta);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
-    var w = m.mlx_array_new();
-    defer _ = m.mlx_array_free(w);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&w, arrays, "w"));
-    _ = m.loadMappingOfArrayForTest(w) orelse return error.NotMapped;
     var drain: [512]u8 = undefined;
     _ = m.takeError(&drain);
 
@@ -3444,7 +3458,7 @@ test "gpu: a loaded array's read-only file mapping is never written in place" {
     try std.testing.expectEqualSlices(u8, file_before, file_after);
 }
 
-test "gpu: graph replay refuses a loaded array in a slot the graph writes in place" {
+test "gpu: graph replay refuses a managed_payload array in a slot the graph writes in place" {
     const m = qs.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
@@ -3453,20 +3467,10 @@ test "gpu: graph replay refuses a loaded array in a slot the graph writes in pla
     defer tmp.cleanup();
 
     const w_vals = [_]f32{ 1.5, -2.0, 3.25, 4.0 };
-    try resWriteMappedW(tmp, "ro.safetensors", &w_vals);
-    const path = try resLoadTmpPath(tmp, "ro.safetensors");
-    defer alloc.free(path);
+    const w = try resMappedManagedF32(tmp, "ro.safetensors", &w_vals);
+    defer _ = m.mlx_array_free(w);
     const file_before = try fsopen.readAlloc(alloc, tmp.dir.handle, "ro.safetensors", .{ .source = .project, .max_bytes = 4096 });
     defer alloc.free(file_before);
-    var arrays: m.mlx_map_string_to_array = .{};
-    defer _ = m.mlx_map_string_to_array_free(arrays);
-    var meta: m.mlx_map_string_to_string = .{};
-    defer _ = m.mlx_map_string_to_string_free(meta);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
-    var w = m.mlx_array_new();
-    defer _ = m.mlx_array_free(w);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&w, arrays, "w"));
-    _ = m.loadMappingOfArrayForTest(w) orelse return error.NotMapped;
 
     // Capture over a writable template: the graph writes rows [0, 2) of its input in place
     // (the KV-cache append pattern), then reads it.
