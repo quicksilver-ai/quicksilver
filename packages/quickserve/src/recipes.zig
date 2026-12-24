@@ -1802,6 +1802,53 @@ fn setDiag(diag: ?*Diagnostic, comptime fmt: []const u8, args: anytype) void {
     if (diag) |d| d.set(fmt, args);
 }
 
+fn formatLockDisplay(buf: []u8, project_dir: []const u8) []const u8 {
+    if (project_dir.len == 0 or std.mem.eql(u8, project_dir, ".")) return "quickpack.lock";
+    const trimmed = std.mem.trimEnd(u8, project_dir, "/");
+    if (trimmed.len == 0) return "/quickpack.lock";
+    return std.fmt.bufPrint(buf, "{s}/quickpack.lock", .{trimmed}) catch "quickpack.lock";
+}
+
+fn setLockDiag(diag: ?*Diagnostic, project_dir: []const u8, err: anyerror, triple_opt: ?qpl.TargetTriple) void {
+    var path_buf: [512]u8 = undefined;
+    const lock_path = formatLockDisplay(&path_buf, project_dir);
+    switch (err) {
+        error.LegacyLockfile => setDiag(
+            diag,
+            "'{s}' uses a legacy lockfile format ({s}): {s}",
+            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+        ),
+        error.LockFromEarlierQpk => setDiag(
+            diag,
+            "'{s}' was written by an earlier qpk ({s}): {s}",
+            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+        ),
+        error.LockSectionMissing => {
+            var tri_buf: [128]u8 = undefined;
+            const tri_str = if (triple_opt) |t|
+                std.fmt.bufPrint(&tri_buf, "{s}/{s}/{s}", .{ t.backend, t.os, t.arch }) catch "unknown"
+            else
+                "unknown";
+            setDiag(
+                diag,
+                "'{s}' has no section for target '{s}' ({s}): {s}",
+                .{ lock_path, tri_str, @errorName(err), qpl.errorHint(err) },
+            );
+        },
+        error.ResolutionDrift => setDiag(
+            diag,
+            "'{s}' is out of date with quickpack.yaml ({s}): {s}",
+            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+        ),
+        error.LockfileMalformed => setDiag(
+            diag,
+            "'{s}' is unreadable or malformed ({s}): {s}",
+            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+        ),
+        else => {},
+    }
+}
+
 /// Resolve host device + backend via `quickpack_lookup` (when in a qpk project with `quickpack.lock`)
 /// and `quickdevice.resolveDevice`. Handles `BackendChoiceNeeded` through `quickterm.readChoice` and
 /// persists the chosen backend through `quickdevice.saveBackendChoice`.
@@ -1829,7 +1876,10 @@ pub fn resolveProjectBackend(
             break :blk if (lb.len > 0) lb else opts.builtin_backends;
         } else |err| switch (err) {
             error.LockfileMissing => break :blk opts.builtin_backends,
-            else => return err,
+            else => {
+                setLockDiag(opts.diag, opts.project_dir, err, null);
+                return err;
+            },
         }
     };
 
@@ -1902,12 +1952,15 @@ pub fn resolveProjectBackend(
 
     if (in_qpk_project) {
         const lock_triple = try qpl.tripleFor(res.backend, res.profile.os.asString(), res.profile.arch.asString());
-        var check = try qpl.checkLock(
+        var check = qpl.checkLock(
             allocator,
             io,
             opts.project_dir,
             lock_triple,
-        );
+        ) catch |err| {
+            setLockDiag(opts.diag, opts.project_dir, err, lock_triple);
+            return err;
+        };
         check.deinit(allocator);
     }
 

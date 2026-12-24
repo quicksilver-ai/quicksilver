@@ -4954,3 +4954,35 @@ test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE tabl
     try std.testing.expectEqual(@as(u64, 0), get_cur());
     try std.testing.expectEqual(@as(u64, 4), get_calls());
 }
+
+test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.lock" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.lock",
+        .data = "version: 4\nsections: {}\n",
+    });
+
+    const proj_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(proj_path);
+
+    var diag_out: qs.recipes.Diagnostic = .{};
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_path,
+            .diag = &diag_out,
+        }),
+    );
+    const msg = diag_out.message();
+    try std.testing.expect(std.mem.indexOf(u8, msg, "quickpack.lock") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "qpk lock") != null);
+}
