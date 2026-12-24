@@ -77,8 +77,8 @@ qs_copy_strided_nd_vec16	qs_ops_layout.qk.hpp	src/gpu_tests/copy_elem.zig::qs_co
 qs_copy_strided_u16	qs_ops_copy.qk.hpp	src/gpu_tests/copy_elem.zig::qs_copy_strided_u16
 qs_copy_strided_u32	qs_ops_copy.qk.hpp	src/gpu_tests/copy_elem.zig::qs_copy_strided_u32
 qs_copy_strided_u8	qs_ops_copy.qk.hpp	src/gpu_tests/copy_elem.zig::qs_copy_strided_u8
-qs_dense_sdpa_mlx_2pass_1_bf16	qs_ops_sdpa.qk.hpp	src/gpu_tests/sdpa.zig::#562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX routing
-qs_dense_sdpa_mlx_2pass_2_bf16	qs_ops_sdpa.qk.hpp	src/gpu_tests/sdpa.zig::#562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX routing
+qs_dense_sdpa_mlx_2pass_1_bf16	qs_ops_sdpa.qk.hpp	src/gpu_tests/ops_mlx_parity.zig::#667 qs_ops_mlx12 dense_sdpa_mlx_2pass_{1,2}_bf16
+qs_dense_sdpa_mlx_2pass_2_bf16	qs_ops_sdpa.qk.hpp	src/gpu_tests/ops_mlx_parity.zig::#667 qs_ops_mlx12 dense_sdpa_mlx_2pass_{1,2}_bf16
 qs_dense_sdpa_mlx_bf16	qs_ops_sdpa.qk.hpp	src/gpu_tests/kernels.zig::qs_dense_sdpa_mlx_bf16
 qs_elemwise_bcast_bf16	qs_ops_layout.qk.hpp	src/gpu_tests/copy_elem.zig::qs_elemwise_bcast_bf16
 qs_elemwise_bcast_f32	qs_ops_layout.qk.hpp	src/gpu_tests/copy_elem.zig::qs_elemwise_bcast_f32
@@ -101,7 +101,7 @@ qs_fill_f32_vec4	qs_ops_copy.qk.hpp	src/gpu_tests/runtime.zig::qs_fill_f32_vec4
 qs_fill_u32	qs_ops_copy.qk.hpp	src/gpu_tests/copy_elem.zig::copy
 qs_fill_u32_vec16	qs_ops_copy.qk.hpp	src/gpu_tests/copy_elem.zig::copy
 qs_fill_u32_vec4	qs_ops_copy.qk.hpp	src/gpu_tests/copy_elem.zig::copy
-qs_flash_sdpa_prefill_portable_bf16	qs_ops_sdpa.qk.hpp	src/gpu_tests/sdpa.zig::#562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX routing
+qs_flash_sdpa_prefill_portable_bf16	qs_ops_sdpa.qk.hpp	src/gpu_tests/sdpa.zig::#568 ops.sdpa fast_lossless decode & prefill
 qs_fmt_decode_fp8_e5m2_bf16	qs_formats_decode.qk.hpp	src/gpu_tests/kernels.zig::qs_fmt_decode_fp8_e5m2_bf16
 qs_fmt_decode_gguf_q4_0_bf16	qs_formats_decode.qk.hpp	src/gpu_tests/kernels.zig::qs_fmt_decode_gguf_q4_0_bf16
 qs_fmt_decode_gguf_q4_k_bf16	qs_formats_decode.qk.hpp	src/gpu_tests/kernels.zig::qs_fmt_decode_gguf_q4_k_bf16

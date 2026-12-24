@@ -25158,7 +25158,7 @@ pub fn mlx_gather_mm(
     defer ac.release();
     const dev = ac.ctx.dev;
     const arch_gen = root.capability.archGen(dev.info.observation);
-    const arch_size = root.mlx_nax_sdpa.stockArchChar(dev.info);
+    const arch_size = root.mlx_sdpa_stock.stockArchChar(dev.info);
 
     const out_elems: u64 = @as(u64, gi.count) * @as(u64, M) * @as(u64, N);
 
@@ -25540,7 +25540,7 @@ fn gatherQmm(qd: QuantDims, fp_mode: ?root.mlx_mxfp.Mode, o: GatherQmmOperands, 
         .supports_nax = info.supportsNax(),
         .enable_tf32 = mlxEnableTf32(),
         .arch_gen = root.capability.archGen(info.observation),
-        .arch_size = root.mlx_nax_sdpa.stockArchChar(info),
+        .arch_size = root.mlx_sdpa_stock.stockArchChar(info),
     });
 
     const Runner = struct {
@@ -28106,34 +28106,31 @@ fn runStockSdpaF16F32(
     force_fused: bool,
     stream: mlx_stream,
 ) c_int {
-    // Stock MLX `scaled_dot_product_attention.cpp:1190, 1774`: a CPU stream never has fused Metal
-    // kernels and must never plan against the Metal device (`force_fused=true` is already refused
-    // at entry with the Stock MLX message).
-    if (isCpuStream(stream)) {
-        return runUnfusedSdpaMlx(res, qb_cast, kb_cast, vb_cast, scale, is_causal, window_size, mb_raw, sb_raw, stream);
-    }
-
     const stock = root.mlx_sdpa_stock;
     const has_mask_arr = (mb_raw != null);
     const has_sinks = (sb_raw != null);
-    const choice = stock.planStockSdpaF16F32(
+    const shape: stock.StockSdpaShape = .{
+        .B = B,
+        .H = HQ,
+        .kvH = HKV,
+        .qL = SQ,
+        .kL = SK,
+        .D = D,
+        .V_D = V_D,
+        .dtype = work_dt,
+    };
+    const choice = stock.plan(
         ctx_sdpa.dev.info,
+        shape,
         .{
-            .B = B,
-            .H = HQ,
-            .kvH = HKV,
-            .qL = SQ,
-            .kL = SK,
-            .D = D,
-            .V_D = V_D,
-            .dtype = work_dt,
+            .is_causal = is_causal,
+            .has_arr_mask = has_mask_arr,
+            .has_sinks = has_sinks,
+            .window_size = @intCast(window_size),
+            .force_fused = force_fused,
+            .enable_tf32 = mlxEnableTf32(),
+            .is_gpu_stream = !isCpuStream(stream),
         },
-        is_causal,
-        has_mask_arr,
-        has_sinks,
-        @intCast(window_size),
-        force_fused,
-        mlxEnableTf32(),
     );
 
     // Handle choices that either fail closed or dispatch via higher-level MLX ops before
@@ -28155,7 +28152,7 @@ fn runStockSdpaF16F32(
             return runSdpaPad96NaxMlx(res, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, SQ, D, scale, window_size);
         },
         .unavailable => |ch| {
-            ext.ops.recordSdpaStockUnavailable(ch);
+            stock.recordSdpaStockUnavailable(ch);
             return failStockKernel(ch.unavailableMessage(), error.UnsupportedOperation);
         },
         else => {},
@@ -28320,8 +28317,8 @@ fn runStockSdpaF16F32(
             const mt_opt: ?ext.Tensor = if (mask_ready) |m| (m.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
             const st_opt: ?ext.Tensor = if (sinks_ready) |sb| (sb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
 
-            const use_1p: bool = switch (choice) {
-                .vector_1pass => |v1| stock.vector1PassFits(
+            const resolved_1p: ?stock.ResolvedVector1PassPso = switch (choice) {
+                .vector_1pass => |v1| stock.resolveVector1PassPso(
                     ctx_sdpa.dev,
                     &ctx_sdpa.pipelines,
                     work_dt,
@@ -28334,20 +28331,21 @@ fn runStockSdpaF16F32(
                     @intCast(window_size),
                     .mlx_abi,
                 ) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{}),
-                else => false,
+                else => null,
             };
 
-            if (use_1p) {
-                const csl = choice.vector_1pass.csl;
-                const RunnerVec1P = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, s_t: ?ext.Tensor, sc: f32, csl_b: bool, win: i32, ms: stock.VectorMaskStrides) ext.Error!void {
-                        return stock.dispatchVector1Pass(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), sc, csl_b, win, ms, .mlx_abi);
-                    }
-                };
-                const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ qt, kt, vt, mt_opt, st_opt, scale, csl, @as(i32, @intCast(window_size)), vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
-                defer out.release();
-                assignRetained(res, out);
-                return 0;
+            if (resolved_1p) |r1p| {
+                if (r1p.fits_1024) {
+                    const RunnerVec1P = struct {
+                        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pso: ext.Pipeline, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, s_t: ?ext.Tensor, sc: f32, ms: stock.VectorMaskStrides) ext.Error!void {
+                            return stock.dispatchVector1PassWithPso(ctx.dev, enc, pso, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), sc, ms);
+                        }
+                    };
+                    const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ r1p.pso, qt, kt, vt, mt_opt, st_opt, scale, vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+                    defer out.release();
+                    assignRetained(res, out);
+                    return 0;
+                }
             }
 
             const csl: bool = switch (choice) {
@@ -28356,7 +28354,7 @@ fn runStockSdpaF16F32(
                 else => unreachable,
             };
             const blocks: u32 = switch (choice) {
-                .vector_1pass => |v1| v1.fallback_2pass_blocks,
+                .vector_1pass => stock.fallback2PassBlocks(ctx_sdpa.dev.info, shape, is_causal, @intCast(window_size)),
                 .vector_2pass => |v2| v2.blocks,
                 else => unreachable,
             };
@@ -28393,7 +28391,7 @@ fn runStockSdpaF16F32(
             const wm: u32 = if (is_nax) 1 else choice.split_steel.wm;
             const wn: u32 = if (is_nax) choice.split_nax.wn else choice.split_steel.wn;
 
-            const scr = stock.scratchForSplit(B, HQ, SQ, blocks, D) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+            const scr = (stock.scratch(choice, shape) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})).?;
             const RunnerSplit = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, sc: f32, caus: bool, nax_b: bool, blks: u32, sblks: u32, rg: u32, bq_v: u32, bk_v: u32, wm_v: u32, wn_v: u32) ext.Error!void {
                     return stock.dispatchSplit(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, caus, nax_b, blks, sblks, rg, bq_v, bk_v, wm_v, wn_v, .mlx_abi);
@@ -31595,7 +31593,7 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
         .segments_contiguous = seg_contig,
         .supports_nax = dev.info.supportsNax(),
         .enable_tf32 = mlxEnableTf32(),
-        .arch_size = root.mlx_nax_sdpa.stockArchChar(dev.info),
+        .arch_size = root.mlx_sdpa_stock.stockArchChar(dev.info),
     });
 
     const Runner = struct {
