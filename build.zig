@@ -2124,6 +2124,26 @@ pub fn build(b: *std.Build) void {
     b.step("residency-hold-test", "Run residency hold-list, reuse-gate, and completion-handler unit tests").dependOn(&run_residency_hold.step);
 
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
+
+    // The grouping rules of `mx.compile` against MLX's own passes, which run on a stand-in for its array class.
+    const compile_groups_mod = b.createModule(.{
+        .root_source_file = b.path("src/mlx_compat/compile_groups_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    compile_groups_mod.addIncludePath(b.path("src/mlx_compat/compile_oracle"));
+    for ([_][]const u8{
+        "src/mlx_compat/compile_oracle/oracle.cpp",
+        "packages/mlx_stock_metal/mlx/compile/trace.cpp",
+        "packages/mlx_stock_metal/mlx/compile/simplify.cpp",
+        "packages/mlx_stock_metal/mlx/compile/fuse.cpp",
+    }) |file| compile_groups_mod.addCSourceFile(.{ .file = b.path(file), .flags = &.{"-std=c++20"} });
+    const run_compile_groups = b.addRunArtifact(addQsTest(b, "mlx-compile-groups-test", compile_groups_mod, filters));
+    b.step("mlx-compile-groups-test", "Compare the grouping rules of mx.compile with MLX's own passes").dependOn(&run_compile_groups.step);
+    qs_test_step.dependOn(&run_compile_groups.step);
+    test_step.dependOn(&run_compile_groups.step);
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_core_unit.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);

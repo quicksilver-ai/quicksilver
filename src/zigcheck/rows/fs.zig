@@ -2678,6 +2678,20 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
+                .site = .{ .path = "src/mlx_compat/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
+                .name = "mlx_oracle_primitive",
+                .count = 1,
+                .reason = "test-only C entry point of MLX's own compile passes, built into the same test",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/compile_groups_test.zig", .decl = "mlx_oracle_plan" },
+                .name = "mlx_oracle_plan",
+                .count = 1,
+                .reason = "test-only C entry point of MLX's own compile passes, built into the same test",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
                 .site = .{ .path = "packages/groups/qwen4/src/harness.zig", .decl = "atexit" },
                 .name = "atexit",
                 .count = 1,
@@ -2954,14 +2968,15 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
     try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (20 allow rows, 0 follow-up rows, 6 owner rows:
+    // FS-N5 whole-repo extern gate invariants (22 allow rows, 0 follow-up rows, 6 owner rows:
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
-    // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker).
+    // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
+    // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 20), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 22), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
