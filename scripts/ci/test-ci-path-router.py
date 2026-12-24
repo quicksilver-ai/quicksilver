@@ -253,6 +253,7 @@ class CiPathRouterTests(unittest.TestCase):
                 "seed-mlx-wheel": "RES_SEED",
                 "macos-cpu": "RES_CPU",
                 "macos-gpu": "RES_GPU",
+                "macos-parity": "RES_PARITY",
                 "route-package-graph": "RES_ROUTE_PKG",
                 "package-graph": "RES_PKG_GRAPH",
             },
@@ -304,6 +305,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_SEED": "success",
             "RES_CPU": "success",
             "RES_GPU": "success",
+            "RES_PARITY": "success",
             "RES_FAST_GATE": "success",
             "RUN_E_CHECKS": "true",
             "RES_ROUTE_PKG": "success",
@@ -322,6 +324,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_SEED": "skipped",
             "RES_CPU": "skipped",
             "RES_GPU": "skipped",
+            "RES_PARITY": "skipped",
         }
         push_mac = {
             **base_mac,
@@ -339,6 +342,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_SEED": "skipped",
             "RES_CPU": "skipped",
             "RES_GPU": "skipped",
+            "RES_PARITY": "skipped",
             "RES_ROUTE_PKG": "skipped",
             "RES_PKG_GRAPH": "skipped",
         }
@@ -370,8 +374,10 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
             self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_CPU": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_PARITY": bad}), 0)
         for bad in ("failure", "cancelled", "success", ""):
             self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_GPU": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PARITY": bad}), 0)
 
         # pr-fast-gate fail-closed checks (PR must succeed; non-PR must be skipped).
         for bad in ("failure", "cancelled", "skipped", ""):
@@ -462,6 +468,7 @@ class CiPathRouterTests(unittest.TestCase):
             "seed-mlx-wheel",
             "macos-cpu",
             "macos-gpu",
+            "macos-parity",
             "static-checks-linux",
             "tsan-linux",
             "fsopen-core-linux",
@@ -891,9 +898,10 @@ class CiPathRouterTests(unittest.TestCase):
         # MUST be docs_only=true; genuinely code/workflow-checked docs MUST stay run_builds=true.
         docs_pr = [
             "docs/" "ARCHI" "TECTURE.md",
+            "docs/" "EP" "IC.md",
             "docs/" "KERNEL-" "GROUPS.md",
             "docs/" "METAL-" "DESIGN.md",
-            "docs/" "METAL-" "EPIC.md",
+            "docs/" "METAL-" "EP" "IC.md",
             "docs/" "QUICKPACK-" "DESIGN.md",
             "docs/" "sp" "ecs/" "kv-" "ownership.md",
         ]
@@ -1014,6 +1022,19 @@ class CiPathRouterTests(unittest.TestCase):
             check_job()
         self.assertEqual(uncached, [], f"Workflow jobs downloading Zig without actions/cache: {uncached}")
         self.assertEqual(unbounded, [], f"Zig install steps missing timeout-minutes: 10: {unbounded}")
+
+    def test_21_daily_schedule_and_macos_parity_split(self) -> None:
+        p = self._decide([], event="schedule")
+        self.assertTrue(p["run_builds"], p)
+        self.assertEqual(p["parity_scope"], "full", p)
+        self.assertEqual(p["gpu_test_scope"], "full", p)
+        for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
+            self.assertTrue(p[k], p)
+        ci_text = CI_YML.read_text(encoding="utf-8")
+        self.assertIn("schedule:", ci_text)
+        self.assertIn("--all-arms", ci_text)
+        self.assertIn("macos-parity macos_arm64 xcode-27", ci_text)
+        self.assertIn("zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true", ci_text)
 
 
 if __name__ == "__main__":

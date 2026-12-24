@@ -1157,11 +1157,16 @@ def ledger_selftest():
 
 
 def scoped_selftest():
-    """Verify smoke table validation and scoped row selection / ledger isolation without a GPU."""
-    # Checked-in smoke table must load and stay concise (~50 rows across operations).
+    """Verify smoke/canary table validation and scoped row selection / ledger isolation without a GPU."""
+    # Checked-in smoke/canary table must load, stay concise (~50-80 rows), and cover required canary families.
     loaded = load_smoke(ids, SMOKE)
-    if len(loaded) < 40 or len(loaded) > 80:
-        sys.exit(f'selftest smoke count out of expected ~50 range: {len(loaded)}')
+    if len(loaded) < 40 or len(loaded) > 85:
+        sys.exit(f'selftest smoke count out of expected 40..85 range: {len(loaded)}')
+    by_id = {r['id']: r for r in rows}
+    canary_forms = {by_id[rid]['form'] for rid in loaded}
+    for req_form in ('compile_softplus', 'compile_relu', 'compile_swiglu', 'compile_gelu', 'slice', 'sort_stock', 'fft_1369'):
+        if req_form not in canary_forms:
+            sys.exit(f'selftest smoke/canary table missing required family form {req_form!r}')
     # Selecting one family export yields smoke union all rows for that export, in table order.
     sel = select_scoped_rows(rows, loaded, ['mlx_softmax_axis'], [])
     sel_ids = [r['id'] for r in sel]
@@ -1259,6 +1264,7 @@ if __name__ == '__main__':
 
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument('--scoped', action='store_true')
+    ap.add_argument('--all-arms', action='store_true')
     ap.add_argument('--smoke-file', type=Path, default=SMOKE)
     ap.add_argument('--scope-exports', default='')
     ap.add_argument('--scope-rows', default='')
@@ -1267,27 +1273,41 @@ if __name__ == '__main__':
     if len(cli.pos) != 3 or (not cli.scoped and (cli.scope_exports or cli.scope_rows)):
         sys.exit(__doc__)
 
+    canary_ids = load_smoke(ids, cli.smoke_file)
     if cli.scoped:
-        active_smoke = load_smoke(ids, cli.smoke_file)
         scope_exps = [s.strip() for s in cli.scope_exports.split(',') if s.strip()]
         scope_rids = [s.strip() for s in cli.scope_rows.split(',') if s.strip()]
-        active_rows = select_scoped_rows(rows, active_smoke, scope_exps, scope_rids)
+        active_rows = select_scoped_rows(rows, canary_ids, scope_exps, scope_rids)
     else:
         active_rows = rows
     active_ids = [r['id'] for r in active_rows]
     active_id_set = set(active_ids)
     active_ledger = {k: v for k, v in ledger.items() if k in active_id_set}
+    canary_id_set = set(canary_ids)
+    canary_rows = [r for r in active_rows if r['id'] in canary_id_set]
+    if len(canary_rows) != len(canary_ids):
+        sys.exit(f'Internal error: active_rows missed canary rows ({len(canary_rows)}/{len(canary_ids)})')
+    canary_ids = [r['id'] for r in canary_rows]
+    canary_ledger = {k: v for k, v in ledger.items() if k in canary_id_set}
+    use_canary_arms = (not cli.all_arms) and (len(canary_rows) < len(active_rows))
     if cli.scoped:
         print(f'Scoped parity mode: running {len(active_rows)} of {len(rows)} rows '
-              f'(smoke={len(active_smoke)}, scope_exports={len(scope_exps)}, scope_rows={len(scope_rids)})')
+              f'(smoke={len(canary_ids)}, scope_exports={len(scope_exps)}, scope_rows={len(scope_rids)}, '
+              f'all_arms={cli.all_arms})')
+    elif not cli.all_arms:
+        print(f'Full 2-arm + 6-canary parity mode: {len(active_rows)} rows on unset (AOT on/off), '
+              f'{len(canary_rows)} canary rows on the other 6 math-order arms')
+    else:
+        print(f'Full 8-arm parity mode (--all-arms): {len(active_rows)} rows on all 8 arms')
 
     with tempfile.TemporaryDirectory() as path:
         tmp=Path(path)
         # Wrap the real calls after including the provider headers. Record even
         # macro-expanded scalar accessors, but never count unexecuted branches.
-        (tmp/'trace.inc').write_text('\n'.join(
+        trace_inc = '\n'.join(
             f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
-            for name in sorted(native))+'\n')
+            for name in sorted(native))+'\n'
+        (tmp/'trace.inc').write_text(trace_inc)
         (tmp/'cases.inc').write_text(render(active_rows))
         stock=Path(cli.pos[1]).resolve()
         # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
@@ -1308,33 +1328,53 @@ if __name__ == '__main__':
         dylib = lambda d: (d/'libquicksilver.dylib').read_bytes()
         if dylib(libs['on']) == dylib(libs['off']):
             sys.exit(f'{libs["off"]} holds the same libquicksilver as zig-out/lib; build it with -Dprecompile-metal=false')
-        binaries = {(aot, native_set): build(tmp,headers,lib,'quicksilver',
-                                             ('-DPARITY_NATIVE_ORDER=0',) if native_set else (),f'-aot-{aot}')
-                    for aot, lib in libs.items() for native_set in (False, True)}
-        # The mlx_* ABI always runs MLX's order, whatever the process default: quicksilver runs once
-        # per way to set that default (the environment, or the native qs_ext_set_math_order), each with
-        # the AOT metallibs on and off, and every run must equal MLX.
+        primary_binaries = {aot: build(tmp,headers,lib,'quicksilver',(),f'-aot-{aot}')
+                            for aot, lib in libs.items()}
+        if use_canary_arms:
+            ctmp = tmp/'canary'
+            ctmp.mkdir()
+            (ctmp/'trace.inc').write_text(trace_inc)
+            (ctmp/'cases.inc').write_text(render(canary_rows))
+            canary_binaries = {(aot, native_set): build(ctmp,headers,lib,'quicksilver',
+                                                        ('-DPARITY_NATIVE_ORDER=0',) if native_set else (),
+                                                        f'-canary-aot-{aot}')
+                               for aot, lib in libs.items() for native_set in (False, True)}
+            ns_binaries = {}
+        else:
+            canary_binaries = {}
+            ns_binaries = {aot: build(tmp,headers,lib,'quicksilver',('-DPARITY_NATIVE_ORDER=0',),f'-aot-{aot}')
+                           for aot, lib in libs.items()}
+        # The mlx_* ABI always runs MLX's order, whatever the process default (enforced statically by
+        # zigcheck MO-1/MO-2). Full rows run on the two arms whose compiled Metal code can differ
+        # (unset, AOT on & off); the other 6 math-order defaults run the canary set (or full rows
+        # under --all-arms on the daily scheduled main run).
         arms = [('QUICKSILVER_MATH_ORDER=unset', False, {}),
                 ('QUICKSILVER_MATH_ORDER=mlx', False, {'QUICKSILVER_MATH_ORDER': 'mlx'}),
                 ('QUICKSILVER_MATH_ORDER=fast_lossless', False, {'QUICKSILVER_MATH_ORDER': 'fast_lossless'}),
                 ('qs_ext_set_math_order(0)', True, {})]
         any_failed = False
-        expected_scoped_exports = {e for r in active_rows for e in r['exports'] if not scaffold(e)} & native
         for (name, native_set, order_env), aot in itertools.product(arms, libs):
-            actual,native_calls,native_device=run(binaries[aot, native_set],'quicksilver',dict(clean, **order_env),active_rows=active_rows)
-            label = f'{name}, AOT {aot}'
+            arm_is_canary = use_canary_arms and (name != 'QUICKSILVER_MATH_ORDER=unset')
+            if arm_is_canary:
+                arm_rows, arm_ids, arm_ledger = canary_rows, canary_ids, canary_ledger
+                arm_bin = canary_binaries[aot, native_set]
+            else:
+                arm_rows, arm_ids, arm_ledger = active_rows, active_ids, active_ledger
+                arm_bin = ns_binaries[aot] if native_set else primary_binaries[aot]
+            actual,native_calls,native_device=run(arm_bin,'quicksilver',dict(clean, **order_env),active_rows=arm_rows)
+            label = f'{name}, AOT {aot}' + (f' (canary {len(arm_rows)}/{len(active_rows)} rows)' if arm_is_canary else '')
             print(f'{label}: quicksilver device: {native_device}')
-            failed = compare(ref, actual, stock_device, native_device, active_ids=active_ids)
+            failed = compare(ref, actual, stock_device, native_device, active_ids=arm_ids)
             both = stock_calls & native_calls
-            if cli.scoped:
-                print(f'{label}: scoped executed on both providers: {len(both)}/{len(native)} exports across {len(active_rows)}/{len(rows)} rows')
-                missing_scoped = sorted(expected_scoped_exports - both)
+            if cli.scoped or arm_is_canary:
+                mode_tag = 'canary' if arm_is_canary else 'scoped'
+                print(f'{label}: {mode_tag} executed on both providers: {len(both)}/{len(native)} exports across {len(arm_rows)}/{len(rows)} rows')
                 # Refused rows end early; only fail if a non-refused row's export was unreached.
-                refused_ids = {rid for rid, (m, _) in ref.items() if m == 'error'} | {rid for rid, (m, _) in actual.items() if m == 'error'}
-                required_scoped = {e for r in active_rows if r['id'] not in refused_ids for e in r['exports'] if not scaffold(e)} & native
-                missing_req = sorted(required_scoped - both)
+                refused_ids = {rid for rid in arm_ids if ref[rid][0] == 'error' or actual[rid][0] == 'error'}
+                required_arm = {e for r in arm_rows if r['id'] not in refused_ids for e in r['exports'] if not scaffold(e)} & native
+                missing_req = sorted(required_arm - both)
                 if missing_req:
-                    sys.exit(f'Scoped parity missed declared exports: {missing_req}')
+                    sys.exit(f'{mode_tag.capitalize()} parity missed declared exports: {missing_req}')
             else:
                 print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
                 print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
@@ -1345,7 +1385,7 @@ if __name__ == '__main__':
                           if 'stock comparison' in line.split('\t')[1]} & native
                 if mapped != both:
                     sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-            lines_out, arm_failed = run_verdict(failed, actual, active_ledger, total_cases=len(active_rows))
+            lines_out, arm_failed = run_verdict(failed, actual, arm_ledger, total_cases=len(arm_rows))
             for line in lines_out:
                 print(f'{label}: {line}')
             any_failed |= arm_failed
