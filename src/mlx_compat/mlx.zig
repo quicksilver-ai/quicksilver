@@ -2873,8 +2873,83 @@ const RuntimeOwner = struct {
 const RuntimeLease = RuntimeOwner.Lease;
 
 threadlocal var tls_in_plugin_deinit: u32 = 0;
-var g_gpu_stream_token: u8 = 1;
-var g_cpu_stream_token: u8 = 2;
+/// What an `mlx_stream` handle points to. Every GPU stream runs on Quicksilver's one timeline; a stream only
+/// has its own identity, as in stock (`mlx/stream.cpp`). Like stock's, streams live until the process ends.
+const StreamToken = struct {
+    cpu: bool,
+    index: c_int,
+    next: ?*StreamToken = null,
+    /// The streams a thread-local handle has given out, one per thread; null for a plain stream.
+    per_thread: ?*ThreadStream = null,
+
+    const ThreadStream = struct { thread: std.Thread.Id, stream: *StreamToken, next: ?*ThreadStream };
+
+    /// Held for `next`, `per_thread` and `count`.
+    var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var gpu0: StreamToken = .{ .cpu = false, .index = 0, .next = &cpu0 };
+    var cpu0: StreamToken = .{ .cpu = true, .index = 1 };
+    var all: *StreamToken = &gpu0;
+    var count: c_int = 2;
+    var first_taken: [2]std.atomic.Value(bool) = @splat(.init(false));
+    threadlocal var defaults: [2]?*StreamToken = @splat(null);
+
+    fn of(s: mlx_stream) ?*StreamToken {
+        return @ptrCast(@alignCast(s.ctx));
+    }
+    fn handle(self: *StreamToken) mlx_stream {
+        return .{ .ctx = @ptrCast(self) };
+    }
+    fn first(cpu: bool) *StreamToken {
+        return if (cpu) &cpu0 else &gpu0;
+    }
+
+    /// A stream no other caller has. Out of memory gives the device's first stream, which runs the same work.
+    fn create(cpu: bool) *StreamToken {
+        const t = std.heap.c_allocator.create(StreamToken) catch return first(cpu);
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        t.* = .{ .cpu = cpu, .index = count, .next = all };
+        count += 1;
+        all = t;
+        return t;
+    }
+
+    /// The calling thread's default stream. The first thread that asks gets the device's first stream.
+    fn default(cpu: bool) *StreamToken {
+        const slot = &defaults[@intFromBool(cpu)];
+        if (slot.*) |t| return t;
+        const t = if (first_taken[@intFromBool(cpu)].swap(true, .monotonic)) create(cpu) else first(cpu);
+        slot.* = t;
+        return t;
+    }
+
+    /// `null` when `s` is not a handle this library made.
+    fn known(s: mlx_stream) ?*StreamToken {
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        var cur: ?*StreamToken = all;
+        while (cur) |t| : (cur = t.next) if (@as(?*anyopaque, @ptrCast(t)) == s.ctx) return t;
+        return null;
+    }
+
+    /// The calling thread's stream of thread-local handle `self`.
+    fn forThisThread(self: *StreamToken) *StreamToken {
+        const me = std.Thread.getCurrentId();
+        {
+            _ = std.c.pthread_mutex_lock(&mu);
+            defer _ = std.c.pthread_mutex_unlock(&mu);
+            var cur = self.per_thread;
+            while (cur) |n| : (cur = n.next) if (n.thread == me) return n.stream;
+        }
+        const n = std.heap.c_allocator.create(ThreadStream) catch return first(self.cpu);
+        const t = create(self.cpu);
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        n.* = .{ .thread = me, .stream = t, .next = self.per_thread };
+        self.per_thread = n;
+        return t;
+    }
+};
 var g_gpu_device_token: u8 = 1;
 var g_cpu_device_token: u8 = 2;
 var g_default_dev_type: mlx_device_type = .gpu;
@@ -5124,7 +5199,7 @@ fn materializeQuantSlot(group: *LazyQuantGroup, slot: u8) ext.Error!*ArrayBox {
 }
 
 pub inline fn isCpuStream(s: mlx_stream) bool {
-    return s.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_stream_token));
+    return (StreamToken.of(s) orelse return false).cpu;
 }
 
 pub fn makeComplexOrLogicalViewWithOffset(
@@ -7384,11 +7459,11 @@ pub fn mlx_device_info_get_keys(keys: *mlx_vector_string, info: mlx_device_info)
 }
 
 pub fn mlx_default_gpu_stream_new() callconv(.c) mlx_stream {
-    return .{ .ctx = @ptrCast(&g_gpu_stream_token) };
+    return StreamToken.default(false).handle();
 }
 
 pub fn mlx_default_cpu_stream_new() callconv(.c) mlx_stream {
-    return .{ .ctx = @ptrCast(&g_cpu_stream_token) };
+    return StreamToken.default(true).handle();
 }
 
 pub fn mlx_stream_new() callconv(.c) mlx_stream {
@@ -7396,10 +7471,7 @@ pub fn mlx_stream_new() callconv(.c) mlx_stream {
 }
 
 pub fn mlx_stream_new_device(dev: mlx_device) callconv(.c) mlx_stream {
-    if (dev.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_device_token))) {
-        return mlx_default_cpu_stream_new();
-    }
-    return mlx_default_gpu_stream_new();
+    return StreamToken.create(dev.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_device_token))).handle();
 }
 
 pub fn mlx_stream_set(dst: *mlx_stream, src: mlx_stream) callconv(.c) c_int {
@@ -7412,7 +7484,7 @@ pub fn mlx_stream_equal(lhs: mlx_stream, rhs: mlx_stream) callconv(.c) bool {
 }
 
 pub fn mlx_stream_get_device(dev: *mlx_device, stream: mlx_stream) callconv(.c) c_int {
-    if (stream.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_stream_token))) {
+    if (isCpuStream(stream)) {
         dev.* = mlx_device_new_type(.cpu, 0);
     } else {
         dev.* = mlx_device_new_type(.gpu, 0);
@@ -7426,8 +7498,7 @@ pub fn mlx_stream_free(_: mlx_stream) callconv(.c) c_int {
 
 pub const mlx_stream_thread_local = extern struct { ctx: ?*anyopaque = null };
 
-/// Stock makes a distinct stream per thread. Quicksilver has one stream per device, so a
-/// thread-local stream is that device's stream on every thread, as mlx_stream_new_device returns.
+/// Gives each thread its own stream (`mlx_stream_from_thread_local`), as stock does.
 pub fn mlx_stream_thread_local_new(dev: mlx_device) callconv(.c) mlx_stream_thread_local {
     return .{ .ctx = mlx_stream_new_device(dev).ctx };
 }
@@ -7443,11 +7514,11 @@ pub fn mlx_stream_thread_local_free(_: mlx_stream_thread_local) callconv(.c) c_i
 
 pub fn mlx_stream_from_thread_local(res: *mlx_stream, tls: mlx_stream_thread_local) callconv(.c) c_int {
     if (tls.ctx == null) return failErr("[stream_from_thread_local] the thread-local stream handle is empty");
-    res.* = .{ .ctx = tls.ctx };
+    res.* = StreamToken.of(.{ .ctx = tls.ctx }).?.forThisThread().handle();
     return 0;
 }
 
-/// Quicksilver has one stream per device, so this is that stream too.
+/// Every Quicksilver stream may be used from any thread.
 pub fn mlx_stream_new_thread_unsafe(dev: mlx_device) callconv(.c) mlx_stream {
     return mlx_stream_new_device(dev);
 }
@@ -7457,10 +7528,9 @@ pub fn mlx_synchronize_thread_local(tls: mlx_stream_thread_local) callconv(.c) c
     return mlx_synchronize(.{ .ctx = tls.ctx });
 }
 
-/// The GPU stream is 0 and the CPU stream 1, the order stock creates them in a GPU program.
+/// The first GPU stream is 0 and the first CPU stream 1, the order stock creates them in a GPU program.
 pub fn mlx_stream_get_index(index: *c_int, stream: mlx_stream) callconv(.c) c_int {
-    if (stream.ctx == null) return failErr("expected a non-empty mlx_stream");
-    index.* = if (streamOnGpuDevice(stream)) 0 else 1;
+    index.* = (StreamToken.of(stream) orelse return failErr("expected a non-empty mlx_stream")).index;
     return 0;
 }
 
@@ -7470,8 +7540,9 @@ pub fn mlx_device_tostring(str: *mlx_string, dev: mlx_device) callconv(.c) c_int
 }
 
 pub fn mlx_stream_tostring(str: *mlx_string, stream: mlx_stream) callconv(.c) c_int {
-    if (stream.ctx == null) return failErr("expected a non-empty mlx_stream");
-    return setString(str, if (streamOnGpuDevice(stream)) "Stream(Device(gpu, 0), 0)" else "Stream(Device(cpu, 0), 1)");
+    const t = StreamToken.of(stream) orelse return failErr("expected a non-empty mlx_stream");
+    var buf: [48]u8 = undefined;
+    return setString(str, std.fmt.bufPrintSentinel(&buf, "Stream(Device({s}, 0), {d})", .{ if (t.cpu) "cpu" else "gpu", t.index }, 0) catch unreachable);
 }
 
 /// There is no CUDA device: stock's no_cuda build (`mlx/backend/cuda/no_cuda.cpp`).
@@ -7536,7 +7607,7 @@ pub fn noGpuBackend() bool {
 }
 
 pub fn streamOnGpuDevice(s: mlx_stream) bool {
-    return s.ctx != @as(?*anyopaque, @ptrCast(&g_cpu_stream_token));
+    return !isCpuStream(s);
 }
 
 pub fn streamIsGpu(s: mlx_stream) bool {
@@ -25480,14 +25551,11 @@ pub fn mlx_get_default_stream(out: *mlx_stream, device: mlx_device) callconv(.c)
     return 0;
 }
 
-/// Stock makes the stream its device's default. Quicksilver has one stream per device, which
-/// mlx_get_default_stream returns, so setting one checks it: the handle must be one of those
-/// streams, and as in stock a GPU stream needs a GPU backend.
+/// Makes the stream its device's default in the calling thread; as in stock, a GPU stream needs a GPU backend.
 pub fn mlx_set_default_stream(stream: mlx_stream) callconv(.c) c_int {
-    const cpu: ?*anyopaque = @ptrCast(&g_cpu_stream_token);
-    const gpu: ?*anyopaque = @ptrCast(&g_gpu_stream_token);
-    if (stream.ctx != cpu and stream.ctx != gpu) return failErr("[set_default_stream] not a Quicksilver stream");
+    const t = StreamToken.known(stream) orelse return failErr("[set_default_stream] not a Quicksilver stream");
     if (streamOnGpuDevice(stream) and noGpuBackend()) return failErr("[set_default_stream] Cannot set gpu stream without gpu backend.");
+    StreamToken.defaults[@intFromBool(t.cpu)] = t;
     return 0;
 }
 

@@ -3199,6 +3199,55 @@ test "gpu: mlx_set_default_stream sets the default stream of the stream's device
     try std.testing.expect(m.mlx_set_default_stream(.{ .ctx = @ptrCast(&other) }) != 0);
 }
 
+test "gpu: #1468 a new stream and each thread's default stream have their own identity" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const dev = m.mlx_device_new_type(.gpu, 0);
+    const main_default = m.mlx_default_gpu_stream_new();
+    const fresh = m.mlx_stream_new_device(dev);
+    try std.testing.expect(!m.mlx_stream_equal(fresh, main_default));
+    try std.testing.expect(!m.mlx_stream_equal(fresh, m.mlx_stream_new_device(dev)));
+    var index: c_int = -1;
+    try ok(@as(c_int, 0), m.mlx_stream_get_index(&index, fresh));
+    var str = m.mlx_string_new();
+    defer _ = m.mlx_string_free(str);
+    try ok(@as(c_int, 0), m.mlx_stream_tostring(&str, fresh));
+    var buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "Stream(Device(gpu, 0), {d})", .{index}), std.mem.span(m.mlx_string_data(str)));
+
+    const tls = m.mlx_stream_thread_local_new(dev);
+    const Seen = struct {
+        default: m.mlx_stream = .{ .ctx = null },
+        own: [2]m.mlx_stream = @splat(.{ .ctx = null }),
+        got: m.mlx_stream = .{ .ctx = null },
+        sum: f32 = 0,
+        fn run(self: *@This(), t: m.mlx_stream_thread_local, set: m.mlx_stream) void {
+            self.default = m.mlx_default_gpu_stream_new();
+            for (&self.own) |*o| _ = m.mlx_stream_from_thread_local(o, t);
+            _ = m.mlx_set_default_stream(set);
+            self.got = m.mlx_default_gpu_stream_new();
+            // Work on a stream of this thread runs like any other.
+            const one = test_operands.mlxValues(&.{1.5}, &.{1}, .float32);
+            defer _ = m.mlx_array_free(one);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            if (m.mlx_add(&y, one, one, self.own[0]) == 0) _ = m.mlx_array_item_float32(&self.sum, y);
+        }
+    };
+    var seen: [2]Seen = @splat(.{});
+    for (&seen) |*r| (try std.Thread.spawn(.{}, Seen.run, .{ r, tls, fresh })).join();
+    for (seen) |r| {
+        try std.testing.expect(!m.mlx_stream_equal(r.default, main_default));
+        try std.testing.expect(m.mlx_stream_equal(r.own[0], r.own[1]));
+        try std.testing.expect(!m.mlx_stream_equal(r.own[0], r.default));
+        try std.testing.expect(m.mlx_stream_equal(r.got, fresh));
+        try ok(@as(f32, 3.0), r.sum);
+    }
+    try std.testing.expect(!m.mlx_stream_equal(seen[0].default, seen[1].default));
+    // Another thread's choice does not reach this one.
+    try std.testing.expect(m.mlx_stream_equal(m.mlx_default_gpu_stream_new(), main_default));
+}
+
 test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, padding, overwrite, and empty/zero-byte refusal" {
     const m = qs.mlx;
     {
