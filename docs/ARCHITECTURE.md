@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22. We checked the backend plugins diagram against cbcb65dc on 2026-12-22, and the runtime object list against 74cfb143 on 2026-12-22. We checked the quickcache paragraph against aab72e36 on 2026-12-22. We checked the CUDA math modes against f721f4ed on 2026-12-22. We checked Precision Rules, Math Order Selection and the `mlx_*` kernel subsection against e7a0b8ca on 2026-12-23. The maintainers set the `mlx_*` kernel rule on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22. We checked the backend plugins diagram against cbcb65dc on 2026-12-22, and the runtime object list against 74cfb143 on 2026-12-22. We checked the quickcache paragraph against aab72e36 on 2026-12-22. We checked the CUDA math modes against f721f4ed on 2026-12-22. We checked Precision Rules, Math Order Selection and the `mlx_*` kernel subsection against e7a0b8ca on 2026-12-23. The maintainers set the `mlx_*` kernel rule on 2026-12-22. We checked the paged KV sentence, the C ABI symbol lists and the `qsrv` lock sentence against c5073288 on 2026-12-23.
 
 ## Summary
 
@@ -125,7 +125,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 ### Layer 3: High-Level Compute and Fused LLM Operations
 
-`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Its paged attention and paged KV append functions are test-only (`*ForTest`) until a `Ledger` GPU pool backs them. Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
+`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Paged KV append and paged attention are not in that file. They run through `qs.kv.KvPool` and `qs.llm.Step` (`pagedAppend`, `ropePagedAppend` and `pagedAttention` in `src/llm.zig`, with kernels in `src/kv/kernels.zig`). Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
@@ -155,7 +155,7 @@ The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored sou
 
 ### Exported Symbols
 
-The library always exports the Quicksilver C ABI. `exported_symbols` and `mlx_helper_symbols` in `src/mlx_compat/c_abi.zig` own the list. The headers are `include/quicksilver.h` (version), `include/quicksilver_backend.h` (backend loader) and `include/quicksilver_ext.h` (runtime, registry, math order and pool). Each header gives its call rules. `QUICKSILVER_ABI_VERSION` in `include/quicksilver.h` is the host C ABI version, separate from `QS_BACKEND_ABI_VERSION`.
+The library always exports the Quicksilver C ABI. `exported_symbols`, `ext_header_symbols`, `backend_header_symbols` and `infallible_symbols` in `src/mlx_compat/c_abi.zig` own the list. The headers are `include/quicksilver.h` (version), `include/quicksilver_backend.h` (backend loader) and `include/quicksilver_ext.h` (runtime, registry, math order and pool). Each header gives its call rules. `QUICKSILVER_ABI_VERSION` in `include/quicksilver.h` is the host C ABI version, separate from `QS_BACKEND_ABI_VERSION`.
 
 `zig build cabi-audit` checks these exports. It audits the symbol table of the built library, and checks every `qs_*` prototype in `include/quicksilver_ext.h` against the Zig signature. `zig build test` runs the same audit.
 
@@ -225,7 +225,7 @@ Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](
 
 A package in a repository subdirectory resolves by its path and a SemVer Git tag. `qpk publish --check` validates each publishable package at `HEAD`. `qpk publish --apply` also tags each one locally as `<pkg>@X.Y.Z`. `scripts/tag-qpk-packages.sh` runs either mode. The tag parser also accepts `<pkg>/vX.Y.Z` (`packages/quickpack/src/semver.zig`).
 
-In a qpk project, `qsrv` checks the machine's [section](QUICKPACK-DESIGN.md#terms) of the v4 `quickpack.lock` and its fingerprint when it resolves the backend (`resolveProjectBackend` in `packages/quickserve/src/recipes.zig`).
+In a qpk project, `qsrv` checks the machine's [section](QUICKPACK-DESIGN.md#terms) of `quickpack.lock` and its fingerprint when it resolves the backend (`resolveProjectBackend` in `packages/quickserve/src/recipes.zig`).
 
 </details>
 
