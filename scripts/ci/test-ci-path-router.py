@@ -219,10 +219,9 @@ class CiPathRouterTests(unittest.TestCase):
             return m_job.group(1)
 
         def extract_run_block(job_body: str, job_id: str) -> str:
-            m_run = re.search(r"(?ms)        run: \|\n((?:          .*\n|\n)+)", job_body)
-            self.assertIsNotNone(m_run, f"{job_id} run block missing")
-            assert m_run is not None
-            return "\n".join(ln[10:] if ln.startswith("          ") else ln for ln in m_run.group(1).splitlines())
+            blocks = [b for b in re.findall(r"        run: \|\n((?:          .*\n|\n)+)", job_body) if "failed=0" in b]
+            self.assertEqual(len(blocks), 1, f"{job_id} must have exactly one aggregator run block")
+            return "\n".join(ln[10:] if ln.startswith("          ") else ln for ln in blocks[0].splitlines())
 
         def assert_aggregator_wiring(job_id: str, expected_parts: dict[str, str]) -> str:
             body = extract_job_block(job_id)
@@ -350,11 +349,12 @@ class CiPathRouterTests(unittest.TestCase):
         merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
 
         # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR,
-        # batch-verified PR (even with RUN_E_CHECKS=true), push, batch-verified push, merge_group.
+        # push, batch-verified push, merge_group.
         self.assertEqual(run_agg(macos_script, base_mac), 0)
         self.assertEqual(run_agg(macos_script, pr_skip_pkg_mac), 0)
         self.assertEqual(run_agg(macos_script, docs_mac), 0)
-        self.assertEqual(run_agg(macos_script, pr_batch_verified_mac), 0)
+        # A pull request never reuses a tree by itself: only the batch verdict step can make its rerun green.
+        self.assertNotEqual(run_agg(macos_script, pr_batch_verified_mac), 0)
         self.assertEqual(run_agg(macos_script, push_mac), 0)
         self.assertEqual(run_agg(macos_script, push_batch_verified_mac), 0)
         self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
@@ -363,11 +363,18 @@ class CiPathRouterTests(unittest.TestCase):
         # Only a full Mac run, or a tree a green batch already tested, may report the required check name. GitHub counts a
         # skipped required check as passed, so the job must always run.
         self.assertIn(
-            "    name: ${{ (github.event_name != 'pull_request' || needs.ci-plan.outputs.batch_tree_verified == 'true')"
+            "    name: ${{ (github.event_name != 'pull_request' || github.run_attempt > 1"
+            " || needs.ci-plan.outputs.docs_only == 'true')"
             " && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}\n",
             macos_body,
         )
         self.assertRegex(macos_body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
+        # On a rerun of a pull request (docs-only apart) the batch verdict must run first and can fail the job.
+        cond = "github.event_name == 'pull_request' && github.run_attempt > 1 && needs.ci-plan.outputs.docs_only != 'true'"
+        self.assertEqual(macos_body.count("        if: ${{ " + cond + " }}\n"), 2)
+        self.assertIn("--pr-batch-verdict", macos_body)
+        self.assertNotIn("continue-on-error", macos_body)
+        self.assertLess(macos_body.index("--pr-batch-verdict"), macos_body.index("Require every planned macOS"))
         # A pull request must not run a Mac job, and every other event must not drop it.
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_MACOS": "true"}), 0)
         for bad in ("false", "", "maybe"):
@@ -464,7 +471,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(run_agg(linux_script, base_lin), 0)
         self.assertEqual(run_agg(linux_script, scoped_lin), 0)
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
-        self.assertEqual(run_agg(linux_script, pr_batch_verified_lin), 0)
+        self.assertNotEqual(run_agg(linux_script, pr_batch_verified_lin), 0)
         self.assertEqual(run_agg(linux_script, push_batch_verified_lin), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "BATCH_TREE_VERIFIED": "true"}), 0)
         # Non-PR events with run_builds=true must fail closed if any RUN_LINUX_* flag is false.
@@ -1284,7 +1291,7 @@ class CiPathRouterTests(unittest.TestCase):
         ok_batch_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=False)
         self.assertTrue(ok_batch_no_nax)
 
-    def test_23_pull_request_batch_tree_reuse_and_fail_closed(self) -> None:
+    def test_23_pr_required_check_only_for_next_merge_of_green_batch(self) -> None:
         import importlib.util
         import unittest.mock as mock
 
@@ -1293,100 +1300,133 @@ class CiPathRouterTests(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        # 1. decide() on pull_request with batch_tree_verified=True skips builds cleanly while non-push/non-PR ignores it.
+        # ci-plan ignores a verified tree on a pull request.
         p_pr = mod.decide(REPO_ROOT, "pull_request", ["src/ops.zig"], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
-        self.assertFalse(p_pr["run_builds"], p_pr)
-        self.assertFalse(p_pr["docs_only"], p_pr)
-        self.assertTrue(p_pr["batch_tree_verified"], p_pr)
-        self.assertEqual(p_pr["parity_scope"], "full", p_pr)
-        self.assertEqual(p_pr["gpu_test_scope"], "full", p_pr)
-        for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
-            self.assertFalse(p_pr[k], p_pr)
+        self.assertTrue(p_pr["run_builds"], p_pr)
+        self.assertFalse(p_pr["batch_tree_verified"], p_pr)
 
-        p_mg = mod.decide(REPO_ROOT, "merge_group", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
-        self.assertTrue(p_mg["run_builds"], p_mg)
-        self.assertFalse(p_mg["batch_tree_verified"], p_mg)
+        with tempfile.TemporaryDirectory() as td:
+            origin, work = pathlib.Path(td) / "origin", pathlib.Path(td) / "work"
+            env = _init_git_repo(origin)
 
-        # 2. verify_green_batch_for_tree() on pull_request checks HEAD^{tree} (merge tree), same repo,
-        # refs/pull/<N>/merge, green ci-batch/** push run, all BATCH_REQUIRED_JOBS, and gpu-nax-batch=success.
-        head_tree = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD^{tree}"], text=True
-        ).strip()
-        batch_sha = "b" * 40
-        other_tree = "0" * 40
-        repo_name = "quicksilver-ai/quicksilver"
+            def git(*args: str) -> str:
+                return subprocess.check_output(["git", "-C", str(origin), *args], text=True, env=env).strip()
 
-        def make_api(
-            *,
-            tree_id=head_tree,
-            branch="ci-batch/early-1485-a1b11e1c",
-            jobs_ok=True,
-            nax_state="success",
-        ):
-            def fake_api(_api_url, path, _token):
-                if "/actions/workflows/ci.yml/runs" in path:
-                    return {
-                        "workflow_runs": [
-                            {
-                                "id": 4242,
-                                "event": "push",
-                                "conclusion": "success",
-                                "head_branch": branch,
-                                "head_sha": batch_sha,
-                                "head_commit": {"tree_id": tree_id},
-                            }
-                        ]
-                    }
-                if "/actions/runs/4242/jobs" in path:
-                    return {
-                        "jobs": [
-                            {"name": n, "conclusion": ("success" if jobs_ok else "failure")}
-                            for n in mod.BATCH_REQUIRED_JOBS
-                        ]
-                    }
-                if f"/commits/{batch_sha}/statuses" in path:
-                    return (
-                        [{"context": mod.BATCH_NAX_CONTEXT, "state": nax_state}]
-                        if nax_state is not None
-                        else []
-                    )
-                return None
+            def commit(branch: str, start: str, files: dict[str, str]) -> str:
+                git("checkout", "-q", "-B", branch, start)
+                for name, text in files.items():
+                    (origin / name).write_text(text, encoding="utf-8")
+                return _commit_all(origin, branch, env)
 
-            return fake_api
+            def merge(branch: str, start: str, *heads: str) -> list[str]:
+                git("checkout", "-q", "-B", branch, start)
+                out = []
+                for h in heads:
+                    git("merge", "-q", "--no-ff", "--no-edit", h)
+                    out.append(git("rev-parse", "HEAD"))
+                return out
 
-        # Happy path: same repo, refs/pull/1485/merge, exact merge tree, required jobs + gpu-nax-batch green.
-        with mock.patch.object(mod, "_gh_api_json", side_effect=make_api()):
-            ok, reason = mod.verify_green_batch_for_tree(
-                REPO_ROOT, repo_name, "https://api.github.com", "tok",
-                "refs/pull/1485/merge", event="pull_request", head_repo=repo_name,
-            )
-        self.assertTrue(ok, reason)
+            git("checkout", "-q", "-b", "main")
+            (origin / "f").write_text("base\n", encoding="utf-8")
+            base = _commit_all(origin, "base", env)
+            a1 = commit("a", base, {"a": "1\n"})
+            b1 = commit("b", base, {"b": "1\n"})
+            c1 = commit("c", base, {"c": "1\n"})
+            batch = merge("ci-batch/x", base, a1, b1, c1)[-1]
+            after_a, after_b = merge("m-ab", base, a1, b1)
+            after_b_first = merge("m-b", base, b1)[0]
+            other_main = commit("m-other", base, {"z": "1\n"})
+            # A batch with a fix commit of its own between the merges.
+            merge("fix", base, a1)
+            fix = commit("fix", "fix", {"fix": "1\n"})
+            batch_fix = merge("ci-batch/fix", fix, b1)[-1]
+            # A hand-made batch pushed as the head of one pull request: merges plus a fix commit.
+            merge("hand", base, a1, b1)
+            hand = commit("hand", "hand", {"fix": "1\n"})
+            batch_hand = merge("ci-batch/hand", base, hand)[-1]
+            # A batch commit whose merge carries content that is in no pull request.
+            merge("ci-batch/evil", base, a1)
+            (origin / "evil").write_text("1\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-q", "--amend", "--no-edit")
+            evil = git("rev-parse", "HEAD")
 
-        # Negative mutants: every single one must fail closed.
-        cases = [
-            ("fork PR", dict(ref="refs/pull/1485/merge", head_repo="attacker/quicksilver"), make_api()),
-            ("missing head_repo", dict(ref="refs/pull/1485/merge", head_repo=""), make_api()),
-            ("non-merge ref", dict(ref="refs/pull/1485/head", head_repo=repo_name), make_api()),
-            ("branch ref on PR", dict(ref="refs/heads/feat", head_repo=repo_name), make_api()),
-            ("missing gpu-nax-batch", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(nax_state=None)),
-            ("pending gpu-nax-batch", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(nax_state="pending")),
-            ("failed gpu-nax-batch", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(nax_state="failure")),
-            ("mismatched tree", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(tree_id=other_tree)),
-            ("failed required job", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(jobs_ok=False)),
-            ("non-ci-batch push", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(branch="main")),
-        ]
-        for label, kw, api_fn in cases:
-            with self.subTest(mutant=label):
-                with mock.patch.object(mod, "_gh_api_json", side_effect=api_fn):
-                    mok, mreason = mod.verify_green_batch_for_tree(
-                        REPO_ROOT, repo_name, "https://api.github.com", "tok",
-                        kw["ref"], event="pull_request", head_repo=kw["head_repo"],
-                    )
-                self.assertFalse(mok, f"mutant {label!r} unexpectedly matched: {mreason}")
+            cases = [
+                ("first PR on the batch base", a1, base, batch, True),
+                ("second PR after the first merged", b1, after_a, batch, True),
+                ("last PR after two merged", c1, after_b, batch, True),
+                ("hand-made batch as one PR", hand, base, batch_hand, True),
+                ("second PR before the first merged", b1, base, batch, False),
+                ("PR already merged", a1, after_a, batch, False),
+                ("other merge order", a1, after_b_first, batch, False),
+                ("main moved outside the batch", a1, other_main, batch, False),
+                ("fix commit of the batch is not on main", b1, after_a, batch_fix, False),
+                ("part of a hand-made batch", a1, base, batch_hand, False),
+                ("batch merge with extra content", a1, base, evil, False),
+                ("head not in the batch", other_main, base, batch, False),
+                ("unknown batch commit", a1, base, "f" * 40, False),
+                ("unknown main commit", a1, "f" * 40, batch, False),
+                ("empty head", "", base, batch, False),
+            ]
+            for label, head, main, batch_sha, want in cases:
+                with self.subTest(case=label):
+                    self.assertEqual(mod.pr_is_next_in_batch(origin, head, main, batch_sha)[0], want)
 
-        # 3. ci.yml passes --head-repo to ci-path-router.py in ci-plan.
-        ci_text = CI_YML.read_text(encoding="utf-8")
-        self.assertIn('--head-repo "${{ github.event.pull_request.head.repo.full_name }}"', ci_text)
+            # Whole verdict: real fetches, faked GitHub answers.
+            git("checkout", "-q", "--detach", base)
+            git("branch", "-f", "main", base)
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True, env=env)
+            jobs = [{"name": n, "conclusion": "success", "steps": []} for n in mod.BATCH_REQUIRED_JOBS]
+            jobs.append({"name": mod.MACOS_CI_JOB_NAME, "conclusion": "success", "steps": [{"name": "s", "conclusion": "success"}]})
+            jobs.append({"name": mod.PR_ONLY_JOB_NAME, "conclusion": "skipped", "steps": []})
+            run = {"id": 7, "event": "push", "conclusion": "success", "head_branch": "ci-batch/x", "head_sha": batch}
+
+            def verdict(run=run, jobs=jobs, total=None, nax="success", head=a1, token="tok"):
+                def api(_url, path, _token):
+                    if "/workflows/ci.yml/runs" in path:
+                        return None if run is None else {"workflow_runs": [run]}
+                    if path.endswith("/runs/7/jobs?per_page=100"):
+                        return None if jobs is None else {"total_count": len(jobs) if total is None else total, "jobs": jobs}
+                    if f"/commits/{batch}/statuses" in path:
+                        return None if nax is None else [{"context": mod.BATCH_NAX_CONTEXT, "state": nax}]
+                    raise AssertionError(path)
+
+                with mock.patch.object(mod, "_gh_api_json", side_effect=api):
+                    return mod.verify_pr_next_in_green_batch(work, "o/r", "https://x", token, head)[0]
+
+            mac = next(i for i, j in enumerate(jobs) if j["name"] == mod.MACOS_CI_JOB_NAME)
+
+            def with_mac(**kw):
+                return [{**j, **kw} if i == mac else j for i, j in enumerate(jobs)]
+
+            self.assertTrue(verdict())
+            bad_verdicts = {
+                "no answer from GitHub": dict(run=None),
+                "no job list": dict(jobs=None),
+                "job list cut off": dict(total=len(jobs) + 1),
+                "red run": dict(run={**run, "conclusion": "failure"}),
+                "cancelled run": dict(run={**run, "conclusion": "cancelled"}),
+                "not a batch branch": dict(run={**run, "head_branch": "main"}),
+                "Mac job skipped": dict(jobs=with_mac(conclusion="skipped")),
+                "Mac job missing": dict(jobs=jobs[:mac] + jobs[mac + 1 :]),
+                "Mac step skipped": dict(jobs=with_mac(steps=[{"name": "s", "conclusion": "skipped"}])),
+                "Mac steps missing": dict(jobs=with_mac(steps=[])),
+                "another job failed": dict(jobs=jobs + [{"name": "x", "conclusion": "failure", "steps": []}]),
+                "another job skipped": dict(jobs=jobs + [{"name": "x", "conclusion": "skipped", "steps": []}]),
+                "GPU status pending": dict(nax="pending"),
+                "GPU status missing": dict(nax=None),
+                "not next in the batch": dict(head=b1),
+                "no token": dict(token=""),
+            }
+            for label, kw in bad_verdicts.items():
+                with self.subTest(verdict=label):
+                    self.assertFalse(verdict(**kw))
+
+        # Command line: an unexpected error is red, never green.
+        res = self._run("--event", "pull_request", "--pr-batch-verdict", "--repo-name", "o/r", "--head", "a" * 40)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("pr-batch-verdict: red", res.stdout)
 
     def test_24_release_workflows_and_dist_scripts_never_enable_aot_cache(self):
         # Release builds must never enable the qs-aot metallib disk cache (#1427 Step 3).

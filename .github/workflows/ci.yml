@@ -68,7 +68,6 @@ jobs:
             --head "${{ github.event.pull_request.head.sha }}" \
             --ref "${{ github.ref }}" \
             --repo-name "${{ github.repository }}" \
-            --head-repo "${{ github.event.pull_request.head.repo.full_name }}" \
             --check-batch-tree \
             --github-output "$GITHUB_OUTPUT"
 
@@ -280,7 +279,7 @@ jobs:
           zig build qpk quickdevice -Doptimize=ReleaseFast -Dtarget=aarch64-macos.15.0
           bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
 
-      # ---- Phase 1: Shared AOT libquicksilver, bindings, backends, toolchain & Metal GPU tests ----
+      # ---- Phase 1: Shared AOT MLX-ABI libquicksilver ----
       - name: Build MLX ABI `libquicksilver` (AOT and precompiled metallibs)
         id: build-lib-mlx
         timeout-minutes: 15
@@ -290,6 +289,116 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lib-mlx"
           cp zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/lib-mlx/libquicksilver.dylib"
 
+      # ---- Phase 2: MLX ABI & parity, early because it fails most often (reuses built MLX-ABI libquicksilver) ----
+      # Overlap the JIT `libquicksilver` build behind ABI checks, oracle build, and AIR disassembly.
+      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
+        timeout-minutes: 30
+        if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.parity
+          EVENT_NAME: ${{ github.event_name }}
+          PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
+          PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
+          PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
+        run: |
+          cp "$RUNNER_TEMP/lib-mlx/libquicksilver.dylib" zig-out/lib/libquicksilver.dylib
+          jit_log="$RUNNER_TEMP/qs-jit-build.log"
+          jit_rc_file="$RUNNER_TEMP/qs-jit-build.rc"
+          rm -f "$jit_log" "$jit_rc_file" "${jit_rc_file}.tmp"
+          jit_pid=""
+          jit_reaped=0
+          cleanup_jit() {
+            local exit_rc=$?
+            if [ "$jit_reaped" -eq 0 ] && [ -n "$jit_pid" ]; then
+              kill "$jit_pid" 2>/dev/null || true
+              wait "$jit_pid" 2>/dev/null || true
+            fi
+            if [ "$exit_rc" -ne 0 ] && [ -f "$jit_log" ]; then
+              echo "=== Background JIT libquicksilver build log (on exit rc=$exit_rc) ==="
+              cat "$jit_log"
+            fi
+          }
+          trap cleanup_jit EXIT
+          check_jit_alive() {
+            if [ "$jit_reaped" -eq 0 ] && [ -f "$jit_rc_file" ]; then
+              jit_reaped=1
+              if ! wait "$jit_pid"; then
+                echo "::error::Background JIT libquicksilver build failed early"
+                cat "$jit_log"
+                exit 1
+              fi
+            fi
+          }
+          (
+            rc=0
+            ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/qs-jit-cache" \
+              zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false \
+                --cache-dir "$RUNNER_TEMP/qs-jit-cache" --prefix "$RUNNER_TEMP/qs-jit" || rc=$?
+            printf '%s\n' "$rc" > "${jit_rc_file}.tmp"
+            mv -f "${jit_rc_file}.tmp" "$jit_rc_file"
+            exit "$rc"
+          ) >"$jit_log" 2>&1 &
+          jit_pid=$!
+
+          git init -q "$RUNNER_TEMP/mlx-c"
+          git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
+          git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
+          scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
+          check_jit_alive
+          clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
+          python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
+          scripts/ci/run-test scripts/abi/test-check-model.py -v
+          scripts/ci/run-test scripts/abi/test-opdiff.py -v
+          scripts/ci/run-test scripts/abi/test-sweep.py -v
+          scripts/ci/run-test scripts/abi/test-callscan.py -v
+          clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
+          scripts/ci/run-test scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
+          check_jit_alive
+
+          bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
+          check_jit_alive
+          scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
+          check_jit_alive
+          python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
+          python3 -I bindings/mlx/tools/unexported.py --check
+          clang++ -std=c++20 -Wall -Werror bindings/mlx/tests/error_type_test.cpp -o "$RUNNER_TEMP/error_type_test"
+          "$RUNNER_TEMP/error_type_test"
+          python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"
+
+          if [ "$jit_reaped" -eq 0 ]; then
+            jit_reaped=1
+            if ! wait "$jit_pid"; then
+              echo "::error::Background JIT libquicksilver build failed"
+              cat "$jit_log"
+              exit 1
+            fi
+          fi
+          test -f "$RUNNER_TEMP/qs-jit/lib/libquicksilver.dylib"
+
+          parity_args=()
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PARITY_SCOPE" = "scoped" ]; then
+            parity_args+=(--scoped)
+            if [ -n "$PARITY_EXPORTS" ]; then
+              parity_args+=(--scope-exports "$PARITY_EXPORTS")
+            fi
+            if [ -n "$PARITY_ROWS" ]; then
+              parity_args+=(--scope-rows "$PARITY_ROWS")
+            fi
+            echo "Scoped MLX parity: ${parity_args[*]}"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            parity_args+=(--all-arms)
+            echo "Scheduled full 8-arm MLX parity (event=${EVENT_NAME})"
+          else
+            echo "Full 2-arm + 6-canary MLX parity (event=${EVENT_NAME}, scope=${PARITY_SCOPE})"
+          fi
+          python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
+          QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
+
+      - name: Verify MLX parity gate-runner receipts
+        if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
+        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.parity" --runner ci:ci.yml:macos-ci:parity --event "${{ github.event_name }}"
+
+      # ---- Phase 3: ext-only library, bindings, backends, toolchain & Metal GPU tests ----
       - name: Build `libquicksilver` (ext-only C ABI, reuses precompiled metallibs)
         id: build-lib-ext
         timeout-minutes: 15
@@ -452,116 +561,7 @@ jobs:
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.gpu" --runner ci:ci.yml:macos-ci:gpu --event "${{ github.event_name }}"
 
-      # ---- Phase 2: MLX ABI & parity (reuses built MLX-ABI libquicksilver) ----
-      # Overlap the JIT `libquicksilver` build behind ABI checks, oracle build, and AIR disassembly.
-      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
-        timeout-minutes: 30
-        if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
-        env:
-          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.parity
-          EVENT_NAME: ${{ github.event_name }}
-          PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
-          PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
-          PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
-        run: |
-          cp "$RUNNER_TEMP/lib-mlx/libquicksilver.dylib" zig-out/lib/libquicksilver.dylib
-          jit_log="$RUNNER_TEMP/qs-jit-build.log"
-          jit_rc_file="$RUNNER_TEMP/qs-jit-build.rc"
-          rm -f "$jit_log" "$jit_rc_file" "${jit_rc_file}.tmp"
-          jit_pid=""
-          jit_reaped=0
-          cleanup_jit() {
-            local exit_rc=$?
-            if [ "$jit_reaped" -eq 0 ] && [ -n "$jit_pid" ]; then
-              kill "$jit_pid" 2>/dev/null || true
-              wait "$jit_pid" 2>/dev/null || true
-            fi
-            if [ "$exit_rc" -ne 0 ] && [ -f "$jit_log" ]; then
-              echo "=== Background JIT libquicksilver build log (on exit rc=$exit_rc) ==="
-              cat "$jit_log"
-            fi
-          }
-          trap cleanup_jit EXIT
-          check_jit_alive() {
-            if [ "$jit_reaped" -eq 0 ] && [ -f "$jit_rc_file" ]; then
-              jit_reaped=1
-              if ! wait "$jit_pid"; then
-                echo "::error::Background JIT libquicksilver build failed early"
-                cat "$jit_log"
-                exit 1
-              fi
-            fi
-          }
-          (
-            rc=0
-            ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/qs-jit-cache" \
-              zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false \
-                --cache-dir "$RUNNER_TEMP/qs-jit-cache" --prefix "$RUNNER_TEMP/qs-jit" || rc=$?
-            printf '%s\n' "$rc" > "${jit_rc_file}.tmp"
-            mv -f "${jit_rc_file}.tmp" "$jit_rc_file"
-            exit "$rc"
-          ) >"$jit_log" 2>&1 &
-          jit_pid=$!
-
-          git init -q "$RUNNER_TEMP/mlx-c"
-          git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
-          git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
-          scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
-          check_jit_alive
-          clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
-          python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
-          scripts/ci/run-test scripts/abi/test-check-model.py -v
-          scripts/ci/run-test scripts/abi/test-opdiff.py -v
-          scripts/ci/run-test scripts/abi/test-sweep.py -v
-          scripts/ci/run-test scripts/abi/test-callscan.py -v
-          clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
-          scripts/ci/run-test scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
-          check_jit_alive
-
-          bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
-          check_jit_alive
-          scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
-          check_jit_alive
-          python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
-          python3 -I bindings/mlx/tools/unexported.py --check
-          clang++ -std=c++20 -Wall -Werror bindings/mlx/tests/error_type_test.cpp -o "$RUNNER_TEMP/error_type_test"
-          "$RUNNER_TEMP/error_type_test"
-          python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"
-
-          if [ "$jit_reaped" -eq 0 ]; then
-            jit_reaped=1
-            if ! wait "$jit_pid"; then
-              echo "::error::Background JIT libquicksilver build failed"
-              cat "$jit_log"
-              exit 1
-            fi
-          fi
-          test -f "$RUNNER_TEMP/qs-jit/lib/libquicksilver.dylib"
-
-          parity_args=()
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PARITY_SCOPE" = "scoped" ]; then
-            parity_args+=(--scoped)
-            if [ -n "$PARITY_EXPORTS" ]; then
-              parity_args+=(--scope-exports "$PARITY_EXPORTS")
-            fi
-            if [ -n "$PARITY_ROWS" ]; then
-              parity_args+=(--scope-rows "$PARITY_ROWS")
-            fi
-            echo "Scoped MLX parity: ${parity_args[*]}"
-          elif [ "$EVENT_NAME" = "schedule" ]; then
-            parity_args+=(--all-arms)
-            echo "Scheduled full 8-arm MLX parity (event=${EVENT_NAME})"
-          else
-            echo "Full 2-arm + 6-canary MLX parity (event=${EVENT_NAME}, scope=${PARITY_SCOPE})"
-          fi
-          python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
-          QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
-
-      - name: Verify MLX parity gate-runner receipts
-        if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
-        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.parity" --runner ci:ci.yml:macos-ci:parity --event "${{ github.event_name }}"
-
-      # ---- Phase 3: macOS headless CPU unit tests & macOS Quickpack ----
+      # ---- Phase 4: macOS headless CPU unit tests & macOS Quickpack ----
       - name: Headless unit tests (`test-macos`, `-Dprecompile-metal=false`)
         timeout-minutes: 20
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
@@ -616,7 +616,7 @@ jobs:
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
         run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.cpu" --runner ci:ci.yml:macos-ci:cpu --event "${{ github.event_name }}"
 
-      # ---- Phase 4: macOS package-graph E1-E4 complement (portable E1/E2 run in portable-tests-linux) ----
+      # ---- Phase 5: macOS package-graph E1-E4 complement (portable E1/E2 run in portable-tests-linux) ----
       - name: Run package-graph E1-E4 checks (`scripts/check-package-graph.sh --macos-e-only`)
         timeout-minutes: 20
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true') }}
@@ -629,15 +629,37 @@ jobs:
         run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.package-graph" --runner ci:ci.yml:macos-ci:package-graph --event "${{ github.event_name }}"
 
   # Required check. A pull request runs no Mac job, so its run reports under another name and the required check stays
-  # missing, which blocks the merge. It reports the required name only when a green merge batch tested the identical tree.
+  # missing, which blocks the merge. The merge queue reruns this one job directly before it merges the pull request: a rerun
+  # always reports the required name, green only if this is the next merge of a green batch, else red. A change to
+  # documentation that no other file names needs no Mac test and reports the required name at once.
   # Never skip this job: GitHub counts a skipped required check as passed.
   build-and-test-macos:
-    name: ${{ (github.event_name != 'pull_request' || needs.ci-plan.outputs.batch_tree_verified == 'true') && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}
+    name: ${{ (github.event_name != 'pull_request' || github.run_attempt > 1 || needs.ci-plan.outputs.docs_only == 'true') && 'build-and-test-macos' || 'macOS tests run in the merge batch' }}
     needs: [ci-plan, route, seed-mlx-wheel, macos-ci, pr-fast-gate]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     steps:
+      - name: Check out the pull request head for the batch verdict
+        if: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && needs.ci-plan.outputs.docs_only != 'true' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Require that this pull request is the next merge of a green batch (fail-closed)
+        if: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && needs.ci-plan.outputs.docs_only != 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -I scripts/ci/ci-path-router.py --event pull_request --pr-batch-verdict \
+            --repo-name "${{ github.repository }}" --api-url "${{ github.api_url }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+
       - name: Require every planned macOS part to succeed (fail-closed)
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -663,8 +685,8 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push, pull_request or schedule (event=${EVENT_NAME})"
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push or schedule (event=${EVENT_NAME})"
             failed=1
           fi
           if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then
@@ -1111,8 +1133,8 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push, pull_request or schedule (event=${EVENT_NAME})"
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push or schedule (event=${EVENT_NAME})"
             failed=1
           fi
           if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then
