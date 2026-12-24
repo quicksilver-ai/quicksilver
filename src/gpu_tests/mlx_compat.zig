@@ -17545,3 +17545,139 @@ test "gpu: #1506 shapeless compile mean, var, flatten+cumsum, same-shape reshape
         try std.testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(m.mlx_array_data_float64(r).?[0])));
     }
 }
+
+test "gpu: #1501 MLX_ENABLE_INT8_QMM dispatches stock qmm_int_nax (split_k=1 and split_k>1) off by default" {
+    const m = qs.mlx;
+    const sr = m.stock_route;
+    defer {
+        m.setEnableInt8QmmOverride(null);
+        m.shutdown();
+    }
+
+    const ctx = try m.getContext();
+    const s = m.gpuStream();
+    const has_nax = ctx.dev.info.supportsNax();
+    const cores: u32 = ctx.dev.info.gpuCoreCount();
+    const eff_cores: u32 = if (cores > 0) cores else 16;
+
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1501_0001 });
+    defer case.deinit();
+
+    // Pick N (multiple of 64) with M=256 (4 M-tiles) so 1.5*cores <= tiles <= 2*cores:
+    // tiles = (N/64)*4. Choosing n_tiles = ceil(3*eff_cores / 8) makes:
+    //   2 * tiles >= 3 * eff_cores (enters use_qmm_int_nax)
+    //   tiles * 2 <= 4 * eff_cores (enters split_k == 2 when K == 1024 and split_k == 1 when K == 256).
+    const m_rows: usize = 256;
+    const n_tiles: u32 = @max(@as(u32, 4), (3 * eff_cores + 7) / 8);
+    const n_cols: usize = @as(usize, n_tiles) * 64;
+
+    const CaseSpec = struct {
+        x_name: []const u8,
+        w_name: []const u8,
+        k: usize,
+        gs: u32,
+        bits: u32,
+        want_split_k: u32,
+    };
+    const specs = [_]CaseSpec{
+        .{ .x_name = "s1_b4_g64_x", .w_name = "s1_b4_g64_w", .k = 256, .gs = 64, .bits = 4, .want_split_k = 1 },
+        .{ .x_name = "s2_b4_g64_x", .w_name = "s2_b4_g64_w", .k = 1024, .gs = 64, .bits = 4, .want_split_k = 2 },
+        .{ .x_name = "s2_b8_g128_x", .w_name = "s2_b8_g128_w", .k = 1024, .gs = 128, .bits = 8, .want_split_k = 2 },
+        .{ .x_name = "s1_b6_g128_x", .w_name = "s1_b6_g128_w", .k = 384, .gs = 128, .bits = 6, .want_split_k = 1 },
+    };
+
+    const empty_gs = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_gs);
+
+    for (specs) |sp| {
+        if (has_nax) {
+            const call: sr.QmmCall = .{
+                .mode = .affine,
+                .dtype = .bfloat16,
+                .bits = sp.bits,
+                .group_size = sp.gs,
+                .transpose = true,
+                .m = m_rows,
+                .n = @intCast(n_cols),
+                .k = @intCast(sp.k),
+                .x_offset = 0,
+                .w_offset = 0,
+                .supports_nax = true,
+                .enable_int8_qmm = true,
+                .arch_gen = qs.capability.archGen(ctx.dev.info.observation),
+                .arch_size = qs.capability.archSuffix(ctx.dev.info.observation),
+                .gpu_cores = cores,
+            };
+            const ch = sr.chooseQmm(call);
+            try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_int_nax = .{ .split_k = sp.want_split_k } }, ch);
+        }
+
+        const x = (try case.mlxInput(sp.x_name, .bfloat16, &.{ @intCast(m_rows), @intCast(sp.k) }, .{
+            .layout = .packed_no_contract,
+            .set = .seeded,
+        })).mlx_arr.?;
+        const wf = (try case.mlxInput(sp.w_name, .bfloat16, &.{ @intCast(n_cols), @intCast(sp.k) }, .{
+            .layout = .packed_no_contract,
+            .set = .seeded,
+        })).mlx_arr.?;
+
+        var q_out = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(q_out);
+        const gs_opt: m.mlx_optional_int = .{ .value = @intCast(sp.gs), .has_value = true };
+        const bits_opt: m.mlx_optional_int = .{ .value = @intCast(sp.bits), .has_value = true };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&q_out, wf, gs_opt, bits_opt, "affine", empty_gs, s));
+        var qw = m.mlx_array_new();
+        var qs_arr = m.mlx_array_new();
+        var qb_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(qw);
+        defer _ = m.mlx_array_free(qs_arr);
+        defer _ = m.mlx_array_free(qb_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qw, q_out, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qs_arr, q_out, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qb_arr, q_out, 2));
+
+        // Default (off): BF16 NAX path.
+        m.setEnableInt8QmmOverride(null);
+        var out_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_bf16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&out_bf16, x, qw, qs_arr, qb_arr, true, gs_opt, bits_opt, "affine", s));
+
+        // Opt-in (on): stock affine_qmm_t_int_nax[_splitk] on NAX; unchanged on non-NAX.
+        m.setEnableInt8QmmOverride(true);
+        var out_int8 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_int8);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&out_int8, x, qw, qs_arr, qb_arr, true, gs_opt, bits_opt, "affine", s));
+
+        var out_bf16_f32 = m.mlx_array_new();
+        var out_int8_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_bf16_f32);
+        defer _ = m.mlx_array_free(out_int8_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&out_bf16_f32, out_bf16, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&out_int8_f32, out_int8, .float32, s));
+
+        const n_elems = m_rows * n_cols;
+        const ref_vals = m.mlx_array_data_float32(out_bf16_f32).?[0..n_elems];
+        const got_vals = m.mlx_array_data_float32(out_int8_f32).?[0..n_elems];
+        var max_diff: f32 = 0.0;
+        var max_abs: f32 = 0.0;
+        var n_diff: usize = 0;
+        for (ref_vals, got_vals) |rv, gv| {
+            try std.testing.expect(std.math.isFinite(gv));
+            const a = @abs(rv);
+            if (a > max_abs) max_abs = a;
+            const d = @abs(rv - gv);
+            if (d > max_diff) max_diff = d;
+            if (rv != gv) n_diff += 1;
+        }
+        if (has_nax) {
+            // int8 activation quantization introduces small (~1% of output scale) rounding vs bf16,
+            // proving the int8 NAX kernel ran while staying close to the bf16 result.
+            try std.testing.expect(n_diff > 0);
+            try std.testing.expect(max_diff <= 0.1 * max_abs + 1.0);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), n_diff);
+        }
+    }
+
+    try case.finish();
+}

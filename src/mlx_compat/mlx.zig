@@ -9838,6 +9838,31 @@ pub fn setEnableTf32Override(enable: ?bool) void {
     g_tf32_override.store(code, .release);
 }
 
+/// Process-wide runtime override for `MLX_ENABLE_INT8_QMM` (`0` = unset/use env, `1` = disabled, `2` = enabled).
+var g_int8_qmm_override: std.atomic.Value(u8) = .init(0);
+
+/// Single owner for effective `MLX_ENABLE_INT8_QMM` state (#1501):
+/// runtime overrides take precedence; otherwise reads `MLX_ENABLE_INT8_QMM` once through
+/// `root.config.mlxEnableInt8Qmm()` (off by default, matching Stock MLX).
+pub fn effectiveEnableInt8Qmm() ext.Error!bool {
+    return switch (g_int8_qmm_override.load(.acquire)) {
+        1 => false,
+        2 => true,
+        else => root.config.mlxEnableInt8Qmm(),
+    };
+}
+
+/// Hot-path reader used by quantized_matmul routing once runtime/config is loaded; defaults to `false`.
+fn mlxEnableInt8Qmm() bool {
+    return effectiveEnableInt8Qmm() catch false;
+}
+
+/// Set or clear runtime `MLX_ENABLE_INT8_QMM` override (`null` restores `MLX_ENABLE_INT8_QMM` env default).
+pub fn setEnableInt8QmmOverride(enable: ?bool) void {
+    const code: u8 = if (enable) |v| (if (v) 2 else 1) else 0;
+    g_int8_qmm_override.store(code, .release);
+}
+
 const ClosureBox = struct {
     refcount: std.atomic.Value(u32) = .init(1),
     fun: ClosureFn,
@@ -24702,6 +24727,7 @@ fn qmmStockForMode(
             .s_offset = s_off,
             .supports_nax = dev.info.supportsNax(),
             .enable_tf32 = mlxEnableTf32(),
+            .enable_int8_qmm = mlxEnableInt8Qmm(),
             .arch_gen = root.capability.archGen(dev.info.observation),
             .arch_size = root.capability.archSuffix(dev.info.observation),
             .gpu_cores = dev.info.gpuCoreCount(),
@@ -24718,6 +24744,38 @@ fn qmmStockForMode(
         break :blk xb;
     };
     defer x_in.release();
+    if (plan.is_int_nax) {
+        const qdims = try plan.intNaxScratchDims(m_rows, k_len);
+        const IntRunner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_route.QmmPlan, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, m_: u32, n_: i32, k_: i32) ext.Error!void {
+                const partials: ?ext.Tensor = if (outs.len == 4) outs[2].outputTensor() else null;
+                return stock_route.encodeQmmIntNax(ctx, enc, pl, xt, wt, st, bt, outs[0].outputTensor(), outs[1].outputTensor(), partials, outs[outs.len - 1].outputTensor(), m_, n_, k_);
+            }
+        };
+        const int_args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), m_rows, n_dim, k_dim };
+        const partial_elems = try plan.scratchElems(m_rows, n_len);
+        if (partial_elems == 0) {
+            const outs = try encodeOpAllocN(3, &.{ x_in, wb, sb, bb }, .{
+                .{ .dims = &qdims.x_q, .dt = .int8 },
+                .{ .dims = &qdims.x_s, .dt = .float32 },
+                spec,
+            }, IntRunner.run, int_args);
+            outs[0].release();
+            outs[1].release();
+            return outs[2];
+        }
+        const partial_dims = [_]i32{std.math.cast(i32, partial_elems) orelse return ext.Error.InvalidShape};
+        const outs = try encodeOpAllocN(4, &.{ x_in, wb, sb, bb }, .{
+            .{ .dims = &qdims.x_q, .dt = .int8 },
+            .{ .dims = &qdims.x_s, .dt = .float32 },
+            .{ .dims = &partial_dims, .dt = .float32 },
+            spec,
+        }, IntRunner.run, int_args);
+        outs[0].release();
+        outs[1].release();
+        outs[2].release();
+        return outs[3];
+    }
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_route.QmmPlan, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, m_: u32, n_: i32, k_: i32) ext.Error!void {
             const partials: ?ext.Tensor = if (outs.len == 2 or pl.isQvmSplitK()) outs[0].outputTensor() else null;

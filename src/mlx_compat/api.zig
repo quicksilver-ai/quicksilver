@@ -413,6 +413,8 @@ pub const setStreamCbDispatches = raw.setStreamCbDispatches;
 pub const qs_mlx_set_stream_cb_dispatches = raw.qs_mlx_set_stream_cb_dispatches;
 pub const effectiveEnableTf32 = raw.effectiveEnableTf32;
 pub const setEnableTf32Override = raw.setEnableTf32Override;
+pub const effectiveEnableInt8Qmm = raw.effectiveEnableInt8Qmm;
+pub const setEnableInt8QmmOverride = raw.setEnableInt8QmmOverride;
 pub const effectiveCompileEnabled = raw.effectiveCompileEnabled;
 pub const setCompileEnabledOverride = raw.setCompileEnabledOverride;
 pub const mlx_string_new = WrapCheck("mlx_string_new", isNullHandle, true, raw.mlx_string_new).call;
@@ -1079,6 +1081,7 @@ const non_api_error_union_decls = [_][]const u8{
     "createArenaInActiveContext",
     "createSharedEventForTest",
     "effectiveCompileEnabled",
+    "effectiveEnableInt8Qmm",
     "effectiveEnableTf32",
     "elemBundle",
     "elemBundleForTest",

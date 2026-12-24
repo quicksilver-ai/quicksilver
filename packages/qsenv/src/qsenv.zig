@@ -147,6 +147,9 @@ pub const VarId = enum(usize) {
 
     // ── libquicksilver capacity wait spin (#1452) ────────────────────────────
     capacity_spin_us = 30,
+
+    // ── libquicksilver opt-in int8 quantized_matmul (#1501) ──────────────────
+    mlx_enable_int8_qmm = 31,
 };
 
 pub const VarSpec = struct {
@@ -511,6 +514,16 @@ pub const TABLE = [_]VarSpec{
         .consumer = "src/mlx_compat/mlx.zig (Runtime.initInPlace -> HoldContext.setCapacitySpinNs)",
         .doc = "For `mlx_*` contexts only: how long `HoldContext.waitForCapacity` spins on macOS before it sleeps (`0` = no spin; release builds then wait on the condition variable). Other contexts never spin. Added for #1452, to keep the Apple GPU clock and power controller (CLPC) from lowering the GPU clock between decode command buffers.",
     },
+    .{
+        .id = .mlx_enable_int8_qmm,
+        .name = "MLX_ENABLE_INT8_QMM",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/mlx_compat/mlx.zig (effectiveEnableInt8Qmm)",
+        .doc = "Enable opt-in int8-activation NAX affine `quantized_matmul` (`qmm_int_nax`, matching Stock MLX `MLX_ENABLE_INT8_QMM`; `1` = enabled, `0` = disabled, default `0`) (#1501).",
+    },
 };
 
 comptime {
@@ -694,6 +707,7 @@ pub const Config = struct {
     kv_trace: bool = defaultValue(.kv_trace),
     kv_exact: bool = defaultValue(.kv_exact),
     capacity_spin_us: u64 = defaultValue(.capacity_spin_us),
+    mlx_enable_int8_qmm: bool = defaultValue(.mlx_enable_int8_qmm),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -807,6 +821,7 @@ pub const Config = struct {
             .kv_trace => cfg.kv_trace = parsed,
             .kv_exact => cfg.kv_exact = parsed,
             .capacity_spin_us => cfg.capacity_spin_us = parsed,
+            .mlx_enable_int8_qmm => cfg.mlx_enable_int8_qmm = parsed,
         }
     }
 
@@ -845,6 +860,7 @@ pub const Config = struct {
             .kv_trace => self.kv_trace,
             .kv_exact => self.kv_exact,
             .capacity_spin_us => self.capacity_spin_us,
+            .mlx_enable_int8_qmm => self.mlx_enable_int8_qmm,
         };
     }
 
@@ -884,6 +900,7 @@ pub const Config = struct {
             .kv_trace => next.kv_trace = val,
             .kv_exact => next.kv_exact = val,
             .capacity_spin_us => next.capacity_spin_us = val,
+            .mlx_enable_int8_qmm => next.mlx_enable_int8_qmm = val,
         }
         return next;
     }

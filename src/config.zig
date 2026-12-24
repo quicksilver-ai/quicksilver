@@ -49,6 +49,7 @@ pub const Snapshot = struct {
     strict_cow: bool,
     no_prewarm: bool,
     mlx_enable_tf32: bool,
+    mlx_enable_int8_qmm: bool,
     mlx_disable_compile: bool,
     mlx_compile_wait: bool,
     kv_trace: bool,
@@ -113,6 +114,7 @@ pub const Memo = struct {
             .strict_cow = cfg.get(.strict_cow),
             .no_prewarm = cfg.get(.no_prewarm),
             .mlx_enable_tf32 = cfg.get(.mlx_enable_tf32),
+            .mlx_enable_int8_qmm = cfg.get(.mlx_enable_int8_qmm),
             .mlx_disable_compile = cfg.get(.mlx_disable_compile),
             .mlx_compile_wait = cfg.get(.mlx_compile_wait),
             .kv_trace = cfg.get(.kv_trace),
@@ -183,6 +185,12 @@ pub fn strictCowCustomWrites() types.Error!bool {
 pub fn mlxEnableTf32() types.Error!bool {
     const memo = try loadProcessEnv();
     return memo.inner.cfg.get(.mlx_enable_tf32);
+}
+
+/// Pre-object getter for `MLX_ENABLE_INT8_QMM`, loading the memo on first use.
+pub fn mlxEnableInt8Qmm() types.Error!bool {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.mlx_enable_int8_qmm);
 }
 
 /// Pre-object getter for `MLX_DISABLE_COMPILE`, loading the memo on first use.

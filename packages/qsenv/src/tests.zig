@@ -198,6 +198,7 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         "QUICKSILVER_UNRETAINED_CB",
         "QUICKSILVER_STRICT_COW",
         "MLX_ENABLE_TF32",
+        "MLX_ENABLE_INT8_QMM",
         "MLX_DISABLE_COMPILE",
         "QUICKSILVER_COMPILE_WAIT",
         "QUICKSILVER_KV_TRACE",
@@ -228,6 +229,7 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     cl.set(.unretained_cb, "1");
     cl.set(.strict_cow, "1");
     cl.set(.mlx_enable_tf32, "0");
+    cl.set(.mlx_enable_int8_qmm, "1");
     cl.set(.mlx_disable_compile, "1");
     cl.set(.mlx_compile_wait, "1");
     cl.set(.backend_path, "/tmp/b1:/tmp/b2");
@@ -240,6 +242,7 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     try std.testing.expectEqual(true, cfg.get(.unretained_cb));
     try std.testing.expectEqual(true, cfg.get(.strict_cow));
     try std.testing.expectEqual(false, cfg.get(.mlx_enable_tf32));
+    try std.testing.expectEqual(true, cfg.get(.mlx_enable_int8_qmm));
     try std.testing.expectEqual(true, cfg.get(.mlx_disable_compile));
     try std.testing.expectEqual(true, cfg.get(.mlx_compile_wait));
     try std.testing.expectEqualStrings("/tmp/b1:/tmp/b2", cfg.get(.backend_path).?);

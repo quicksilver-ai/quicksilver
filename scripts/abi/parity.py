@@ -1830,6 +1830,16 @@ TF32_OFF_ROW_IDS = (
 )
 TF32_OFF_ROW_SET = set(TF32_OFF_ROW_IDS)
 
+# Bfloat16 affine quantized_matmul rows verified under `MLX_ENABLE_INT8_QMM=1` on both Stock MLX
+# and Quicksilver (#1501, covering split_k=1 and split_k=2 across 10..80-core NAX chips, gs 64/128, b 4/6/8).
+INT8_QMM_ON_ROW_IDS = (
+    'qmm_bf16.int_nax_split1_b4_g64',
+    'qmm_bf16.int_nax_split2_mmax_b4_g64',
+    'qmm_bf16.int_nax_split2_multra_b8_g64',
+    'qmm_bf16.int_nax_b6_g128',
+)
+INT8_QMM_ON_ROW_SET = set(INT8_QMM_ON_ROW_IDS)
+
 
 if __name__ == '__main__':
     test_map_text = inventory(rows)
@@ -1851,6 +1861,9 @@ if __name__ == '__main__':
         missing_tf32 = sorted(TF32_OFF_ROW_SET - set(ids))
         if missing_tf32:
             sys.exit(f'TF32_OFF_ROW_IDS not found in cases/*.tsv: {missing_tf32}')
+        missing_int8_qmm = sorted(INT8_QMM_ON_ROW_SET - set(ids))
+        if missing_int8_qmm:
+            sys.exit(f'INT8_QMM_ON_ROW_IDS not found in cases/*.tsv: {missing_int8_qmm}')
         # Exercise boundary conditions even in jobs without a GPU.
         require_coverage(244, 256)
         require_coverage(247, 260)
@@ -2070,4 +2083,45 @@ if __name__ == '__main__':
                 for line in lines_out:
                     print(f'{label}: {line}')
                 any_failed |= arm_failed or bool(tf32_native_bk)
+        # Verify MLX_ENABLE_INT8_QMM=1 matches Stock MLX bit-for-bit on int8-NAX bf16 affine QMM rows (#1501).
+        int8_qmm_rows = [r for r in active_rows if r['id'] in INT8_QMM_ON_ROW_SET]
+        if int8_qmm_rows:
+            int8_ids = [r['id'] for r in int8_qmm_rows]
+            int8_id_set = set(int8_ids)
+            int8_ledger = {k: v for k, v in active_ledger.items() if k in int8_id_set}
+            int8_stock_ref = {k: v for k, v in active_stock_ref.items() if k in int8_id_set}
+            tmp_int8 = tmp / 'int8_qmm'
+            tmp_int8.mkdir()
+            (tmp_int8 / 'trace.inc').write_text(trace_inc)
+            (tmp_int8 / 'forms.inc').write_text(forms_inc)
+            (tmp_int8 / 'cases.inc').write_text(render(int8_qmm_rows))
+            int8_env = dict(clean, MLX_ENABLE_INT8_QMM='1')
+            int8_ref, _, int8_stock_device, int8_stock_bk = run(
+                build(tmp_int8, stock / 'include', stock / 'lib', 'mlxc', tag='-int8qmm'),
+                'mlxc',
+                int8_env,
+                active_rows=int8_qmm_rows,
+            )
+            for msg in int8_stock_bk:
+                print(f'MLX_ENABLE_INT8_QMM=1 mlxc bookkeeping mismatch: {msg}')
+            any_failed |= bool(int8_stock_bk)
+            for aot, lib in libs.items():
+                int8_bin = build(tmp_int8, headers, lib, 'quicksilver', tag=f'-int8qmm-aot-{aot}')
+                int8_actual, _, int8_native_device, int8_native_bk = run(
+                    int8_bin,
+                    'quicksilver',
+                    dict(native_env, MLX_ENABLE_INT8_QMM='1'),
+                    active_rows=int8_qmm_rows,
+                )
+                label = f'MLX_ENABLE_INT8_QMM=1, AOT {aot}'
+                for msg in int8_native_bk:
+                    print(f'{label}: bookkeeping mismatch: {msg}')
+                int8_failed = compare(int8_ref, int8_actual, int8_stock_device, int8_native_device, active_ids=int8_ids)
+                lines_out, arm_failed = run_verdict(
+                    int8_failed, int8_actual, int8_ledger, total_cases=len(int8_qmm_rows),
+                    ref=int8_ref, stock_ref=int8_stock_ref, chip=chip,
+                )
+                for line in lines_out:
+                    print(f'{label}: {line}')
+                any_failed |= arm_failed or bool(int8_native_bk)
         sys.exit(any_failed)

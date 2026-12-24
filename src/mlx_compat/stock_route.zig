@@ -1693,6 +1693,8 @@ pub const QmmPlan = struct {
     has_third_input: bool = true,
     /// True for `affine_qmv_wide_*` (selects the `qmv_wide` contract instead of the `qmv` contract).
     is_qmv_wide: bool = false,
+    /// True for opt-in `affine_qmm_t_int_nax[_splitk]_*` (`MLX_ENABLE_INT8_QMM`, #1501).
+    is_int_nax: bool = false,
     /// Threadgroups.
     grid: [3]u32,
     /// Threads per threadgroup.
@@ -1710,6 +1712,26 @@ pub const QmmPlan = struct {
             .float16 => SPLITK_ACCUM_F16_KERNEL,
             .bfloat16 => SPLITK_ACCUM_BF16_KERNEL,
             .float32 => SPLITK_ACCUM_F32_KERNEL,
+        };
+    }
+
+    pub fn quantizeRowsKernelName(self: QmmPlan) KernelName {
+        return KernelName.print("affine_quantize_rows_{s}_gs_{d}_b_{d}", .{
+            self.dtype.typeString(),
+            self.group_size,
+            self.bits,
+        });
+    }
+
+    pub fn intNaxScratchDims(self: QmmPlan, m_rows: u32, k: u32) ext.Error!struct { x_q: [2]i32, x_s: [3]i32 } {
+        if (!self.is_int_nax or self.group_size == 0 or (k % self.group_size) != 0) return ext.Error.InvalidShape;
+        const rows_u32 = root.types.ceilDiv(m_rows, 64) * 64;
+        const rows_i32 = std.math.cast(i32, rows_u32) orelse return ext.Error.InvalidShape;
+        const k_i32 = std.math.cast(i32, k) orelse return ext.Error.InvalidShape;
+        const k_groups = std.math.cast(i32, k / self.group_size) orelse return ext.Error.InvalidShape;
+        return .{
+            .x_q = .{ rows_i32, k_i32 },
+            .x_s = .{ rows_i32, 2, k_groups },
         };
     }
 
@@ -1845,24 +1867,27 @@ fn useQmmTNaxStaged(call: QmmCall, align_x: bool) bool {
     return (call.n % 64 == 0) and (call.dtype != .float32) and ((call.x_offset % 8 == 0) or align_x);
 }
 
-/// Stock's `use_qmm_int_nax` (`quantized.cpp:1094-1110`): opt-in `MLX_ENABLE_INT8_QMM`, bf16 b4 gs64.
+/// Stock's `use_qmm_int_nax` (`quantized.cpp:1134-1149`): opt-in `MLX_ENABLE_INT8_QMM`,
+/// bfloat16, bits in {4, 6, 8}, group_size >= 64, K % 64 == 0, N % 64 == 0, x_offset % 16 == 0.
 fn useQmmIntNax(call: QmmCall, use_nax: bool) bool {
     if (!call.enable_int8_qmm or !use_nax) return false;
-    if (call.dtype != .bfloat16 or call.group_size != 64 or call.bits != 4) return false;
+    if (call.dtype != .bfloat16 or call.group_size < 64) return false;
+    if (call.bits != 4 and call.bits != 6 and call.bits != 8) return false;
     if (call.k % 64 != 0 or call.n % 64 != 0 or call.x_offset % 16 != 0) return false;
     const tiles: u64 = (@as(u64, call.n) / 64) * @as(u64, root.types.ceilDiv(call.m, 64));
     const eff_cores: u64 = if (call.gpu_cores > 0) call.gpu_cores else 16;
     return call.m >= 32 and 2 * tiles >= 3 * eff_cores;
 }
 
-/// Stock's `qmm_int_nax_k_partitions` (`quantized.cpp:1158-1169`).
+/// Stock's `qmm_int_nax_k_partitions` (`quantized.cpp:1199-1210`).
 fn qmmIntNaxKPartitions(call: QmmCall) u32 {
     const tiles: u64 = (@as(u64, call.n) / 64) * @as(u64, root.types.ceilDiv(call.m, 64));
+    const k_align: u32 = @max(64, call.group_size);
     const max_tgs: u64 = if (call.gpu_cores > 0) 4 * @as(u64, call.gpu_cores) else 64;
     var split_k: u32 = 1;
     while (split_k < 8 and
         tiles * @as(u64, split_k) * 2 <= max_tgs and
-        (call.k % (split_k * 2 * 64)) == 0 and
+        (call.k % (split_k * 2 * k_align)) == 0 and
         (call.k / (split_k * 2)) >= 256)
     {
         split_k *= 2;
@@ -2064,14 +2089,14 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
 }
 
 /// Layer 2: maps MLX's exact `MlxQmmChoice` to an instantiated vendored kernel plan (`.stock`)
-/// or fails closed (`.unavailable`) when that choice is unsupported or opt-in (`qmm_int_nax`).
+/// or fails closed (`.unavailable`) when that choice is unsupported.
 /// Never changes MLX's choice.
 /// - `affine`: covers all three float dtypes (`float16`, `bfloat16`, `float32`), `bits in {1,2,3,4,5,6,8}`,
-///   batched (`b > 1`) and non-batched (`b == 1`) across NAX and non-NAX.
+///   batched (`b > 1`) and non-batched (`b == 1`) across NAX (including opt-in `qmm_int_nax`) and non-NAX.
 /// - `mxfp8` / `mxfp4` / `nvfp4`: covers all NAX and non-NAX, batched and unbatched, `hgs_0`/`hgs_1`
 ///   routes via `.kg_ops_mlx_all_fp_quantized{,_nax}` (no silent fallback).
 pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
-    if (choice == .unsupported or choice == .qmm_int_nax) return .{ .unavailable = choice };
+    if (choice == .unsupported) return .{ .unavailable = choice };
     const batched = call.b > 1;
     const batch_int: u32 = @intFromBool(batched);
     if (call.mode.isFp()) {
@@ -2414,7 +2439,8 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
     const affine_mm: root.MathMode = if (use_all_unit) .mlx_stock else .mlx_safe;
     const type_string = call.dtype.typeString();
     return .{ .stock = switch (choice) {
-        .unsupported, .qmm_int_nax => unreachable,
+        .unsupported => unreachable,
+        .qmm_int_nax => |sk| qmmIntNaxPlan(call, sk.split_k),
         .qmv_quad => .{
             .unit = affine_qmv_unit,
             .accum_unit = qmmAccumUnit(call.dtype),
@@ -2653,6 +2679,29 @@ fn qvmSplitKPlan(call: QmmCall, split_k: u32) QmmPlan {
         .group_dims = .{ 32, 2, 1 },
         .copy_x = false,
         .kernel_name = KernelName.print("affine_qvm_splitk_{s}_gs_{d}_b_{d}_hgs_0_spk_{d}", .{ call.dtype.typeString(), call.group_size, call.bits, split_k }),
+    };
+}
+
+/// Kernel plan of opt-in `qmm_int_nax` (`quantized.cpp:1214-1291`, `#1501`).
+fn qmmIntNaxPlan(call: QmmCall, split_k: u32) QmmPlan {
+    return .{
+        .unit = .kg_ops_mlx_all_quantized_nax,
+        .accum_unit = qmmAccumUnit(call.dtype),
+        .dtype = call.dtype,
+        .math_mode = .mlx_stock,
+        .split_k = split_k,
+        .bits = call.bits,
+        .group_size = call.group_size,
+        .is_int_nax = true,
+        .grid = .{ call.n / 64, root.types.ceilDiv(call.m, 64), split_k },
+        .group_dims = .{ 128, 1, 1 },
+        .copy_x = false,
+        .kernel_name = KernelName.print("affine_qmm_t_int_nax{s}_{s}_gs_{d}_b_{d}", .{
+            if (split_k > 1) "_splitk" else "",
+            call.dtype.typeString(),
+            call.group_size,
+            call.bits,
+        }),
     };
 }
 
@@ -3622,6 +3671,225 @@ const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumR
     }),
     .dims = splitKAccumDims,
 };
+
+const QmmIntQuantArg = enum { x, x_q, x_s };
+const QmmIntQuantRoute = enum { bf16 };
+const QmmIntQuantDims = struct { m: u32, rows: u32, k: u32, group_size: u32, bits: u32 };
+
+fn qmmIntQuantDims(facts: *const op_contract.Facts(QmmIntQuantArg), d: QmmIntQuantDims) op_contract.Error!op_contract.Need(QmmIntQuantArg, QmmIntQuantDims) {
+    if (d.m == 0 or d.rows < d.m or d.k == 0 or (d.k % 64) != 0) return error.InvalidShape;
+    if (d.group_size != 64 and d.group_size != 128) return error.InvalidShape;
+    if (d.bits != 4 and d.bits != 6 and d.bits != 8) return error.InvalidShape;
+    if ((d.k % d.group_size) != 0) return error.InvalidShape;
+    if (facts.get(.x).?.dtype != .bfloat16) return error.InvalidDType;
+    if (facts.get(.x_q).?.dtype != .int8) return error.InvalidDType;
+    if (facts.get(.x_s).?.dtype != .float32) return error.InvalidDType;
+    const x_elems = try op_contract.checkedMulU64(d.m, d.k);
+    const xq_elems = try op_contract.checkedMulU64(d.rows, d.k);
+    const xs_cols = try op_contract.checkedMulU64(2, d.k / d.group_size);
+    const xs_elems = try op_contract.checkedMulU64(d.rows, xs_cols);
+    return .{ .dims = d, .elems = .init(.{ .x = x_elems, .x_q = xq_elems, .x_s = xs_elems }) };
+}
+
+const QMM_INT_QUANT_KERNELS = [_][:0]const u8{
+    "affine_quantize_rows_bfloat16_t_gs_64_b_4",
+    "affine_quantize_rows_bfloat16_t_gs_64_b_6",
+    "affine_quantize_rows_bfloat16_t_gs_64_b_8",
+    "affine_quantize_rows_bfloat16_t_gs_128_b_4",
+    "affine_quantize_rows_bfloat16_t_gs_128_b_6",
+    "affine_quantize_rows_bfloat16_t_gs_128_b_8",
+};
+
+const qmm_int_quant_contract: op_contract.OpContract(QmmIntQuantArg, QmmIntQuantRoute, QmmIntQuantDims, QmmIntQuantDims) = .{
+    .args = .init(.{
+        .x = stockArg(QmmIntQuantRoute, .buffer_ro, .only(.bfloat16)),
+        .x_q = stockArg(QmmIntQuantRoute, .buffer_wo, .only(.int8)),
+        .x_s = stockArg(QmmIntQuantRoute, .buffer_wo, .only(.float32)),
+    }),
+    .kernels = .init(.{ .bf16 = &QMM_INT_QUANT_KERNELS }),
+    .dims = qmmIntQuantDims,
+};
+
+const QmmIntNaxArg = enum { w, scales, biases, x_q, x_s, y };
+const QmmIntNaxRoute = enum { bf16 };
+const QmmIntNaxDims = struct { m: u32, rows: u32, n: u32, k: u32, split_k: u32, group_size: u32, bits: u32 };
+
+fn qmmIntNaxDims(facts: *const op_contract.Facts(QmmIntNaxArg), d: QmmIntNaxDims) op_contract.Error!op_contract.Need(QmmIntNaxArg, QmmIntNaxDims) {
+    if (d.m == 0 or d.rows < d.m or d.n == 0 or d.k == 0 or d.split_k == 0) return error.InvalidShape;
+    if ((d.k % 64) != 0 or (d.n % 64) != 0) return error.InvalidShape;
+    if (d.group_size != 64 and d.group_size != 128) return error.InvalidShape;
+    if (d.bits != 4 and d.bits != 6 and d.bits != 8) return error.InvalidShape;
+    if ((d.k % d.group_size) != 0) return error.InvalidShape;
+    if (d.split_k > 1 and (d.k % (d.split_k * @max(64, d.group_size))) != 0) return error.InvalidShape;
+    const expected_y: ext.DType = if (d.split_k > 1) .float32 else .bfloat16;
+    if (facts.get(.y).?.dtype != expected_y) return error.InvalidDType;
+    const w_packed_cols = try op_contract.checkedMulU64(d.k, d.bits) / 32;
+    const w_elems = try op_contract.checkedMulU64(d.n, w_packed_cols);
+    const s_elems = try op_contract.checkedMulU64(d.n, d.k / d.group_size);
+    const xq_elems = try op_contract.checkedMulU64(d.rows, d.k);
+    const xs_elems = try op_contract.checkedMulU64(d.rows, try op_contract.checkedMulU64(2, d.k / d.group_size));
+    const mn = try op_contract.checkedMulU64(d.m, d.n);
+    const y_elems = try op_contract.checkedMulU64(mn, d.split_k);
+    return .{ .dims = d, .elems = .init(.{
+        .w = w_elems,
+        .scales = s_elems,
+        .biases = s_elems,
+        .x_q = xq_elems,
+        .x_s = xs_elems,
+        .y = y_elems,
+    }) };
+}
+
+const QMM_INT_NAX_KERNELS = [_][:0]const u8{
+    "affine_qmm_t_int_nax_bfloat16_t_gs_64_b_4",
+    "affine_qmm_t_int_nax_bfloat16_t_gs_64_b_6",
+    "affine_qmm_t_int_nax_bfloat16_t_gs_64_b_8",
+    "affine_qmm_t_int_nax_bfloat16_t_gs_128_b_4",
+    "affine_qmm_t_int_nax_bfloat16_t_gs_128_b_6",
+    "affine_qmm_t_int_nax_bfloat16_t_gs_128_b_8",
+    "affine_qmm_t_int_nax_splitk_bfloat16_t_gs_64_b_4",
+    "affine_qmm_t_int_nax_splitk_bfloat16_t_gs_64_b_6",
+    "affine_qmm_t_int_nax_splitk_bfloat16_t_gs_64_b_8",
+    "affine_qmm_t_int_nax_splitk_bfloat16_t_gs_128_b_4",
+    "affine_qmm_t_int_nax_splitk_bfloat16_t_gs_128_b_6",
+    "affine_qmm_t_int_nax_splitk_bfloat16_t_gs_128_b_8",
+};
+
+const qmm_int_nax_contract: op_contract.OpContract(QmmIntNaxArg, QmmIntNaxRoute, QmmIntNaxDims, QmmIntNaxDims) = .{
+    .args = .init(.{
+        .w = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.uint32)),
+        .scales = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.bfloat16)),
+        .biases = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.bfloat16)),
+        .x_q = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.int8)),
+        .x_s = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.float32)),
+        .y = stockArg(QmmIntNaxRoute, .buffer_wo, .fromSlice(&.{ .bfloat16, .float32 })),
+    }),
+    .kernels = .init(.{ .bf16 = &QMM_INT_NAX_KERNELS }),
+    .dims = qmmIntNaxDims,
+};
+
+/// Encodes Stock MLX 0.33.0 opt-in int8-activation NAX affine `quantized_matmul` (`quantized.cpp:1154-1291`, `#1501`):
+/// Pass 1 (`affine_quantize_rows`) quantizes `x` to `(x_q, x_s)`; Pass 2 (`affine_qmm_t_int_nax[_splitk]`)
+/// runs the int8 NAX GEMM; Pass 3 (`steel_gemm_splitk_accum`) reduces `partials -> y_out` when `split_k > 1`.
+pub fn encodeQmmIntNax(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    plan: QmmPlan,
+    x: ext.Tensor,
+    w: ext.Tensor,
+    scales: ext.Tensor,
+    biases: ext.Tensor,
+    x_q: ext.Tensor,
+    x_s: ext.Tensor,
+    partials: ?ext.Tensor,
+    y_out: ext.Tensor,
+    m_rows: u32,
+    n: i32,
+    k: i32,
+) ext.Error!void {
+    if (!plan.is_int_nax or n <= 0 or k <= 0) return ext.Error.InvalidShape;
+    const m = std.math.cast(i32, m_rows) orelse return ext.Error.InvalidShape;
+    const n_u: u32 = @intCast(n);
+    const k_u: u32 = @intCast(k);
+    const rows: u32 = root.types.ceilDiv(m_rows, 64) * 64;
+    const split_k: i32 = @intCast(plan.split_k);
+    const dst = if (plan.split_k > 1) partials orelse return ext.Error.InvalidShape else y_out;
+
+    const q_facts: op_contract.Facts(QmmIntQuantArg) = .init(.{
+        .x = x.facts(),
+        .x_q = x_q.facts(),
+        .x_s = x_s.facts(),
+    });
+    const q_ticket = (try op_contract.validate(&qmm_int_quant_contract, .bf16, &q_facts, .{
+        .m = m_rows,
+        .rows = rows,
+        .k = k_u,
+        .group_size = plan.group_size,
+        .bits = plan.bits,
+    })).ticket();
+
+    const gemm_facts: op_contract.Facts(QmmIntNaxArg) = .init(.{
+        .w = w.facts(),
+        .scales = scales.facts(),
+        .biases = biases.facts(),
+        .x_q = x_q.facts(),
+        .x_s = x_s.facts(),
+        .y = dst.facts(),
+    });
+    const gemm_ticket = (try op_contract.validate(&qmm_int_nax_contract, .bf16, &gemm_facts, .{
+        .m = m_rows,
+        .rows = rows,
+        .n = n_u,
+        .k = k_u,
+        .split_k = plan.split_k,
+        .group_size = plan.group_size,
+        .bits = plan.bits,
+    })).ticket();
+
+    const needs_accum = plan.split_k > 1;
+    const accum_v = if (needs_accum) blk: {
+        const accum_facts: op_contract.Facts(SplitKAccumArg) = .init(.{ .partials = dst.facts(), .y = y_out.facts() });
+        break :blk try op_contract.validate(&splitk_accum_contract, .accum_bf16, &accum_facts, .{
+            .m = m_rows,
+            .n = n_u,
+            .split_k = plan.split_k,
+            .dtype = .bfloat16,
+        });
+    } else null;
+
+    // Pre-compile all pipelines before encoding Pass 1 so failures leave the encoder clean.
+    const unit_src = metal_units.get(plan.unit).source;
+    const q_name = plan.quantizeRowsKernelName();
+    const q_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, q_name.sliceZ(), plan.math_mode, &.none);
+    const gemm_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const accum_pso = if (needs_accum)
+        try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
+    else
+        null;
+
+    // Pass 1: affine_quantize_rows (`quantized.cpp:1184-1193`).
+    try enc.bindPipeline(q_ticket, q_pso);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensor(x_q, 1);
+    try enc.setTensor(x_s, 2);
+    try enc.setValue(i32, &k, 3);
+    const tx: u32 = ((k_u / 8 + 31) / 32) * 32;
+    try enc.launchThreads(q_ticket, .{ tx, m_rows, 1 }, .{ @min(tx, 256), 1, 1 });
+
+    // Pass 2: affine_qmm_t_int_nax[_splitk] (`quantized.cpp:1254-1275`).
+    enc.memoryBarrierBuffers();
+    try enc.bindPipeline(gemm_ticket, gemm_pso);
+    try enc.setTensorReadOnly(w, 0);
+    try enc.setTensorReadOnly(scales, 1);
+    try enc.setTensorReadOnly(biases, 2);
+    try enc.setTensorReadOnly(x_q, 3);
+    try enc.setTensorReadOnly(x_s, 4);
+    try enc.setTensor(dst, 5);
+    try enc.setValue(i32, &k, 6);
+    try enc.setValue(i32, &n, 7);
+    try enc.setValue(i32, &m, 8);
+    const partition_stride: i32 = if (needs_accum) std.math.mul(i32, m, n) catch return ext.Error.InvalidShape else 0;
+    if (needs_accum) {
+        const k_partition = @divExact(k, split_k);
+        try enc.setValue(i32, &k_partition, 9);
+        try enc.setValue(i32, &partition_stride, 10);
+    }
+    try enc.launchThreadgroups(gemm_ticket, plan.grid, plan.group_dims);
+    if (!needs_accum) return;
+
+    // Pass 3: steel_gemm_splitk_accum (`quantized.cpp:1277-1291`).
+    enc.memoryBarrierBuffers();
+    const av = accum_v.?;
+    const apso = accum_pso.?;
+    try enc.bindPipeline(av.ticket(), apso);
+    try enc.setTensorReadOnly(dst, 0);
+    try enc.setTensor(y_out, 1);
+    try enc.setValue(i32, &split_k, 2);
+    try enc.setValue(i32, &partition_stride, 3);
+    try enc.setValue(i32, &n, 4);
+    const grid: [3]u32 = .{ n_u, m_rows, 1 };
+    try enc.launchThreads(av.ticket(), grid, getBlockDims2d(grid[0], grid[1], apso.max_tg_threads));
+}
 
 /// Encodes stock MLX 0.33.0 quantized matmul kernels:
 /// - `transpose=true`: `qmv_quad`, `qmv`, `qmv_fast`, `qmv_wide`, `qmv_mma`, `qmv_nax`, `qmm_t`,
