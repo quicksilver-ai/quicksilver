@@ -4140,3 +4140,704 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
     }
     std.debug.print("[nax_int8_mxfp4_split] 0-ULP bit-exact parity + occupancy gate passed across dense, GEMV, and skewed MoE\n", .{});
 }
+
+fn fwht256Ref(v: *[256]f32) void {
+    var step: usize = 1;
+    while (step < 256) : (step <<= 1) {
+        var i: usize = 0;
+        while (i < 256) : (i += step * 2) {
+            for (0..step) |j| {
+                const a = v[i + j];
+                const b = v[i + j + step];
+                v[i + j] = a + b;
+                v[i + j + step] = a - b;
+            }
+        }
+    }
+    const inv: f32 = @bitCast(@as(u32, 0x3D800000));
+    for (v) |*x| x.* *= inv;
+}
+
+fn rneClampI8(x: f32) i8 {
+    const lower = @floor(x);
+    const frac = x - lower;
+    const base_i: i32 = @intFromFloat(lower);
+    const rne_i: i32 = if (frac > 0.5 or (frac == 0.5 and (@mod(base_i, 2) != 0))) base_i + 1 else base_i;
+    return @intCast(std.math.clamp(rne_i, -127, 127));
+}
+
+fn cpuB256fElemBf16(
+    xq: []const i8,
+    wq: []const i8,
+    xs_bm: []const f32,
+    ws_bm: []const f32,
+    M: usize,
+    N: usize,
+    K: usize,
+    m: usize,
+    n: usize,
+) u16 {
+    const FG: usize = 256;
+    const NB = K / FG;
+    var acc: f32 = 0.0;
+    for (0..NB) |blk| {
+        var dot: i32 = 0;
+        const k0 = blk * FG;
+        for (0..FG) |kk| {
+            dot += @as(i32, xq[m * K + k0 + kk]) * @as(i32, wq[n * K + k0 + kk]);
+        }
+        acc = @mulAdd(f32, @as(f32, @floatFromInt(dot)), xs_bm[blk * M + m] * ws_bm[blk * N + n], acc);
+    }
+    return qs.f32ToBf16(acc);
+}
+
+fn cpuBrElemBf16(
+    xq: []const i8,
+    wq: []const i8,
+    xs_bm: []const f32,
+    ws_row: []const f32,
+    M: usize,
+    K: usize,
+    m: usize,
+    n: usize,
+) u16 {
+    const FG: usize = 256;
+    const NB = K / FG;
+    var acc: f32 = 0.0;
+    for (0..NB) |blk| {
+        var dot: i32 = 0;
+        const k0 = blk * FG;
+        for (0..FG) |kk| {
+            dot += @as(i32, xq[m * K + k0 + kk]) * @as(i32, wq[n * K + k0 + kk]);
+        }
+        acc = @mulAdd(f32, @as(f32, @floatFromInt(dot)), xs_bm[blk * M + m], acc);
+    }
+    return qs.f32ToBf16(acc * ws_row[n]);
+}
+
+test "gpu: nax_int8 Qwen4 narrow M16 BN32/BN64 (mixed & xsbm) 0-ULP bit-exact parity vs CPU reference" {
+    const g = @import("quickgroup_nax_int8").graphs;
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 Qwen4 narrow M16 GPU parity")) return;
+
+    const pso_bn32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_math_mode,
+    });
+    const pso_bn32_xsbm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_math_mode,
+    });
+    const pso_bn64 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_math_mode,
+    });
+    const pso_bn64_xsbm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_math_mode,
+    });
+
+    for ([_]qs.Pipeline{ pso_bn32, pso_bn32_xsbm, pso_bn64, pso_bn64_xsbm }) |pso| {
+        try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
+        try std.testing.expect(pso.max_tg_threads >= 128);
+        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso.math_mode);
+    }
+
+    // 1. BN=32 pair (M=23 crosses 2 BM=16 tiles with 7 tail rows; N=96 = 3 BN=32 tiles; K=512 = 2 blocks)
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6670_1001 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .M = 23, .N = 96, .K = 512, .NB = 2 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const NB: usize = @intCast(d.NB);
+
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+
+        var s_rng = test_operands.Rng.init(0x6670_1002);
+        const xs_bm_host = try std.testing.allocator.alloc(f32, NB * M);
+        defer std.testing.allocator.free(xs_bm_host);
+        const xs_rm_host = try std.testing.allocator.alloc(f32, M * NB);
+        defer std.testing.allocator.free(xs_rm_host);
+        for (0..NB) |blk| {
+            for (0..M) |m| {
+                const sv = rngUniform(&s_rng, 0.002, 0.04);
+                xs_bm_host[blk * M + m] = sv;
+                xs_rm_host[m * NB + blk] = sv;
+            }
+        }
+        const ws_bm_host = try std.testing.allocator.alloc(f32, NB * N);
+        defer std.testing.allocator.free(ws_bm_host);
+        for (ws_bm_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+
+        const x_s_rm = try case.input("x_s_rm", .float32, &.{ d.M, d.NB }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_rm_host },
+        });
+        const x_s_bm = try case.input("x_s_bm", .float32, &.{ d.NB, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_bm_host },
+        });
+        const w_s = try case.input("w_s", .float32, &.{ d.NB, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_bm_host },
+        });
+        const y_mixed = try case.output("y_mixed", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_xsbm = try case.output("y_xsbm", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        const p_mixed: g.NaxGemmI8NarrowM16Bn32Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const p_xsbm: g.NaxGemmI8NarrowM16Bn32XsbmBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const ntgs: u32 = @intCast(((M + 15) / 16) * (N / 32));
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        try enc.bindPipeline(tt, pso_bn32);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s_rm.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "w_s"));
+        try enc.setTensor(y_mixed.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8NarrowM16Bn32Bf16Params, &p_mixed, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single));
+        try enc.launchThreadgroups(tt, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_bn32_xsbm);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s_bm.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "w_s"));
+        try enc.setTensor(y_xsbm.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8NarrowM16Bn32XsbmBf16Params, &p_xsbm, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single));
+        try enc.launchThreadgroups(tt, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const want = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want);
+        for (0..M) |m| {
+            for (0..N) |n| {
+                want[m * N + n] = cpuB256fElemBf16(xq, wq, xs_bm_host, ws_bm_host, M, N, K, m, n);
+            }
+        }
+        try y_mixed.expectEqual(u16, want);
+        try y_xsbm.expectSameAs(u16, y_mixed);
+        try y_xsbm.expectEqual(u16, want);
+        try case.finish();
+    }
+
+    // 2. BN=64 pair (M=23 crosses 2 BM=16 tiles with 7 tail rows; N=192 = 3 BN=64 tiles; K=512 = 2 blocks)
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6670_1003 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .M = 23, .N = 192, .K = 512, .NB = 2 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const NB: usize = @intCast(d.NB);
+
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+
+        var s_rng = test_operands.Rng.init(0x6670_1004);
+        const xs_bm_host = try std.testing.allocator.alloc(f32, NB * M);
+        defer std.testing.allocator.free(xs_bm_host);
+        const xs_rm_host = try std.testing.allocator.alloc(f32, M * NB);
+        defer std.testing.allocator.free(xs_rm_host);
+        for (0..NB) |blk| {
+            for (0..M) |m| {
+                const sv = rngUniform(&s_rng, 0.002, 0.04);
+                xs_bm_host[blk * M + m] = sv;
+                xs_rm_host[m * NB + blk] = sv;
+            }
+        }
+        const ws_bm_host = try std.testing.allocator.alloc(f32, NB * N);
+        defer std.testing.allocator.free(ws_bm_host);
+        for (ws_bm_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+
+        const x_s_rm = try case.input("x_s_rm", .float32, &.{ d.M, d.NB }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_rm_host },
+        });
+        const x_s_bm = try case.input("x_s_bm", .float32, &.{ d.NB, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_bm_host },
+        });
+        const w_s = try case.input("w_s", .float32, &.{ d.NB, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_bm_host },
+        });
+        const y_mixed = try case.output("y_mixed", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_xsbm = try case.output("y_xsbm", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        const p_mixed: g.NaxGemmI8NarrowM16Bn64Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const p_xsbm: g.NaxGemmI8NarrowM16Bn64XsbmBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const ntgs: u32 = @intCast(((M + 15) / 16) * (N / 64));
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        try enc.bindPipeline(tt, pso_bn64);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s_rm.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "w_s"));
+        try enc.setTensor(y_mixed.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8NarrowM16Bn64Bf16Params, &p_mixed, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single));
+        try enc.launchThreadgroups(tt, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_bn64_xsbm);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s_bm.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "w_s"));
+        try enc.setTensor(y_xsbm.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8NarrowM16Bn64XsbmBf16Params, &p_xsbm, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single));
+        try enc.launchThreadgroups(tt, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const want = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want);
+        for (0..M) |m| {
+            for (0..N) |n| {
+                want[m * N + n] = cpuB256fElemBf16(xq, wq, xs_bm_host, ws_bm_host, M, N, K, m, n);
+            }
+        }
+        try y_mixed.expectEqual(u16, want);
+        try y_xsbm.expectSameAs(u16, y_mixed);
+        try y_xsbm.expectEqual(u16, want);
+        try case.finish();
+    }
+}
+
+test "gpu: nax_int8 Qwen4 comptime-specialized LIN-04 and MOE-11 graphs 0-ULP bit-exact parity" {
+    const g = @import("quickgroup_nax_int8").graphs;
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 Qwen4 specialized LIN-04/MOE-11 GPU parity")) return;
+
+    const pso_128x64_spec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_math_mode,
+    });
+    const pso_128x64_gen = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_math_mode,
+    });
+    const pso_64x128_spec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_math_mode,
+    });
+    const pso_64x128_gen = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode,
+    });
+    const pso_br_spec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_math_mode,
+    });
+    const pso_br_gen = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_br_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_br_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_br_bf16_metal_math_mode,
+    });
+    const pso_moe11_spec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_math_mode,
+    });
+    const pso_moe11_gen = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_math_mode,
+    });
+
+    for ([_]qs.Pipeline{ pso_128x64_spec, pso_64x128_spec, pso_br_spec, pso_moe11_spec }) |pso| {
+        try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
+        try std.testing.expect(pso.max_tg_threads >= 256);
+        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso.math_mode);
+    }
+
+    // 1. LIN-04 128x64 comptime N=9856, K=2048 (M=133 crosses 2 BM=128 tiles with 5 tail rows)
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6670_2001 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .M = 133, .N = 9856, .K = 2048, .NB = 8 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const NB: usize = @intCast(d.NB);
+
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0x6670_2002);
+        const xs_host = try std.testing.allocator.alloc(f32, NB * M);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+        const ws_host = try std.testing.allocator.alloc(f32, NB * N);
+        defer std.testing.allocator.free(ws_host);
+        for (ws_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+
+        const x_s = try case.input("x_s", .float32, &.{ d.NB, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const w_s = try case.input("w_s", .float32, &.{ d.NB, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_host },
+        });
+        const y_spec = try case.output("y_spec", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_gen = try case.output("y_gen", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        const p_spec: g.NaxGemmI8B256f128x64N9856K2048Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const p_gen: g.NaxGemmI8B256f128x64Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const tiles: u32 = @intCast(((M + 127) / 128) * ((N + 63) / 64));
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_128x64_spec);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "w_s"));
+        try enc.setTensor(y_spec.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8B256f128x64N9856K2048Bf16Params, &p_spec, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single));
+        try enc.launchThreadgroups(tt, .{ tiles, 1, 1 }, .{ 256, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_128x64_gen);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_s"));
+        try enc.setTensor(y_gen.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8B256f128x64Bf16Params, &p_gen, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single));
+        try enc.launchThreadgroups(tt, .{ tiles, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try y_spec.expectSameAs(u16, y_gen);
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const got = try y_spec.logical(u16);
+        for ([_]usize{ 0, 63, 127, 128, 132 }) |m| {
+            for ([_]usize{ 0, 1, 63, 64, 4927, 4928, N - 64, N - 1 }) |n| {
+                const want = cpuB256fElemBf16(xq, wq, xs_host, ws_host, M, N, K, m, n);
+                try std.testing.expectEqual(want, got[m * N + n]);
+            }
+        }
+        try markChecked(y_spec);
+        try markChecked(y_gen);
+        try case.finish();
+    }
+
+    // 2. LIN-04 64x128 comptime N=12288, K=2048 (M=69 crosses 2 BM=64 tiles with 5 tail rows)
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6670_2003 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .M = 69, .N = 12288, .K = 2048, .NB = 8 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const NB: usize = @intCast(d.NB);
+
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0x6670_2004);
+        const xs_host = try std.testing.allocator.alloc(f32, NB * M);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+        const ws_host = try std.testing.allocator.alloc(f32, NB * N);
+        defer std.testing.allocator.free(ws_host);
+        for (ws_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+
+        const x_s = try case.input("x_s", .float32, &.{ d.NB, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const w_s = try case.input("w_s", .float32, &.{ d.NB, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_host },
+        });
+        const y_spec = try case.output("y_spec", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_gen = try case.output("y_gen", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        const p_spec: g.NaxGemmI8B256f64x128N12288K2048Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const p_gen: g.NaxGemmI8B256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const tiles: u32 = @intCast(((M + 63) / 64) * ((N + 127) / 128));
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_64x128_spec);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "w_s"));
+        try enc.setTensor(y_spec.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8B256f64x128N12288K2048Bf16Params, &p_spec, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single));
+        try enc.launchThreadgroups(tt, .{ tiles, 1, 1 }, .{ 256, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_64x128_gen);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_s"));
+        try enc.setTensor(y_gen.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8B256fBf16Params, &p_gen, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_bf16.single));
+        try enc.launchThreadgroups(tt, .{ tiles, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try y_spec.expectSameAs(u16, y_gen);
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const got = try y_spec.logical(u16);
+        for ([_]usize{ 0, 31, 63, 64, 68 }) |m| {
+            for ([_]usize{ 0, 1, 127, 128, 6143, 6144, N - 128, N - 1 }) |n| {
+                const want = cpuB256fElemBf16(xq, wq, xs_host, ws_host, M, N, K, m, n);
+                try std.testing.expectEqual(want, got[m * N + n]);
+            }
+        }
+        try markChecked(y_spec);
+        try markChecked(y_gen);
+        try case.finish();
+    }
+
+    // 3. LIN-04 B/R 64x128 comptime N=2048, K=4096 (M=69 crosses 2 BM=64 tiles with 5 tail rows)
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6670_2005 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .M = 69, .N = 2048, .K = 4096, .NB = 16 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const NB: usize = @intCast(d.NB);
+
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0x6670_2006);
+        const xs_host = try std.testing.allocator.alloc(f32, NB * M);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+        const wsr_host = try std.testing.allocator.alloc(f32, N);
+        defer std.testing.allocator.free(wsr_host);
+        for (wsr_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.04);
+
+        const x_s = try case.input("x_s", .float32, &.{ d.NB, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const w_sr = try case.input("w_sr", .float32, &.{d.N}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = wsr_host },
+        });
+        const y_spec = try case.output("y_spec", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_gen = try case.output("y_gen", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        const p_spec: g.NaxGemmI8BrN2048K4096Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const p_gen: g.NaxGemmI8BrBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const tiles: u32 = @intCast(((M + 63) / 64) * ((N + 127) / 128));
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_br_spec);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_sr.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "w_s"));
+        try enc.setTensor(y_spec.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8BrN2048K4096Bf16Params, &p_spec, fusionParamsSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single));
+        try enc.launchThreadgroups(tt, .{ tiles, 1, 1 }, .{ 256, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_br_gen);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_sr.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_s"));
+        try enc.setTensor(y_gen.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8BrBf16Params, &p_gen, fusionParamsSlot(g.graph_nax_gemm_i8_br_bf16.single));
+        try enc.launchThreadgroups(tt, .{ tiles, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try y_spec.expectSameAs(u16, y_gen);
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const got = try y_spec.logical(u16);
+        for ([_]usize{ 0, 31, 63, 64, 68 }) |m| {
+            for ([_]usize{ 0, 1, 127, 128, 1023, 1024, N - 128, N - 1 }) |n| {
+                const want = cpuBrElemBf16(xq, wq, xs_host, wsr_host, M, K, m, n);
+                try std.testing.expectEqual(want, got[m * N + n]);
+            }
+        }
+        try markChecked(y_spec);
+        try markChecked(y_gen);
+        try case.finish();
+    }
+
+    // 4. MOE-11 comptime INTER=1024, K=2048 (M=37 crosses 2 BM=32 tiles with 5 tail rows)
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6670_2007 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .M = 37, .INTER = 1024, .K = 2048, .KG = 8, .NB_I = 4 });
+        const M: usize = @intCast(d.M);
+        const INTER: usize = @intCast(d.INTER);
+        const K: usize = @intCast(d.K);
+        const KG: usize = @intCast(d.KG);
+        const NB_I: usize = @intCast(d.NB_I);
+        const FG: usize = 256;
+        const floor_s: f32 = 1e-12;
+
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_gu = try case.input("w_gu", .int8, &.{ @intCast(2 * INTER), d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0x6670_2008);
+        const xs_host = try std.testing.allocator.alloc(f32, KG * M);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.02);
+        const wsgu_host = try std.testing.allocator.alloc(f32, KG * 2 * INTER);
+        defer std.testing.allocator.free(wsgu_host);
+        for (wsgu_host) |*v| v.* = rngUniform(&s_rng, 0.002, 0.02);
+
+        const x_s = try case.input("x_s", .float32, &.{ d.KG, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const ws_gu = try case.input("ws_gu", .float32, &.{ d.KG, @intCast(2 * INTER) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = wsgu_host },
+        });
+        const act_s_spec = try case.output("act_s_spec", .float32, &.{ d.NB_I, d.M }, .{ .layout = .packed_no_contract });
+        const act_q_spec = try case.output("act_q_spec", .int8, &.{ d.M, d.INTER }, .{ .layout = .packed_no_contract });
+        const act_s_gen = try case.output("act_s_gen", .float32, &.{ d.NB_I, d.M }, .{ .layout = .packed_no_contract });
+        const act_q_gen = try case.output("act_q_gen", .int8, &.{ d.M, d.INTER }, .{ .layout = .packed_no_contract });
+
+        const p_spec: g.NaxGemmI8SwigluFwhtQuantI1024K2048Params = .{
+            .m_dim = @intCast(M),
+            .n_dim = @intCast(INTER),
+            .k_dim = @intCast(K),
+            .floor_s = floor_s,
+        };
+        const p_gen: g.NaxGemmI8SwigluFwhtQuantParams = .{
+            .m_dim = @intCast(M),
+            .n_dim = @intCast(INTER),
+            .k_dim = @intCast(K),
+            .floor_s = floor_s,
+        };
+        const grid_x: u32 = @intCast(((M + 31) / 32) * NB_I);
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        try enc.bindPipeline(tt, pso_moe11_spec);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "x_q"));
+        try enc.setTensorReadOnly(w_gu.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "w_gu"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "x_s"));
+        try enc.setTensorReadOnly(ws_gu.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "ws_gu"));
+        try enc.setTensor(act_s_spec.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "act_s"));
+        try enc.setTensor(act_q_spec.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "act_q"));
+        try enc.setValue(g.NaxGemmI8SwigluFwhtQuantI1024K2048Params, &p_spec, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single));
+        try enc.launchThreadgroups(tt, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_moe11_gen);
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_q"));
+        try enc.setTensorReadOnly(w_gu.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "w_gu"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_s"));
+        try enc.setTensorReadOnly(ws_gu.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "ws_gu"));
+        try enc.setTensor(act_s_gen.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_s"));
+        try enc.setTensor(act_q_gen.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_q"));
+        try enc.setValue(g.NaxGemmI8SwigluFwhtQuantParams, &p_gen, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single));
+        try enc.launchThreadgroups(tt, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try act_s_spec.expectSameAs(f32, act_s_gen);
+        try act_q_spec.expectSameAs(i8, act_q_gen);
+
+        const xq = try x_q.logical(i8);
+        const wgu = try w_gu.logical(i8);
+        const got_s = try act_s_spec.logical(f32);
+        const got_q = try act_q_spec.logical(i8);
+        for ([_]usize{ 0, 15, 31, 32, 36 }) |m| {
+            for (0..NB_I) |bi| {
+                const n_base = bi * 256;
+                var vec: [256]f32 = undefined;
+                for (0..256) |c_idx| {
+                    const col = n_base + c_idx;
+                    var ag: f32 = 0.0;
+                    var au: f32 = 0.0;
+                    for (0..KG) |blk| {
+                        var dg: i32 = 0;
+                        var du: i32 = 0;
+                        const k0 = blk * FG;
+                        for (0..FG) |kk| {
+                            const xv: i32 = xq[m * K + k0 + kk];
+                            dg += xv * @as(i32, wgu[col * K + k0 + kk]);
+                            du += xv * @as(i32, wgu[(INTER + col) * K + k0 + kk]);
+                        }
+                        const s_x = xs_host[blk * M + m];
+                        const s_wg = wsgu_host[blk * (2 * INTER) + col];
+                        const s_wu = wsgu_host[blk * (2 * INTER) + INTER + col];
+                        ag = @mulAdd(f32, @as(f32, @floatFromInt(dg)), s_x * s_wg, ag);
+                        au = @mulAdd(f32, @as(f32, @floatFromInt(du)), s_x * s_wu, au);
+                    }
+                    const sw = (ag / (1.0 + @exp(-ag))) * au;
+                    vec[c_idx] = sw * @import("quickgroup_fusion").graphs.splitmix64Sign(@intCast(col));
+                }
+                fwht256Ref(&vec);
+                var amax: f32 = 0.0;
+                for (vec) |v| amax = @max(amax, @abs(v));
+                const ref_sv = @max(amax / 127.0, floor_s);
+                const got_sv = got_s[bi * M + m];
+                const got_bits: u32 = @bitCast(got_sv);
+                const ref_bits: u32 = @bitCast(ref_sv);
+                const ulp_diff = if (got_bits >= ref_bits) got_bits - ref_bits else ref_bits - got_bits;
+                try std.testing.expect(ulp_diff <= 2);
+                const inv_sv = 1.0 / ref_sv;
+                for (0..256) |c_idx| {
+                    const want_qv: i32 = rneClampI8(vec[c_idx] * inv_sv);
+                    const got_qv: i32 = got_q[m * INTER + n_base + c_idx];
+                    try std.testing.expect(@abs(got_qv - want_qv) <= 1);
+                }
+            }
+        }
+        try markChecked(act_s_spec);
+        try markChecked(act_q_spec);
+        try markChecked(act_s_gen);
+        try markChecked(act_q_gen);
+        try case.finish();
+    }
+}
