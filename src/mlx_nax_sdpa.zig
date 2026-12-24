@@ -410,6 +410,11 @@ fn fullSdpaNaxDims(
     };
 }
 
+/// Stock MLX `steel_attention_nax` supports symmetric `D in {64, 96, 128, 256, 512}` plus asymmetric `(96, 64)`.
+pub fn supportsFullNaxMlxPair(D: u32, V_D: u32) bool {
+    return (D == 96 and V_D == 64) or (D == V_D and supportsFullNaxMlx(D));
+}
+
 fn fullSdpaNaxRightAlignedDims(
     facts: *const op_contract.Facts(FullSdpaNaxArg),
     _: void,
@@ -419,7 +424,7 @@ fn fullSdpaNaxRightAlignedDims(
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.o) orelse return error.InvalidShape;
 
-    const sd = try op_contract.sdpaDims(qf, kf, vf, of);
+    const sd = try op_contract.sdpaDimsAsym(qf, kf, vf, of);
     const sk_i32 = std.math.cast(i32, sd.SK) orelse return error.InvalidShape;
     const sq_i32 = std.math.cast(i32, sd.SQ) orelse return error.InvalidShape;
 
@@ -431,8 +436,8 @@ fn fullSdpaNaxRightAlignedDims(
         .elems = .init(.{
             .q = sd.q_elems,
             .k = sd.k_elems,
-            .v = sd.k_elems,
-            .o = sd.q_elems,
+            .v = sd.v_elems,
+            .o = sd.o_elems,
         }),
     };
 }
@@ -489,6 +494,8 @@ const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]c
         "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
         "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
         "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
+        "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
+        "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
         "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
         "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
         "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
@@ -529,7 +536,15 @@ fn mlxNaxSdpaRoute(dev: Device) Error!FullSdpaNaxRoute {
     return .metal_nax;
 }
 
-fn stockFullSdpaNaxKernelName(D: u32, mask_dt: types.DType) Error![:0]const u8 {
+fn stockFullSdpaNaxKernelName(D: u32, V_D: u32, mask_dt: types.DType) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (mask_dt) {
+            .bool_ => "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
+            .bfloat16 => "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (D) {
         64 => switch (mask_dt) {
             .bool_ => "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
@@ -668,7 +683,7 @@ fn fullSdpaMlxNaxStockImpl(
     };
 
     const mask_dt: types.DType = if (mask_opt) |m| m.dtype else .bfloat16;
-    const fn_name_z = try stockFullSdpaNaxKernelName(dims.D, mask_dt);
+    const fn_name_z = try stockFullSdpaNaxKernelName(dims.D, dims.V_D, mask_dt);
     const wm: u32 = if (dims.D == 512) 2 else 4;
     const wn: u32 = if (dims.D == 512) 4 else if (dims.D == 256) 2 else 1;
 
@@ -721,7 +736,7 @@ fn dispatchFullSdpaNaxMetal(
     caller: MathCaller,
 ) Error!void {
     const d = val.dims.sdpa;
-    if (!supportsFullNax(d.D)) return Error.UnsupportedOperation;
+    if (!supportsFullNax(d.D) or d.V_D != d.D) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
     return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off, order, caller);
 }
@@ -760,7 +775,7 @@ pub fn fullSdpaMlxNaxStockWithOptsCaller(
     });
     const val = try op_contract.validate(&full_sdpa_nax_right_aligned_contract, r, &facts, {});
     const d = val.dims.sdpa;
-    if (!supportsFullNaxMlx(d.D)) return Error.UnsupportedOperation;
+    if (!supportsFullNaxMlxPair(d.D, d.V_D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
     switch (val.route) {
         .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, mask_opt, mask_strides, sinks_opt, scale, is_causal, window_size, k_avail_bytes, v_avail_bytes, val.dims.ql_off, caller),

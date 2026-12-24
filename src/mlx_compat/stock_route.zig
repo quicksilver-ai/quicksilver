@@ -27,12 +27,14 @@ pub const QuantMode = enum {
     affine,
     mxfp8,
     mxfp4,
+    nvfp4,
 
     pub fn prefix(self: QuantMode) []const u8 {
         return switch (self) {
             .affine => "affine",
             .mxfp8 => "mxfp8",
             .mxfp4 => "mxfp4",
+            .nvfp4 => "nvfp4",
         };
     }
 
@@ -206,6 +208,7 @@ fn tableHasGather(key: GatherQmmKey, group_size: i32, transpose: bool) bool {
         },
         .mxfp8 => group_size == 32 and key.dtype == .bfloat16 and key.bits == 8,
         .mxfp4 => group_size == 32 and key.dtype == .bfloat16 and key.bits == 4,
+        .nvfp4 => false,
     };
 }
 
@@ -264,7 +267,7 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
                 .mode = call.mode,
                 .unit = switch (call.mode) {
                     .affine => .kg_gather_quantized_nax,
-                    .mxfp8, .mxfp4 => .kg_gather_fp_quantized_nax,
+                    .mxfp8, .mxfp4, .nvfp4 => .kg_gather_fp_quantized_nax,
                 },
                 .offsets_unit = .kg_gather_offsets,
                 .math_mode = .mlx_safe,
@@ -299,7 +302,7 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
             .mode = call.mode,
             .unit = switch (call.mode) {
                 .affine => .kg_gather_quantized,
-                .mxfp8, .mxfp4 => .kg_gather_fp_quantized,
+                .mxfp8, .mxfp4, .nvfp4 => .kg_gather_fp_quantized,
             },
             .offsets_unit = .kg_gather_offsets,
             .math_mode = .mlx_safe,
@@ -329,7 +332,7 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
         .mode = call.mode,
         .unit = switch (call.mode) {
             .affine => .kg_gather_quantized,
-            .mxfp8, .mxfp4 => .kg_gather_fp_quantized,
+            .mxfp8, .mxfp4, .nvfp4 => .kg_gather_fp_quantized,
         },
         .math_mode = .mlx_safe,
         .bits = @intCast(call.bits),
@@ -457,12 +460,12 @@ fn gatherRhsDims(
     const sc = facts.get(.scales).?;
     const want_sc_dt: ext.DType = switch (extra.mode) {
         .affine => .bfloat16,
-        .mxfp8, .mxfp4 => .uint8,
+        .mxfp8, .mxfp4, .nvfp4 => .uint8,
     };
     if (sc.dtype != want_sc_dt) return error.InvalidDType;
     const biases_elems: u64 = switch (extra.mode) {
         .affine => try op_contract.checkedElemCount(facts.get(.biases) orelse return error.InvalidShape),
-        .mxfp8, .mxfp4 => blk: {
+        .mxfp8, .mxfp4, .nvfp4 => blk: {
             if (facts.get(.biases) != null) return error.InvalidShape;
             break :blk 0;
         },
@@ -620,7 +623,7 @@ pub fn encodeGatherQmmRhs(
     });
     const rhs_route: GatherRhsRoute = switch (plan.mode) {
         .affine => if (plan.use_nax) .rhs_nax_bf16 else .rhs_bf16,
-        .mxfp8, .mxfp4 => if (plan.use_nax) .rhs_nax_bf16_mxfp8 else .rhs_bf16_mxfp8,
+        .mxfp8, .mxfp4, .nvfp4 => if (plan.use_nax) .rhs_nax_bf16_mxfp8 else .rhs_bf16_mxfp8,
     };
     const rhs_facts: op_contract.Facts(GatherRhsArg) = .init(.{
         .x = x.facts(),
@@ -722,7 +725,7 @@ fn gatherQmvDims(
     const sc = facts.get(.scales).?;
     const want_sc_dt: ext.DType = switch (d.mode) {
         .affine => .bfloat16,
-        .mxfp8, .mxfp4 => .uint8,
+        .mxfp8, .mxfp4, .nvfp4 => .uint8,
     };
     if (sc.dtype != want_sc_dt) return error.InvalidDType;
     const kw: u64 = @as(u64, d.k) * d.bits / 32;
@@ -735,7 +738,7 @@ fn gatherQmvDims(
             if (facts.get(.biases) == null) return error.InvalidShape;
             break :blk try op_contract.checkedMulU64(en, kg);
         },
-        .mxfp8, .mxfp4 => blk: {
+        .mxfp8, .mxfp4, .nvfp4 => blk: {
             if (facts.get(.biases) != null) return error.InvalidShape;
             break :blk 0;
         },
@@ -870,7 +873,7 @@ pub fn encodeGatherQmv(
     });
     const route: GatherQmvRoute = switch (plan.mode) {
         .affine => .qmv_bf16,
-        .mxfp8, .mxfp4 => .qmv_bf16_mxfp8,
+        .mxfp8, .mxfp4, .nvfp4 => .qmv_bf16_mxfp8,
     };
     const v = try op_contract.validate(&gather_qmv_contract, route, &facts, .{
         .x_rows = @intCast(x_rows),
@@ -2333,10 +2336,14 @@ pub const QmmCall = struct {
     bits: u32,
     group_size: u32,
     transpose: bool,
-    /// Matrix rows: every row of x, since w is 2-D (`quantized.cpp:2626-2629`).
+    /// Matrix rows per batch entry (`non_batched ? x.size / K : x.shape[-2]`, `quantized.cpp:2626-2629`).
     m: u32,
     n: u32,
     k: u32,
+    /// Total batch entries (`out.size / M / N`, `1` when non-batched).
+    b: u32 = 1,
+    /// Stock MLX `non_batched = (w.ndim() == 2) && x.flags().row_contiguous`.
+    non_batched: bool = true,
     /// x's byte offset in its buffer (`x.offset()`).
     x_offset: usize,
     w_offset: usize,
@@ -2361,11 +2368,15 @@ pub const QmmPlan = struct {
     transpose: bool = true,
     math_mode: root.MathMode,
     /// Above 1, a split-K kernel writes float32 partial sums: `steel_gemm_splitk_accum` sums them
-    /// when `transpose == true`, and `mlx_sum_axis(axis=0)` sums them for `qvm_splitk` when
+    /// when `transpose == true`, and `mlx_sum_axis(axis=-3)` sums them for `qvm_splitk` when
     /// `transpose == false`.
     split_k: u32,
     bits: u32,
     group_size: u32,
+    /// True when `b > 1` (`_batch_1` kernel binding `add_strides_and_shapes`).
+    batched: bool = false,
+    /// Total batch entries (`out.size / M / N`).
+    batch_size: u32 = 1,
     /// The kernel takes M in buffer 7 (all but `qmv`, `qmv_fast`, `qmv_quad`, `qvm`, `qvm_splitk`).
     takes_m: bool = true,
     /// False only for `fp_qmv_quad`, which binds `x` at buffer(2) without a `biases`/`global_scale` slot.
@@ -2384,10 +2395,11 @@ pub const QmmPlan = struct {
         return !self.transpose and self.split_k > 1;
     }
 
-    /// True when pass 2 is reduced by the caller via `mlx_sum_axis(axis=0)` (`f32` and `bf16`
-    /// `qvm_splitk`). `f16` `qvm_splitk` runs its own pass-2 `half` reduction inside `encodeQmm`.
+    /// True when pass 2 is reduced by the caller via `mlx_sum_axis(axis=-3)` (`f32`/`bf16`
+    /// `qvm_splitk`, or batched `f16` `qvm_splitk`). Non-batched `f16` `qvm_splitk` runs its own
+    /// pass-2 `half` reduction inside `encodeQmm`.
     pub fn usesExternalQvmSplitKReduce(self: QmmPlan) bool {
-        return self.isQvmSplitK() and self.dtype != .float16;
+        return self.isQvmSplitK() and (self.dtype != .float16 or self.batched);
     }
 
     pub fn accumKernelName(self: QmmPlan) [:0]const u8 {
@@ -2466,15 +2478,16 @@ pub const MlxQmmChoice = union(enum) {
     qvm_splitk: struct { split_k: u32 },
 };
 
-/// Pack factor of `qmv_fast_k_alignment` (`quantized.cpp:151-153`, `quantized.h:18, 647`)
-/// for every bit width in the table (`2, 3, 4, 5 -> 512`; `6, 8 -> 256`).
+/// Pack factor of `qmv_fast_k_alignment` (`quantized.cpp:151-153`):
+/// `get_pack_factor(bits, 32) * (bits == 2 ? 1 : 2) * 32`
+/// (`1 -> 2048`; `2, 3, 4, 5 -> 512`; `6, 8 -> 256`).
 fn qmvFastKAlignment(bits: u32) u32 {
     const pack: u32 = switch (bits) {
         3, 5 => 8,
         6 => 4,
         else => 32 / bits,
     };
-    const packs_per_thread: u32 = if (bits <= 2) 1 else 2;
+    const packs_per_thread: u32 = if (bits == 2) 1 else 2;
     return pack * packs_per_thread * 32;
 }
 
@@ -2641,11 +2654,13 @@ fn chooseQmv(call: QmmCall) MlxQmmChoice {
 
 /// Stock's `use_fp4_half_loader` (`quantized.cpp:1350-1352`) and 64x64 non-NAX tile selection (`:1388-1399`).
 fn fpQmmNonNaxTile(call: QmmCall) u32 {
-    if (call.mode == .mxfp4 and call.bits == 4 and call.dtype == .float16 and call.transpose) {
+    const fp4_half = call.mode.isFp() and call.bits == 4 and
+        (call.dtype == .float16 or (call.dtype == .bfloat16 and call.mode == .nvfp4));
+    if (fp4_half and call.transpose) {
         const ultra = call.arch_size == 'd';
         const pad_free = (root.types.ceilDiv(call.m, 32) % 2) == 0;
         const pad_ok = call.m > (if (call.arch_gen < 15 and !ultra) @as(u32, 256) else @as(u32, 2048));
-        const tgs_64: u64 = @as(u64, root.types.ceilDiv(call.n, 64)) * @as(u64, root.types.ceilDiv(call.m, 64));
+        const tgs_64: u64 = @as(u64, root.types.ceilDiv(call.n, 64)) * @as(u64, root.types.ceilDiv(call.m, 64)) * @as(u64, call.b);
         const min_tgs_64: u64 = if (ultra) 1024 else 160;
         if ((pad_free or pad_ok) and tgs_64 >= min_tgs_64) return 64;
     }
@@ -2656,12 +2671,12 @@ fn fpQmmNonNaxTile(call: QmmCall) u32 {
 /// `dispatch_qmm_t` / `dispatch_qmv` / `dispatch_qmm_n` (`mlx/backend/metal/quantized.cpp`).
 /// Knows nothing about which Metal units or kernels are instantiated in Quicksilver.
 pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
-    if (call.m == 0 or call.n == 0 or call.k == 0) return .unsupported;
+    if (call.m == 0 or call.n == 0 or call.k == 0 or call.b == 0) return .unsupported;
     switch (call.mode) {
         .affine => {
             if (call.group_size != 32 and call.group_size != 64 and call.group_size != 128) return .unsupported;
             switch (call.bits) {
-                2, 3, 4, 5, 6, 8 => {},
+                1, 2, 3, 4, 5, 6, 8 => {},
                 else => return .unsupported,
             }
         },
@@ -2670,6 +2685,9 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
         },
         .mxfp4 => {
             if (call.group_size != 32 or call.bits != 4) return .unsupported;
+        },
+        .nvfp4 => {
+            if (call.group_size != 16 or call.bits != 4) return .unsupported;
         },
     }
 
@@ -2686,8 +2704,8 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
         return .{ .qvm_splitk = .{ .split_k = if (call.k > 8192) 32 else 8 } };
     }
 
-    // quantized.cpp:2385-2389, 720-733: qmv_mma / qmv_nax for up to 16 rows.
-    if (call.m <= 16 and useQmvMma(call)) {
+    // quantized.cpp:2513-2532: qmv_mma / qmv_nax for up to 16 rows (non-batched only).
+    if (call.non_batched and call.m <= 16 and useQmvMma(call)) {
         if (call.supports_nax) return .qmv_nax;
         const wk: u32 = if (call.mode.isFp() and call.arch_gen >= 15) 8 else 4;
         const tm: u32 = if (call.m > 8) 2 else 1;
@@ -2695,29 +2713,32 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
         return .{ .qmv_mma = .{ .wk = wk, .bn = bn, .tm = tm } };
     }
 
-    // quantized.cpp:1094-1169: opt-in int8 activation NAX route (`MLX_ENABLE_INT8_QMM`, affine only).
-    if (call.mode == .affine and useQmmIntNax(call, use_nax)) {
+    // quantized.cpp:2535-2538: opt-in int8 activation NAX route (`MLX_ENABLE_INT8_QMM`, affine non-batched only).
+    if (call.non_batched and call.mode == .affine and useQmmIntNax(call, use_nax)) {
         return .{ .qmm_int_nax = .{ .split_k = qmmIntNaxKPartitions(call) } };
     }
 
     const vector_limit = getQmvBatchLimit(call);
     const nax_splitk = useQmmNaxSplitK(use_nax, call.m, call.n, call.k, call.group_size);
-    // quantized.cpp:2399-2403: mid-row NAX split-K route.
-    const mid_rows = call.m >= 8 and call.m < vector_limit and @as(u64, call.m) * call.n >= 16384 and nax_splitk;
+    // quantized.cpp:2541-2558: mid-row NAX split-K route (non-batched only).
+    const mid_rows = call.non_batched and call.m >= 8 and call.m < vector_limit and @as(u64, call.m) * call.n >= 16384 and nax_splitk;
     if (call.m < vector_limit and !mid_rows) return chooseQmv(call);
 
-    if (nax_splitk) {
-        // quantized.cpp:1512-1645: qmm_splitk_nax; non-f32 copies x when x_offset % 8 != 0.
-        const split_k = qmmNaxKPartitions(call.gpu_cores, call.m, call.n, call.k, call.group_size);
-        const staged = useQmmTNaxStaged(call, true);
-        const bm: u32 = if (staged or call.m > 32) 64 else 32;
-        const copy_x = (call.dtype != .float32) and (call.x_offset % 8 != 0);
-        return .{ .qmm_t_nax_splitk = .{ .split_k = split_k, .staged = staged, .bm = bm, .copy_x = copy_x } };
-    }
+    // quantized.cpp:2562-2578: split-K when `out.size() / M / N == 1` (`call.b == 1`).
+    if (call.b == 1) {
+        if (nax_splitk) {
+            // quantized.cpp:1512-1645: qmm_splitk_nax; non-f32 copies x when x_offset % 8 != 0.
+            const split_k = qmmNaxKPartitions(call.gpu_cores, call.m, call.n, call.k, call.group_size);
+            const staged = useQmmTNaxStaged(call, true);
+            const bm: u32 = if (staged or call.m > 32) 64 else 32;
+            const copy_x = (call.dtype != .float32) and (call.x_offset % 8 != 0);
+            return .{ .qmm_t_nax_splitk = .{ .split_k = split_k, .staged = staged, .bm = bm, .copy_x = copy_x } };
+        }
 
-    // quantized.cpp:1646-1755: non-NAX split-K when it picks more than one partition.
-    const split_k = qmmSplitKPartitions(call.m, call.n, call.k, call.group_size);
-    if (split_k > 1) return .{ .qmm_t_splitk = .{ .split_k = split_k, .aligned_n = call.n % 32 == 0 } };
+        // quantized.cpp:1646-1755: non-NAX split-K when it picks more than one partition.
+        const split_k = qmmSplitKPartitions(call.m, call.n, call.k, call.group_size);
+        if (split_k > 1) return .{ .qmm_t_splitk = .{ .split_k = split_k, .aligned_n = call.n % 32 == 0 } };
+    }
 
     // quantized.cpp:1369-1375: qmm takes the NAX kernel when K is a multiple of 64.
     if (use_nax and call.k % 64 == 0) {
@@ -2732,15 +2753,98 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
 /// Layer 2: maps MLX's exact `MlxQmmChoice` to an instantiated vendored kernel plan (`.stock`)
 /// or declines to `.legacy_fallback` when that choice is unsupported or opt-in (`qmm_int_nax`).
 /// Never changes MLX's choice.
-/// - `affine`: covers all three float dtypes (`float16`, `bfloat16`, `float32`) across NAX and non-NAX.
-/// - `mxfp8` / `mxfp4`: covers all non-NAX Metal 3.2 routes across all three float dtypes via
-///   `.kg_ops_mlx_all_fp_quantized` (#1000); NAX devices (`supports_nax == true`) decline to `.legacy_fallback`.
+/// - `affine`: covers all three float dtypes (`float16`, `bfloat16`, `float32`), `bits in {1,2,3,4,5,6,8}`,
+///   batched (`b > 1`) and non-batched (`b == 1`) across NAX and non-NAX.
+/// - `mxfp8` / `mxfp4` / `nvfp4`: covers all NAX and non-NAX, batched and unbatched routes via
+///   `.kg_ops_mlx_all_fp_quantized{,_nax}` (no legacy fallback).
 pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
     if (choice == .unsupported or choice == .qmm_int_nax) return .legacy_fallback;
+    const batched = call.b > 1;
+    const batch_int: u32 = @intFromBool(batched);
     if (call.mode.isFp()) {
-        if (call.supports_nax) return .legacy_fallback;
+        const use_narrow_qmv = (call.mode == .nvfp4 and call.n >= 4096 and call.arch_gen == 17 and call.arch_size == 's');
         return switch (choice) {
-            .unsupported, .qmm_int_nax, .qmv_nax, .qmm_t_nax_splitk, .qmm_t_nax, .qmm_n_nax => .legacy_fallback,
+            .unsupported, .qmm_int_nax, .qmm_n_nax => .legacy_fallback,
+            .qmv_nax => .{ .stock = .{
+                .mode = call.mode,
+                .unit = .kg_ops_mlx_all_fp_quantized_nax,
+                .accum_unit = qmmAccumUnit(call.dtype),
+                .dtype = call.dtype,
+                .math_mode = .mlx_stock,
+                .split_k = 1,
+                .bits = call.bits,
+                .group_size = call.group_size,
+                .batched = false,
+                .batch_size = 1,
+                .grid = .{ call.n / 32, 1, 1 },
+                .group_dims = .{ 32, 8, 1 },
+                .copy_x = false,
+                .kernel_name = KernelName.print("{s}_qmv_nax_{s}_gs_{d}_b_{d}_hgs_0_wk_8_bn_32", .{
+                    call.mode.prefix(),
+                    call.dtype.typeString(),
+                    call.group_size,
+                    call.bits,
+                }),
+            } },
+            .qmm_t_nax_splitk => |sk| blk_fsk: {
+                const wm: u32 = if (sk.staged) 4 else 2;
+                const wn: u32 = if (sk.staged) 1 else 2;
+                break :blk_fsk .{ .stock = .{
+                    .mode = call.mode,
+                    .unit = .kg_ops_mlx_all_fp_quantized_nax,
+                    .accum_unit = qmmAccumUnit(call.dtype),
+                    .dtype = call.dtype,
+                    .math_mode = .mlx_stock,
+                    .split_k = sk.split_k,
+                    .bits = call.bits,
+                    .group_size = call.group_size,
+                    .batched = false,
+                    .batch_size = 1,
+                    .grid = .{ root.types.ceilDiv(call.n, 64), root.types.ceilDiv(call.m, sk.bm), sk.split_k },
+                    .group_dims = if (sk.staged) .{ 32 * wm, 1, 1 } else .{ 32, wn, wm },
+                    .copy_x = sk.copy_x,
+                    .kernel_name = KernelName.print("{s}_qmm_t_nax{s}_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_{d}_bn_64_wm_{d}_wn_{d}", .{
+                        call.mode.prefix(),
+                        if (sk.split_k > 1) "_splitk" else "",
+                        call.dtype.typeString(),
+                        call.group_size,
+                        call.bits,
+                        sk.bm,
+                        wm,
+                        wn,
+                    }),
+                } };
+            },
+            .qmm_t_nax => |nx| blk_fnx: {
+                const wm: u32 = if (nx.staged) 4 else 2;
+                const wn: u32 = if (nx.staged) 1 else 2;
+                break :blk_fnx .{ .stock = .{
+                    .mode = call.mode,
+                    .unit = .kg_ops_mlx_all_fp_quantized_nax,
+                    .accum_unit = qmmAccumUnit(call.dtype),
+                    .dtype = call.dtype,
+                    .math_mode = .mlx_stock,
+                    .split_k = 1,
+                    .bits = call.bits,
+                    .group_size = call.group_size,
+                    .batched = batched,
+                    .batch_size = call.b,
+                    .grid = .{ root.types.ceilDiv(call.n, 64), root.types.ceilDiv(call.m, nx.bm), call.b },
+                    .group_dims = if (nx.staged) .{ 32 * wm, 1, 1 } else .{ 32, wn, wm },
+                    .copy_x = false,
+                    .kernel_name = KernelName.print("{s}_qmm_t_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_{d}_bn_64_wm_{d}_wn_{d}", .{
+                        call.mode.prefix(),
+                        call.dtype.typeString(),
+                        call.group_size,
+                        call.bits,
+                        @intFromBool(nx.aligned_n),
+                        batch_int,
+                        nx.bm,
+                        wm,
+                        wn,
+                    }),
+                } };
+            },
             .qmv_quad => .{ .stock = .{
                 .mode = call.mode,
                 .unit = .kg_ops_mlx_all_fp_quantized,
@@ -2750,12 +2854,14 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .split_k = 1,
                 .bits = call.bits,
                 .group_size = call.group_size,
+                .batched = batched,
+                .batch_size = call.b,
                 .takes_m = false,
                 .has_third_input = false,
-                .grid = .{ call.m, root.types.ceilDiv(call.n, 64), 1 },
+                .grid = .{ call.m, root.types.ceilDiv(call.n, 64), call.b },
                 .group_dims = .{ 32, 1, 1 },
                 .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_0", .{ call.mode.prefix(), call.dtype.typeString(), call.group_size, call.bits, call.k }),
+                .kernel_name = KernelName.print("{s}_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_{d}", .{ call.mode.prefix(), call.dtype.typeString(), call.group_size, call.bits, call.k, batch_int }),
             } },
             .qmv_wide => |w| .{ .stock = .{
                 .mode = call.mode,
@@ -2766,33 +2872,45 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .split_k = 1,
                 .bits = call.bits,
                 .group_size = call.group_size,
+                .batched = batched,
+                .batch_size = call.b,
                 .is_qmv_wide = true,
-                .grid = .{ root.types.ceilDiv(call.m, w.vecs_per_tg), root.types.ceilDiv(call.n, 4), 1 },
+                .grid = .{ root.types.ceilDiv(call.m, w.vecs_per_tg), root.types.ceilDiv(call.n, 4), call.b },
                 .group_dims = .{ 32, 2, 1 },
                 .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qmv_wide_{s}_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_16_batch_0", .{ call.mode.prefix(), call.dtype.typeString(), call.group_size, call.bits, w.vecs_per_tg }),
+                .kernel_name = KernelName.print("{s}_qmv_wide_{s}_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_16_batch_{d}", .{ call.mode.prefix(), call.dtype.typeString(), call.group_size, call.bits, w.vecs_per_tg, batch_int }),
             } },
-            .qmv_fast => |f| .{ .stock = .{
-                .mode = call.mode,
-                .unit = .kg_ops_mlx_all_fp_quantized,
-                .accum_unit = qmmAccumUnit(call.dtype),
-                .dtype = call.dtype,
-                .math_mode = .mlx_stock,
-                .split_k = 1,
-                .bits = call.bits,
-                .group_size = call.group_size,
-                .takes_m = false,
-                .grid = .{ call.m, root.types.ceilDiv(call.n, 8), 1 },
-                .group_dims = .{ 32, 2, 1 },
-                .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{
-                    call.mode.prefix(),
-                    call.dtype.typeString(),
-                    call.group_size,
-                    call.bits,
-                    @intFromBool(f.partial_rows),
-                }),
-            } },
+            .qmv_fast => |f| blk_fqf: {
+                const r_sg: u32 = if (use_narrow_qmv) 2 else 4;
+                const bn: u32 = 2 * r_sg;
+                const pr: bool = (call.n % bn) != 0;
+                _ = f;
+                break :blk_fqf .{ .stock = .{
+                    .mode = call.mode,
+                    .unit = .kg_ops_mlx_all_fp_quantized,
+                    .accum_unit = qmmAccumUnit(call.dtype),
+                    .dtype = call.dtype,
+                    .math_mode = .mlx_stock,
+                    .split_k = 1,
+                    .bits = call.bits,
+                    .group_size = call.group_size,
+                    .batched = batched,
+                    .batch_size = call.b,
+                    .takes_m = false,
+                    .grid = .{ call.m, root.types.ceilDiv(call.n, bn), call.b },
+                    .group_dims = .{ 32, 2, 1 },
+                    .copy_x = false,
+                    .kernel_name = KernelName.print("{s}_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_{d}_r_{d}", .{
+                        call.mode.prefix(),
+                        call.dtype.typeString(),
+                        call.group_size,
+                        call.bits,
+                        batch_int,
+                        @intFromBool(pr),
+                        r_sg,
+                    }),
+                } };
+            },
             .qmv => .{ .stock = .{
                 .mode = call.mode,
                 .unit = .kg_ops_mlx_all_fp_quantized,
@@ -2802,15 +2920,18 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .split_k = 1,
                 .bits = call.bits,
                 .group_size = call.group_size,
+                .batched = batched,
+                .batch_size = call.b,
                 .takes_m = false,
-                .grid = .{ call.m, root.types.ceilDiv(call.n, 8), 1 },
+                .grid = .{ call.m, root.types.ceilDiv(call.n, 8), call.b },
                 .group_dims = .{ 32, 2, 1 },
                 .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qmv_{s}_gs_{d}_b_{d}_hgs_0_batch_0_pr_0_r_4", .{
+                .kernel_name = KernelName.print("{s}_qmv_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_0_r_4", .{
                     call.mode.prefix(),
                     call.dtype.typeString(),
                     call.group_size,
                     call.bits,
+                    batch_int,
                 }),
             } },
             .qmv_mma => |mma| .{ .stock = .{
@@ -2864,15 +2985,18 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .split_k = 1,
                 .bits = call.bits,
                 .group_size = call.group_size,
-                .grid = .{ root.types.ceilDiv(call.n, pl.bn), root.types.ceilDiv(call.m, pl.bm), 1 },
+                .batched = batched,
+                .batch_size = call.b,
+                .grid = .{ root.types.ceilDiv(call.n, pl.bn), root.types.ceilDiv(call.m, pl.bm), call.b },
                 .group_dims = .{ 32, 2, 2 },
                 .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qmm_t_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_{d}_bn_{d}", .{
+                .kernel_name = KernelName.print("{s}_qmm_t_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_{d}_bn_{d}", .{
                     call.mode.prefix(),
                     call.dtype.typeString(),
                     call.group_size,
                     call.bits,
                     @intFromBool(pl.aligned_n),
+                    batch_int,
                     pl.bm,
                     pl.bn,
                 }),
@@ -2887,14 +3011,17 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .split_k = 1,
                 .bits = call.bits,
                 .group_size = call.group_size,
-                .grid = .{ root.types.ceilDiv(call.n, 32), root.types.ceilDiv(call.m, 32), 1 },
+                .batched = batched,
+                .batch_size = call.b,
+                .grid = .{ root.types.ceilDiv(call.n, 32), root.types.ceilDiv(call.m, 32), call.b },
                 .group_dims = .{ 32, 2, 2 },
                 .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qmm_n_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_0_bm_32_bn_32", .{
+                .kernel_name = KernelName.print("{s}_qmm_n_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_{d}_bm_32_bn_32", .{
                     call.mode.prefix(),
                     call.dtype.typeString(),
                     call.group_size,
                     call.bits,
+                    batch_int,
                 }),
             } },
             .qvm => .{ .stock = .{
@@ -2907,15 +3034,18 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .split_k = 1,
                 .bits = call.bits,
                 .group_size = call.group_size,
+                .batched = batched,
+                .batch_size = call.b,
                 .takes_m = false,
-                .grid = .{ call.m, root.types.ceilDiv(call.n, @as(u32, @min(call.group_size, 32)) * 2), 1 },
+                .grid = .{ call.m, root.types.ceilDiv(call.n, @as(u32, @min(call.group_size, 32)) * 2), call.b },
                 .group_dims = .{ 32, 2, 1 },
                 .copy_x = false,
-                .kernel_name = KernelName.print("{s}_qvm_{s}_gs_{d}_b_{d}_hgs_0_batch_0", .{
+                .kernel_name = KernelName.print("{s}_qvm_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}", .{
                     call.mode.prefix(),
                     call.dtype.typeString(),
                     call.group_size,
                     call.bits,
+                    batch_int,
                 }),
             } },
             .qvm_splitk => |sk| .{ .stock = .{
@@ -2928,8 +3058,10 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
                 .split_k = sk.split_k,
                 .bits = call.bits,
                 .group_size = call.group_size,
+                .batched = batched,
+                .batch_size = call.b,
                 .takes_m = false,
-                .grid = .{ call.m, root.types.ceilDiv(call.n, @as(u32, @min(call.group_size, 32)) * 2), sk.split_k },
+                .grid = .{ call.m, root.types.ceilDiv(call.n, @as(u32, @min(call.group_size, 32)) * 2), call.b * sk.split_k },
                 .group_dims = .{ 32, 2, 1 },
                 .copy_x = false,
                 .kernel_name = KernelName.print("{s}_qvm_splitk_{s}_gs_{d}_b_{d}_hgs_0_spk_{d}", .{
@@ -2943,84 +3075,100 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
         };
     }
 
+    const use_all_unit = batched or call.bits == 1;
+    const affine_plain_unit: metal_units.UnitId = if (use_all_unit) .kg_ops_mlx_all_quantized else qmmPlainUnit(call.dtype);
+    const affine_qmv_unit: metal_units.UnitId = if (use_all_unit) .kg_ops_mlx_all_quantized else qmvPlainUnit(call.dtype);
+    const affine_nax_unit: metal_units.UnitId = if (use_all_unit) .kg_ops_mlx_all_quantized_nax else qmmNaxUnit(call.dtype);
+    const affine_mm: root.MathMode = if (use_all_unit) .mlx_stock else .mlx_safe;
+
     const type_string = call.dtype.typeString();
     return .{ .stock = switch (choice) {
         .unsupported, .qmm_int_nax => unreachable,
         .qmv_quad => .{
-            .unit = qmvPlainUnit(call.dtype),
+            .unit = affine_qmv_unit,
             .accum_unit = qmmAccumUnit(call.dtype),
             .dtype = call.dtype,
-            .math_mode = .mlx_safe,
+            .math_mode = affine_mm,
             .split_k = 1,
             .bits = call.bits,
             .group_size = call.group_size,
+            .batched = batched,
+            .batch_size = call.b,
             .takes_m = false,
-            .grid = .{ call.m, root.types.ceilDiv(call.n, 64), 1 },
+            .grid = .{ call.m, root.types.ceilDiv(call.n, 64), call.b },
             .group_dims = .{ 32, 1, 1 },
             .copy_x = false,
-            .kernel_name = KernelName.print("affine_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_0", .{ type_string, call.group_size, call.bits, call.k }),
+            .kernel_name = KernelName.print("affine_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_{d}", .{ type_string, call.group_size, call.bits, call.k, batch_int }),
         },
         .qmv_wide => |w| .{
-            .unit = qmvPlainUnit(call.dtype),
+            .unit = affine_qmv_unit,
             .accum_unit = qmmAccumUnit(call.dtype),
             .dtype = call.dtype,
-            .math_mode = .mlx_safe,
+            .math_mode = affine_mm,
             .split_k = 1,
             .bits = call.bits,
             .group_size = call.group_size,
+            .batched = batched,
+            .batch_size = call.b,
             .is_qmv_wide = true,
-            .grid = .{ root.types.ceilDiv(call.m, w.vecs_per_tg), root.types.ceilDiv(call.n, 8), 1 },
+            .grid = .{ root.types.ceilDiv(call.m, w.vecs_per_tg), root.types.ceilDiv(call.n, 8), call.b },
             .group_dims = .{ 32, 2, 1 },
             .copy_x = false,
-            .kernel_name = KernelName.print("affine_qmv_wide_{s}_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0", .{ type_string, call.group_size, call.bits, w.vecs_per_tg }),
+            .kernel_name = KernelName.print("affine_qmv_wide_{s}_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_{d}", .{ type_string, call.group_size, call.bits, w.vecs_per_tg, batch_int }),
         },
         .qmv_fast => |f| .{
-            .unit = qmvPlainUnit(call.dtype),
+            .unit = affine_qmv_unit,
             .accum_unit = qmmAccumUnit(call.dtype),
             .dtype = call.dtype,
-            .math_mode = .mlx_safe,
+            .math_mode = affine_mm,
             .split_k = 1,
             .bits = call.bits,
             .group_size = call.group_size,
+            .batched = batched,
+            .batch_size = call.b,
             .takes_m = false,
-            .grid = .{ call.m, root.types.ceilDiv(call.n, 8), 1 },
+            .grid = .{ call.m, root.types.ceilDiv(call.n, 8), call.b },
             .group_dims = .{ 32, 2, 1 },
             .copy_x = false,
-            .kernel_name = KernelName.print("affine_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{
+            .kernel_name = KernelName.print("affine_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_{d}_r_4", .{
                 type_string,
                 call.group_size,
                 call.bits,
+                batch_int,
                 @intFromBool(f.partial_rows),
             }),
         },
         .qmv => .{
-            .unit = qmvPlainUnit(call.dtype),
+            .unit = affine_qmv_unit,
             .accum_unit = qmmAccumUnit(call.dtype),
             .dtype = call.dtype,
-            .math_mode = .mlx_safe,
+            .math_mode = affine_mm,
             .split_k = 1,
             .bits = call.bits,
             .group_size = call.group_size,
+            .batched = batched,
+            .batch_size = call.b,
             .takes_m = false,
-            .grid = .{ call.m, root.types.ceilDiv(call.n, 8), 1 },
+            .grid = .{ call.m, root.types.ceilDiv(call.n, 8), call.b },
             .group_dims = .{ 32, 2, 1 },
             .copy_x = false,
-            .kernel_name = KernelName.print("affine_qmv_{s}_gs_{d}_b_{d}_hgs_0_batch_0_pr_0_r_4", .{
+            .kernel_name = KernelName.print("affine_qmv_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_0_r_4", .{
                 type_string,
                 call.group_size,
                 call.bits,
+                batch_int,
             }),
         },
         .qmv_nax => qmvNaxPlan(call),
         .qmv_mma => |mma| qmvMmaPlan(call, mma.bn, mma.tm),
-        .qmm_t_nax_splitk => |sk| qmmNaxPlanFromChoice(call, sk.split_k, sk.staged, sk.bm, true, sk.copy_x),
-        .qmm_t_nax => |nx| qmmNaxPlanFromChoice(call, 1, nx.staged, nx.bm, nx.aligned_n, false),
-        .qmm_t_splitk => |sk| qmmSplitKPlan(call, sk.split_k, sk.aligned_n),
-        .qmm_t => |pl| qmmPlainPlan(call, pl.aligned_n),
-        .qmm_n_nax => qmmNNaxPlan(call),
-        .qmm_n => qmmNPlainPlan(call),
-        .qvm => qvmPlan(call),
-        .qvm_splitk => |sk| qvmSplitKPlan(call, sk.split_k),
+        .qmm_t_nax_splitk => |sk| qmmNaxPlanFromChoice(call, affine_nax_unit, affine_mm, sk.split_k, sk.staged, sk.bm, true, sk.copy_x),
+        .qmm_t_nax => |nx| qmmNaxPlanFromChoice(call, affine_nax_unit, affine_mm, 1, nx.staged, nx.bm, nx.aligned_n, false),
+        .qmm_t_splitk => |sk| qmmSplitKPlan(call, affine_plain_unit, affine_mm, sk.split_k, sk.aligned_n),
+        .qmm_t => |pl| qmmPlainPlan(call, affine_plain_unit, affine_mm, pl.aligned_n),
+        .qmm_n_nax => qmmNNaxPlan(call, affine_nax_unit, affine_mm),
+        .qmm_n => qmmNPlainPlan(call, affine_plain_unit, affine_mm),
+        .qvm => qvmPlan(call, affine_plain_unit, affine_mm),
+        .qvm_splitk => |sk| qvmSplitKPlan(call, affine_plain_unit, affine_mm, sk.split_k),
     } };
 }
 
@@ -3065,92 +3213,107 @@ fn qmvMmaPlan(call: QmmCall, bn: u32, tm: u32) QmmPlan {
 }
 
 /// `qmm` (`transpose = true`) without the tensor units (`quantized.cpp:1442-1522`).
-fn qmmPlainPlan(call: QmmCall, aligned_n: bool) QmmPlan {
+fn qmmPlainPlan(call: QmmCall, unit: metal_units.UnitId, mm: root.MathMode, aligned_n: bool) QmmPlan {
+    const batched = call.b > 1;
     return .{
-        .unit = qmmPlainUnit(call.dtype),
+        .unit = unit,
         .accum_unit = qmmAccumUnit(call.dtype),
         .dtype = call.dtype,
-        .math_mode = .mlx_safe,
+        .math_mode = mm,
         .split_k = 1,
         .bits = call.bits,
         .group_size = call.group_size,
-        .grid = .{ root.types.ceilDiv(call.n, 32), root.types.ceilDiv(call.m, 32), 1 },
+        .batched = batched,
+        .batch_size = call.b,
+        .grid = .{ root.types.ceilDiv(call.n, 32), root.types.ceilDiv(call.m, 32), call.b },
         .group_dims = .{ 32, 2, 2 },
         .copy_x = false,
-        .kernel_name = KernelName.print("affine_qmm_t_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ call.dtype.typeString(), call.group_size, call.bits, @intFromBool(aligned_n) }),
+        .kernel_name = KernelName.print("affine_qmm_t_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_32_bn_32", .{ call.dtype.typeString(), call.group_size, call.bits, @intFromBool(aligned_n), @intFromBool(batched) }),
     };
 }
 
 /// `qmm_n_nax` (`transpose = false`, `M >= 4`, NAX) (`quantized.cpp:1043-1131`).
-fn qmmNNaxPlan(call: QmmCall) QmmPlan {
+fn qmmNNaxPlan(call: QmmCall, unit: metal_units.UnitId, mm: root.MathMode) QmmPlan {
+    const batched = call.b > 1;
     return .{
-        .unit = qmmNaxUnit(call.dtype),
+        .unit = unit,
         .accum_unit = qmmAccumUnit(call.dtype),
         .dtype = call.dtype,
         .transpose = false,
-        .math_mode = .mlx_safe,
+        .math_mode = mm,
         .split_k = 1,
         .bits = call.bits,
         .group_size = call.group_size,
-        .grid = .{ root.types.ceilDiv(call.n, 64), root.types.ceilDiv(call.m, 64), 1 },
+        .batched = batched,
+        .batch_size = call.b,
+        .grid = .{ root.types.ceilDiv(call.n, 64), root.types.ceilDiv(call.m, 64), call.b },
         .group_dims = .{ 32, 2, 2 },
         .copy_x = false,
-        .kernel_name = KernelName.print("affine_qmm_n_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2", .{ call.dtype.typeString(), call.group_size, call.bits }),
+        .kernel_name = KernelName.print("affine_qmm_n_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_{d}_bm_64_bn_64_wm_2_wn_2", .{ call.dtype.typeString(), call.group_size, call.bits, @intFromBool(batched) }),
     };
 }
 
 /// `qmm_n` (`transpose = false`, `M >= 4`, non-NAX) (`quantized.cpp:1442-1522`).
-fn qmmNPlainPlan(call: QmmCall) QmmPlan {
+fn qmmNPlainPlan(call: QmmCall, unit: metal_units.UnitId, mm: root.MathMode) QmmPlan {
+    const batched = call.b > 1;
     return .{
-        .unit = qmmPlainUnit(call.dtype),
+        .unit = unit,
         .accum_unit = qmmAccumUnit(call.dtype),
         .dtype = call.dtype,
         .transpose = false,
-        .math_mode = .mlx_safe,
+        .math_mode = mm,
         .split_k = 1,
         .bits = call.bits,
         .group_size = call.group_size,
-        .grid = .{ root.types.ceilDiv(call.n, 32), root.types.ceilDiv(call.m, 32), 1 },
+        .batched = batched,
+        .batch_size = call.b,
+        .grid = .{ root.types.ceilDiv(call.n, 32), root.types.ceilDiv(call.m, 32), call.b },
         .group_dims = .{ 32, 2, 2 },
         .copy_x = false,
-        .kernel_name = KernelName.print("affine_qmm_n_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_0_bm_32_bn_32", .{ call.dtype.typeString(), call.group_size, call.bits }),
+        .kernel_name = KernelName.print("affine_qmm_n_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_{d}_bm_32_bn_32", .{ call.dtype.typeString(), call.group_size, call.bits, @intFromBool(batched) }),
     };
 }
 
 /// `qvm` (`transpose = false`, `M < 4`, `K < 1024`) (`quantized.cpp:948-1019`).
-fn qvmPlan(call: QmmCall) QmmPlan {
+fn qvmPlan(call: QmmCall, unit: metal_units.UnitId, mm: root.MathMode) QmmPlan {
+    const batched = call.b > 1;
     const bn: u32 = @as(u32, @min(call.group_size, 32)) * 2;
     return .{
-        .unit = qmmPlainUnit(call.dtype),
+        .unit = unit,
         .accum_unit = qmmAccumUnit(call.dtype),
         .dtype = call.dtype,
         .transpose = false,
-        .math_mode = .mlx_safe,
+        .math_mode = mm,
         .split_k = 1,
         .bits = call.bits,
         .group_size = call.group_size,
+        .batched = batched,
+        .batch_size = call.b,
         .takes_m = false,
-        .grid = .{ call.m, root.types.ceilDiv(call.n, bn), 1 },
+        .grid = .{ call.m, root.types.ceilDiv(call.n, bn), call.b },
         .group_dims = .{ 32, 2, 1 },
         .copy_x = false,
-        .kernel_name = KernelName.print("affine_qvm_{s}_gs_{d}_b_{d}_hgs_0_batch_0", .{ call.dtype.typeString(), call.group_size, call.bits }),
+        .kernel_name = KernelName.print("affine_qvm_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}", .{ call.dtype.typeString(), call.group_size, call.bits, @intFromBool(batched) }),
     };
 }
 
 /// `qvm_splitk` (`transpose = false`, `M < 4`, `K >= 1024`) (`quantized.cpp:811-946`).
-fn qvmSplitKPlan(call: QmmCall, split_k: u32) QmmPlan {
+fn qvmSplitKPlan(call: QmmCall, unit: metal_units.UnitId, mm: root.MathMode, split_k: u32) QmmPlan {
+    const batched = call.b > 1;
     const bn: u32 = @as(u32, @min(call.group_size, 32)) * 2;
     return .{
-        .unit = qmmPlainUnit(call.dtype),
+        .unit = unit,
         .accum_unit = qmmAccumUnit(call.dtype),
         .dtype = call.dtype,
         .transpose = false,
-        .math_mode = .mlx_safe,
+        .math_mode = mm,
         .split_k = split_k,
         .bits = call.bits,
         .group_size = call.group_size,
+        .batched = batched,
+        .batch_size = call.b,
         .takes_m = false,
-        .grid = .{ call.m, root.types.ceilDiv(call.n, bn), split_k },
+        .grid = .{ call.m, root.types.ceilDiv(call.n, bn), call.b * split_k },
         .group_dims = .{ 32, 2, 1 },
         .copy_x = false,
         .kernel_name = KernelName.print("affine_qvm_splitk_{s}_gs_{d}_b_{d}_hgs_0_spk_{d}", .{ call.dtype.typeString(), call.group_size, call.bits, split_k }),
@@ -3158,26 +3321,30 @@ fn qvmSplitKPlan(call: QmmCall, split_k: u32) QmmPlan {
 }
 
 /// Kernel plan of `qmm_nax` (`quantized.cpp:1043-1098`) and `qmm_splitk_nax` (`:1594-1610, 1635-1652`).
-fn qmmNaxPlanFromChoice(call: QmmCall, split_k: u32, staged: bool, bm: u32, aligned_n: bool, copy_x: bool) QmmPlan {
+fn qmmNaxPlanFromChoice(call: QmmCall, unit: metal_units.UnitId, mm: root.MathMode, split_k: u32, staged: bool, bm: u32, aligned_n: bool, copy_x: bool) QmmPlan {
+    const batched = call.b > 1;
     const wm: u32 = if (staged) 4 else 2;
     const wn: u32 = if (staged) 1 else 2;
     return .{
-        .unit = qmmNaxUnit(call.dtype),
+        .unit = unit,
         .accum_unit = qmmAccumUnit(call.dtype),
         .dtype = call.dtype,
-        .math_mode = .mlx_safe,
+        .math_mode = mm,
         .split_k = split_k,
         .bits = call.bits,
         .group_size = call.group_size,
-        .grid = .{ root.types.ceilDiv(call.n, 64), root.types.ceilDiv(call.m, bm), split_k },
+        .batched = batched,
+        .batch_size = call.b,
+        .grid = .{ root.types.ceilDiv(call.n, 64), root.types.ceilDiv(call.m, bm), if (split_k > 1) split_k else call.b },
         .group_dims = if (staged) .{ 32 * wm, 1, 1 } else .{ 32, wn, wm },
         .copy_x = copy_x,
-        .kernel_name = KernelName.print("affine_qmm_t_nax{s}_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_{d}_bn_64_wm_{d}_wn_{d}", .{
+        .kernel_name = KernelName.print("affine_qmm_t_nax{s}_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_{d}_bn_64_wm_{d}_wn_{d}", .{
             if (split_k > 1) "_splitk" else "",
             call.dtype.typeString(),
             call.group_size,
             call.bits,
             @intFromBool(aligned_n),
+            @intFromBool(batched),
             bm,
             wm,
             wn,
@@ -3186,12 +3353,12 @@ fn qmmNaxPlanFromChoice(call: QmmCall, split_k: u32, staged: bool, bm: u32, alig
 }
 
 /// Kernel plan of `qmm_splitk` without the tensor units (`quantized.cpp:1800-1826`).
-fn qmmSplitKPlan(call: QmmCall, split_k: u32, aligned_n: bool) QmmPlan {
+fn qmmSplitKPlan(call: QmmCall, unit: metal_units.UnitId, mm: root.MathMode, split_k: u32, aligned_n: bool) QmmPlan {
     return .{
-        .unit = qmmPlainUnit(call.dtype),
+        .unit = unit,
         .accum_unit = qmmAccumUnit(call.dtype),
         .dtype = call.dtype,
-        .math_mode = .mlx_safe,
+        .math_mode = mm,
         .split_k = split_k,
         .bits = call.bits,
         .group_size = call.group_size,
@@ -3220,9 +3387,13 @@ const QmmF16NaxKernel = enum { nax_f16 };
 const QmmF16PlainKernel = enum { qmm_f16 };
 const QmvF16Kernel = enum { qmv_f16 };
 const QmvWideF16Kernel = enum { qmv_wide_f16 };
-const QmmFpKernel = enum { qmm_fp };
+const QmmFpRoute = enum { f32, f16, bf16 };
+const QmmFpNaxRoute = enum { f32, f16, bf16 };
+const QmmAllAffineRoute = enum { t, n, qmv0, qmv1, wide0, wide1 };
+const QmmAllAffineNaxRoute = enum { f32_0, f32_1, f16_0, f16_1, bf16_0, bf16_1 };
 const QmmDims = struct {
     mode: QuantMode = .affine,
+    b: u32 = 1,
     m: u32,
     n: u32,
     k: u32,
@@ -3601,56 +3772,254 @@ const QMV_WIDE_F16_KERNELS: [126][:0]const u8 = blk: {
     break :blk out;
 };
 
-const FP_MODES = [_]struct { name: []const u8, bits: u32 }{
-    .{ .name = "mxfp8", .bits = 8 },
-    .{ .name = "mxfp4", .bits = 4 },
+const FP_MODES = [_]struct { name: []const u8, gs: u32, bits: u32 }{
+    .{ .name = "mxfp8", .gs = 32, .bits = 8 },
+    .{ .name = "mxfp4", .gs = 32, .bits = 4 },
+    .{ .name = "nvfp4", .gs = 16, .bits = 4 },
 };
-const FP_TYPES = [_][]const u8{ "float", "float16_t", "bfloat16_t" };
+const ALL_AFFINE_BITS = [_]u32{ 1, 2, 3, 4, 5, 6, 8 };
 
-const QMM_ALL_FP_KERNELS: [128][:0]const u8 = blk: {
-    @setEvalBranchQuota(200_000);
-    var out: [128][:0]const u8 = undefined;
-    var i: usize = 0;
-    for (FP_TYPES) |ts| {
+fn comptimeFpQmmKernels(comptime dt: FloatDType) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const ts = dt.typeString();
+        const extra_64x64: usize = switch (dt) {
+            .float32 => 0,
+            .float16 => 8,
+            .bfloat16 => 4,
+        };
+        const total = 106 + extra_64x64;
+        var out: [total][:0]const u8 = undefined;
+        var i: usize = 0;
         for (FP_MODES) |fm| {
             for ([_]u32{ 0, 1 }) |al| {
-                out[i] = std.fmt.comptimePrint("{s}_qmm_t_{s}_gs_32_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ fm.name, ts, fm.bits, al });
-                out[i + 1] = std.fmt.comptimePrint("{s}_qmm_t_splitk_{s}_gs_32_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ fm.name, ts, fm.bits, al });
-                i += 2;
-            }
-            out[i] = std.fmt.comptimePrint("{s}_qmm_n_{s}_gs_32_b_{d}_hgs_0_alN_0_batch_0_bm_32_bn_32", .{ fm.name, ts, fm.bits });
-            out[i + 1] = std.fmt.comptimePrint("{s}_qvm_{s}_gs_32_b_{d}_hgs_0_batch_0", .{ fm.name, ts, fm.bits });
-            out[i + 2] = std.fmt.comptimePrint("{s}_qvm_splitk_{s}_gs_32_b_{d}_hgs_0_spk_8", .{ fm.name, ts, fm.bits });
-            out[i + 3] = std.fmt.comptimePrint("{s}_qvm_splitk_{s}_gs_32_b_{d}_hgs_0_spk_32", .{ fm.name, ts, fm.bits });
-            out[i + 4] = std.fmt.comptimePrint("{s}_qmv_{s}_gs_32_b_{d}_hgs_0_batch_0_pr_0_r_4", .{ fm.name, ts, fm.bits });
-            out[i + 5] = std.fmt.comptimePrint("{s}_qmv_fast_{s}_gs_32_b_{d}_hgs_0_batch_0_pr_0_r_4", .{ fm.name, ts, fm.bits });
-            out[i + 6] = std.fmt.comptimePrint("{s}_qmv_fast_{s}_gs_32_b_{d}_hgs_0_batch_0_pr_1_r_4", .{ fm.name, ts, fm.bits });
-            i += 7;
-            for (2..6) |nv| {
-                out[i] = std.fmt.comptimePrint("{s}_qmv_wide_{s}_gs_32_b_{d}_hgs_0_nv_{d}_kl_16_batch_0", .{ fm.name, ts, fm.bits, nv });
+                for ([_]u32{ 0, 1 }) |bat| {
+                    out[i] = std.fmt.comptimePrint("{s}_qmm_t_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_32_bn_32", .{ fm.name, ts, fm.gs, fm.bits, al, bat });
+                    i += 1;
+                }
+                out[i] = std.fmt.comptimePrint("{s}_qmm_t_splitk_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ fm.name, ts, fm.gs, fm.bits, al });
                 i += 1;
             }
-            for ([_]u32{ 4, 8 }) |wk| {
-                for ([_]u32{ 1, 2 }) |tm| {
-                    out[i] = std.fmt.comptimePrint("{s}_qmv_mma_{s}_gs_32_b_{d}_hgs_0_wk_{d}_bn_16_tm_{d}", .{ fm.name, ts, fm.bits, wk, tm });
+            for ([_]u32{ 0, 1 }) |bat| {
+                out[i] = std.fmt.comptimePrint("{s}_qmm_n_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_{d}_bm_32_bn_32", .{ fm.name, ts, fm.gs, fm.bits, bat });
+                out[i + 1] = std.fmt.comptimePrint("{s}_qvm_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}", .{ fm.name, ts, fm.gs, fm.bits, bat });
+                out[i + 2] = std.fmt.comptimePrint("{s}_qmv_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_0_r_4", .{ fm.name, ts, fm.gs, fm.bits, bat });
+                out[i + 3] = std.fmt.comptimePrint("{s}_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_0_r_4", .{ fm.name, ts, fm.gs, fm.bits, bat });
+                out[i + 4] = std.fmt.comptimePrint("{s}_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_1_r_4", .{ fm.name, ts, fm.gs, fm.bits, bat });
+                i += 5;
+                for (2..6) |nv| {
+                    out[i] = std.fmt.comptimePrint("{s}_qmv_wide_{s}_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_16_batch_{d}", .{ fm.name, ts, fm.gs, fm.bits, nv, bat });
+                    i += 1;
+                }
+                for ([_]u32{ 64, 128 }) |d| {
+                    out[i] = std.fmt.comptimePrint("{s}_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_{d}", .{ fm.name, ts, fm.gs, fm.bits, d, bat });
                     i += 1;
                 }
             }
-            for ([_]u32{ 64, 128 }) |d| {
-                out[i] = std.fmt.comptimePrint("{s}_qmv_quad_{s}_gs_32_b_{d}_d_{d}_batch_0", .{ fm.name, ts, fm.bits, d });
+            out[i] = std.fmt.comptimePrint("{s}_qvm_splitk_{s}_gs_{d}_b_{d}_hgs_0_spk_8", .{ fm.name, ts, fm.gs, fm.bits });
+            out[i + 1] = std.fmt.comptimePrint("{s}_qvm_splitk_{s}_gs_{d}_b_{d}_hgs_0_spk_32", .{ fm.name, ts, fm.gs, fm.bits });
+            i += 2;
+            for ([_]u32{ 4, 8 }) |wk| {
+                for ([_]u32{ 1, 2 }) |tm| {
+                    out[i] = std.fmt.comptimePrint("{s}_qmv_mma_{s}_gs_{d}_b_{d}_hgs_0_wk_{d}_bn_16_tm_{d}", .{ fm.name, ts, fm.gs, fm.bits, wk, tm });
+                    i += 1;
+                }
+            }
+        }
+        // Narrow nvfp4 qmv_fast (r=2).
+        for ([_]u32{ 0, 1 }) |bat| {
+            for ([_]u32{ 0, 1 }) |pr| {
+                out[i] = std.fmt.comptimePrint("nvfp4_qmv_fast_{s}_gs_16_b_4_hgs_0_batch_{d}_pr_{d}_r_2", .{ ts, bat, pr });
                 i += 1;
             }
         }
+        // 64x64 Fp4HalfLoader specializations.
+        if (dt == .float16) {
+            for ([_]u32{ 0, 1 }) |al| {
+                for ([_]u32{ 0, 1 }) |bat| {
+                    out[i] = std.fmt.comptimePrint("mxfp4_qmm_t_float16_t_gs_32_b_4_hgs_0_alN_{d}_batch_{d}_bm_64_bn_64", .{ al, bat });
+                    out[i + 1] = std.fmt.comptimePrint("nvfp4_qmm_t_float16_t_gs_16_b_4_hgs_0_alN_{d}_batch_{d}_bm_64_bn_64", .{ al, bat });
+                    i += 2;
+                }
+            }
+        } else if (dt == .bfloat16) {
+            for ([_]u32{ 0, 1 }) |al| {
+                for ([_]u32{ 0, 1 }) |bat| {
+                    out[i] = std.fmt.comptimePrint("nvfp4_qmm_t_bfloat16_t_gs_16_b_4_hgs_0_alN_{d}_batch_{d}_bm_64_bn_64", .{ al, bat });
+                    i += 1;
+                }
+            }
+        }
+        std.debug.assert(i == out.len);
+        const final = out;
+        return &final;
     }
-    out[i] = "mxfp4_qmm_t_float16_t_gs_32_b_4_hgs_0_alN_0_batch_0_bm_64_bn_64";
-    out[i + 1] = "mxfp4_qmm_t_float16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64";
-    i += 2;
-    std.debug.assert(i == out.len);
-    break :blk out;
-};
+}
+
+fn comptimeFpQmmNaxKernels(comptime dt: FloatDType) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const ts = dt.typeString();
+        const extra_staged: usize = if (dt == .float32) 0 else 9;
+        var out: [33 + extra_staged][:0]const u8 = undefined;
+        var i: usize = 0;
+        for (FP_MODES) |fm| {
+            for ([_]u32{ 32, 64 }) |bm| {
+                for ([_]u32{ 0, 1 }) |al| {
+                    for ([_]u32{ 0, 1 }) |bat| {
+                        out[i] = std.fmt.comptimePrint("{s}_qmm_t_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_{d}_bn_64_wm_2_wn_2", .{ fm.name, ts, fm.gs, fm.bits, al, bat, bm });
+                        i += 1;
+                    }
+                }
+                out[i] = std.fmt.comptimePrint("{s}_qmm_t_nax_splitk_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_{d}_bn_64_wm_2_wn_2", .{ fm.name, ts, fm.gs, fm.bits, bm });
+                i += 1;
+            }
+            out[i] = std.fmt.comptimePrint("{s}_qmv_nax_{s}_gs_{d}_b_{d}_hgs_0_wk_8_bn_32", .{ fm.name, ts, fm.gs, fm.bits });
+            i += 1;
+            if (dt != .float32) {
+                out[i] = std.fmt.comptimePrint("{s}_qmm_t_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ fm.name, ts, fm.gs, fm.bits });
+                out[i + 1] = std.fmt.comptimePrint("{s}_qmm_t_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1", .{ fm.name, ts, fm.gs, fm.bits });
+                out[i + 2] = std.fmt.comptimePrint("{s}_qmm_t_nax_splitk_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ fm.name, ts, fm.gs, fm.bits });
+                i += 3;
+            }
+        }
+        std.debug.assert(i == out.len);
+        const final = out;
+        return &final;
+    }
+}
+
+fn comptimeAllAffineQmmTKernels(comptime dt: FloatDType) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const ts = dt.typeString();
+        var out: [126][:0]const u8 = undefined;
+        var i: usize = 0;
+        for (F32_GROUP_SIZES) |gs| {
+            for (ALL_AFFINE_BITS) |b| {
+                for ([_]u32{ 0, 1 }) |al| {
+                    for ([_]u32{ 0, 1 }) |bat| {
+                        out[i] = std.fmt.comptimePrint("affine_qmm_t_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_32_bn_32", .{ ts, gs, b, al, bat });
+                        i += 1;
+                    }
+                    out[i] = std.fmt.comptimePrint("affine_qmm_t_splitk_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ ts, gs, b, al });
+                    i += 1;
+                }
+            }
+        }
+        std.debug.assert(i == out.len);
+        const final = out;
+        return &final;
+    }
+}
+
+fn comptimeAllAffineQmmNKernels(comptime dt: FloatDType) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const ts = dt.typeString();
+        var out: [126][:0]const u8 = undefined;
+        var i: usize = 0;
+        for (F32_GROUP_SIZES) |gs| {
+            for (ALL_AFFINE_BITS) |b| {
+                for ([_]u32{ 0, 1 }) |bat| {
+                    out[i] = std.fmt.comptimePrint("affine_qmm_n_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_{d}_bm_32_bn_32", .{ ts, gs, b, bat });
+                    out[i + 1] = std.fmt.comptimePrint("affine_qvm_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}", .{ ts, gs, b, bat });
+                    i += 2;
+                }
+                out[i] = std.fmt.comptimePrint("affine_qvm_splitk_{s}_gs_{d}_b_{d}_hgs_0_spk_8", .{ ts, gs, b });
+                out[i + 1] = std.fmt.comptimePrint("affine_qvm_splitk_{s}_gs_{d}_b_{d}_hgs_0_spk_32", .{ ts, gs, b });
+                i += 2;
+            }
+        }
+        std.debug.assert(i == out.len);
+        const final = out;
+        return &final;
+    }
+}
+
+fn comptimeAllAffineQmvKernels(comptime dt: FloatDType, comptime bat: u32) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const ts = dt.typeString();
+        var out: [105][:0]const u8 = undefined;
+        var i: usize = 0;
+        for (F32_GROUP_SIZES) |gs| {
+            for (ALL_AFFINE_BITS) |b| {
+                out[i] = std.fmt.comptimePrint("affine_qmv_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_0_r_4", .{ ts, gs, b, bat });
+                out[i + 1] = std.fmt.comptimePrint("affine_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_0_r_4", .{ ts, gs, b, bat });
+                out[i + 2] = std.fmt.comptimePrint("affine_qmv_fast_{s}_gs_{d}_b_{d}_hgs_0_batch_{d}_pr_1_r_4", .{ ts, gs, b, bat });
+                out[i + 3] = std.fmt.comptimePrint("affine_qmv_quad_{s}_gs_{d}_b_{d}_d_64_batch_{d}", .{ ts, gs, b, bat });
+                out[i + 4] = std.fmt.comptimePrint("affine_qmv_quad_{s}_gs_{d}_b_{d}_d_128_batch_{d}", .{ ts, gs, b, bat });
+                i += 5;
+            }
+        }
+        std.debug.assert(i == out.len);
+        const final = out;
+        return &final;
+    }
+}
+
+fn comptimeAllAffineQmvWideKernels(comptime dt: FloatDType, comptime bat: u32) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const ts = dt.typeString();
+        var out: [147][:0]const u8 = undefined;
+        var i: usize = 0;
+        for (F32_GROUP_SIZES) |gs| {
+            for (ALL_AFFINE_BITS) |b| {
+                for (2..9) |nv| {
+                    out[i] = std.fmt.comptimePrint("affine_qmv_wide_{s}_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_{d}", .{ ts, gs, b, nv, bat });
+                    i += 1;
+                }
+            }
+        }
+        std.debug.assert(i == out.len);
+        const final = out;
+        return &final;
+    }
+}
+
+fn comptimeAllAffineNaxKernels(comptime dt: FloatDType, comptime bat: u32) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const ts = dt.typeString();
+        const extra: usize = if (bat == 0) 42 else if (dt == .float32) 0 else 21;
+        var out: [105 + extra][:0]const u8 = undefined;
+        var i: usize = 0;
+        for (F32_GROUP_SIZES) |gs| {
+            for (ALL_AFFINE_BITS) |b| {
+                for ([_]u32{ 32, 64 }) |bm| {
+                    for ([_]u32{ 0, 1 }) |al| {
+                        out[i] = std.fmt.comptimePrint("affine_qmm_t_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_{d}_bm_{d}_bn_64_wm_2_wn_2", .{ ts, gs, b, al, bat, bm });
+                        i += 1;
+                    }
+                }
+                out[i] = std.fmt.comptimePrint("affine_qmm_n_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_0_batch_{d}_bm_64_bn_64_wm_2_wn_2", .{ ts, gs, b, bat });
+                i += 1;
+                if (bat == 0) {
+                    if (dt == .float32) {
+                        out[i] = std.fmt.comptimePrint("affine_qmm_t_nax_splitk_float_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_32_bn_64_wm_2_wn_2", .{ gs, b });
+                        out[i + 1] = std.fmt.comptimePrint("affine_qmm_t_nax_splitk_float_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2_wn_2", .{ gs, b });
+                        i += 2;
+                    } else {
+                        out[i] = std.fmt.comptimePrint("affine_qmm_t_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ ts, gs, b });
+                        out[i + 1] = std.fmt.comptimePrint("affine_qmm_t_nax_splitk_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ ts, gs, b });
+                        i += 2;
+                    }
+                } else if (dt != .float32) {
+                    out[i] = std.fmt.comptimePrint("affine_qmm_t_nax_{s}_gs_{d}_b_{d}_hgs_0_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1", .{ ts, gs, b });
+                    i += 1;
+                }
+            }
+        }
+        std.debug.assert(i == out.len);
+        const final = out;
+        return &final;
+    }
+}
 
 fn qmmDims(facts: *const op_contract.Facts(QmmArg), d: QmmDims) op_contract.Error!op_contract.Need(QmmArg, QmmDims) {
-    if (d.m == 0 or d.n == 0 or d.k == 0 or d.split_k == 0) return error.InvalidShape;
+    if (d.b == 0 or d.m == 0 or d.n == 0 or d.k == 0 or d.split_k == 0) return error.InvalidShape;
     // Transposed split-K partitions K evenly; non-transposed qvm_splitk handles a ragged final block.
     if (d.transpose and d.k % d.split_k != 0) return error.InvalidShape;
     const expected_dt = d.dtype.toDType();
@@ -3669,13 +4038,31 @@ fn qmmDims(facts: *const op_contract.Facts(QmmArg), d: QmmDims) op_contract.Erro
     const q_axis: u32 = if (d.transpose) d.k else d.n;
     if (q_axis % d.group_size != 0) return error.InvalidShape;
     const groups = try op_contract.checkedMulU64(w_rows, q_axis / d.group_size);
+    const bmn = try op_contract.checkedMulU64(d.b, try op_contract.checkedMulU64(d.m, d.n));
     return .{ .dims = d, .elems = .init(.{
         .w = try op_contract.checkedMulU64(w_rows, @as(u64, q_axis) * d.bits / 32),
         .scales = groups,
         .biases = groups,
         .x = try op_contract.checkedMulU64(d.m, d.k),
-        .y = try op_contract.checkedMulU64(try op_contract.checkedMulU64(d.m, d.n), d.split_k),
+        .y = try op_contract.checkedMulU64(bmn, d.split_k),
     }) };
+}
+
+fn checkLast2RowContig(f: op_contract.ArgFacts) op_contract.Error!void {
+    if (f.ndim == 0) return error.InvalidShape;
+    for (0..f.ndim) |i| if (f.strides[i] < 0) return error.InvalidShape;
+    if (f.shape[f.ndim - 1] > 1 and f.strides[f.ndim - 1] != 1) return error.InvalidShape;
+    if (f.ndim >= 2 and f.shape[f.ndim - 2] > 1 and f.strides[f.ndim - 2] != f.shape[f.ndim - 1]) {
+        return error.InvalidShape;
+    }
+}
+
+fn qmmBatchedDims(facts: *const op_contract.Facts(QmmArg), d: QmmDims) op_contract.Error!op_contract.Need(QmmArg, QmmDims) {
+    try checkLast2RowContig(facts.get(.w).?);
+    try checkLast2RowContig(facts.get(.scales).?);
+    try checkLast2RowContig(facts.get(.biases).?);
+    try checkLast2RowContig(facts.get(.x).?);
+    return qmmDims(facts, d);
 }
 
 fn stockArg(comptime Kernel: type, role: op_contract.OperandRole, dtypes: op_contract.DTypeSet) op_contract.ArgContract(Kernel) {
@@ -3687,6 +4074,19 @@ fn stockArg(comptime Kernel: type, role: op_contract.OperandRole, dtypes: op_con
         .dtype_as = null,
         .layout = .initFill(.row_contiguous),
         .extent = .exact,
+        .in_place_with = null,
+    };
+}
+
+fn stockBatchedInputArg(comptime Kernel: type, dtypes: op_contract.DTypeSet) op_contract.ArgContract(Kernel) {
+    return .{
+        .role = .buffer_ro,
+        .required = true,
+        .rank = op_contract.Rank.any,
+        .dtypes = dtypes,
+        .dtype_as = null,
+        .layout = .initFill(.strided),
+        .extent = .at_least,
         .in_place_with = null,
     };
 }
@@ -3748,21 +4148,92 @@ const qmm_f16_plain_contract = qmmF16Contract(QmmF16PlainKernel, &QMM_F16_KERNEL
 const qmv_f16_contract = qmmF16Contract(QmvF16Kernel, &QMV_F16_KERNELS);
 const qmv_wide_f16_contract = qmmF16Contract(QmvWideF16Kernel, &QMV_WIDE_F16_KERNELS);
 
-fn qmmFpContract(comptime K: type, comptime kernels: []const [:0]const u8) op_contract.OpContract(QmmArg, K, QmmDims, QmmDims) {
+const qmm_fp_contract: op_contract.OpContract(QmmArg, QmmFpRoute, QmmDims, QmmDims) = .{
+    .args = .init(.{
+        .w = stockBatchedInputArg(QmmFpRoute, .only(.uint32)),
+        .scales = stockBatchedInputArg(QmmFpRoute, .only(.uint8)),
+        .biases = stockBatchedInputArg(QmmFpRoute, .only(.uint8)),
+        .x = stockBatchedInputArg(QmmFpRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+        .y = stockArg(QmmFpRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+    }),
+    .kernels = blk: {
+        @setEvalBranchQuota(2_000_000);
+        break :blk .init(.{
+            .f32 = comptimeFpQmmKernels(.float32),
+            .f16 = comptimeFpQmmKernels(.float16),
+            .bf16 = comptimeFpQmmKernels(.bfloat16),
+        });
+    },
+    .dims = qmmBatchedDims,
+};
+
+const qmm_fp_nax_contract: op_contract.OpContract(QmmArg, QmmFpNaxRoute, QmmDims, QmmDims) = .{
+    .args = .init(.{
+        .w = stockBatchedInputArg(QmmFpNaxRoute, .only(.uint32)),
+        .scales = stockBatchedInputArg(QmmFpNaxRoute, .only(.uint8)),
+        .biases = stockBatchedInputArg(QmmFpNaxRoute, .only(.uint8)),
+        .x = stockBatchedInputArg(QmmFpNaxRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+        .y = stockArg(QmmFpNaxRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+    }),
+    .kernels = .init(.{
+        .f32 = comptimeFpQmmNaxKernels(.float32),
+        .f16 = comptimeFpQmmNaxKernels(.float16),
+        .bf16 = comptimeFpQmmNaxKernels(.bfloat16),
+    }),
+    .dims = qmmBatchedDims,
+};
+
+fn makeQmmAllAffineContract(comptime dt: FloatDType) op_contract.OpContract(QmmArg, QmmAllAffineRoute, QmmDims, QmmDims) {
+    const dt_set = op_contract.DTypeSet.only(dt.toDType());
+    const y_set = if (dt == .float32) dt_set else op_contract.DTypeSet.fromSlice(&.{ dt.toDType(), .float32 });
     return .{
         .args = .init(.{
-            .w = stockArg(K, .buffer_ro, .only(.uint32)),
-            .scales = stockArg(K, .buffer_ro, .only(.uint8)),
-            .biases = stockArg(K, .buffer_ro, .only(.uint8)),
-            .x = stockArg(K, .buffer_ro, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
-            .y = stockArg(K, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+            .w = stockBatchedInputArg(QmmAllAffineRoute, .only(.uint32)),
+            .scales = stockBatchedInputArg(QmmAllAffineRoute, dt_set),
+            .biases = stockBatchedInputArg(QmmAllAffineRoute, dt_set),
+            .x = stockBatchedInputArg(QmmAllAffineRoute, dt_set),
+            .y = stockArg(QmmAllAffineRoute, .buffer_wo, y_set),
         }),
-        .kernels = .initFill(kernels),
-        .dims = qmmDims,
+        .kernels = blk: {
+            @setEvalBranchQuota(2_000_000);
+            break :blk .init(.{
+                .t = comptimeAllAffineQmmTKernels(dt),
+                .n = comptimeAllAffineQmmNKernels(dt),
+                .qmv0 = comptimeAllAffineQmvKernels(dt, 0),
+                .qmv1 = comptimeAllAffineQmvKernels(dt, 1),
+                .wide0 = comptimeAllAffineQmvWideKernels(dt, 0),
+                .wide1 = comptimeAllAffineQmvWideKernels(dt, 1),
+            });
+        },
+        .dims = qmmBatchedDims,
     };
 }
 
-const qmm_fp_contract = qmmFpContract(QmmFpKernel, &QMM_ALL_FP_KERNELS);
+const qmm_all_affine_f32_contract = makeQmmAllAffineContract(.float32);
+const qmm_all_affine_f16_contract = makeQmmAllAffineContract(.float16);
+const qmm_all_affine_bf16_contract = makeQmmAllAffineContract(.bfloat16);
+
+const qmm_all_affine_nax_contract: op_contract.OpContract(QmmArg, QmmAllAffineNaxRoute, QmmDims, QmmDims) = .{
+    .args = .init(.{
+        .w = stockBatchedInputArg(QmmAllAffineNaxRoute, .only(.uint32)),
+        .scales = stockBatchedInputArg(QmmAllAffineNaxRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+        .biases = stockBatchedInputArg(QmmAllAffineNaxRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+        .x = stockBatchedInputArg(QmmAllAffineNaxRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+        .y = stockArg(QmmAllAffineNaxRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
+    }),
+    .kernels = blk: {
+        @setEvalBranchQuota(2_000_000);
+        break :blk .init(.{
+            .f32_0 = comptimeAllAffineNaxKernels(.float32, 0),
+            .f32_1 = comptimeAllAffineNaxKernels(.float32, 1),
+            .f16_0 = comptimeAllAffineNaxKernels(.float16, 0),
+            .f16_1 = comptimeAllAffineNaxKernels(.float16, 1),
+            .bf16_0 = comptimeAllAffineNaxKernels(.bfloat16, 0),
+            .bf16_1 = comptimeAllAffineNaxKernels(.bfloat16, 1),
+        });
+    },
+    .dims = qmmBatchedDims,
+};
 
 const SplitKAccumArg = enum { partials, y };
 const SplitKAccumRoute = enum { accum_f16, accum_bf16, accum_f32, qvm_accum_f16 };
@@ -3830,6 +4301,7 @@ pub fn encodeQmm(
     });
     const dims: QmmDims = .{
         .mode = plan.mode,
+        .b = plan.batch_size,
         .m = m_rows,
         .n = @intCast(n),
         .k = @intCast(k),
@@ -3858,13 +4330,51 @@ pub fn encodeQmm(
             (try op_contract.validate(&qmv_wide_f16_contract, .qmv_wide_f16, &facts, dims)).ticket()
         else
             (try op_contract.validate(&qmv_f16_contract, .qmv_f16, &facts, dims)).ticket(),
-        .kg_ops_mlx_all_fp_quantized => (try op_contract.validate(&qmm_fp_contract, .qmm_fp, &facts, dims)).ticket(),
+        .kg_ops_mlx_all_fp_quantized => blk_fp: {
+            const r: QmmFpRoute = switch (plan.dtype) {
+                .float32 => .f32,
+                .float16 => .f16,
+                .bfloat16 => .bf16,
+            };
+            break :blk_fp (try op_contract.validate(&qmm_fp_contract, r, &facts, dims)).ticket();
+        },
+        .kg_ops_mlx_all_fp_quantized_nax => blk_fpn: {
+            const r: QmmFpNaxRoute = switch (plan.dtype) {
+                .float32 => .f32,
+                .float16 => .f16,
+                .bfloat16 => .bf16,
+            };
+            break :blk_fpn (try op_contract.validate(&qmm_fp_nax_contract, r, &facts, dims)).ticket();
+        },
+        .kg_ops_mlx_all_quantized => blk_aa: {
+            const r: QmmAllAffineRoute = if (!plan.transpose)
+                .n
+            else if (plan.is_qmv_wide)
+                (if (plan.batched) .wide1 else .wide0)
+            else if (!plan.takes_m)
+                (if (plan.batched) .qmv1 else .qmv0)
+            else
+                .t;
+            break :blk_aa switch (plan.dtype) {
+                .float32 => (try op_contract.validate(&qmm_all_affine_f32_contract, r, &facts, dims)).ticket(),
+                .float16 => (try op_contract.validate(&qmm_all_affine_f16_contract, r, &facts, dims)).ticket(),
+                .bfloat16 => (try op_contract.validate(&qmm_all_affine_bf16_contract, r, &facts, dims)).ticket(),
+            };
+        },
+        .kg_ops_mlx_all_quantized_nax => blk_aan: {
+            const r: QmmAllAffineNaxRoute = switch (plan.dtype) {
+                .float32 => if (plan.batched) .f32_1 else .f32_0,
+                .float16 => if (plan.batched) .f16_1 else .f16_0,
+                .bfloat16 => if (plan.batched) .bf16_1 else .bf16_0,
+            };
+            break :blk_aan (try op_contract.validate(&qmm_all_affine_nax_contract, r, &facts, dims)).ticket();
+        },
         else => return ext.Error.InvalidShape,
     };
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
 
-    // Pre-validate and pre-compile pass 2 for transposed split-K and f16 qvm_splitk before encoding pass 1.
-    const needs_f16_qvm_accum = plan.isQvmSplitK() and plan.dtype == .float16;
+    // Pre-validate and pre-compile pass 2 for transposed split-K and non-batched f16 qvm_splitk before encoding pass 1.
+    const needs_f16_qvm_accum = plan.isQvmSplitK() and plan.dtype == .float16 and !plan.batched;
     const needs_accum = (plan.transpose and plan.split_k > 1) or needs_f16_qvm_accum;
     const accum_route: SplitKAccumRoute = if (needs_f16_qvm_accum) .qvm_accum_f16 else switch (plan.dtype) {
         .float16 => .accum_f16,
@@ -3895,6 +4405,17 @@ pub fn encodeQmm(
         try enc.setTensor(dst, 3);
         try enc.setValue(i32, &k, 4);
         try enc.setValue(i32, &n, 5);
+        if (plan.batched) {
+            const x_bnd: i32 = @intCast(x.ndim - 2);
+            const w_bnd: i32 = @intCast(w.ndim - 2);
+            try enc.setValue(i32, &x_bnd, 6);
+            try enc.setValue([MAX_DIMS]i32, &x.shape, 7);
+            try enc.setValue([MAX_DIMS]i64, &x.strides, 8);
+            try enc.setValue(i32, &w_bnd, 9);
+            try enc.setValue([MAX_DIMS]i32, &w.shape, 10);
+            try enc.setValue([MAX_DIMS]i64, &w.strides, 11);
+            try enc.setValue([MAX_DIMS]i64, &scales.strides, 12);
+        }
         try enc.launchThreadgroups(ticket, plan.grid, plan.group_dims);
         return;
     }
@@ -3903,30 +4424,65 @@ pub fn encodeQmm(
     try enc.setTensor(dst, 4);
 
     if (plan.isQvmSplitK()) {
-        // quantized.cpp:826-937 (B == 1, 2-D w): split K into `split_k` partitions of `split_d`
-        // with a possibly shorter final block.
+        // quantized.cpp:826-937: split K into `split_k` partitions of `split_d`
+        // (works for both B == 1 and batched B > 1 by inserting `split_k` before last 2 dims).
         const split_d: i32 = @divTrunc(k + split_k - 1, split_k);
         const final_block_size: i32 = k - (split_k - 1) * split_d;
         const n_u32: u32 = @intCast(n);
         const w_packed_cols: i32 = @intCast((@as(u64, n_u32) * plan.bits) / 32);
         const s_cols: i32 = @intCast(n_u32 / plan.group_size);
-        const batch_ndims: i32 = 1;
-        const x_shape = [3]i32{ split_k, m, @divTrunc(k, split_k) };
-        const x_strides = [3]i64{ split_d, split_d, 1 };
-        const w_shape = [3]i32{ split_k, @divTrunc(k, split_k), w_packed_cols };
-        const w_strides = [3]i64{ @as(i64, split_d) * @as(i64, w_packed_cols), w_packed_cols, 1 };
-        const s_strides = [3]i64{ @as(i64, split_d) * @as(i64, s_cols), s_cols, 1 };
+        const x_orig_bnd: usize = if (plan.batched and x.ndim >= 2) x.ndim - 2 else 0;
+        const w_orig_bnd: usize = if (plan.batched and w.ndim >= 2) w.ndim - 2 else 0;
+        if (x_orig_bnd + 3 > MAX_DIMS or w_orig_bnd + 3 > MAX_DIMS) return ext.Error.InvalidShape;
+        const x_batch_ndims: i32 = @intCast(x_orig_bnd + 1);
+        const w_batch_ndims: i32 = @intCast(w_orig_bnd + 1);
+        var x_shape: [MAX_DIMS]i32 = @splat(0);
+        var x_strides: [MAX_DIMS]i64 = @splat(0);
+        for (0..x_orig_bnd) |bi| {
+            x_shape[bi] = x.shape[bi];
+            x_strides[bi] = x.strides[bi];
+        }
+        x_shape[x_orig_bnd] = split_k;
+        x_shape[x_orig_bnd + 1] = m;
+        x_shape[x_orig_bnd + 2] = @divTrunc(k, split_k);
+        x_strides[x_orig_bnd] = split_d;
+        x_strides[x_orig_bnd + 1] = split_d;
+        x_strides[x_orig_bnd + 2] = 1;
+
+        var w_shape: [MAX_DIMS]i32 = @splat(0);
+        var w_strides: [MAX_DIMS]i64 = @splat(0);
+        var s_strides: [MAX_DIMS]i64 = @splat(0);
+        var b_strides: [MAX_DIMS]i64 = @splat(0);
+        for (0..w_orig_bnd) |bi| {
+            w_shape[bi] = w.shape[bi];
+            w_strides[bi] = w.strides[bi];
+            s_strides[bi] = scales.strides[bi];
+            b_strides[bi] = biases.strides[bi];
+        }
+        w_shape[w_orig_bnd] = split_k;
+        w_shape[w_orig_bnd + 1] = @divTrunc(k, split_k);
+        w_shape[w_orig_bnd + 2] = w_packed_cols;
+        w_strides[w_orig_bnd] = @as(i64, split_d) * @as(i64, w_packed_cols);
+        w_strides[w_orig_bnd + 1] = w_packed_cols;
+        w_strides[w_orig_bnd + 2] = 1;
+        s_strides[w_orig_bnd] = @as(i64, split_d) * @as(i64, s_cols);
+        s_strides[w_orig_bnd + 1] = s_cols;
+        s_strides[w_orig_bnd + 2] = 1;
+        b_strides[w_orig_bnd] = @as(i64, split_d) * @as(i64, s_cols);
+        b_strides[w_orig_bnd + 1] = s_cols;
+        b_strides[w_orig_bnd + 2] = 1;
+
         try enc.setValue(i32, &split_d, 5);
         try enc.setValue(i32, &n, 6);
-        try enc.setValue(i32, &batch_ndims, 7);
-        try enc.setValue([3]i32, &x_shape, 8);
-        try enc.setValue([3]i64, &x_strides, 9);
-        try enc.setValue(i32, &batch_ndims, 10);
-        try enc.setValue([3]i32, &w_shape, 11);
-        try enc.setValue([3]i64, &w_strides, 12);
-        try enc.setValue([3]i64, &s_strides, 13);
+        try enc.setValue(i32, &x_batch_ndims, 7);
+        try enc.setValue([MAX_DIMS]i32, &x_shape, 8);
+        try enc.setValue([MAX_DIMS]i64, &x_strides, 9);
+        try enc.setValue(i32, &w_batch_ndims, 10);
+        try enc.setValue([MAX_DIMS]i32, &w_shape, 11);
+        try enc.setValue([MAX_DIMS]i64, &w_strides, 12);
+        try enc.setValue([MAX_DIMS]i64, &s_strides, 13);
         if (plan.mode == .affine) {
-            try enc.setValue([3]i64, &s_strides, 14);
+            try enc.setValue([MAX_DIMS]i64, &b_strides, 14);
             try enc.setValue(i32, &final_block_size, 15);
         } else {
             // `fp_qvm_splitk` has no `b_strides` parameter (`fp_quantized.h:1807-1823`).
@@ -3953,7 +4509,34 @@ pub fn encodeQmm(
 
     try enc.setValue(i32, &k, 5);
     try enc.setValue(i32, &n, 6);
-    if (plan.takes_m) try enc.setValue(i32, &m, 7);
+    var slot: u32 = 7;
+    if (plan.takes_m) {
+        try enc.setValue(i32, &m, slot);
+        slot += 1;
+    }
+    if (plan.batched) {
+        if (x.ndim < 3 or w.ndim < 3) return ext.Error.InvalidShape;
+        const x_bnd: i32 = @intCast(x.ndim - 2);
+        const w_bnd: i32 = @intCast(w.ndim - 2);
+        try enc.setValue(i32, &x_bnd, slot);
+        slot += 1;
+        try enc.setValue([MAX_DIMS]i32, &x.shape, slot);
+        slot += 1;
+        try enc.setValue([MAX_DIMS]i64, &x.strides, slot);
+        slot += 1;
+        try enc.setValue(i32, &w_bnd, slot);
+        slot += 1;
+        try enc.setValue([MAX_DIMS]i32, &w.shape, slot);
+        slot += 1;
+        try enc.setValue([MAX_DIMS]i64, &w.strides, slot);
+        slot += 1;
+        try enc.setValue([MAX_DIMS]i64, &scales.strides, slot);
+        slot += 1;
+        if (plan.mode == .affine) {
+            try enc.setValue([MAX_DIMS]i64, &biases.strides, slot);
+            slot += 1;
+        }
+    }
     const partition_stride: i32 = if (needs_accum) std.math.mul(i32, m, n) catch return ext.Error.InvalidShape else 0;
     if (needs_accum) {
         const k_partition = @divExact(k, split_k);

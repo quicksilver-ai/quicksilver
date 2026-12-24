@@ -598,6 +598,15 @@ pub const Tensor = struct {
         return next;
     }
 
+    /// Adopt the physical backing (`tensor_loc` stripped of any patch tag, and `owner`) from `src`
+    /// without re-applying `byte_offset` to `host_ptr`.
+    pub fn adoptBacking(self: Tensor, src: Tensor) Tensor {
+        var next = self;
+        next.tensor_loc = src.tensor_loc.clearPatch();
+        next.owner = src.owner;
+        return next;
+    }
+
     /// Tag this tensor with dynamic replay patch slot `id` (`rel_offset = 0`).
     /// Refuses host-only `.host` tensors with `Error.UnsupportedOperation`.
     pub fn withPatch(self: Tensor, id: u16) Error!Tensor {

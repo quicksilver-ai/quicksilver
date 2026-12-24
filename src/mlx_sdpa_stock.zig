@@ -64,9 +64,13 @@ pub fn supportsSteelHeadDim(D: u32) bool {
     };
 }
 
+pub fn supportsSteelHeadDimPair(D: u32, V_D: u32) bool {
+    return (D == 96 and V_D == 64) or (D == V_D and supportsSteelHeadDim(D));
+}
+
 /// Single owner of non-NAX Stock MLX 0.33.0 `attention` (`full_steel`) tile parameters.
-pub fn planFullSteel(info: device.DeviceInfo, dt: types.DType, D: u32) ?FullSteelParams {
-    if (!supportsSteelHeadDim(D)) return null;
+pub fn planFullSteelPair(info: device.DeviceInfo, dt: types.DType, D: u32, V_D: u32) ?FullSteelParams {
+    if (!supportsSteelHeadDimPair(D, V_D)) return null;
     const arch_size = mlx_nax_sdpa.stockArchChar(info);
     const bk: u32 = if (D == 256 and dt != .float32 and arch_size == 'd')
         32
@@ -80,6 +84,10 @@ pub fn planFullSteel(info: device.DeviceInfo, dt: types.DType, D: u32) ?FullStee
         .wm = 4,
         .wn = if (D == 256) 2 else 1,
     };
+}
+
+pub fn planFullSteel(info: device.DeviceInfo, dt: types.DType, D: u32) ?FullSteelParams {
+    return planFullSteelPair(info, dt, D, D);
 }
 
 /// Single owner of non-NAX Stock MLX 0.33.0 `attention_split` (`split_steel`) tile/block parameters.
@@ -230,8 +238,8 @@ pub fn planStockSdpaF16F32(
         .vector_2pass => blk_v2: {
             const csl = is_causal and shape.qL > 1;
             const blocks = mlx_nax_sdpa.stockSdpa2PassBlocks(mlx_nax_sdpa.stockArchChar(info), gqa, shape.qL, shape.kL, window_size, is_causal);
-            const gqa_dims = (gqa == 8 and (shape.D == 64 or shape.D == 128)) or
-                ((gqa == 12 or gqa == 16) and shape.D == 128);
+            const gqa_dims = (shape.D == shape.V_D) and ((gqa == 8 and (shape.D == 64 or shape.D == 128)) or
+                ((gqa == 12 or gqa == 16) and shape.D == 128));
             const use_gqa_p1 = !has_arr_mask and !has_sinks and window_size <= 0 and
                 shape.qL == 1 and shape.kL >= 8192 and gqa_dims;
             break :blk_v2 .{ .vector_2pass = .{
@@ -249,7 +257,7 @@ pub fn planStockSdpaF16F32(
             } };
         },
         .full_nax => blk_fn: {
-            if (shape.D == 512) break :blk_fn .unfused;
+            if (shape.D == 512 or (shape.D != shape.V_D and !(shape.D == 96 and shape.V_D == 64))) break :blk_fn .unfused;
             const dsplit = (shape.D == 256);
             break :blk_fn .{ .full_nax = .{
                 .bq = 64,
@@ -263,7 +271,7 @@ pub fn planStockSdpaF16F32(
             ops.recordSdpaStockUnavailable(.full_nax_pad96);
             break :blk_pad96 .unfused;
         },
-        .full_steel => if (planFullSteel(info, shape.dtype, shape.D)) |fs| .{ .full_steel = fs } else .unfused,
+        .full_steel => if (planFullSteelPair(info, shape.dtype, shape.D, shape.V_D)) |fs| .{ .full_steel = fs } else .unfused,
     };
 }
 
@@ -369,7 +377,22 @@ fn getUnitPso(
     return cache.getOrCompileStaticFc(dev, .msl, metal_units.get(unit_id).source, fn_name_z, mm, fc);
 }
 
-fn vector1PassName(dt: types.DType, D: u32) Error![:0]const u8 {
+fn vector1PassName(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .float16 => "sdpa_vector_float16_t_96_64",
+            .float32 => "sdpa_vector_float_96_64",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D == 192 and V_D == 128) {
+        return switch (dt) {
+            .float16 => "sdpa_vector_float16_t_192_128",
+            .float32 => "sdpa_vector_float_192_128",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
         .float16 => switch (D) {
             64 => "sdpa_vector_float16_t_64_64",
@@ -391,7 +414,22 @@ fn vector1PassName(dt: types.DType, D: u32) Error![:0]const u8 {
     };
 }
 
-fn vector2Pass1Name(dt: types.DType, D: u32) Error![:0]const u8 {
+fn vector2Pass1Name(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .float16 => "sdpa_vector_2pass_1_float16_t_96_64",
+            .float32 => "sdpa_vector_2pass_1_float_96_64",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D == 192 and V_D == 128) {
+        return switch (dt) {
+            .float16 => "sdpa_vector_2pass_1_float16_t_192_128",
+            .float32 => "sdpa_vector_2pass_1_float_192_128",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
         .float16 => switch (D) {
             64 => "sdpa_vector_2pass_1_float16_t_64_64",
@@ -579,7 +617,15 @@ fn splitSteelName(dt: types.DType, bq: u32, bk: u32, D: u32, wm: u32, wn: u32) E
     };
 }
 
-fn fullNaxName(dt: types.DType, D: u32, bool_mask: bool) Error![:0]const u8 {
+fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .float16 => if (bool_mask) "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            .float32 => if (bool_mask) "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
         .float16 => switch (D) {
             64 => if (bool_mask) "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_" else "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskfloat16",
@@ -599,7 +645,16 @@ fn fullNaxName(dt: types.DType, D: u32, bool_mask: bool) Error![:0]const u8 {
     };
 }
 
-fn fullSteelName(dt: types.DType, bk: u32, D: u32, bool_mask: bool) Error![:0]const u8 {
+fn fullSteelName(dt: types.DType, bk: u32, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .bfloat16 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
+            .float16 => if (bool_mask) "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            .float32 => if (bool_mask) "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
         .bfloat16 => switch (D) {
             64 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
@@ -646,6 +701,20 @@ fn fullSteelName(dt: types.DType, bk: u32, D: u32, bool_mask: bool) Error![:0]co
 pub const StockVec1PArg = enum(u8) { q, k, v, mask, sinks, o };
 pub const StockVec1PRoute = enum(u8) { metal = 0 };
 
+fn validateBaseSdpa4DAsym(
+    q: op_contract.ArgFacts,
+    k: op_contract.ArgFacts,
+    v: op_contract.ArgFacts,
+    o: op_contract.ArgFacts,
+    sinks_opt: ?op_contract.ArgFacts,
+) op_contract.Error!op_contract.SdpaDims {
+    const d = try op_contract.sdpaDimsAsym(q, k, v, o);
+    if (sinks_opt) |sf| {
+        if (sf.shape[0] != @as(i32, @intCast(d.HQ))) return error.InvalidShape;
+    }
+    return d;
+}
+
 fn validateBaseSdpa4D(
     q: op_contract.ArgFacts,
     k: op_contract.ArgFacts,
@@ -664,7 +733,7 @@ fn vec1PDims(
     facts: *const op_contract.Facts(StockVec1PArg),
     _: void,
 ) op_contract.Error!op_contract.Need(StockVec1PArg, op_contract.SdpaDims) {
-    const d = try validateBaseSdpa4D(
+    const d = try validateBaseSdpa4DAsym(
         facts.get(.q) orelse return error.InvalidShape,
         facts.get(.k) orelse return error.InvalidShape,
         facts.get(.v) orelse return error.InvalidShape,
@@ -676,10 +745,10 @@ fn vec1PDims(
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .mask = if (facts.get(.mask) != null) 1 else 0,
             .sinks = if (facts.get(.sinks) != null) d.HQ else 0,
-            .o = d.q_elems,
+            .o = d.o_elems,
         }),
     };
 }
@@ -701,13 +770,17 @@ pub const sdpa_stock_vec1p_contract: op_contract.OpContract(
     .kernels = .init(.{
         .metal = &.{
             "sdpa_vector_float16_t_64_64",
+            "sdpa_vector_float16_t_96_64",
             "sdpa_vector_float16_t_96_96",
             "sdpa_vector_float16_t_128_128",
+            "sdpa_vector_float16_t_192_128",
             "sdpa_vector_float16_t_192_192",
             "sdpa_vector_float16_t_256_256",
             "sdpa_vector_float_64_64",
+            "sdpa_vector_float_96_64",
             "sdpa_vector_float_96_96",
             "sdpa_vector_float_128_128",
+            "sdpa_vector_float_192_128",
             "sdpa_vector_float_192_192",
             "sdpa_vector_float_256_256",
         },
@@ -722,7 +795,7 @@ fn vec2PDims(
     facts: *const op_contract.Facts(StockVec2PArg),
     blocks: u32,
 ) op_contract.Error!op_contract.Need(StockVec2PArg, op_contract.SdpaDims) {
-    const d = try validateBaseSdpa4D(
+    const d = try validateBaseSdpa4DAsym(
         facts.get(.q) orelse return error.InvalidShape,
         facts.get(.k) orelse return error.InvalidShape,
         facts.get(.v) orelse return error.InvalidShape,
@@ -733,19 +806,19 @@ fn vec2PDims(
     const bh = try op_contract.checkedMulU64(d.B, d.HQ);
     const bhsq = try op_contract.checkedMulU64(bh, d.SQ);
     const need_sm = try op_contract.checkedMulU64(bhsq, blocks);
-    const need_po = try op_contract.checkedMulU64(need_sm, d.D);
+    const need_po = try op_contract.checkedMulU64(need_sm, d.V_D);
     return .{
         .dims = d,
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .mask = if (facts.get(.mask) != null) 1 else 0,
             .sinks = if (facts.get(.sinks) != null) d.HQ else 0,
             .partial_o = need_po,
             .sums = need_sm,
             .maxs = need_sm,
-            .o = d.q_elems,
+            .o = d.o_elems,
         }),
     };
 }
@@ -770,8 +843,10 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
     .kernels = .init(.{
         .metal = &.{
             "sdpa_vector_2pass_1_float16_t_64_64",
+            "sdpa_vector_2pass_1_float16_t_96_64",
             "sdpa_vector_2pass_1_float16_t_96_96",
             "sdpa_vector_2pass_1_float16_t_128_128",
+            "sdpa_vector_2pass_1_float16_t_192_128",
             "sdpa_vector_2pass_1_float16_t_192_192",
             "sdpa_vector_2pass_1_float16_t_256_256",
             "sdpa_vector_2pass_1_float16_t_256_256_tk1",
@@ -785,8 +860,10 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_2_float16_t_192",
             "sdpa_vector_2pass_2_float16_t_256",
             "sdpa_vector_2pass_1_float_64_64",
+            "sdpa_vector_2pass_1_float_96_64",
             "sdpa_vector_2pass_1_float_96_96",
             "sdpa_vector_2pass_1_float_128_128",
+            "sdpa_vector_2pass_1_float_192_128",
             "sdpa_vector_2pass_1_float_192_192",
             "sdpa_vector_2pass_1_float_256_256",
             "sdpa_vector_2pass_1_float_192_192_tk1",
@@ -872,6 +949,8 @@ pub const BF16_FULL_STEEL_KERNELS = [_][:0]const u8{
     "steel_attention_bfloat16_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_",
     "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
     "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_",
     "steel_attention_bfloat16_bq32_bk16_bd128_bv128_wm4_wn1_maskbfloat16",
     "steel_attention_bfloat16_bq32_bk16_bd128_bv128_wm4_wn1_maskbool_",
     "steel_attention_bfloat16_bq32_bk16_bd192_bv192_wm4_wn1_maskbfloat16",
@@ -956,7 +1035,7 @@ fn fullDims(
     facts: *const op_contract.Facts(StockFullArg),
     _: void,
 ) op_contract.Error!op_contract.Need(StockFullArg, op_contract.SdpaDims) {
-    const d = try validateBaseSdpa4D(
+    const d = try validateBaseSdpa4DAsym(
         facts.get(.q) orelse return error.InvalidShape,
         facts.get(.k) orelse return error.InvalidShape,
         facts.get(.v) orelse return error.InvalidShape,
@@ -968,10 +1047,10 @@ fn fullDims(
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .mask = if (facts.get(.mask) != null) 1 else 0,
             .sinks = if (facts.get(.sinks) != null) d.HQ else 0,
-            .o = d.q_elems,
+            .o = d.o_elems,
         }),
     };
 }
@@ -996,6 +1075,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
             "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
+            "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float16_bq64_bk32_bd128_bv128_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_dsplit_float16_bq64_bk32_bd256_bv256_wm4_wn2_maskfloat16",
@@ -1004,6 +1085,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float32_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
             "steel_attention_float32_bq64_bk32_bd96_bv96_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
+            "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float32_bq64_bk32_bd128_bv128_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_dsplit_float32_bq64_bk32_bd256_bv256_wm4_wn2_maskfloat32",
@@ -1018,6 +1101,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float16_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_",
             "steel_attention_float16_bq32_bk32_bd96_bv96_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_",
+            "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float16_bq32_bk16_bd128_bv128_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq32_bk16_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_float16_bq32_bk16_bd192_bv192_wm4_wn1_maskfloat16",
@@ -1034,6 +1119,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float32_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_",
             "steel_attention_float32_bq32_bk32_bd96_bv96_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_",
+            "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float32_bq32_bk16_bd128_bv128_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq32_bk16_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_float32_bq32_bk16_bd192_bv192_wm4_wn1_maskfloat32",
@@ -1074,6 +1161,7 @@ pub fn vector1PassFits(
     cache: *PipelineCache,
     dt: types.DType,
     D: u32,
+    V_D: u32,
     csl: bool,
     has_mask: bool,
     bool_mask: bool,
@@ -1083,7 +1171,7 @@ pub fn vector1PassFits(
 ) Error!bool {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     const unit_id = try vectorUnitId(dt);
-    const fn_name = try vector1PassName(dt, D);
+    const fn_name = try vector1PassName(dt, D, V_D);
     const fc = buildVectorFc(has_mask, bool_mask, csl, has_sinks, null, window_size);
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
     return pso.maxTotalThreadsPerThreadgroup() >= 1024;
@@ -1124,7 +1212,7 @@ pub fn dispatchVector1Pass(
     const has_sinks = (sinks_opt != null);
 
     const unit_id = try vectorUnitId(q.dtype);
-    const fn_name = try vector1PassName(q.dtype, d.D);
+    const fn_name = try vector1PassName(q.dtype, d.D, d.V_D);
     const fc = buildVectorFc(has_mask, bool_mask, csl, has_sinks, null, window_size);
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
     const tg_threads = try ops.mlxRequiredThreadgroupThreads(pso, 1024);
@@ -1217,13 +1305,13 @@ pub fn dispatchVector2Pass(
     const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
 
     const unit_id = try vectorUnitId(q.dtype);
-    const p2_name = try vector2Pass2Name(q.dtype, d.D);
+    const p2_name = try vector2Pass2Name(q.dtype, d.V_D);
     const pso2 = try getUnitPso(dev, cache, unit_id, p2_name, caller, &.none);
     const p2_tg = try ops.mlxRequiredThreadgroupThreads(pso2, 1024);
 
     const ticket = val.ticket();
 
-    if (use_gqa_p1 and !has_mask and !has_sinks and window_size <= 0 and d.SQ == 1) {
+    if (use_gqa_p1 and d.D == d.V_D and !has_mask and !has_sinks and window_size <= 0 and d.SQ == 1) {
         if (vector2Pass1GqaName(q.dtype, gqa, d.D)) |gqa_name| {
             const pso1 = try getUnitPso(dev, cache, unit_id, gqa_name, caller, &.none);
             try enc.bindPipeline(ticket, pso1);
@@ -1255,9 +1343,9 @@ pub fn dispatchVector2Pass(
 
     const fc = buildVectorFc(has_mask, bool_mask, csl, has_sinks, blocks_i32, window_size);
     const req_threads: u32 = 32 * gqa * d.SQ;
-    const p1_name = try vector2Pass1Name(q.dtype, d.D);
+    const p1_name = try vector2Pass1Name(q.dtype, d.D, d.V_D);
     var pso1 = try getUnitPso(dev, cache, unit_id, p1_name, caller, &fc);
-    if (req_threads > pso1.maxTotalThreadsPerThreadgroup()) {
+    if (d.D == d.V_D and req_threads > pso1.maxTotalThreadsPerThreadgroup()) {
         if (vector2Pass1Tk1Name(q.dtype, d.D)) |tk1_name| {
             pso1 = try getUnitPso(dev, cache, unit_id, tk1_name, caller, &fc);
         }
@@ -1490,9 +1578,9 @@ pub fn dispatchFull(
 
     const unit_id = try steelUnitId(q.dtype, is_nax);
     const fn_name = if (is_nax)
-        try fullNaxName(q.dtype, d.D, bool_mask)
+        try fullNaxName(q.dtype, d.D, d.V_D, bool_mask)
     else
-        try fullSteelName(q.dtype, bk, d.D, bool_mask);
+        try fullSteelName(q.dtype, bk, d.D, d.V_D, bool_mask);
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
 
     const ticket = val.ticket();

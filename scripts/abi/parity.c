@@ -8883,6 +8883,149 @@ static void f_fft_1369(const row *r) {
     release(x);
 }
 
+static int cls_omlx_lazy_astype_take(mlx_vector_array *out, const mlx_vector_array in, void *payload) {
+    (void)payload;
+    mlx_array x=mlx_array_new(), same=mlx_array_new(), idx0=mlx_array_new(), taken=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_astype(&same,x,MLX_FLOAT32,s));
+    OK(mlx_zeros(&idx0,NULL,0,MLX_INT32,s));
+    OK(mlx_take_axis(&taken,same,idx0,0,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(taken);
+    release(taken); release(idx0); release(same); release(x);
+    return 0;
+}
+
+static int cls_omlx_lazy_sg_chain(mlx_vector_array *out, const mlx_vector_array in, void *payload) {
+    (void)payload;
+    mlx_array x=mlx_array_new(), sg=mlx_array_new(), rsh=mlx_array_new(), ab=mlx_array_new();
+    mlx_array dbl=mlx_array_new(), nrm=mlx_array_new(), esl=mlx_array_new(), cat=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_stop_gradient(&sg,x,s));
+    OK(mlx_reshape(&rsh,sg,(int[]){1,3},2,s));
+    OK(mlx_abs(&ab,rsh,s));
+    OK(mlx_add(&dbl,ab,ab,s));
+    OK(mlx_fast_rms_norm(&nrm,dbl,none,1e-5f,s));
+    OK(mlx_slice(&esl,nrm,(int[]){0,0},2,(int[]){0,3},2,(int[]){1,1},2,s));
+    mlx_vector_array cv=mlx_vector_array_new_data((mlx_array[]){nrm,esl},2);
+    OK(mlx_concatenate_axis(&cat,cv,0,s));
+    OK(mlx_vector_array_free(cv));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(cat);
+    release(cat); release(esl); release(nrm); release(dbl);
+    release(ab); release(rsh); release(sg); release(x);
+    return 0;
+}
+
+// oMLX full-suite Class A (lazy compiled same-dtype views, empty views), Class B3 (0 vs 1 broadcast),
+// Class B1 (asymmetric SDPA V_D != D), and Class B2 (1-bit affine & N-D batched quantized_matmul).
+static void f_omlx_suite_1369(const row *r) {
+    int p=r->param;
+    if(p==0||p==1) {
+        mlx_array x=mlx_array_new();
+        OK(mlx_ones(&x,(int[]){3},1,MLX_FLOAT32,s));
+        mlx_closure raw=mlx_closure_new_func_payload(p==0 ? cls_omlx_lazy_astype_take : cls_omlx_lazy_sg_chain,NULL,NULL);
+        mlx_closure comp={0};
+        OK(mlx_compile(&comp,raw,false));
+        OK(mlx_closure_free(raw));
+        mlx_vector_array iv=mlx_vector_array_new_value(x), ov=mlx_vector_array_new();
+        OK(mlx_closure_apply(&ov,comp,iv));
+        RUN(mlx_vector_array_get(&y,ov,0));
+        OK(mlx_vector_array_free(ov)); OK(mlx_vector_array_free(iv));
+        OK(mlx_closure_free(comp)); release(x);
+    } else if(p==2) {
+        mlx_array ez=mlx_array_new(), rv=mlx_array_new(), bv=mlx_array_new();
+        OK(mlx_zeros(&ez,(int[]){0,4},2,MLX_FLOAT32,s));
+        OK(mlx_reshape(&rv,ez,(int[]){0},1,s));
+        OK(mlx_broadcast_to(&bv,ez,(int[]){2,0,4},3,s));
+        int32_t meta[6]={
+            (int32_t)mlx_array_ndim(rv), mlx_array_dim(rv,0),
+            (int32_t)mlx_array_ndim(bv), mlx_array_dim(bv,0), mlx_array_dim(bv,1), mlx_array_dim(bv,2),
+        };
+        emit_ints(r->id,meta,6);
+        release(bv); release(rv); release(ez);
+    } else if(p==3||p==4) {
+        mlx_array a0=mlx_array_new(), i1=mlx_array_new(), o1=mlx_array_new();
+        OK(mlx_zeros(&a0,(int[]){1,0,4},3,MLX_FLOAT32,s));
+        OK(mlx_zeros(&i1,(int[]){2,1,2},3,MLX_INT32,s));
+        if(p==3) {
+            mlx_array a1=mlx_array_new(), i0=mlx_array_new(), o2=mlx_array_new();
+            OK(mlx_zeros(&a1,(int[]){2,1,4},3,MLX_FLOAT32,s));
+            OK(mlx_zeros(&i0,(int[]){1,0,2},3,MLX_INT32,s));
+            OK(mlx_take_along_axis(&o1,a0,i1,2,s));
+            OK(mlx_take_along_axis(&o2,a1,i0,2,s));
+            int32_t dims[6]={
+                mlx_array_dim(o1,0), mlx_array_dim(o1,1), mlx_array_dim(o1,2),
+                mlx_array_dim(o2,0), mlx_array_dim(o2,1), mlx_array_dim(o2,2),
+            };
+            emit_ints(r->id,dims,6);
+            release(o2); release(i0); release(a1);
+        } else {
+            mlx_array v1=mlx_array_new();
+            OK(mlx_zeros(&v1,(int[]){2,1,2},3,MLX_FLOAT32,s));
+            OK(mlx_put_along_axis(&o1,a0,i1,v1,2,s));
+            int32_t dims[3]={ mlx_array_dim(o1,0), mlx_array_dim(o1,1), mlx_array_dim(o1,2) };
+            emit_ints(r->id,dims,3);
+            release(v1);
+        }
+        release(o1); release(i1); release(a0);
+    } else if(p>=5&&p<=10) {
+        static const struct { mlx_dtype dt; int sq,sk,d,vd; bool causal; } tcs[6]={
+            { MLX_BFLOAT16, 4, 8, 63, 64, false },
+            { MLX_BFLOAT16, 4, 8, 256, 128, true },
+            { MLX_BFLOAT16, 1, 16, 192, 128, false },
+            { MLX_FLOAT16, 2, 16, 96, 64, true },
+            { MLX_BFLOAT16, 16, 16, 96, 64, true },
+            { MLX_FLOAT32, 16, 16, 96, 64, false },
+        };
+        int idx=p-5;
+        mlx_array q=make_with(tcs[idx].dt,(int[]){1,2,tcs[idx].sq,tcs[idx].d},4,17+p,signed_value);
+        mlx_array k=make_with(tcs[idx].dt,(int[]){1,2,tcs[idx].sk,tcs[idx].d},4,29+p,signed_value);
+        mlx_array v=make_with(tcs[idx].dt,(int[]){1,2,tcs[idx].sk,tcs[idx].vd},4,43+p,signed_value);
+        float scale=(float)(1.0/sqrt((double)tcs[idx].d));
+        RUN(sdpa_call(q,k,v,scale,tcs[idx].causal ? "causal" : "",none,none,false));
+        release(v); release(k); release(q);
+    } else if(p==11) {
+        mlx_array w=make_with(MLX_FLOAT16,(int[]){32,128},2,19,bf16_hashed_value);
+        mlx_array x=make_with(MLX_FLOAT16,(int[]){1,128},2,23,signed_value);
+        mlx_array part[3];
+        if(quantize_affine(r,w,1,64,part)) {
+            RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],true,(mlx_optional_int){64,true},(mlx_optional_int){1,true},"affine",s));
+        }
+        release_parts(part); release(x); release(w);
+    } else if(p==12||p==13) {
+        bool tr=(p==12);
+        mlx_array w=make_with(MLX_BFLOAT16,(int[]){4,32,64},3,31+p,bf16_hashed_value);
+        mlx_array x=make_with(MLX_BFLOAT16,tr ? (int[]){1,1,28,64} : (int[]){1,1,6,32},4,47+p,signed_value);
+        mlx_array part[3];
+        if(quantize_affine(r,w,4,64,part)) {
+            RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],tr,(mlx_optional_int){64,true},(mlx_optional_int){4,true},"affine",s));
+        }
+        release_parts(part); release(x); release(w);
+    } else if(p==14) {
+        mlx_array w=make_with(MLX_FLOAT32,(int[]){2,2,1,15,32},5,53,bf16_hashed_value);
+        mlx_array x=make_with(MLX_FLOAT32,(int[]){2,2,2,3,32},5,59,signed_value);
+        mlx_array part[3];
+        if(quantize_affine(r,w,4,32,part)) {
+            RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],true,(mlx_optional_int){32,true},(mlx_optional_int){4,true},"affine",s));
+        }
+        release_parts(part); release(x); release(w);
+    } else {
+        int m=(p==16) ? 1 : 0; // 0=mxfp8, 1=mxfp4
+        bool tr=(p!=17);
+        mlx_array w=make_with(MLX_BFLOAT16,(int[]){4,32,64},3,61+p,bf16_hashed_value);
+        mlx_array x=make_with(MLX_BFLOAT16,tr ? (int[]){1,1,8,64} : (int[]){1,1,6,32},4,71+p,signed_value);
+        mlx_vector_array qv=mlx_vector_array_new();
+        OK(mlx_quantize(&qv,w,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),none,s));
+        mlx_array pw=mlx_array_new(), sw=mlx_array_new();
+        OK(mlx_vector_array_get(&pw,qv,0));
+        OK(mlx_vector_array_get(&sw,qv,1));
+        OK(mlx_vector_array_free(qv));
+        RUN(mlx_quantized_matmul(&y,x,pw,sw,none,tr,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),s));
+        release(sw); release(pw); release(x); release(w);
+    }
+}
+
 // Runtime invariants on both providers: asserts only. GPU names, handles and allocation counters
 // are process-specific; the compared rows are in cases.inc.
 static void runtime_checks(void) {

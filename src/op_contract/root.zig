@@ -464,7 +464,8 @@ pub fn dimU32(f: ArgFacts, axis: usize) Error!u32 {
     return checkedDimU32(f.shape[axis]);
 }
 
-/// Shared validated 4D GQA SDPA dimensions (`Q/O [B, HQ, SQ, D]`, `K/V [B, HKV, SK, D]`).
+/// Shared validated 4D GQA SDPA dimensions (`Q [B, HQ, SQ, D]`, `K [B, HKV, SK, D]`,
+/// `V [B, HKV, SK, V_D]`, `O [B, HQ, SQ, V_D]`).
 pub const SdpaDims = struct {
     B: u32,
     HQ: u32,
@@ -472,14 +473,17 @@ pub const SdpaDims = struct {
     SQ: u32,
     SK: u32,
     D: u32,
+    V_D: u32,
     q_elems: u64,
     k_elems: u64,
+    v_elems: u64,
+    o_elems: u64,
 };
 
-/// Shared SDPA shape validator: verifies 4D `Q/O [B, HQ, SQ, D]` and `K/V [B, HKV, SK, D]`
-/// relations (`HKV > 0`, `HKV` divides `HQ`, matching batch/head/seq/head_dim extents)
-/// and checked element counts without wrapping arithmetic.
-pub fn sdpaDims(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!SdpaDims {
+/// Shared asymmetric SDPA shape validator: verifies 4D `Q [B, HQ, SQ, D]`, `K [B, HKV, SK, D]`,
+/// `V [B, HKV, SK, V_D]`, `O [B, HQ, SQ, V_D]` (`HKV > 0`, `HKV` divides `HQ`, matching batch/head/seq
+/// extents, `Q/K` last dim `D`, `V/O` last dim `V_D`) and checked element counts.
+pub fn sdpaDimsAsym(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!SdpaDims {
     if (qf.ndim != 4 or kf.ndim != 4 or vf.ndim != 4 or of.ndim != 4) return Error.InvalidShape;
 
     const B = try checkedDimU32(qf.shape[0]);
@@ -488,14 +492,17 @@ pub fn sdpaDims(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!Sd
     const D = try checkedDimU32(qf.shape[3]);
     const HKV = try checkedPosDimU32(kf.shape[1]);
     const SK = try checkedDimU32(kf.shape[2]);
+    const V_D = try checkedDimU32(vf.shape[3]);
 
     if ((HQ % HKV) != 0) return Error.InvalidShape;
     if (kf.shape[0] != qf.shape[0] or kf.shape[3] != qf.shape[3]) return Error.InvalidShape;
-    if (!std.mem.eql(i32, vf.shape[0..4], kf.shape[0..4])) return Error.InvalidShape;
-    if (!std.mem.eql(i32, of.shape[0..4], qf.shape[0..4])) return Error.InvalidShape;
+    if (!std.mem.eql(i32, vf.shape[0..3], kf.shape[0..3])) return Error.InvalidShape;
+    if (!std.mem.eql(i32, of.shape[0..3], qf.shape[0..3]) or of.shape[3] != vf.shape[3]) return Error.InvalidShape;
 
     const q_elems = try checkedElemCount(qf);
     const k_elems = try checkedElemCount(kf);
+    const v_elems = try checkedElemCount(vf);
+    const o_elems = try checkedElemCount(of);
 
     return .{
         .B = B,
@@ -504,9 +511,19 @@ pub fn sdpaDims(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!Sd
         .SQ = SQ,
         .SK = SK,
         .D = D,
+        .V_D = V_D,
         .q_elems = q_elems,
         .k_elems = k_elems,
+        .v_elems = v_elems,
+        .o_elems = o_elems,
     };
+}
+
+/// Shared symmetric SDPA shape validator: verifies `sdpaDimsAsym` plus `V_D == D`.
+pub fn sdpaDims(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!SdpaDims {
+    const d = try sdpaDimsAsym(qf, kf, vf, of);
+    if (d.V_D != d.D) return Error.InvalidShape;
+    return d;
 }
 
 /// True iff `f.byte_offset` is a multiple of `alignment` (`alignment > 0`).
@@ -676,12 +693,12 @@ pub fn isExactSameView(a: ArgFacts, b: ArgFacts) bool {
 
 /// Comptime structural check for an `OpContract` declaration.
 pub fn assertValidDecl(comptime contract_ptr: anytype) void {
-    @setEvalBranchQuota(100_000);
     const Contract = @typeInfo(@TypeOf(contract_ptr)).pointer.child;
     const Arg = Contract.ArgType;
     const Route = Contract.RouteType;
     const arg_vals = std.enums.values(Arg);
     const route_vals = std.enums.values(Route);
+    @setEvalBranchQuota(100_000 * @as(u32, @intCast(@max(@as(usize, 1), route_vals.len))));
     const contract = contract_ptr.*;
 
     if (arg_vals.len > 255) @compileError("OpContract supports at most 255 arguments");
@@ -750,9 +767,10 @@ pub fn validate(
     const contract = contract_ptr.*;
 
     const route_kernel_ids: std.enums.EnumArray(Route, []const u64) = comptime blk: {
-        @setEvalBranchQuota(100_000);
+        const routes = std.enums.values(Route);
+        @setEvalBranchQuota(100_000 * @as(u32, @intCast(@max(@as(usize, 1), routes.len))));
         var arr: std.enums.EnumArray(Route, []const u64) = undefined;
-        for (std.enums.values(Route)) |r| {
+        for (routes) |r| {
             arr.set(r, comptimeKernelIds(contract.kernels.get(r)));
         }
         break :blk arr;

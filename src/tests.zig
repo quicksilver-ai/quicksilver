@@ -15913,7 +15913,7 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
         try std.testing.expectEqualStrings("mxfp8_qvm_splitk_bfloat16_t_gs_32_b_8_hgs_0_spk_32", sr.routeQmm(c).stock.kernel_name.slice());
     }
 
-    // 7. NAX devices (`supports_nax=true`) keep exact Layer-1 chooseQmm and decline to legacy_fallback in Layer-2.
+    // 7. NAX devices (`supports_nax=true`) route directly to Stock MLX's `.kg_ops_mlx_all_fp_quantized{,_nax}` kernels (#1468 Row 1).
     {
         var c = base_m4;
         c.supports_nax = true;
@@ -15922,24 +15922,26 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
         c.n = 1024;
         c.k = 128;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_t_nax, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        const pn = sr.routeQmm(c).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pn.unit);
+        try std.testing.expectEqualStrings("mxfp4_qmm_t_nax_bfloat16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pn.kernel_name.slice());
 
         c.m = 1;
         c.n = 64;
         c.k = 64;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_quad, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        try std.testing.expectEqualStrings("mxfp4_qmv_quad_bfloat16_t_gs_32_b_4_d_64_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
 
         c.m = 4;
         c.k = 256;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_wide, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        try std.testing.expectEqualStrings("mxfp4_qmv_wide_bfloat16_t_gs_32_b_4_hgs_0_nv_4_kl_16_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
 
         c.transpose = false;
         c.m = 8;
         c.k = 64;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_n, std.meta.activeTag(sr.chooseQmm(c)));
-        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+        try std.testing.expectEqualStrings("mxfp4_qmm_n_bfloat16_t_gs_32_b_4_hgs_0_alN_0_batch_0_bm_32_bn_32", sr.routeQmm(c).stock.kernel_name.slice());
     }
 }
 
@@ -17521,4 +17523,119 @@ test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_sh
     try std.testing.expectEqualSlices(i32, &.{1}, c_scalar.shape[0..c_scalar.ndim]);
     try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[0][0..c_scalar.ndim]);
     try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[1][0..c_scalar.ndim]);
+}
+
+test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM and asymmetric SDPA V_D != D routing" {
+    const sr = qs.mlx.stock_route;
+
+    // 1. 1-bit affine routes to `.kg_ops_mlx_all_quantized{,_nax}` across vector & matrix paths.
+    {
+        var c: sr.QmmCall = .{
+            .mode = .affine,
+            .dtype = .float16,
+            .bits = 1,
+            .group_size = 64,
+            .transpose = true,
+            .m = 1,
+            .n = 32,
+            .k = 128,
+            .x_offset = 0,
+            .w_offset = 0,
+            .supports_nax = true,
+            .arch_gen = 17,
+            .arch_size = 's',
+            .gpu_cores = 40,
+        };
+        const pq = sr.routeQmm(c).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized, pq.unit);
+        try std.testing.expectEqualStrings("affine_qmv_quad_float16_t_gs_64_b_1_d_128_batch_0", pq.kernel_name.slice());
+
+        c.m = 64;
+        c.n = 128;
+        c.k = 256;
+        const pnax = sr.routeQmm(c).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized_nax, pnax.unit);
+        try std.testing.expectEqualStrings("affine_qmm_t_nax_float16_t_gs_64_b_1_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pnax.kernel_name.slice());
+    }
+
+    // 2. Batched (`b > 1`, `non_batched = false`) affine & FP routes emit `batch_1` kernels.
+    {
+        const cb: sr.QmmCall = .{
+            .mode = .affine,
+            .dtype = .bfloat16,
+            .bits = 4,
+            .group_size = 64,
+            .transpose = true,
+            .b = 4,
+            .non_batched = false,
+            .m = 28,
+            .n = 32,
+            .k = 64,
+            .x_offset = 0,
+            .w_offset = 0,
+            .supports_nax = true,
+            .arch_gen = 17,
+            .arch_size = 's',
+            .gpu_cores = 40,
+        };
+        const pb = sr.routeQmm(cb).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized, pb.unit);
+        try std.testing.expect(pb.batched);
+        try std.testing.expectEqual(@as(u32, 4), pb.batch_size);
+        try std.testing.expectEqualStrings("affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_1", pb.kernel_name.slice());
+
+        var cf = cb;
+        cf.mode = .mxfp8;
+        cf.bits = 8;
+        cf.group_size = 32;
+        cf.m = 64;
+        cf.n = 64;
+        cf.k = 128;
+        const pfnax = sr.routeQmm(cf).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pfnax.unit);
+        try std.testing.expect(pfnax.batched);
+        try std.testing.expectEqualStrings("mxfp8_qmm_t_nax_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1", pfnax.kernel_name.slice());
+
+        var cnv = cf;
+        cnv.mode = .nvfp4;
+        cnv.bits = 4;
+        cnv.group_size = 16;
+        cnv.b = 1;
+        cnv.non_batched = true;
+        cnv.m = 4;
+        cnv.n = 64;
+        cnv.k = 128;
+        const pnv = sr.routeQmm(cnv).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, pnv.unit);
+        try std.testing.expectEqualStrings("nvfp4_qmv_quad_bfloat16_t_gs_16_b_4_d_128_batch_0", pnv.kernel_name.slice());
+    }
+
+    // 3. Asymmetric SDPA `V_D != D` routing: `(96, 64)` & `(192, 128)` fused; `(63, 64)` & `(256, 128)` unfused.
+    {
+        var dev_nax: qs.DeviceInfo = .{
+            .backend = .metal,
+            .matrix_accel = .apple_nax,
+        };
+        const arch = "applegpu_g17s";
+        @memcpy(dev_nax.arch_name_buf[0..arch.len], arch);
+        dev_nax.arch_name_len = arch.len;
+
+        const r_96_64_vec = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 1, .kL = 16, .D = 96, .V_D = 64, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, r_96_64_vec.available);
+
+        const r_96_64_full = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 16, .kL = 16, .D = 96, .V_D = 64, .dtype = .bfloat16 }, true, false, false, -1, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax_stock, r_96_64_full.available);
+
+        const r_192_128_vec = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 1, .kL = 16, .D = 192, .V_D = 128, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, r_192_128_vec.available);
+
+        const r_192_128_full = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 16, .kL = 16, .D = 192, .V_D = 128, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, r_192_128_full.available);
+
+        const r_63_64 = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 4, .kL = 8, .D = 63, .V_D = 64, .dtype = .bfloat16 }, false, false, false, -1, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, r_63_64.available);
+
+        const r_256_128 = qs.ops.sdpaMlxMapWithOpts(dev_nax, .{ .B = 1, .H = 2, .kvH = 2, .qL = 4, .kL = 8, .D = 256, .V_D = 128, .dtype = .bfloat16 }, true, false, false, -1, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, r_256_128.available);
+    }
 }

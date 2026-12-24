@@ -381,15 +381,19 @@ fn getStockSdpaVectorBf16Pso(
 
 const STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS = [_][:0]const u8{
     "sdpa_vector_bfloat16_t_64_64",
+    "sdpa_vector_bfloat16_t_96_64",
     "sdpa_vector_bfloat16_t_96_96",
     "sdpa_vector_bfloat16_t_128_128",
+    "sdpa_vector_bfloat16_t_192_128",
     "sdpa_vector_bfloat16_t_256_256",
 };
 
 const STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS = [_][:0]const u8{
     "sdpa_vector_2pass_1_bfloat16_t_64_64",
+    "sdpa_vector_2pass_1_bfloat16_t_96_64",
     "sdpa_vector_2pass_1_bfloat16_t_96_96",
     "sdpa_vector_2pass_1_bfloat16_t_128_128",
+    "sdpa_vector_2pass_1_bfloat16_t_192_128",
     "sdpa_vector_2pass_1_bfloat16_t_256_256",
     "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1",
     "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
@@ -402,7 +406,10 @@ const STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS = [_][:0]const u8{
     "sdpa_vector_2pass_2_bfloat16_t_256",
 };
 
-fn stockSdpaVector1PassNameBf16(D: u32) ?[:0]const u8 {
+fn stockSdpaVector1PassNameBf16Pair(D: u32, V_D: u32) ?[:0]const u8 {
+    if (D == 96 and V_D == 64) return "sdpa_vector_bfloat16_t_96_64";
+    if (D == 192 and V_D == 128) return "sdpa_vector_bfloat16_t_192_128";
+    if (D != V_D) return null;
     return switch (D) {
         64 => "sdpa_vector_bfloat16_t_64_64",
         96 => "sdpa_vector_bfloat16_t_96_96",
@@ -412,7 +419,10 @@ fn stockSdpaVector1PassNameBf16(D: u32) ?[:0]const u8 {
     };
 }
 
-fn stockSdpaVector2Pass1NameBf16(D: u32) ?[:0]const u8 {
+fn stockSdpaVector2Pass1NameBf16Pair(D: u32, V_D: u32) ?[:0]const u8 {
+    if (D == 96 and V_D == 64) return "sdpa_vector_2pass_1_bfloat16_t_96_64";
+    if (D == 192 and V_D == 128) return "sdpa_vector_2pass_1_bfloat16_t_192_128";
+    if (D != V_D) return null;
     return switch (D) {
         64 => "sdpa_vector_2pass_1_bfloat16_t_64_64",
         96 => "sdpa_vector_2pass_1_bfloat16_t_96_96",
@@ -420,6 +430,14 @@ fn stockSdpaVector2Pass1NameBf16(D: u32) ?[:0]const u8 {
         256 => "sdpa_vector_2pass_1_bfloat16_t_256_256",
         else => null,
     };
+}
+
+fn stockSdpaVector1PassNameBf16(D: u32) ?[:0]const u8 {
+    return stockSdpaVector1PassNameBf16Pair(D, D);
+}
+
+fn stockSdpaVector2Pass1NameBf16(D: u32) ?[:0]const u8 {
+    return stockSdpaVector2Pass1NameBf16Pair(D, D);
 }
 
 fn stockSdpaVector2Pass1GqaNameBf16(gqa: u32, D: u32) ?[:0]const u8 {
@@ -461,8 +479,12 @@ pub fn stockSdpaVectorShapeOk(HQ: u32, HKV: u32, SQ: u32, SK: u32) bool {
     return @as(u64, HQ / HKV) * @as(u64, SQ) <= 32;
 }
 
+pub fn supportsStockSdpaVectorBf16Pair(D: u32, V_D: u32) bool {
+    return stockSdpaVector1PassNameBf16Pair(D, V_D) != null;
+}
+
 pub fn supportsStockSdpaVectorBf16(D: u32) bool {
-    return stockSdpaVector1PassNameBf16(D) != null;
+    return supportsStockSdpaVectorBf16Pair(D, D);
 }
 
 fn canUseStockSdpaVectorUnmasked(
@@ -472,7 +494,7 @@ fn canUseStockSdpaVectorUnmasked(
     causal_offset: u32,
 ) bool {
     if (!stockSdpaVectorShapeOk(d.HQ, d.HKV, d.SQ, d.SK)) return false;
-    if (stockSdpaVector1PassNameBf16(d.D) == null) return false;
+    if (stockSdpaVector1PassNameBf16Pair(d.D, d.V_D) == null) return false;
     if (!stockSdpaVectorKvStridesOk(d, dims)) return false;
     if (is_causal and causal_offset != d.SK - d.SQ) return false;
     if (d.SK > std.math.maxInt(i32) or d.HQ > std.math.maxInt(i32)) return false;
@@ -5519,15 +5541,15 @@ fn sdpaCoreDims(
     return sdpaCoreDimsMaxD(qf, kf, vf, of, 256);
 }
 
-fn sdpaCoreDimsMaxD(
+fn sdpaCoreDimsAsymMaxD(
     qf: op_contract.ArgFacts,
     kf: op_contract.ArgFacts,
     vf: op_contract.ArgFacts,
     of: op_contract.ArgFacts,
     max_d: u32,
 ) op_contract.Error!SdpaValidatedDims {
-    const sd = try op_contract.sdpaDims(qf, kf, vf, of);
-    if (sd.D == 0 or sd.D > max_d) return error.InvalidShape;
+    const sd = try op_contract.sdpaDimsAsym(qf, kf, vf, of);
+    if (sd.D == 0 or sd.D > max_d or sd.V_D == 0 or sd.V_D > max_d) return error.InvalidShape;
     if (kf.strides[0] < 0 or kf.strides[1] < 0 or kf.strides[2] < 0) return error.InvalidShape;
     if (vf.strides[0] < 0 or vf.strides[1] < 0 or vf.strides[2] < 0) return error.InvalidShape;
     return .{
@@ -5539,6 +5561,18 @@ fn sdpaCoreDimsMaxD(
         .v_sh = @intCast(vf.strides[1]),
         .v_ss = @intCast(vf.strides[2]),
     };
+}
+
+fn sdpaCoreDimsMaxD(
+    qf: op_contract.ArgFacts,
+    kf: op_contract.ArgFacts,
+    vf: op_contract.ArgFacts,
+    of: op_contract.ArgFacts,
+    max_d: u32,
+) op_contract.Error!SdpaValidatedDims {
+    const dims = try sdpaCoreDimsAsymMaxD(qf, kf, vf, of, max_d);
+    if (dims.sdpa.V_D != dims.sdpa.D) return error.InvalidShape;
+    return dims;
 }
 
 fn denseSdpaDims(
@@ -5634,7 +5668,7 @@ fn dispatchDenseSdpaKernel(
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
 
     if (caller == .mlx_abi and canUseStockSdpaVectorUnmasked(d, dims, is_causal, causal_offset)) {
-        const fn_name_z = stockSdpaVector1PassNameBf16(d.D).?;
+        const fn_name_z = stockSdpaVector1PassNameBf16Pair(d.D, d.V_D).?;
         var fc: device.FnConstants = .{};
         fc.putBool(20, false) catch unreachable; // has_mask
         fc.putBool(21, false) catch unreachable; // query_transposed
@@ -5673,6 +5707,7 @@ fn dispatchDenseSdpaKernel(
         return;
     }
 
+    if (d.V_D != d.D) return Error.UnsupportedOperation;
     const params: QsSdpaParams = .{
         .B = d.B,
         .HQ = d.HQ,
@@ -5789,13 +5824,13 @@ fn denseSdpa2PassDims(
     const kf = facts.get(.k) orelse return error.InvalidShape;
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
-    const base = try sdpaCoreDims(qf, kf, vf, of);
+    const base = try sdpaCoreDimsAsymMaxD(qf, kf, vf, of, 256);
     const d = base.sdpa;
 
     const b_hq = try op_contract.checkedMulU64(d.B, d.HQ);
     const bh_sq = try op_contract.checkedMulU64(b_hq, d.SQ);
     const ml_need = try op_contract.checkedMulU64(bh_sq, blocks);
-    const po_need = try op_contract.checkedMulU64(ml_need, d.D);
+    const po_need = try op_contract.checkedMulU64(ml_need, d.V_D);
 
     const gqa = d.HQ / d.HKV;
     const tg_y: u32 = if (gqa > 0 and gqa <= 16) gqa else 1;
@@ -5815,11 +5850,11 @@ fn denseSdpa2PassDims(
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .partial_o = po_need,
             .partial_m = ml_need,
             .partial_l = ml_need,
-            .out = d.q_elems,
+            .out = d.o_elems,
         }),
     };
 }
@@ -5949,11 +5984,11 @@ fn dispatchDenseSdpa2PassMetal(
         const v_sh_u64: u64 = val.dims.base.v_sh;
         const v_ss_u64: u64 = val.dims.base.v_ss;
         const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
-        const p2_name = stockSdpaVector2Pass2NameBf16(d.D).?;
+        const p2_name = stockSdpaVector2Pass2NameBf16(d.V_D).?;
 
         // Stock MLX `sdpa_vector_2pass_1_gqa`: single-token unmasked/no-sinks/no-window decode
         // with SK >= 8192 and (G == 8 && D in {64, 128}) || (G in {12, 16} && D == 128).
-        const use_gqa_p1 = (d.SQ == 1 and d.SK >= 8192 and stockSdpaVector2Pass1GqaNameBf16(gqa, d.D) != null);
+        const use_gqa_p1 = (d.D == d.V_D and d.SQ == 1 and d.SK >= 8192 and stockSdpaVector2Pass1GqaNameBf16(gqa, d.D) != null);
         if (use_gqa_p1) {
             const gqa_name = stockSdpaVector2Pass1GqaNameBf16(gqa, d.D).?;
             const pso1 = try getStockSdpaVectorBf16Pso(dev, cache, gqa_name, caller, &.none);
@@ -5999,9 +6034,9 @@ fn dispatchDenseSdpa2PassMetal(
         fc.putInt32(27, -1) catch unreachable; // window_size
 
         const req_threads: u32 = @intCast(32 * gqa_sq);
-        const p1_name = stockSdpaVector2Pass1NameBf16(d.D).?;
+        const p1_name = stockSdpaVector2Pass1NameBf16Pair(d.D, d.V_D).?;
         var pso1 = try getStockSdpaVectorBf16Pso(dev, cache, p1_name, caller, &fc);
-        if (d.D == 256 and req_threads > pso1.max_tg_threads) {
+        if (d.D == 256 and d.V_D == 256 and req_threads > pso1.max_tg_threads) {
             pso1 = try getStockSdpaVectorBf16Pso(dev, cache, "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1", caller, &fc);
         }
         if (req_threads <= pso1.max_tg_threads) {
@@ -6035,6 +6070,7 @@ fn dispatchDenseSdpa2PassMetal(
         }
     }
 
+    if (d.V_D != d.D) return Error.UnsupportedOperation;
     const params: QsSdpaParams = .{
         .B = d.B,
         .HQ = d.HQ,
@@ -6252,6 +6288,7 @@ fn dispatchFlashSdpaPortableKernel(
     const d = dims.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
 
+    if (d.V_D != d.D) return Error.UnsupportedOperation;
     const params: QsSdpaParams = .{
         .B = d.B,
         .HQ = d.HQ,
@@ -6380,7 +6417,10 @@ fn sdpaContractDims(
     const kf = facts.get(.k) orelse return error.InvalidShape;
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
-    const dims = try sdpaCoreDims(qf, kf, vf, of);
+    const dims = if (s.route == .metal_decode)
+        try sdpaCoreDimsAsymMaxD(qf, kf, vf, of, 256)
+    else
+        try sdpaCoreDims(qf, kf, vf, of);
     if (s.route == .metal_prefill_nax) {
         _ = std.math.cast(i32, s.causal_offset) orelse return error.InvalidShape;
     }
@@ -6389,8 +6429,8 @@ fn sdpaContractDims(
         .elems = .init(.{
             .q = dims.sdpa.q_elems,
             .k = dims.sdpa.k_elems,
-            .v = dims.sdpa.k_elems,
-            .out = dims.sdpa.q_elems,
+            .v = dims.sdpa.v_elems,
+            .out = dims.sdpa.o_elems,
         }),
     };
 }
@@ -6948,7 +6988,8 @@ pub fn sdpaMlxMapWithOpts(
     const SQ = shape.qL;
     const SK = shape.kL;
     const D = shape.D;
-    if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or (HQ % HKV) != 0) return null;
+    const V_D = shape.V_D;
+    if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or V_D == 0 or (HQ % HKV) != 0) return null;
 
     const has_mask = is_causal or has_mask_arr;
     const has_extra = has_mask_arr or has_sinks or window_size > 0;
@@ -6972,23 +7013,29 @@ pub fn sdpaMlxMapWithOpts(
         .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) }
     else
         .vector;
-    const vec_extra_ok = if (has_extra) (supportsStockSdpaVectorBf16(D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
+    const vec_extra_ok = if (has_extra or V_D != D)
+        (supportsStockSdpaVectorBf16Pair(D, V_D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK))
+    else
+        D <= 256;
     const split_fallback: SdpaMlxBf16Kernel = if (vec_extra_ok and (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32))
         vector_fallback
     else
         .unfused;
-    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256 or has_extra) .unfused else .generic;
+    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256 or V_D != D or has_extra) .unfused else .generic;
 
     return switch (choice) {
         .unfused => .{ .available = .unfused },
-        .split_nax => if (mlx_nax_sdpa.supportsSplitNax(D))
+        .split_nax => if (V_D == D and mlx_nax_sdpa.supportsSplitNax(D))
             .{ .available = .{ .split_nax = mlx_nax_sdpa.splitNaxBlocksForInfo(info, B, HQ, HKV, SQ, SK) } }
         else
-            recordUnavailableSdpaChoice(.split_nax, if (D > 256) .unfused else split_fallback),
-        .split_metal => if (mlx_sdpa_stock.planSplitSteel(info, shape)) |sp|
-            .{ .available = .{ .split_steel = sp } }
+            recordUnavailableSdpaChoice(.split_nax, if (D > 256 or V_D != D) .unfused else split_fallback),
+        .split_metal => if (V_D == D)
+            (if (mlx_sdpa_stock.planSplitSteel(info, shape)) |sp|
+                .{ .available = .{ .split_steel = sp } }
+            else
+                recordUnavailableSdpaChoice(.split_metal, if (D > 256) .unfused else split_fallback))
         else
-            recordUnavailableSdpaChoice(.split_metal, if (D > 256) .unfused else split_fallback),
+            recordUnavailableSdpaChoice(.split_metal, .unfused),
         .vector_2pass => if (vec_extra_ok)
             .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) } }
         else
@@ -7001,7 +7048,7 @@ pub fn sdpaMlxMapWithOpts(
             if (is_causal and !has_mask_arr and SQ > SK) {
                 break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);
             }
-            if (mlx_nax_sdpa.supportsFullNaxMlx(D)) {
+            if (mlx_nax_sdpa.supportsFullNaxMlxPair(D, V_D)) {
                 break :blk_fn .{ .available = .full_nax_stock };
             }
             break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);
@@ -7011,7 +7058,7 @@ pub fn sdpaMlxMapWithOpts(
             if (is_causal and !has_mask_arr and SQ > SK) {
                 break :blk_fs recordUnavailableSdpaChoice(.full_steel, wide_fallback);
             }
-            if (mlx_sdpa_stock.planFullSteel(info, .bfloat16, D)) |cfg| {
+            if (mlx_sdpa_stock.planFullSteelPair(info, .bfloat16, D, V_D)) |cfg| {
                 break :blk_fs .{ .available = .{ .full_steel = cfg } };
             }
             break :blk_fs recordUnavailableSdpaChoice(.full_steel, wide_fallback);
@@ -7202,14 +7249,14 @@ fn sdpaMlxBf16Dims(
     const kf = facts.get(.k) orelse return error.InvalidShape;
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
-    const dims = try sdpaCoreDimsMaxD(qf, kf, vf, of, 512);
+    const dims = try sdpaCoreDimsAsymMaxD(qf, kf, vf, of, 512);
     return .{
         .dims = dims,
         .elems = .init(.{
             .q = dims.sdpa.q_elems,
             .k = dims.sdpa.k_elems,
-            .v = dims.sdpa.k_elems,
-            .out = dims.sdpa.q_elems,
+            .v = dims.sdpa.v_elems,
+            .out = dims.sdpa.o_elems,
         }),
     };
 }
@@ -7323,6 +7370,8 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
             "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
@@ -7465,8 +7514,8 @@ fn sdpaVectorMaskedDims(
     const kf = facts.get(.k) orelse return error.InvalidShape;
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
-    const dims = try sdpaCoreDims(qf, kf, vf, of);
-    if (!supportsStockSdpaVectorBf16(dims.sdpa.D)) return error.InvalidShape;
+    const dims = try sdpaCoreDimsAsymMaxD(qf, kf, vf, of, 256);
+    if (!supportsStockSdpaVectorBf16Pair(dims.sdpa.D, dims.sdpa.V_D)) return error.InvalidShape;
     if (!stockSdpaVectorKvStridesOk(dims.sdpa, dims)) return error.InvalidShape;
     const mask_elems: u64 = if (facts.get(.mask)) |mf| try op_contract.checkedElemCount(mf) else 0;
     const sinks_elems: u64 = if (facts.get(.sinks)) |sf| blk: {
@@ -7478,10 +7527,10 @@ fn sdpaVectorMaskedDims(
         .elems = .init(.{
             .q = dims.sdpa.q_elems,
             .k = dims.sdpa.k_elems,
-            .v = dims.sdpa.k_elems,
+            .v = dims.sdpa.v_elems,
             .mask = mask_elems,
             .sinks = sinks_elems,
-            .out = dims.sdpa.q_elems,
+            .out = dims.sdpa.o_elems,
         }),
     };
 }
@@ -7601,7 +7650,7 @@ fn sdpaVectorMaskedBf16WithCaller(
     fc.putBool(25, has_sinks) catch unreachable;
     fc.putInt32(27, mp.window_size) catch unreachable;
 
-    const fn_name_z = stockSdpaVector1PassNameBf16(d.D).?;
+    const fn_name_z = stockSdpaVector1PassNameBf16Pair(d.D, d.V_D).?;
     const pso = try getStockSdpaVectorBf16Pso(dev, cache, fn_name_z, caller, &fc);
     _ = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
 
@@ -7661,9 +7710,9 @@ fn sdpaVectorMasked2PassDims(
     const kf = facts.get(.k) orelse return error.InvalidShape;
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
-    const base = try sdpaCoreDims(qf, kf, vf, of);
+    const base = try sdpaCoreDimsAsymMaxD(qf, kf, vf, of, 256);
     const d = base.sdpa;
-    if (!supportsStockSdpaVectorBf16(d.D)) return error.InvalidShape;
+    if (!supportsStockSdpaVectorBf16Pair(d.D, d.V_D)) return error.InvalidShape;
     if (!stockSdpaVectorKvStridesOk(d, base)) return error.InvalidShape;
 
     const gqa = d.HQ / d.HKV;
@@ -7672,7 +7721,7 @@ fn sdpaVectorMasked2PassDims(
     const b_hq = try op_contract.checkedMulU64(d.B, d.HQ);
     const bh_sq = try op_contract.checkedMulU64(b_hq, d.SQ);
     const ml_need = try op_contract.checkedMulU64(bh_sq, blocks);
-    const po_need = try op_contract.checkedMulU64(ml_need, d.D);
+    const po_need = try op_contract.checkedMulU64(ml_need, d.V_D);
     const mask_elems: u64 = if (facts.get(.mask)) |mf| try op_contract.checkedElemCount(mf) else 0;
     const sinks_elems: u64 = if (facts.get(.sinks)) |sf| blk: {
         if (sf.ndim != 1 or sf.shape[0] != @as(i32, @intCast(d.HQ))) return error.InvalidShape;
@@ -7691,13 +7740,13 @@ fn sdpaVectorMasked2PassDims(
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .mask = mask_elems,
             .sinks = sinks_elems,
             .partial_o = po_need,
             .partial_m = ml_need,
             .partial_l = ml_need,
-            .out = d.q_elems,
+            .out = d.o_elems,
         }),
     };
 }
@@ -7860,14 +7909,14 @@ fn sdpaVectorMasked2PassBf16WithCaller(
     fc.putInt32(27, mp.window_size) catch unreachable;
 
     const req_threads: u32 = 32 * gqa * d.SQ;
-    const p1_name = stockSdpaVector2Pass1NameBf16(d.D).?;
+    const p1_name = stockSdpaVector2Pass1NameBf16Pair(d.D, d.V_D).?;
     var pso1 = try getStockSdpaVectorBf16Pso(dev, cache, p1_name, caller, &fc);
-    if (d.D == 256 and req_threads > pso1.max_tg_threads) {
+    if (d.D == 256 and d.V_D == 256 and req_threads > pso1.max_tg_threads) {
         pso1 = try getStockSdpaVectorBf16Pso(dev, cache, "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1", caller, &fc);
     }
     if (req_threads > pso1.max_tg_threads) return Error.UnsupportedOperation;
 
-    const p2_name = stockSdpaVector2Pass2NameBf16(d.D).?;
+    const p2_name = stockSdpaVector2Pass2NameBf16(d.V_D).?;
     const pso2 = try getStockSdpaVectorBf16Pso(dev, cache, p2_name, caller, &.none);
     _ = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
 
