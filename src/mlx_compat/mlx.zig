@@ -9759,6 +9759,21 @@ fn finishCompileTape(
         }
     }
 
+    if (cb.shapeless and outputs_cacheable) {
+        // A shapeless plan runs for other shapes. An array the trace made may have this call's shape
+        // (`zeros_like(x)`), so a plan that holds one is traced again on each call.
+        for (out_kind[0..out_len]) |k| if (k == .const_box) {
+            outputs_cacheable = false;
+        };
+        for (tape.nodes[0..tape.node_len]) |n| {
+            const held = [_]struct { box: ?*ArrayBox, arg: ?u8 }{ .{ .box = n.raw_a, .arg = n.arg_a }, .{ .box = n.raw_b, .arg = n.arg_b } };
+            for (held) |h| {
+                const b = h.box orelse continue;
+                if (h.arg == null and tape.findNode(b) == null and b.meta().elemCount() != 1) outputs_cacheable = false;
+            }
+        }
+    }
+
     if (tape.node_len == 0) {
         if (outputs_cacheable and !tape.escaped) {
             if (maybe_key) |key| {
@@ -17112,21 +17127,14 @@ pub fn mlx_clip(res: *mlx_array, a: mlx_array, a_min: mlx_array, a_max: mlx_arra
     var cur = mlx_array_new();
     defer _ = mlx_array_free(cur);
     if (mlx_array_set(&cur, a) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-    if (deviceBoxFromArr("clip", a_min)) |mb| {
-        if (mb.storage != .empty) {
-            var tmp = mlx_array_new();
-            defer _ = mlx_array_free(tmp);
-            if (mlx_maximum(&tmp, cur, a_min, s) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-            if (mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-        }
-    }
-    if (deviceBoxFromArr("clip", a_max)) |mb| {
-        if (mb.storage != .empty) {
-            var tmp = mlx_array_new();
-            defer _ = mlx_array_free(tmp);
-            if (mlx_minimum(&tmp, cur, a_max, s) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-            if (mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-        }
+    for ([_]mlx_array{ a_min, a_max }, [_]bool{ true, false }) |bound, lower| {
+        // Only an empty handle means "no bound". A bound of any other kind is applied or the call fails.
+        const b: *const LogicalBox = @ptrCast(@alignCast(bound.ctx orelse continue));
+        if (b.isEmpty()) continue;
+        var tmp = mlx_array_new();
+        defer _ = mlx_array_free(tmp);
+        const rc = if (lower) mlx_maximum(&tmp, cur, bound, s) else mlx_minimum(&tmp, cur, bound, s);
+        if (rc != 0 or mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
     }
     return mlx_array_set(res, cur);
 }
@@ -24210,28 +24218,31 @@ fn splitRandomKey(key: [2]u32) [4]u32 {
 /// The given key, or the default sequence's next one (mlx/random.cpp `KeySequence::next`). Stock's
 /// checks on a given key are in `bits` (random.cpp:57-70).
 fn captureRandomKey(key: mlx_array) ext.Error!LazyKey {
-    if (deviceBoxFromArr("random_key", key)) |kb| {
-        if (kb.storage != .empty) {
-            const km = kb.meta();
-            if (km.dtype != .uint32) {
-                setFrameCause(null, "[bits] Expected key type uint32.");
-                return ext.Error.InvalidDType;
-            }
-            if (km.ndim != 1 or km.shape[0] != 2) {
-                setFrameCause(null, "[bits] Expected key shape (2).");
-                return ext.Error.InvalidShape;
-            }
-            if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasWriteEpochInActiveRuntime()) {
-                if (kb.hostPtrAfterEnsure()) |p| {
-                    return .{ .words = .{
-                        std.mem.readInt(u32, p[0..4], .little),
-                        std.mem.readInt(u32, p[4..8], .little),
-                    } };
-                }
-            }
-            kb.retain();
-            return .{ .box = kb };
+    // A key of a dtype the GPU has no arrays of is refused, never replaced by the default sequence's.
+    const given = optionalDeviceBox("random_key", key) catch {
+        setFrameCause(null, "[bits] Expected key type uint32.");
+        return ext.Error.InvalidDType;
+    };
+    if (given) |kb| {
+        const km = kb.meta();
+        if (km.dtype != .uint32) {
+            setFrameCause(null, "[bits] Expected key type uint32.");
+            return ext.Error.InvalidDType;
         }
+        if (km.ndim != 1 or km.shape[0] != 2) {
+            setFrameCause(null, "[bits] Expected key shape (2).");
+            return ext.Error.InvalidShape;
+        }
+        if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasWriteEpochInActiveRuntime()) {
+            if (kb.hostPtrAfterEnsure()) |p| {
+                return .{ .words = .{
+                    std.mem.readInt(u32, p[0..4], .little),
+                    std.mem.readInt(u32, p[4..8], .little),
+                } };
+            }
+        }
+        kb.retain();
+        return .{ .box = kb };
     }
     return .{ .words = RandomSequence.next() };
 }

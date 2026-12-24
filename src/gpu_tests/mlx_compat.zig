@@ -1102,6 +1102,84 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     try case.finish();
 }
 
+test "gpu: #1484 clip and random apply or refuse a float64 operand, never drop it" {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    const gpu = m.mlx_default_gpu_stream_new();
+    const f = test_operands.mlxValues(&.{ 1, 0.25 }, &.{2}, .float32);
+    defer _ = m.mlx_array_free(f);
+    const half = test_operands.mlxValues(&.{0.5}, &.{}, .float32);
+    defer _ = m.mlx_array_free(half);
+    var x = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x);
+    var bound = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bound);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x, f, .float64, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&bound, half, .float64, cpu));
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    for ([_]bool{ true, false }, [_][2]f32{ .{ 1, 0.5 }, .{ 0.5, 0.25 } }) |lower, want| {
+        const none: m.mlx_array = .{ .ctx = null };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_clip(&out, x, if (lower) bound else none, if (lower) none else bound, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+        var back = m.mlx_array_new();
+        defer _ = m.mlx_array_free(back);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&back, out, .float32, cpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(back));
+        try std.testing.expectEqualSlices(f32, &want, (m.mlx_array_data_float32(back) orelse return error.NoData)[0..2]);
+    }
+    // A float64 key is not a key: the call fails instead of using the default sequence.
+    try std.testing.expect(m.mlx_random_normal(&out, &[_]c_int{4}, 1, .float32, 0, 1, x, gpu) != 0);
+}
+
+test "gpu: #1484 a shapeless compiled function returns constants of the shape it is called with" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    var stream = m.mlx_default_gpu_stream_new();
+    // Outputs: zeros_like(x), and x + ones_like(x).
+    const f = struct {
+        fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *const m.mlx_stream = @ptrCast(@alignCast(raw.?));
+            var a: [4]m.mlx_array = undefined;
+            for (&a) |*v| v.* = m.mlx_array_new();
+            defer for (a) |v| {
+                _ = m.mlx_array_free(v);
+            };
+            if (m.mlx_vector_array_get(&a[0], inp, 0) != 0) return -1;
+            if (m.mlx_zeros_like(&a[1], a[0], s.*) != 0) return -1;
+            if (m.mlx_ones_like(&a[2], a[0], s.*) != 0) return -1;
+            if (m.mlx_add(&a[3], a[0], a[2], s.*) != 0) return -1;
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+            res.* = m.mlx_vector_array_new_data(&[_]m.mlx_array{ a[1], a[3] }, 2);
+            return 0;
+        }
+    }.call;
+    const eager = m.mlx_closure_new_func_payload(f, &stream, null);
+    defer _ = m.mlx_closure_free(eager);
+    var fun = m.mlx_closure{ .ctx = null };
+    try ok(@as(c_int, 0), m.mlx_compile(&fun, eager, true));
+    defer _ = m.mlx_closure_free(fun);
+    const vals: [6]f32 = @splat(2);
+    for ([_][2]c_int{ .{ 1, 2 }, .{ 2, 3 }, .{ 1, 2 } }) |shape| {
+        const n: usize = @intCast(shape[0] * shape[1]);
+        const x = test_operands.mlxValues(vals[0..n], &shape, .float32);
+        defer _ = m.mlx_array_free(x);
+        const ins = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(ins);
+        var outs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs);
+        try ok(@as(c_int, 0), m.mlx_closure_apply(&outs, fun, ins));
+        for ([_]f32{ 0, 3 }, 0..) |want, oi| {
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            try ok(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, oi));
+            try std.testing.expectEqualSlices(c_int, &shape, m.mlx_array_shape(y)[0..m.mlx_array_ndim(y)]);
+            try ok(@as(c_int, 0), m.mlx_array_eval(y));
+            for ((m.mlx_array_data_float32(y) orelse return error.NoData)[0..n]) |v| try ok(want, v);
+        }
+    }
+}
+
 test "gpu: #1484 einsum contracts through a scalar intermediate" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;
