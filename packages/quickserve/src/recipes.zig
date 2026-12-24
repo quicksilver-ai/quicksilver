@@ -1698,6 +1698,17 @@ fn promptAndInstallDeclaredWeight(
     var meta_buf: [256]u8 = undefined;
     const meta = formatWeightMeta(&meta_buf, w);
 
+    if (!w.matches_endpoint) {
+        const ep = opts.endpoint orelse "active";
+        setDiag(diag, "{s}weight pack '{s}' ({s}) does not support endpoint '{s}'; choose a compatible weight pack or pass --model <dir>", .{
+            context_prefix,
+            w.name,
+            meta,
+            ep,
+        });
+        return error.ModelPackMissing;
+    }
+
     const pk = opts.picker orelse {
         setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
             context_prefix,
@@ -2192,7 +2203,7 @@ pub fn resolveProjectModel(
             }
             var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, arg) catch |err| switch (err) {
                 error.StoreMissing, error.NotInstalled => {
-                    const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, arg) catch |ferr| switch (ferr) {
+                    const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, arg, opts.endpoint) catch |ferr| switch (ferr) {
                         error.StoreMissing => null,
                         else => {
                             setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
@@ -2250,7 +2261,7 @@ pub fn resolveProjectModel(
                     (std.fmt.bufPrint(&ctx_buf, "recipe '{s}' requires ", .{rl}) catch "recipe requires ")
                 else
                     "recipe requires ";
-                const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, want_name) catch |ferr| switch (ferr) {
+                const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, want_name, opts.endpoint) catch |ferr| switch (ferr) {
                     error.StoreMissing => null,
                     else => {
                         setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
@@ -2304,7 +2315,7 @@ pub fn resolveProjectModel(
     const weights: []const []u8 = if (weights_opt) |ws| ws else &.{};
 
     if (weights.len == 0) {
-        const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir) catch |err| switch (err) {
+        const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir, opts.endpoint) catch |err| switch (err) {
             error.StoreMissing => try allocator.alloc(qpl.OptionalWeight, 0),
             else => {
                 setDiag(diag, "failed to inspect declared optional weights ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });

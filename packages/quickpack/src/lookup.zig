@@ -121,6 +121,7 @@ pub const OptionalWeight = struct {
     /// in an installed model package's `quickpack.yaml`.
     declared_by: ?[]u8 = null,
     installed: bool = false,
+    matches_endpoint: bool = true,
 
     pub fn deinit(self: *OptionalWeight, a: Allocator) void {
         a.free(self.name);
@@ -951,24 +952,36 @@ fn appendWeightsFromManifest(
     declared_by: ?[]const u8,
     optional_only: bool,
     filter_name: ?[]const u8,
+    active_endpoint: ?[]const u8,
     st_opt: ?*const store.Store,
+    seen_names: *std.ArrayListUnmanaged([]u8),
     out: *std.ArrayListUnmanaged(OptionalWeight),
 ) LookupError!void {
     for (m.deps.items) |*dep| {
         if (dep.kind != .weight) continue;
-        if (optional_only and !dep.optional) continue;
         if (filter_name) |want| {
             if (!std.mem.eql(u8, dep.name, want)) continue;
         }
-        // Deduplicate: earlier sources (root quickpack.yaml, then sorted models) win.
+        // Deduplicate by name FIRST so earlier sources (root quickpack.yaml, then sorted models)
+        // win even when the winning declaration is filtered out by optional_only or active_endpoint.
         var duplicate = false;
-        for (out.items) |existing| {
-            if (std.mem.eql(u8, existing.name, dep.name)) {
+        for (seen_names.items) |existing| {
+            if (std.mem.eql(u8, existing, dep.name)) {
                 duplicate = true;
                 break;
             }
         }
         if (duplicate) continue;
+
+        {
+            const seen_dup = try a.dupe(u8, dep.name);
+            errdefer a.free(seen_dup);
+            try seen_names.append(a, seen_dup);
+        }
+
+        if (optional_only and !dep.optional) continue;
+        const matches_ep = if (active_endpoint) |ep| dep.matchesEndpoint(ep) else true;
+        if (optional_only and !matches_ep) continue;
 
         const is_installed = try checkWeightInstalled(a, st_opt, dep.name);
         const name_d = try a.dupe(u8, dep.name);
@@ -985,6 +998,7 @@ fn appendWeightsFromManifest(
             .size = sz_d,
             .declared_by = decl_d,
             .installed = is_installed,
+            .matches_endpoint = matches_ep,
         });
     }
 }
@@ -995,12 +1009,14 @@ fn collectDeclaredWeights(
     engine_pkg_dir: ?[]const u8,
     optional_only: bool,
     filter_name: ?[]const u8,
+    active_endpoint: ?[]const u8,
 ) LookupError![]OptionalWeight {
     const Ctx = struct {
         project_dir: []const u8,
         engine_pkg_dir: ?[]const u8,
         optional_only: bool,
         filter_name: ?[]const u8,
+        active_endpoint: ?[]const u8,
     };
     return readProjectScoped(
         []OptionalWeight,
@@ -1012,10 +1028,11 @@ fn collectDeclaredWeights(
             .engine_pkg_dir = engine_pkg_dir,
             .optional_only = optional_only,
             .filter_name = filter_name,
+            .active_endpoint = active_endpoint,
         },
         struct {
             fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError![]OptionalWeight {
-                return collectDeclaredWeightsInScope(alloc, ctx.project_dir, proj_dir, ctx.engine_pkg_dir, ctx.optional_only, ctx.filter_name);
+                return collectDeclaredWeightsInScope(alloc, ctx.project_dir, proj_dir, ctx.engine_pkg_dir, ctx.optional_only, ctx.filter_name, ctx.active_endpoint);
             }
         }.read,
         deinitOptionalWeightsPtr,
@@ -1029,6 +1046,7 @@ fn collectDeclaredWeightsInScope(
     engine_pkg_dir: ?[]const u8,
     optional_only: bool,
     filter_name: ?[]const u8,
+    active_endpoint: ?[]const u8,
 ) LookupError![]OptionalWeight {
     var opened_st = try store.Store.openOptional(a, project_dir, .live);
     defer opened_st.deinit(a);
@@ -1038,6 +1056,12 @@ fn collectDeclaredWeightsInScope(
         .wrong_type => return error.PathEscape,
         .unreadable => return error.IoFailed,
     };
+
+    var seen_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (seen_names.items) |n| a.free(n);
+        seen_names.deinit(a);
+    }
 
     var out: std.ArrayListUnmanaged(OptionalWeight) = .empty;
     errdefer {
@@ -1049,7 +1073,7 @@ fn collectDeclaredWeightsInScope(
     var root_m_opt = try readOptionalProjectManifest(a, proj_dir);
     defer if (root_m_opt) |*rm| rm.deinit();
     if (root_m_opt) |*rm| {
-        try appendWeightsFromManifest(a, rm, null, optional_only, filter_name, st_opt, &out);
+        try appendWeightsFromManifest(a, rm, null, optional_only, filter_name, active_endpoint, st_opt, &seen_names, &out);
     }
 
     // 2. Explicit `engine_pkg_dir` if provided, otherwise every installed model under `.quickpack/models/`.
@@ -1062,7 +1086,7 @@ fn collectDeclaredWeightsInScope(
         if (eng_m_opt) |*em| {
             const base = std.fs.path.basename(trimmed);
             const label: ?[]const u8 = if (base.len > 0 and !std.mem.eql(u8, base, ".")) base else em.name;
-            try appendWeightsFromManifest(a, em, label, optional_only, filter_name, st_opt, &out);
+            try appendWeightsFromManifest(a, em, label, optional_only, filter_name, active_endpoint, st_opt, &seen_names, &out);
         }
     } else if (st_opt) |st| {
         var opened_kind = try st.openKind(.model);
@@ -1106,7 +1130,7 @@ fn collectDeclaredWeightsInScope(
                     var pkg_m_opt = try readOptionalProjectManifest(a, pkg_dir);
                     defer if (pkg_m_opt) |*pm| pm.deinit();
                     if (pkg_m_opt) |*pm| {
-                        try appendWeightsFromManifest(a, pm, slot_name, optional_only, filter_name, st_opt, &out);
+                        try appendWeightsFromManifest(a, pm, slot_name, optional_only, filter_name, active_endpoint, st_opt, &seen_names, &out);
                     }
                 }
             },
@@ -1134,25 +1158,27 @@ pub fn listOptionalWeights(
     io: std.Io,
     project_dir: []const u8,
     engine_pkg_dir: ?[]const u8,
+    active_endpoint: ?[]const u8,
 ) LookupError![]OptionalWeight {
     _ = io;
-    return collectDeclaredWeights(a, project_dir, engine_pkg_dir, true, null);
+    return collectDeclaredWeights(a, project_dir, engine_pkg_dir, true, null, active_endpoint);
 }
 
-/// Finds metadata (`source`, `size`, `declared_by`, `installed`) for a declared weight pack
-/// named `name` (optional or required) in `<project_dir>/quickpack.yaml` and `engine_pkg_dir`
-/// (or installed `.quickpack/models/*` when `engine_pkg_dir` is `null`), strictly read-only.
-/// Returns `null` if no weight named `name` is declared.
+/// Finds metadata (`source`, `size`, `declared_by`, `installed`, `matches_endpoint`) for a
+/// declared weight pack named `name` (optional or required) in `<project_dir>/quickpack.yaml`
+/// and `engine_pkg_dir` (or installed `.quickpack/models/*` when `engine_pkg_dir` is `null`),
+/// strictly read-only. Returns `null` if no weight named `name` is declared.
 pub fn findDeclaredWeight(
     a: Allocator,
     io: std.Io,
     project_dir: []const u8,
     engine_pkg_dir: ?[]const u8,
     name: []const u8,
+    active_endpoint: ?[]const u8,
 ) LookupError!?OptionalWeight {
     _ = io;
     if (!manifest.isSafeName(name)) return error.InvalidName;
-    const found = try collectDeclaredWeights(a, project_dir, engine_pkg_dir, false, name);
+    const found = try collectDeclaredWeights(a, project_dir, engine_pkg_dir, false, name, active_endpoint);
     defer a.free(found);
     if (found.len == 0) return null;
     for (found[1..]) |*extra| extra.deinit(a);
@@ -1826,27 +1852,35 @@ test "quickpack_lookup: listOptionalWeights and findDeclaredWeight (#1456)" {
         \\  qwen4-oq4e:
         \\    source: hf://org/qwen4-oq4e@rev3
         \\    optional: true
+        \\    endpoints: [metal]
         \\    size: 16 GiB
+        \\  cuda-only:
+        \\    source: hf://org/cuda-only@rev4
+        \\    optional: true
+        \\    endpoints: [cuda]
+        \\    size: 12 GiB
         \\
         ,
     });
 
-    const list = try listOptionalWeights(a, io, proj, null);
+    const list = try listOptionalWeights(a, io, proj, null, "metal");
     defer freeOptionalWeights(a, list);
     try std.testing.expectEqual(@as(usize, 3), list.len);
 
-    // Sorted by name: qwen4-hint8 (root override wins, installed=true), qwen4-oq4e (model, installed=false), root-opt (root, 10 GiB)
+    // Sorted by name: qwen4-hint8 (root override wins, installed=true), qwen4-oq4e (model, installed=false), root-opt (root, 10 GiB); cuda-only filtered out on metal.
     try std.testing.expectEqualStrings("qwen4-hint8", list[0].name);
     try std.testing.expectEqualStrings("hf://org/root-override@rev9", list[0].source);
     try std.testing.expectEqualStrings("25 GiB", list[0].size.?);
     try std.testing.expect(list[0].declared_by == null);
     try std.testing.expect(list[0].installed);
+    try std.testing.expect(list[0].matches_endpoint);
 
     try std.testing.expectEqualStrings("qwen4-oq4e", list[1].name);
     try std.testing.expectEqualStrings("hf://org/qwen4-oq4e@rev3", list[1].source);
     try std.testing.expectEqualStrings("16 GiB", list[1].size.?);
     try std.testing.expectEqualStrings("qwen4", list[1].declared_by.?);
     try std.testing.expect(!list[1].installed);
+    try std.testing.expect(list[1].matches_endpoint);
 
     try std.testing.expectEqualStrings("root-opt", list[2].name);
     try std.testing.expectEqualStrings("hf://org/root-opt@rev0", list[2].source);
@@ -1854,23 +1888,29 @@ test "quickpack_lookup: listOptionalWeights and findDeclaredWeight (#1456)" {
     try std.testing.expect(list[2].declared_by == null);
     try std.testing.expect(!list[2].installed);
 
-    // findDeclaredWeight finds both optional and non-optional weights, and returns null on unknown.
-    var req_w = (try findDeclaredWeight(a, io, proj, null, "root-req")).?;
+    // findDeclaredWeight finds both optional and non-optional weights, reports endpoint compatibility, and returns null on unknown.
+    var req_w = (try findDeclaredWeight(a, io, proj, null, "root-req", "metal")).?;
     defer req_w.deinit(a);
     try std.testing.expectEqualStrings("hf://org/root-req@rev1", req_w.source);
     try std.testing.expectEqualStrings("2 GiB", req_w.size.?);
     try std.testing.expect(!req_w.installed);
+    try std.testing.expect(req_w.matches_endpoint);
 
-    var mod_w = (try findDeclaredWeight(a, io, proj, null, "qwen4-oq4e")).?;
+    var mod_w = (try findDeclaredWeight(a, io, proj, null, "qwen4-oq4e", "metal")).?;
     defer mod_w.deinit(a);
     try std.testing.expectEqualStrings("qwen4", mod_w.declared_by.?);
+    try std.testing.expect(mod_w.matches_endpoint);
 
-    try std.testing.expect((try findDeclaredWeight(a, io, proj, null, "does-not-exist")) == null);
-    try std.testing.expectError(error.InvalidName, findDeclaredWeight(a, io, proj, null, "../bad"));
+    var cuda_w = (try findDeclaredWeight(a, io, proj, null, "cuda-only", "metal")).?;
+    defer cuda_w.deinit(a);
+    try std.testing.expect(!cuda_w.matches_endpoint);
+
+    try std.testing.expect((try findDeclaredWeight(a, io, proj, null, "does-not-exist", "metal")) == null);
+    try std.testing.expectError(error.InvalidName, findDeclaredWeight(a, io, proj, null, "../bad", "metal"));
 
     // Symlinked weight directory fails closed with PathEscape.
     try tmp.dir.symLink(io, "/tmp", "proj_optw/.quickpack/weights/qwen4-oq4e", .{});
-    try std.testing.expectError(error.PathEscape, listOptionalWeights(a, io, proj, null));
+    try std.testing.expectError(error.PathEscape, listOptionalWeights(a, io, proj, null, "metal"));
 }
 
 test "error-path: listOptionalWeights, findDeclaredWeight" {
@@ -1904,9 +1944,9 @@ test "error-path: listOptionalWeights, findDeclaredWeight" {
 
     const runs = try qsgate.run(struct {
         fn runCheck(a: Allocator, io_in: std.Io, p: []const u8) !void {
-            const list = try listOptionalWeights(a, io_in, p, null);
+            const list = try listOptionalWeights(a, io_in, p, null, "metal");
             freeOptionalWeights(a, list);
-            if (try findDeclaredWeight(a, io_in, p, null, "w1")) |w_val| {
+            if (try findDeclaredWeight(a, io_in, p, null, "w1", "metal")) |w_val| {
                 var w = w_val;
                 w.deinit(a);
             }
@@ -2135,4 +2175,72 @@ test "#1522: lookup fails closed with RecoveryRequired on legacy pending/journal
     defer a.free(after_j);
     try std.testing.expectEqualStrings(j_body, after_j);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".qpk-history/.lock", .{}));
+}
+
+test "lookup: root weight overrides model weight before optional/endpoint filtering" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    try tmp.dir.createDirPath(io, ".quickpack/models/demo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\weights:
+        \\  X:
+        \\    source: hf
+        \\    repo: org/root-x
+        \\    optional: true
+        \\    endpoints: [cuda]
+        \\  req-w:
+        \\    source: hf
+        \\    repo: org/root-req-w
+        \\    optional: false
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/models/demo/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\  kind: model
+        \\weights:
+        \\  X:
+        \\    source: hf
+        \\    repo: org/model-x
+        \\    optional: true
+        \\  req-w:
+        \\    source: hf
+        \\    repo: org/model-req-w-opt
+        \\    optional: true
+        \\  Z:
+        \\    source: hf
+        \\    repo: org/model-z
+        \\    optional: true
+        \\
+        ,
+    });
+
+    // On metal: root X is cuda-only and root req-w is required; neither may fall through to model's X/req-w.
+    const opts = try listOptionalWeights(a, io, root_abs, null, "metal");
+    defer freeOptionalWeights(a, opts);
+    try std.testing.expectEqual(@as(usize, 1), opts.len);
+    try std.testing.expectEqualStrings("Z", opts[0].name);
+
+    // findDeclaredWeight("X", "metal") must return the root entry with matches_endpoint=false.
+    const found_x = (try findDeclaredWeight(a, io, root_abs, null, "X", "metal")).?;
+    var fx = found_x;
+    defer fx.deinit(a);
+    try std.testing.expect(fx.declared_by == null);
+    try std.testing.expect(!fx.matches_endpoint);
+    try std.testing.expect(std.mem.indexOf(u8, fx.source, "org/root-x") != null);
 }

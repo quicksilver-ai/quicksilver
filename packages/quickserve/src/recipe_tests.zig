@@ -2989,3 +2989,78 @@ test "resolveProjectBackend: require_built_engine=false allows recipe show befor
         try std.testing.expect(res.engine_library_path == null);
     }
 }
+
+test "resolveProjectModel: filters optional weights by active endpoint and refuses incompatible weight installs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/ep_weights", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    try tmp.dir.createDirPath(io, "ep_weights");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ep_weights/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: ep-weights
+        \\  version: 0.1.0
+        \\weights:
+        \\  metal-pack:
+        \\    source: hf://org/metal-pack@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    endpoints: [metal]
+        \\    size: 1 GiB
+        \\  cuda-only-pack:
+        \\    source: hf://org/cuda-only-pack@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    endpoints: [cuda]
+        \\    size: 2 GiB
+        \\  shared-pack:
+        \\    source: hf://org/shared-pack@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    size: 3 GiB
+        \\
+        ,
+    });
+
+    const FakeInstaller = struct {
+        var calls: usize = 0;
+        fn install(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8, _: ?[]const u8) !void {
+            calls += 1;
+        }
+    };
+    FakeInstaller.calls = 0;
+
+    // 1. Off-TTY on metal lists metal-pack and shared-pack, and excludes cuda-only-pack.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "metal-pack") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "shared-pack") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cuda-only-pack") == null);
+    }
+
+    // 2. Explicit --model cuda-only-pack on metal fails closed BEFORE prompting [y/N] or calling qpk.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        var r = std.Io.Reader.fixed("y\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = "cuda-only-pack",
+            .endpoint = "metal",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.calls);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "does not support endpoint 'metal'") != null);
+    }
+}
