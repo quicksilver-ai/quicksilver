@@ -973,5 +973,59 @@ else
   fail "K11h real Apple Metal cache round-trip" "$k11h_err"
 fi
 
+# K11i: Byte cap shrinks over-cap cache below cap, preserves entries used by this run, and cleans old .tmp.* orphans.
+k11_cap_cache="$k11_dir/cap-cache"
+mkdir -p "$k11_cap_cache"
+# Seed 3 distinct units (each envelope is 112 + 8 = 120 bytes; 3 entries = 360 bytes).
+for u_idx in 1 2 3; do
+  printf 'kernel void _qs_k11_cap_%d(device int* p [[buffer(0)]]) { p[0] = %d; }\n' "$u_idx" "$u_idx" > "$k11_dir/cap_${u_idx}.metal"
+done
+"$QS_AOT" "$k11_dir/out_cap_seed" --cache-dir "$k11_cap_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "cap1:mlx_safe:metal3.2:$k11_dir/cap_1.metal" \
+  --test-unit "cap2:mlx_safe:metal3.2:$k11_dir/cap_2.metal" \
+  --test-unit "cap3:mlx_safe:metal3.2:$k11_dir/cap_3.metal" >"$k11_dir/cap0.out" 2>"$k11_dir/cap0.err"
+# Plant a stale orphan .tmp.* file (backdated 20 minutes) inside an existing shard dir.
+k11_shard_dir="$(dirname "$(find "$k11_cap_cache/v1" -type f -name '*.qscache' | head -n 1)")"
+k11_orphan_tmp="$k11_shard_dir/.tmp.99999.0.deadbeef0001"
+printf 'orphan-tmp' > "$k11_orphan_tmp"
+touch -t 202001010000 "$k11_orphan_tmp"
+# Run with cap=150 bytes (fits exactly 1 entry = 120 bytes) using cap2: must evict cap1 & cap3, keep cap2, delete orphan.
+reset_hits
+"$QS_AOT" "$k11_dir/out_cap_prune" --cache-dir "$k11_cap_cache" --cache-max-bytes 150 --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "cap2:mlx_safe:metal3.2:$k11_dir/cap_2.metal" >"$k11_dir/cap1.out" 2>"$k11_dir/cap1.err"
+k11i_h_run="$(hit_count)"
+k11i_rem_count="$(find "$k11_cap_cache/v1" -type f -name '*.qscache' | wc -l | tr -d ' ')"
+k11i_rem_bytes="$(find "$k11_cap_cache/v1" -type f -name '*.qscache' -exec wc -c {} + | awk 'END{print $1+0}')"
+# Follow-up run of cap2 MUST still hit cache (0 compiles) because cap2 was kept.
+reset_hits
+"$QS_AOT" "$k11_dir/out_cap_after" --cache-dir "$k11_cap_cache" --cache-max-bytes 150 --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "cap2:mlx_safe:metal3.2:$k11_dir/cap_2.metal" >"$k11_dir/cap2.out" 2>"$k11_dir/cap2.err"
+k11i_h_after="$(hit_count)"
+if [ "$k11i_h_run" -eq 0 ] && [ "$k11i_rem_count" -eq 1 ] && [ "$k11i_rem_bytes" -le 150 ] \
+   && [ "$k11i_h_after" -eq 0 ] && [ ! -e "$k11_orphan_tmp" ]; then
+  pass "K11i over-cap cache prunes to <=cap (${k11i_rem_bytes}B <= 150B), keeps run-used entry (hits=0), and removes stale .tmp orphan"
+else
+  fail "K11i cache cap/eviction/orphan cleanup" "run=$k11i_h_run count=$k11i_rem_count bytes=$k11i_rem_bytes after=$k11i_h_after orphan_exists=$([ -e "$k11_orphan_tmp" ] && echo 1 || echo 0)"
+fi
+
+# K11j: Default invocation (no --cache-dir, unset QS_AOT_CACHE_DIR, even with HOME/XDG_CACHE_HOME set) uses NO cache.
+k11_def_home="$k11_dir/def-home"
+mkdir -p "$k11_def_home"
+reset_hits
+env -u QS_AOT_CACHE_DIR HOME="$k11_def_home" XDG_CACHE_HOME="$k11_def_home/xdg" \
+  "$QS_AOT" "$k11_dir/out_def1" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/def1.out" 2>"$k11_dir/def1.err"
+k11j_h1="$(hit_count)"
+reset_hits
+env -u QS_AOT_CACHE_DIR HOME="$k11_def_home" XDG_CACHE_HOME="$k11_def_home/xdg" \
+  "$QS_AOT" "$k11_dir/out_def2" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/def2.out" 2>"$k11_dir/def2.err"
+k11j_h2="$(hit_count)"
+if [ "$k11j_h1" -eq 1 ] && [ "$k11j_h2" -eq 1 ] && [ ! -e "$k11_def_home/.cache" ] && [ ! -e "$k11_def_home/xdg" ]; then
+  pass "K11j default invocation (no --cache-dir / QS_AOT_CACHE_DIR) uses no cache even with HOME/XDG_CACHE_HOME set"
+else
+  fail "K11j default opt-in check" "h1=$k11j_h1 h2=$k11j_h2"
+fi
+
 echo "Toolchain-identity gates (K1-K11): ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

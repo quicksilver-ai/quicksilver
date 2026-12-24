@@ -1337,6 +1337,35 @@ class CiPathRouterTests(unittest.TestCase):
         ci_text = CI_YML.read_text(encoding="utf-8")
         self.assertIn('--head-repo "${{ github.event.pull_request.head.repo.full_name }}"', ci_text)
 
+    def test_24_release_workflows_and_dist_scripts_never_enable_aot_cache(self):
+        # Release builds must never enable the qs-aot metallib disk cache (#1427 Step 3).
+        rel_wf = REPO_ROOT / ".github" / "workflows" / "release-qpk.yml"
+        rel_text = rel_wf.read_text(encoding="utf-8")
+        self.assertIn('QS_AOT_CACHE_DIR: "off"', rel_text)
+        self.assertNotIn("qs-aot-metallib-cache", rel_text)
+        for line in rel_text.splitlines():
+            if "QS_AOT_CACHE_DIR" in line:
+                self.assertIn("off", line, f"release-qpk.yml must keep QS_AOT_CACHE_DIR off: {line!r}")
+
+        for rel_script in (
+            "scripts/package-qpk.sh",
+            "scripts/install-qpk.sh",
+            "scripts/tag-qpk-packages.sh",
+        ):
+            p = REPO_ROOT / rel_script
+            self.assertTrue(p.is_file(), f"missing release script {rel_script}")
+            txt = p.read_text(encoding="utf-8")
+            self.assertNotIn("QS_AOT_CACHE_DIR", txt, f"{rel_script} must not set QS_AOT_CACHE_DIR")
+            self.assertNotIn("qs-aot", txt, f"{rel_script} must not invoke qs-aot directly with a cache")
+
+        # build.zig must never hard-enable --cache-dir on run_aot (cache is strictly opt-in).
+        bz_text = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+        self.assertNotIn('run_aot.addArg("--cache-dir")', bz_text)
+
+        # CI macos-ci opts in explicitly under RUNNER_TEMP (cleaned by runner on job exit).
+        ci_text = CI_YML.read_text(encoding="utf-8")
+        self.assertIn('QS_AOT_CACHE_DIR=${RUNNER_TEMP}/qs-aot-metallib-cache', ci_text)
+
 
 if __name__ == "__main__":
     unittest.main()

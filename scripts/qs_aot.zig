@@ -237,6 +237,7 @@ const HashCache = struct {
 
 const FileStatInfo = struct {
     key: HashCacheKey,
+    mtime_ns: i128,
     is_reg: bool,
     is_exec: bool,
 };
@@ -248,6 +249,8 @@ fn statOpenFile(io: std.Io, file: std.Io.File) !FileStatInfo {
             .SUCCESS => {
                 const ct = st.ctime();
                 const ctime_ns: i128 = @as(i128, ct.sec) * std.time.ns_per_s + @as(i128, ct.nsec);
+                const mt = st.mtime();
+                const mtime_ns: i128 = @as(i128, mt.sec) * std.time.ns_per_s + @as(i128, mt.nsec);
                 const is_reg = (st.mode & std.posix.S.IFMT) == std.posix.S.IFREG;
                 const is_exec = (st.mode & 0o111) != 0;
                 return .{
@@ -257,6 +260,7 @@ fn statOpenFile(io: std.Io, file: std.Io.File) !FileStatInfo {
                         .size = @bitCast(st.size),
                         .ctime_ns = ctime_ns,
                     },
+                    .mtime_ns = mtime_ns,
                     .is_reg = is_reg,
                     .is_exec = is_exec,
                 };
@@ -272,6 +276,7 @@ fn statOpenFile(io: std.Io, file: std.Io.File) !FileStatInfo {
                 .size = st.size,
                 .ctime_ns = st.ctime.nanoseconds,
             },
+            .mtime_ns = st.mtime.nanoseconds,
             .is_reg = st.kind == .file,
             .is_exec = (st.permissions.toMode() & 0o111) != 0,
         };
@@ -289,6 +294,7 @@ const Job = struct {
     sha256: [32]u8,
     lib_filename: []const u8,
     lang_ver: u32 = 0,
+    cache_key: ?[32]u8 = null,
     cache_hit: bool = false,
     ok: bool = false,
     err_msg: ?[]const u8 = null,
@@ -1682,6 +1688,8 @@ const METALLIB_CACHE_KEY_DOMAIN = "qs-aot-metallib-cache-key-v1\n";
 const METALLIB_CACHE_HEADER_LEN: usize = 112;
 const METALLIB_MAGIC = "MTLB";
 const MAX_CACHED_METALLIB_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_METALLIB_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const ORPHAN_TMP_MAX_AGE_NS: i128 = 10 * 60 * std.time.ns_per_s; // 10 minutes
 
 const CacheLookupResult = union(enum) {
     hit: []u8,
@@ -1717,6 +1725,9 @@ fn isCacheDisabledValue(val: []const u8) bool {
         std.ascii.eqlIgnoreCase(val, "none");
 }
 
+/// Strictly opt-in cache directory resolution: disabled (`null`) by default so release builds
+/// and unconfigured environments never read or write a shared cache unless `--cache-dir` or
+/// `QS_AOT_CACHE_DIR` is explicitly set.
 fn resolveCacheDir(
     allocator: std.mem.Allocator,
     cli_cache_dir: ?[]const u8,
@@ -1731,16 +1742,6 @@ fn resolveCacheDir(
     if (environ_map.get("QS_AOT_CACHE_DIR")) |env_dir| {
         if (isCacheDisabledValue(env_dir)) return null;
         return try allocator.dupe(u8, env_dir);
-    }
-    if (environ_map.get("XDG_CACHE_HOME")) |xdg| {
-        if (xdg.len > 0 and std.fs.path.isAbsolute(xdg)) {
-            return try std.fs.path.join(allocator, &.{ xdg, "quicksilver", "metallib-cache-v1" });
-        }
-    }
-    if (environ_map.get("HOME")) |home| {
-        if (home.len > 0 and std.fs.path.isAbsolute(home)) {
-            return try std.fs.path.join(allocator, &.{ home, ".cache", "quicksilver", "metallib-cache-v1" });
-        }
     }
     return null;
 }
@@ -1952,7 +1953,126 @@ fn readVerifiedCacheEntry(
     if (!std.mem.eql(u8, raw[40..72], &actual_payload_hash)) return .damaged;
 
     const payload_copy = allocator.dupe(u8, payload) catch return .miss;
+    // Touch mtime on hit so LRU eviction keeps recently used entries (best-effort on RO mounts).
+    f.setTimestampsNow(io) catch {};
     return .{ .hit = payload_copy };
+}
+
+const CachePruneEntry = struct {
+    shard: []u8,
+    name: []u8,
+    size: u64,
+    mtime_ns: i128,
+    used_this_run: bool,
+};
+
+/// Enforces `max_bytes` via mtime-LRU eviction (preserving keys used in this run ahead of
+/// unused entries) and removes orphan `.tmp.*` files older than `orphan_tmp_max_age_ns`.
+/// Best-effort: never fails a build on read-only mounts or concurrent deletion races.
+fn pruneMetallibCache(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cache_dir_path: []const u8,
+    max_bytes: u64,
+    orphan_tmp_max_age_ns: i128,
+    used_keys: *const std.AutoHashMapUnmanaged([32]u8, void),
+) void {
+    const v1_path = std.fs.path.join(allocator, &.{ cache_dir_path, "v1" }) catch return;
+    defer allocator.free(v1_path);
+
+    var v1_dir = std.Io.Dir.cwd().openDir(io, v1_path, .{ .iterate = true }) catch return;
+    defer v1_dir.close(io);
+
+    const now_ns: i128 = std.Io.Clock.real.now(io).nanoseconds;
+
+    var entries: std.ArrayListUnmanaged(CachePruneEntry) = .empty;
+    defer {
+        for (entries.items) |e| {
+            allocator.free(e.shard);
+            allocator.free(e.name);
+        }
+        entries.deinit(allocator);
+    }
+
+    var total_bytes: u64 = 0;
+    var v1_it = v1_dir.iterate();
+    while (v1_it.next(io) catch null) |shard_ent| {
+        if (shard_ent.kind != .directory) continue;
+        var shard_dir = v1_dir.openDir(io, shard_ent.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer shard_dir.close(io);
+
+        var shard_it = shard_dir.iterate();
+        while (shard_it.next(io) catch null) |ent| {
+            if (ent.kind != .file) continue;
+            if (std.mem.startsWith(u8, ent.name, ".tmp.")) {
+                var tf = shard_dir.openFile(io, ent.name, .{ .follow_symlinks = false }) catch continue;
+                const tst = statOpenFile(io, tf) catch {
+                    tf.close(io);
+                    continue;
+                };
+                tf.close(io);
+                if (tst.is_reg and (now_ns - tst.mtime_ns) >= orphan_tmp_max_age_ns) {
+                    shard_dir.deleteFile(io, ent.name) catch {};
+                }
+                continue;
+            }
+            if (!std.mem.endsWith(u8, ent.name, ".qscache")) continue;
+            var cf = shard_dir.openFile(io, ent.name, .{ .follow_symlinks = false }) catch continue;
+            const cst = statOpenFile(io, cf) catch {
+                cf.close(io);
+                continue;
+            };
+            cf.close(io);
+            if (!cst.is_reg) continue;
+
+            var used = false;
+            if (ent.name.len == 64 + ".qscache".len) {
+                var key_buf: [32]u8 = undefined;
+                if (std.fmt.hexToBytes(&key_buf, ent.name[0..64])) |_| {
+                    used = used_keys.contains(key_buf);
+                } else |_| {}
+            }
+
+            const shard_dup = allocator.dupe(u8, shard_ent.name) catch continue;
+            const name_dup = allocator.dupe(u8, ent.name) catch {
+                allocator.free(shard_dup);
+                continue;
+            };
+            entries.append(allocator, .{
+                .shard = shard_dup,
+                .name = name_dup,
+                .size = cst.key.size,
+                .mtime_ns = cst.mtime_ns,
+                .used_this_run = used,
+            }) catch {
+                allocator.free(shard_dup);
+                allocator.free(name_dup);
+                continue;
+            };
+            total_bytes +|= cst.key.size;
+        }
+    }
+
+    if (total_bytes <= max_bytes) return;
+
+    std.mem.sort(CachePruneEntry, entries.items, {}, struct {
+        fn less(_: void, a: CachePruneEntry, b: CachePruneEntry) bool {
+            // Evict entries NOT used in this run before entries used in this run.
+            if (a.used_this_run != b.used_this_run) return !a.used_this_run;
+            if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
+            const sc = std.mem.order(u8, a.shard, b.shard);
+            if (sc != .eq) return sc == .lt;
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.less);
+
+    for (entries.items) |e| {
+        if (total_bytes <= max_bytes) break;
+        var shard_dir = v1_dir.openDir(io, e.shard, .{ .follow_symlinks = false }) catch continue;
+        defer shard_dir.close(io);
+        shard_dir.deleteFile(io, e.name) catch continue;
+        total_bytes -|= e.size;
+    }
 }
 
 fn writeCacheEntryAtomic(
@@ -2045,6 +2165,7 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
             compile_flags.items,
         );
         cache_key_opt = key;
+        job.cache_key = key;
         switch (readVerifiedCacheEntry(ctx.allocator, ctx.io, cdir, key)) {
             .hit => |payload| {
                 defer ctx.allocator.free(payload);
@@ -2458,10 +2579,10 @@ fn runMain(init: std.process.Init) !void {
         return runProbeMode(gpa, io, probe_out, base_in, fetch_pinned_in, need_m4);
     }
 
-    // Step 3: <out_dir> --identity-file <base_record> --probe-file <probe_record> [--cache-dir <dir>|--no-cache] [--test-unit ...]
+    // Step 3: <out_dir> --identity-file <base_record> --probe-file <probe_record> [--cache-dir <dir>|--no-cache] [--cache-max-bytes <N>] [--test-unit ...]
     if (args.items.len < 6) {
         std.debug.print(
-            "usage: qs-aot <out_dir> --identity-file <base_record> --probe-file <probe_record> [--cache-dir <dir>|--no-cache] [--test-unit <name>:<mode>:<std>:<file>]...\n",
+            "usage: qs-aot <out_dir> --identity-file <base_record> --probe-file <probe_record> [--cache-dir <dir>|--no-cache] [--cache-max-bytes <N>] [--test-unit <name>:<mode>:<std>:<file>]...\n",
             .{},
         );
         return error.UsageFailure;
@@ -2472,6 +2593,7 @@ fn runMain(init: std.process.Init) !void {
     var probe_file_path: ?[]const u8 = null;
     var cli_cache_dir: ?[]const u8 = null;
     var no_cache: bool = false;
+    var cache_max_bytes: u64 = DEFAULT_METALLIB_CACHE_MAX_BYTES;
 
     const TestUnitSpec = struct {
         name: []const u8,
@@ -2501,6 +2623,17 @@ fn runMain(init: std.process.Init) !void {
             cli_cache_dir = args.items[ai];
         } else if (std.mem.eql(u8, args.items[ai], "--no-cache")) {
             no_cache = true;
+        } else if (std.mem.eql(u8, args.items[ai], "--cache-max-bytes")) {
+            if (ai + 1 >= args.items.len) return error.UsageFailure;
+            ai += 1;
+            cache_max_bytes = std.fmt.parseInt(u64, args.items[ai], 10) catch {
+                std.debug.print("[qs-aot] ERROR: invalid --cache-max-bytes value '{s}'\n", .{args.items[ai]});
+                return error.UsageFailure;
+            };
+            if (cache_max_bytes == 0) {
+                std.debug.print("[qs-aot] ERROR: --cache-max-bytes must be > 0\n", .{});
+                return error.UsageFailure;
+            }
         } else if (std.mem.eql(u8, args.items[ai], "--test-unit")) {
             if (ai + 1 >= args.items.len) {
                 std.debug.print("[qs-aot] ERROR: --test-unit requires <name>:<mode>:<std>:<file>\n", .{});
@@ -2709,6 +2842,18 @@ fn runMain(init: std.process.Init) !void {
     if (failed_count > 0) {
         cleanupPartialOut(io, out_dir, jobs.items);
         return error.ReportedFailure;
+    }
+
+    // Bound cache size via mtime-LRU eviction and clean stale orphan .tmp.* files.
+    if (cache_dir_owned) |cdir| {
+        var used_keys: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+        defer used_keys.deinit(gpa);
+        for (jobs.items) |job| {
+            if (job.cache_key) |k| {
+                used_keys.put(gpa, k, {}) catch {};
+            }
+        }
+        pruneMetallibCache(gpa, io, cdir, cache_max_bytes, ORPHAN_TMP_MAX_AGE_NS, &used_keys);
     }
 
     // Generate precompiled_metallibs.zig atomically.
@@ -3125,40 +3270,123 @@ test "qs_aot cache: valid entry hits; damaged and foreign entries are refused fo
     }
 }
 
-test "qs_aot cache: resolveCacheDir respects precedence and disable values" {
+test "qs_aot cache: resolveCacheDir is strictly opt-in (off by default even with HOME/XDG_CACHE_HOME)" {
     const allocator = std.testing.allocator;
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     try env.put("HOME", "/tmp/qs_home");
-
-    // 1. Default falls back to $HOME/.cache/quicksilver/metallib-cache-v1
-    {
-        const p = (try resolveCacheDir(allocator, null, false, &env)).?;
-        defer allocator.free(p);
-        try std.testing.expectEqualStrings("/tmp/qs_home/.cache/quicksilver/metallib-cache-v1", p);
-    }
-    // 2. XDG_CACHE_HOME overrides HOME
     try env.put("XDG_CACHE_HOME", "/tmp/qs_xdg");
-    {
-        const p = (try resolveCacheDir(allocator, null, false, &env)).?;
-        defer allocator.free(p);
-        try std.testing.expectEqualStrings("/tmp/qs_xdg/quicksilver/metallib-cache-v1", p);
-    }
-    // 3. QS_AOT_CACHE_DIR overrides XDG_CACHE_HOME
+
+    // 1. Default resolves to "no cache" (null) even when HOME and XDG_CACHE_HOME are set
+    try std.testing.expect((try resolveCacheDir(allocator, null, false, &env)) == null);
+
+    // 2. Explicit QS_AOT_CACHE_DIR opts in
     try env.put("QS_AOT_CACHE_DIR", "/tmp/qs_env_cache");
     {
         const p = (try resolveCacheDir(allocator, null, false, &env)).?;
         defer allocator.free(p);
         try std.testing.expectEqualStrings("/tmp/qs_env_cache", p);
     }
-    // 4. CLI --cache-dir overrides env
+    // 3. CLI --cache-dir overrides env
     {
         const p = (try resolveCacheDir(allocator, "/tmp/qs_cli_cache", false, &env)).?;
         defer allocator.free(p);
         try std.testing.expectEqualStrings("/tmp/qs_cli_cache", p);
     }
-    // 5. --no-cache and QS_AOT_CACHE_DIR=off disable cache
+    // 4. --no-cache and QS_AOT_CACHE_DIR=off disable cache
     try std.testing.expect((try resolveCacheDir(allocator, "/tmp/qs_cli_cache", true, &env)) == null);
     try env.put("QS_AOT_CACHE_DIR", "off");
     try std.testing.expect((try resolveCacheDir(allocator, null, false, &env)) == null);
+}
+
+test "qs_aot cache: pruneMetallibCache shrinks below cap, keeps run-used & hit-touched entries, and cleans old .tmp orphans" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cache_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(cache_root);
+
+    // 5 entries of identical size (~1024 + 112 = 1136 bytes each; 5 * 1136 = 5680 bytes)
+    const keys = [_][32]u8{
+        @splat(0x01), // old unused #1 -> evict
+        @splat(0x02), // old unused #2 -> evict
+        @splat(0x03), // old unused #3 -> evict
+        @splat(0x04), // hit-touched & used this run -> keep
+        @splat(0x05), // written & used this run -> keep
+    };
+    var payload: [1024]u8 = @splat('A');
+    @memcpy(payload[0..4], "MTLB");
+
+    const now_ns: i128 = std.Io.Clock.real.now(io).nanoseconds;
+    for (keys, 0..) |k, i| {
+        payload[4] = @intCast('0' + i);
+        writeCacheEntryAtomic(allocator, io, cache_root, k, &payload, i);
+        // Backdate entries 0..3 so they start old on disk
+        if (i < 4) {
+            const hex = std.fmt.bytesToHex(k, .lower);
+            const rel = try cacheEntryRelPath(allocator, &hex);
+            defer allocator.free(rel);
+            var f = try tmp.dir.openFile(io, rel, .{});
+            defer f.close(io);
+            const old_ts: std.Io.Timestamp = .{ .nanoseconds = @intCast(now_ns - @as(i128, @intCast(3600 - i * 60)) * std.time.ns_per_s) };
+            try f.setTimestamps(io, .{ .access_timestamp = .{ .new = old_ts }, .modify_timestamp = .{ .new = old_ts } });
+        }
+    }
+
+    // Touch entry 3 via a verified cache hit (simulating this run hitting it)
+    {
+        const res = readVerifiedCacheEntry(allocator, io, cache_root, keys[3]);
+        switch (res) {
+            .hit => |got| allocator.free(got),
+            else => return error.ExpectedCacheHit,
+        }
+    }
+
+    // Seed one stale orphan .tmp.* (20 min old -> must delete) and one fresh .tmp.* (now -> must keep)
+    const stale_tmp_rel = "v1/01/.tmp.99999.0.deadbeef0001";
+    const fresh_tmp_rel = "v1/01/.tmp.99999.1.cafebabe0002";
+    {
+        var sf = try tmp.dir.createFile(io, stale_tmp_rel, .{});
+        defer sf.close(io);
+        try sf.writeStreamingAll(io, "partial-crash-data");
+        const old_ts: std.Io.Timestamp = .{ .nanoseconds = @intCast(now_ns - 20 * 60 * std.time.ns_per_s) };
+        try sf.setTimestamps(io, .{ .access_timestamp = .{ .new = old_ts }, .modify_timestamp = .{ .new = old_ts } });
+
+        var ff = try tmp.dir.createFile(io, fresh_tmp_rel, .{});
+        defer ff.close(io);
+        try ff.writeStreamingAll(io, "in-flight-writer");
+    }
+
+    // Cap at 2 entries (2 * 1136 + 64 = 2336 bytes): must evict keys[0..3) and keep keys[3], keys[4]
+    var used_keys: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    defer used_keys.deinit(allocator);
+    try used_keys.put(allocator, keys[3], {});
+    try used_keys.put(allocator, keys[4], {});
+
+    const cap_bytes: u64 = 2 * (METALLIB_CACHE_HEADER_LEN + payload.len) + 64;
+    pruneMetallibCache(allocator, io, cache_root, cap_bytes, ORPHAN_TMP_MAX_AGE_NS, &used_keys);
+
+    // Unused old entries evicted
+    try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, keys[0]) == .miss);
+    try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, keys[1]) == .miss);
+    try std.testing.expect(readVerifiedCacheEntry(allocator, io, cache_root, keys[2]) == .miss);
+
+    // Entries used by this run preserved and still valid hits
+    for ([_]usize{ 3, 4 }) |idx| {
+        const res = readVerifiedCacheEntry(allocator, io, cache_root, keys[idx]);
+        switch (res) {
+            .hit => |got| {
+                defer allocator.free(got);
+                try std.testing.expectEqual(@as(u8, @intCast('0' + idx)), got[4]);
+            },
+            else => return error.ExpectedUsedEntryKept,
+        }
+    }
+
+    // Stale orphan .tmp.* removed; fresh in-flight .tmp.* preserved
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, stale_tmp_rel, .{}));
+    var fcheck = try tmp.dir.openFile(io, fresh_tmp_rel, .{});
+    fcheck.close(io);
 }
