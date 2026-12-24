@@ -518,6 +518,54 @@ def writes_through_views(mx, np):
     return out
 
 
+@case("numpy")
+def host_imports(mx, np):
+    # An import shares the source's memory when it can, keeps its strides, and keeps it alive.
+    import gc
+    src = np.arange(100_000, dtype=np.int32)
+    x = mx.asarray(src, copy=False)
+    src[1] = 999
+    out = {"shared": x[1].item(), "sum": mx.sum(x)}
+    grid = np.arange(12, dtype=np.float32).reshape(3, 4)
+    for name, v in {"transposed": grid.T, "stepped": grid[:, ::2], "copied": grid.T.astype(np.float64)}.items():
+        y = mx.asarray(v)
+        out[name] = (y, y * 2, list(memoryview(y).strides), memoryview(y).c_contiguous)
+
+    def error(fn):
+        try:
+            return repr(fn())
+        except Exception as e:  # noqa: BLE001 - the type is the result
+            return type(e).__name__
+
+    out["reversed"] = error(lambda: mx.asarray(grid[::-1], copy=False))
+    out["converted"] = error(lambda: mx.asarray(grid, dtype=mx.int32, copy=False))
+    # Owners are dropped while the GPU still reads their memory.
+    w = mx.ones((64, 64))
+    total = mx.zeros(())
+    for i in range(200):
+        total = total + mx.sum(mx.asarray(np.full((256, 64), i, np.float32), copy=False) @ w)
+    gc.collect()
+    out["loop"] = total
+    big = mx.zeros((2**16,))
+    out["errors"] = {k: error(f) for k, f in {
+        "rope int": lambda: mx.fast.rope(mx.zeros((1, 2, 8), mx.int32), 8, traditional=False, base=1e4, scale=1.0, offset=0),
+        "as_strided": lambda: mx.as_strided(big, (-2, 3), (3, 1), 0),
+        "moveaxis": lambda: mx.moveaxis(w, 5, 0),
+        "cross": lambda: mx.linalg.cross(mx.zeros(3), mx.zeros(3), axis=1),
+        "slice": lambda: mx.slice(w, mx.array([0]), [5], (1,)),
+        "kron": lambda: mx.kron(big, big),
+        "repeat": lambda: mx.repeat(big, 2**16),
+        "tile": lambda: mx.tile(big, 2**16),
+        "pad": lambda: mx.pad(big, (2**31 - 1, 0)),
+    }.items()}
+    v = mx.array([1.23456, -2.0, 1e-7])
+    out["print"] = [repr(v)]
+    mx.set_printoptions(precision=3)
+    out["print"] += [repr(v), repr(v.astype(mx.bfloat16)), repr(mx.arange(3))]
+    mx.set_printoptions(precision=-1)
+    return out
+
+
 @case("nn")
 def nn_layers(mx, np):
     import mlx.nn as nn
@@ -743,9 +791,7 @@ def compare(argv):
 
 def selfcheck(pkg):
     """Binding-only checks with no stock reference: each must hold on every build. The config
-    refusal (src/config.cpp) accepts only oMLX's (MLX_SDPA_PAD_HEAD_DIM, 1). Host buffers are
-    read-only (vendor/python/src/buffer.h, convert.cpp): stock MLX's are writable, but mlx-c hands
-    out const data pointers and Quicksilver maps loaded weights read-only."""
+    refusal (src/config.cpp) accepts only oMLX's (MLX_SDPA_PAD_HEAD_DIM, 1)."""
     sys.path.insert(0, os.path.abspath(pkg))
     import ctypes
     import numpy as np
