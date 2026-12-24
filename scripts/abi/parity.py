@@ -593,16 +593,22 @@ def digest(output):
 def apply_stock_reference(failed, ref, actual, stock_ref):
     """Check listed rows against their host-computed ground-truth sha256.
     - Stock == ref_sha256: keep in strict comparison as today (differs -> problem).
-    - Stock != ref_sha256: stock is broken on this chip for that row; return it in stock_wrong
-      (counted as 'stock wrong here', never as passed/identical) and exclude from strict_failed."""
+    - Stock != ref_sha256: only when both providers returned matching non-empty metadata and byte
+      length without refusal (i.e. a byte comparison, never a refusal or metadata/length mismatch),
+      report the row as 'stock wrong here' (never counted as passed/identical) and exclude it from
+      strict_failed. Any refusal, wrong shape/dtype, or wrong length stays a hard failure."""
     stock_wrong = []
     stock_wrong_ids = set()
     for name, (issue, want_sha, _host_ref) in stock_ref.items():
-        if name not in ref:
+        if name not in ref or name not in actual:
+            continue
+        ref_meta, ref_data = ref[name]
+        qs_meta, qs_data = actual[name]
+        if 'error' in (ref_meta, qs_meta) or ref_meta != qs_meta or len(ref_data) != len(qs_data) or not ref_data:
             continue
         stock_sha = digest(ref[name])
         if stock_sha != want_sha:
-            qs_sha = digest(actual[name]) if name in actual else 'missing'
+            qs_sha = digest(actual[name])
             stock_wrong.append((name, issue, want_sha, stock_sha, qs_sha))
             stock_wrong_ids.add(name)
     strict_failed = [(name, msg) for name, msg in failed if name not in stock_wrong_ids]
@@ -1343,6 +1349,20 @@ def stock_ref_selftest():
     if failed_flag or '0 of 1 identical cases; 1 stock wrong here; 0 known red; 0 problems' not in lines_out[-1]:
         sys.exit(f'selftest stock_ref dir2b (stock wrong, qs same wrong): unexpected {lines_out}, failed={failed_flag}')
     print(f'selftest stock_ref dir2b (stock wrong, qs same wrong): pass ({lines_out[-1]})')
+
+    # Direction 2c: stock != right answer BUT quicksilver refused, returned wrong shape/dtype, or wrong length -> MUST FAIL.
+    for label, qs_broken, fail_msg in [
+        ('qs refused', ('error', b''), 'quicksilver refused the call'),
+        ('qs wrong shape', ('5,4,3,133', b'\x00\x02\x03\x04'), 'metadata mismatch 1,4,3,133 5,4,3,133, 4 and 4 bytes'),
+        ('qs wrong length', ('1,4,3,133', b'\x00\x02'), 'metadata mismatch 1,4,3,133 1,4,3,133, 4 and 2 bytes'),
+    ]:
+        lines_out, failed_flag = run_verdict(
+            [(a, fail_msg)], {a: qs_broken}, {}, total_cases=1,
+            ref={a: bad_stock_out}, stock_ref=sref, chip=chip,
+        )
+        if not failed_flag or '0 of 1 identical cases; 0 known red; 1 problems' not in lines_out[-1]:
+            sys.exit(f'selftest stock_ref dir2c ({label}): unexpected {lines_out}, failed={failed_flag}')
+        print(f'selftest stock_ref dir2c ({label}): caught: {lines_out[0]}')
 
     # Strictness: unlisted row b stays strict even when stock_ref has entry a.
     lines_out, failed_flag = run_verdict(
