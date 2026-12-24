@@ -177,6 +177,75 @@ array operator/(const array& a, const array& b) {
   return divide(a, b);
 }
 
+// mlx-c's mlx_quantized_matmul omits MLX 0.33.0's optional NVFP4 `global_scale` parameter.
+// When `global_scale` is absent we call `mlx_quantized_matmul` directly; when present we
+// dispatch to Quicksilver's `qs_mlx_quantized_matmul_global_scale` if exported, otherwise
+// fail closed with `bridge::not_in_abi` (preserving stock libmlxc behaviour).
+array quantized_matmul(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const std::optional<array>& biases,
+    bool transpose,
+    std::optional<int> group_size,
+    std::optional<int> bits,
+    const std::string& mode,
+    const std::optional<array>& global_scale,
+    StreamOrDevice s) {
+  if (!global_scale.has_value()) {
+    bridge::OutArray r0;
+    MLXC_CALL(
+        mlx_quantized_matmul,
+        r0.out(),
+        bridge::H(x),
+        bridge::H(w),
+        bridge::H(scales),
+        bridge::OA(biases),
+        transpose,
+        mlx_optional_int{group_size.value_or(0), group_size.has_value()},
+        mlx_optional_int{bits.value_or(0), bits.has_value()},
+        mode.c_str(),
+        bridge::S(s));
+    return r0.take();
+  }
+  if (!bridge::exported("qs_mlx_quantized_matmul_global_scale")) {
+    bridge::not_in_abi(__func__, "global_scale");
+  }
+  using QsQmmGsFn = int (*)(
+      void**,
+      void*,
+      void*,
+      void*,
+      void*,
+      bool,
+      bool,
+      int,
+      bool,
+      int,
+      const char*,
+      void*,
+      void*);
+  static QsQmmGsFn fn = reinterpret_cast<QsQmmGsFn>(
+      bridge::require("qs_mlx_quantized_matmul_global_scale"));
+  bridge::OutArray r0;
+  int rc = fn(
+      &r0.out()->ctx,
+      bridge::H(x).ctx,
+      bridge::H(w).ctx,
+      bridge::H(scales).ctx,
+      bridge::OA(biases).ctx,
+      transpose,
+      group_size.has_value(),
+      group_size.value_or(0),
+      bits.has_value(),
+      bits.value_or(0),
+      mode.c_str(),
+      bridge::H(*global_scale).ctx,
+      bridge::S(s).ctx);
+  bridge::check(rc, "qs_mlx_quantized_matmul_global_scale");
+  return r0.take();
+}
+
 namespace fft {
 
 namespace {

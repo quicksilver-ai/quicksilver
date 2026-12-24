@@ -633,6 +633,7 @@ pub const mlx_topk = Wrap("mlx_topk", raw.mlx_topk).call;
 pub const mlx_quantize = Wrap("mlx_quantize", raw.mlx_quantize).call;
 pub const mlx_dequantize = Wrap("mlx_dequantize", raw.mlx_dequantize).call;
 pub const mlx_quantized_matmul = Wrap("mlx_quantized_matmul", raw.mlx_quantized_matmul).call;
+pub const mlx_quantized_matmul_global_scale = Wrap("mlx_quantized_matmul_global_scale", raw.mlx_quantized_matmul_global_scale).call;
 pub const mlx_matmul = Wrap("mlx_matmul", raw.mlx_matmul).call;
 pub const mlx_addmm = Wrap("mlx_addmm", raw.mlx_addmm).call;
 pub const mlx_gather_mm = Wrap("mlx_gather_mm", raw.mlx_gather_mm).call;

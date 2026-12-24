@@ -1078,3 +1078,78 @@ static void f_moveaxis(const row *r) {
     RUN(mlx_moveaxis(&y,x,from[r->param],to[r->param],s));
     release(x);
 }
+
+// Complex64 vecdot, flip, and sum (#1468): param 0..15.
+// FORM: c64_vecdot_flip seeds=0 rank=0..0 param=0..15
+static void f_c64_vecdot_flip(const row *r) {
+    int p=r->param;
+    static const float av[12]={1.0f,2.0f, -2.0f,0.5f, 3.5f,-1.0f, 0.5f,4.0f, -1.5f,1.0f, 2.0f,-3.0f};
+    static const float bv[12]={-0.5f,1.0f, 1.5f,-2.5f, 2.0f,0.5f, -1.0f,2.0f, 3.0f,-0.5f, 0.25f,1.5f};
+    static const float rf[6]={-0.5f, 1.5f, 2.0f, -1.0f, 3.0f, 0.25f};
+    if(p==0) {
+        mlx_array a=mlx_array_new_data(av,(int[]){6},1,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(bv,(int[]){6},1,MLX_COMPLEX64);
+        RUN(mlx_vecdot(&y,a,b,-1,s));
+        release(a); release(b);
+    } else if(p==1 || p==2 || p==6) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(bv,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_vecdot(&y,a,b,p==1 ? 0 : (p==2 ? 1 : -1),p==6 ? cpu_s : s));
+        release(a); release(b);
+    } else if(p==3) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,1,3},3,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(bv,(int[]){1,2,3},3,MLX_COMPLEX64);
+        RUN(mlx_vecdot(&y,a,b,-1,s));
+        release(a); release(b);
+    } else if(p==4 || p==5) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        mlx_array bf=mlx_array_new_data(rf,(int[]){2,3},2,MLX_FLOAT32);
+        if(p==4) RUN(mlx_vecdot(&y,a,bf,-1,s));
+        else RUN(mlx_vecdot(&y,bf,a,-1,s));
+        release(a); release(bf);
+    } else if(p>=7 && p<=10) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        if(p==7) RUN(mlx_flip(&y,a,s));
+        else if(p==8) RUN(mlx_flip_axis(&y,a,0,s));
+        else if(p==9) RUN(mlx_flip_axes(&y,a,(int[]){0,1},2,s));
+        else RUN(mlx_flip(&y,a,cpu_s));
+        release(a);
+    } else if(p==14) {
+        float *big=malloc(4096*2*sizeof(float));
+        for(int i=0;i<4096;i++) {
+            big[2*i]=(float)((i%17)-8)*0.25f;
+            big[2*i+1]=(float)(((i*3)%19)-9)*0.25f;
+        }
+        mlx_array a=mlx_array_new_data(big,(int[]){4096},1,MLX_COMPLEX64);
+        free(big);
+        RUN(mlx_sum(&y,a,false,s));
+        release(a);
+    } else {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        if(p==11) RUN(mlx_sum(&y,a,false,s));
+        else if(p==12) RUN(mlx_sum_axis(&y,a,1,false,s));
+        else if(p==13) RUN(mlx_sum_axis(&y,a,0,true,s));
+        else RUN(mlx_sum(&y,a,false,cpu_s));
+        release(a);
+    }
+}
+
+// mlx_pad / mlx_pad_symmetric reflect and symmetric modes (#1468): param 0..8.
+// FORM: pad_reflect_1468 seeds=1 rank=1..2 param=0..8
+static void f_pad_reflect_1468(const row *r) {
+    int p=r->param;
+    mlx_array a=in(r,0), pv=mlx_array_new_float(0.0f);
+    if(p<=3) {
+        int ax[1]={0}, lo[1]={p<2?1:5}, hi[1]={p<2?1:4};
+        RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,pv,(p%2==0)?"reflect":"symmetric",s));
+    } else if(p<=5) {
+        int ax[2]={0,1}, lo[2]={1,0}, hi[2]={2,1};
+        RUN(mlx_pad(&y,a,ax,2,lo,2,hi,2,pv,p==4?"reflect":"symmetric",s));
+    } else if(p<=7) {
+        RUN(mlx_pad_symmetric(&y,a,2,pv,p==6?"reflect":"symmetric",s));
+    } else {
+        int ax[1]={0}, lo[1]={2}, hi[1]={2};
+        RUN(mlx_pad(&y,a,ax,1,lo,1,hi,1,pv,"reflect",s));
+    }
+    release(a); release(pv);
+}

@@ -77,3 +77,7 @@ mxfp4.gather_qmm.qmv_lhs_rhs_i32	mlx_vector_array_new+mlx_quantize+mlx_vector_ar
 nvfp4.gather_qmm	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_reshape+mlx_gather_qmm	mxfp_gather_qmm	2	bfloat16	32x128	9,13
 nvfp4.gather_qmm.global_scale	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_reshape+mlx_gather_qmm	mxfp_gather_qmm	3	bfloat16	32x128	9,13
 mxfp.refusals	mlx_array_new_float+mlx_set_error_handler+mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_dequantize+mlx_quantized_matmul+mlx_reshape+mlx_gather_qmm	mxfp_refusals	-	bfloat16	32x64	9
+nvfp4.qmm.t.f16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	mxfp_qmm	2	float16	32x64	11,19
+nvfp4.qmm.t.f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	mxfp_qmm	2	float32	32x64	13,23
+nvfp4.qmm.m32.f16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	mxfp_qmm	11	float16	64x128	11,19
+nvfp4.qmm.m32.f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	mxfp_qmm	11	float32	64x128	13,23

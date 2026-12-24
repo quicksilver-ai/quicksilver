@@ -477,7 +477,24 @@ pub const ReduceDecision = struct {
     all_2pass_tg2: u32 = 0,
     row_args: RowReduceArgs = .{},
     col_args: ColReduceArgs = .{},
+    is_complex64: bool = false,
 };
+
+/// Complex64 variant of `decideReduce`: complex64 GPU buffers use a `.uint64` carrier (same
+/// 8-byte element size as `complex64_t`), so every Stock MLX reduction threshold matches verbatim.
+pub fn decideComplex64Reduce(
+    op_raw: ReduceOp,
+    in: ArrayMeta,
+    out_size: u64,
+    axes: []const usize,
+    plan: ReductionPlan,
+) ReduceDecision {
+    var m = in;
+    m.dtype = .uint64;
+    var dec = decideReduce(op_raw, m, out_size, axes, plan);
+    dec.is_complex64 = true;
+    return dec;
+}
 
 /// Stock MLX v0.33.0 dispatch decision (`Reduce::eval_gpu` + `all_reduce_dispatch` +
 /// `row_reduce_general_dispatch` + `strided_reduce_general_dispatch`, `reduce.cpp:329-1055`).
@@ -637,17 +654,15 @@ pub fn decideReduce(
     }
 }
 
-/// Format exact Stock MLX kernel name for a single pass.
-pub fn formatKernelName(
+fn formatKernelNameStr(
     buf: *[96]u8,
     strategy: ReduceStrategy,
     op: ReduceOp,
-    dt: ext.DType,
+    tn: []const u8,
     large: bool,
     knd: u32,
 ) [:0]const u8 {
     const op_s = op.opName();
-    const tn = type_to_name(dt);
     const lg: []const u8 = if (large) "_large" else "";
     const s = switch (strategy) {
         .init_only => std.fmt.bufPrint(buf[0 .. buf.len - 1], "init_reduce_{s}{s}", .{ op_s, tn }),
@@ -662,6 +677,32 @@ pub fn formatKernelName(
     } catch unreachable;
     buf[s.len] = 0;
     return buf[0..s.len :0];
+}
+
+/// Format exact Stock MLX kernel name for a single pass.
+pub fn formatKernelName(
+    buf: *[96]u8,
+    strategy: ReduceStrategy,
+    op: ReduceOp,
+    dt: ext.DType,
+    large: bool,
+    knd: u32,
+) [:0]const u8 {
+    return formatKernelNameStr(buf, strategy, op, type_to_name(dt), large, knd);
+}
+
+fn formatDecisionKernelName(
+    buf: *[96]u8,
+    strategy: ReduceStrategy,
+    dec: ReduceDecision,
+    dt: ext.DType,
+    large: bool,
+    knd: u32,
+) [:0]const u8 {
+    return if (dec.is_complex64)
+        formatKernelNameStr(buf, strategy, dec.op, "complex64", large, knd)
+    else
+        formatKernelName(buf, strategy, dec.op, dt, large, knd);
 }
 
 fn isValidKernelInDType(op: ReduceOp, in_dt: ext.DType) bool {
@@ -693,7 +734,7 @@ fn comptimeConcatZ(comptime parts: []const []const u8) [:0]const u8 {
     comptime {
         var total: usize = 0;
         for (parts) |p| total += p.len;
-        var buf: [total :0]u8 = undefined;
+        var buf: [total:0]u8 = undefined;
         var pos: usize = 0;
         for (parts) |p| {
             @memcpy(buf[pos .. pos + p.len], p);
@@ -751,10 +792,9 @@ fn allowedInDTypes(comptime op: ReduceOp, comptime in_dt: ext.DType) op_contract
     };
 }
 
-fn comptimeReduceKernelList(comptime op: ReduceOp, comptime in_dt: ext.DType) []const [:0]const u8 {
+fn comptimeReduceKernelListForType(comptime op: ReduceOp, comptime tn: []const u8) []const [:0]const u8 {
     comptime {
         const op_s = op.opName();
-        const tn = type_to_name(in_dt);
         const prefixes = [_][]const u8{
             "all_reduce_",
             "row_reduce_simple_",
@@ -801,6 +841,69 @@ fn comptimeReduceKernelList(comptime op: ReduceOp, comptime in_dt: ext.DType) []
         }
         return list;
     }
+}
+
+fn comptimeReduceKernelList(comptime op: ReduceOp, comptime in_dt: ext.DType) []const [:0]const u8 {
+    return comptimeReduceKernelListForType(op, type_to_name(in_dt));
+}
+
+fn stockComplexInitContract(comptime op: ReduceOp) op_contract.OpContract(
+    InitArg,
+    SingleRoute,
+    OutElems,
+    OutElems,
+) {
+    const kn = comptimeConcatZ(&.{ "init_reduce_", op.opName(), "complex64" });
+    return .{
+        .args = .init(.{
+            .out = .{
+                .role = .buffer_wo,
+                .required = true,
+                .rank = op_contract.Rank.any,
+                .dtypes = op_contract.DTypeSet.only(.uint64),
+                .dtype_as = null,
+                .layout = .init(.{ .stock = .row_contiguous }),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{ .stock = &.{kn} }),
+        .dims = initDims,
+    };
+}
+
+fn stockComplexReduceContract(comptime op: ReduceOp) op_contract.OpContract(
+    ReduceArg,
+    SingleRoute,
+    OutElems,
+    OutElems,
+) {
+    return .{
+        .args = .init(.{
+            .in = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = op_contract.Rank.any,
+                .dtypes = op_contract.DTypeSet.only(.uint64),
+                .dtype_as = null,
+                .layout = .init(.{ .stock = .strided }),
+                .extent = .at_least,
+                .in_place_with = null,
+            },
+            .out = .{
+                .role = .buffer_wo,
+                .required = true,
+                .rank = op_contract.Rank.any,
+                .dtypes = op_contract.DTypeSet.only(.uint64),
+                .dtype_as = null,
+                .layout = .init(.{ .stock = .row_contiguous }),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{ .stock = comptimeReduceKernelListForType(op, "complex64") }),
+        .dims = reduceDims,
+    };
 }
 
 fn stockInitContract(comptime op: ReduceOp, comptime out_dt: ext.DType) op_contract.OpContract(
@@ -1030,16 +1133,71 @@ fn encodePassWithContract(
     return .{ .v = v, .max_tg = pso.maxTotalThreadsPerThreadgroup() };
 }
 
+pub fn encodeInitComplex64Reduce(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    op_raw: ReduceOp,
+    out_t: ext.Tensor,
+    out_shape: []const i32,
+    out_strides: []const i64,
+    out_size: u64,
+) ext.Error!void {
+    if (out_size == 0) return;
+    if (op_raw != .sum) return ext.Error.UnsupportedOperation;
+    const contract = comptime stockComplexInitContract(.sum);
+    const facts: op_contract.Facts(InitArg) = .init(.{ .out = out_t.facts() });
+    const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_size });
+    const ticket = v.ticket();
+
+    var name_buf: [96]u8 = undefined;
+    const kn = formatKernelNameStr(&name_buf, .init_only, .sum, "complex64", false, 1);
+    const pso = try ctx.pipelines.getOrCompileStaticFc(
+        ctx.dev,
+        .msl,
+        metal_units.get(.kg_ops_mlx_all_reduce).source,
+        kn,
+        .mlx_stock,
+        &.none,
+    );
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensor(out_t, 0);
+    const grid = try get_2d_grid_dims_common(out_shape, out_strides);
+    const tg: u32 = @min(grid[0], pso.maxTotalThreadsPerThreadgroup());
+    try enc.launchThreads(ticket, .{ grid[0], grid[1], 1 }, .{ tg, 1, 1 });
+}
+
 fn bindAndPrepare(
     ctx: *root.Context,
     enc: *ext.Encoder,
     op: ReduceOp,
     in_dt: ext.DType,
+    is_complex64: bool,
     in_t: ext.Tensor,
     out_t: ext.Tensor,
     out_elems: u64,
     kn: [:0]const u8,
 ) ext.Error!BoundPass {
+    if (is_complex64) {
+        if (op != .sum) return ext.Error.UnsupportedOperation;
+        const contract = comptime stockComplexReduceContract(.sum);
+        const facts: op_contract.Facts(ReduceArg) = .init(.{
+            .in = in_t.facts(),
+            .out = out_t.facts(),
+        });
+        const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
+        const pso = try ctx.pipelines.getOrCompileStaticFc(
+            ctx.dev,
+            .msl,
+            metal_units.get(.kg_ops_mlx_all_reduce).source,
+            kn,
+            .mlx_stock,
+            &.none,
+        );
+        try enc.bindPipeline(v.ticket(), pso);
+        try enc.setTensorReadOnly(in_t, 0);
+        try enc.setTensor(out_t, 1);
+        return .{ .v = v, .max_tg = pso.maxTotalThreadsPerThreadgroup() };
+    }
     switch (op) {
         inline else => |comptime_op| switch (in_dt) {
             inline else => |comptime_dt| {
@@ -1065,6 +1223,9 @@ pub fn encodeReduce(
     out_size: u64,
 ) ext.Error!void {
     if (dec.strategy == .init_only) {
+        if (dec.is_complex64) {
+            return encodeInitComplex64Reduce(ctx, enc, dec.op, out_t, out_shape, out_strides, out_size);
+        }
         return encodeInitReduce(ctx, enc, dec.op, out_t, out_shape, out_strides, out_size);
     }
 
@@ -1072,8 +1233,8 @@ pub fn encodeReduce(
     switch (dec.strategy) {
         .init_only => unreachable,
         .all_1pass => {
-            const kn = formatKernelName(&name_buf, .all_1pass, dec.op, dec.in_type, false, 1);
-            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, out_t, out_size, kn);
+            const kn = formatDecisionKernelName(&name_buf, .all_1pass, dec, dec.in_type, false, 1);
+            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, out_t, out_size, kn);
             var sz: u64 = in_size;
             var rsz: u64 = in_size;
             try enc.setValue(u64, &sz, 2);
@@ -1085,8 +1246,8 @@ pub fn encodeReduce(
         .all_2pass => {
             const inter = scratch_opt orelse return ext.Error.InvalidShape;
             const n_rows = dec.outer_blocks;
-            const kn1 = formatKernelName(&name_buf, .all_2pass, dec.op, dec.in_type, false, 1);
-            const prep1 = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, inter, n_rows, kn1);
+            const kn1 = formatDecisionKernelName(&name_buf, .all_2pass, dec, dec.in_type, false, 1);
+            const prep1 = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, inter, n_rows, kn1);
             var sz: u64 = in_size;
             var row_sz: u64 = (in_size + n_rows - 1) / n_rows;
             const reads = @min((row_sz + REDUCE_N_READS - 1) / REDUCE_N_READS, @as(u64, 1024));
@@ -1097,16 +1258,16 @@ pub fn encodeReduce(
 
             if (enc.recorder == null) enc.memoryBarrierBuffers();
 
-            const kn2 = formatKernelName(&name_buf, .all_2pass, dec.op, dec.out_type, false, 1);
-            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, inter, out_t, out_size, kn2);
+            const kn2 = formatDecisionKernelName(&name_buf, .all_2pass, dec, dec.out_type, false, 1);
+            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64, inter, out_t, out_size, kn2);
             var inter_sz: u64 = n_rows;
             try enc.setValue(u64, &inter_sz, 2);
             try enc.setValue(u64, &inter_sz, 3);
             try enc.launchThreads(prep2.v.ticket(), .{ dec.all_2pass_tg2, 1, 1 }, .{ dec.all_2pass_tg2, 1, 1 });
         },
         .row_small => {
-            const kn = formatKernelName(&name_buf, .row_small, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
-            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, out_t, out_size, kn);
+            const kn = formatDecisionKernelName(&name_buf, .row_small, dec, dec.in_type, dec.large, dec.kernel_ndim);
+            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, out_t, out_size, kn);
             try encodeRowArgs(enc, &dec.row_args);
             const out_grid = try get_2d_grid_dims_common(out_shape, out_strides);
             if ((dec.row_args.non_row_reductions < 32 and dec.row_args.row_size <= 8) or
@@ -1119,8 +1280,8 @@ pub fn encodeReduce(
             }
         },
         .row_simple => {
-            const kn = formatKernelName(&name_buf, .row_simple, dec.op, dec.in_type, false, 1);
-            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, out_t, out_size, kn);
+            const kn = formatDecisionKernelName(&name_buf, .row_simple, dec, dec.in_type, false, 1);
+            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, out_t, out_size, kn);
             var row_sz: u64 = dec.row_args.row_size;
             var out_sz: u64 = out_size;
             try enc.setValue(u64, &row_sz, 2);
@@ -1132,16 +1293,16 @@ pub fn encodeReduce(
             try enc.launchThreads(prep.v.ticket(), .{ tg, out_grid[0], out_grid[1] }, .{ tg, 1, 1 });
         },
         .row_looped => {
-            const kn = formatKernelName(&name_buf, .row_looped, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
-            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, out_t, out_size, kn);
+            const kn = formatDecisionKernelName(&name_buf, .row_looped, dec, dec.in_type, dec.large, dec.kernel_ndim);
+            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, out_t, out_size, kn);
             try encodeRowArgs(enc, &dec.row_args);
             const out_grid = try get_2d_grid_dims_common(out_shape, out_strides);
             const tg = threadgroup_size_from_row_size(dec.row_args.row_size);
             try enc.launchThreads(prep.v.ticket(), .{ tg, out_grid[0], out_grid[1] }, .{ tg, 1, 1 });
         },
         .col_small => {
-            const kn = formatKernelName(&name_buf, .col_small, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
-            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, out_t, out_size, kn);
+            const kn = formatDecisionKernelName(&name_buf, .col_small, dec, dec.in_type, dec.large, dec.kernel_ndim);
+            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, out_t, out_size, kn);
             try encodeColArgs(enc, &dec.col_args);
             const n_reads: u64 = 4;
             const stride_u: u64 = @intCast(dec.col_args.reduction_stride);
@@ -1157,8 +1318,8 @@ pub fn encodeReduce(
             const inter = scratch_opt orelse return ext.Error.InvalidShape;
             const outer_blocks = dec.outer_blocks;
             const inter_elems = outer_blocks * out_size;
-            const kn1 = formatKernelName(&name_buf, .col_longcolumn, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
-            const prep1 = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, inter, inter_elems, kn1);
+            const kn1 = formatDecisionKernelName(&name_buf, .col_longcolumn, dec, dec.in_type, dec.large, dec.kernel_ndim);
+            const prep1 = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, inter, inter_elems, kn1);
             try encodeColArgs(enc, &dec.col_args);
             var out_sz: u64 = out_size;
             try enc.setValue(u64, &out_sz, 11);
@@ -1171,8 +1332,8 @@ pub fn encodeReduce(
             if (enc.recorder == null) enc.memoryBarrierBuffers();
 
             const large2 = inter_elems > std.math.maxInt(i32);
-            const kn2 = formatKernelName(&name_buf, .col_looped, dec.op, dec.out_type, large2, 1);
-            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, inter, out_t, out_size, kn2);
+            const kn2 = formatDecisionKernelName(&name_buf, .col_looped, dec, dec.out_type, large2, 1);
+            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64, inter, out_t, out_size, kn2);
             const args2 = ColReduceArgs.initIntermediate(outer_blocks, out_size);
             try encodeColArgs(enc, &args2);
             try dispatchThreadgroupsInSlices(enc, prep2.v.ticket(), (out_size + 31) / 32, 256, 32, 1, 1);
@@ -1181,8 +1342,8 @@ pub fn encodeReduce(
             const inter = scratch_opt orelse return ext.Error.InvalidShape;
             const outer_blocks: u64 = 32;
             const inter_elems = outer_blocks * out_size;
-            const kn1 = formatKernelName(&name_buf, .col_2pass, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
-            const prep1 = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, inter, inter_elems, kn1);
+            const kn1 = formatDecisionKernelName(&name_buf, .col_2pass, dec, dec.in_type, dec.large, dec.kernel_ndim);
+            const prep1 = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, inter, inter_elems, kn1);
             try encodeColArgs(enc, &dec.col_args);
             const stride_u: u64 = @intCast(dec.col_args.reduction_stride);
             var outer_out_sz: u64 = out_size / stride_u;
@@ -1201,15 +1362,15 @@ pub fn encodeReduce(
             if (enc.recorder == null) enc.memoryBarrierBuffers();
 
             const large2 = inter_elems > std.math.maxInt(i32);
-            const kn2 = formatKernelName(&name_buf, .col_looped, dec.op, dec.out_type, large2, 1);
-            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, inter, out_t, out_size, kn2);
+            const kn2 = formatDecisionKernelName(&name_buf, .col_looped, dec, dec.out_type, large2, 1);
+            const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, dec.is_complex64, inter, out_t, out_size, kn2);
             const args2 = ColReduceArgs.initIntermediate(outer_blocks, out_size);
             try encodeColArgs(enc, &args2);
             try dispatchThreadgroupsInSlices(enc, prep2.v.ticket(), (out_size + 31) / 32, 256, 32, 1, 1);
         },
         .col_looped => {
-            const kn = formatKernelName(&name_buf, .col_looped, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
-            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, in_t, out_t, out_size, kn);
+            const kn = formatDecisionKernelName(&name_buf, .col_looped, dec, dec.in_type, dec.large, dec.kernel_ndim);
+            const prep = try bindAndPrepare(ctx, enc, dec.op, dec.in_type, dec.is_complex64, in_t, out_t, out_size, kn);
             try encodeColArgs(enc, &dec.col_args);
             const stride_u: u64 = @intCast(dec.col_args.reduction_stride);
             const out_grid = try output_grid_for_col_reduce(out_shape, out_strides, dec.col_args.reduction_stride);

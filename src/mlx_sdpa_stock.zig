@@ -64,9 +64,13 @@ pub fn supportsSteelHeadDim(D: u32) bool {
     };
 }
 
+pub fn supportsSteelFullDims(D: u32, V_D: u32) bool {
+    return (D == 96 and V_D == 64) or (D == V_D and supportsSteelHeadDim(D));
+}
+
 /// Single owner of non-NAX Stock MLX 0.33.0 `attention` (`full_steel`) tile parameters.
-pub fn planFullSteel(info: device.DeviceInfo, dt: types.DType, D: u32) ?FullSteelParams {
-    if (!supportsSteelHeadDim(D)) return null;
+pub fn planFullSteel(info: device.DeviceInfo, dt: types.DType, D: u32, V_D: u32) ?FullSteelParams {
+    if (!supportsSteelFullDims(D, V_D)) return null;
     const arch_size = mlx_nax_sdpa.stockArchChar(info);
     const bk: u32 = if (D == 256 and dt != .float32 and arch_size == 'd')
         32
@@ -156,6 +160,7 @@ pub const StockSdpaF16F32Plan = union(enum) {
         wn: u32,
         dsplit: bool,
     },
+    full_nax_pad96,
     full_steel: FullSteelParams,
 };
 
@@ -230,8 +235,9 @@ pub fn planStockSdpaF16F32(
         .vector_2pass => blk_v2: {
             const csl = is_causal and shape.qL > 1;
             const blocks = mlx_nax_sdpa.stockSdpa2PassBlocks(mlx_nax_sdpa.stockArchChar(info), gqa, shape.qL, shape.kL, window_size, is_causal);
-            const gqa_dims = (gqa == 8 and (shape.D == 64 or shape.D == 128)) or
-                ((gqa == 12 or gqa == 16) and shape.D == 128);
+            const gqa_dims = (shape.D == shape.V_D) and
+                ((gqa == 8 and (shape.D == 64 or shape.D == 128)) or
+                    ((gqa == 12 or gqa == 16) and shape.D == 128));
             const use_gqa_p1 = !has_arr_mask and !has_sinks and window_size <= 0 and
                 shape.qL == 1 and shape.kL >= 8192 and gqa_dims;
             break :blk_v2 .{ .vector_2pass = .{
@@ -259,11 +265,8 @@ pub fn planStockSdpaF16F32(
                 .dsplit = dsplit,
             } };
         },
-        .full_nax_pad96 => blk_pad96: {
-            ops.recordSdpaStockUnavailable(.full_nax_pad96);
-            break :blk_pad96 .unfused;
-        },
-        .full_steel => if (planFullSteel(info, shape.dtype, shape.D)) |fs| .{ .full_steel = fs } else .unfused,
+        .full_nax_pad96 => .full_nax_pad96,
+        .full_steel => if (planFullSteel(info, shape.dtype, shape.D, shape.V_D)) |fs| .{ .full_steel = fs } else .unfused,
     };
 }
 
@@ -338,8 +341,6 @@ pub const VectorMaskStrides = struct {
     head: i32 = 0,
 };
 
-const F16_F32_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .float16, .float32 });
-const MASK_F16_F32_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bool_, .float16, .float32 });
 const ALL_FLOAT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .float16, .bfloat16, .float32 });
 const MASK_ALL_FLOAT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bool_, .float16, .bfloat16, .float32 });
 
@@ -369,8 +370,33 @@ fn getUnitPso(
     return cache.getOrCompileStaticFc(dev, .msl, metal_units.get(unit_id).source, fn_name_z, mm, fc);
 }
 
-fn vector1PassName(dt: types.DType, D: u32) Error![:0]const u8 {
+fn vector1PassName(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .bfloat16 => "sdpa_vector_bfloat16_t_96_64",
+            .float16 => "sdpa_vector_float16_t_96_64",
+            .float32 => "sdpa_vector_float_96_64",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D == 192 and V_D == 128) {
+        return switch (dt) {
+            .bfloat16 => "sdpa_vector_bfloat16_t_192_128",
+            .float16 => "sdpa_vector_float16_t_192_128",
+            .float32 => "sdpa_vector_float_192_128",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
+        .bfloat16 => switch (D) {
+            64 => "sdpa_vector_bfloat16_t_64_64",
+            96 => "sdpa_vector_bfloat16_t_96_96",
+            128 => "sdpa_vector_bfloat16_t_128_128",
+            192 => "sdpa_vector_bfloat16_t_192_192",
+            256 => "sdpa_vector_bfloat16_t_256_256",
+            else => Error.UnsupportedOperation,
+        },
         .float16 => switch (D) {
             64 => "sdpa_vector_float16_t_64_64",
             96 => "sdpa_vector_float16_t_96_96",
@@ -391,8 +417,33 @@ fn vector1PassName(dt: types.DType, D: u32) Error![:0]const u8 {
     };
 }
 
-fn vector2Pass1Name(dt: types.DType, D: u32) Error![:0]const u8 {
+fn vector2Pass1Name(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .bfloat16 => "sdpa_vector_2pass_1_bfloat16_t_96_64",
+            .float16 => "sdpa_vector_2pass_1_float16_t_96_64",
+            .float32 => "sdpa_vector_2pass_1_float_96_64",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D == 192 and V_D == 128) {
+        return switch (dt) {
+            .bfloat16 => "sdpa_vector_2pass_1_bfloat16_t_192_128",
+            .float16 => "sdpa_vector_2pass_1_float16_t_192_128",
+            .float32 => "sdpa_vector_2pass_1_float_192_128",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
+        .bfloat16 => switch (D) {
+            64 => "sdpa_vector_2pass_1_bfloat16_t_64_64",
+            96 => "sdpa_vector_2pass_1_bfloat16_t_96_96",
+            128 => "sdpa_vector_2pass_1_bfloat16_t_128_128",
+            192 => "sdpa_vector_2pass_1_bfloat16_t_192_192",
+            256 => "sdpa_vector_2pass_1_bfloat16_t_256_256",
+            else => Error.UnsupportedOperation,
+        },
         .float16 => switch (D) {
             64 => "sdpa_vector_2pass_1_float16_t_64_64",
             96 => "sdpa_vector_2pass_1_float16_t_96_96",
@@ -413,8 +464,10 @@ fn vector2Pass1Name(dt: types.DType, D: u32) Error![:0]const u8 {
     };
 }
 
-fn vector2Pass1Tk1Name(dt: types.DType, D: u32) ?[:0]const u8 {
+fn vector2Pass1Tk1Name(dt: types.DType, D: u32, V_D: u32) ?[:0]const u8 {
+    if (D != V_D) return null;
     return switch (dt) {
+        .bfloat16 => if (D == 256) "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1" else null,
         .float16 => if (D == 256) "sdpa_vector_2pass_1_float16_t_256_256_tk1" else null,
         .float32 => switch (D) {
             192 => "sdpa_vector_2pass_1_float_192_192_tk1",
@@ -425,8 +478,19 @@ fn vector2Pass1Tk1Name(dt: types.DType, D: u32) ?[:0]const u8 {
     };
 }
 
-fn vector2Pass1GqaName(dt: types.DType, gqa: u32, D: u32) ?[:0]const u8 {
+fn vector2Pass1GqaName(dt: types.DType, gqa: u32, D: u32, V_D: u32) ?[:0]const u8 {
+    if (D != V_D) return null;
     return switch (dt) {
+        .bfloat16 => switch (gqa) {
+            8 => switch (D) {
+                64 => "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
+                128 => "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128",
+                else => null,
+            },
+            12 => if (D == 128) "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128" else null,
+            16 => if (D == 128) "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128" else null,
+            else => null,
+        },
         .float16 => switch (gqa) {
             8 => switch (D) {
                 64 => "sdpa_vector_2pass_1_gqa_8_float16_t_64_64",
@@ -451,9 +515,17 @@ fn vector2Pass1GqaName(dt: types.DType, gqa: u32, D: u32) ?[:0]const u8 {
     };
 }
 
-fn vector2Pass2Name(dt: types.DType, D: u32) Error![:0]const u8 {
+fn vector2Pass2Name(dt: types.DType, V_D: u32) Error![:0]const u8 {
     return switch (dt) {
-        .float16 => switch (D) {
+        .bfloat16 => switch (V_D) {
+            64 => "sdpa_vector_2pass_2_bfloat16_t_64",
+            96 => "sdpa_vector_2pass_2_bfloat16_t_96",
+            128 => "sdpa_vector_2pass_2_bfloat16_t_128",
+            192 => "sdpa_vector_2pass_2_bfloat16_t_192",
+            256 => "sdpa_vector_2pass_2_bfloat16_t_256",
+            else => Error.UnsupportedOperation,
+        },
+        .float16 => switch (V_D) {
             64 => "sdpa_vector_2pass_2_float16_t_64",
             96 => "sdpa_vector_2pass_2_float16_t_96",
             128 => "sdpa_vector_2pass_2_float16_t_128",
@@ -461,7 +533,7 @@ fn vector2Pass2Name(dt: types.DType, D: u32) Error![:0]const u8 {
             256 => "sdpa_vector_2pass_2_float16_t_256",
             else => Error.UnsupportedOperation,
         },
-        .float32 => switch (D) {
+        .float32 => switch (V_D) {
             64 => "sdpa_vector_2pass_2_float_64",
             96 => "sdpa_vector_2pass_2_float_96",
             128 => "sdpa_vector_2pass_2_float_128",
@@ -511,6 +583,14 @@ fn splitReduceName(dt: types.DType, D: u32) Error![:0]const u8 {
 
 fn splitNaxName(dt: types.DType, D: u32) Error![:0]const u8 {
     return switch (dt) {
+        .bfloat16 => switch (D) {
+            64 => "steel_attention_split_bfloat16_bk32_bd64_wn1",
+            96 => "steel_attention_split_bfloat16_bk32_bd96_wn1",
+            128 => "steel_attention_split_bfloat16_bk32_bd128_wn1",
+            192 => "steel_attention_split_bfloat16_bk32_bd192_wn1",
+            256 => "steel_attention_split_bfloat16_bk32_bd256_wn2",
+            else => Error.UnsupportedOperation,
+        },
         .float16 => switch (D) {
             64 => "steel_attention_split_float16_bk32_bd64_wn1",
             96 => "steel_attention_split_float16_bk32_bd96_wn1",
@@ -579,8 +659,24 @@ fn splitSteelName(dt: types.DType, bq: u32, bk: u32, D: u32, wm: u32, wn: u32) E
     };
 }
 
-fn fullNaxName(dt: types.DType, D: u32, bool_mask: bool) Error![:0]const u8 {
+fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .bfloat16 => if (bool_mask) "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
+            .float16 => if (bool_mask) "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            .float32 => if (bool_mask) "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
+        .bfloat16 => switch (D) {
+            64 => if (bool_mask) "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
+            96 => if (bool_mask) "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
+            128 => if (bool_mask) "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
+            256 => if (bool_mask) "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_" else "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
+            else => Error.UnsupportedOperation,
+        },
         .float16 => switch (D) {
             64 => if (bool_mask) "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_" else "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskfloat16",
             96 => if (bool_mask) "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_" else "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskfloat16",
@@ -599,7 +695,16 @@ fn fullNaxName(dt: types.DType, D: u32, bool_mask: bool) Error![:0]const u8 {
     };
 }
 
-fn fullSteelName(dt: types.DType, bk: u32, D: u32, bool_mask: bool) Error![:0]const u8 {
+fn fullSteelName(dt: types.DType, bk: u32, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
+    if (D == 96 and V_D == 64) {
+        return switch (dt) {
+            .bfloat16 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
+            .float16 => if (bool_mask) "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            .float32 => if (bool_mask) "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            else => Error.UnsupportedDType,
+        };
+    }
+    if (D != V_D) return Error.UnsupportedOperation;
     return switch (dt) {
         .bfloat16 => switch (D) {
             64 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
@@ -660,11 +765,25 @@ fn validateBaseSdpa4D(
     return d;
 }
 
+fn validateBaseSdpa4DAsym(
+    q: op_contract.ArgFacts,
+    k: op_contract.ArgFacts,
+    v: op_contract.ArgFacts,
+    o: op_contract.ArgFacts,
+    sinks_opt: ?op_contract.ArgFacts,
+) op_contract.Error!op_contract.SdpaDimsAsym {
+    const d = try op_contract.sdpaDimsAsym(q, k, v, o);
+    if (sinks_opt) |sf| {
+        if (sf.shape[0] != @as(i32, @intCast(d.HQ))) return error.InvalidShape;
+    }
+    return d;
+}
+
 fn vec1PDims(
     facts: *const op_contract.Facts(StockVec1PArg),
     _: void,
-) op_contract.Error!op_contract.Need(StockVec1PArg, op_contract.SdpaDims) {
-    const d = try validateBaseSdpa4D(
+) op_contract.Error!op_contract.Need(StockVec1PArg, op_contract.SdpaDimsAsym) {
+    const d = try validateBaseSdpa4DAsym(
         facts.get(.q) orelse return error.InvalidShape,
         facts.get(.k) orelse return error.InvalidShape,
         facts.get(.v) orelse return error.InvalidShape,
@@ -676,10 +795,10 @@ fn vec1PDims(
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .mask = if (facts.get(.mask) != null) 1 else 0,
             .sinks = if (facts.get(.sinks) != null) d.HQ else 0,
-            .o = d.q_elems,
+            .o = d.o_elems,
         }),
     };
 }
@@ -688,26 +807,37 @@ pub const sdpa_stock_vec1p_contract: op_contract.OpContract(
     StockVec1PArg,
     StockVec1PRoute,
     void,
-    op_contract.SdpaDims,
+    op_contract.SdpaDimsAsym,
 ) = .{
     .args = .init(.{
-        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec1PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec1PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .mask = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = MASK_F16_F32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
-        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec1PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec1PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec1PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec1PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .mask = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = MASK_ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec1PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec1PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal = &.{
+            "sdpa_vector_bfloat16_t_64_64",
+            "sdpa_vector_bfloat16_t_96_64",
+            "sdpa_vector_bfloat16_t_96_96",
+            "sdpa_vector_bfloat16_t_128_128",
+            "sdpa_vector_bfloat16_t_192_128",
+            "sdpa_vector_bfloat16_t_192_192",
+            "sdpa_vector_bfloat16_t_256_256",
             "sdpa_vector_float16_t_64_64",
+            "sdpa_vector_float16_t_96_64",
             "sdpa_vector_float16_t_96_96",
             "sdpa_vector_float16_t_128_128",
+            "sdpa_vector_float16_t_192_128",
             "sdpa_vector_float16_t_192_192",
             "sdpa_vector_float16_t_256_256",
             "sdpa_vector_float_64_64",
+            "sdpa_vector_float_96_64",
             "sdpa_vector_float_96_96",
             "sdpa_vector_float_128_128",
+            "sdpa_vector_float_192_128",
             "sdpa_vector_float_192_192",
             "sdpa_vector_float_256_256",
         },
@@ -721,8 +851,8 @@ pub const StockVec2PRoute = enum(u8) { metal = 0 };
 fn vec2PDims(
     facts: *const op_contract.Facts(StockVec2PArg),
     blocks: u32,
-) op_contract.Error!op_contract.Need(StockVec2PArg, op_contract.SdpaDims) {
-    const d = try validateBaseSdpa4D(
+) op_contract.Error!op_contract.Need(StockVec2PArg, op_contract.SdpaDimsAsym) {
+    const d = try validateBaseSdpa4DAsym(
         facts.get(.q) orelse return error.InvalidShape,
         facts.get(.k) orelse return error.InvalidShape,
         facts.get(.v) orelse return error.InvalidShape,
@@ -733,19 +863,19 @@ fn vec2PDims(
     const bh = try op_contract.checkedMulU64(d.B, d.HQ);
     const bhsq = try op_contract.checkedMulU64(bh, d.SQ);
     const need_sm = try op_contract.checkedMulU64(bhsq, blocks);
-    const need_po = try op_contract.checkedMulU64(need_sm, d.D);
+    const need_po = try op_contract.checkedMulU64(need_sm, d.V_D);
     return .{
         .dims = d,
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .mask = if (facts.get(.mask) != null) 1 else 0,
             .sinks = if (facts.get(.sinks) != null) d.HQ else 0,
             .partial_o = need_po,
             .sums = need_sm,
             .maxs = need_sm,
-            .o = d.q_elems,
+            .o = d.o_elems,
         }),
     };
 }
@@ -754,24 +884,43 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
     StockVec2PArg,
     StockVec2PRoute,
     u32,
-    op_contract.SdpaDims,
+    op_contract.SdpaDimsAsym,
 ) = .{
     .args = .init(.{
-        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec2PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec2PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .mask = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = MASK_F16_F32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
-        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec2PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .partial_o = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec2PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec2PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec2PArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .mask = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = MASK_ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec2PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .partial_o = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec2PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .sums = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .maxs = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = F16_F32_DTYPES, .dtype_as = @intFromEnum(StockVec2PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec2PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal = &.{
+            "sdpa_vector_2pass_1_bfloat16_t_64_64",
+            "sdpa_vector_2pass_1_bfloat16_t_96_64",
+            "sdpa_vector_2pass_1_bfloat16_t_96_96",
+            "sdpa_vector_2pass_1_bfloat16_t_128_128",
+            "sdpa_vector_2pass_1_bfloat16_t_192_128",
+            "sdpa_vector_2pass_1_bfloat16_t_192_192",
+            "sdpa_vector_2pass_1_bfloat16_t_256_256",
+            "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1",
+            "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
+            "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128",
+            "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128",
+            "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128",
+            "sdpa_vector_2pass_2_bfloat16_t_64",
+            "sdpa_vector_2pass_2_bfloat16_t_96",
+            "sdpa_vector_2pass_2_bfloat16_t_128",
+            "sdpa_vector_2pass_2_bfloat16_t_192",
+            "sdpa_vector_2pass_2_bfloat16_t_256",
             "sdpa_vector_2pass_1_float16_t_64_64",
+            "sdpa_vector_2pass_1_float16_t_96_64",
             "sdpa_vector_2pass_1_float16_t_96_96",
             "sdpa_vector_2pass_1_float16_t_128_128",
+            "sdpa_vector_2pass_1_float16_t_192_128",
             "sdpa_vector_2pass_1_float16_t_192_192",
             "sdpa_vector_2pass_1_float16_t_256_256",
             "sdpa_vector_2pass_1_float16_t_256_256_tk1",
@@ -785,8 +934,10 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
             "sdpa_vector_2pass_2_float16_t_192",
             "sdpa_vector_2pass_2_float16_t_256",
             "sdpa_vector_2pass_1_float_64_64",
+            "sdpa_vector_2pass_1_float_96_64",
             "sdpa_vector_2pass_1_float_96_96",
             "sdpa_vector_2pass_1_float_128_128",
+            "sdpa_vector_2pass_1_float_192_128",
             "sdpa_vector_2pass_1_float_192_192",
             "sdpa_vector_2pass_1_float_256_256",
             "sdpa_vector_2pass_1_float_192_192_tk1",
@@ -870,6 +1021,8 @@ pub const BF16_FULL_STEEL_KERNELS = [_][:0]const u8{
     "steel_attention_bfloat16_bq32_bk32_bd72_bv72_wm4_wn1_maskbool_",
     "steel_attention_bfloat16_bq32_bk32_bd80_bv80_wm4_wn1_maskbfloat16",
     "steel_attention_bfloat16_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_",
+    "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
+    "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_",
     "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
     "steel_attention_bfloat16_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_",
     "steel_attention_bfloat16_bq32_bk16_bd128_bv128_wm4_wn1_maskbfloat16",
@@ -907,15 +1060,20 @@ pub const sdpa_stock_split_contract: op_contract.OpContract(
 ) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
         .partials = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .sums = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .maxs = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal_nax = &(.{
+            "steel_attention_split_bfloat16_bk32_bd64_wn1",
+            "steel_attention_split_bfloat16_bk32_bd96_wn1",
+            "steel_attention_split_bfloat16_bk32_bd128_wn1",
+            "steel_attention_split_bfloat16_bk32_bd192_wn1",
+            "steel_attention_split_bfloat16_bk32_bd256_wn2",
             "steel_attention_split_float16_bk32_bd64_wn1",
             "steel_attention_split_float16_bk32_bd96_wn1",
             "steel_attention_split_float16_bk32_bd128_wn1",
@@ -955,8 +1113,8 @@ pub const StockFullRoute = enum(u8) { metal_nax = 0, metal_steel = 1 };
 fn fullDims(
     facts: *const op_contract.Facts(StockFullArg),
     _: void,
-) op_contract.Error!op_contract.Need(StockFullArg, op_contract.SdpaDims) {
-    const d = try validateBaseSdpa4D(
+) op_contract.Error!op_contract.Need(StockFullArg, op_contract.SdpaDimsAsym) {
+    const d = try validateBaseSdpa4DAsym(
         facts.get(.q) orelse return error.InvalidShape,
         facts.get(.k) orelse return error.InvalidShape,
         facts.get(.v) orelse return error.InvalidShape,
@@ -968,10 +1126,10 @@ fn fullDims(
         .elems = .init(.{
             .q = d.q_elems,
             .k = d.k_elems,
-            .v = d.k_elems,
+            .v = d.v_elems,
             .mask = if (facts.get(.mask) != null) 1 else 0,
             .sinks = if (facts.get(.sinks) != null) d.HQ else 0,
-            .o = d.q_elems,
+            .o = d.o_elems,
         }),
     };
 }
@@ -980,20 +1138,32 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
     StockFullArg,
     StockFullRoute,
     void,
-    op_contract.SdpaDims,
+    op_contract.SdpaDimsAsym,
 ) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
-        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
         .mask = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = MASK_ALL_FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .at_least, .in_place_with = null },
-        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @intFromEnum(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockFullArg.q), .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal_nax = &.{
+            "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
+            "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
+            "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbool_",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
+            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
             "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
+            "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            "steel_attention_float16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
             "steel_attention_float16_bq64_bk32_bd128_bv128_wm4_wn1_maskfloat16",
@@ -1002,6 +1172,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_dsplit_float16_bq64_bk32_bd256_bv256_wm4_wn2_maskbool_",
             "steel_attention_float32_bq64_bk32_bd64_bv64_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq64_bk32_bd64_bv64_wm4_wn1_maskbool_",
+            "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            "steel_attention_float32_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float32_bq64_bk32_bd96_bv96_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq64_bk32_bd96_bv96_wm4_wn1_maskbool_",
             "steel_attention_float32_bq64_bk32_bd128_bv128_wm4_wn1_maskfloat32",
@@ -1016,6 +1188,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float16_bq32_bk32_bd72_bv72_wm4_wn1_maskbool_",
             "steel_attention_float16_bq32_bk32_bd80_bv80_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_",
+            "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat16",
+            "steel_attention_float16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float16_bq32_bk32_bd96_bv96_wm4_wn1_maskfloat16",
             "steel_attention_float16_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_",
             "steel_attention_float16_bq32_bk16_bd128_bv128_wm4_wn1_maskfloat16",
@@ -1032,6 +1206,8 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
             "steel_attention_float32_bq32_bk32_bd72_bv72_wm4_wn1_maskbool_",
             "steel_attention_float32_bq32_bk32_bd80_bv80_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq32_bk32_bd80_bv80_wm4_wn1_maskbool_",
+            "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat32",
+            "steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_",
             "steel_attention_float32_bq32_bk32_bd96_bv96_wm4_wn1_maskfloat32",
             "steel_attention_float32_bq32_bk32_bd96_bv96_wm4_wn1_maskbool_",
             "steel_attention_float32_bq32_bk16_bd128_bv128_wm4_wn1_maskfloat32",
@@ -1074,6 +1250,7 @@ pub fn vector1PassFits(
     cache: *PipelineCache,
     dt: types.DType,
     D: u32,
+    V_D: u32,
     csl: bool,
     has_mask: bool,
     bool_mask: bool,
@@ -1083,7 +1260,7 @@ pub fn vector1PassFits(
 ) Error!bool {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     const unit_id = try vectorUnitId(dt);
-    const fn_name = try vector1PassName(dt, D);
+    const fn_name = try vector1PassName(dt, D, V_D);
     const fc = buildVectorFc(has_mask, bool_mask, csl, has_sinks, null, window_size);
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
     return pso.maxTotalThreadsPerThreadgroup() >= 1024;
@@ -1124,7 +1301,7 @@ pub fn dispatchVector1Pass(
     const has_sinks = (sinks_opt != null);
 
     const unit_id = try vectorUnitId(q.dtype);
-    const fn_name = try vector1PassName(q.dtype, d.D);
+    const fn_name = try vector1PassName(q.dtype, d.D, d.V_D);
     const fc = buildVectorFc(has_mask, bool_mask, csl, has_sinks, null, window_size);
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
     const tg_threads = try ops.mlxRequiredThreadgroupThreads(pso, 1024);
@@ -1217,14 +1394,14 @@ pub fn dispatchVector2Pass(
     const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
 
     const unit_id = try vectorUnitId(q.dtype);
-    const p2_name = try vector2Pass2Name(q.dtype, d.D);
+    const p2_name = try vector2Pass2Name(q.dtype, d.V_D);
     const pso2 = try getUnitPso(dev, cache, unit_id, p2_name, caller, &.none);
     const p2_tg = try ops.mlxRequiredThreadgroupThreads(pso2, 1024);
 
     const ticket = val.ticket();
 
     if (use_gqa_p1 and !has_mask and !has_sinks and window_size <= 0 and d.SQ == 1) {
-        if (vector2Pass1GqaName(q.dtype, gqa, d.D)) |gqa_name| {
+        if (vector2Pass1GqaName(q.dtype, gqa, d.D, d.V_D)) |gqa_name| {
             const pso1 = try getUnitPso(dev, cache, unit_id, gqa_name, caller, &.none);
             try enc.bindPipeline(ticket, pso1);
             try enc.setTensorReadOnly(q, 0);
@@ -1255,10 +1432,10 @@ pub fn dispatchVector2Pass(
 
     const fc = buildVectorFc(has_mask, bool_mask, csl, has_sinks, blocks_i32, window_size);
     const req_threads: u32 = 32 * gqa * d.SQ;
-    const p1_name = try vector2Pass1Name(q.dtype, d.D);
+    const p1_name = try vector2Pass1Name(q.dtype, d.D, d.V_D);
     var pso1 = try getUnitPso(dev, cache, unit_id, p1_name, caller, &fc);
     if (req_threads > pso1.maxTotalThreadsPerThreadgroup()) {
-        if (vector2Pass1Tk1Name(q.dtype, d.D)) |tk1_name| {
+        if (vector2Pass1Tk1Name(q.dtype, d.D, d.V_D)) |tk1_name| {
             pso1 = try getUnitPso(dev, cache, unit_id, tk1_name, caller, &fc);
         }
     }
@@ -1490,9 +1667,9 @@ pub fn dispatchFull(
 
     const unit_id = try steelUnitId(q.dtype, is_nax);
     const fn_name = if (is_nax)
-        try fullNaxName(q.dtype, d.D, bool_mask)
+        try fullNaxName(q.dtype, d.D, d.V_D, bool_mask)
     else
-        try fullSteelName(q.dtype, bk, d.D, bool_mask);
+        try fullSteelName(q.dtype, bk, d.D, d.V_D, bool_mask);
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
 
     const ticket = val.ticket();

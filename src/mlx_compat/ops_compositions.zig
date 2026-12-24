@@ -741,12 +741,16 @@ pub fn mlx_vecdot(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int, s: m
     if (mlx.mlx_array_dim(a, @intCast(ax)) != mlx.mlx_array_dim(b, @intCast(ax))) {
         return mlx.failErr("[vecdot] a and b must have the same size along axis.");
     }
-    if (mlx.mlx_array_dtype(a) == .complex64) {
-        return mlx.failErr("[vecdot] complex64 is not supported");
-    }
     var prod = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prod);
-    if (mlx.mlx_multiply(&prod, a, b, s) != 0) return mlx.failOpInner("mlx_vecdot", &.{ a, b });
+    if (mlx.mlx_array_dtype(a) == .complex64) {
+        var conj_a = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(conj_a);
+        if (mlx.mlx_conjugate(&conj_a, a, s) != 0) return mlx.failOpInner("mlx_vecdot", &.{ a, b });
+        if (mlx.mlx_multiply(&prod, conj_a, b, s) != 0) return mlx.failOpInner("mlx_vecdot", &.{ a, b });
+    } else {
+        if (mlx.mlx_multiply(&prod, a, b, s) != 0) return mlx.failOpInner("mlx_vecdot", &.{ a, b });
+    }
     return mlx.mlx_sum_axis(res, prod, @intCast(ax), false, s);
 }
 

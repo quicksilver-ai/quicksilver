@@ -388,3 +388,47 @@ static void f_sdpa_unfused_edge(const row *r) {
     RUN(sdpa_call(q,k,v,scale,"array",mask,none,false));
     release(q); release(k); release(v); release(mask);
 }
+
+// Asymmetric head-dim SDPA (#1468): Q[B,2*HKV,SQ,D], K[B,HKV,SK,D], V[B,HKV,SK,V_D] -> [B,2*HKV,SQ,V_D].
+// param = V_D * 10000 + SQ * 10 + mode (0=nomask, 1=causal, 2=bool_mask, 3=causal+sinks, 4=window64_nocausal).
+// FORM: sdpa_asym seeds=4 rank=4..4 param=int
+static void f_sdpa_asym(const row *r) {
+    const int *d=r->dims;
+    int mode=r->param%10, sq=(r->param/10)%1000, vd=r->param/10000;
+    int hq=d[1]*2, sk=d[2];
+    mlx_array k=signed_in(r,0);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    mlx_array v=make_with(r->dt,(int[]){d[0],d[1],sk,vd},4,r->seeds[2],signed_value);
+    mlx_array mask_arr=none, sinks=none;
+    const char *mm="";
+    if(mode==1 || mode==3) {
+        mm="causal";
+    } else if(mode==2) {
+        mm="array";
+        int mdims[4]={d[0],hq,sq,sk};
+        size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+        unsigned char *bdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            bdata[i]=((s_k <= sk - sq + s_q) && (((s_k + s_q*3 + (int)r->seeds[3]) % 17) != 0)) ? 1 : 0;
+        }
+        mask_arr=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+        free(bdata);
+    }
+    if(mode==3) {
+        sinks=make_with(r->dt,&hq,1,r->seeds[3],sk>=1024 ? sdpa_sink_value : signed_value);
+    }
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    if(mode==4) {
+#ifdef OLD_SDPA
+        RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,"",none,none,false,s));
+#else
+        RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,64,"",none,none,false,s));
+#endif
+    } else {
+        RUN(sdpa_call(q,k,v,scale,mm,mask_arr,sinks,false));
+    }
+    release(q); release(k); release(v);
+    if(mode==2) release(mask_arr);
+    if(mode==3) release(sinks);
+}
