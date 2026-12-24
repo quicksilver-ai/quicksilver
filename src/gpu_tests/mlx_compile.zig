@@ -879,6 +879,145 @@ test "gpu: #1351 shapeless compiled calls use MLX's shape rules" {
     }
 }
 
+/// What MLX 0.33.0 builds from a primitive without a shape rule, by function, and the first such primitive. In a shapeless
+/// function it refuses these and nothing else.
+const refused_shapeless = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "mlx_view", "View" },                      .{ "mlx_as_strided", "AsStrided" },         .{ "mlx_eye", "Scatter" },
+    .{ "mlx_identity", "Scatter" },               .{ "mlx_diff", "Slice" },                   .{ "mlx_flip", "Slice" },
+    .{ "mlx_flip_axis", "Slice" },                .{ "mlx_flip_axes", "Slice" },              .{ "mlx_slice", "Slice" },
+    .{ "mlx_topk", "Slice" },                     .{ "mlx_topk_axis", "Slice" },              .{ "mlx_roll", "Split" },
+    .{ "mlx_roll_axis", "Split" },                .{ "mlx_roll_axes", "Split" },              .{ "mlx_split", "Split" },
+    .{ "mlx_split_sections", "Split" },           .{ "mlx_unstack", "Split" },                .{ "mlx_unstack_axis", "Split" },
+    .{ "mlx_linalg_cross", "Split" },             .{ "mlx_block_masked_mm", "BlockMaskedMM" }, .{ "mlx_random_bits", "RandomBits" },
+    .{ "mlx_random_uniform", "RandomBits" },      .{ "mlx_random_normal", "RandomBits" },     .{ "mlx_random_normal_broadcast", "RandomBits" },
+    .{ "mlx_random_truncated_normal", "RandomBits" }, .{ "mlx_random_bernoulli", "RandomBits" }, .{ "mlx_random_randint", "RandomBits" },
+    .{ "mlx_random_gumbel", "RandomBits" },       .{ "mlx_random_laplace", "RandomBits" },    .{ "mlx_random_categorical", "RandomBits" },
+    .{ "mlx_random_categorical_shape", "RandomBits" }, .{ "mlx_random_categorical_num_samples", "RandomBits" }, .{ "mlx_random_permutation", "RandomBits" },
+    .{ "mlx_random_permutation_arange", "RandomBits" }, .{ "mlx_random_split", "RandomBits" }, .{ "mlx_random_split_num", "RandomBits" },
+});
+
+/// A shapeless compiled call gives what the function gives, or the refusal of primitive `refused`.
+fn checkShapelessCase(comptime name: []const u8, comptime in: []const u8, comptime tail: anytype, refused: ?[]const u8) !void {
+    errdefer std.debug.print("shapeless {s}({s})\n", .{ name, in });
+    var inputs: Inputs = .{};
+    defer inputs.pool.deinit();
+    var args: [in.len]Array = undefined;
+    for (&args, in) |*a, letter| a.* = try inputs.get(letter);
+    const c = try Compiled.init(&Body(name, in.len, tail, false).call, null, true);
+    defer c.deinit();
+    if (refused) |primitive| {
+        var text: [96]u8 = undefined;
+        return expectRefusal(c, &args, try std.fmt.bufPrint(&text, "[Primitive::output_shapes] {s} cannot infer output shapes.", .{primitive}));
+    }
+    var want: [8]Array = undefined;
+    var got: [8]Array = undefined;
+    const n = try inputs.pool.apply(c.plain, &args, &want);
+    for (0..2) |_| {
+        try expectEqual(n, try inputs.pool.apply(c.compiled, &args, &got));
+        for (want[0..n], got[0..n]) |x, y| try sameArray(&inputs.pool, x, y);
+    }
+}
+
+const no_ints = d(&.{ 0, 0 });
+/// MLX builds nothing for these, or only primitives with a shape rule.
+const accepted_shapeless = .{
+    .{ "mlx_broadcast_arrays", "zf", .{} },
+    .{ "mlx_broadcast_arrays", "fz", .{} },
+    .{ "mlx_broadcast_arrays", "fv", .{} },
+    .{ "mlx_broadcast_arrays", "ff", .{} },
+    .{ "mlx_broadcast_arrays", "f", .{} },
+    .{ "mlx_slice", "f", .{ no_ints, 2, d(&.{ 4, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_view", "f", .{.float32} },
+    .{ "mlx_topk_axis", "f", .{ 6, 1 } },
+    .{ "mlx_flip_axes", "f", .{ no_ints, 0 } },
+    .{ "mlx_flip", "z", .{} },
+    .{ "mlx_roll_axes", "f", .{ no_ints, 0, no_ints, 0 } },
+    .{ "mlx_split", "f", .{ 1, 1 } },
+    .{ "mlx_split_sections", "f", .{ no_ints, 0, 1 } },
+    .{ "mlx_unstack_axis", "Q", .{1} },
+    .{ "mlx_diag", "f", .{1} },
+    .{ "mlx_diff", "f", .{ 0, 1 } },
+    .{ "mlx_pad", "fz", .{ no_ints, 0, no_ints, 0, no_ints, 0, "edge" } },
+    .{ "mlx_pad", "fz", .{ d(&.{ 0, 1 }), 2, no_ints, 2, no_ints, 2, "reflect" } },
+    .{ "mlx_pad", "fz", .{ d(&.{ 0, 1 }), 2, no_ints, 2, no_ints, 2, "symmetric" } },
+    .{ "mlx_pad_symmetric", "fz", .{ 0, "edge" } },
+};
+
+test "gpu: #1351 every operation in a shapeless function gives its result or MLX's refusal" {
+    m.compile_kernel.setWhenMissingForTest(.separate);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    @setEvalBranchQuota(100_000);
+    var failed: usize = 0;
+    inline for (.{ cases1, cases2, cases3, cases4 }) |cases| inline for (cases) |x| {
+        const pads = comptime std.mem.startsWith(u8, x[0], "mlx_pad");
+        const refused: ?[]const u8 = if (comptime std.mem.eql(u8, x[0], "mlx_diag") and std.mem.eql(u8, x[1], "v"))
+            "Scatter"
+        else if (pads) (if (comptime std.mem.eql(u8, x[2][x[2].len - 1], "constant")) "Pad" else "Slice") else refused_shapeless.get(x[0]);
+        checkShapelessCase(x[0], x[1], x[2], refused) catch |err| {
+            std.debug.print("{s}\n", .{@errorName(err)});
+            failed += 1;
+        };
+    };
+    inline for (accepted_shapeless) |x| checkShapelessCase(x[0], x[1], x[2], null) catch |err| {
+        std.debug.print("{s}\n", .{@errorName(err)});
+        failed += 1;
+    };
+    try expectEqual(0, failed);
+}
+
+/// `b = broadcast_to(x, [3, 4, 6])` and what reads it; `b` is a result too.
+fn broadcastAndReader(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const b = c.do("mlx_broadcast_to", .{ c.arg(in, 0), d(&.{ 3, 4, 6 }), 3 });
+    return c.give(res, &.{ b, c.do("mlx_negative", .{b}) });
+}
+/// A broadcast of a broadcast, both read, the second one a result.
+fn broadcastTwice(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.do("mlx_abs", .{c.arg(in, 0)});
+    const b = c.do("mlx_broadcast_to", .{ c.do("mlx_broadcast_to", .{ x, d(&.{ 1, 4, 6 }), 3 }), d(&.{ 3, 4, 6 }), 3 });
+    return c.give(res, &.{ c.add(b, b), b });
+}
+/// `broadcast_arrays`, both results and what reads both.
+fn broadcastPair(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const args = m.mlx_vector_array_new_data(&[_]Array{ c.arg(in, 0), c.arg(in, 1) }, 2);
+    defer _ = m.mlx_vector_array_free(args);
+    var both = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(both);
+    if (m.mlx_broadcast_arrays(&both, args, gpu()) != 0) return -1;
+    const x = c.arg(both, 0);
+    const y = c.arg(both, 1);
+    return c.give(res, &.{ x, c.mul(x, y), y });
+}
+
+test "gpu: #1351 a broadcast that is a result of the function can be in a group" {
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    inline for (.{ .separate, .wait }) |mode| {
+        m.compile_kernel.setWhenMissingForTest(mode);
+        inline for (.{ .{ &broadcastAndReader, "v" }, .{ &broadcastAndReader, "z" }, .{ &broadcastTwice, "v" }, .{ &broadcastTwice, "t" }, .{ &broadcastPair, "zf" }, .{ &broadcastPair, "fv" }, .{ &broadcastPair, "vt" } }) |x| {
+            // MLX's shapeless kernel takes its shape from the inputs, not from the shape that `broadcast_to` was given.
+            for ([_]bool{ false, true }) |shapeless| {
+                if (shapeless and x[0] != &broadcastPair) continue;
+                errdefer std.debug.print("{s} {s} shapeless={}\n", .{ @tagName(mode), x[1], shapeless });
+                var inputs: Inputs = .{};
+                defer inputs.pool.deinit();
+                var args: [x[1].len]Array = undefined;
+                for (&args, x[1]) |*a, letter| a.* = try inputs.get(letter);
+                const c = try Compiled.init(x[0], null, shapeless);
+                defer c.deinit();
+                var want: [3]Array = undefined;
+                var got: [3]Array = undefined;
+                const n = try inputs.pool.apply(c.plain, &args, &want);
+                for (0..2) |_| {
+                    try expectEqual(n, try inputs.pool.apply(c.compiled, &args, &got));
+                    for (want[0..n], got[0..n]) |a, b| try sameArray(&inputs.pool, a, b);
+                }
+            }
+        }
+    }
+}
+
 /// The input `(((0 .. n) % 7) - 3) / 4` of MLX's own tests, or its last axis reversed in memory order when `transposed`.
 fn ramp(p: *Pool, dims: []const c_int, dt: m.mlx_dtype, transposed: bool) !Array {
     var v: [256]f32 = undefined;

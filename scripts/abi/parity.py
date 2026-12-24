@@ -733,8 +733,10 @@ _C_FN_SIG_RE = re.compile(r'(?m)^static\b[^;{}()=]*?\b([A-Za-z_]\w*)\s*\([^;{}]*
 _C_MACRO_SKIP = frozenset({
     'OK', 'RUN', 'RUN_EMPTY', 'REFUSAL', 'BEGIN', 'END', 'RAMP',
     'X_FORM', 'XB_FORM', 'MIXED_FORM', 'EDGE_FORM', 'HOST', 'DATA',
-    'ARG', 'OP', 'YIELD', 'CLOSURE', 'CLOSURE_END', 'PY_SCALAR', 'PUT',
+    'OP', 'YIELD', 'CLOSURE', 'CLOSURE_END', 'PY_SCALAR', 'PUT',
 })
+# What takes a callback and makes the provider call it.
+_C_CALLBACK_RUNNERS = frozenset({'run_compiled', 'run_compiled_payload', 'run_shapeless', 'mlx_closure_new_func_payload'})
 
 
 def _strip_c_comments_and_strings(src):
@@ -1003,6 +1005,11 @@ def check_static_exports(table_rows, forms_dir=FORMS_DIR):
     for m in re.finditer(r'(?m)^\s*#define\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*(.+)$', clean_c):
         if m.group(1) not in _C_MACRO_SKIP:
             macro_bodies[m.group(1)] = m.group(2)
+    # CLOSURE_END ends the body of every CLOSURE and makes the callback's result vector.
+    closure_end = re.search(r'(?m)^\s*#define\s+CLOSURE_END\b((?:.*\\\n)*.*)$', clean_c)
+    if not closure_end:
+        sys.exit('parity --check: no definition of CLOSURE_END in scripts/abi/forms/*.c')
+    closure_end = closure_end.group(1).replace('\\\n', '\n').rstrip().removesuffix('}')
     clean_nopp = re.sub(r'(?m)^\s*#.*(?:\\\n.*)*$', '', clean_c)
     fn_bodies = {}
     for m in re.finditer(r'(?m)^X_FORM\(f_(\w+),\s*(.+)\)\s*$', clean_nopp):
@@ -1014,7 +1021,7 @@ def check_static_exports(table_rows, forms_dir=FORMS_DIR):
     for m in re.finditer(r'(?m)^EDGE_FORM\(f_(\w+),\s*(\w+),\s*(.+)\)\s*$', clean_nopp):
         fn_bodies['f_' + m.group(1)] = f'mlx_array x={m.group(2)}(r,0),b={m.group(2)}(r,1); RUN({m.group(3)});'
     for m in re.finditer(r'(?m)^CLOSURE\((\w+)\)(.*?)^CLOSURE_END\b', clean_nopp, re.S):
-        fn_bodies[m.group(1)] = m.group(2)
+        fn_bodies[m.group(1)] = m.group(2) + closure_end
     for m in _C_FN_SIG_RE.finditer(clean_nopp):
         name, start, depth, i, n = m.group(1), m.end(), 1, m.end(), len(clean_nopp)
         while i < n and depth > 0:
@@ -1057,7 +1064,7 @@ def check_static_exports(table_rows, forms_dir=FORMS_DIR):
         for tk in toks:
             if tk in parsed and not tk.startswith('f_'):
                 may.add(tk)
-                if 'run_compiled' in may and not has_cond:
+                if may & _C_CALLBACK_RUNNERS and not has_cond:
                     must.add(tk)
         if 'OP' in may:
             for tk in toks:
@@ -1449,6 +1456,21 @@ def selftest():
     static_hits = check_static_exports([bad_miss, bad_extra])
     if len(static_hits) != 2 or 'mlx_transpose' not in static_hits[0] or 'unreachable mlx_sin' not in static_hits[1]:
         sys.exit(f'selftest check_static_exports unexpected hits: {static_hits!r}')
+    # The callback of a compiled function counts, with what its macros call: ARG and CLOSURE_END.
+    in_callback = ('mlx_vector_array_new_data', 'mlx_vector_array_get')
+    for row_id, only_there in (('compile_shapeless.mean', in_callback[:1]), ('compile_shapeless.roll_refusal', in_callback),
+                               ('compile_captured.refusal', in_callback[1:])):
+        sample = next(r for r in rows if r['id'] == row_id)
+        if hits := check_static_exports([sample]):
+            sys.exit(f'selftest check_static_exports callbacks: {hits!r}')
+        for export in only_there:
+            short = dict(sample, id='selftest.callback', exports=[e for e in sample['exports'] if e != export])
+            hits = check_static_exports([short])
+            if len(hits) != 1 or f'missing {export}' not in hits[0]:
+                sys.exit(f'selftest check_static_exports callbacks: no hit for {row_id} without {export}: {hits!r}')
+        hits = check_static_exports([dict(sample, id='selftest.callback', exports=sample['exports'] + ['mlx_sin'])])
+        if len(hits) != 1 or 'unreachable mlx_sin' not in hits[0]:
+            sys.exit(f'selftest check_static_exports callbacks: {hits!r}')
     print('selftest check_static_exports: pass')
 
     # Parser guards for load_host_dependent().
