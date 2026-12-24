@@ -2685,6 +2685,13 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem libc process exit hook",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "darwin_qos.pthread_set_qos_class_self_np" },
+                .name = "pthread_set_qos_class_self_np",
+                .count = 1,
+                .reason = "sets QOS_CLASS_UTILITY on the #1477 background pre-warm worker thread on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS setter",
+            },
+            .{
                 .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "macos_ffi.sysctlbyname" },
                 .name = "sysctlbyname",
                 .count = 1,
@@ -2947,13 +2954,14 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
     try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (19 allow rows, 0 follow-up rows, 6 owner rows:
-    // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484).
+    // FS-N5 whole-repo extern gate invariants (20 allow rows, 0 follow-up rows, 6 owner rows:
+    // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
+    // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 19), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 20), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

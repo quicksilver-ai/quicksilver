@@ -57,6 +57,7 @@ pub const Unit = struct {
     headers: []const HeaderInput = &.{},
     source: []const u8,
     modes: []const MathMode,
+    prewarm_modes: []const MathMode = &.{},
     metal_std: MetalStd,
     aot: AotPolicy = .precompiled,
     jit_reason: ?[]const u8 = null,
@@ -327,6 +328,46 @@ pub fn sourceSha256(src: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(src, &digest, .{});
     return digest;
+}
+
+pub const PrewarmEntry = struct {
+    id: UnitId,
+    mode: MathMode,
+    metal_std: MetalStd,
+};
+
+/// Build-generated list of static Metal `(UnitId, MathMode)` entries marked `prewarm = ...`
+/// in their `.unit` sidecars (`#1477`). Single owner shared by `scripts/qs_aot.zig` and
+/// `src/mlx_compat/prewarm.zig`.
+pub const prewarm_units: []const PrewarmEntry = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var count: usize = 0;
+    for (static_units) |u| {
+        if (u.aot == .precompiled and u.id != null) {
+            count += u.prewarm_modes.len;
+        }
+    }
+    var out: [count]PrewarmEntry = undefined;
+    var i: usize = 0;
+    for (static_units) |u| {
+        if (u.aot == .precompiled) {
+            if (u.id) |uid| {
+                for (u.prewarm_modes) |pm| {
+                    out[i] = .{ .id = uid, .mode = pm, .metal_std = u.metal_std };
+                    i += 1;
+                }
+            }
+        }
+    }
+    const final = out;
+    break :blk &final;
+};
+
+pub fn unitPrewarmsMode(u: Unit, mode: MathMode) bool {
+    for (u.prewarm_modes) |m| {
+        if (m == mode) return true;
+    }
+    return false;
 }
 
 pub fn unitSupportsMode(u: Unit, mode: MathMode) bool {

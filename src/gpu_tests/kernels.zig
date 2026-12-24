@@ -2499,3 +2499,89 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
     defer p_jit2.deinit();
     try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
 }
+
+test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO cleanly with zero runtime JIT" {
+    const pw = qs.mlx.prewarm;
+    const precompiled = @import("precompiled_metallibs");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const supports_nax = ctx.dev.info.supportsNax();
+    const rt_before = ctx.dev.runtimeCompileCount();
+    var compiled_count: usize = 0;
+
+    for (pw.SCHEDULE) |item| {
+        if (!pw.itemEligibleForDevice(item, supports_nax)) continue;
+        // Under `-Dprecompile-metal=false`, compiling all 24 full-size stock MLX MSL units from
+        // source takes minutes of Clang JIT; exercise a fast representative subset (fc=1 RoPE,
+        // 0-fc RMSNorm, fc=8 SDPA vector, mlx_safe compiled_act) while `-Dprecompile-metal=true`
+        // verifies the entire build-generated schedule with zero runtime JIT.
+        if (comptime !precompiled.precompile_enabled) {
+            const is_fast_subset = item.unit_id == .kg_ops_rope_mlx or
+                item.unit_id == .kg_ops_rms_norm_mlx or
+                item.unit_id == .kg_ops_mlx_scaled_dot_product_attention or
+                item.unit_id == .kg_ops_mlx_compiled_act;
+            if (!is_fast_subset) continue;
+        }
+        const pso = try ctx.pipelines.getOrCompileStaticFcBackground(
+            ctx.dev,
+            .msl,
+            item.source,
+            item.fn_name,
+            item.math_mode,
+            &item.fc,
+        );
+        try std.testing.expect(pso.maxTotalThreadsPerThreadgroup() > 0);
+        compiled_count += 1;
+    }
+
+    const min_expected: usize = if (comptime precompiled.precompile_enabled) 10 else 4;
+    try std.testing.expect(compiled_count >= min_expected);
+    if (comptime precompiled.precompile_enabled) {
+        // Every build-generated prewarm unit MUST hit an AOT precompiled .metallib (zero JIT).
+        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+    }
+}
+
+test "gpu: #1477 concurrent foreground mlx ops + background prewarm + immediate shutdown race test" {
+    const pw = qs.mlx.prewarm;
+    const m = qs.mlx;
+
+    // Ensure clean start and cleanup across cycles.
+    m.shutdown();
+    defer m.shutdown();
+
+    for (0..3) |_| {
+        const s = m.mlx_default_gpu_stream_new();
+        defer _ = m.mlx_stream_free(s);
+
+        var a: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(a);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, 1.0, 5.0, 1.0, .float32, s));
+
+        // First GPU op initializes Runtime (and launches background prewarm when AOT is enabled).
+        var b: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(b);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&b, a, a, s));
+
+        var c: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum(&c, b, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(c));
+
+        var sum_val: f32 = 0.0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&sum_val, c));
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), sum_val, 1e-5);
+
+        // Immediate shutdown while background prewarm may still be running must complete cleanly.
+        m.shutdown();
+    }
+
+    var spins: usize = 0;
+    while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
+}

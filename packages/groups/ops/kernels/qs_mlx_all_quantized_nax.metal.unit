@@ -3,3 +3,4 @@ backends = metal
 modes = mlx_stock
 metal_std = metal4_0
 source = flatten
+prewarm = mlx_stock

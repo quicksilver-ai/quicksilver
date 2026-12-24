@@ -117,6 +117,7 @@ pub const stock_indexing = @import("stock_indexing.zig");
 pub const stock_gated_delta = @import("stock_gated_delta.zig");
 pub const stock_sdpa_blocked = @import("stock_sdpa_blocked.zig");
 pub const stock_qqmm = @import("stock_qqmm.zig");
+pub const prewarm = @import("prewarm.zig");
 pub const compile_fuse = @import("compile_fuse.zig");
 pub const order_window = @import("order_window.zig");
 
@@ -2842,6 +2843,13 @@ const RuntimeOwner = struct {
         const ctx_val = try root.Context.init(std.heap.c_allocator);
         try rt.initInPlace(ctx_val);
         g_rt_owner.rt.store(rt, .release);
+        prewarm.startIfEligible(
+            rt.ctx.id,
+            rt.ctx.dev.vt.kind,
+            rt.ctx.dev.info.supportsNax(),
+            rt.ctx.dev.env.no_prewarm,
+            &compilePrewarmItem,
+        );
         _ = g_rt_owner.gate.fetchAdd(1, .acquire);
         tls_rt_leased = rt;
         tls_rt_lease_depth = 1;
@@ -2935,17 +2943,27 @@ const RuntimeOwner = struct {
         const ctx_val = try root.Context.initBackend(std.heap.c_allocator, kind);
         try next.initInPlace(ctx_val);
 
-        _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
-        defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
-        drainReadersLocked();
+        prewarm.stop();
+        {
+            _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
+            defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
+            drainReadersLocked();
 
-        const old_opt = g_rt_owner.rt.swap(next, .acq_rel);
-        if (old_opt) |old| {
-            enterNoBlockSection();
-            defer leaveNoBlockSection();
-            old.deinitInPlace();
-            old.destroyHeap();
+            const old_opt = g_rt_owner.rt.swap(next, .acq_rel);
+            if (old_opt) |old| {
+                enterNoBlockSection();
+                defer leaveNoBlockSection();
+                old.deinitInPlace();
+                old.destroyHeap();
+            }
         }
+        prewarm.startIfEligible(
+            next.ctx.id,
+            next.ctx.dev.vt.kind,
+            next.ctx.dev.info.supportsNax(),
+            next.ctx.dev.env.no_prewarm,
+            &compilePrewarmItem,
+        );
     }
 
     pub fn shutdown() void {
@@ -2958,6 +2976,7 @@ const RuntimeOwner = struct {
         _ = std.c.pthread_mutex_lock(&g_rt_owner.lifecycle_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_rt_owner.lifecycle_mu);
 
+        prewarm.stop();
         _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
         defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
         drainReadersLocked();
@@ -2983,6 +3002,7 @@ const RuntimeOwner = struct {
 
         try ext.beginShutdownGlobalRegistry();
 
+        prewarm.stop();
         _ = g_rt_owner.gate.fetchOr(TEARING_DOWN, .acq_rel);
         defer _ = g_rt_owner.gate.fetchAnd(~TEARING_DOWN, .acq_rel);
         drainReadersLocked();
@@ -3239,6 +3259,24 @@ fn activeContext() ext.Error!ActiveCtx {
     }
     const lease = try RuntimeOwner.acquireOrInit();
     return .{ .ctx = &lease.rt.ctx, .lease = lease, .is_custom_session = false };
+}
+
+/// Background pre-warm item runner (`#1477`): holds a short `RuntimeLease` for a single item,
+/// never blocks on `lifecycle_mu`, and returns `false` if the target runtime was torn down.
+fn compilePrewarmItem(target_ctx_id: u64, item: *const prewarm.PrewarmItem) bool {
+    const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return false;
+    defer lease.release();
+    if (lease.rt.ctx.id != target_ctx_id) return false;
+    const ctx = &lease.rt.ctx;
+    _ = ctx.pipelines.getOrCompileStaticFcBackground(
+        ctx.dev,
+        .msl,
+        item.source,
+        item.fn_name,
+        item.math_mode,
+        &item.fc,
+    ) catch {};
+    return true;
 }
 
 /// Compiles a pipeline of the shared runtime on another thread. A caller that finds no pipeline later uses other kernels, so

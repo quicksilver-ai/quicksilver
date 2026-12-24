@@ -728,6 +728,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             \\    source_sha256: [32]u8,
             \\    lang_ver: u32,
             \\    math_mode: c_int,
+            \\    prewarm: bool = false,
             \\    metallib: []const u8,
             \\};
             \\pub const precompile_enabled: bool = false;
