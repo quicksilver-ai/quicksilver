@@ -3,7 +3,9 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <cstdlib>
+#include <initializer_list>
 #include <mutex>
 #include <sstream>
 
@@ -95,7 +97,33 @@ void raise(const char* fn) {
   if (msg.empty()) {
     msg = std::string(fn) + " failed";
   }
-  throw std::runtime_error(msg);
+  // The C ABI carries only the text, so the C++ type MLX 0.33.0 throws is found from it. Python
+  // sees out_of_range as IndexError, invalid_argument as ValueError and runtime_error as
+  // RuntimeError. Almost every refused argument is an invalid_argument.
+  auto has = [&msg](std::initializer_list<const char*> texts) {
+    return std::any_of(texts.begin(), texts.end(), [&msg](const char* t) {
+      return msg.find(t) != std::string::npos;
+    });
+  };
+  if (has({"[load_gguf] Failed to open", "[load_gguf] Only supports", "[save_gguf] array type",
+           "[save_gguf] can only serialize", "nvalid axes to ignore"})) {
+    throw std::invalid_argument(msg);
+  }
+  if (has({"nvalid axis", "nvalid axes", "xis is out of bounds", "is out of bounds for array with",
+           "axis out of bounds", "axis_a out of bounds", "axis_b out of bounds"})) {
+    throw std::out_of_range(msg);
+  }
+  // The second line holds our library's own faults, which are not the caller's.
+  if (has({"NYI", "ot implemented", "Failed to ", " failed", "only run on GPU", "no Stream(",
+           "OutOfMemory", "NoBackingBuffer", "CommandBuffer", "Pipeline", "Compil", "NotFound",
+           "::eval_", "[metal::", "[load] ", "[load_gguf] ", "[load_safetensors] ", "[safetensor] ",
+           "[save_gguf] ", "[read] ", "[write] ", "[malloc] ", "[eval] ", "[deserialize_variant] ",
+           "No Metal back-end", "received invalid dtype", "no data after eval",
+           "Only allowed on integer or boolean", "invalid data size", "[uniform] Unsupported type",
+           "[StreamContext] "})) {
+    throw std::runtime_error(msg);
+  }
+  throw std::invalid_argument(msg);
 }
 
 void not_in_abi(const char* fn, const char* param) {

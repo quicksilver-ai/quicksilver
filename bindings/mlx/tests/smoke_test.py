@@ -506,6 +506,45 @@ def sdpa_pad_head_dim(mx, np):
     return out
 
 
+@case("errors")
+def error_types(mx, np):
+    # Callers catch these by type: oMLX falls back to another SDPA route on ValueError.
+    x = mx.zeros((2, 3))
+    q = mx.zeros((1, 2, 4, 8))
+    calls = {
+        "broadcast": lambda: x + mx.zeros((4,)),
+        "reshape": lambda: x.reshape(5),
+        "slice_update": lambda: mx.slice_update(x, mx.zeros((2, 5)), mx.array([0, 0]), (0, 1)),
+        "matmul": lambda: x @ x,
+        "concatenate": lambda: mx.concatenate([x, mx.zeros((2,))]),
+        "sdpa_mask": lambda: mx.fast.scaled_dot_product_attention(
+            q.astype(mx.float16), q.astype(mx.float16), q.astype(mx.float16), scale=1.0,
+            mask=mx.zeros((4, 4), dtype=mx.float32)),
+        "take_axis": lambda: mx.take(x, mx.array([0]), axis=4),
+        "squeeze": lambda: mx.squeeze(x, axis=1),
+        "quantize": lambda: mx.quantize(mx.zeros((2, 33)), group_size=64, bits=4),
+        "gather_qmm": lambda: mx.gather_qmm(x, x, x, x, rhs_indices=mx.array([0])),
+        "load": lambda: mx.load("/nonexistent.safetensors"),
+        "cholesky": lambda: mx.linalg.cholesky(x, stream=mx.cpu),
+    }
+    for name in ("sum", "mean", "max", "argmax", "argmin", "softmax", "sort", "cumsum", "logsumexp",
+                 "all", "prod", "var", "flip", "expand_dims"):
+        calls[f"{name} axis"] = lambda f=getattr(mx, name): f(x, axis=5)
+    calls["concatenate axis"] = lambda: mx.concatenate([x, x], axis=5)
+    calls["split axis"] = lambda: mx.split(x, 2, axis=5)
+    calls["repeat axis"] = lambda: mx.repeat(x, 2, axis=5)
+    calls["swapaxes axis"] = lambda: mx.swapaxes(x, 0, 5)
+    calls["topk axis"] = lambda: mx.topk(x, 1, axis=5)
+    out = {}
+    for name, call in calls.items():
+        try:
+            mx.eval(call())
+            out[name] = "no error"
+        except Exception as e:  # noqa: BLE001 - the type is the result
+            out[name] = type(e).__name__
+    return out
+
+
 # --- runner -----------------------------------------------------------------
 
 def to_plain(mx, np, v):
