@@ -2496,7 +2496,7 @@ const Runtime = struct {
             (f.workingSetBytes() orelse self.ctx.holdContext().budgetBytes())
         else
             self.ctx.holdContext().budgetBytes();
-        const stock_default = defaultMemoryLimit(raw_ws);
+        const stock_default = defaultMemoryLimit(raw_ws, self.ctx.dev.info.memory_size_bytes);
         const effective_default = if (self.ctx.holdContext().ledger) |led| blk: {
             _ = led.setAllocLimitReturningPrevious(@intCast(stock_default));
             break :blk std.math.lossyCast(usize, led.effectiveAllocLimitBytes());
@@ -7322,6 +7322,8 @@ const DeviceInfoBox = struct {
     name_buf: [128]u8 = @splat(0),
     max_buffer_length: usize = 0,
     max_recommended_working_set_size: usize = 0,
+    memory_size: usize = 0,
+    resource_limit: usize = root.capability.DEFAULT_RESOURCE_LIMIT,
     max_threadgroup_memory_length: usize = 0,
 };
 
@@ -7357,17 +7359,13 @@ pub fn mlx_device_info_get(info: *mlx_device_info, dev: mlx_device) callconv(.c)
 
     b.max_buffer_length = std.math.cast(usize, ctx.dev.info.max_buffer_bytes) orelse std.math.maxInt(usize);
     b.max_recommended_working_set_size = std.math.cast(usize, ctx.holdContext().budgetBytes()) orelse std.math.maxInt(usize);
+    b.memory_size = std.math.cast(usize, ctx.dev.info.memory_size_bytes) orelse std.math.maxInt(usize);
+    b.resource_limit = if (ctx.dev.info.resource_limit != 0)
+        ctx.dev.info.resource_limit
+    else
+        root.capability.DEFAULT_RESOURCE_LIMIT;
     b.max_threadgroup_memory_length = ctx.dev.info.shared_mem_per_block_bytes;
     return 0;
-}
-
-/// An integer sysctl of 4 or 8 bytes, or null.
-fn sysctlSize(name: [*:0]const u8) ?usize {
-    if (comptime !builtin.os.tag.isDarwin()) return null;
-    var v: u64 = 0;
-    var len: usize = @sizeOf(u64);
-    if (std.c.sysctlbyname(name, &v, &len, null, 0) != 0) return null;
-    return std.math.cast(usize, v);
 }
 
 pub fn mlx_device_info_get_string(res: *[*:0]const u8, info: mlx_device_info, key: [*:0]const u8) callconv(.c) c_int {
@@ -7396,13 +7394,11 @@ pub fn mlx_device_info_get_size(res: *usize, info: mlx_device_info, key: [*:0]co
         return 0;
     }
     if (std.mem.eql(u8, k, "memory_size")) {
-        res.* = sysctlSize("hw.memsize") orelse 0;
+        res.* = b.memory_size;
         return 0;
     }
     if (std.mem.eql(u8, k, "resource_limit")) {
-        // Stock's fallback when the system does not report a limit.
-        const n = sysctlSize("iogpu.rsrc_limit") orelse 0;
-        res.* = if (n == 0) 499000 else n;
+        res.* = b.resource_limit;
         return 0;
     }
     if (std.mem.eql(u8, k, "max_threadgroup_memory_length")) {
@@ -7752,14 +7748,10 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
 /// `min(1.5 * recommended working set, 0.95 * physical memory)`.
 /// Stored as `configured_alloc_limit` / `max_pool_size` for Stock MLX API parity while
 /// `MemoryLedger` hard-clamps effective allocations to `<= alloc_ceiling` (`#1028`).
-fn defaultMemoryLimit(recommended: u64) usize {
+fn defaultMemoryLimit(recommended: u64, memory_size_bytes: u64) usize {
     var limit = 1.5 * @as(f64, @floatFromInt(recommended));
-    if (builtin.os.tag.isDarwin()) {
-        var memsize: u64 = 0;
-        var len: usize = @sizeOf(u64);
-        if (std.c.sysctlbyname("hw.memsize", &memsize, &len, null, 0) == 0) {
-            limit = @min(limit, 0.95 * @as(f64, @floatFromInt(memsize)));
-        }
+    if (builtin.os.tag.isDarwin() and memory_size_bytes > 0) {
+        limit = @min(limit, 0.95 * @as(f64, @floatFromInt(memory_size_bytes)));
     }
     return std.math.lossyCast(usize, limit);
 }

@@ -49,9 +49,9 @@ pub const RmsFormula = struct {
         return out;
     }
 
-    /// Pure chip + width selector over a pre-parsed formula (never parses, never fails).
-    pub fn select(self: *const RmsFormula, chip: []const u8, width: u32) u32 {
-        if (!std.mem.eql(u8, chip, "NVIDIA GeForce RTX 3090")) return 256;
+    /// Pure width selector over a pre-parsed recipe formula (never inspects chip names, never fails).
+    /// The matched recipe setting (`QPK_SETTING_CUDA_RMS_THREADS`) alone decides the launch width (#296 D27).
+    pub fn select(self: *const RmsFormula, width: u32) u32 {
         if (self.len == 0) return 256;
         for (self.rules[0..self.len]) |r| {
             if (width <= r.limit) return r.threads;
@@ -60,24 +60,23 @@ pub const RmsFormula = struct {
     }
 };
 
-pub fn threads(chip: []const u8, width: u32, formula: ?[]const u8) error{InvalidShape}!u32 {
+pub fn threads(width: u32, formula: ?[]const u8) error{InvalidShape}!u32 {
     const parsed = try RmsFormula.parse(formula);
-    return parsed.select(chip, width);
+    return parsed.select(width);
 }
 
-test "3090 launch formula is exact, bounded, covers tails, and parse rejects bad formulas on every chip" {
+test "CUDA RMSNorm launch formula is purely recipe-driven (no chip-name gate, #296 D27 bug test 4)" {
     const formula = "128:32,512:64,2048:128,max:256";
     const parsed = try RmsFormula.parse(formula);
     for ([_]u32{ 1, 128, 129, 512, 513, 2048, 2049, 4096 }, [_]u32{ 32, 32, 64, 64, 128, 128, 256, 256 }) |width, expected| {
-        try std.testing.expectEqual(expected, parsed.select("NVIDIA GeForce RTX 3090", width));
-        try std.testing.expectEqual(expected, try threads("NVIDIA GeForce RTX 3090", width, formula));
+        try std.testing.expectEqual(expected, parsed.select(width));
+        try std.testing.expectEqual(expected, try threads(width, formula));
     }
-    try std.testing.expectEqual(@as(u32, 256), parsed.select("NVIDIA GeForce RTX 3090 Ti", 1));
-    try std.testing.expectEqual(@as(u32, 256), try threads("NVIDIA GeForce RTX 3090 Ti", 1, formula));
-    try std.testing.expectEqual(@as(u32, 256), try threads("NVIDIA GeForce RTX 3090", 1, null));
+    // Without a recipe formula, every width uses the default 256 threads.
+    try std.testing.expectEqual(@as(u32, 256), RmsFormula.default.select(1));
+    try std.testing.expectEqual(@as(u32, 256), try threads(1, null));
     for ([_][]const u8{ "max:33", "max:0", "max:512", "8:32", "max:32,4:64", "4:32,3:64,max:128" }) |bad| {
         try std.testing.expectError(error.InvalidShape, RmsFormula.parse(bad));
-        try std.testing.expectError(error.InvalidShape, threads("NVIDIA GeForce RTX 3090", 1, bad));
-        try std.testing.expectError(error.InvalidShape, threads("Apple M5 Max", 1, bad));
+        try std.testing.expectError(error.InvalidShape, threads(1, bad));
     }
 }

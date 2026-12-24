@@ -384,48 +384,6 @@ QS_HIDDEN void qs_device_release(void* dev) {
     }
 }
 
-QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
-    if (dev == NULL || out_buf == NULL || cap == 0) {
-        set_err("qs_device_arch_name: invalid argument");
-        return -1;
-    }
-    QdObservation obs;
-    if (qd_observe_device(dev, &obs) != 0) {
-        set_err("qs_device_arch_name: qd_observe_device failed");
-        return -1;
-    }
-    const char* nm = obs.name;
-    const char* arch = "applegpu_unknown";
-    // Match turbonax.machine() keys (D7: kept unchanged pending M5 Max A/B):
-    // - M5 / M5 Max / M5 Ultra or Apple10 -> "applegpu_g17d"
-    // - M4 -> "applegpu_g16g", M3 -> "applegpu_g15g", M2 -> "applegpu_g14g", M1 -> "applegpu_g13g"
-    if (strstr(nm, "M5") != NULL || obs.supports_apple10 != 0u) {
-        arch = "applegpu_g17d";
-    } else if (strstr(nm, "M4") != NULL) {
-        arch = "applegpu_g16g";
-    } else if (strstr(nm, "M3") != NULL) {
-        arch = "applegpu_g15g";
-    } else if (strstr(nm, "M2") != NULL) {
-        arch = "applegpu_g14g";
-    } else if (strstr(nm, "M1") != NULL) {
-        arch = "applegpu_g13g";
-    } else if (obs.supports_apple9 != 0u) {
-        arch = "applegpu_g16g";
-    } else if (obs.supports_apple8 != 0u) {
-        arch = "applegpu_g14g";
-    } else if (obs.supports_apple7 != 0u) {
-        arch = "applegpu_g13g";
-    }
-    int n = snprintf(out_buf, cap, "%s", arch);
-    if (n < 0) {
-        out_buf[0] = '\0';
-        set_err("qs_device_arch_name: snprintf failed");
-        return -1;
-    }
-    size_t written = (size_t)n < cap ? (size_t)n : (cap - 1);
-    return (int)written;
-}
-
 // Mirrors `mlx::core::metal::start_capture` / `stop_capture` (mlx/backend/metal/metal.cpp:20-53).
 QS_HIDDEN int qs_metal_start_capture(void* dev, const char* path) {
     if (dev == NULL) {

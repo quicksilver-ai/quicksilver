@@ -53,7 +53,6 @@ const c_raw = struct {
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
-    pub extern "c" fn qs_device_arch_name(dev: ?*anyopaque, out_buf: [*]u8, cap: usize) c_int;
     pub extern "c" fn qs_metal_start_capture(dev: ?*anyopaque, path: ?[*:0]const u8) c_int;
     pub extern "c" fn qs_metal_stop_capture(dev: ?*anyopaque) void;
 
@@ -435,9 +434,10 @@ fn streamCreate(dev: *anyopaque) Error!*anyopaque {
 fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
     if (out.len == 0) return "";
     if (comptime is_macos) {
-        const n = C.call(.qs_device_arch_name, .{ dev_raw, out.ptr, out.len });
-        if (n <= 0) return "";
-        const len: usize = @min(@as(usize, @intCast(n)), out.len - 1);
+        const obs = qd_observe.observeDevice(dev_raw) orelse return "";
+        const arch = capability.mlxArchString(obs);
+        const len: usize = @min(arch.len, out.len);
+        @memcpy(out[0..len], arch[0..len]);
         return out[0..len];
     }
     return "";

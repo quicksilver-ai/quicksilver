@@ -22,6 +22,35 @@ const FORBIDDEN_OBSERVE_NAMES = [_][]const u8{
     "supportsFamily",
     "architecture",
     "operatingSystemVersion",
+    "maxBufferLength",
+    "recommendedMaxWorkingSetSize",
+    "maxThreadgroupMemoryLength",
+    "maxThreadsPerThreadgroup",
+    "hasUnifiedMemory",
+};
+
+const FORBIDDEN_DIRECT_CAP_TOKENS = [_][]const u8{
+    "sysctlbyname",
+    "\"hw.memsize\"",
+    "\"hw.ncpu\"",
+    "\"iogpu.rsrc_limit\"",
+    "\"kern.osproductversion\"",
+    "maxBufferLength",
+    "recommendedMaxWorkingSetSize",
+    "maxThreadgroupMemoryLength",
+    "maxThreadsPerThreadgroup",
+    "hasUnifiedMemory",
+};
+
+const FORBIDDEN_CHIP_STRSTR_LITERALS = [_][]const u8{
+    "\"M1\"",
+    "\"M2\"",
+    "\"M3\"",
+    "\"M4\"",
+    "\"M5\"",
+    "\"Ultra\"",
+    "\"Max\"",
+    "\"Pro\"",
 };
 
 pub const Violation = struct {
@@ -74,7 +103,27 @@ pub fn scanObjcSource(src: []const u8) ?Violation {
         return .{ .line = 1, .reason = "forbidden @available(macOS 26+) outside qd_observe.m" };
     }
 
-    // 2. Check for string-based selector/KVC dispatch targeting poisoned capability names.
+    // 2. Check for direct forbidden capability / sysctl / chip-name strstr queries outside qd_observe.m (#304).
+    {
+        var line_no: usize = 1;
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        while (lines.next()) |line| : (line_no += 1) {
+            for (FORBIDDEN_DIRECT_CAP_TOKENS) |tok| {
+                if (std.mem.indexOf(u8, line, tok) != null) {
+                    return .{ .line = line_no, .reason = "forbidden device capability / sysctl query outside qd_observe.m (#304)" };
+                }
+            }
+            if (std.mem.indexOf(u8, line, "strstr(") != null) {
+                for (FORBIDDEN_CHIP_STRSTR_LITERALS) |lit| {
+                    if (std.mem.indexOf(u8, line, lit) != null) {
+                        return .{ .line = line_no, .reason = "forbidden chip-name strstr heuristic outside qd_observe.m (#304)" };
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Check for string-based selector/KVC dispatch targeting poisoned capability names.
     var has_dynamic_api = false;
     for (DYNAMIC_DISPATCH_API) |api| {
         if (std.mem.indexOf(u8, src, api) != null) {
@@ -171,9 +220,37 @@ test "objc-observe-grep-check: refuses string-based ObjC dispatch and @available
     try std.testing.expect(scanObjcSource(
         \\int f(void) { if (@available(macOS 27, *)) return 1; return 0; }
     ) != null);
-    // Clean macOS 15 residency check passes:
+    // #304 direct capability / sysctl / chip-name strstr rejections outside qd_observe.m:
+    try std.testing.expect(scanObjcSource(
+        \\uint64_t f(id<MTLDevice> d) { return d.maxBufferLength; }
+    ) != null);
+    try std.testing.expect(scanObjcSource(
+        \\uint64_t f(id<MTLDevice> d) { return d.recommendedMaxWorkingSetSize; }
+    ) != null);
+    try std.testing.expect(scanObjcSource(
+        \\uint32_t f(id<MTLDevice> d) { return (uint32_t)d.maxThreadgroupMemoryLength; }
+    ) != null);
+    try std.testing.expect(scanObjcSource(
+        \\uint32_t f(id<MTLDevice> d) { return (uint32_t)d.maxThreadsPerThreadgroup.width; }
+    ) != null);
+    try std.testing.expect(scanObjcSource(
+        \\int f(id<MTLDevice> d) { return d.hasUnifiedMemory ? 1 : 0; }
+    ) != null);
+    try std.testing.expect(scanObjcSource(
+        \\int f(void) { uint64_t v = 0; size_t l = sizeof(v); return sysctlbyname("hw.memsize", &v, &l, NULL, 0); }
+    ) != null);
+    try std.testing.expect(scanObjcSource(
+        \\int f(const char* nm) { return strstr(nm, "M5") != NULL; }
+    ) != null);
+    try std.testing.expect(scanObjcSource(
+        \\int f(const char* nm) { return strstr(nm, "Ultra") != NULL; }
+    ) != null);
+    // Clean macOS 15 residency check and debug-layer strstr pass:
     try std.testing.expect(scanObjcSource(
         \\int f(void) { if (@available(macOS 15, *)) return 1; return 0; }
+    ) == null);
+    try std.testing.expect(scanObjcSource(
+        \\int f(const char* cls) { return strstr(cls, "MTLDebug") != NULL; }
     ) == null);
 }
 
