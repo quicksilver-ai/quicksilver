@@ -1852,6 +1852,71 @@ fn setLockDiag(diag: ?*Diagnostic, project_dir: []const u8, err: anyerror, tripl
     }
 }
 
+fn setEngineResolveDiag(
+    diag: ?*Diagnostic,
+    is_models_store: bool,
+    name: []const u8,
+    backend: []const u8,
+    err: qpl.LookupError,
+) void {
+    if (is_models_store) {
+        setDiag(diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
+            name,
+            backend,
+            @errorName(err),
+            qpl.errorHint(err),
+        });
+    } else {
+        setDiag(diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
+            name,
+            backend,
+            @errorName(err),
+            qpl.errorHint(err),
+        });
+    }
+}
+
+const ResolvedEnginePackage = struct {
+    name: []u8,
+    pkg_dir: []u8,
+    lib_path: ?[]u8,
+};
+
+fn resolveInstalledEnginePackage(
+    allocator: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    name: []const u8,
+    backend: []const u8,
+    require_built: bool,
+    is_models_store: bool,
+    diag: ?*Diagnostic,
+) !ResolvedEnginePackage {
+    if (qpl.resolveEntrypoint(allocator, io, project_dir, name, backend)) |ep_val| {
+        var ep = ep_val;
+        defer ep.deinit(allocator);
+        const name_dup = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_dup);
+        const dir_dup = try allocator.dupe(u8, ep.package_dir);
+        errdefer allocator.free(dir_dup);
+        const lib_dup = try allocator.dupe(u8, ep.library_path);
+        return .{ .name = name_dup, .pkg_dir = dir_dup, .lib_path = lib_dup };
+    } else |err| {
+        if (!require_built and err == error.NotInstalled) {
+            if (qpl.resolvePackage(allocator, io, project_dir, .model, name)) |pkg_val| {
+                var pkg = pkg_val;
+                defer pkg.deinit(allocator);
+                const name_dup = try allocator.dupe(u8, name);
+                errdefer allocator.free(name_dup);
+                const dir_dup = try allocator.dupe(u8, pkg.root_path);
+                return .{ .name = name_dup, .pkg_dir = dir_dup, .lib_path = null };
+            } else |_| {}
+        }
+        setEngineResolveDiag(diag, is_models_store, name, backend, err);
+        return err;
+    }
+}
+
 /// Resolve host device + backend via `quickpack_lookup` (when in a qpk project with `quickpack.lock`)
 /// and `quickdevice.resolveDevice`. Handles `BackendChoiceNeeded` through `quickterm.readChoice` and
 /// persists the chosen backend through `quickdevice.saveBackendChoice`.
@@ -1983,40 +2048,20 @@ pub fn resolveProjectBackend(
         } else if (direct_path) {
             is_builtin_engine = false;
         } else {
-            if (qpl.resolveEntrypoint(allocator, io, opts.project_dir, opts.engine_arg, res.backend)) |ep_val| {
-                var ep = ep_val;
-                defer ep.deinit(allocator);
-                is_builtin_engine = false;
-                selected_engine_name = try allocator.dupe(u8, opts.engine_arg);
-                pkg_dir = try allocator.dupe(u8, ep.package_dir);
-                lib_path = try allocator.dupe(u8, ep.library_path);
-            } else |err| {
-                if (!opts.require_built_engine and err == error.NotInstalled) {
-                    if (qpl.resolvePackage(allocator, io, opts.project_dir, .model, opts.engine_arg)) |pkg_val| {
-                        var pkg = pkg_val;
-                        defer pkg.deinit(allocator);
-                        is_builtin_engine = false;
-                        selected_engine_name = try allocator.dupe(u8, opts.engine_arg);
-                        pkg_dir = try allocator.dupe(u8, pkg.root_path);
-                    } else |_| {
-                        setDiag(opts.diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
-                            opts.engine_arg,
-                            res.backend,
-                            @errorName(err),
-                            qpl.errorHint(err),
-                        });
-                        return err;
-                    }
-                } else {
-                    setDiag(opts.diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
-                        opts.engine_arg,
-                        res.backend,
-                        @errorName(err),
-                        qpl.errorHint(err),
-                    });
-                    return err;
-                }
-            }
+            const ep = try resolveInstalledEnginePackage(
+                allocator,
+                io,
+                opts.project_dir,
+                opts.engine_arg,
+                res.backend,
+                opts.require_built_engine,
+                false,
+                opts.diag,
+            );
+            is_builtin_engine = false;
+            selected_engine_name = ep.name;
+            pkg_dir = ep.pkg_dir;
+            lib_path = ep.lib_path;
         }
     } else {
         // Omitted `--engine`: first check root `quickpack.yaml` (`kind: model`), then `.quickpack/models/`.
@@ -2085,38 +2130,20 @@ pub fn resolveProjectBackend(
                 } else null;
 
                 if (chosen_opt) |chosen| {
-                    if (qpl.resolveEntrypoint(allocator, io, opts.project_dir, chosen, res.backend)) |ep_val| {
-                        var ep = ep_val;
-                        defer ep.deinit(allocator);
-                        is_builtin_engine = false;
-                        selected_engine_name = try allocator.dupe(u8, chosen);
-                        pkg_dir = try allocator.dupe(u8, ep.package_dir);
-                        lib_path = try allocator.dupe(u8, ep.library_path);
-                    } else |err| {
-                        if (!opts.require_built_engine and err == error.NotInstalled) {
-                            var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .model, chosen) catch {
-                                setDiag(opts.diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
-                                    chosen,
-                                    res.backend,
-                                    @errorName(err),
-                                    qpl.errorHint(err),
-                                });
-                                return err;
-                            };
-                            defer pkg.deinit(allocator);
-                            is_builtin_engine = false;
-                            selected_engine_name = try allocator.dupe(u8, chosen);
-                            pkg_dir = try allocator.dupe(u8, pkg.root_path);
-                        } else {
-                            setDiag(opts.diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
-                                chosen,
-                                res.backend,
-                                @errorName(err),
-                                qpl.errorHint(err),
-                            });
-                            return err;
-                        }
-                    }
+                    const ep = try resolveInstalledEnginePackage(
+                        allocator,
+                        io,
+                        opts.project_dir,
+                        chosen,
+                        res.backend,
+                        opts.require_built_engine,
+                        true,
+                        opts.diag,
+                    );
+                    is_builtin_engine = false;
+                    selected_engine_name = ep.name;
+                    pkg_dir = ep.pkg_dir;
+                    lib_path = ep.lib_path;
                 }
             }
         }
