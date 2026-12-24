@@ -25019,6 +25019,7 @@ const KernelBox = struct {
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
     write_inputs: u32 = 0,
+    math_mode: ext.MathMode = .mlx_safe,
     applied: bool = false,
     shape_infos: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -25148,6 +25149,19 @@ pub fn setFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) 
     }
     try ext.custom_kernel.checkDeclaredWriteInputs(write_in_mask, kb.input_names.len);
     kb.write_inputs = write_in_mask;
+}
+
+/// Set the Metal compilation math mode on a `mlx_fast_metal_kernel` handle (`KernelBox`) before
+/// its first `apply` (#1484). Maps MLX `MathMode` C enum values (`0` = safe -> `.mlx_safe`,
+/// `2` = fast -> `.fast`); refuses unsupported values (including `1` / relaxed, removed under
+/// `#520` D3) and post-apply calls (`Error.UnsupportedOperation`).
+pub fn setFastMetalKernelMathMode(kernel_ctx: ?*anyopaque, math_mode: c_int) ext.Error!void {
+    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    if (kb.applied) return ext.Error.UnsupportedOperation;
+    kb.math_mode = ext.MathMode.fromMlxCustomKernelMode(math_mode) orelse return ext.Error.UnsupportedOperation;
 }
 
 /// Read the declared writable-input bitmask on a `mlx_fast_metal_kernel` handle (`0` when
@@ -25325,6 +25339,7 @@ pub fn mlx_fast_metal_kernel_apply(
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);
     kb.applied = true;
     const write_inputs = kb.write_inputs;
+    const math_mode = kb.math_mode;
     _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
 
     // Validate original inputs ONCE before any `copyBoxContiguous` copy or output allocation (#813, #875).
@@ -25369,7 +25384,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .source = kb.source,
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
-        .math_mode = .mlx_safe,
+        .math_mode = math_mode,
         .write_inputs = write_inputs,
     };
 
@@ -26020,6 +26035,7 @@ fn runGatedDeltaFallbackMlx(
     h0_in: *ArrayBox,
     mask_in: ?*ArrayBox,
     out_dt: ext.DType,
+    state_step: i32,
     s: mlx_stream,
 ) c_int {
     const qs_dims = q_in.meta().shapeSlice();
@@ -26052,6 +26068,10 @@ fn runGatedDeltaFallbackMlx(
     const outputs_vec = mlx_vector_array_new();
     if (outputs_vec.ctx == null) return failOp("runGatedDeltaFallbackMlx", "invalid argument", &.{});
     defer _ = mlx_vector_array_free(outputs_vec);
+
+    const states_vec = mlx_vector_array_new();
+    if (states_vec.ctx == null) return failOp("runGatedDeltaFallbackMlx", "invalid argument", &.{});
+    defer _ = mlx_vector_array_free(states_vec);
 
     const sliceTimeStep = struct {
         fn getT(dst: *mlx_array, src: mlx_array, t_idx: c_int, stream: mlx_stream) c_int {
@@ -26193,13 +26213,27 @@ fn runGatedDeltaFallbackMlx(
         defer _ = mlx_array_free(o_cast);
         if (mlx_astype(&o_cast, o_t, out_mlx_dt, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
         if (mlx_vector_array_append_value(outputs_vec, o_cast) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        if (state_step > 0 and (state_step == T or t_idx == state_step - 1)) {
+            if (mlx_vector_array_append_value(states_vec, state) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        }
     }
 
     var y_out = mlx_array_new();
     defer _ = mlx_array_free(y_out);
     if (mlx_stack_axis(&y_out, outputs_vec, 1, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
 
-    const pair = [_]mlx_array{ y_out, state };
+    var state_out = mlx_array_new();
+    defer _ = mlx_array_free(state_out);
+    if (state_step == 0) {
+        if (mlx_array_set(&state_out, state) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+    } else {
+        if (state_step < T) {
+            if (mlx_vector_array_append_value(states_vec, state) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+        }
+        if (mlx_stack_axis(&state_out, states_vec, 0, s) != 0) return failOpInner("runGatedDeltaFallbackMlx", &.{});
+    }
+
+    const pair = [_]mlx_array{ y_out, state_out };
     const result = mlx_vector_array_new_data(&pair, 2);
     if (result.ctx == null) return failOp("runGatedDeltaFallbackMlx", "invalid argument", &.{});
     _ = mlx_vector_array_free(out.*);
@@ -26208,16 +26242,47 @@ fn runGatedDeltaFallbackMlx(
 }
 
 pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream) callconv(.c) c_int {
-    return mlxFastGatedDeltaUpdateImpl(out, q, k, v, gates, beta, initial, mask, stream, false);
+    return mlxFastGatedDeltaUpdateImpl(out, q, k, v, gates, beta, initial, mask, false, 0, false, stream, false);
+}
+
+pub fn mlx_fast_gated_delta_update_states(
+    out: *mlx_vector_array,
+    q: mlx_array,
+    k: mlx_array,
+    v: mlx_array,
+    gates: mlx_array,
+    beta: mlx_array,
+    initial: mlx_array,
+    mask: mlx_array,
+    has_state_at: bool,
+    state_at: c_int,
+    intermediate_states: bool,
+    stream: mlx_stream,
+) callconv(.c) c_int {
+    return mlxFastGatedDeltaUpdateImpl(out, q, k, v, gates, beta, initial, mask, has_state_at, state_at, intermediate_states, stream, false);
 }
 
 /// Test-only hook to exercise the non-NAX `gated_delta_fused_chunk` (`C=8`) path on NAX hosts (#1369).
 pub fn testRunGatedDeltaNonNax(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream) c_int {
     comptime if (!builtin.is_test) @compileError("testRunGatedDeltaNonNax is test-only");
-    return mlxFastGatedDeltaUpdateImpl(out, q, k, v, gates, beta, initial, mask, stream, true);
+    return mlxFastGatedDeltaUpdateImpl(out, q, k, v, gates, beta, initial, mask, false, 0, false, stream, true);
 }
 
-fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream, force_non_nax: bool) c_int {
+fn mlxFastGatedDeltaUpdateImpl(
+    out: *mlx_vector_array,
+    q: mlx_array,
+    k: mlx_array,
+    v: mlx_array,
+    gates: mlx_array,
+    beta: mlx_array,
+    initial: mlx_array,
+    mask: mlx_array,
+    has_state_at: bool,
+    state_at: c_int,
+    intermediate_states: bool,
+    stream: mlx_stream,
+    force_non_nax: bool,
+) c_int {
     const qb = (optionalDeviceBox("gated_delta_update", q) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
     const kb = (optionalDeviceBox("gated_delta_update", k) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
     const vb = (optionalDeviceBox("gated_delta_update", v) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) orelse return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
@@ -26237,6 +26302,13 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
     const hv = vs[2];
     const dv = vs[3];
     if (B < 0 or T < 0 or hk <= 0 or hv <= 0 or @rem(hv, hk) != 0 or dv <= 0 or dk <= 0) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
+    if (has_state_at and intermediate_states) {
+        return failErr("[gated_delta_update] Pass at most one of state_at and intermediate_states.");
+    }
+    if (has_state_at and (state_at <= 0 or state_at >= T)) {
+        return failErr("[gated_delta_update] state_at must be in (0, T).");
+    }
+    const state_step: i32 = if (intermediate_states) T else if (has_state_at) @intCast(state_at) else 0;
     const state_shape = [_]i32{ B, hv, dv, dk };
     if (!hasDims(bb, vs[0..3]) or (!hasDims(gb, vs[0..3]) and !hasDims(gb, &.{ B, T, hv, dk }))) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
     if (init_box) |ib| if (!hasDims(ib, &state_shape)) return failOp("mlxFastGatedDeltaUpdateImpl", "invalid argument", &.{ q, k, v, gates, beta, initial, mask });
@@ -26275,7 +26347,7 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
     const m_typed: ?*ArrayBox = if (mb) |m| (castBox(m, .bool_) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask })) else null;
     defer if (m_typed) |mt| mt.release();
 
-    // Empty sequence or batch (`gated_delta_update.cpp:103-112`): y is empty, hf = copy(h0).
+    // Empty sequence or batch (`mlx/fast.cpp:1138-1142`, `gated_delta_update.cpp:103-112`).
     if (B == 0 or T == 0) {
         var y_empty = mlx_array_new();
         defer _ = mlx_array_free(y_empty);
@@ -26283,7 +26355,14 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
         if (mlx_zeros(&y_empty, &y_dims, 4, fromQsDType(out_dt), s) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
         var hf_arr = mlx_array_new();
         defer _ = mlx_array_free(hf_arr);
-        if (B == 0) {
+        if (intermediate_states and T == 0) {
+            const st_dims = [_]c_int{ 0, @intCast(B), @intCast(hv), @intCast(dv), @intCast(dk) };
+            if (mlx_zeros(&hf_arr, &st_dims, 5, .float32, s) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
+        } else if (B == 0 and state_step > 0) {
+            const s_dim: c_int = if (state_step == T) @intCast(T) else 2;
+            const st_dims = [_]c_int{ s_dim, 0, @intCast(hv), @intCast(dv), @intCast(dk) };
+            if (mlx_zeros(&hf_arr, &st_dims, 5, .float32, s) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
+        } else if (B == 0) {
             const st_dims = [_]c_int{ 0, @intCast(hv), @intCast(dv), @intCast(dk) };
             if (mlx_zeros(&hf_arr, &st_dims, 4, .float32, s) != 0) return failOpInner("mlxFastGatedDeltaUpdateImpl", &.{ q, k, v, gates, beta, initial, mask });
         } else {
@@ -26314,16 +26393,18 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
         .Dv = dv,
         .vectorized_g = g_typed.meta().ndim == 4,
         .has_mask = m_typed != null,
+        .store_steps = state_step > 0,
+        .state_step = state_step,
         .supports_nax = supports_nax,
         .enable_tf32 = mlxEnableTf32(),
         .env_chunk = -1,
         .env_ckpt = 16,
         .env_fallback = false,
-        .is_gpu = true,
+        .is_gpu = !isCpuStream(s),
     }) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
 
     switch (plan) {
-        .fallback => return runGatedDeltaFallbackMlx(out, q_typed, k_typed, v_typed, g_typed, b_typed, h0_typed, m_typed, out_dt, s),
+        .fallback => return runGatedDeltaFallbackMlx(out, q_typed, k_typed, v_typed, g_typed, b_typed, h0_typed, m_typed, out_dt, state_step, s),
         .kernel => |kp| {
             const q_rc = ensureContiguousBox(q_typed) catch |err_val| return failOpErr("mlxFastGatedDeltaUpdateImpl", err_val, &.{ q, k, v, gates, beta, initial, mask });
             defer q_rc.release();
@@ -26388,7 +26469,11 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
             } else in_buf[0..6];
 
             const y_spec: OutputSpec = .{ .dims = vs, .dt = out_dt };
-            const hf_spec: OutputSpec = .{ .dims = &state_shape, .dt = .float32 };
+            const hf_shape_5 = [_]i32{ if (state_step == T) T else 2, B, hv, dv, dk };
+            const hf_spec: OutputSpec = if (state_step > 0)
+                .{ .dims = &hf_shape_5, .dt = .float32 }
+            else
+                .{ .dims = &state_shape, .dt = .float32 };
 
             var y_box: *ArrayBox = undefined;
             var hf_box: *ArrayBox = undefined;
