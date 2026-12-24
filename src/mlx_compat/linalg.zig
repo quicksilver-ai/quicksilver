@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
+const host_libm = @import("host_libm.zig");
 
 const mlx_array = mlx.mlx_array;
 const mlx_vector_array = mlx.mlx_vector_array;
@@ -8,7 +9,7 @@ const mlx_dtype = mlx.mlx_dtype;
 const mlx_stream = mlx.mlx_stream;
 const MAX_DIMS = 8;
 
-pub const C64 = extern struct { re: f32, im: f32 };
+pub const C64 = host_libm.C64;
 
 // Apple Accelerate NEWLAPACK + CBLAS symbols (exact same routines Stock MLX 0.33.0 links on macOS).
 const accel = if (builtin.os.tag == .macos) struct {
@@ -49,26 +50,6 @@ const accel = if (builtin.os.tag == .macos) struct {
     extern "c" fn @"cblas_sgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
     extern "c" fn @"cblas_dgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: f64, a: [*]const f64, lda: c_int, b: [*]const f64, ldb: c_int, beta: f64, c: [*]f64, ldc: c_int) void;
     extern "c" fn @"cblas_cgemm$NEWLAPACK"(order: c_int, transA: c_int, transB: c_int, m: c_int, n: c_int, k: c_int, alpha: *const C64, a: [*]const C64, lda: c_int, b: [*]const C64, ldb: c_int, beta: *const C64, c: [*]C64, ldc: c_int) void;
-
-    // Apple libSystem SIMD math (not shadowed by Zig's compiler_rt static logf/expf).
-    extern "c" fn _simd_log_f4(x: @Vector(4, f32)) @Vector(4, f32);
-    extern "c" fn _simd_log_d2(x: @Vector(2, f64)) @Vector(2, f64);
-    extern "c" fn _simd_exp_d2(x: @Vector(2, f64)) @Vector(2, f64);
-
-    // Apple libSystem scalar/complex math not shadowed by Zig's compiler_rt,
-    // matching libc++ `std::complex<float>` (`clang++ -O3` on macOS) bit-for-bit.
-    const Float2 = extern struct { sinval: f32, cosval: f32 };
-    extern "c" fn __sincosf_stret(x: f32) Float2;
-    extern "c" fn cexpf(z: C64) C64;
-    extern "c" fn clogf(z: C64) C64;
-    extern "c" fn hypotf(x: f32, y: f32) f32;
-    extern "c" fn atan2f(y: f32, x: f32) f32;
-    extern "c" fn sinhf(x: f32) f32;
-    extern "c" fn coshf(x: f32) f32;
-    extern "c" fn log1pf(x: f32) f32;
-    extern "c" fn rintf(x: f32) f32;
-    extern "c" fn __divsc3(a: f32, b: f32, c: f32, d: f32) C64;
-    extern "c" fn __mulsc3(a: f32, b: f32, c: f32, d: f32) C64;
 } else struct {};
 
 fn checkCpuStream(comptime prefix: []const u8, s: mlx_stream) bool {
@@ -296,58 +277,39 @@ pub fn cblasCgemmRowMajor(
 }
 
 inline fn libmExpF32(x: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.cexpf(.{ .re = x, .im = 0.0 }).re;
-    return @exp(x);
+    return host_libm.expF32(x);
 }
 
 inline fn libmLogF32(x: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.clogf(.{ .re = x, .im = 0.0 }).re;
-    return @log(x);
+    return host_libm.logF32(x);
 }
 
-inline fn libmSincosF32(x: f32) struct { s: f32, c: f32 } {
-    if (comptime builtin.os.tag == .macos) {
-        const sc = accel.__sincosf_stret(x);
-        return .{ .s = sc.sinval, .c = sc.cosval };
-    }
-    return .{ .s = @sin(x), .c = @cos(x) };
+inline fn libmSincosF32(x: f32) host_libm.SincosF32 {
+    return host_libm.sincosF32(x);
 }
 
 inline fn libmHypotF32(x: f32, y: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.hypotf(x, y);
-    return std.math.hypot(x, y);
+    return host_libm.hypotF32(x, y);
 }
 
 inline fn libmAtan2F32(y: f32, x: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.atan2f(y, x);
-    return std.math.atan2(y, x);
+    return host_libm.atan2F32(y, x);
 }
 
 inline fn libmSinhF32(x: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.sinhf(x);
-    return std.math.sinh(x);
+    return host_libm.sinhF32(x);
 }
 
 inline fn libmCoshF32(x: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.coshf(x);
-    return std.math.cosh(x);
+    return host_libm.coshF32(x);
 }
 
 inline fn libmLog1pF32(x: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.log1pf(x);
-    return std.math.log1p(x);
+    return host_libm.log1pF32(x);
 }
 
 inline fn rintF32(x: f32) f32 {
-    if (comptime builtin.os.tag == .macos) return accel.rintf(x);
-    if (!std.math.isFinite(x) or @abs(x) >= 8388608.0) return x;
-    const f = @floor(x);
-    const diff = x - f;
-    if (diff > 0.5) return f + 1.0;
-    if (diff < 0.5) return std.math.copysign(f, x);
-    // Exact half: round to even.
-    const fi: i32 = @intFromFloat(f);
-    return if ((fi & 1) == 0) std.math.copysign(f, x) else f + 1.0;
+    return host_libm.rintF32(x);
 }
 
 pub const CpuComplexUnaryOp = enum {
@@ -376,21 +338,11 @@ pub const CpuComplexUnaryOp = enum {
 };
 
 inline fn cMul(a: C64, b: C64) C64 {
-    if (comptime builtin.os.tag == .macos) return accel.__mulsc3(a.re, a.im, b.re, b.im);
-    return .{ .re = a.re * b.re - a.im * b.im, .im = a.re * b.im + a.im * b.re };
+    return host_libm.mulComplex64(a, b);
 }
 
 inline fn cDiv(a: C64, b: C64) C64 {
-    if (comptime builtin.os.tag == .macos) return accel.__divsc3(a.re, a.im, b.re, b.im);
-    if (@abs(b.re) >= @abs(b.im)) {
-        const r = b.im / b.re;
-        const d = b.re + b.im * r;
-        return .{ .re = (a.re + a.im * r) / d, .im = (a.im - a.re * r) / d };
-    } else {
-        const r = b.re / b.im;
-        const d = b.im + b.re * r;
-        return .{ .re = (a.re * r + a.im) / d, .im = (a.im * r - a.re) / d };
-    }
+    return host_libm.divComplex64(a, b);
 }
 
 /// libc++ `std::polar<float>` (`<complex>`).
@@ -474,25 +426,24 @@ inline fn cCosh(z: C64) C64 {
 }
 
 /// libc++ `std::tanh<float>` (`<complex>`).
+/// Note: Apple clang++ `-O3` calls scalar `cosf`/`sinf` here (separated by the inf branch).
 inline fn cTanh(z: C64) C64 {
     if (std.math.isInf(z.re)) {
         if (!std.math.isFinite(z.im)) return .{ .re = std.math.copysign(@as(f32, 1.0), z.re), .im = 0.0 };
-        const sc2 = libmSincosF32(2.0 * z.im);
         return .{
             .re = std.math.copysign(@as(f32, 1.0), z.re),
-            .im = std.math.copysign(@as(f32, 0.0), sc2.s),
+            .im = std.math.copysign(@as(f32, 0.0), host_libm.sinF32(2.0 * z.im)),
         };
     }
     if (std.math.isNan(z.re) and z.im == 0.0) return z;
     const re2 = 2.0 * z.re;
     const im2 = 2.0 * z.im;
-    const sc = libmSincosF32(im2);
-    const d = libmCoshF32(re2) + sc.c;
+    const d = libmCoshF32(re2) + host_libm.cosF32(im2);
     const rsh = libmSinhF32(re2);
     if (std.math.isInf(rsh) and std.math.isInf(d)) {
         return .{ .re = if (rsh > 0.0) 1.0 else -1.0, .im = if (im2 > 0.0) 0.0 else -0.0 };
     }
-    return .{ .re = rsh / d, .im = sc.s / d };
+    return .{ .re = rsh / d, .im = host_libm.sinF32(im2) / d };
 }
 
 /// libc++ `std::asinh<float>` (`<complex>`).
@@ -1958,19 +1909,11 @@ fn validateDet(comptime prefix: []const u8, a: mlx_array, s: mlx_stream) bool {
 }
 
 fn cLog(comptime T: type, x: T) T {
-    if (comptime builtin.os.tag == .macos) {
-        const d = accel._simd_log_d2(.{ @as(f64, @floatCast(x)), 1.0 })[0];
-        return if (T == f32) @floatCast(d) else d;
-    }
-    return @log(x);
+    return if (T == f32) host_libm.logF32(x) else host_libm.logF64(x);
 }
 
 fn cExp(comptime T: type, x: T) T {
-    if (comptime builtin.os.tag == .macos) {
-        const d = accel._simd_exp_d2(.{ @as(f64, @floatCast(x)), 0.0 })[0];
-        return if (T == f32) @floatCast(d) else d;
-    }
-    return @exp(x);
+    return if (T == f32) host_libm.expF32(x) else host_libm.expF64(x);
 }
 
 /// Apply Stock MLX CPU `simd::log` (`max_size<float>=8` via two `_simd_log_f4`,
@@ -1982,8 +1925,8 @@ pub fn cpuLogSlice(comptime T: type, dst: []T, src: []const T) void {
             while (i + 8 <= src.len) : (i += 8) {
                 const v0: @Vector(4, f32) = .{ src[i], src[i + 1], src[i + 2], src[i + 3] };
                 const v1: @Vector(4, f32) = .{ src[i + 4], src[i + 5], src[i + 6], src[i + 7] };
-                const r0 = accel._simd_log_f4(v0);
-                const r1 = accel._simd_log_f4(v1);
+                const r0 = host_libm.simdLogF4(v0);
+                const r1 = host_libm.simdLogF4(v1);
                 dst[i] = r0[0];
                 dst[i + 1] = r0[1];
                 dst[i + 2] = r0[2];
@@ -1997,8 +1940,8 @@ pub fn cpuLogSlice(comptime T: type, dst: []T, src: []const T) void {
             while (i + 4 <= src.len) : (i += 4) {
                 const v0: @Vector(2, f64) = .{ src[i], src[i + 1] };
                 const v1: @Vector(2, f64) = .{ src[i + 2], src[i + 3] };
-                const r0 = accel._simd_log_d2(v0);
-                const r1 = accel._simd_log_d2(v1);
+                const r0 = host_libm.simdLogD2(v0);
+                const r1 = host_libm.simdLogD2(v1);
                 dst[i] = r0[0];
                 dst[i + 1] = r0[1];
                 dst[i + 2] = r1[0];

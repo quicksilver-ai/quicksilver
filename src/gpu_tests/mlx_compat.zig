@@ -12636,10 +12636,11 @@ test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sor
 
         // Exact Apple libc++ `std::complex<float>` CPU bit-parity regression checks:
         // sqrt(0.5-0.25j) = (0x3f3a48cd, 0xbe2fe732), tanh(0.5-0.25j) = (0x3ef891c9, 0xbe4acf0c),
-        // exp(100+0j) = (inf, 0.0) (never (inf, nan)).
+        // exp(100+0j) = (inf, 0.0) (never (inf, nan)),
+        // reciprocal(0.6+0.2j) = (0x3fbfffff, 0xbeffffff) (Apple FMA-fused divsc3; Zig divc3 gave 0x3fc00000).
         {
-            const z0_v = [_]f32{ 0.5, -0.25, 100.0, 0.0 };
-            const z0 = test_operands.mlxValues(&z0_v, &[_]c_int{2}, .complex64);
+            const z0_v = [_]f32{ 0.5, -0.25, 100.0, 0.0, 0.6, 0.2 };
+            const z0 = test_operands.mlxValues(&z0_v, &[_]c_int{3}, .complex64);
             defer _ = m.mlx_array_free(z0);
             var sq_c = m.mlx_array_new();
             defer _ = m.mlx_array_free(sq_c);
@@ -12647,18 +12648,24 @@ test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sor
             defer _ = m.mlx_array_free(th_c);
             var ex_c = m.mlx_array_new();
             defer _ = m.mlx_array_free(ex_c);
+            var rc_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(rc_c);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_sqrt(&sq_c, z0, cpu));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_tanh(&th_c, z0, cpu));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_exp(&ex_c, z0, cpu));
-            const sqs = try readC64(sq_c, 2);
-            const ths = try readC64(th_c, 2);
-            const exs = try readC64(ex_c, 2);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_reciprocal(&rc_c, z0, cpu));
+            const sqs = try readC64(sq_c, 3);
+            const ths = try readC64(th_c, 3);
+            const exs = try readC64(ex_c, 3);
+            const rcs = try readC64(rc_c, 3);
             try std.testing.expectEqual(@as(u32, 0x3f3a48cd), @as(u32, @bitCast(sqs[0].re)));
             try std.testing.expectEqual(@as(u32, 0xbe2fe732), @as(u32, @bitCast(sqs[0].im)));
             try std.testing.expectEqual(@as(u32, 0x3ef891c9), @as(u32, @bitCast(ths[0].re)));
             try std.testing.expectEqual(@as(u32, 0xbe4acf0c), @as(u32, @bitCast(ths[0].im)));
             try std.testing.expectEqual(@as(u32, 0x7f800000), @as(u32, @bitCast(exs[1].re)));
             try std.testing.expectEqual(@as(u32, 0x00000000), @as(u32, @bitCast(exs[1].im)));
+            try std.testing.expectEqual(@as(u32, 0x3fbfffff), @as(u32, @bitCast(rcs[2].re)));
+            try std.testing.expectEqual(@as(u32, 0xbeffffff), @as(u32, @bitCast(rcs[2].im)));
         }
 
         // outer, logical_not, astype(bool), predicates (isnan/isinf/isfinite/isposinf/isneginf/allclose)

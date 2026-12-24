@@ -274,7 +274,9 @@ const Decimal = struct {
         var left = count;
         while (left > 0) {
             const n = @min(left, step);
-            self.mulSmall(std.math.pow(u32, radix, n));
+            var factor: u32 = 1;
+            for (0..n) |_| factor *= radix;
+            self.mulSmall(factor);
             left -= n;
         }
     }

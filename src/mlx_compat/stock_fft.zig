@@ -20,6 +20,7 @@ const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const mlx = @import("mlx.zig");
 const linalg = @import("linalg.zig");
+const host_libm = @import("host_libm.zig");
 const stock_binary = @import("stock_binary.zig");
 const stock_copy = @import("stock_copy.zig");
 const stock_unary = @import("stock_unary.zig");
@@ -1046,11 +1047,6 @@ pub const ComplexUnaryOp = enum {
     }
 };
 
-/// `std::abs(std::complex<float>)`, which MLX's CPU abs calls.
-const libm = struct {
-    extern "c" fn hypotf(x: f32, y: f32) f32;
-};
-
 const UnaryComplexArg = enum { in, out };
 const UnaryDims = struct { total: u64 };
 
@@ -1386,12 +1382,13 @@ fn evalComplexBinaryCpu(comptime op: ComplexBinaryOp, va: Complex, vb: Complex) 
                 const qnan = std.math.nan(f32);
                 break :blk .{ .r = qnan, .i = qnan };
             }
-            const r = libm.hypotf(va.r, va.i);
-            const theta = std.math.atan2(va.i, va.r);
-            const lr = @log(r);
-            const mag = @exp(vb.r * lr - vb.i * theta);
+            const r = host_libm.hypotF32(va.r, va.i);
+            const theta = host_libm.atan2F32(va.i, va.r);
+            const lr = host_libm.logF32(r);
+            const mag = host_libm.expF32(vb.r * lr - vb.i * theta);
             const ang = vb.r * theta + vb.i * lr;
-            break :blk .{ .r = mag * @cos(ang), .i = mag * @sin(ang) };
+            const sc = host_libm.sincosF32(ang);
+            break :blk .{ .r = mag * sc.c, .i = mag * sc.s };
         },
         .Equal => va.r == vb.r and va.i == vb.i,
         .NotEqual => va.r != vb.r or va.i != vb.i,
@@ -1730,7 +1727,8 @@ fn computeRadersConstants(rader_n: i32) ext.Error!struct { b_q: *LogicalBox, g_q
         // `b_q[i] = std::exp(std::complex<float>(0, pi_i));`
         const g_f32: f32 = @floatFromInt(g_mq_ptr[i]);
         const pi_i: f32 = @floatCast((@as(f64, @floatCast(g_f32)) * -2.0 * std.math.pi) / rader_n_f64);
-        b_q_ptr[i] = .{ .r = @cos(pi_i), .i = @sin(pi_i) };
+        const sc_r = host_libm.sincosF32(pi_i);
+        b_q_ptr[i] = .{ .r = sc_r.c, .i = sc_r.s };
     }
 
     pocketfft.c2c1dInplace(std.heap.c_allocator, b_q_ptr[0..len], 1.0, true) catch return ext.Error.OutOfMemory;
@@ -1758,10 +1756,10 @@ fn computeBluesteinConstants(n: i32, bluestein_n: i32, radix_twiddle_size: i32) 
         const i_f64: f64 = @floatFromInt(i);
         const theta: f64 = (i_f64 * i_f64 * std.math.pi) / n_f64;
         const idx: usize = @intCast(i + n - 1);
-        w_q_ptr[idx] = .{ .r = @floatCast(@cos(theta)), .i = @floatCast(@sin(theta)) };
+        w_q_ptr[idx] = .{ .r = @floatCast(host_libm.cosF64(theta)), .i = @floatCast(host_libm.sinF64(theta)) };
         if (i >= 0) {
             const neg_theta: f64 = -theta;
-            w_k_ptr[@intCast(i)] = .{ .r = @floatCast(@cos(neg_theta)), .i = @floatCast(@sin(neg_theta)) };
+            w_k_ptr[@intCast(i)] = .{ .r = @floatCast(host_libm.cosF64(neg_theta)), .i = @floatCast(host_libm.sinF64(neg_theta)) };
         }
     }
     _ = nu;

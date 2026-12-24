@@ -1333,11 +1333,31 @@ fn addQsTest(
     root_module: *std.Build.Module,
     filters: []const []const u8,
 ) *std.Build.Step.Compile {
-    return b.addTest(.{
+    const t = b.addTest(.{
         .name = name,
         .root_module = root_module,
         .filters = filters,
     });
+    if (root_module.resolved_target) |rt| {
+        if (rt.result.os.tag == .macos) {
+            t.bundle_compiler_rt = false;
+            const opt = root_module.optimize orelse .debug;
+            if (opt == .debug or opt == .safe) {
+                const ubsan_lib = b.addLibrary(.{
+                    .name = "qs_ubsan_float_ext",
+                    .linkage = .static,
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path("packages/quickdevice/src/ubsan_float_ext.zig"),
+                        .target = rt,
+                        .optimize = .fast,
+                    }),
+                });
+                ubsan_lib.bundle_compiler_rt = false;
+                t.root_module.linkLibrary(ubsan_lib);
+            }
+        }
+    }
+    return t;
 }
 
 pub fn addZigCheck(
@@ -4241,6 +4261,36 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit_neg.expectStdErrMatch("UnexpectedArtifactSymbol");
     test_step.dependOn(&run_mlx_cabi_audit_neg.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit_neg.step);
+
+    // Negative fixture (#1484): a macOS dylib that defines a forbidden math symbol (here Zig's
+    // bundled compiler_rt private `_expf` / `___divsc3`) must make `ext-cabi-audit` exit 1.
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const rogue_math_src = rogue_audit_wf.add(
+            "rogue_math_plant.zig",
+            \\pub export fn qs_math_plant(x: f32) callconv(.c) f32 {
+            \\    return @exp(x);
+            \\}
+            \\
+        );
+        const rogue_math_lib = b.addLibrary(.{
+            .name = "quicksilver_rogue_math_audit_fixture",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = rogue_math_src,
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        rogue_math_lib.bundle_compiler_rt = true;
+        const run_math_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
+        run_math_audit_neg.addArg("--math-audit-only");
+        run_math_audit_neg.addArtifactArg(rogue_math_lib);
+        run_math_audit_neg.expectExitCode(1);
+        run_math_audit_neg.expectStdErrMatch("ForbiddenDefinedMathSymbol");
+        test_step.dependOn(&run_math_audit_neg.step);
+        cabi_audit_step.dependOn(&run_math_audit_neg.step);
+    }
 
     // Header parity negative fixtures (#337): stale `qs_mlx_*` prototype and missing `qs_mlx_*`
     // prototype in `quicksilver_ext.h` must each make `ext-cabi-audit` exit 1.
