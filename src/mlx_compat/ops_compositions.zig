@@ -545,8 +545,8 @@ pub fn mlx_kron(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) call
         i_a -= 1;
         const d = mlx.mlx_array_dim(a, @intCast(j_a));
         a_sh[@intCast(2 * i_a)] = d;
-        const prod = std.math.mul(i64, out_sh[@intCast(i_a)], d) catch return mlx.failErr("[kron] shape overflow");
-        out_sh[@intCast(i_a)] = std.math.cast(c_int, prod) orelse return mlx.failErr("[kron] shape overflow");
+        const wide: i64 = @as(i64, out_sh[@intCast(i_a)]) * d;
+        out_sh[@intCast(i_a)] = std.math.cast(c_int, wide) orelse return mlx.failShapeDim("kron", wide);
     }
     var i_b: isize = @intCast(nd);
     var j_b: isize = @intCast(b_nd);
@@ -555,8 +555,8 @@ pub fn mlx_kron(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) call
         i_b -= 1;
         const d = mlx.mlx_array_dim(b, @intCast(j_b));
         b_sh[@intCast(2 * i_b + 1)] = d;
-        const prod = std.math.mul(i64, out_sh[@intCast(i_b)], d) catch return mlx.failErr("[kron] shape overflow");
-        out_sh[@intCast(i_b)] = std.math.cast(c_int, prod) orelse return mlx.failErr("[kron] shape overflow");
+        const wide: i64 = @as(i64, out_sh[@intCast(i_b)]) * d;
+        out_sh[@intCast(i_b)] = std.math.cast(c_int, wide) orelse return mlx.failShapeDim("kron", wide);
     }
 
     var ra = mlx.mlx_array_new();

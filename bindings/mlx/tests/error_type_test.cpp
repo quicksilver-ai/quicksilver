@@ -23,6 +23,10 @@ int main() {
       {"[metal::malloc] Resource limit (499000) exceeded.", runtime_error},
       {"[Eigh::eval_gpu] Metal Eigh NYI.", runtime_error},
       {"There is no Stream(gpu, 1) in current thread.", runtime_error},
+      {"[moveaxis] Invalid axis 5 for array with 2 dimensions.", out_of_range},
+      {"[linalg::cross] Axis 5 is out of bounds for array with 1 dimensions.", out_of_range},
+      {"[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.", invalid_argument},
+      {"[concatenate] Shape dimension 3221225472 is outside the supported range [-2147483648, 2147483647].", overflow_error},
       // Quicksilver's texts for a refused argument.
       {"mlx_where: InvalidShape (bfloat16[2,3], bool[4])", invalid_argument},
       {"mlx_sort_axis: mlx_argsort_axis: axis out of bounds (float32[2,3])", out_of_range},
