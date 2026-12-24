@@ -24,6 +24,7 @@ const Allocator = std.mem.Allocator;
 
 const MANIFEST_MAX_BYTES: usize = toml.default_max_bytes;
 pub const LICENSE_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const README_FRONTMATTER_MAX_BYTES: usize = 64 * 1024;
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_SPDX_LINE_BYTES: usize = 4096;
 
@@ -982,6 +983,19 @@ pub fn scanStream(
     capture_max_bytes: usize,
     spdx_out: *std.ArrayListUnmanaged([]u8),
 ) StreamScanError!void {
+    return scanStreamImpl(allocator, reader, scan_buf, hasher, capture_out, capture_max_bytes, false, spdx_out);
+}
+
+fn scanStreamImpl(
+    allocator: Allocator,
+    reader: anytype,
+    scan_buf: []u8,
+    hasher: ?*std.crypto.hash.sha2.Sha256,
+    capture_out: ?*std.ArrayListUnmanaged(u8),
+    capture_max_bytes: usize,
+    capture_prefix_only: bool,
+    spdx_out: *std.ArrayListUnmanaged([]u8),
+) StreamScanError!void {
     if (scan_buf.len <= STREAM_TAIL_RESERVE + 16) return error.ReadFailed;
 
     var valid_len: usize = 0;
@@ -999,8 +1013,15 @@ pub fn scanStream(
             const chunk = scan_buf[valid_len .. valid_len + n];
             if (hasher) |h| h.update(chunk);
             if (capture_out) |cap| {
-                if (cap.items.len + n > capture_max_bytes) return error.TextTooLarge;
-                try cap.appendSlice(allocator, chunk);
+                if (capture_prefix_only) {
+                    if (cap.items.len < capture_max_bytes) {
+                        const take = @min(n, capture_max_bytes - cap.items.len);
+                        try cap.appendSlice(allocator, chunk[0..take]);
+                    }
+                } else {
+                    if (cap.items.len + n > capture_max_bytes) return error.TextTooLarge;
+                    try cap.appendSlice(allocator, chunk);
+                }
             }
             valid_len += n;
         }
@@ -1158,6 +1179,115 @@ fn isQuickpackManifestName(name: []const u8) bool {
     return std.mem.eql(u8, name, "quickpack.yaml") or std.mem.eql(u8, name, ".quickpack-adapted.yaml");
 }
 
+pub fn isReadmeMarkdownName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "README.md");
+}
+
+fn mapHfLicenseTag(raw: []const u8) []const u8 {
+    const Map = struct { hf: []const u8, spdx: []const u8 };
+    const table = [_]Map{
+        .{ .hf = "apache-2.0", .spdx = "Apache-2.0" },
+        .{ .hf = "mit", .spdx = "MIT" },
+        .{ .hf = "mit-0", .spdx = "MIT-0" },
+        .{ .hf = "bsd-2-clause", .spdx = "BSD-2-Clause" },
+        .{ .hf = "bsd-3-clause", .spdx = "BSD-3-Clause" },
+        .{ .hf = "bsd-3-clause-clear", .spdx = "BSD-3-Clause-Clear" },
+        .{ .hf = "isc", .spdx = "ISC" },
+        .{ .hf = "zlib", .spdx = "Zlib" },
+        .{ .hf = "0bsd", .spdx = "0BSD" },
+        .{ .hf = "unlicense", .spdx = "Unlicense" },
+        .{ .hf = "bsl-1.0", .spdx = "BSL-1.0" },
+        .{ .hf = "cc0-1.0", .spdx = "CC0-1.0" },
+        .{ .hf = "mpl-2.0", .spdx = "MPL-2.0" },
+        .{ .hf = "lgpl-2.1", .spdx = "LGPL-2.1-only" },
+        .{ .hf = "lgpl-3.0", .spdx = "LGPL-3.0-only" },
+        .{ .hf = "gpl-2.0", .spdx = "GPL-2.0-only" },
+        .{ .hf = "gpl-3.0", .spdx = "GPL-3.0-only" },
+        .{ .hf = "agpl-3.0", .spdx = "AGPL-3.0-only" },
+        .{ .hf = "epl-2.0", .spdx = "EPL-2.0" },
+        .{ .hf = "cc-by-4.0", .spdx = "CC-BY-4.0" },
+        .{ .hf = "cc-by-sa-4.0", .spdx = "CC-BY-SA-4.0" },
+        .{ .hf = "cc-by-nc-4.0", .spdx = "CC-BY-NC-4.0" },
+        .{ .hf = "cc-by-nc-sa-4.0", .spdx = "CC-BY-NC-SA-4.0" },
+        .{ .hf = "other", .spdx = "UNKNOWN" },
+    };
+    for (table) |entry| {
+        if (std.ascii.eqlIgnoreCase(raw, entry.hf)) return entry.spdx;
+    }
+    return raw;
+}
+
+/// Extracts a top-level `license:` scalar from HuggingFace model-card YAML frontmatter
+/// (`---\n...\n---`) at the start of a root `README.md`. Returns a canonical SPDX identifier
+/// for standard HuggingFace license tags, `"UNKNOWN"` for `other` / multi-license block lists /
+/// duplicate keys, or the raw trimmed value (so `classifySpdx` still blocks custom, unknown,
+/// non-commercial, or copyleft licenses). Returns `null` if no closed frontmatter or no
+/// `license:` key is present.
+pub fn parseHfReadmeFrontmatterLicense(bytes: []const u8) ?[]const u8 {
+    var rest = bytes;
+    if (std.mem.startsWith(u8, rest, "\xEF\xBB\xBF")) rest = rest[3..];
+
+    const first_nl = std.mem.indexOfScalar(u8, rest, '\n') orelse return null;
+    const first_line = std.mem.trimEnd(u8, rest[0..first_nl], " \t\r");
+    if (!std.mem.eql(u8, first_line, "---")) return null;
+    rest = rest[first_nl + 1 ..];
+
+    var found: ?[]const u8 = null;
+    var found_count: usize = 0;
+    var expecting_block_value = false;
+    var closed = false;
+
+    var it = std.mem.splitScalar(u8, rest, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const trimmed_end = std.mem.trimEnd(u8, line, " \t");
+        if (std.mem.eql(u8, trimmed_end, "---") or std.mem.eql(u8, trimmed_end, "...")) {
+            closed = true;
+            break;
+        }
+        if (expecting_block_value) {
+            const trimmed_all = std.mem.trim(u8, line, " \t");
+            if (trimmed_all.len == 0 or trimmed_all[0] == '#') continue;
+            expecting_block_value = false;
+            // Indented or sequence continuation under `license:` (e.g. YAML list of licenses)
+            // fails closed as UNKNOWN rather than being silently ignored.
+            if (line.len > 0 and (line[0] == ' ' or line[0] == '\t' or std.mem.startsWith(u8, trimmed_all, "- "))) {
+                found = "UNKNOWN";
+                found_count += 1;
+                continue;
+            }
+        }
+        if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
+        if (!std.mem.startsWith(u8, line, "license:")) continue;
+
+        var v = std.mem.trim(u8, line["license:".len..], " \t");
+        if (v.len >= 2 and (v[0] == '"' or v[0] == '\'')) {
+            const quote = v[0];
+            if (std.mem.indexOfScalarPos(u8, v, 1, quote)) |q_end| {
+                v = std.mem.trim(u8, v[1..q_end], " \t");
+            }
+        } else {
+            var i: usize = 0;
+            while (i < v.len) : (i += 1) {
+                if (v[i] == '#' and (i == 0 or v[i - 1] == ' ' or v[i - 1] == '\t')) {
+                    v = std.mem.trimEnd(u8, v[0..i], " \t");
+                    break;
+                }
+            }
+        }
+
+        if (v.len == 0) {
+            expecting_block_value = true;
+            continue;
+        }
+        found_count += 1;
+        found = if (found_count > 1) "UNKNOWN" else mapHfLicenseTag(v);
+    }
+
+    if (!closed) return null;
+    return found;
+}
+
 // ── Findings, Outcomes, Reports & Coverage ───────────────────────────────────
 
 pub const Outcome = enum {
@@ -1220,6 +1350,7 @@ pub const LicenseFinding = struct {
     spdx: []u8,
     category: LicenseCategory,
     from_source_header: bool = false,
+    from_readme: bool = false,
     waived: bool = false,
 
     pub fn deinit(self: *LicenseFinding, a: Allocator) void {
@@ -1232,6 +1363,7 @@ pub const LicenseReport = struct {
     allocator: Allocator,
     primary_license: ?[]u8 = null,
     primary_category: LicenseCategory = .unknown_or_missing,
+    primary_from_readme: bool = false,
     requires_attribution: bool = false,
     has_license_file: bool = false,
     has_notice_file: bool = false,
@@ -1290,6 +1422,27 @@ pub const LicenseReport = struct {
             .spdx = s_dup,
             .category = classifySpdx(spdx),
             .from_source_header = from_source_header,
+            .waived = waived,
+        });
+    }
+
+    fn addReadmeFinding(
+        self: *LicenseReport,
+        path: []const u8,
+        spdx: []const u8,
+        waived: bool,
+    ) Allocator.Error!void {
+        const a = self.allocator;
+        const p_dup = try a.dupe(u8, path);
+        errdefer a.free(p_dup);
+        const s_dup = try a.dupe(u8, spdx);
+        errdefer a.free(s_dup);
+        try self.findings.append(a, .{
+            .path = p_dup,
+            .spdx = s_dup,
+            .category = classifySpdx(spdx),
+            .from_source_header = false,
+            .from_readme = true,
             .waived = waived,
         });
     }
@@ -1742,7 +1895,10 @@ pub fn coverRegularFileWithReader(
     const check_waiver = if (policy) |pol| pol.hasWaiverForPath(ctx.package_name, entry.rel_path) else false;
     var hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{});
 
-    const cap_limit = textCaptureLimit(entry.name);
+    const base_cap_limit = textCaptureLimit(entry.name);
+    const is_root_readme = entry.depth == 0 and isReadmeMarkdownName(entry.name);
+    const cap_limit: ?usize = base_cap_limit orelse if (is_root_readme) README_FRONTMATTER_MAX_BYTES else null;
+    const capture_prefix_only = base_cap_limit == null and is_root_readme;
     var captured: std.ArrayListUnmanaged(u8) = .empty;
     defer captured.deinit(a);
 
@@ -1752,13 +1908,14 @@ pub fn coverRegularFileWithReader(
         spdx_list.deinit(a);
     }
 
-    scanStream(
+    scanStreamImpl(
         a,
         reader,
         ctx.scan_buf,
         if (check_waiver) &hasher else null,
         if (cap_limit != null) &captured else null,
         cap_limit orelse 0,
+        capture_prefix_only,
         &spdx_list,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1846,6 +2003,10 @@ pub fn coverRegularFileWithReader(
     } else if (std.mem.eql(u8, entry.name, "package.json")) {
         const res = try collectPackageJsonLicense(a, ctx.report, disp, captured.items, waived);
         if (res == .refused) return .refused;
+    } else if (is_root_readme) {
+        if (parseHfReadmeFrontmatterLicense(captured.items)) |hf_lic| {
+            try ctx.report.addReadmeFinding(disp, hf_lic, waived);
+        }
     }
 
     return .scanned;
@@ -1946,12 +2107,34 @@ fn finalizeReport(
         const is_rust_dual = root_has_named_mit and root_has_named_apache;
         report.primary_license = try allocator.dupe(u8, if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0");
         report.primary_category = .permissive;
+        report.primary_from_readme = false;
     }
     if (report.primary_license == null) {
         for (report.findings.items) |f| {
-            if (!f.from_source_header and f.category != .unknown_or_missing) {
+            if (!f.from_source_header and !f.from_readme and f.category != .unknown_or_missing) {
                 report.primary_license = try allocator.dupe(u8, f.spdx);
                 report.primary_category = f.category;
+                report.primary_from_readme = false;
+                break;
+            }
+        }
+    }
+    if (report.primary_license == null) {
+        for (report.findings.items) |f| {
+            if (f.from_readme and f.category != .unknown_or_missing) {
+                report.primary_license = try allocator.dupe(u8, f.spdx);
+                report.primary_category = f.category;
+                report.primary_from_readme = true;
+                break;
+            }
+        }
+    }
+    if (report.primary_license == null) {
+        for (report.findings.items) |f| {
+            if (!f.from_readme) {
+                report.primary_license = try allocator.dupe(u8, f.spdx);
+                report.primary_category = f.category;
+                report.primary_from_readme = false;
                 break;
             }
         }
@@ -1959,6 +2142,7 @@ fn finalizeReport(
     if (report.primary_license == null and report.findings.items.len > 0) {
         report.primary_license = try allocator.dupe(u8, report.findings.items[0].spdx);
         report.primary_category = report.findings.items[0].category;
+        report.primary_from_readme = report.findings.items[0].from_readme;
     }
     if (report.primary_license) |pl| {
         if (spdxRequiresAttribution(pl)) report.requires_attribution = true;
@@ -2145,6 +2329,7 @@ pub fn checkPackageLicense(
 pub const DeclaredFinding = struct {
     path: []u8,
     spdx: []u8,
+    from_readme: bool = false,
 
     pub fn deinit(self: *DeclaredFinding, a: Allocator) void {
         a.free(self.path);
@@ -2155,6 +2340,7 @@ pub const DeclaredFinding = struct {
 pub const DeclaredLicense = struct {
     allocator: Allocator,
     primary: ?[]u8 = null,
+    primary_from_readme: bool = false,
     findings: std.ArrayListUnmanaged(DeclaredFinding) = .empty,
     has_license_file: bool = false,
     has_notice_file: bool = false,
@@ -2166,11 +2352,19 @@ pub const DeclaredLicense = struct {
     }
 
     fn add(self: *DeclaredLicense, path: []const u8, spdx: []const u8) Allocator.Error!void {
+        return self.addWithOrigin(path, spdx, false);
+    }
+
+    fn addWithOrigin(self: *DeclaredLicense, path: []const u8, spdx: []const u8, from_readme: bool) Allocator.Error!void {
         const p_dup = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(p_dup);
         const s_dup = try self.allocator.dupe(u8, spdx);
         errdefer self.allocator.free(s_dup);
-        try self.findings.append(self.allocator, .{ .path = p_dup, .spdx = s_dup });
+        try self.findings.append(self.allocator, .{
+            .path = p_dup,
+            .spdx = s_dup,
+            .from_readme = from_readme,
+        });
     }
 };
 
@@ -2187,6 +2381,28 @@ fn readRootRegularWhole(allocator: Allocator, dir_fd: fsopen.Fd, name: []const u
         fsopen.Error.OutOfMemory => error.OutOfMemory,
         else => error.UnreadableRootLicense,
     };
+}
+
+fn readRootRegularPrefix(allocator: Allocator, dir_fd: fsopen.Fd, name: []const u8, max_bytes: usize) DeclaredError![]u8 {
+    var f = fsopen.openFile(allocator, dir_fd, name, .{
+        .source = .walk,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.UnreadableRootLicense,
+    };
+    defer f.close();
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const want = @min(chunk.len, max_bytes - out.items.len);
+        const n = std.posix.read(f.fd, chunk[0..want]) catch return error.UnreadableRootLicense;
+        if (n == 0) break;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn scanSpdxInSlice(allocator: Allocator, bytes: []const u8, out: *std.ArrayListUnmanaged([]u8)) DeclaredError!void {
@@ -2349,23 +2565,50 @@ pub fn declaredLicense(allocator: Allocator, dir: *const store.Dir) DeclaredErro
             const res = try collectPackageJsonLicense(allocator, &scratch_rep, disp, txt, false);
             if (res == .refused) return error.UnreadableRootLicense;
             for (scratch_rep.findings.items[prev_len..]) |f| try out.add(f.path, f.spdx);
+        } else if (isReadmeMarkdownName(name)) {
+            const txt = try readRootRegularPrefix(allocator, dir.fd, name, README_FRONTMATTER_MAX_BYTES);
+            defer allocator.free(txt);
+            if (parseHfReadmeFrontmatterLicense(txt)) |hf_lic| {
+                try out.addWithOrigin(disp, hf_lic, true);
+            }
         }
     }
 
     if (root_has_mit and root_has_apache) {
         const is_rust_dual = root_has_named_mit and root_has_named_apache;
         out.primary = try allocator.dupe(u8, if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0");
+        out.primary_from_readme = false;
     }
     if (out.primary == null) {
         for (out.findings.items) |f| {
-            if (classifySpdx(f.spdx) != .unknown_or_missing) {
+            if (!f.from_readme and classifySpdx(f.spdx) != .unknown_or_missing) {
                 out.primary = try allocator.dupe(u8, f.spdx);
+                out.primary_from_readme = false;
+                break;
+            }
+        }
+    }
+    if (out.primary == null) {
+        for (out.findings.items) |f| {
+            if (f.from_readme and classifySpdx(f.spdx) != .unknown_or_missing) {
+                out.primary = try allocator.dupe(u8, f.spdx);
+                out.primary_from_readme = true;
+                break;
+            }
+        }
+    }
+    if (out.primary == null) {
+        for (out.findings.items) |f| {
+            if (!f.from_readme) {
+                out.primary = try allocator.dupe(u8, f.spdx);
+                out.primary_from_readme = false;
                 break;
             }
         }
     }
     if (out.primary == null and out.findings.items.len > 0) {
         out.primary = try allocator.dupe(u8, out.findings.items[0].spdx);
+        out.primary_from_readme = out.findings.items[0].from_readme;
     }
 
     return out;
@@ -2654,7 +2897,10 @@ pub fn generateNotices(
             var decl = try declaredLicense(allocator, &d);
             defer decl.deinit();
             if (decl.primary) |pl| {
-                live_lic_owned = try allocator.dupe(u8, pl);
+                live_lic_owned = if (decl.primary_from_readme)
+                    try std.fmt.allocPrint(allocator, "{s} (from README.md)", .{pl})
+                else
+                    try allocator.dupe(u8, pl);
                 break :blk_l live_lic_owned.?;
             }
             break :blk_l "UNKNOWN";
@@ -2680,7 +2926,10 @@ pub fn generateNotices(
             var decl = try declaredLicense(allocator, &d);
             defer decl.deinit();
             if (decl.primary) |pl| {
-                live_lic_owned = try allocator.dupe(u8, pl);
+                live_lic_owned = if (decl.primary_from_readme)
+                    try std.fmt.allocPrint(allocator, "{s} (from README.md)", .{pl})
+                else
+                    try allocator.dupe(u8, pl);
                 break :blk_l live_lic_owned.?;
             }
             break :blk_l "UNKNOWN";
@@ -2786,6 +3035,10 @@ test "error-path: checkPackageTree, declaredLicenseAt" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "Cargo.toml",
         .data = "[package]\nname = \"demo\"\nlicense = \"MIT\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "README.md",
+        .data = "---\nlicense: apache-2.0\n---\n# Demo\n",
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.zig", .data = lib_src });
     try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });

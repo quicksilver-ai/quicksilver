@@ -1196,7 +1196,12 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
 
     if (active_sec.entries.items.len == 0) {
-        const allow_empty_target = active_sec.resolution != null and m_opt != null and m_opt.?.deps.items.len > 0;
+        const manifest_dep_count: usize = if (m_opt) |m| m.deps.items.len else 0;
+        const allow_empty_target = resolution.allowEmptyVerifiedSection(
+            active_sec.resolution != null,
+            manifest_dep_count,
+            ctx.global_dir != null,
+        );
         if (!allow_empty_target) {
             std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
             return error.EmptyLockfile;
@@ -1507,7 +1512,12 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var proj_dir = try store.Dir.openPath(allocator, ".");
     defer proj_dir.close();
 
-    const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
+    const proj_name = if (m_opt) |*m|
+        m.name
+    else if (ctx.global_dir != null)
+        "global"
+    else
+        "quicksilver-app";
     const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
 
     var gate = try publish_gate.publishLicenseGate(allocator, io, .{
@@ -1519,6 +1529,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .section_key = sel.section_key,
         .policy = policy_opt,
         .mode = .report,
+        .skip_project_root = (ctx.global_dir != null),
     });
     defer gate.deinit();
     gate.print(.report);
@@ -2451,7 +2462,13 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
 
-    var m = try parseManifestFromGen(allocator, &gen);
+    var m = if (ctx.global_dir != null)
+        (try parseOptionalManifest(allocator, &gen)) orelse {
+            std.debug.print("Global packages: none (run `qpk add -g <spec>` to install)\n", .{});
+            return;
+        }
+    else
+        try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
 
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
