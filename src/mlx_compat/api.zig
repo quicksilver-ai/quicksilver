@@ -267,6 +267,10 @@ fn WrapErrorUnion(comptime name: []const u8, comptime f: anytype) type {
 
 pub const dtype_rules = raw.dtype_rules;
 pub const array_format = raw.array_format;
+pub const host_view = raw.host_view;
+pub const hostViewOf = raw.hostViewOf;
+pub const hostViewWithLayout = raw.hostViewWithLayout;
+pub const copyIntoWindow = raw.copyIntoWindow;
 pub const host_f64_ops = raw.host_f64_ops;
 pub const stock_route = raw.stock_route;
 pub const stock_binary = raw.stock_binary;
@@ -754,6 +758,7 @@ pub const slice_a_test = raw.slice_a_test;
 pub const streamSubmittedEpochForTest = raw.streamSubmittedEpochForTest;
 pub const arrayWritesTerminalForTest = raw.arrayWritesTerminalForTest;
 pub const arrayTensorForTest = raw.arrayTensorForTest;
+pub const arrayLogicalStridesForTest = raw.arrayLogicalStridesForTest;
 pub const arrayIsResidentForTest = raw.arrayIsResidentForTest;
 pub const runtimeResidentBytesForTest = raw.runtimeResidentBytesForTest;
 pub const runtimeResidencyBudgetForTest = raw.runtimeResidencyBudgetForTest;
@@ -1059,6 +1064,7 @@ const non_api_error_union_decls = [_][]const u8{
     "checkBinaryOpDType",
     "chooseStockLayerNorm",
     "chooseStockRmsNorm",
+    "copyIntoWindow",
     "createArenaInActiveContext",
     "createSharedEventForTest",
     "effectiveCompileEnabled",
@@ -1072,6 +1078,8 @@ const non_api_error_union_decls = [_][]const u8{
     "getElemPsoForTest",
     "getFastMetalKernelDeclaredWriteInputs",
     "getFastMetalKernelWriteMask",
+    "hostViewOf",
+    "hostViewWithLayout",
     "initBackend",
     "makeComplexOrLogicalViewWithOffset",
     "makeHostComplex64Array",

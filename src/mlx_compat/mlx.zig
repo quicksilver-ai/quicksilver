@@ -27,6 +27,8 @@ const qf = @import("quickformats");
 const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
+pub const host_view = @import("host_view.zig");
+const HostView = host_view.HostView;
 pub const host_f64_ops = @import("host_f64_ops.zig");
 const host_libm = @import("host_libm.zig");
 pub const stock_route = @import("stock_route.zig");
@@ -3762,6 +3764,18 @@ pub const LogicalBox = opaque {
         return self.rawConst().hostPtrAfterEnsure();
     }
 
+    /// The bytes the box's host view may touch: its root's allocation (#1457).
+    fn hostBacking(self: *const LogicalBox) ext.Error!host_view.Backing {
+        const root_box = self.rawConst().rootBoxConst();
+        switch (root_box.storage) {
+            .host_buf => |h| return .{ .ptr = h.ptr, .len = h.len },
+            else => {},
+        }
+        const rt = root_box._tensor_raw;
+        const rp = rt.hostPtr() orelse return ext.Error.InvalidShape;
+        return host_view.Backing.ofLayout(rp, rt.dtype.byteSize(), rt.shapeSlice(), rt.strides[0..rt.ndim], root_box.data_size) catch ext.Error.InvalidShape;
+    }
+
     /// Unwrap ONLY for complex64-aware MLX Metal routes (`stock_fft.zig`).
     /// Generic GPU ops MUST use `asDevice(...)`, which refuses `.complex64`.
     pub inline fn asGpuComplexOrDevice(self: *LogicalBox) ext.Error!*ArrayBox {
@@ -5487,28 +5501,9 @@ pub fn ensureGpuComplex64Box(src: *LogicalBox) ext.Error!*LogicalBox {
     const sm = src.meta();
     const out = try allocGpuComplex64Box(sm.shapeSlice(), false);
     errdefer out.release();
-    const total = sm.elemCount();
-    if (total > 0) {
+    if (sm.elemCount() > 0) {
         try src.ensureHostReadable();
-        const sp: [*]const u64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape));
-        const dp: [*]u64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape));
-        if (sm.flags.row_contiguous) {
-            @memcpy(dp[0..total], sp[0..total]);
-        } else {
-            for (0..total) |i| {
-                var rem = i;
-                var off: i64 = 0;
-                var ax = sm.ndim;
-                while (ax > 0) {
-                    ax -= 1;
-                    const dim: usize = @intCast(sm.shape[ax]);
-                    const coord = rem % dim;
-                    rem /= dim;
-                    off += @as(i64, @intCast(coord)) * sm.strides[ax];
-                }
-                dp[i] = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
-            }
-        }
+        try HostView.copy(try hostViewOf(out), try hostViewOf(src));
     }
     return out;
 }
@@ -5598,26 +5593,75 @@ fn allocHostF64Box(dims: []const i32) ext.Error!*LogicalBox {
     });
 }
 
-fn stridedElemOffset(shape: []const i32, strides: []const i64, flat_idx: usize) i64 {
-    var rem = flat_idx;
-    var off: i64 = 0;
-    var d = shape.len;
-    while (d > 0) {
-        d -= 1;
-        const dim: usize = @intCast(shape[d]);
-        const coord = rem % dim;
-        rem /= dim;
-        off += @as(i64, @intCast(coord)) * strides[d];
-    }
-    return off;
+/// The backing a box's host bytes may touch: its root's allocation (#1457).
+fn hostBackingOf(box: *const LogicalBox) ext.Error!host_view.Backing {
+    return box.hostBacking();
 }
 
-fn readElemAsF64(box: *const LogicalBox, elem_off: i64) f64 {
-    const base = box.hostPtrAfterEnsure() orelse return 0.0;
-    const dt = box.meta().dtype;
-    const bs: i64 = @intCast(mlx_dtype_size(dt));
-    const byte_off = elem_off * bs;
-    const p: [*]const u8 = if (byte_off >= 0) base + @as(usize, @intCast(byte_off)) else base - @as(usize, @intCast(-byte_off));
+/// The host view of a box's elements, checked against its root's backing. Every host loop over an
+/// array's elements reads or writes through this view (#1457); call `ensureHostReadable` first.
+pub fn hostViewOf(box: *const LogicalBox) ext.Error!HostView {
+    const m = box.meta();
+    if (m.elemCount() == 0) return HostView.init(null, m.byteSize(), m.shapeSlice(), m.stridesSlice(), null) catch ext.Error.InvalidShape;
+    const p = box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
+    return HostView.init(p, m.byteSize(), m.shapeSlice(), m.stridesSlice(), try hostBackingOf(box)) catch ext.Error.InvalidShape;
+}
+
+/// Copies `src`'s elements into the block of `dst` at `origin` with `src`'s shape (#1457).
+pub fn copyIntoWindow(dst: HostView, origin: []const i64, src: *const LogicalBox) ext.Error!void {
+    var sv = try hostViewOf(src);
+    var acc: i64 = 1; // MUTANT #1457: read the view as dense row-major from element 0
+    var d = sv.ndim;
+    while (d > 0) {
+        d -= 1;
+        sv.strides[d] = acc;
+        acc *= sv.shape[d];
+    }
+    try HostView.copy(try dst.window(origin, sv.shapeSlice()), sv);
+}
+
+/// The host view of a box's data pointer under another layout of the same elements (a broadcast
+/// or collapsed layout of the box), checked against its root's backing (#1457).
+pub fn hostViewWithLayout(box: *const LogicalBox, shape: []const i32, strides: []const i64) ext.Error!HostView {
+    const m = box.meta();
+    const p = box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
+    return HostView.init(p, m.byteSize(), shape, strides, try hostBackingOf(box)) catch ext.Error.InvalidShape;
+}
+
+/// `len` elements of a box in memory order from its data pointer, checked against its backing.
+fn hostBlockOf(box: *const LogicalBox, len: usize) ext.Error!HostView {
+    const m = box.meta();
+    if (len == 0) return HostView.block(null, m.byteSize(), 0, null) catch ext.Error.InvalidShape;
+    const p = box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
+    return HostView.block(p, m.byteSize(), len, try hostBackingOf(box)) catch ext.Error.InvalidShape;
+}
+
+/// The `data_size` elements of a contiguous box in memory order (stock's contiguous fast paths).
+fn hostDataBlockOf(box: *const LogicalBox) ext.Error!HostView {
+    std.debug.assert(box.meta().flags.contiguous);
+    return hostBlockOf(box, box.meta().data_size);
+}
+
+/// The first element of a `len`-element f64 block of `box` (a dense or scalar binary operand).
+fn hostF64BlockPtr(box: *const LogicalBox, len: usize) ext.Error![*]const f64 {
+    std.debug.assert(len > 0);
+    const v = try hostBlockOf(box, len);
+    return (v.contiguous(f64) orelse return ext.Error.InvalidShape).ptr;
+}
+
+/// Writes `src`'s elements (dtype `src_dt`), as f64 and optionally negated, into the row-major
+/// f64 view `dst` of the same element count.
+fn hostConvertToF64(dst: HostView, src: HostView, src_dt: mlx_dtype, comptime negate: bool) void {
+    std.debug.assert(dst.count == src.count);
+    var it = src.iter();
+    var i: usize = 0;
+    while (it.next()) |p| : (i += 1) {
+        const v = readElemAsF64(p, src_dt);
+        dst.set(f64, i, if (negate) -v else v);
+    }
+}
+
+fn readElemAsF64(p: [*]const u8, dt: mlx_dtype) f64 {
     return switch (dt) {
         .float64 => @bitCast(std.mem.readInt(u64, p[0..8], .little)),
         .bool_ => if (p[0] != 0) 1.0 else 0.0,
@@ -5661,39 +5705,16 @@ fn copyHostComplex64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
     try src.ensureHostReadable();
     const out = try allocHostComplex64Box(src.meta().shapeSlice());
     errdefer out.release();
-    const total = src.meta().elemCount();
-    if (total == 0) return out;
-    const src_u64: [*]const u64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
-    const dst_u64: [*]u64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-    if (src.meta().flags.row_contiguous) {
-        @memcpy(dst_u64[0..total], src_u64[0..total]);
-        return out;
-    }
-    const shp = src.meta().shapeSlice();
-    const str = src.meta().stridesSlice();
-    for (0..total) |i| {
-        const off = stridedElemOffset(shp, str, i); // negative on a reversed axis
-        dst_u64[i] = (if (off >= 0) src_u64 + @as(usize, @intCast(off)) else src_u64 - @as(usize, @intCast(-off)))[0];
-    }
+    if (src.meta().elemCount() == 0) return out;
+    try HostView.copy(try hostViewOf(out), try hostViewOf(src));
     return out;
 }
 
 fn copyHostF64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
     const out = try allocHostF64Box(src.meta().shapeSlice());
     errdefer out.release();
-    const total = src.meta().elemCount();
-    if (total == 0) return out;
-    const dst_f64: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-    if (src.meta().flags.row_contiguous) {
-        @memcpy(out.hostPtrAfterEnsure().?[0..out.meta().nbytes()], src.hostPtrAfterEnsure().?[0..out.meta().nbytes()]);
-        return out;
-    }
-    const shp = src.meta().shapeSlice();
-    const str = src.meta().stridesSlice();
-    for (0..total) |i| {
-        const off = stridedElemOffset(shp, str, i);
-        dst_f64[i] = readElemAsF64(src, off);
-    }
+    if (src.meta().elemCount() == 0) return out;
+    hostConvertToF64(try hostViewOf(out), try hostViewOf(src), src.meta().dtype, false);
     return out;
 }
 
@@ -5704,12 +5725,7 @@ fn copyHostF64PreserveLayout(src: *LogicalBox) ext.Error!*LogicalBox {
     if (!l.flags.contiguous) return copyHostF64Contiguous(src);
     const out = try allocHostF64BoxWithLayout(l);
     errdefer out.release();
-    const ds = l.data_size;
-    if (ds > 0) {
-        const src_p: [*]const f64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
-        const dst_p: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-        @memcpy(dst_p[0..ds], src_p[0..ds]);
-    }
+    if (l.data_size > 0) try HostView.copy(try hostDataBlockOf(out), try hostDataBlockOf(src));
     return out;
 }
 
@@ -8342,17 +8358,11 @@ pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
     const box = logicalBoxFromArr("mlx_array_tostring", arr) orelse return failOp("mlx_array_tostring", "null array handle", &.{arr});
     if (box.isEmpty()) return failErr("the array handle is empty");
     box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
-    const nothing = [_]u8{0};
-    const base: [*]const u8 = box.hostPtrAfterEnsure() orelse if (box.meta().elemCount() == 0) &nothing else return failErr("[tostring] the array has no host-readable storage");
+    const view = hostViewOf(box) catch return failErr("[tostring] the array has no host-readable storage");
     const gpa = std.heap.c_allocator;
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(gpa);
-    array_format.write(&text, gpa, .{
-        .dtype = box.meta().dtype,
-        .shape = box.meta().shapeSlice(),
-        .strides = box.meta().stridesSlice(),
-        .base = base,
-    }) catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
+    array_format.write(&text, gpa, .{ .dtype = box.meta().dtype, .host = view }) catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
     text.append(gpa, 0) catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
     return setString(str, text.items[0 .. text.items.len - 1 :0].ptr);
 }
@@ -14318,8 +14328,11 @@ fn concatenateHostF64(res: *mlx_array, items: []const mlx_array, ax: usize, s: m
         assignLogicalResult(res, out);
         return 0;
     }
-    const dp: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure() orelse return failOp("mlx_concatenate_axis", "no host backing", &.{})));
-    const out_strides = out.meta().strides;
+    const out_view = hostViewOf(out) catch |err_val| {
+        out.release();
+        return failOpErr("mlx_concatenate_axis", err_val, &.{});
+    };
+    var origin: [host_view.MAX_DIMS]i64 = @splat(0);
     var ax_off: i64 = 0;
     for (items) |a| {
         const lb_in = logicalBoxFromArr("mlx_concatenate_axis", a).?;
@@ -14336,24 +14349,11 @@ fn concatenateHostF64(res: *mlx_array, items: []const mlx_array, ax: usize, s: m
             break :blk logicalBoxFromArr("mlx_concatenate_axis", casted) orelse return failOp("mlx_concatenate_axis", "cast failed", &.{a});
         };
         src_lb.ensureHostReadable() catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{a});
-        const sp: [*]const f64 = @ptrCast(@alignCast(src_lb.hostPtrAfterEnsure() orelse return failOp("mlx_concatenate_axis", "no host backing", &.{a})));
-        const s_shp = src_lb.meta().shape;
-        const s_str = src_lb.meta().strides;
-        for (0..n_elems) |flat| {
-            var rem = flat;
-            var s_off: i64 = 0;
-            var d_off: i64 = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                const dim: usize = @intCast(s_shp[d]);
-                const coord: i64 = @intCast(rem % dim);
-                rem /= dim;
-                s_off += coord * s_str[d];
-                d_off += (if (d == ax) coord + ax_off else coord) * out_strides[d];
-            }
-            dp[@intCast(d_off)] = sp[@intCast(s_off)];
-        }
+        origin[ax] = ax_off;
+        copyIntoWindow(out_view, origin[0..nd], src_lb) catch |err_val| {
+            out.release();
+            return failOpErr("mlx_concatenate_axis", err_val, &.{a});
+        };
         ax_off += ax_len;
     }
     assignLogicalResult(res, out);
@@ -14463,7 +14463,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ot: ext.Tensor, nd_u: usize, ax_u: usize) ext.Error!void {
                 const dt = ot.dtype;
                 const elem_bs = dt.byteSize();
-                const ax_stride: usize = @intCast(ot.strides[ax_u]);
+                const ax_stride = std.math.cast(usize, ot.strides[ax_u]) orelse return ext.Error.InvalidShape;
                 const out_elems = ot.elemCount();
                 var ax_off_b: usize = 0;
                 for (ins) |st| {
@@ -14525,7 +14525,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
 
     var out_opt: ?*ArrayBox = null;
     defer if (out_opt) |ob| ob.release();
-    const ax_stride_fb: usize = @intCast(out_tmp.strides[ax]);
+    const ax_stride_fb = std.math.cast(usize, out_tmp.strides[ax]) orelse return failOp("mlx_concatenate_axis", "invalid output stride", &.{});
     const elem_bs_fb = out_dt.byteSize();
     const out_elems_fb = out_tmp.elemCount();
     var ax_off: usize = 0;
@@ -16489,7 +16489,6 @@ fn padHostF64(
     s: mlx_stream,
 ) c_int {
     if (!isCpuStream(s)) return failErr("[pad] float64 is not supported on the GPU");
-    const nd = out_dims.len;
     var pad_f64: f64 = 0.0;
     if (mode_id == 0) {
         if (logicalBoxFromArr("mlx_pad_scalar", pad_value)) |pvb| {
@@ -16508,53 +16507,42 @@ fn padHostF64(
         assignLogicalResult(res, out);
         return 0;
     }
-    const dp: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure() orelse return failOp("mlx_pad", "no host backing", &.{})));
-    const src_elems = src.meta().elemCount();
-    if (src_elems == 0) {
-        @memset(dp[0..out_elems], if (mode_id == 0) pad_f64 else 0.0);
-        assignLogicalResult(res, out);
-        return 0;
-    }
-    src.ensureHostReadable() catch |err_val| return failOpErr("mlx_pad", err_val, &.{});
-    const sp: [*]const f64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure() orelse return failOp("mlx_pad", "no host backing", &.{})));
-    const s_shp = src.meta().shape;
-    const s_str = src.meta().strides;
-    const o_str = out.meta().strides;
-    if (mode_id == 0) {
-        @memset(dp[0..out_elems], pad_f64);
-        for (0..src_elems) |flat| {
-            var rem = flat;
-            var s_off: i64 = 0;
-            var d_off: i64 = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                const dim: usize = @intCast(s_shp[d]);
-                const coord: i64 = @intCast(rem % dim);
-                rem /= dim;
-                s_off += coord * s_str[d];
-                d_off += (coord + low_arr[d]) * o_str[d];
-            }
-            dp[@intCast(d_off)] = sp[@intCast(s_off)];
-        }
-    } else {
-        for (0..out_elems) |flat| {
-            var rem = flat;
-            var s_off: i64 = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                const odim: usize = @intCast(out_dims[d]);
-                const oc: i64 = @intCast(rem % odim);
-                rem /= odim;
-                const sc: i64 = padCoord(oc, low_arr[d], s_shp[d], mode_id);
-                s_off += sc * s_str[d];
-            }
-            dp[flat] = sp[@intCast(s_off)];
-        }
-    }
+    padHostView(f64, out, src, low_arr, mode_id, pad_f64) catch |err_val| {
+        out.release();
+        return failOpErr("mlx_pad", err_val, &.{});
+    };
     assignLogicalResult(res, out);
     return 0;
+}
+
+/// Pads `src` into the fresh row-major `out` through their host views (#1457). Constant mode fills
+/// `pad` and copies `src` into the window at `low`; the other modes read `src` at `padCoord`.
+/// An empty `src` leaves `pad` (constant) or zero (other modes) everywhere.
+fn padHostView(comptime T: type, out: *LogicalBox, src: *LogicalBox, low: []const i32, mode_id: u32, pad: T) ext.Error!void {
+    const out_view = try hostViewOf(out);
+    const dst = out_view.contiguous(T) orelse return ext.Error.InvalidShape;
+    if (src.meta().elemCount() == 0) {
+        @memset(dst, if (mode_id == 0) pad else std.mem.zeroes(T));
+        return;
+    }
+    try src.ensureHostReadable();
+    const src_view = try hostViewOf(src);
+    const nd = out_view.ndim;
+    std.debug.assert(src_view.ndim == nd and low.len == nd);
+    if (mode_id == 0) {
+        @memset(dst, pad);
+        var origin: [host_view.MAX_DIMS]i64 = @splat(0);
+        for (0..nd) |d| origin[d] = low[d];
+        try HostView.copy(try out_view.window(origin[0..nd], src_view.shapeSlice()), src_view);
+        return;
+    }
+    var oc: [host_view.MAX_DIMS]i64 = @splat(0);
+    var sc: [host_view.MAX_DIMS]i64 = @splat(0);
+    for (dst, 0..) |*o, flat| {
+        out_view.coordsOf(flat, oc[0..nd]);
+        for (0..nd) |d| sc[d] = padCoord(oc[d], low[d], @intCast(src_view.shape[d]), mode_id);
+        o.* = src_view.getAt(T, sc[0..nd]);
+    }
 }
 
 fn padComplex64(
@@ -16566,7 +16554,6 @@ fn padComplex64(
     pad_value: mlx_array,
     s: mlx_stream,
 ) c_int {
-    const nd = out_dims.len;
     var pad_c: [2]f32 = .{ 0.0, 0.0 };
     if (mode_id == 0) {
         if (logicalBoxFromArr("mlx_pad_scalar", pad_value)) |pvb| {
@@ -16590,51 +16577,10 @@ fn padComplex64(
         assignLogicalResult(res, out);
         return 0;
     }
-    const dp: [*][2]f32 = @ptrCast(@alignCast(out.hostPtrAfterEnsure() orelse return failOp("mlx_pad", "no host backing", &.{})));
-    const src_elems = src.meta().elemCount();
-    if (src_elems == 0) {
-        @memset(dp[0..out_elems], if (mode_id == 0) pad_c else [2]f32{ 0.0, 0.0 });
-        assignLogicalResult(res, out);
-        return 0;
-    }
-    src.ensureHostReadable() catch |err_val| return failOpErr("mlx_pad", err_val, &.{});
-    const sp: [*]const [2]f32 = @ptrCast(@alignCast(src.hostPtrAfterEnsure() orelse return failOp("mlx_pad", "no host backing", &.{})));
-    const s_shp = src.meta().shape;
-    const s_str = src.meta().strides;
-    const o_str = out.meta().strides;
-    if (mode_id == 0) {
-        @memset(dp[0..out_elems], pad_c);
-        for (0..src_elems) |flat| {
-            var rem = flat;
-            var s_off: i64 = 0;
-            var d_off: i64 = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                const dim: usize = @intCast(s_shp[d]);
-                const coord: i64 = @intCast(rem % dim);
-                rem /= dim;
-                s_off += coord * s_str[d];
-                d_off += (coord + low_arr[d]) * o_str[d];
-            }
-            dp[@intCast(d_off)] = sp[@intCast(s_off)];
-        }
-    } else {
-        for (0..out_elems) |flat| {
-            var rem = flat;
-            var s_off: i64 = 0;
-            var d = nd;
-            while (d > 0) {
-                d -= 1;
-                const odim: usize = @intCast(out_dims[d]);
-                const oc: i64 = @intCast(rem % odim);
-                rem /= odim;
-                const sc: i64 = padCoord(oc, low_arr[d], s_shp[d], mode_id);
-                s_off += sc * s_str[d];
-            }
-            dp[flat] = sp[@intCast(s_off)];
-        }
-    }
+    padHostView([2]f32, out, src, low_arr, mode_id, pad_c) catch |err_val| {
+        out.release();
+        return failOpErr("mlx_pad", err_val, &.{});
+    };
     assignLogicalResult(res, out);
     return 0;
 }
@@ -16735,7 +16681,7 @@ pub fn mlx_pad(
             low_off_elems = std.math.add(
                 usize,
                 low_off_elems,
-                std.math.mul(usize, @intCast(low_arr[d]), @intCast(out_tmp.strides[d])) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value }),
+                std.math.mul(usize, @intCast(low_arr[d]), std.math.cast(usize, out_tmp.strides[d]) orelse return failOp("mlx_pad", "invalid output stride", &.{ a, pad_value })) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value }),
             ) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         }
         const low_off_bytes = std.math.mul(usize, low_off_elems, dt.byteSize()) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
@@ -16940,45 +16886,26 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
     if (src_f64 or dst_f64) {
         if (src_f64 and dst_f64) return mlx_array_set(res, a);
         if (!isCpuStream(s)) return failErr("[astype] float64 is not supported on the GPU");
-        if (!src_f64) ab.ensureHostReadable() catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-        const total = ab.meta().elemCount();
-        const shp = ab.meta().shapeSlice();
-        const str = ab.meta().stridesSlice();
         if (dst_f64) {
             // Match stock `set_unary_output_data`: preserve contiguous layout (data_size/strides/flags).
-            if (ab.meta().flags.contiguous) {
-                const out = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-                const ds = ab.meta().data_size;
-                if (ds > 0) {
-                    const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-                    for (0..ds) |i| dst[i] = readElemAsF64(ab, @intCast(i));
-                }
-                assignLogicalResult(res, out);
-                return 0;
-            }
-            const out = allocHostF64Box(shp) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-            if (total > 0) {
-                const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-                for (0..total) |i| {
-                    const off = stridedElemOffset(shp, str, i);
-                    dst[i] = readElemAsF64(ab, off);
-                }
-            }
+            const out = ensureHostF64Box(ab) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
             assignLogicalResult(res, out);
             return 0;
         }
         const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-        const out = allocHostBox(shp, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-        if (total > 0) {
+        const out = allocHostBox(ab.meta().shapeSlice(), dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+        if (ab.meta().elemCount() > 0) {
             const dst_ptr = out.hostPtrAfterEnsure() orelse {
                 out.release();
                 return failOp("mlx_astype", "unsupported dtype", &.{a});
             };
-            const is_rc = ab.meta().flags.row_contiguous;
-            for (0..total) |i| {
-                const off: i64 = if (is_rc) @intCast(i) else stridedElemOffset(shp, str, i);
-                writeElemFromF64(dst_ptr, i, dt, readElemAsF64(ab, off));
-            }
+            const src_view = hostViewOf(ab) catch |err_val| {
+                out.release();
+                return failOpErr("mlx_astype", err_val, &.{a});
+            };
+            var it = src_view.iter();
+            var i: usize = 0;
+            while (it.next()) |p| : (i += 1) writeElemFromF64(dst_ptr, i, dt, readElemAsF64(p, .float64));
         }
         assignResult(res, out);
         return 0;
@@ -17148,27 +17075,20 @@ pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
     if (ab.meta().dtype == .complex64) return stock_fft.unaryComplex64(res, a, .Negative, s);
     if (ab.meta().dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[negative] float64 is not supported on the GPU");
-        if (ab.meta().flags.contiguous) {
-            const out = allocHostF64BoxWithLayout(ab.layout()) catch |err_val| return failOpErr("mlx_negative", err_val, &.{a});
-            const ds = ab.meta().data_size;
-            if (ds > 0) {
-                const src_p: [*]const f64 = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
-                const dst_p: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-                for (0..ds) |i| dst_p[i] = -src_p[i];
-            }
-            assignLogicalResult(res, out);
-            return 0;
-        }
-        const shp = ab.meta().shapeSlice();
-        const str = ab.meta().stridesSlice();
-        const out = allocHostF64Box(shp) catch |err_val| return failOpErr("mlx_negative", err_val, &.{a});
-        const total = ab.meta().elemCount();
-        if (total > 0) {
-            const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-            for (0..total) |i| {
-                const off = stridedElemOffset(shp, str, i);
-                dst[i] = -readElemAsF64(ab, off);
-            }
+        // Stock `set_unary_output_data`: a contiguous input keeps its layout and is read in memory order.
+        const contig = ab.meta().flags.contiguous;
+        const out = (if (contig) allocHostF64BoxWithLayout(ab.layout()) else allocHostF64Box(ab.meta().shapeSlice())) catch |err_val| return failOpErr("mlx_negative", err_val, &.{a});
+        const n = if (contig) ab.meta().data_size else ab.meta().elemCount();
+        if (n > 0) {
+            const dst = (if (contig) hostDataBlockOf(out) else hostViewOf(out)) catch |err_val| {
+                out.release();
+                return failOpErr("mlx_negative", err_val, &.{a});
+            };
+            const src = (if (contig) hostDataBlockOf(ab) else hostViewOf(ab)) catch |err_val| {
+                out.release();
+                return failOpErr("mlx_negative", err_val, &.{a});
+            };
+            hostConvertToF64(dst, src, .float64, true);
         }
         assignLogicalResult(res, out);
         return 0;
@@ -17699,34 +17619,18 @@ fn ensureHostF64Box(box: *LogicalBox) ext.Error!*LogicalBox {
     }
     if (box.meta().dtype == .complex64) return ext.Error.InvalidDType;
     try box.ensureHostReadable();
+    const dt = box.meta().dtype;
     // Match stock `AsType::eval_cpu` (`set_unary_output_data`): preserve contiguous layout.
     if (box.meta().flags.contiguous) {
         const out = try allocHostF64BoxWithLayout(box.layout());
         errdefer out.release();
-        const ds = box.meta().data_size;
-        if (ds > 0) {
-            const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-            for (0..ds) |i| dst[i] = readElemAsF64(box, @intCast(i));
-        }
+        if (box.meta().data_size > 0) hostConvertToF64(try hostDataBlockOf(out), try hostDataBlockOf(box), dt, false);
         return out;
     }
-    const shp = box.meta().shapeSlice();
-    const out = try allocHostF64Box(shp);
+    const out = try allocHostF64Box(box.meta().shapeSlice());
     errdefer out.release();
-    const total = out.meta().elemCount();
-    if (total > 0) {
-        const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-        const str = box.meta().stridesSlice();
-        for (0..total) |i| {
-            const off = stridedElemOffset(shp, str, i);
-            dst[i] = readElemAsF64(box, off);
-        }
-    }
+    if (out.meta().elemCount() > 0) hostConvertToF64(try hostViewOf(out), try hostViewOf(box), dt, false);
     return out;
-}
-
-inline fn offsetF64Ptr(base: [*]const f64, elem_off: i64) [*]const f64 {
-    return if (elem_off >= 0) base + @as(usize, @intCast(elem_off)) else base - @as(usize, @intCast(-elem_off));
 }
 
 fn runBinaryOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *LogicalBox, bb_raw: *LogicalBox, op: u32) c_int {
@@ -17750,11 +17654,22 @@ fn runBinaryOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *Lo
         return 0;
     }
 
-    const a_ptr: [*]const f64 = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
-    const b_ptr: [*]const f64 = @ptrCast(@alignCast(bb.hostPtrAfterEnsure().?));
-
     // Match stock MLX `get_binary_op_type` + `set_binary_op_output_data` (`mlx/backend/common/binary.h:18-88`).
     const bopt = getBinaryOpTypeHostF64(a_bc, b_bc);
+    // The dense modes read each input as one block in memory order: a scalar's one element or a
+    // contiguous layout's `data_size` elements (#1457: checked against the backing). The general
+    // mode reads through strided views below.
+    const a_len: usize = switch (bopt) {
+        .scalar_scalar, .scalar_vector, .general => 1,
+        .vector_scalar, .vector_vector => a_bc.data_size,
+    };
+    const b_len: usize = switch (bopt) {
+        .scalar_scalar, .vector_scalar, .general => 1,
+        .scalar_vector => b_bc.data_size,
+        .vector_vector => a_bc.data_size,
+    };
+    const a_ptr = hostF64BlockPtr(ab, a_len) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+    const b_ptr = hostF64BlockPtr(bb, b_len) catch |err_val| return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
     switch (bopt) {
         .scalar_scalar => {
             const out = allocHostF64BoxWithLayout(.{
@@ -17829,8 +17744,17 @@ fn runBinaryOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *Lo
             }
         }
     }
+    // Both inputs as strided views over their collapsed broadcast layouts (#1457).
+    const a_view = hostViewWithLayout(ab, c_shape[0..c_nd], c_astr[0..c_nd]) catch |err_val| {
+        out.release();
+        return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+    };
+    const b_view = hostViewWithLayout(bb, c_shape[0..c_nd], c_bstr[0..c_nd]) catch |err_val| {
+        out.release();
+        return failOpErr(op_name, err_val, &.{ ab_raw.toArray(), bb_raw.toArray() });
+    };
     if (c_nd == 0) {
-        dst[0] = opScalarF64(op, a_ptr[0], b_ptr[0]);
+        dst[0] = opScalarF64(op, a_view.get(f64, 0), b_view.get(f64, 0));
         assignLogicalResult(res, out);
         return 0;
     }
@@ -17862,25 +17786,20 @@ fn runBinaryOpHostF64(comptime op_name: []const u8, res: *mlx_array, ab_raw: *Lo
     }
 
     if (inner_mode != .general) {
-        const inner_len: usize = @intCast(c_ostr[split_dim - 1]);
+        // The fresh row-major output's collapsed stride is the inner block's length.
+        const inner_len = std.math.cast(usize, c_ostr[split_dim - 1]) orelse {
+            out.release();
+            return failOp(op_name, "invalid output stride", &.{ ab_raw.toArray(), bb_raw.toArray() });
+        };
         const outer_total: usize = total / inner_len;
-        const o_shp = c_shape[0..split_dim];
-        const o_ast = c_astr[0..split_dim];
-        const o_bst = c_bstr[0..split_dim];
         for (0..outer_total) |oi| {
-            const a_off = stridedElemOffset(o_shp, o_ast, oi);
-            const b_off = stridedElemOffset(o_shp, o_bst, oi);
-            applyVecOpF64(op, offsetF64Ptr(a_ptr, a_off), offsetF64Ptr(b_ptr, b_off), dst + oi * inner_len, inner_len, inner_mode);
+            // `a_view`'s init covered the inner block each outer index starts.
+            const ap: [*]const f64 = @ptrCast(@alignCast(a_view.outerBytes(split_dim, oi)));
+            const bp: [*]const f64 = @ptrCast(@alignCast(b_view.outerBytes(split_dim, oi)));
+            applyVecOpF64(op, ap, bp, dst + oi * inner_len, inner_len, inner_mode);
         }
     } else {
-        const shp = c_shape[0..c_nd];
-        const ast = c_astr[0..c_nd];
-        const bst = c_bstr[0..c_nd];
-        for (0..total) |i| {
-            const va = offsetF64Ptr(a_ptr, stridedElemOffset(shp, ast, i))[0];
-            const vb = offsetF64Ptr(b_ptr, stridedElemOffset(shp, bst, i))[0];
-            dst[i] = opScalarF64(op, va, vb);
-        }
+        for (0..total) |i| dst[i] = opScalarF64(op, a_view.get(f64, i), b_view.get(f64, i));
     }
     assignLogicalResult(res, out);
     return 0;
@@ -18618,21 +18537,15 @@ fn runStockReduceComplex64Axes(
             for (0..out_size) |oi| dp[oi] = init_b;
             if (total_in > 0) {
                 src.ensureHostReadable() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-                const sp: [*]const linalg.C64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure() orelse return failErr("[" ++ op_name ++ "] host input unreadable")));
+                const src_view = hostViewOf(src) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
+                var coords: [host_view.MAX_DIMS]i64 = @splat(0);
                 for (0..total_in) |ii| {
-                    var rem = ii;
-                    var in_off: i64 = 0;
+                    src_view.coordsOf(ii, coords[0..nd]);
                     var out_idx: usize = 0;
-                    var ax = nd;
-                    while (ax > 0) {
-                        ax -= 1;
-                        const dim: usize = @intCast(sm.shape[ax]);
-                        const coord = rem % dim;
-                        rem /= dim;
-                        in_off += @as(i64, @intCast(coord)) * sm.strides[ax];
-                        if (!seen[ax]) out_idx += coord * out_strides_kept[ax];
+                    for (0..nd) |ax| {
+                        if (!seen[ax]) out_idx += @as(usize, @intCast(coords[ax])) * out_strides_kept[ax];
                     }
-                    const v = (if (in_off >= 0) sp + @as(usize, @intCast(in_off)) else sp - @as(usize, @intCast(-in_off)))[0];
+                    const v = src_view.getAt(linalg.C64, coords[0..nd]);
                     const tb = linalg.complexTruthy(v);
                     if (op == .and_) {
                         dp[out_idx] = dp[out_idx] and tb;
@@ -18657,21 +18570,15 @@ fn runStockReduceComplex64Axes(
         for (0..out_size) |oi| dp[oi] = init_v;
         if (total_in > 0) {
             src.ensureHostReadable() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-            const sp: [*]const linalg.C64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure() orelse return failErr("[" ++ op_name ++ "] host input unreadable")));
+            const src_view = hostViewOf(src) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
+            var coords: [host_view.MAX_DIMS]i64 = @splat(0);
             for (0..total_in) |ii| {
-                var rem = ii;
-                var in_off: i64 = 0;
+                src_view.coordsOf(ii, coords[0..nd]);
                 var out_idx: usize = 0;
-                var ax = nd;
-                while (ax > 0) {
-                    ax -= 1;
-                    const dim: usize = @intCast(sm.shape[ax]);
-                    const coord = rem % dim;
-                    rem /= dim;
-                    in_off += @as(i64, @intCast(coord)) * sm.strides[ax];
-                    if (!seen[ax]) out_idx += coord * out_strides_kept[ax];
+                for (0..nd) |ax| {
+                    if (!seen[ax]) out_idx += @as(usize, @intCast(coords[ax])) * out_strides_kept[ax];
                 }
-                const v = (if (in_off >= 0) sp + @as(usize, @intCast(in_off)) else sp - @as(usize, @intCast(-in_off)))[0];
+                const v = src_view.getAt(linalg.C64, coords[0..nd]);
                 dp[out_idx] = switch (op) {
                     .sum => .{ .re = dp[out_idx].re + v.re, .im = dp[out_idx].im + v.im },
                     .prod => linalg.complexMul(dp[out_idx], v),
@@ -25307,8 +25214,8 @@ fn runStrideTwoTransposeConv(in: *ArrayBox, wt: *ArrayBox, dims: []const i32) ex
         const ph: i64 = @intCast((phase / 2) % 2);
         const pw: i64 = @intCast(phase % 2);
         const out_elem_off = pd * out_s[1] + ph * out_s[2] + pw * out_s[3];
-        if (out_elem_off < 0) return ext.Error.InvalidShape;
-        const out_byte_off = std.math.mul(usize, @intCast(out_elem_off), dt.byteSize()) catch return ext.Error.InvalidShape;
+        const out_elem_off_u = std.math.cast(usize, out_elem_off) orelse return ext.Error.InvalidShape;
+        const out_byte_off = std.math.mul(usize, out_elem_off_u, dt.byteSize()) catch return ext.Error.InvalidShape;
         const plan = try stock_copy.planCopy(
             dt,
             dt,
@@ -26411,7 +26318,7 @@ fn runRopeImpl(
             out_full_strides[di - 1] = out_full_strides[di] * @as(i64, xb.meta().shape[di]);
         }
         const elem_bs = work_dt.byteSize();
-        const src_last_stride: usize = @intCast(src_box.meta().strides[nd - 1]);
+        const src_last_stride = std.math.cast(usize, src_box.meta().strides[nd - 1]) orelse return failOp("mlx_fast_rope", "negative last-axis stride", &.{x});
         const src_off_elems = std.math.mul(usize, @as(usize, dims_u32), src_last_stride) catch return failOp("mlx_fast_rope", "shape mismatch", &.{x});
         tail_src_off_bytes = std.math.mul(usize, src_off_elems, elem_bs) catch return failOp("mlx_fast_rope", "shape mismatch", &.{x});
         tail_dst_off_bytes = std.math.mul(usize, @as(usize, dims_u32), elem_bs) catch return failOp("mlx_fast_rope", "shape mismatch", &.{x});
@@ -32074,6 +31981,16 @@ pub fn arrayTensorForTest(arr: mlx_array) ?ext.Tensor {
     const box = rawBoxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
     return box._tensor_raw;
+}
+
+/// Test-only helper: copies the signed element strides of `arr`'s logical view into `out` and
+/// returns their count (`mlx_array_strides` reports a negative stride as 0) (#1457).
+pub fn arrayLogicalStridesForTest(arr: mlx_array, out: []i64) usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const box = logicalBoxFromArr("mlx_array_strides", arr) orelse return 0;
+    const m = box.meta();
+    @memcpy(out[0..m.ndim], m.strides[0..m.ndim]);
+    return m.ndim;
 }
 
 /// Test-only helper: reports whether `arr`'s root box is marked GPU-resident (`P18` test).

@@ -14148,3 +14148,279 @@ test "gpu: #1457 MLX port follow-ups (copy isolation, unary bool/int, slice, sli
         try std.testing.expectEqual(@as(u16, 0x07e9), raw_bits);
     }
 }
+
+// ── #1457 HostView: every host loop over a strided view, on reversed views ──────────────────────
+//
+// Each case runs one host path on a reversed view of a [3, 4] array (reversed in dim 0, in the last
+// dim, and a reversed view of a reversed view) and on a contiguous array holding the same values in
+// the same order, and requires bit-identical results.
+
+const HvDt = enum { f32, f64, c64 };
+const HvRev = enum { dim0, last, rev_of_rev };
+const HvOp = enum {
+    pad_constant,
+    pad_reflect,
+    pad_constant_gpu,
+    concatenate,
+    copy,
+    contiguous,
+    negative,
+    add,
+    subtract,
+    add_gpu,
+    add_f64_scalar,
+    real,
+    conjugate,
+    astype_f32,
+    astype_f64,
+    astype_c64,
+    sum_axis0,
+    fftn,
+    fftn_pad,
+    rfftn,
+    rfftn2,
+    irfftn,
+    irfftn2,
+    tostring,
+};
+const HvCase = struct { op: HvOp, dt: HvDt, site: []const u8 };
+
+/// One row per migrated host path (`site` names the function the case reaches).
+const hv_cases = [_]HvCase{
+    .{ .op = .pad_constant, .dt = .f64, .site = "mlx.zig padHostF64 (constant)" },
+    .{ .op = .pad_reflect, .dt = .f64, .site = "mlx.zig padHostF64 (reflect)" },
+    .{ .op = .concatenate, .dt = .f64, .site = "mlx.zig concatenateHostF64" },
+    .{ .op = .copy, .dt = .f64, .site = "mlx.zig copyHostF64PreserveLayout -> copyHostF64Contiguous" },
+    .{ .op = .contiguous, .dt = .f64, .site = "mlx.zig mlx_contiguous f64" },
+    .{ .op = .negative, .dt = .f64, .site = "mlx.zig mlx_negative f64" },
+    .{ .op = .add, .dt = .f64, .site = "mlx.zig runBinaryOpHostF64 general" },
+    .{ .op = .astype_f32, .dt = .f64, .site = "mlx.zig mlx_astype f64 -> f32" },
+    .{ .op = .tostring, .dt = .f64, .site = "mlx.zig mlx_array_tostring / array_format.zig" },
+    .{ .op = .add_f64_scalar, .dt = .f32, .site = "mlx.zig ensureHostF64Box strided" },
+    .{ .op = .astype_f64, .dt = .f32, .site = "mlx.zig mlx_astype -> f64 (ensureHostF64Box)" },
+    .{ .op = .astype_c64, .dt = .f32, .site = "stock_fft.zig astypeComplex64Cpu f32 -> c64" },
+    .{ .op = .rfftn, .dt = .f32, .site = "stock_fft.zig cpuPocketfftR2C1D" },
+    .{ .op = .rfftn2, .dt = .f32, .site = "stock_fft.zig cpuPocketfftR2C1D + cpuPocketfftC2C" },
+    .{ .op = .pad_constant, .dt = .c64, .site = "mlx.zig padComplex64 (constant, CPU)" },
+    .{ .op = .pad_reflect, .dt = .c64, .site = "mlx.zig padComplex64 (reflect, CPU)" },
+    .{ .op = .pad_constant_gpu, .dt = .c64, .site = "mlx.zig padComplex64 (constant, GPU stream)" },
+    .{ .op = .concatenate, .dt = .c64, .site = "stock_fft.zig concatenateComplex64 CPU" },
+    .{ .op = .copy, .dt = .c64, .site = "mlx.zig copyHostComplex64Contiguous" },
+    .{ .op = .add, .dt = .c64, .site = "stock_fft.zig binaryComplex64 CPU (add)" },
+    .{ .op = .subtract, .dt = .c64, .site = "stock_fft.zig binaryComplex64 CPU (subtract)" },
+    .{ .op = .add_gpu, .dt = .c64, .site = "mlx.zig ensureGpuComplex64Box" },
+    .{ .op = .real, .dt = .c64, .site = "stock_fft.zig unaryComplex64 CPU (real)" },
+    .{ .op = .conjugate, .dt = .c64, .site = "stock_fft.zig unaryComplex64 CPU (conjugate)" },
+    .{ .op = .astype_f32, .dt = .c64, .site = "stock_fft.zig astypeComplex64Cpu c64 -> f32" },
+    .{ .op = .astype_f64, .dt = .c64, .site = "stock_fft.zig astypeComplex64Cpu c64 -> f64" },
+    .{ .op = .sum_axis0, .dt = .c64, .site = "mlx.zig runStockReduceComplex64SumAxes CPU" },
+    .{ .op = .fftn, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2C" },
+    .{ .op = .fftn_pad, .dt = .c64, .site = "stock_fft.zig fftImpl CPU zero-pad" },
+    .{ .op = .irfftn, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2R1D" },
+    .{ .op = .irfftn2, .dt = .c64, .site = "stock_fft.zig cpuPocketfftC2C + cpuPocketfftC2R1D" },
+    .{ .op = .tostring, .dt = .c64, .site = "mlx.zig mlx_array_tostring complex64" },
+};
+
+const hv_shape = [_]c_int{ 3, 4 };
+
+fn hvOk(rc: c_int) !void {
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+}
+
+/// A [3, 4] array of `dt` holding `vals` (two floats per complex64 element).
+fn hvArray(dt: HvDt, vals: []const f32) !qs.mlx.mlx_array {
+    const m = qs.mlx;
+    return switch (dt) {
+        .f32 => test_operands.mlxValues(vals, &hv_shape, .float32),
+        .c64 => test_operands.mlxValues(vals, &hv_shape, .complex64),
+        .f64 => blk: {
+            const f = test_operands.mlxValues(vals, &hv_shape, .float32);
+            defer _ = m.mlx_array_free(f);
+            var o = m.mlx_array_new();
+            try hvOk(m.mlx_astype(&o, f, .float64, m.mlx_default_cpu_stream_new()));
+            break :blk o;
+        },
+    };
+}
+
+/// `x` reversed along `axis` by a step -1 slice (a negative-stride view).
+fn hvReverse(x: qs.mlx.mlx_array, axis: usize) !qs.mlx.mlx_array {
+    const m = qs.mlx;
+    var start: [2]c_int = .{ 0, 0 };
+    var stop: [2]c_int = hv_shape;
+    var step: [2]c_int = .{ 1, 1 };
+    start[axis] = hv_shape[axis] - 1;
+    stop[axis] = -(hv_shape[axis] + 1);
+    step[axis] = -1;
+    var out = m.mlx_array_new();
+    try hvOk(m.mlx_slice(&out, x, &start, 2, &stop, 2, &step, 2, m.mlx_default_cpu_stream_new()));
+    return out;
+}
+
+/// Runs `op` on `x` into `out`, or writes `x`'s text into `text` for `.tostring`.
+fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: qs.mlx.mlx_array, out: *qs.mlx.mlx_array, text: *std.ArrayListUnmanaged(u8)) !void {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    const gpu = m.mlx_default_gpu_stream_new();
+    const both = [_]c_int{ 0, 1 };
+    const last = [_]c_int{1};
+    const lo = [_]c_int{ 1, 2 };
+    const hi = [_]c_int{ 2, 1 };
+    switch (op) {
+        .pad_constant, .pad_reflect, .pad_constant_gpu => {
+            const pv = test_operands.mlxValues(&[_]f32{1.5}, &.{}, .float32);
+            defer _ = m.mlx_array_free(pv);
+            const mode: [*:0]const u8 = if (op == .pad_reflect) "reflect" else "constant";
+            try hvOk(m.mlx_pad(out, x, &both, 2, &lo, 2, &hi, 2, pv, mode, if (op == .pad_constant_gpu) gpu else cpu));
+        },
+        .concatenate => {
+            const vec = m.mlx_vector_array_new_data(&[_]qs.mlx.mlx_array{ x, x }, 2);
+            defer _ = m.mlx_vector_array_free(vec);
+            try hvOk(m.mlx_concatenate_axis(out, vec, 1, cpu));
+        },
+        .copy => try hvOk(m.mlx_copy(out, x, cpu)),
+        .contiguous => try hvOk(m.mlx_contiguous(out, x, false, cpu)),
+        .negative => try hvOk(m.mlx_negative(out, x, cpu)),
+        .add => try hvOk(m.mlx_add(out, x, x, cpu)),
+        .subtract => {
+            const quarter: [24]f32 = @splat(0.25);
+            const ones = try hvArray(dt, quarter[0..if (dt == .c64) 24 else 12]);
+            defer _ = m.mlx_array_free(ones);
+            try hvOk(m.mlx_subtract(out, x, ones, cpu));
+        },
+        .add_gpu => try hvOk(m.mlx_add(out, x, x, gpu)),
+        .add_f64_scalar => {
+            const h = test_operands.mlxValues(&[_]f32{0.5}, &.{}, .float32);
+            defer _ = m.mlx_array_free(h);
+            var h64 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(h64);
+            try hvOk(m.mlx_astype(&h64, h, .float64, cpu));
+            try hvOk(m.mlx_add(out, x, h64, cpu));
+        },
+        .real => try hvOk(m.mlx_real(out, x, cpu)),
+        .conjugate => try hvOk(m.mlx_conjugate(out, x, cpu)),
+        .astype_f32 => try hvOk(m.mlx_astype(out, x, .float32, cpu)),
+        .astype_f64 => try hvOk(m.mlx_astype(out, x, .float64, cpu)),
+        .astype_c64 => try hvOk(m.mlx_astype(out, x, .complex64, cpu)),
+        .sum_axis0 => try hvOk(m.mlx_sum_axes(out, x, &[_]c_int{0}, 1, false, cpu)),
+        .fftn => try hvOk(m.mlx_fft_fftn(out, x, &hv_shape, 2, &both, 2, .backward, cpu)),
+        .fftn_pad => try hvOk(m.mlx_fft_fftn(out, x, &[_]c_int{7}, 1, &last, 1, .backward, cpu)),
+        .rfftn => try hvOk(m.mlx_fft_rfftn(out, x, &[_]c_int{4}, 1, &last, 1, .backward, cpu)),
+        .rfftn2 => try hvOk(m.mlx_fft_rfftn(out, x, &hv_shape, 2, &both, 2, .backward, cpu)),
+        .irfftn => try hvOk(m.mlx_fft_irfftn(out, x, &[_]c_int{6}, 1, &last, 1, .backward, cpu)),
+        .irfftn2 => try hvOk(m.mlx_fft_irfftn(out, x, &[_]c_int{ 3, 6 }, 2, &both, 2, .backward, cpu)),
+        .tostring => {
+            var str = m.mlx_string_new();
+            defer _ = m.mlx_string_free(str);
+            try hvOk(m.mlx_array_tostring(&str, x));
+            try text.appendSlice(std.testing.allocator, std.mem.span(m.mlx_string_data(str)));
+        },
+    }
+}
+
+/// Requires `a` and `b` to have the same dtype, shape and row-major bytes.
+fn hvExpectSame(a: qs.mlx.mlx_array, b: qs.mlx.mlx_array) !void {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    try std.testing.expectEqual(m.mlx_array_dtype(b), m.mlx_array_dtype(a));
+    try std.testing.expectEqualSlices(c_int, m.getShape(b), m.getShape(a));
+    var ca = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ca);
+    var cb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cb);
+    try hvOk(m.mlx_contiguous(&ca, a, false, cpu));
+    try hvOk(m.mlx_contiguous(&cb, b, false, cpu));
+    try hvOk(m.mlx_array_eval(ca));
+    try hvOk(m.mlx_array_eval(cb));
+    const n = m.mlx_array_nbytes(cb);
+    try std.testing.expectEqual(n, m.mlx_array_nbytes(ca));
+    try std.testing.expect(n > 0);
+    try std.testing.expectEqualSlices(u8, m.mlx_array_data_uint8(cb).?[0..n], m.mlx_array_data_uint8(ca).?[0..n]);
+}
+
+fn hvCheck(comptime c: HvCase, comptime rev: HvRev) !void {
+    const m = qs.mlx;
+    const per: usize = if (c.dt == .c64) 2 else 1;
+    var vals: [24]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.75 - 4.0;
+    // The values in the reversed view's row-major order.
+    var rvals: [24]f32 = undefined;
+    for (0..3) |r| {
+        for (0..4) |col| {
+            const sr = if (rev == .last) r else 2 - r;
+            const sc = if (rev == .dim0) col else 3 - col;
+            for (0..per) |k| rvals[(r * 4 + col) * per + k] = vals[(sr * 4 + sc) * per + k];
+        }
+    }
+
+    const base = try hvArray(c.dt, vals[0 .. 12 * per]);
+    defer _ = m.mlx_array_free(base);
+    const view = switch (rev) {
+        .dim0 => try hvReverse(base, 0),
+        .last => try hvReverse(base, 1),
+        .rev_of_rev => blk: {
+            const v0 = try hvReverse(base, 0);
+            defer _ = m.mlx_array_free(v0);
+            break :blk try hvReverse(v0, 1);
+        },
+    };
+    defer _ = m.mlx_array_free(view);
+    var st: [8]i64 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), m.arrayLogicalStridesForTest(view, &st));
+    try std.testing.expectEqual(rev != .last, st[0] < 0);
+    try std.testing.expectEqual(rev != .dim0, st[1] < 0);
+
+    const ref = try hvArray(c.dt, rvals[0 .. 12 * per]);
+    defer _ = m.mlx_array_free(ref);
+
+    var got = m.mlx_array_new();
+    defer _ = m.mlx_array_free(got);
+    var want = m.mlx_array_new();
+    defer _ = m.mlx_array_free(want);
+    var got_text: std.ArrayListUnmanaged(u8) = .empty;
+    defer got_text.deinit(std.testing.allocator);
+    var want_text: std.ArrayListUnmanaged(u8) = .empty;
+    defer want_text.deinit(std.testing.allocator);
+    hvRun(c.op, c.dt, view, &got, &got_text) catch |e| {
+        std.debug.print("#1457 reversed-view case failed: {s} ({s}, {s})\n", .{ c.site, @tagName(c.dt), @tagName(rev) });
+        return e;
+    };
+    try hvRun(c.op, c.dt, ref, &want, &want_text);
+    if (c.op == .tostring) {
+        try std.testing.expectEqualStrings(want_text.items, got_text.items);
+        return;
+    }
+    hvExpectSame(got, want) catch |e| {
+        std.debug.print("#1457 reversed-view case differs: {s} ({s}, {s})\n", .{ c.site, @tagName(c.dt), @tagName(rev) });
+        return e;
+    };
+}
+
+test "gpu: #1457 HostView reversed-view matrix: every migrated host path matches a contiguous copy" {
+    inline for (hv_cases) |c| {
+        inline for (.{ HvRev.dim0, HvRev.last, HvRev.rev_of_rev }) |rev| try hvCheck(c, rev);
+    }
+}
+
+test "gpu: #1457 repro: f64 [1, 2, 3, 4] reversed by a step -1 slice, then mlx_pad 1 + 1" {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    const f = test_operands.mlxValues(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{4}, .float32);
+    defer _ = m.mlx_array_free(f);
+    var x = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x);
+    try hvOk(m.mlx_astype(&x, f, .float64, cpu));
+    var rev = m.mlx_array_new();
+    defer _ = m.mlx_array_free(rev);
+    try hvOk(m.mlx_slice(&rev, x, &[_]c_int{3}, 1, &[_]c_int{-5}, 1, &[_]c_int{-1}, 1, cpu));
+    var st: [8]i64 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), m.arrayLogicalStridesForTest(rev, &st));
+    try std.testing.expectEqual(@as(i64, -1), st[0]);
+    const pv = test_operands.mlxValues(&[_]f32{0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(pv);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try hvOk(m.mlx_pad(&out, rev, &[_]c_int{0}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, pv, "constant", cpu));
+    try hvOk(m.mlx_array_eval(out));
+    try std.testing.expectEqualSlices(f64, &.{ 0, 4, 3, 2, 1, 0 }, m.mlx_array_data_float64(out).?[0..6]);
+}

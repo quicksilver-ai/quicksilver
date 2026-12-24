@@ -306,6 +306,9 @@ pub const Rule = union(enum) {
     no_raw_mul_in_len_guard: void,
     no_literal_launch_size: NoLiteralLaunchSize,
     no_unrecorded_neg_one_return: void,
+    /// Forbids `@intCast` / `@bitCast` of an offset- or stride-named operand into a slice index,
+    /// `@as(usize, ...)`, a `usize` local or a `usize` call argument outside owners (HV-1, #1457).
+    no_offset_to_unsigned_index: void,
     require_twin_namespace: RequireTwinNamespace,
     error_path_coverage: ErrorPathCoverage,
 };
