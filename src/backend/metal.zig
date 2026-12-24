@@ -54,6 +54,8 @@ const c_raw = struct {
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
     pub extern "c" fn qs_device_arch_name(dev: ?*anyopaque, out_buf: [*]u8, cap: usize) c_int;
+    pub extern "c" fn qs_metal_start_capture(dev: ?*anyopaque, path: ?[*:0]const u8) c_int;
+    pub extern "c" fn qs_metal_stop_capture(dev: ?*anyopaque) void;
 
     pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_queue_release(queue: ?*anyopaque) void;
@@ -380,6 +382,19 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
         return out[0..len];
     }
     return "";
+}
+
+fn captureStart(dev_raw: *anyopaque, path: [:0]const u8) Error!void {
+    if (comptime !is_macos) return Error.UnsupportedOperation;
+    if (C.call(.qs_metal_start_capture, .{ dev_raw, path.ptr }) != 0) {
+        return Error.CaptureStartFailed;
+    }
+}
+
+fn captureStop(dev_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        C.call(.qs_metal_stop_capture, .{dev_raw});
+    }
 }
 
 fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
@@ -1119,6 +1134,8 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .deviceInitDefault = deviceInitDefault,
     .deviceRelease = deviceRelease,
     .deviceArchName = deviceArchName,
+    .captureStart = captureStart,
+    .captureStop = captureStop,
     .streamCreate = streamCreate,
     .streamRelease = streamRelease,
     .residencyAdd = makeBufferResident,
@@ -1228,6 +1245,8 @@ const stub_vtable: hal.VTable = .{
     .deviceInitDefault = stubDevice,
     .deviceRelease = stubRelease,
     .deviceArchName = null,
+    .captureStart = null,
+    .captureStop = null,
     .streamCreate = stubStream,
     .streamRelease = stubRelease,
     .residencyAdd = null,

@@ -132,7 +132,7 @@ validate_manifest_math_modes_list() {
     IFS=','
     for tok in $list; do
         case "$tok" in
-            fast|precise|mlx_safe) ;;
+            fast|precise|mlx_safe|mlx_stock) ;;
             *)
                 IFS="$old_ifs"
                 return 1
@@ -145,7 +145,7 @@ validate_manifest_math_modes_list() {
                 ;;
         esac
         seen="${seen}${tok},"
-        if [ "$tok" = "mlx_safe" ] && ! backends_has "$backends" metal; then
+        if { [ "$tok" = "mlx_safe" ] || [ "$tok" = "mlx_stock" ]; } && ! backends_has "$backends" metal; then
             IFS="$old_ifs"
             return 1
         fi
@@ -168,14 +168,14 @@ validate_backends_tsv_row() {
         return 1
     fi
     case "$math_mode" in
-        precise|mlx_safe) ;;
+        precise|mlx_safe|mlx_stock) ;;
         *)
-            echo "ERROR: invalid math_mode for ${rel_path}: '${math_mode}' (expected precise|mlx_safe)" >&2
+            echo "ERROR: invalid math_mode for ${rel_path}: '${math_mode}' (expected precise|mlx_safe|mlx_stock)" >&2
             return 1
             ;;
     esac
-    if [ "$math_mode" = "mlx_safe" ] && [ "$backends" != "metal" ]; then
-        echo "ERROR: math_mode=mlx_safe for ${rel_path} is Metal-only (got backends='${backends}')" >&2
+    if [ "$math_mode" != "precise" ] && [ "$backends" != "metal" ]; then
+        echo "ERROR: math_mode=${math_mode} for ${rel_path} is Metal-only (got backends='${backends}')" >&2
         return 1
     fi
     return 0
@@ -776,10 +776,10 @@ if [ "$MODE" = "metal" ]; then
         # Prove the declared math_mode actually reached the Metal compile for this unit.
         verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
         # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
-        # MLX-order bf16 max/min/cummax kernel re-introduces runtime float->bfloat fptrunc on NaN
+        # MLX-order bf16 max/min kernel re-introduces runtime float->bfloat fptrunc on NaN
         # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
         case "$(basename "$KSRC")" in
-            qs_elem_reduce_tile.qk.hpp|qs_ops_norm_reduce.qk.hpp)
+            qs_ops_norm_reduce.qk.hpp)
                 LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
                 metal_mm_flags_for_mode "$KMM"
                 "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
@@ -809,12 +809,9 @@ def collect_ir(root):
     return "\n".join(out)
 
 # Per-kernel AIR invariants:
-# - Reduce bf16 max/min & cummax: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
+# - Reduce bf16 max/min: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
 # (Binary bf16 max/min now run verbatim Stock MLX kernels in qs_mlx_binary_float.metal, #1362.)
 rules = {
-    "qs_elem_reduce_tile.qk.hpp": [
-        ("qs_cum_axis_bf16", {"qnan": 1, "max_fp": 4}),
-    ],
     "qs_ops_norm_reduce.qk.hpp": [
         ("qs_reduce_axis_small_minmax_bf16", {"qnan": 2, "max_fp": 0}),
         ("qs_reduce_axis_minmax_bf16", {"qnan": 2, "max_fp": 0}),

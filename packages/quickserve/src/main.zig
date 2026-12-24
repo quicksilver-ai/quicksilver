@@ -89,21 +89,28 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("{s}", .{qs.cli.USAGE});
                 return;
             }
+            var backend_diag: qs.recipes.Diagnostic = .{};
             var backend_res = qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = ".",
                 .home_dir = env_cfg.get(.home),
                 .engine_arg = show_args.engine,
+                .engine_explicit = show_args.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
                 .probe_options = .{
                     .home = env_cfg.get(.home),
                     .overlay_path = env_cfg.get(.quickdevice_file),
                 },
                 .picker = picker_io,
+                .diag = &backend_diag,
             }) catch |err| {
-                std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
-                    @errorName(err),
-                    qpl.errorHint(err),
-                });
+                if (backend_diag.message().len > 0) {
+                    std.debug.print("qsrv: {s}\n", .{backend_diag.message()});
+                } else {
+                    std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
+                        @errorName(err),
+                        qpl.errorHint(err),
+                    });
+                }
                 std.process.exit(1);
             };
             defer backend_res.deinit(gpa);
@@ -111,7 +118,7 @@ pub fn main(init: std.process.Init) !void {
             var conflict: qd.devmatch.SealConflict = undefined;
             var load_detail: ?[]u8 = null;
             defer if (load_detail) |d| gpa.free(d);
-            const embedded_recipes: []const qd.RecipeBuffer = if (std.mem.eql(u8, show_args.engine, "builtin"))
+            const embedded_recipes: []const qd.RecipeBuffer = if (backend_res.is_builtin_engine)
                 qs.recipes.builtinRecipeBuffers()
             else
                 &.{};
@@ -126,12 +133,27 @@ pub fn main(init: std.process.Init) !void {
             defer rset.deinit(gpa);
 
             const gen_cfg_defaults: ?qs.openai.PartialSamplingDefaults = if (show_args.use_generation_config) blk: {
-                var bad_param: ?[]const u8 = null;
-                break :blk qs.openai.loadGenerationConfigPartial(gpa, show_args.model_dir, 0, &bad_param) catch |err| {
-                    if (bad_param) |field| {
-                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, show_args.model_dir, @errorName(err) });
+                var model_diag: qs.recipes.Diagnostic = .{};
+                var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
+                    .project_dir = ".",
+                    .model_arg = if (show_args.model_set) show_args.model_dir else null,
+                    .picker = null,
+                }, &model_diag) catch |err| {
+                    if (model_diag.message().len > 0) {
+                        std.debug.print("qsrv: {s}\n", .{model_diag.message()});
                     } else {
-                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ show_args.model_dir, @errorName(err) });
+                        std.debug.print("qsrv: failed to resolve model ({s})\n", .{@errorName(err)});
+                    }
+                    std.process.exit(1);
+                };
+                defer model_res.deinit(gpa);
+
+                var bad_param: ?[]const u8 = null;
+                break :blk qs.openai.loadGenerationConfigPartial(gpa, model_res.model_dir, 0, &bad_param) catch |err| {
+                    if (bad_param) |field| {
+                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, model_res.model_dir, @errorName(err) });
+                    } else {
+                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ model_res.model_dir, @errorName(err) });
                     }
                     std.process.exit(1);
                 };
@@ -208,29 +230,52 @@ pub fn main(init: std.process.Init) !void {
             } else null;
             defer if (workloads_opt) |*ws| ws.deinit(gpa);
 
+            var backend_diag: qs.recipes.Diagnostic = .{};
             var backend_res = qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = ".",
                 .home_dir = env_cfg.get(.home),
                 .engine_arg = parsed.engine,
+                .engine_explicit = parsed.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
                 .probe_options = .{
                     .home = env_cfg.get(.home),
                     .overlay_path = env_cfg.get(.quickdevice_file),
                 },
                 .picker = picker_io,
+                .diag = &backend_diag,
             }) catch |err| {
-                std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
-                    @errorName(err),
-                    qpl.errorHint(err),
-                });
+                if (backend_diag.message().len > 0) {
+                    std.debug.print("qsrv: {s}\n", .{backend_diag.message()});
+                } else {
+                    std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
+                        @errorName(err),
+                        qpl.errorHint(err),
+                    });
+                }
                 std.process.exit(1);
             };
             defer backend_res.deinit(gpa);
 
+            var model_diag: qs.recipes.Diagnostic = .{};
+            var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
+                .project_dir = ".",
+                .model_arg = if (parsed.model_set) parsed.model_dir else null,
+                .picker = picker_io,
+            }, &model_diag) catch |err| {
+                if (model_diag.message().len > 0) {
+                    std.debug.print("qsrv: {s}\n", .{model_diag.message()});
+                } else {
+                    std.debug.print("qsrv: failed to resolve model ({s})\n", .{@errorName(err)});
+                }
+                std.process.exit(1);
+            };
+            defer model_res.deinit(gpa);
+            const resolved_model_dir = model_res.model_dir;
+
             var conflict: qd.devmatch.SealConflict = undefined;
             var load_detail: ?[]u8 = null;
             defer if (load_detail) |d| gpa.free(d);
-            const embedded_recipes: []const qd.RecipeBuffer = if (std.mem.eql(u8, parsed.engine, "builtin"))
+            const embedded_recipes: []const qd.RecipeBuffer = if (backend_res.is_builtin_engine)
                 qs.recipes.builtinRecipeBuffers()
             else
                 &.{};
@@ -246,11 +291,11 @@ pub fn main(init: std.process.Init) !void {
 
             const gen_cfg_defaults: ?qs.openai.PartialSamplingDefaults = if (parsed.use_generation_config) blk: {
                 var bad_param: ?[]const u8 = null;
-                break :blk qs.openai.loadGenerationConfigPartial(gpa, parsed.model_dir, 0, &bad_param) catch |err| {
+                break :blk qs.openai.loadGenerationConfigPartial(gpa, resolved_model_dir, 0, &bad_param) catch |err| {
                     if (bad_param) |field| {
-                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, parsed.model_dir, @errorName(err) });
+                        std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, resolved_model_dir, @errorName(err) });
                     } else {
-                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
+                        std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ resolved_model_dir, @errorName(err) });
                     }
                     std.process.exit(1);
                 };
@@ -288,10 +333,10 @@ pub fn main(init: std.process.Init) !void {
             stderr_writer.interface.flush() catch {};
 
             // Load single-owner pure-Zig host tokenizer/template runtime before opening the engine (D7).
-            var qt_tok = qt.Tokenizer.openModelDir(io, gpa, parsed.model_dir) catch |err| {
+            var qt_tok = qt.Tokenizer.openModelDir(io, gpa, resolved_model_dir) catch |err| {
                 const detail = qt.lastErrorAlloc(gpa) catch "";
                 defer if (detail.len > 0) gpa.free(detail);
-                std.debug.print("qsrv: failed to open tokenizer from '{s}' ({s}): {s}\n", .{ parsed.model_dir, @errorName(err), detail });
+                std.debug.print("qsrv: failed to open tokenizer from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(err), detail });
                 std.process.exit(1);
             };
             defer qt_tok.deinit();
@@ -305,7 +350,7 @@ pub fn main(init: std.process.Init) !void {
 
             if (parsed.chat_template_path) |tpl_path| {
                 // Explicit `--chat-template` fails closed at startup if unreadable or invalid.
-                default_tpl = qt.Template.openFileForModelDir(gpa, tpl_path, parsed.model_dir) catch |err| {
+                default_tpl = qt.Template.openFileForModelDir(gpa, tpl_path, resolved_model_dir) catch |err| {
                     const detail = qt.lastErrorAlloc(gpa) catch "";
                     defer if (detail.len > 0) gpa.free(detail);
                     std.debug.print("qsrv: failed to open --chat-template '{s}' ({s}): {s}\n", .{ tpl_path, @errorName(err), detail });
@@ -315,23 +360,23 @@ pub fn main(init: std.process.Init) !void {
                 template_status = .{ .available = &chat_tpl_holder };
             } else if (parsed.chat_template_variant) |variant| {
                 // Explicit `--chat-template-variant` fails closed at startup if missing or invalid.
-                default_tpl = qt.Template.openModelDir(gpa, parsed.model_dir, variant) catch |err| {
+                default_tpl = qt.Template.openModelDir(gpa, resolved_model_dir, variant) catch |err| {
                     const detail = qt.lastErrorAlloc(gpa) catch "";
                     defer if (detail.len > 0) gpa.free(detail);
-                    std.debug.print("qsrv: failed to open chat template variant '{s}' from '{s}' ({s}): {s}\n", .{ variant, parsed.model_dir, @errorName(err), detail });
+                    std.debug.print("qsrv: failed to open chat template variant '{s}' from '{s}' ({s}): {s}\n", .{ variant, resolved_model_dir, @errorName(err), detail });
                     std.process.exit(1);
                 };
                 chat_tpl_holder = qs.ChatTemplate.initQuicktok(&default_tpl.?, null);
                 template_status = .{ .available = &chat_tpl_holder };
             } else {
-                if (qt.Template.openModelDir(gpa, parsed.model_dir, null)) |tpl| {
+                if (qt.Template.openModelDir(gpa, resolved_model_dir, null)) |tpl| {
                     default_tpl = tpl;
-                    if (qt.Template.openModelDir(gpa, parsed.model_dir, "tool_use")) |tu_tpl| {
+                    if (qt.Template.openModelDir(gpa, resolved_model_dir, "tool_use")) |tu_tpl| {
                         tool_use_tpl = tu_tpl;
                     } else |tu_err| switch (tu_err) {
                         error.TemplateNotFound => {},
                         else => {
-                            std.debug.print("qsrv: failed to load tool_use chat template from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(tu_err) });
+                            std.debug.print("qsrv: failed to load tool_use chat template from '{s}' ({s})\n", .{ resolved_model_dir, @errorName(tu_err) });
                             std.process.exit(1);
                         },
                     }
@@ -347,7 +392,7 @@ pub fn main(init: std.process.Init) !void {
                     else => {
                         const detail = qt.lastErrorAlloc(gpa) catch "";
                         defer if (detail.len > 0) gpa.free(detail);
-                        std.debug.print("qsrv: failed to open chat template from '{s}' ({s}): {s}\n", .{ parsed.model_dir, @errorName(err), detail });
+                        std.debug.print("qsrv: failed to open chat template from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(err), detail });
                         std.process.exit(1);
                     },
                 }
@@ -360,7 +405,7 @@ pub fn main(init: std.process.Init) !void {
 
             const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
             const open_cfg: qs.OpenConfig = .{
-                .model_dir = parsed.model_dir,
+                .model_dir = resolved_model_dir,
                 .context = resolved.context,
                 .max_concurrent = resolved.max_concurrent,
                 .memory_budget = resolved.memoryBudgetBytes(),
@@ -370,7 +415,7 @@ pub fn main(init: std.process.Init) !void {
             };
 
             const diag_clock = qs.diag.Clock.monotonic();
-            const engine_lib_path: ?[]const u8 = if (std.mem.eql(u8, parsed.engine, "builtin"))
+            const engine_lib_path: ?[]const u8 = if (backend_res.is_builtin_engine)
                 null
             else
                 backend_res.engine_library_path orelse parsed.engine;
@@ -405,12 +450,12 @@ pub fn main(init: std.process.Init) !void {
 
             var diag_sink = qs.diag.LogSink.stderr();
             diag_sink.writeStartupReport(io, .{
-                .engine = engine_lib_path orelse parsed.engine,
+                .engine = engine_lib_path orelse backend_res.selected_engine_name orelse parsed.engine,
                 .sha256_hex = if (sha_opt) |*sh| sh[0..] else null,
                 .abi_version = host.table.version,
                 .name = qe.items(u8, host.info.name),
                 .version = qe.items(u8, host.info.version),
-                .model_dir = parsed.model_dir,
+                .model_dir = resolved_model_dir,
                 .context_window = host.info.context_window,
                 .max_concurrent = host.info.max_concurrent,
                 .caps = host.info.caps,

@@ -1421,7 +1421,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "saveSafetensorsImpl" },
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "SaveTarget.write" },
                 .name = "typed",
                 .count = 1,
                 .reason = "MLX-C caller-supplied safetensors output file path",
@@ -2713,6 +2713,13 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem libm math call",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/stock_fft.zig", .decl = "libm.hypotf" },
+                .name = "hypotf",
+                .count = 1,
+                .reason = "Apple libm hypotf, which std::abs(std::complex<float>) in stock MLX's CPU abs calls",
+                .remover = "none: non-filesystem libm math call",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/golden_tests.zig", .decl = "posix_c.symlink" },
                 .name = "symlink",
                 .count = 1,
@@ -2834,6 +2841,25 @@ pub const rows = [_]Row{
                     .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi", .prefixes = &.{"qd_"}, .allow_pub = true, .forbid_pub_container = true },
                     .{ .path = "packages/quickdevice/src/objc_pool.zig", .decl = "raw_pool", .prefixes = &.{"objc_"}, .allow_pub = false, .forbid_pub_container = true },
                     .{ .path = "src/plugin_boundary.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
+                    .{
+                        .path = "src/mlx_compat/linalg.zig",
+                        .decl = "accel",
+                        .prefixes = &.{
+                            "spotrf$", "dpotrf$",
+                            "sgetrf$", "dgetrf$",
+                            "sgetri$", "dgetri$",
+                            "strtri$", "dtrtri$",
+                            "sgeqrf$", "dgeqrf$",
+                            "sorgqr$", "dorgqr$",
+                            "sgesdd$", "dgesdd$", "cgesdd$",
+                            "ssyevd$", "dsyevd$", "cheevd$",
+                            "sgeev$", "dgeev$", "cgeev$",
+                            "cblas_sgemm$", "cblas_dgemm$",
+                            "_simd_log_f4", "_simd_log_d2", "_simd_exp_d2",
+                        },
+                        .allow_pub = false,
+                        .forbid_pub_container = true,
+                    },
                 },
             },
         },
@@ -2928,12 +2954,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
     try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (21 allow rows: 19 prior + libm.{pow,_simd_pow_d2} for host float64 power parity, 0 follow-up rows, 4 owner rows).
+    // FS-N5 whole-repo extern gate invariants (22 allow rows: 19 prior + libm.{pow,_simd_pow_d2} for host float64 power parity + libm.hypotf, 0 follow-up rows, 5 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
-    try std.testing.expectEqual(@as(usize, 4), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 21), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 5), fsn5_live.rule.extern_gate.owner_rows.len);
+    try std.testing.expectEqual(@as(usize, 22), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

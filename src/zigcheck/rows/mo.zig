@@ -90,13 +90,6 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runCumAxis" },
-                .name = "tg_x",
-                .count = 2,
-                .reason = "pre-existing cumprod launch cap clamped via pso.max_tg_threads in Runner.run; keep mlx.zig untouched here",
-                .remover = "mlx.zig threadgroup-owner follow-up",
-            },
-            .{
                 .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_fast_scaled_dot_product_attention_window.RunnerMasked2P2.run" },
                 .name = "dispatchThreadgroups",
                 .count = 1,

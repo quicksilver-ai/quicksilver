@@ -382,6 +382,13 @@ pub const MemoryLedger = struct {
         return prev_configured;
     }
 
+    /// The value the caller last configured, unclamped (what MLX's `get_memory_limit` returns).
+    pub fn configuredAllocLimitBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.configured_alloc_limit orelse self.alloc_ceiling;
+    }
+
     /// Resets caller-configured allocation limit back to `alloc_ceiling` on `Runtime` shutdown.
     pub fn resetAllocLimitToDefault(self: *MemoryLedger) void {
         _ = std.c.pthread_mutex_lock(&self.mu);

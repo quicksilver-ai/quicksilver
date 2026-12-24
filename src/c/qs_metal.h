@@ -50,6 +50,8 @@ QS_HIDDEN int qs_metal_test_is_debug_device(void* dev);
 QS_HIDDEN void* qs_device_default(void);
 QS_HIDDEN void qs_device_release(void* dev);
 QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap);
+QS_HIDDEN int qs_metal_start_capture(void* dev, const char* path);
+QS_HIDDEN void qs_metal_stop_capture(void* dev);
 
 QS_HIDDEN void* qs_queue_create(void* dev);
 QS_HIDDEN void qs_queue_release(void* queue);

@@ -60,6 +60,9 @@ pub const NamesOnlyInOwners = struct {
     /// When true, only function declarations (`fn <name>`) outside owners are forbidden;
     /// callers and `const` re-exports remain allowed everywhere.
     fn_decls_only: bool = false,
+    /// Optional method names (`<expr>.<name>(...)`, `T.<name>(...)`, `@field(<expr>, "<name>")(...)`)
+    /// forbidden outside owners without colliding with unrelated field accesses (e.g. `buf.raw`) or locals.
+    method_calls: []const []const u8 = &.{},
 };
 
 /// Inverted position-based rule: every occurrence of a listed field name (from `ast.collectNameTokens`)

@@ -116,6 +116,21 @@ fn Wrap(comptime name: []const u8, comptime f: anytype) type {
                 return raw.runApiCInt(name, f, .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 });
             }
         },
+        17 => struct {
+            pub fn call(a0: P[0].?, a1: P[1].?, a2: P[2].?, a3: P[3].?, a4: P[4].?, a5: P[5].?, a6: P[6].?, a7: P[7].?, a8: P[8].?, a9: P[9].?, a10: P[10].?, a11: P[11].?, a12: P[12].?, a13: P[13].?, a14: P[14].?, a15: P[15].?, a16: P[16].?) callconv(cc) R {
+                return raw.runApiCInt(name, f, .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16 });
+            }
+        },
+        18 => struct {
+            pub fn call(a0: P[0].?, a1: P[1].?, a2: P[2].?, a3: P[3].?, a4: P[4].?, a5: P[5].?, a6: P[6].?, a7: P[7].?, a8: P[8].?, a9: P[9].?, a10: P[10].?, a11: P[11].?, a12: P[12].?, a13: P[13].?, a14: P[14].?, a15: P[15].?, a16: P[16].?, a17: P[17].?) callconv(cc) R {
+                return raw.runApiCInt(name, f, .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17 });
+            }
+        },
+        19 => struct {
+            pub fn call(a0: P[0].?, a1: P[1].?, a2: P[2].?, a3: P[3].?, a4: P[4].?, a5: P[5].?, a6: P[6].?, a7: P[7].?, a8: P[8].?, a9: P[9].?, a10: P[10].?, a11: P[11].?, a12: P[12].?, a13: P[13].?, a14: P[14].?, a15: P[15].?, a16: P[16].?, a17: P[17].?, a18: P[18].?) callconv(cc) R {
+                return raw.runApiCInt(name, f, .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18 });
+            }
+        },
         else => @compileError("unsupported arity for " ++ name),
     };
 }
@@ -219,7 +234,6 @@ pub const dtype_rules = raw.dtype_rules;
 pub const array_format = raw.array_format;
 pub const host_f64_ops = raw.host_f64_ops;
 pub const stock_route = raw.stock_route;
-pub const stock_conv1d = raw.stock_conv1d;
 pub const stock_binary = raw.stock_binary;
 pub const stock_copy = raw.stock_copy;
 pub const stock_reduce = raw.stock_reduce;
@@ -712,7 +726,224 @@ pub const qsRowQmv = Wrap("qsRowQmv", raw.qsRowQmv).call;
 pub const qsAllocUninit = Wrap("qsAllocUninit", raw.qsAllocUninit).call;
 pub const qsGemmNtWiden = Wrap("qsGemmNtWiden", raw.qsGemmNtWiden).call;
 
+// Exports and helpers of the stock-kernel port (#1369).
+pub const stock_matmul_ext = raw.stock_matmul_ext;
+pub const random_ext = raw.random_ext;
+pub const ops_compositions = raw.ops_compositions;
+pub const linalg = raw.linalg;
+pub const stock_fft = raw.stock_fft;
+pub const stock_slicing = raw.stock_slicing;
+pub const mlx_fft_norm = raw.mlx_fft_norm;
+pub const mlx_fft_fftn = Wrap("mlx_fft_fftn", raw.mlx_fft_fftn).call;
+pub const mlx_fft_ifftn = Wrap("mlx_fft_ifftn", raw.mlx_fft_ifftn).call;
+pub const mlx_fft_rfftn = Wrap("mlx_fft_rfftn", raw.mlx_fft_rfftn).call;
+pub const mlx_fft_irfftn = Wrap("mlx_fft_irfftn", raw.mlx_fft_irfftn).call;
+pub const mlx_random_multivariate_normal = Wrap("mlx_random_multivariate_normal", raw.mlx_random_multivariate_normal).call;
+pub const mlx_linalg_cholesky = Wrap("mlx_linalg_cholesky", raw.mlx_linalg_cholesky).call;
+pub const mlx_linalg_cholesky_inv = Wrap("mlx_linalg_cholesky_inv", raw.mlx_linalg_cholesky_inv).call;
+pub const mlx_linalg_cross = Wrap("mlx_linalg_cross", raw.mlx_linalg_cross).call;
+pub const mlx_linalg_det = Wrap("mlx_linalg_det", raw.mlx_linalg_det).call;
+pub const mlx_linalg_eig = Wrap("mlx_linalg_eig", raw.mlx_linalg_eig).call;
+pub const mlx_linalg_eigh = Wrap("mlx_linalg_eigh", raw.mlx_linalg_eigh).call;
+pub const mlx_linalg_eigvals = Wrap("mlx_linalg_eigvals", raw.mlx_linalg_eigvals).call;
+pub const mlx_linalg_eigvalsh = Wrap("mlx_linalg_eigvalsh", raw.mlx_linalg_eigvalsh).call;
+pub const mlx_linalg_inv = Wrap("mlx_linalg_inv", raw.mlx_linalg_inv).call;
+pub const mlx_linalg_lu = Wrap("mlx_linalg_lu", raw.mlx_linalg_lu).call;
+pub const mlx_linalg_lu_factor = Wrap("mlx_linalg_lu_factor", raw.mlx_linalg_lu_factor).call;
+pub const mlx_linalg_norm = Wrap("mlx_linalg_norm", raw.mlx_linalg_norm).call;
+pub const mlx_linalg_norm_l2 = Wrap("mlx_linalg_norm_l2", raw.mlx_linalg_norm_l2).call;
+pub const mlx_linalg_norm_matrix = Wrap("mlx_linalg_norm_matrix", raw.mlx_linalg_norm_matrix).call;
+pub const mlx_linalg_pinv = Wrap("mlx_linalg_pinv", raw.mlx_linalg_pinv).call;
+pub const mlx_linalg_qr = Wrap("mlx_linalg_qr", raw.mlx_linalg_qr).call;
+pub const mlx_linalg_slogdet = Wrap("mlx_linalg_slogdet", raw.mlx_linalg_slogdet).call;
+pub const mlx_linalg_solve = Wrap("mlx_linalg_solve", raw.mlx_linalg_solve).call;
+pub const mlx_linalg_solve_triangular = Wrap("mlx_linalg_solve_triangular", raw.mlx_linalg_solve_triangular).call;
+pub const mlx_linalg_svd = Wrap("mlx_linalg_svd", raw.mlx_linalg_svd).call;
+pub const mlx_linalg_tri_inv = Wrap("mlx_linalg_tri_inv", raw.mlx_linalg_tri_inv).call;
+pub const mlx_allclose = Wrap("mlx_allclose", raw.mlx_allclose).call;
+pub const mlx_bartlett = Wrap("mlx_bartlett", raw.mlx_bartlett).call;
+pub const mlx_blackman = Wrap("mlx_blackman", raw.mlx_blackman).call;
+pub const mlx_concatenate = Wrap("mlx_concatenate", raw.mlx_concatenate).call;
+pub const mlx_count_nonzero = Wrap("mlx_count_nonzero", raw.mlx_count_nonzero).call;
+pub const mlx_count_nonzero_axes = Wrap("mlx_count_nonzero_axes", raw.mlx_count_nonzero_axes).call;
+pub const mlx_count_nonzero_axis = Wrap("mlx_count_nonzero_axis", raw.mlx_count_nonzero_axis).call;
+pub const mlx_einsum = Wrap("mlx_einsum", raw.mlx_einsum).call;
+pub const mlx_full_like = Wrap("mlx_full_like", raw.mlx_full_like).call;
+pub const mlx_hamming = Wrap("mlx_hamming", raw.mlx_hamming).call;
+pub const mlx_hanning = Wrap("mlx_hanning", raw.mlx_hanning).call;
+pub const mlx_identity = Wrap("mlx_identity", raw.mlx_identity).call;
+pub const mlx_inner = Wrap("mlx_inner", raw.mlx_inner).call;
+pub const mlx_isclose = Wrap("mlx_isclose", raw.mlx_isclose).call;
+pub const mlx_kron = Wrap("mlx_kron", raw.mlx_kron).call;
+pub const mlx_number_of_elements = Wrap("mlx_number_of_elements", raw.mlx_number_of_elements).call;
+pub const mlx_pad_symmetric = Wrap("mlx_pad_symmetric", raw.mlx_pad_symmetric).call;
+pub const mlx_stack = Wrap("mlx_stack", raw.mlx_stack).call;
+pub const mlx_tensordot = Wrap("mlx_tensordot", raw.mlx_tensordot).call;
+pub const mlx_tensordot_axis = Wrap("mlx_tensordot_axis", raw.mlx_tensordot_axis).call;
+pub const mlx_unique = Wrap("mlx_unique", raw.mlx_unique).call;
+pub const mlx_unstack = Wrap("mlx_unstack", raw.mlx_unstack).call;
+pub const mlx_unstack_axis = Wrap("mlx_unstack_axis", raw.mlx_unstack_axis).call;
+pub const mlx_vecdot = Wrap("mlx_vecdot", raw.mlx_vecdot).call;
+pub const stock_kernel = raw.stock_kernel;
+pub const stock_ternary = raw.stock_ternary;
+pub const stock_arange = raw.stock_arange;
+pub const stock_logsumexp = raw.stock_logsumexp;
+pub const stock_random = raw.stock_random;
+pub const stock_searchsorted = raw.stock_searchsorted;
+pub const stock_binary_two = raw.stock_binary_two;
+pub const stock_cross_entropy = raw.stock_cross_entropy;
+pub const stock_scan = raw.stock_scan;
+pub const stock_conv = raw.stock_conv;
+pub const stock_hadamard = raw.stock_hadamard;
+pub const stock_unary = raw.stock_unary;
+pub const stock_indexing = raw.stock_indexing;
+pub const stock_gated_delta = raw.stock_gated_delta;
+pub const stock_sdpa_blocked = raw.stock_sdpa_blocked;
+pub const mlx_fast_cuda_kernel = raw.mlx_fast_cuda_kernel;
+pub const mlx_fast_cuda_kernel_config = raw.mlx_fast_cuda_kernel_config;
+pub const mlx_io_reader = raw.mlx_io_reader;
+pub const mlx_io_writer = raw.mlx_io_writer;
+pub const mlx_io_vtable = raw.mlx_io_vtable;
+pub const RandomSequence = raw.RandomSequence;
+pub const LayoutFlags = raw.LayoutFlags;
+pub const TensorLayout = raw.TensorLayout;
+pub const LogicalMeta = raw.LogicalMeta;
+pub const LogicalBox = raw.LogicalBox;
+pub const ContiguityCheck = raw.ContiguityCheck;
+pub const checkContiguityLayout = raw.checkContiguityLayout;
+pub const isCpuStream = raw.isCpuStream;
+pub const makeComplexOrLogicalViewWithOffset = raw.makeComplexOrLogicalViewWithOffset;
+pub const logicalBoxFromArrPub = raw.logicalBoxFromArrPub;
+pub const assignLogicalResultPub = raw.assignLogicalResultPub;
+pub const arrFromLogicalPub = raw.arrFromLogicalPub;
+pub const allocGpuComplex64BoxWithLayout = raw.allocGpuComplex64BoxWithLayout;
+pub const allocGpuComplex64Box = raw.allocGpuComplex64Box;
+pub const allocGpuDeviceBoxWithLayout = raw.allocGpuDeviceBoxWithLayout;
+pub const ensureGpuComplex64Box = raw.ensureGpuComplex64Box;
+pub const makeHostComplex64Array = raw.makeHostComplex64Array;
+pub const encodeComplexOp = raw.encodeComplexOp;
+pub const mlx_device_info_get_keys = Wrap("mlx_device_info_get_keys", raw.mlx_device_info_get_keys).call;
+pub const mlx_stream_new_thread_unsafe = raw.mlx_stream_new_thread_unsafe;
+pub const mlx_synchronize_thread_local = Wrap("mlx_synchronize_thread_local", raw.mlx_synchronize_thread_local).call;
+pub const mlx_stream_get_index = Wrap("mlx_stream_get_index", raw.mlx_stream_get_index).call;
+pub const mlx_device_tostring = Wrap("mlx_device_tostring", raw.mlx_device_tostring).call;
+pub const mlx_stream_tostring = Wrap("mlx_stream_tostring", raw.mlx_stream_tostring).call;
+pub const mlx_cuda_is_available = Wrap("mlx_cuda_is_available", raw.mlx_cuda_is_available).call;
+pub const mlx_cuda_get_arch_list = Wrap("mlx_cuda_get_arch_list", raw.mlx_cuda_get_arch_list).call;
+pub const mlx_fast_cuda_kernel_new = WrapCheck("mlx_fast_cuda_kernel_new", isNullHandle, false, raw.mlx_fast_cuda_kernel_new).call;
+pub const mlx_fast_cuda_kernel_free = raw.mlx_fast_cuda_kernel_free;
+pub const mlx_fast_cuda_kernel_apply = Wrap("mlx_fast_cuda_kernel_apply", raw.mlx_fast_cuda_kernel_apply).call;
+pub const mlx_fast_cuda_kernel_config_new = raw.mlx_fast_cuda_kernel_config_new;
+pub const mlx_fast_cuda_kernel_config_free = raw.mlx_fast_cuda_kernel_config_free;
+pub const mlx_fast_cuda_kernel_config_set_grid = Wrap("mlx_fast_cuda_kernel_config_set_grid", raw.mlx_fast_cuda_kernel_config_set_grid).call;
+pub const mlx_fast_cuda_kernel_config_set_thread_group = Wrap("mlx_fast_cuda_kernel_config_set_thread_group", raw.mlx_fast_cuda_kernel_config_set_thread_group).call;
+pub const mlx_fast_cuda_kernel_config_set_init_value = Wrap("mlx_fast_cuda_kernel_config_set_init_value", raw.mlx_fast_cuda_kernel_config_set_init_value).call;
+pub const mlx_fast_cuda_kernel_config_set_verbose = Wrap("mlx_fast_cuda_kernel_config_set_verbose", raw.mlx_fast_cuda_kernel_config_set_verbose).call;
+pub const mlx_fast_cuda_kernel_config_add_output_arg = Wrap("mlx_fast_cuda_kernel_config_add_output_arg", raw.mlx_fast_cuda_kernel_config_add_output_arg).call;
+pub const mlx_fast_cuda_kernel_config_add_template_arg_int = Wrap("mlx_fast_cuda_kernel_config_add_template_arg_int", raw.mlx_fast_cuda_kernel_config_add_template_arg_int).call;
+pub const mlx_fast_cuda_kernel_config_add_template_arg_bool = Wrap("mlx_fast_cuda_kernel_config_add_template_arg_bool", raw.mlx_fast_cuda_kernel_config_add_template_arg_bool).call;
+pub const mlx_fast_cuda_kernel_config_add_template_arg_dtype = Wrap("mlx_fast_cuda_kernel_config_add_template_arg_dtype", raw.mlx_fast_cuda_kernel_config_add_template_arg_dtype).call;
+pub const mlx_get_memory_limit = Wrap("mlx_get_memory_limit", raw.mlx_get_memory_limit).call;
+pub const mlx_get_array_buffer_size = Wrap("mlx_get_array_buffer_size", raw.mlx_get_array_buffer_size).call;
+pub const mlx_vector_array_set = Wrap("mlx_vector_array_set", raw.mlx_vector_array_set).call;
+pub const mlx_vector_string_size = raw.mlx_vector_string_size;
+pub const mlx_vector_string_get = Wrap("mlx_vector_string_get", raw.mlx_vector_string_get).call;
+pub const mlx_io_reader_new = raw.mlx_io_reader_new;
+pub const mlx_io_reader_free = raw.mlx_io_reader_free;
+pub const mlx_io_writer_new = raw.mlx_io_writer_new;
+pub const mlx_io_writer_free = raw.mlx_io_writer_free;
+pub const mlx_save = Wrap("mlx_save", raw.mlx_save).call;
+pub const mlx_save_writer = Wrap("mlx_save_writer", raw.mlx_save_writer).call;
+pub const mlx_save_safetensors_writer = Wrap("mlx_save_safetensors_writer", raw.mlx_save_safetensors_writer).call;
+pub const mlx_load_safetensors_reader = Wrap("mlx_load_safetensors_reader", raw.mlx_load_safetensors_reader).call;
+pub const mlx_load_reader = Wrap("mlx_load_reader", raw.mlx_load_reader).call;
+pub const mlx_slice_dynamic = Wrap("mlx_slice_dynamic", raw.mlx_slice_dynamic).call;
+pub const mlx_matrix_transpose = Wrap("mlx_matrix_transpose", raw.mlx_matrix_transpose).call;
+pub const mlx_atleast_1d = Wrap("mlx_atleast_1d", raw.mlx_atleast_1d).call;
+pub const mlx_atleast_2d = Wrap("mlx_atleast_2d", raw.mlx_atleast_2d).call;
+pub const mlx_atleast_3d = Wrap("mlx_atleast_3d", raw.mlx_atleast_3d).call;
+pub const mlx_flip_axes = Wrap("mlx_flip_axes", raw.mlx_flip_axes).call;
+pub const mlx_flip_axis = Wrap("mlx_flip_axis", raw.mlx_flip_axis).call;
+pub const mlx_flip = Wrap("mlx_flip", raw.mlx_flip).call;
+pub const mlx_diff = Wrap("mlx_diff", raw.mlx_diff).call;
+pub const mlx_median_axis = Wrap("mlx_median_axis", raw.mlx_median_axis).call;
+pub const mlx_median = Wrap("mlx_median", raw.mlx_median).call;
+pub const mlx_tri = Wrap("mlx_tri", raw.mlx_tri).call;
+pub const mlx_diagonal = Wrap("mlx_diagonal", raw.mlx_diagonal).call;
+pub const mlx_diag = Wrap("mlx_diag", raw.mlx_diag).call;
+pub const mlx_trace_axes = Wrap("mlx_trace_axes", raw.mlx_trace_axes).call;
+pub const mlx_trace = Wrap("mlx_trace", raw.mlx_trace).call;
+pub const mlx_isposinf = Wrap("mlx_isposinf", raw.mlx_isposinf).call;
+pub const mlx_isneginf = Wrap("mlx_isneginf", raw.mlx_isneginf).call;
+pub const mlx_isinf = Wrap("mlx_isinf", raw.mlx_isinf).call;
+pub const mlx_nan_to_num = Wrap("mlx_nan_to_num", raw.mlx_nan_to_num).call;
+pub const mlx_tan = Wrap("mlx_tan", raw.mlx_tan).call;
+pub const mlx_arcsin = Wrap("mlx_arcsin", raw.mlx_arcsin).call;
+pub const mlx_arccos = Wrap("mlx_arccos", raw.mlx_arccos).call;
+pub const mlx_arctan = Wrap("mlx_arctan", raw.mlx_arctan).call;
+pub const mlx_sinh = Wrap("mlx_sinh", raw.mlx_sinh).call;
+pub const mlx_cosh = Wrap("mlx_cosh", raw.mlx_cosh).call;
+pub const mlx_arcsinh = Wrap("mlx_arcsinh", raw.mlx_arcsinh).call;
+pub const mlx_arccosh = Wrap("mlx_arccosh", raw.mlx_arccosh).call;
+pub const mlx_arctanh = Wrap("mlx_arctanh", raw.mlx_arctanh).call;
+pub const mlx_log10 = Wrap("mlx_log10", raw.mlx_log10).call;
+pub const mlx_reciprocal = Wrap("mlx_reciprocal", raw.mlx_reciprocal).call;
+pub const mlx_degrees = Wrap("mlx_degrees", raw.mlx_degrees).call;
+pub const mlx_radians = Wrap("mlx_radians", raw.mlx_radians).call;
+pub const mlx_trunc = Wrap("mlx_trunc", raw.mlx_trunc).call;
+pub const mlx_positive = Wrap("mlx_positive", raw.mlx_positive).call;
+pub const mlx_conjugate = Wrap("mlx_conjugate", raw.mlx_conjugate).call;
+pub const mlx_real = Wrap("mlx_real", raw.mlx_real).call;
+pub const mlx_imag = Wrap("mlx_imag", raw.mlx_imag).call;
+pub const mlx_arctan2 = Wrap("mlx_arctan2", raw.mlx_arctan2).call;
+pub const mlx_logical_xor = Wrap("mlx_logical_xor", raw.mlx_logical_xor).call;
+pub const mlx_argmin_axis = Wrap("mlx_argmin_axis", raw.mlx_argmin_axis).call;
+pub const mlx_argmin = Wrap("mlx_argmin", raw.mlx_argmin).call;
+pub const mlx_cummax = Wrap("mlx_cummax", raw.mlx_cummax).call;
+pub const mlx_cummin_axis = Wrap("mlx_cummin_axis", raw.mlx_cummin_axis).call;
+pub const mlx_cummin = Wrap("mlx_cummin", raw.mlx_cummin).call;
+pub const mlx_logcumsumexp_axis = Wrap("mlx_logcumsumexp_axis", raw.mlx_logcumsumexp_axis).call;
+pub const mlx_logcumsumexp = Wrap("mlx_logcumsumexp", raw.mlx_logcumsumexp).call;
+pub const mlx_scatter = Wrap("mlx_scatter", raw.mlx_scatter).call;
+pub const mlx_scatter_add = Wrap("mlx_scatter_add", raw.mlx_scatter_add).call;
+pub const mlx_scatter_max = Wrap("mlx_scatter_max", raw.mlx_scatter_max).call;
+pub const mlx_scatter_min = Wrap("mlx_scatter_min", raw.mlx_scatter_min).call;
+pub const mlx_scatter_prod = Wrap("mlx_scatter_prod", raw.mlx_scatter_prod).call;
+pub const mlx_masked_scatter = Wrap("mlx_masked_scatter", raw.mlx_masked_scatter).call;
+pub const mlx_partition_axis = Wrap("mlx_partition_axis", raw.mlx_partition_axis).call;
+pub const mlx_sort = Wrap("mlx_sort", raw.mlx_sort).call;
+pub const mlx_argsort = Wrap("mlx_argsort", raw.mlx_argsort).call;
+pub const mlx_partition = Wrap("mlx_partition", raw.mlx_partition).call;
+pub const mlx_argpartition = Wrap("mlx_argpartition", raw.mlx_argpartition).call;
+pub const mlx_conv2d = Wrap("mlx_conv2d", raw.mlx_conv2d).call;
+pub const mlx_conv3d = Wrap("mlx_conv3d", raw.mlx_conv3d).call;
+pub const mlx_conv_general = Wrap("mlx_conv_general", raw.mlx_conv_general).call;
+pub const mlx_conv_transpose1d = Wrap("mlx_conv_transpose1d", raw.mlx_conv_transpose1d).call;
+pub const mlx_conv_transpose2d = Wrap("mlx_conv_transpose2d", raw.mlx_conv_transpose2d).call;
+pub const mlx_conv_transpose3d = Wrap("mlx_conv_transpose3d", raw.mlx_conv_transpose3d).call;
+pub const mlx_hadamard_transform = Wrap("mlx_hadamard_transform", raw.mlx_hadamard_transform).call;
+pub const mlx_fft_fftshift = Wrap("mlx_fft_fftshift", raw.mlx_fft_fftshift).call;
+pub const mlx_fft_ifftshift = Wrap("mlx_fft_ifftshift", raw.mlx_fft_ifftshift).call;
+pub const mlx_fft_fftfreq = Wrap("mlx_fft_fftfreq", raw.mlx_fft_fftfreq).call;
+pub const mlx_fft_rfftfreq = Wrap("mlx_fft_rfftfreq", raw.mlx_fft_rfftfreq).call;
+pub const mlx_random_bernoulli = Wrap("mlx_random_bernoulli", raw.mlx_random_bernoulli).call;
+pub const mlx_random_truncated_normal = Wrap("mlx_random_truncated_normal", raw.mlx_random_truncated_normal).call;
+pub const mlx_random_gumbel = Wrap("mlx_random_gumbel", raw.mlx_random_gumbel).call;
+pub const mlx_random_laplace = Wrap("mlx_random_laplace", raw.mlx_random_laplace).call;
+pub const mlx_random_permutation_arange = Wrap("mlx_random_permutation_arange", raw.mlx_random_permutation_arange).call;
+pub const mlx_random_permutation = Wrap("mlx_random_permutation", raw.mlx_random_permutation).call;
+pub const mlx_searchsorted = Wrap("mlx_searchsorted", raw.mlx_searchsorted).call;
+pub const mlx_divmod = Wrap("mlx_divmod", raw.mlx_divmod).call;
+pub const mlx_fast_cross_entropy = Wrap("mlx_fast_cross_entropy", raw.mlx_fast_cross_entropy).call;
+pub const mlx_metal_set_metallib_path = Wrap("mlx_metal_set_metallib_path", raw.mlx_metal_set_metallib_path).call;
+pub const mlx_metal_start_capture = Wrap("mlx_metal_start_capture", raw.mlx_metal_start_capture).call;
+pub const mlx_metal_stop_capture = Wrap("mlx_metal_stop_capture", raw.mlx_metal_stop_capture).call;
+pub const testRunGatedDeltaNonNax = if (builtin.is_test) Wrap("testRunGatedDeltaNonNax", raw.testRunGatedDeltaNonNax).call else raw.testRunGatedDeltaNonNax;
+
 const infallible_cint_decls = [_][]const u8{
+    "mlx_fast_cuda_kernel_free",
+    "mlx_io_reader_free",
+    "mlx_io_writer_free",
     "_mlx_array_is_available",
     "_mlx_array_is_row_contiguous",
     "mlx_array_dim",
@@ -750,12 +981,18 @@ const infallible_cint_decls = [_][]const u8{
 const internal_helper_decls = [_][]const u8{
     "ErrFrame",
     "clearRecoveredError",
+    "failDeviceBox",
+    "failErr",
+    "failOp",
+    "failOpErr",
+    "failOpInner",
     "runApiCInt",
     "runApiCheck",
 };
 
 const test_only_cint_decls = [_][]const u8{
     "testRunBlockedSdpaD512",
+    "testRunGatedDeltaNonNax",
 };
 
 fn inList(list: []const []const u8, name: []const u8) bool {

@@ -454,7 +454,7 @@ fn dispatchSingleBlockAuthorized(
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(.kg_elem_mlx_sort).source,
+        metal_units.get(.kg_ops_mlx_sort).source,
         plan.fnNameZ(),
         .mlx_stock,
         &.none,
@@ -554,7 +554,7 @@ fn dispatchMultiBlockAuthorized(
     plan: *const SortPlan,
     ticket: anytype,
 ) ext.Error!void {
-    const unit_src = metal_units.get(.kg_elem_mlx_sort).source;
+    const unit_src = metal_units.get(.kg_ops_mlx_sort).source;
     const pso_sort = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.fnNameZ(), .mlx_stock, &.none);
     const pso_part = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.partNameZ(), .mlx_stock, &.none);
     const pso_merge = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.mergeNameZ(), .mlx_stock, &.none);

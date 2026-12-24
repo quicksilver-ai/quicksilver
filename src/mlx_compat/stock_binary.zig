@@ -10,7 +10,7 @@
 //!    - `collapse_contiguous_dims` (`mlx/backend/common/utils.cpp:20-82`)
 //!    - `get_kernel_name` (`mlx/backend/metal/binary.cpp:21-64`)
 //!    - `get_block_dims_common` (`mlx/backend/common/utils.cpp:126-153`)
-//! 2. Separate kernel-mapping & encoding step (`mapStockBinaryUnit`, `encodeBinary`) that maps
+//! 2. Separate kernel-mapping & encoding step (`hasStockKernel`, `encodeBinary`) that maps
 //!    Stock's chosen kernel name to its vendored Metal unit and validates via `op_contract`.
 
 const std = @import("std");
@@ -44,6 +44,9 @@ pub const BinaryOp = enum {
     nan_equal,
     logical_and,
     logical_or,
+    /// Two outputs: planned and encoded by `stock_binary_two.zig`.
+    divmod,
+    arctan2,
     // Prebuilt fused compiled activations (`qs_mlx_compiled_{act,extra}.metal`, #1351)
     fused_swiglu,
     fused_swiglu_f32,
@@ -78,6 +81,8 @@ pub const BinaryOp = enum {
             .nan_equal => "NaNEqual",
             .logical_and => "LogicalAnd",
             .logical_or => "LogicalOr",
+            .divmod => "DivMod",
+            .arctan2 => "ArcTan2",
             .fused_swiglu => "FusedSwiglu",
             .fused_swiglu_f32 => "FusedSwigluF32",
             .fused_geglu => "FusedGeglu",
@@ -118,6 +123,7 @@ pub const BinaryOp = enum {
             12 => .left_shift,
             13 => .right_shift,
             14 => .bitwise_or,
+            15 => .arctan2,
             else => null,
         };
     }
@@ -380,7 +386,6 @@ pub fn get_kernel_name(
 pub const BinaryPlan = struct {
     op: BinaryOp,
     dt: ext.DType,
-    unit: metal_units.UnitId,
     bopt: BinaryOpType,
     large: bool,
     wpt: u32,
@@ -394,75 +399,31 @@ pub const BinaryPlan = struct {
     }
 };
 
-/// Map a Stock MLX binary op + dtype to the vendored Metal unit that owns its instantiations.
-/// Returns `null` if the op/dtype combination is not vendored in `packages/groups/elem`.
-pub fn mapStockBinaryUnit(op: BinaryOp, dt: ext.DType) ?metal_units.UnitId {
-    if (op.isFusedCompiled()) {
-        return switch (dt) {
-            .float16, .float32, .bfloat16 => if (op == .fused_swiglu_f32) .kg_elem_mlx_compiled_extra else .kg_elem_mlx_compiled_act,
-            else => null,
-        };
-    }
-    if (op.isCompareOrLogical()) {
-        if (op == .nan_equal) {
-            return switch (dt) {
-                .float16, .float32, .bfloat16 => .kg_elem_mlx_binary_cmp,
-                else => null,
-            };
-        }
-        if (op == .logical_and or op == .logical_or) {
-            return if (dt == .bool_) .kg_elem_mlx_binary_cmp else null;
-        }
-        return .kg_elem_mlx_binary_cmp;
-    }
-    return switch (dt) {
-        .float16, .float32, .bfloat16 => switch (op) {
-            .bitwise_and, .bitwise_or, .bitwise_xor, .left_shift, .right_shift => null,
-            else => .kg_elem_mlx_binary_float,
-        },
-        .bool_ => switch (op) {
-            .logaddexp, .left_shift, .right_shift => null,
-            else => .kg_elem_mlx_binary_int,
-        },
-        else => switch (op) {
-            .logaddexp => null,
-            else => .kg_elem_mlx_binary_int,
-        },
+/// The dtypes stock instantiates per op (`mlx/backend/metal/kernels/binary.metal:74-110`), complex64 aside.
+pub fn hasStockKernel(op: BinaryOp, dt: ext.DType) bool {
+    const float = dt == .float16 or dt == .float32 or dt == .bfloat16;
+    return switch (op) {
+        .nan_equal, .logaddexp, .arctan2 => float,
+        .fused_swiglu_f32 => dt == .float16 or dt == .bfloat16,
+        .fused_swiglu, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => float,
+        .logical_and, .logical_or => dt == .bool_,
+        .bitwise_and, .bitwise_or, .bitwise_xor => !float,
+        .left_shift, .right_shift => !float and dt != .bool_,
+        .divmod => false, // two outputs: `binary_two.metal`
+        else => true,
     };
 }
 
-/// Derive `ArrayLayout` relative to a dense row-contiguous output of shape `shape`.
-/// A tensor whose broadcasted strides match row-major `out` strides on all dims > 1 is
-/// `row_contiguous` with `data_size == total`; a tensor with all 0 strides on dims > 1 is
-/// scalar (`data_size == 1`). Any non-row-contiguous or partial-broadcast operand is marked
-/// non-contiguous here because Quicksilver materializes `out` as dense row-contiguous (whereas
-/// Stock's `set_binary_op_output_data` can propagate non-row-contiguous/broadcast strides onto
-/// `out`), so Stage 2 routes those layouts through Stock's `General` kernels (`g1`/`g2`/`g3`/`gn2`).
-fn layoutForRowContigOut(
-    shape: []const i32,
-    strides: []const i64,
-    total: u64,
-) ArrayLayout {
-    var is_scalar = true;
-    var is_row_contig = true;
-    var exp: i64 = 1;
-    var d = shape.len;
-    while (d > 0) {
-        d -= 1;
-        const dim = shape[d];
-        if (dim > 1) {
-            if (strides[d] != 0) is_scalar = false;
-            if (strides[d] != exp) is_row_contig = false;
-            exp *= dim;
-        }
-    }
-    if (is_scalar) {
-        return .{ .data_size = 1, .contiguous = true, .row_contiguous = true, .col_contiguous = true };
-    }
-    if (is_row_contig) {
-        return .{ .data_size = total, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
-    }
-    return .{ .data_size = total, .contiguous = false, .row_contiguous = false, .col_contiguous = false };
+/// Which input gives the output its strides, data_size and flags. Stock MLX v0.33.0
+/// `set_binary_op_output_data` (`mlx/backend/common/binary.h:41-97`); a donated input gives the same layout.
+pub const OutputLayoutFrom = enum { a, b, row_contiguous };
+
+pub fn outputLayoutFrom(bopt: BinaryOpType) OutputLayoutFrom {
+    return switch (bopt) {
+        .ScalarScalar, .VectorScalar, .VectorVector => .a,
+        .ScalarVector => .b,
+        .General => .row_contiguous,
+    };
 }
 
 pub fn planBinary(
@@ -472,18 +433,23 @@ pub fn planBinary(
     shape: []const i32,
     a_strides: []const i64,
     b_strides: []const i64,
-    total: u32,
+    a_layout: ArrayLayout,
+    b_layout: ArrayLayout,
+    out_size: u32,
 ) ?BinaryPlan {
-    const unit = mapStockBinaryUnit(op, dt) orelse return null;
+    if (!hasStockKernel(op, dt)) return null;
 
-    const a_layout = layoutForRowContigOut(shape[0..ndim], a_strides[0..ndim], total);
-    const b_layout = layoutForRowContigOut(shape[0..ndim], b_strides[0..ndim], total);
     const bopt = get_binary_op_type(a_layout, b_layout);
+    // Elements the kernel writes: the output's data_size.
+    const total: u32 = switch (outputLayoutFrom(bopt)) {
+        .a => std.math.cast(u32, a_layout.data_size) orelse return null,
+        .b => std.math.cast(u32, b_layout.data_size) orelse return null,
+        .row_contiguous => out_size,
+    };
 
     var plan: BinaryPlan = .{
         .op = op,
         .dt = dt,
-        .unit = unit,
         .bopt = bopt,
         .large = false,
         .wpt = 1,
@@ -629,8 +595,8 @@ fn stockBinaryContract(comptime op: BinaryOp, comptime dt: ext.DType) op_contrac
                 .rank = op_contract.Rank.any,
                 .dtypes = op_contract.DTypeSet.only(out_dt),
                 .dtype_as = null,
-                .layout = .init(.{ .stock = .row_contiguous }),
-                .extent = .exact,
+                .layout = .init(.{ .stock = .strided }), // a contiguous input gives the output its strides
+                .extent = .at_least,
                 .in_place_with = null,
             },
         }),
@@ -662,7 +628,7 @@ fn encodeBinaryWithContract(
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(plan.unit).source,
+        metal_units.get(if (comptime op == .fused_swiglu_f32) .kg_ops_mlx_compiled_extra else if (comptime op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_binary).source,
         plan.fnNameZ(),
         math_mode,
         &.none,
@@ -731,7 +697,7 @@ pub fn encodeBinary(
     switch (plan.op) {
         inline else => |comptime_op| switch (plan.dt) {
             inline else => |comptime_dt| {
-                if (comptime mapStockBinaryUnit(comptime_op, comptime_dt) != null) {
+                if (comptime hasStockKernel(comptime_op, comptime_dt)) {
                     return encodeBinaryWithContract(comptime_op, comptime_dt, ctx, enc, at, bt, out_t, plan);
                 }
                 return ext.Error.UnsupportedOperation;

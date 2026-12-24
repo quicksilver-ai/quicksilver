@@ -4,7 +4,7 @@
 //!
 //! Pure decision module: knows nothing about GPU buffers, encoders, or Metal pipelines.
 //! Matches recorded elementwise tapes against the fixed prebuilt activation table
-//! (`packages/groups/elem/kernels/qs_mlx_compiled_act.metal`).
+//! (`packages/groups/ops/kernels/qs_mlx_compiled_act.metal`).
 
 const std = @import("std");
 const ext = @import("../ext/root.zig");

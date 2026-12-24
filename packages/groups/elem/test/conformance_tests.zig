@@ -102,18 +102,26 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
 
     // 119 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal,
     // qs_matmul_gen_{bf16,f32,f16} with #1369 and qs_elem_rope_{bf16,f32} with #1371),
-    // plus 6 arange kernels for the integer dtypes stock MLX accepts, plus 5 binary kernels for
+    // plus 5 binary kernels for
     // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
-    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
-    // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
+    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190), minus 4 legacy hand-written
     // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369), minus
     // 15 legacy copy/cast/fill/slice kernels replaced by stock MLX v0.33.0 copy.h (#1369),
     // 9 legacy bitonic/argsort kernels replaced by stock MLX v0.33.0 sort.metal (#1369), and minus
-    // 2 legacy conv1d kernels replaced by stock MLX v0.33.0 conv1d (#1369).
-    try std.testing.expectEqual(@as(usize, 78), total_entries);
+    // 3 quantize, 2 legacy conv1d and 20 indexing kernels replaced by stock MLX v0.33.0 (#1369), minus 4 qs_where and 5
+    // qs_arange kernels replaced by its ternary and arange kernels, and minus the random sampler and
+    // categorical kernels, composed from MLX's own as stock does, and minus the
+    // 5 qs_cum_axis kernels replaced by its scan.metal (#1369), and minus the 4
+    // qs_dyn_slice_update kernels replaced by its copy.metal + compute_dynamic_offset (#1369).
+    try std.testing.expectEqual(@as(usize, 28), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_dyn_slice_update_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_where_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_arange_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_threefry_gen") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_random_categorical") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_argsort_small") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_bitonic_init") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_bitonic_step_global") == null);
@@ -138,8 +146,32 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u16x4") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_quantize_affine_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_quantize_affine_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_quantize_affine_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_conv1d_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_conv1d_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_axis_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_axis_u16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_axis_u32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_axis_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_along_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_along_u16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_along_u32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_take_along_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_gather_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_gather_u16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_gather_u32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_gather_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_put_along_clear") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_put_along_claim") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_put_along_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_put_along_u16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_put_along_u32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_scatter_add_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_scatter_add_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_scatter_add_i32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_cum_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_bf16") == null);
@@ -172,11 +204,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
 
-    // Single-owner header tracking (#1364): `inlineErfinv` appends `qs_erfinv.h` in the same splice step.
+    // Single-owner header tracking (#1364): every static unit records its inlined headers at assembly time.
     try std.testing.expectEqual(@as(usize, 1), kg_elem.UNARY_BINARY_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.UNARY_BINARY_HEADERS[0].path);
-    try std.testing.expectEqual(@as(usize, 2), kg_elem.INDEX_SORT_QUANT_HEADERS.len);
+    try std.testing.expectEqual(@as(usize, 1), kg_elem.INDEX_SORT_QUANT_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.INDEX_SORT_QUANT_HEADERS[0].path);
-    try std.testing.expectEqualStrings("packages/groups/elem/kernels/qs_erfinv.h", kg_elem.INDEX_SORT_QUANT_HEADERS[1].path);
-    try std.testing.expect(std.mem.indexOf(u8, kg_elem.INDEX_SORT_QUANT_MSL, kg_elem.INDEX_SORT_QUANT_HEADERS[1].source) != null);
 }

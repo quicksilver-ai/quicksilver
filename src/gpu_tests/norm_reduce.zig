@@ -884,9 +884,8 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
 }
 
 // ============================================================================
-// #667 quickgroup-elem Slice 3a (#653): 7 previously untested reduction/scan
-// kernels (qs_reduce_axis_{u32,i64,u64}, qs_argmax_axis_{bf16,i32},
-// qs_cum_axis_{bf16,i32})
+// #667 quickgroup-elem Slice 3a (#653): 7 previously untested reductions
+// and scans (reduce, argmax and cumsum/cummax axis ops)
 // ============================================================================
 
 fn elemSlice3EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
@@ -1232,7 +1231,7 @@ test "gpu: #667 qs_elem_slice3 argmax_axis (bf16, i32) multi-pass + tie-break + 
     try case.finish();
 }
 
-test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum + cummax exact" {
+test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum (i32) + cummax exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -1246,17 +1245,13 @@ test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum + cummax 
     const I: usize = @intCast(d.I);
     const total = O * R * I;
 
-    // 1. qs_cum_axis_bf16 (cumsum + cummax across all 4 reverse/inclusive combinations).
+    // 1. bf16 cummax across all 4 reverse/inclusive combinations. MLX's bf16 cumsum rounds every
+    // partial sum, so scripts/abi/parity-cases.tsv compares it with stock instead.
     {
-        const host_sum = try std.testing.allocator.alloc(u16, total);
-        defer std.testing.allocator.free(host_sum);
         const host_max = try std.testing.allocator.alloc(u16, total);
         defer std.testing.allocator.free(host_max);
-        const deltas = [_]f32{ 1.5, 0.25, 1.25, -0.5, 2.0, 0.75, 1.0 };
         for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
             const lane = o * I + inn;
-            const dl = deltas[(r * 3 + lane) % deltas.len];
-            host_sum[(o * R + r) * I + inn] = qs.f32ToBf16(dl);
             const mv: f32 = if (lane == 1)
                 -30.0 + @as(f32, @floatFromInt((r * 17 + 5) % 41)) * 0.5
             else
@@ -1267,39 +1262,12 @@ test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum + cummax 
         host_max[(0 * R + (R - 1)) * I + 0] = qs.f32ToBf16(24.0);
         host_max[(1 * R + 270) * I + 2] = qs.f32ToBf16(31.25);
 
-        const arr_sum = try case.mlxInput("cum_bf_sum", .bfloat16, &.{ d.O, d.R, d.I }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u16 = host_sum },
-        });
         const arr_max = try case.mlxInput("cum_bf_max", .bfloat16, &.{ d.O, d.R, d.I }, .{
             .layout = .packed_no_contract,
             .set = .{ .literal_u16 = host_max },
         });
 
         for ([_]bool{ false, true }) |rev| for ([_]bool{ true, false }) |incl| {
-            {
-                var out = m.mlx_array_new();
-                defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cumsum_axis(&out, arr_sum.mlx_arr.?, 1, rev, incl, m.mlx_optional_dtype.none(), s));
-                const got = try elemSlice3EvalAndRead(u16, out, total);
-                for (0..O) |o| for (0..I) |inn| {
-                    var acc: f32 = 0.0;
-                    for (0..R) |step| {
-                        const k = if (rev) (R - 1 - step) else step;
-                        const idx = (o * R + k) * I + inn;
-                        const x = qs.bf16ToF32(host_sum[idx]);
-                        const ref_f: f32 = if (incl) blk: {
-                            acc += x;
-                            break :blk acc;
-                        } else blk: {
-                            const prev = acc;
-                            acc += x;
-                            break :blk prev;
-                        };
-                        try std.testing.expectEqual(qs.f32ToBf16(ref_f), got[idx]);
-                    }
-                };
-            }
             {
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
@@ -1326,7 +1294,7 @@ test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum + cummax 
         };
     }
 
-    // 2. qs_cum_axis_i32 (cumsum + cummax across all 4 reverse/inclusive combinations).
+    // 2. int32 (cumsum + cummax across all 4 reverse/inclusive combinations).
     {
         const host = try std.testing.allocator.alloc(i32, total);
         defer std.testing.allocator.free(host);

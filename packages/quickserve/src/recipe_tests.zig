@@ -959,8 +959,9 @@ test "S4 B3: --use-generation-config layers per-field default < generation_confi
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // CLI dispatch accepts --use-generation-config + --model on `qsrv recipe show` and fails closed without --model.
-    try std.testing.expectError(error.MissingModel, qs.cli.parseCommand(&.{ "recipe", "show", "--use-generation-config" }));
+    // CLI dispatch accepts --use-generation-config with or without --model (omitted --model resolves via qpk #1455).
+    const show_auto = try qs.cli.parseCommand(&.{ "recipe", "show", "--use-generation-config" });
+    try std.testing.expect(show_auto == .recipe_show and show_auto.recipe_show.use_generation_config and !show_auto.recipe_show.model_set);
     const show_cmd = try qs.cli.parseCommand(&.{ "recipe", "show", "--model", "/tmp/m", "--use-generation-config", "--json" });
     try std.testing.expect(show_cmd == .recipe_show);
     try std.testing.expect(show_cmd.recipe_show.use_generation_config);
@@ -2132,5 +2133,368 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         defer aw.deinit();
         try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_clamp);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "clamped from 500000 MiB to device alloc_ceiling") != null);
+    }
+}
+
+test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a terminal, explicit name/path, and no persistence" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+
+    // 0 packages (missing .quickpack/) — off TTY and on TTY both fail closed naming the exact qpk command.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk add hf://") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install") != null);
+    }
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install") != null);
+    }
+
+    // 0 packages (.quickpack/ exists, empty weights/) — fails closed with qpk command.
+    try tmp.dir.createDirPath(io, "proj/.quickpack/weights");
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), ".quickpack/weights/") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk add hf://") != null);
+    }
+
+    // 1 package — auto-selected both off TTY and on TTY without prompting.
+    try tmp.dir.createDirPath(io, "proj/.quickpack/weights/qwen4_hint8");
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expect(res.from_qpk);
+        try std.testing.expectEqualStrings("qwen4_hint8", res.package_name.?);
+        const exp = try std.fmt.allocPrint(gpa, "{s}/.quickpack/weights/qwen4_hint8", .{proj_dir});
+        defer gpa.free(exp);
+        try std.testing.expectEqualStrings(exp, res.model_dir);
+    }
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4_hint8", res.package_name.?);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    }
+
+    // >1 packages — non-TTY fails closed listing all found packages; TTY prompts and saves nothing.
+    try tmp.dir.createDirPath(io, "proj/.quickpack/weights/alpha_w");
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelChoiceNeeded, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "alpha_w") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4_hint8") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--model") != null);
+    }
+    {
+        var r1 = std.Io.Reader.fixed("2\n");
+        var aw1: std.Io.Writer.Allocating = .init(gpa);
+        defer aw1.deinit();
+        var res1 = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = .{ .reader = &r1, .writer = &aw1.writer, .is_tty = true },
+        }, null);
+        defer res1.deinit(gpa);
+        try std.testing.expect(res1.from_qpk);
+        try std.testing.expectEqualStrings("qwen4_hint8", res1.package_name.?);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "Installed weight packages:") != null);
+
+        // Picker saves nothing: a second call still prompts (non-TTY fails closed again, TTY prompts again).
+        try std.testing.expectError(error.ModelChoiceNeeded, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, null));
+        var r2 = std.Io.Reader.fixed("1\n");
+        var aw2: std.Io.Writer.Allocating = .init(gpa);
+        defer aw2.deinit();
+        var res2 = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = .{ .reader = &r2, .writer = &aw2.writer, .is_tty = true },
+        }, null);
+        defer res2.deinit(gpa);
+        try std.testing.expectEqualStrings("alpha_w", res2.package_name.?);
+    }
+
+    // Explicit bare package name resolves from .quickpack/weights/; unknown bare name fails closed naming found packs.
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = "alpha_w",
+            .picker = null,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expect(res.from_qpk);
+        try std.testing.expectEqualStrings("alpha_w", res.package_name.?);
+    }
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.NotInstalled, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = "missing_w",
+            .picker = null,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "alpha_w") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4_hint8") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install") != null);
+    }
+
+    // Explicit filesystem path bypasses qpk lookup unchanged.
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = "./local_weights",
+            .picker = null,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.from_qpk);
+        try std.testing.expect(res.package_name == null);
+        try std.testing.expectEqualStrings("./local_weights", res.model_dir);
+    }
+}
+
+test "qpk model engine lookup (#1455): 0, 1, >1 models on and off a terminal, root kind:model, explicit builtin override, and no persistence" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+
+    var gpu_metal = try qd.testProfile(gpa, .{
+        .name = "apple-m5",
+        .vendor = qd.Vendor.apple,
+        .arch = qd.Arch.arm64,
+        .os = qd.Os.macos,
+        .gpu_family = "apple10",
+        .endpoints = @as([]const []const u8, &.{"metal"}),
+    }, .host);
+    defer gpu_metal.deinit(gpa);
+    var gpus = [_]qd.ProbedGpu{
+        .{ .id = "apple-gpu-0", .profile = gpu_metal, .endpoints = &.{"metal"} },
+    };
+    const host: qd.HostProbe = .{
+        .host_profile = gpu_metal,
+        .gpus = &gpus,
+    };
+
+    // 0 installed models (no .quickpack/) -> falls back to builtin on and off TTY.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.is_builtin_engine);
+        try std.testing.expect(res.engine_library_path == null);
+    }
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.is_builtin_engine);
+    }
+
+    // 1 matching model in .quickpack/models/ (plus a non-matching cuda-only model) -> auto-selects matching model.
+    try tmp.dir.createDirPath(io, "proj/.quickpack/models/qwen4/zig-out/lib");
+    try tmp.dir.createDirPath(io, "proj/.quickpack/models/cuda_only");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/qwen4/quickpack.yaml",
+        .data = "package:\n  name: qwen4\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libqwen4.dylib\n    symbol: qs_engine_v1\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/qwen4/zig-out/lib/libqwen4.dylib",
+        .data = "macho",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/cuda_only/quickpack.yaml",
+        .data = "package:\n  name: cuda_only\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda:\n    library: libcuda.so\n",
+    });
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
+        try std.testing.expect(std.mem.endsWith(u8, res.engine_library_path.?, "/.quickpack/models/qwen4/zig-out/lib/libqwen4.dylib"));
+    }
+
+    // Explicit `--engine builtin` overrides installed .quickpack/models/.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = true,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.is_builtin_engine);
+        try std.testing.expect(res.engine_library_path == null);
+    }
+
+    // >1 matching models in .quickpack/models/ -> non-TTY fails closed listing all names; TTY prompts and saves nothing.
+    try tmp.dir.createDirPath(io, "proj/.quickpack/models/alpha_model/zig-out/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/alpha_model/quickpack.yaml",
+        .data = "package:\n  name: alpha_model\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libalpha.dylib\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/alpha_model/zig-out/lib/libalpha.dylib",
+        .data = "macho",
+    });
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.EngineChoiceNeeded, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "alpha_model") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--engine") != null);
+    }
+    {
+        var r1 = std.Io.Reader.fixed("2\n");
+        var aw1: std.Io.Writer.Allocating = .init(gpa);
+        defer aw1.deinit();
+        var res1 = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r1, .writer = &aw1.writer, .is_tty = true },
+        });
+        defer res1.deinit(gpa);
+        try std.testing.expect(!res1.is_builtin_engine);
+        try std.testing.expectEqualStrings("qwen4", res1.selected_engine_name.?);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "Installed model engines:") != null);
+
+        // Picker saves nothing: non-TTY still fails closed and a second TTY call prompts again.
+        try std.testing.expectError(error.EngineChoiceNeeded, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+        }));
+        var r2 = std.Io.Reader.fixed("1\n");
+        var aw2: std.Io.Writer.Allocating = .init(gpa);
+        defer aw2.deinit();
+        var res2 = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r2, .writer = &aw2.writer, .is_tty = true },
+        });
+        defer res2.deinit(gpa);
+        try std.testing.expectEqualStrings("alpha_model", res2.selected_engine_name.?);
+    }
+
+    // Root `kind: model` quickpack.yaml (running bare `qsrv` inside a model package checkout).
+    try tmp.dir.createDirPath(io, "root_pkg/zig-out/lib");
+    const root_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/root_pkg", .{&tmp.sub_path});
+    defer gpa.free(root_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root_pkg/quickpack.yaml",
+        .data = "package:\n  name: qwen4\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libqwen4.dylib\n",
+    });
+    // Missing built library fails closed with `qpk build` hint.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.NotInstalled, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = root_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk build") != null);
+    }
+    // Once built, bare `qsrv` auto-picks root dylib and loads root recipes without duplicate conflict.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root_pkg/zig-out/lib/libqwen4.dylib",
+        .data = "macho",
+    });
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = root_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings(root_dir, res.engine_package_dir.?);
+        try std.testing.expect(std.mem.endsWith(u8, res.engine_library_path.?, "/zig-out/lib/libqwen4.dylib"));
     }
 }

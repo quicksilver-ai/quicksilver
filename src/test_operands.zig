@@ -133,6 +133,13 @@ pub const OwnedTensor = struct {
     }
 };
 
+/// A packed `mlx_array` with the given values, for tests whose expected result is written out by hand.
+/// complex64 takes two floats per element.
+pub fn mlxValues(vals: []const f32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
+    std.debug.assert(dt == .float32 or dt == .complex64);
+    return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), dt);
+}
+
 pub fn allocOut(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedTensor {
     const n = numElems(shape);
     const nbytes = @max(@as(usize, 16), n * dt.byteSize());

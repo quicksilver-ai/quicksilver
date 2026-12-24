@@ -1893,6 +1893,7 @@ test "#1028: Stock-compatible clamping in setAllocLimitReturningPrevious and set
     // Attempting to raise above alloc_ceiling (e.g. 1000 GiB) succeeds & returns 16 GiB, but stays clamped to 480 GiB!
     try std.testing.expectEqual(@as(u64, 16 * gib), f.ledger.setAllocLimitReturningPrevious(1000 * gib));
     try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.effectiveAllocLimitBytes());
+    try std.testing.expectEqual(@as(u64, 1000 * gib), f.ledger.configuredAllocLimitBytes()); // what mlx_get_memory_limit returns
     // Next call sees the stored 1000 GiB as previous configured value (Stock MLX parity).
     try std.testing.expectEqual(@as(u64, 1000 * gib), f.ledger.setAllocLimitReturningPrevious(64 * gib));
     try std.testing.expectEqual(@as(u64, 64 * gib), f.ledger.effectiveAllocLimitBytes());
