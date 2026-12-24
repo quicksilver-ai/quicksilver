@@ -2905,8 +2905,83 @@ const RuntimeOwner = struct {
 const RuntimeLease = RuntimeOwner.Lease;
 
 threadlocal var tls_in_plugin_deinit: u32 = 0;
-var g_gpu_stream_token: u8 = 1;
-var g_cpu_stream_token: u8 = 2;
+/// What an `mlx_stream` handle points to. Every GPU stream runs on Quicksilver's one timeline; a stream only
+/// has its own identity, as in stock (`mlx/stream.cpp`). Like stock's, streams live until the process ends.
+const StreamToken = struct {
+    cpu: bool,
+    index: c_int,
+    next: ?*StreamToken = null,
+    /// The streams a thread-local handle has given out, one per thread; null for a plain stream.
+    per_thread: ?*ThreadStream = null,
+
+    const ThreadStream = struct { thread: std.Thread.Id, stream: *StreamToken, next: ?*ThreadStream };
+
+    /// Held for `next`, `per_thread` and `count`.
+    var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var gpu0: StreamToken = .{ .cpu = false, .index = 0, .next = &cpu0 };
+    var cpu0: StreamToken = .{ .cpu = true, .index = 1 };
+    var all: *StreamToken = &gpu0;
+    var count: c_int = 2;
+    var first_taken: [2]std.atomic.Value(bool) = @splat(.init(false));
+    threadlocal var defaults: [2]?*StreamToken = @splat(null);
+
+    fn of(s: mlx_stream) ?*StreamToken {
+        return @ptrCast(@alignCast(s.ctx));
+    }
+    fn handle(self: *StreamToken) mlx_stream {
+        return .{ .ctx = @ptrCast(self) };
+    }
+    fn first(cpu: bool) *StreamToken {
+        return if (cpu) &cpu0 else &gpu0;
+    }
+
+    /// A stream no other caller has. Out of memory gives the device's first stream, which runs the same work.
+    fn create(cpu: bool) *StreamToken {
+        const t = std.heap.c_allocator.create(StreamToken) catch return first(cpu);
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        t.* = .{ .cpu = cpu, .index = count, .next = all };
+        count += 1;
+        all = t;
+        return t;
+    }
+
+    /// The calling thread's default stream. The first thread that asks gets the device's first stream.
+    fn default(cpu: bool) *StreamToken {
+        const slot = &defaults[@intFromBool(cpu)];
+        if (slot.*) |t| return t;
+        const t = if (first_taken[@intFromBool(cpu)].swap(true, .monotonic)) create(cpu) else first(cpu);
+        slot.* = t;
+        return t;
+    }
+
+    /// `null` when `s` is not a handle this library made.
+    fn known(s: mlx_stream) ?*StreamToken {
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        var cur: ?*StreamToken = all;
+        while (cur) |t| : (cur = t.next) if (@as(?*anyopaque, @ptrCast(t)) == s.ctx) return t;
+        return null;
+    }
+
+    /// The calling thread's stream of thread-local handle `self`.
+    fn forThisThread(self: *StreamToken) *StreamToken {
+        const me = std.Thread.getCurrentId();
+        {
+            _ = std.c.pthread_mutex_lock(&mu);
+            defer _ = std.c.pthread_mutex_unlock(&mu);
+            var cur = self.per_thread;
+            while (cur) |n| : (cur = n.next) if (n.thread == me) return n.stream;
+        }
+        const n = std.heap.c_allocator.create(ThreadStream) catch return first(self.cpu);
+        const t = create(self.cpu);
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        n.* = .{ .thread = me, .stream = t, .next = self.per_thread };
+        self.per_thread = n;
+        return t;
+    }
+};
 var g_gpu_device_token: u8 = 1;
 var g_cpu_device_token: u8 = 2;
 var g_default_dev_type: mlx_device_type = .gpu;
@@ -3246,6 +3321,38 @@ const LazyQuantGroup = struct {
     }
 };
 
+/// Slice updates of an array something else still held at the first call. They run together at the
+/// first use, as MLX runs them at the eval, so a holder that is gone by then no longer forces a copy.
+const LazySliceUpdate = struct {
+    const Item = struct {
+        upd: *ArrayBox,
+        start: [ext.types.MAX_DIMS]c_int = @splat(0),
+        stop: [ext.types.MAX_DIMS]c_int = @splat(0),
+        strides: [ext.types.MAX_DIMS]c_int = @splat(1),
+    };
+
+    src: *ArrayBox,
+    items: std.ArrayListUnmanaged(Item) = .empty,
+
+    /// Takes a reference on `upd`.
+    fn append(self: *LazySliceUpdate, upd: *ArrayBox, start: [*]const c_int, stop: [*]const c_int, strides: [*]const c_int) ext.Error!void {
+        const nd: usize = self.src.meta().ndim;
+        var item = Item{ .upd = upd };
+        @memcpy(item.start[0..nd], start[0..nd]);
+        @memcpy(item.stop[0..nd], stop[0..nd]);
+        @memcpy(item.strides[0..nd], strides[0..nd]);
+        self.items.append(std.heap.c_allocator, item) catch return ext.Error.OutOfMemory;
+        upd.retain();
+    }
+
+    fn release(self: *const LazySliceUpdate) void {
+        for (self.items.items) |item| item.upd.release();
+        var items = self.items;
+        items.deinit(std.heap.c_allocator);
+        self.src.release();
+    }
+};
+
 const LazyInitSpec = struct {
     in_progress: bool = false,
     op: union(enum) {
@@ -3261,6 +3368,7 @@ const LazyInitSpec = struct {
         compile_node: struct { tape: *CompileTape, node_idx: u16 },
         compile_arg: struct { tape: *CompileTape, arg_idx: u8, backing: *ArrayBox },
         file_load: FileLoadSpec,
+        slice_update: LazySliceUpdate,
     },
 
     fn deinit(self: *LazyInitSpec) void {
@@ -3288,6 +3396,7 @@ const LazyInitSpec = struct {
                 ca.backing.release();
             },
             .file_load => |fl| fl.file.release(),
+            .slice_update => |u| u.release(),
         }
     }
 };
@@ -5119,6 +5228,7 @@ fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ex
             break :blk ca.backing;
         },
         .file_load => |fl| materializeOneFileLoad(dims, dt, fl),
+        .slice_update => |*u| materializeSliceUpdate(u),
     };
 }
 
@@ -5186,7 +5296,7 @@ fn materializeQuantSlot(group: *LazyQuantGroup, slot: u8) ext.Error!*ArrayBox {
 }
 
 pub inline fn isCpuStream(s: mlx_stream) bool {
-    return s.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_stream_token));
+    return (StreamToken.of(s) orelse return false).cpu;
 }
 
 pub fn makeComplexOrLogicalViewWithOffset(
@@ -7442,11 +7552,11 @@ pub fn mlx_device_info_get_keys(keys: *mlx_vector_string, info: mlx_device_info)
 }
 
 pub fn mlx_default_gpu_stream_new() callconv(.c) mlx_stream {
-    return .{ .ctx = @ptrCast(&g_gpu_stream_token) };
+    return StreamToken.default(false).handle();
 }
 
 pub fn mlx_default_cpu_stream_new() callconv(.c) mlx_stream {
-    return .{ .ctx = @ptrCast(&g_cpu_stream_token) };
+    return StreamToken.default(true).handle();
 }
 
 pub fn mlx_stream_new() callconv(.c) mlx_stream {
@@ -7454,10 +7564,7 @@ pub fn mlx_stream_new() callconv(.c) mlx_stream {
 }
 
 pub fn mlx_stream_new_device(dev: mlx_device) callconv(.c) mlx_stream {
-    if (dev.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_device_token))) {
-        return mlx_default_cpu_stream_new();
-    }
-    return mlx_default_gpu_stream_new();
+    return StreamToken.create(dev.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_device_token))).handle();
 }
 
 pub fn mlx_stream_set(dst: *mlx_stream, src: mlx_stream) callconv(.c) c_int {
@@ -7470,7 +7577,7 @@ pub fn mlx_stream_equal(lhs: mlx_stream, rhs: mlx_stream) callconv(.c) bool {
 }
 
 pub fn mlx_stream_get_device(dev: *mlx_device, stream: mlx_stream) callconv(.c) c_int {
-    if (stream.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_stream_token))) {
+    if (isCpuStream(stream)) {
         dev.* = mlx_device_new_type(.cpu, 0);
     } else {
         dev.* = mlx_device_new_type(.gpu, 0);
@@ -7484,8 +7591,7 @@ pub fn mlx_stream_free(_: mlx_stream) callconv(.c) c_int {
 
 pub const mlx_stream_thread_local = extern struct { ctx: ?*anyopaque = null };
 
-/// Stock makes a distinct stream per thread. Quicksilver has one stream per device, so a
-/// thread-local stream is that device's stream on every thread, as mlx_stream_new_device returns.
+/// Gives each thread its own stream (`mlx_stream_from_thread_local`), as stock does.
 pub fn mlx_stream_thread_local_new(dev: mlx_device) callconv(.c) mlx_stream_thread_local {
     return .{ .ctx = mlx_stream_new_device(dev).ctx };
 }
@@ -7501,11 +7607,11 @@ pub fn mlx_stream_thread_local_free(_: mlx_stream_thread_local) callconv(.c) c_i
 
 pub fn mlx_stream_from_thread_local(res: *mlx_stream, tls: mlx_stream_thread_local) callconv(.c) c_int {
     if (tls.ctx == null) return failErr("[stream_from_thread_local] the thread-local stream handle is empty");
-    res.* = .{ .ctx = tls.ctx };
+    res.* = StreamToken.of(.{ .ctx = tls.ctx }).?.forThisThread().handle();
     return 0;
 }
 
-/// Quicksilver has one stream per device, so this is that stream too.
+/// Every Quicksilver stream may be used from any thread.
 pub fn mlx_stream_new_thread_unsafe(dev: mlx_device) callconv(.c) mlx_stream {
     return mlx_stream_new_device(dev);
 }
@@ -7515,10 +7621,9 @@ pub fn mlx_synchronize_thread_local(tls: mlx_stream_thread_local) callconv(.c) c
     return mlx_synchronize(.{ .ctx = tls.ctx });
 }
 
-/// The GPU stream is 0 and the CPU stream 1, the order stock creates them in a GPU program.
+/// The first GPU stream is 0 and the first CPU stream 1, the order stock creates them in a GPU program.
 pub fn mlx_stream_get_index(index: *c_int, stream: mlx_stream) callconv(.c) c_int {
-    if (stream.ctx == null) return failErr("expected a non-empty mlx_stream");
-    index.* = if (streamOnGpuDevice(stream)) 0 else 1;
+    index.* = (StreamToken.of(stream) orelse return failErr("expected a non-empty mlx_stream")).index;
     return 0;
 }
 
@@ -7528,8 +7633,9 @@ pub fn mlx_device_tostring(str: *mlx_string, dev: mlx_device) callconv(.c) c_int
 }
 
 pub fn mlx_stream_tostring(str: *mlx_string, stream: mlx_stream) callconv(.c) c_int {
-    if (stream.ctx == null) return failErr("expected a non-empty mlx_stream");
-    return setString(str, if (streamOnGpuDevice(stream)) "Stream(Device(gpu, 0), 0)" else "Stream(Device(cpu, 0), 1)");
+    const t = StreamToken.of(stream) orelse return failErr("expected a non-empty mlx_stream");
+    var buf: [48]u8 = undefined;
+    return setString(str, std.fmt.bufPrintSentinel(&buf, "Stream(Device({s}, 0), {d})", .{ if (t.cpu) "cpu" else "gpu", t.index }, 0) catch unreachable);
 }
 
 /// There is no CUDA device: stock's no_cuda build (`mlx/backend/cuda/no_cuda.cpp`).
@@ -7594,7 +7700,7 @@ pub fn noGpuBackend() bool {
 }
 
 pub fn streamOnGpuDevice(s: mlx_stream) bool {
-    return s.ctx != @as(?*anyopaque, @ptrCast(&g_cpu_stream_token));
+    return !isCpuStream(s);
 }
 
 pub fn streamIsGpu(s: mlx_stream) bool {
@@ -9759,6 +9865,21 @@ fn finishCompileTape(
                     out_kind[oi] = .{ .const_box = ob };
                     out_len = oi + 1;
                 }
+            }
+        }
+    }
+
+    if (cb.shapeless and outputs_cacheable) {
+        // A shapeless plan runs for other shapes. An array the trace made may have this call's shape
+        // (`zeros_like(x)`), so a plan that holds one is traced again on each call.
+        for (out_kind[0..out_len]) |k| if (k == .const_box) {
+            outputs_cacheable = false;
+        };
+        for (tape.nodes[0..tape.node_len]) |n| {
+            const held = [_]struct { box: ?*ArrayBox, arg: ?u8 }{ .{ .box = n.raw_a, .arg = n.arg_a }, .{ .box = n.raw_b, .arg = n.arg_b } };
+            for (held) |h| {
+                const b = h.box orelse continue;
+                if (h.arg == null and tape.findNode(b) == null and b.meta().elemCount() != 1) outputs_cacheable = false;
             }
         }
     }
@@ -12393,10 +12514,18 @@ fn tryReshapeLayout(in: TensorLayout, new_dims: []const i32) ?TensorLayout {
 
 // ── Shape, View & Movement Ops ───────────────────────────────────────────────
 
+/// The input itself, for an operation that has nothing to do. MLX returns it before it looks at the
+/// dtype or the stream, so a float64 array passes on a GPU stream too.
+fn returnInput(comptime op: []const u8, res: *mlx_array, a: mlx_array) c_int {
+    const src = logicalBoxFromArr(op, a) orelse return failOp(op, "null array handle", &.{a});
+    if (src.isEmpty()) return failOp(op, "empty array", &.{a});
+    src.requireViewable() catch |e| return failOpErr(op, e, &.{a});
+    return mlx_array_set(res, a);
+}
+
 pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_reshape", a) orelse return failOp("mlx_reshape", "null array handle", &.{a});
     if (src.isEmpty() or shape_num > ext.types.MAX_DIMS) return failOp("mlx_reshape", "empty array", &.{a});
-    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[reshape] float64 is not supported on the GPU");
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var infer_idx: ?usize = null;
     var prod: usize = 1;
@@ -12422,6 +12551,8 @@ pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_
         return failOp("mlx_reshape", "incompatible reshape", &.{a});
     }
 
+    if (std.mem.eql(i32, dims[0..shape_num], src.meta().shapeSlice())) return returnInput("mlx_reshape", res, a);
+    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[reshape] float64 is not supported on the GPU");
     if (tryReshapeLayout(src.layout(), dims[0..shape_num])) |reshaped| {
         const view = makeLogicalView(src, reshaped) catch |err_val| return failOpErr("mlx_reshape", err_val, &.{a});
         assignLogicalResult(res, view);
@@ -12514,6 +12645,7 @@ pub fn mlx_moveaxis(res: *mlx_array, a: mlx_array, source: c_int, destination: c
 pub fn mlx_expand_dims_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_expand_dims_axes", a) orelse return failOp("mlx_expand_dims_axes", "null array handle", &.{a});
     if (src.isEmpty()) return failOp("mlx_expand_dims_axes", "empty array", &.{a});
+    if (axes_num == 0) return returnInput("mlx_expand_dims_axes", res, a);
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[expand_dims] float64 is not supported on the GPU");
     const in_nd: usize = src.meta().ndim;
     if (axes_num > ext.types.MAX_DIMS - in_nd) return failErr("[expand_dims] the result has more dimensions than Quicksilver stores");
@@ -12556,6 +12688,7 @@ pub fn mlx_expand_dims(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream
 pub fn mlx_squeeze_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_squeeze_axes", a) orelse return failOp("mlx_squeeze_axes", "null array handle", &.{a});
     if (src.isEmpty()) return failOp("mlx_squeeze_axes", "empty array", &.{a});
+    if (axes_num == 0) return returnInput("mlx_squeeze_axes", res, a);
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[squeeze] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     var dropped: [ext.types.MAX_DIMS]bool = @splat(false);
@@ -12607,7 +12740,6 @@ pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
 pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_broadcast_to", a) orelse return failOp("mlx_broadcast_to", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[broadcast_to] float64 is not supported on the GPU");
     if (shape_num > ext.types.MAX_DIMS) return failErr("[broadcast_to] the shape has more dimensions than Quicksilver stores");
     if (shape_num < src.meta().ndim) return failErr("[broadcast_to] cannot broadcast an array into a shape of fewer dimensions");
     var target_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
@@ -12622,6 +12754,8 @@ pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, s
             if (sd != target_d and sd != 1) return failErr("[broadcast_to] the array's shape cannot be broadcast into the shape");
         }
     }
+    if (std.mem.eql(i32, target_dims[0..shape_num], src.meta().shapeSlice())) return returnInput("mlx_broadcast_to", res, a);
+    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[broadcast_to] float64 is not supported on the GPU");
     const new_layout = broadcastLayout(src.layout(), target_dims[0..shape_num]);
     const view = makeLogicalView(src, new_layout) catch |err_val| return failOpErr("mlx_broadcast_to", err_val, &.{a});
     assignLogicalResult(res, view);
@@ -12761,8 +12895,8 @@ pub fn mlx_roll_axes(
 ) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_roll_axes", a) orelse return failDeviceBox("mlx_roll_axes", a);
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[roll] float64 is not supported on the GPU");
     if (axes_num == 0) return mlx_array_set(res, a);
+    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[roll] float64 is not supported on the GPU");
     if (shift_num < axes_num) return failErr("[roll] At least one shift value per axis is required.");
     const ap = axes orelse return failErr("axes pointer is null");
     const sp = shift orelse return failErr("shift pointer is null");
@@ -12891,6 +13025,7 @@ pub fn mlx_as_strided(
 pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_view", a) orelse return failOp("mlx_view", "null array handle", &.{a});
     if (src.isEmpty()) return failOp("mlx_view", "empty array", &.{a});
+    if (src.meta().dtype == dtype) return returnInput("mlx_view", res, a);
     if (src.meta().dtype == .float64 or dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[view] float64 is not supported on the GPU");
         const base_box = ensureContiguousLogical(src) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
@@ -12999,22 +13134,47 @@ pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) 
     }
     const dev_src = src.asDevice("view") orelse return failDeviceBox("mlx_view", src.toArray());
     const new_dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    const base_box = ensureContiguousBox(dev_src) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    defer base_box.release();
-    const old_bs = base_box.meta().dtype.byteSize();
+    const old_bs = dev_src.meta().dtype.byteSize();
     const new_bs = new_dt.byteSize();
-    var dims = base_box.meta().shape;
-    const nd = base_box.meta().ndim;
+    var l = dev_src.layout();
+    const nd: usize = l.ndim;
     if (nd == 0) {
         if (old_bs != new_bs) return failOp("mlx_view", "invalid argument", &.{a});
     } else {
-        const last_bytes = @as(usize, @intCast(dims[nd - 1])) * old_bs;
+        const last_bytes = @as(usize, @intCast(l.shape[nd - 1])) * old_bs;
         if ((last_bytes % new_bs) != 0) return failOp("mlx_view", "invalid argument", &.{a});
-        dims[nd - 1] = @intCast(last_bytes / new_bs);
+        l.shape[nd - 1] = @intCast(last_bytes / new_bs);
     }
-    const nt = base_box.viewBaseTensor().reinterpretDType(dims[0..nd], new_dt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    const view = makeViewBox(base_box, nt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
-    assignResult(res, view);
+    // Stock's View::eval_gpu (primitives.cpp:492): share the buffer, with its strides, when the item size stays,
+    // when it shrinks over a contiguous last axis, or when the array is row contiguous, and the byte offset is a
+    // multiple of the new item size. Only a larger item can miss that offset.
+    var share = old_bs == new_bs or (new_bs < old_bs and l.strides[nd - 1] == 1) or l.flags.row_contiguous;
+    if (share and new_bs > old_bs) {
+        dev_src.materializeIfLazy() catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+        share = dev_src.viewBaseTensor().byteOffset() % new_bs == 0;
+    }
+    if (!share) {
+        const base_box = copyBoxContiguous(dev_src) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+        defer base_box.release();
+        const nt = base_box.viewBaseTensor().reinterpretDType(l.shape[0..nd], new_dt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+        assignResult(res, makeViewBox(base_box, nt) catch |err_val| return failOpErr("mlx_view", err_val, &.{a}));
+        return 0;
+    }
+    if (old_bs != new_bs) {
+        for (l.strides[0 .. nd - 1]) |*st| st.* = @divTrunc(st.* * @as(i64, @intCast(old_bs)), @as(i64, @intCast(new_bs)));
+        if (new_bs < old_bs) l.strides[nd - 1] = 1;
+        l.data_size = l.data_size * old_bs / new_bs;
+        // The last axis's size can change contiguity.
+        const c = checkContiguityLayout(l.shapeSlice(), l.stridesSlice());
+        l.flags.row_contiguous = c.row_contiguous;
+        l.flags.col_contiguous = c.col_contiguous;
+        if (c.row_contiguous or c.col_contiguous) {
+            l.flags.contiguous = true;
+            l.data_size = l.elemCount();
+        }
+    }
+    const view = makeLogicalViewWithOffset(src, l, dtype, 0) catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
+    assignLogicalResult(res, view);
     return 0;
 }
 
@@ -13097,7 +13257,6 @@ pub fn mlx_slice(
 ) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_slice", a) orelse return failDeviceBox("mlx_slice", a);
     if (src.isEmpty()) return failOp("mlx_slice", "invalid argument", &.{a});
-    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     if (start_num != nd or stop_num != nd or strides_num != nd) return failOp("mlx_slice", "invalid argument", &.{a});
     if (nd == 0) {
@@ -13148,6 +13307,8 @@ pub fn mlx_slice(
         }
     }
 
+    if (!any_neg_step and std.mem.eql(i32, out_shape[0..nd], src.meta().shapeSlice())) return returnInput("mlx_slice", res, a);
+    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice] float64 is not supported on the GPU");
     var byte_delta: isize = 0;
     if (!is_empty) {
         byte_delta = std.math.cast(isize, @as(i128, elem_off) * @as(i128, src.meta().byteSize())) orelse
@@ -13246,6 +13407,18 @@ pub fn mlx_slice_update(
         const out_empty = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
         assignResult(res, out_empty);
         return 0;
+    }
+    if (res.ctx != null and res.ctx == src_arr.ctx and !full_overwrite and tls_compile_scope == null and tls_session == null) {
+        if (appendSliceUpdate(src, upd, st_p, sp_p, sr_p)) return 0;
+        if (src.mat_state.load(.acquire) != 0) {
+            // A source made only now belongs to nobody else, so it needs no second buffer.
+            src.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+            if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
+        }
+        if (deferSliceUpdate(src, upd, st_p, sp_p, sr_p)) |lazy| {
+            assignResult(res, lazy);
+            return 0;
+        }
     }
     // Broadcast `upd` to `slice_dims` via stock MLX `broadcast()` (`broadcasting.cpp:15`),
     // zeroing strides on size-1 input axes whenever shapes differ.
@@ -13849,6 +14022,7 @@ fn concatenateHostF64(res: *mlx_array, items: []const mlx_array, ax: usize, s: m
 pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return failOp("mlx_concatenate_axis", "null handle", &.{})));
     if (vec.items.items.len == 0) return failOp("mlx_concatenate_axis", "invalid argument", &.{});
+    if (vec.items.items.len == 1) return returnInput("mlx_concatenate_axis", res, vec.items.items[0]);
     materializeFileLoadArrs(vec.items.items) catch |e| return failOpErr("mlx_concatenate_axis", e, &.{});
     {
         var any_complex64 = false;
@@ -14057,9 +14231,93 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     return 0;
 }
 
+/// True when `box` is the only handle on all of one pooled buffer. A lazy array (`zeros`, `random`)
+/// becomes a view of the buffer it was filled into, so a whole view of a buffer nobody else holds counts too.
+fn ownsPooledBufferAlone(box: *ArrayBox) bool {
+    if (box.mat_state.load(.acquire) != 0 or box.refCount() != 1) return false;
+    return switch (box.storage) {
+        .pooled_buf => true,
+        .view_of => |v| v.rel_byte_offset == 0 and v.parent.storage == .pooled_buf and v.parent.refCount() == 1 and
+            v.parent.meta().nbytes() == box.meta().nbytes(),
+        else => false,
+    };
+}
+
+/// Runs deferred slice updates: in place when the spec is the last holder of the source, otherwise into one copy.
+fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
+    const nd: usize = u.src.meta().ndim;
+    const items = u.items.items;
+    const first = &items[0];
+    var box: *ArrayBox = undefined;
+    if (sliceUpdateDonated(arrFromBox(u.src), arrFromBox(first.upd), &first.start, nd, &first.stop, nd, &first.strides, nd, .{ .ctx = null })) {
+        // Hand on the buffer itself, so repeated updates do not stack one view on another.
+        box = switch (u.src.storage) {
+            .view_of => |v| if (std.mem.eql(i32, v.parent.meta().shapeSlice(), u.src.meta().shapeSlice()) and
+                v.parent.meta().dtype == u.src.meta().dtype) v.parent else u.src,
+            else => u.src,
+        };
+        box.retain();
+    } else {
+        box = try copyBoxForWrite(u.src);
+        errdefer box.release();
+        try applySliceUpdate(box, first, nd);
+    }
+    errdefer box.release();
+    for (items[1..]) |*item| try applySliceUpdate(box, item, nd);
+    return box;
+}
+
+fn applySliceUpdate(dst: *ArrayBox, item: *const LazySliceUpdate.Item, nd: usize) ext.Error!void {
+    if (mlx_slice_update_inplace(arrFromBox(dst), arrFromBox(item.upd), &item.start, nd, &item.stop, nd, &item.strides, nd, .{ .ctx = null }) != 0) return ext.Error.UnsupportedOperation;
+}
+
+/// Leaves the update for the first use when only another holder of `src`'s buffer keeps it from being
+/// written in place. `upd` has `src`'s dtype and broadcasts into the slice. Returns null to run it now.
+fn deferSliceUpdate(src: *ArrayBox, upd: *ArrayBox, start: [*]const c_int, stop: [*]const c_int, strides: [*]const c_int) ?*ArrayBox {
+    if (src.mat_state.load(.acquire) != 0 or !src.meta().isRowContiguous() or upd.rootBox() == src.rootBox()) return null;
+    const parent = switch (src.storage) {
+        .pooled_buf => src,
+        .view_of => |v| if (v.rel_byte_offset == 0 and v.parent.storage == .pooled_buf and v.parent.meta().nbytes() == src.meta().nbytes()) v.parent else return null,
+        else => return null,
+    };
+    if (src.refCount() == 1 and parent.refCount() == 1) return null;
+    for (strides[0..src.meta().ndim]) |step| if (step <= 0) return null;
+    upd.materializeIfLazy() catch return null;
+
+    var u = LazySliceUpdate{ .src = src };
+    src.retain();
+    u.append(upd, start, stop, strides) catch {
+        u.release();
+        return null;
+    };
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch {
+        u.release();
+        return null;
+    };
+    spec.* = .{ .op = .{ .slice_update = u } };
+    return makeLazyInitBox(src.meta().shapeSlice(), src.meta().dtype, spec) catch {
+        spec.deinit();
+        return null;
+    };
+}
+
+/// Adds an update to an array whose earlier updates still wait, when nothing else holds that array.
+fn appendSliceUpdate(src: *ArrayBox, upd: *ArrayBox, start: [*]const c_int, stop: [*]const c_int, strides: [*]const c_int) bool {
+    if (src.mat_state.load(.acquire) == 0 or src.refCount() != 1 or upd.rootBox() == src) return false;
+    for (strides[0..src.meta().ndim]) |step| if (step <= 0) return false;
+    upd.materializeIfLazy() catch return false;
+    _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+    if (src.mat_state.load(.acquire) == 0 or src.storage != .lazy_init) return false;
+    const spec = src.storage.lazy_init;
+    if (spec.in_progress or spec.op != .slice_update) return false;
+    spec.op.slice_update.append(upd, start, stop, strides) catch return false;
+    return true;
+}
+
 /// Writes the update into `src_arr`'s own buffer and returns true when nothing else can see the
-/// old value: `src_arr` is the only owner (`refCount == 1`, so no view and no second handle) of a
-/// row-contiguous `.pooled_buf` with no foreign holds, and `update_arr` does not alias it.
+/// old value: `src_arr` alone owns a row-contiguous pooled buffer (`ownsPooledBufferAlone`) with no
+/// foreign holds, and `update_arr` does not alias it.
 /// Otherwise writes nothing and returns false.
 fn sliceUpdateDonated(
     src_arr: mlx_array,
@@ -14074,9 +14332,9 @@ fn sliceUpdateDonated(
 ) bool {
     const src = deviceBoxFromArr("slice_update", src_arr) orelse return false;
     const upd = deviceBoxFromArr("slice_update", update_arr) orelse return false;
-    if (src.storage != .pooled_buf or src.refCount() != 1 or !src.meta().isRowContiguous()) return false;
+    if (!ownsPooledBufferAlone(src) or !src.meta().isRowContiguous()) return false;
     const st = src.outputTensor();
-    if (upd.rootBox() == src) return false;
+    if (upd.rootBox() == src.rootBox()) return false;
     if (!upd.isLazy() and st.mtlBuf() != null and upd.outputTensor().mtlBuf() == st.mtlBuf()) return false;
     if (st.owner) |own| if (own.foreignCount() > 0) return false;
     if (mlx_slice_update_inplace(
@@ -14110,6 +14368,8 @@ pub fn qsSliceUpdateDonate(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
+    // Updates that still wait run first: the array they leave belongs to `src_arr` alone.
+    if (deviceBoxFromArr("slice_update", src_arr)) |src| src.materializeIfLazy() catch |e| return failOpErr("qsSliceUpdateDonate", e, &.{src_arr});
     if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) {
         assignRetained(res, deviceBoxFromArr("qsSliceUpdateDonate", src_arr).?);
         return 0;
@@ -14183,7 +14443,6 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
 pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_flatten", a) orelse return failOp("mlx_flatten", "null array handle", &.{a});
     if (src.isEmpty()) return failErr("the array handle is empty");
-    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flatten] float64 is not supported on the GPU");
     const nd: c_int = @intCast(src.meta().ndim);
     if (nd == 0) return mlx_reshape(res, a, &[_]c_int{1}, 1, s);
     const start = @max(0, start_axis + (if (start_axis < 0) nd else 0));
@@ -14192,6 +14451,7 @@ pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c
     if (start >= nd) return failErr("[flatten] Invalid start_axis for the array's dimensions.");
     if (end < 0) return failErr("[flatten] Invalid end_axis for the array's dimensions.");
     if (start == end) return mlx_array_set(res, a);
+    if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flatten] float64 is not supported on the GPU");
     var dims: [ext.types.MAX_DIMS]c_int = undefined;
     var n: usize = 0;
     var d: c_int = 0;
@@ -14429,6 +14689,7 @@ pub fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: 
 }
 
 pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num: usize, s: mlx_stream) callconv(.c) c_int {
+    if (reps_num > 0 and reps_num <= mlx_array_ndim(arr) and reps != null and std.mem.allEqual(c_int, reps.?[0..reps_num], 1)) return mlx_array_set(res, arr);
     const src = complexOrDeviceBoxFromArr(arr) orelse return failDeviceBox("mlx_tile", arr);
     if (src.isEmpty() or reps_num > ext.types.MAX_DIMS) return failOp("mlx_tile", "empty array", &.{arr});
     const out_nd: usize = @max(@as(usize, src.meta().ndim), reps_num);
@@ -14514,6 +14775,7 @@ pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num
 }
 
 pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    if (repeats == 1 and normAxis(axis, mlx_array_ndim(arr)) != null) return mlx_array_set(res, arr);
     const src = complexOrDeviceBoxFromArr(arr) orelse return failDeviceBox("mlx_repeat_axis", arr);
     if (src.isEmpty() or repeats < 0) return failOp("mlx_repeat_axis", "invalid argument", &.{arr});
     const nd: usize = src.meta().ndim;
@@ -14524,7 +14786,6 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
         out_dims[ax] = 0;
         return mlx_zeros(res, if (nd > 0) &out_dims else null, nd, src.meta().dtype, s);
     }
-    if (repeats == 1) return mlx_array_set(res, arr);
     const wide: i64 = @as(i64, src.meta().shape[ax]) * repeats;
     const out_dim = std.math.cast(c_int, wide) orelse return failShapeDim("repeat", wide);
     var exp_arr = mlx_array_new();
@@ -17288,21 +17549,13 @@ pub fn mlx_clip(res: *mlx_array, a: mlx_array, a_min: mlx_array, a_max: mlx_arra
     var cur = mlx_array_new();
     defer _ = mlx_array_free(cur);
     if (mlx_array_set(&cur, a) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-    if (deviceBoxFromArr("clip", a_min)) |mb| {
-        if (mb.storage != .empty) {
-            var tmp = mlx_array_new();
-            defer _ = mlx_array_free(tmp);
-            if (mlx_maximum(&tmp, cur, a_min, s) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-            if (mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-        }
-    }
-    if (deviceBoxFromArr("clip", a_max)) |mb| {
-        if (mb.storage != .empty) {
-            var tmp = mlx_array_new();
-            defer _ = mlx_array_free(tmp);
-            if (mlx_minimum(&tmp, cur, a_max, s) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-            if (mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
-        }
+    for ([_]mlx_array{ a_min, a_max }, [_]bool{ true, false }) |bound, lower| {
+        // A bound of any dtype is applied or the call fails.
+        if (!isGiven(bound)) continue;
+        var tmp = mlx_array_new();
+        defer _ = mlx_array_free(tmp);
+        const rc = if (lower) mlx_maximum(&tmp, cur, bound, s) else mlx_minimum(&tmp, cur, bound, s);
+        if (rc != 0 or mlx_array_set(&cur, tmp) != 0) return failOpInner("mlx_clip", &.{ a, a_min, a_max });
     }
     return mlx_array_set(res, cur);
 }
@@ -17643,6 +17896,20 @@ fn runStockReduceAxes(
     const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
     if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
+
+    if (comptime op == .sum or op == .prod) {
+        // Stock's CPU reductions accumulate bf16 in f32 (`ReductionAccumulator`, cpu/reduce.cpp:73); its GPU ones don't.
+        if (isCpuStream(s) and src.meta().dtype == .bfloat16 and axes_num != 0) {
+            var wide = mlx_array_new();
+            defer _ = mlx_array_free(wide);
+            var out = mlx_array_new();
+            defer _ = mlx_array_free(out);
+            if (mlx_astype(&wide, a, .float32, s) != 0) return failOpInner(op_name, &.{a});
+            const rc = runStockReduceAxes(op_name, &out, wide, axes, axes_num, keepdims, op, s);
+            if (rc != 0) return rc;
+            return mlx_astype(res, out, .bfloat16, s);
+        }
+    }
 
     if (axes_num == 0) {
         if (op == .and_ or op == .or_) return mlx_astype(res, a, .bool_, s);
@@ -19908,9 +20175,7 @@ pub fn mlx_quantize(
             return mxfpQuantize(res, w, group_size, bits, fp_mode, global_scale);
         }
     }
-    if (deviceBoxFromArr("quantize", global_scale)) |gs_box| {
-        if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
-    }
+    if (isGiven(global_scale)) return failErr("mlx_quantize: global_scale is unsupported");
     const qd = quantAdmit(.{ .op = .quantize, .w = w, .group_size = group_size, .bits = bits, .mode = mode }) orelse return failOpInner("mlx_quantize", &.{ w, global_scale });
 
     const wb_raw = deviceBoxFromArr("quantize", w).?;
@@ -20005,15 +20270,11 @@ pub fn mlx_dequantize(
 ) callconv(.c) c_int {
     if (mode) |m_ptr| {
         if (root.mlx_mxfp.Mode.parse(std.mem.span(m_ptr))) |fp_mode| {
-            if (deviceBoxFromArr("dequantize", biases)) |bb| {
-                if (bb.storage != .empty) return failErr("mlx_dequantize: Biases must be null for quantization mode");
-            }
+            if (isGiven(biases)) return failErr("mlx_dequantize: Biases must be null for quantization mode");
             return mxfpDequantize(res, w, scales, group_size, bits, fp_mode, global_scale, dtype);
         }
     }
-    if (deviceBoxFromArr("dequantize", global_scale)) |gs_box| {
-        if (gs_box.storage != .empty) return failErr("mlx_dequantize: global_scale is unsupported");
-    }
+    if (isGiven(global_scale)) return failErr("mlx_dequantize: global_scale is unsupported");
     const qd = quantAdmit(.{ .op = .dequantize, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .dtype = dtype }) orelse return failOpInner("mlx_dequantize", &.{ w, scales, biases, global_scale });
     const out = dequantizeAdmitted(qd, w, scales, biases) catch |err_val| return failOpErr("mlx_dequantize", err_val, &.{ w, scales, biases, global_scale });
     assignResult(res, out);
@@ -20094,12 +20355,10 @@ pub fn mlx_quantized_matmul_global_scale(
     global_scale: mlx_array,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const has_gs = if (deviceBoxFromArr("quantized_matmul", global_scale)) |gsb| gsb.storage != .empty else false;
+    const has_gs = isGiven(global_scale);
     if (mode) |m_ptr| {
         if (root.mlx_mxfp.Mode.parse(std.mem.span(m_ptr))) |fp_mode| {
-            if (deviceBoxFromArr("quantized_matmul", biases)) |bb| {
-                if (bb.storage != .empty) return failErr("mlx_quantized_matmul: Biases must be null for quantization mode");
-            }
+            if (isGiven(biases)) return failErr("mlx_quantized_matmul: Biases must be null for quantization mode");
             return mxfpQuantizedMatmul(res, x, w, scales, transpose, group_size, bits, fp_mode, global_scale, s);
         }
     }
@@ -20897,6 +21156,28 @@ fn normalizeGatherIndexU32(box: *ArrayBox, dim: i32, s: mlx_stream) ext.Error!*A
     return castBox(wb_idx, .uint32);
 }
 
+/// MLX's 1-D operands (ops.cpp:6495-6562): `a` becomes one row, `b` one column, and the output loses
+/// the dimension that was added.
+fn gatherMm1d(res: *mlx_array, a: mlx_array, b: mlx_array, lhs: mlx_array, rhs: mlx_array, sorted: bool, s: mlx_stream) c_int {
+    var mats: [2]mlx_array = .{ mlx_array_new(), mlx_array_new() };
+    defer for (mats) |m| {
+        _ = mlx_array_free(m);
+    };
+    var squeeze: [2]c_int = undefined;
+    var n: usize = 0;
+    for ([_]mlx_array{ a, b }, 0..) |src, i| {
+        if (mlx_array_ndim(src) == 1) {
+            if (mlx_expand_dims(&mats[i], src, @intCast(i), s) != 0) return failOpInner("mlx_gather_mm", &.{ a, b, lhs, rhs });
+            squeeze[n] = @as(c_int, @intCast(i)) - 2;
+            n += 1;
+        } else if (mlx_array_set(&mats[i], src) != 0) return failOpInner("mlx_gather_mm", &.{ a, b, lhs, rhs });
+    }
+    var out = mlx_array_new();
+    defer _ = mlx_array_free(out);
+    if (mlx_gather_mm(&out, mats[0], mats[1], lhs, rhs, sorted, s) != 0) return failOpInner("mlx_gather_mm", &.{ a, b, lhs, rhs });
+    return mlx_squeeze_axes(res, out, &squeeze, n, s);
+}
+
 pub fn mlx_gather_mm(
     res: *mlx_array,
     a: mlx_array,
@@ -20913,7 +21194,8 @@ pub fn mlx_gather_mm(
     const ab_raw = deviceBoxFromArr("gather_mm", a) orelse return failDeviceBox("mlx_gather_mm", a);
     const bb_raw = deviceBoxFromArr("gather_mm", b) orelse return failDeviceBox("mlx_gather_mm", b);
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failOp("mlx_gather_mm", "invalid argument", &.{ a, b, lhs_indices, rhs_indices });
-    if (ab_raw.meta().ndim < 2 or bb_raw.meta().ndim < 2) return failErr("mlx_gather_mm: inputs must have ndim >= 2");
+    if (ab_raw.meta().ndim == 0 or bb_raw.meta().ndim == 0) return failErr("[gather_mm] Got 0 dimension input. Inputs must have at least one dimension.");
+    if (ab_raw.meta().ndim == 1 or bb_raw.meta().ndim == 1) return gatherMm1d(res, a, b, lhs_indices, rhs_indices, sorted_indices, s);
     const out_dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
     const fdt = stock_matmul_ext.FloatDType.fromDType(out_dt) orelse return failErr("mlx_gather_mm: the result dtype must be a real floating type");
 
@@ -24022,28 +24304,31 @@ fn splitRandomKey(key: [2]u32) [4]u32 {
 /// The given key, or the default sequence's next one (mlx/random.cpp `KeySequence::next`). Stock's
 /// checks on a given key are in `bits` (random.cpp:57-70).
 fn captureRandomKey(key: mlx_array) ext.Error!LazyKey {
-    if (deviceBoxFromArr("random_key", key)) |kb| {
-        if (kb.storage != .empty) {
-            const km = kb.meta();
-            if (km.dtype != .uint32) {
-                setFrameCause(null, "[bits] Expected key type uint32.");
-                return ext.Error.InvalidDType;
-            }
-            if (km.ndim != 1 or km.shape[0] != 2) {
-                setFrameCause(null, "[bits] Expected key shape (2).");
-                return ext.Error.InvalidShape;
-            }
-            if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasWriteEpochInActiveRuntime()) {
-                if (kb.hostPtrAfterEnsure()) |p| {
-                    return .{ .words = .{
-                        std.mem.readInt(u32, p[0..4], .little),
-                        std.mem.readInt(u32, p[4..8], .little),
-                    } };
-                }
-            }
-            kb.retain();
-            return .{ .box = kb };
+    // A key of a dtype the GPU has no arrays of is refused, never replaced by the default sequence's.
+    const given = optionalDeviceBox("random_key", key) catch {
+        setFrameCause(null, "[bits] Expected key type uint32.");
+        return ext.Error.InvalidDType;
+    };
+    if (given) |kb| {
+        const km = kb.meta();
+        if (km.dtype != .uint32) {
+            setFrameCause(null, "[bits] Expected key type uint32.");
+            return ext.Error.InvalidDType;
         }
+        if (km.ndim != 1 or km.shape[0] != 2) {
+            setFrameCause(null, "[bits] Expected key shape (2).");
+            return ext.Error.InvalidShape;
+        }
+        if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasWriteEpochInActiveRuntime()) {
+            if (kb.hostPtrAfterEnsure()) |p| {
+                return .{ .words = .{
+                    std.mem.readInt(u32, p[0..4], .little),
+                    std.mem.readInt(u32, p[4..8], .little),
+                } };
+            }
+        }
+        kb.retain();
+        return .{ .box = kb };
     }
     return .{ .words = RandomSequence.next() };
 }
@@ -25162,6 +25447,10 @@ pub fn mlx_fast_metal_kernel_apply(
         break :blk_pso compiled;
     };
 
+    // MLX's own text: callers match on it to fall back to another kernel.
+    const tg_size = @as(u64, cfg.tg[0]) * cfg.tg[1] * cfg.tg[2];
+    if (tg_size > pso.max_tg_threads) return failErrFmt("Thread group size ({d}) is greater than  the maximum allowed threads per threadgroup ({d}).", .{ tg_size, pso.max_tg_threads });
+
     const reflected_write_inputs = ext.custom_kernel.writtenInputsFromPipeline(
         pso,
         in_tensors[0..n_in],
@@ -25378,14 +25667,11 @@ pub fn mlx_get_default_stream(out: *mlx_stream, device: mlx_device) callconv(.c)
     return 0;
 }
 
-/// Stock makes the stream its device's default. Quicksilver has one stream per device, which
-/// mlx_get_default_stream returns, so setting one checks it: the handle must be one of those
-/// streams, and as in stock a GPU stream needs a GPU backend.
+/// Makes the stream its device's default in the calling thread; as in stock, a GPU stream needs a GPU backend.
 pub fn mlx_set_default_stream(stream: mlx_stream) callconv(.c) c_int {
-    const cpu: ?*anyopaque = @ptrCast(&g_cpu_stream_token);
-    const gpu: ?*anyopaque = @ptrCast(&g_gpu_stream_token);
-    if (stream.ctx != cpu and stream.ctx != gpu) return failErr("[set_default_stream] not a Quicksilver stream");
+    const t = StreamToken.known(stream) orelse return failErr("[set_default_stream] not a Quicksilver stream");
     if (streamOnGpuDevice(stream) and noGpuBackend()) return failErr("[set_default_stream] Cannot set gpu stream without gpu backend.");
+    StreamToken.defaults[@intFromBool(t.cpu)] = t;
     return 0;
 }
 
@@ -25440,6 +25726,13 @@ pub fn mlx_metal_stop_capture() callconv(.c) c_int {
     defer ac.release();
     ac.ctx.dev.stopCapture();
     return 0;
+}
+
+/// Whether the caller passed an optional array. Only an empty handle means "not given": asking
+/// `deviceBoxFromArr` instead treats a dtype without GPU arrays (float64, complex64) as absent.
+fn isGiven(a: mlx_array) bool {
+    const b: *const LogicalBox = @ptrCast(@alignCast(a.ctx orelse return false));
+    return !b.isEmpty();
 }
 
 fn optionalDeviceBox(comptime _: []const u8, a: mlx_array) ext.Error!?*ArrayBox {
@@ -27688,8 +27981,8 @@ fn prepareNvfp4GlobalScale(
     mode: root.mlx_mxfp.Mode,
     global_scale: mlx_array,
 ) union(enum) { none, box: *ArrayBox, err: c_int } {
-    const gs_box = deviceBoxFromArr(op_name, global_scale) orelse return .none;
-    if (gs_box.storage == .empty) return .none;
+    if (!isGiven(global_scale)) return .none;
+    const gs_box = deviceBoxFromArr(op_name, global_scale) orelse return .{ .err = failDeviceBox(op_name, global_scale) };
     if (mode != .nvfp4) {
         return .{ .err = failErr(op_name ++ ": global_scale is only supported for nvfp4") };
     }
@@ -27949,19 +28242,18 @@ fn mxfpQuantizedMatmul(
 
     var gs_box_opt: ?*ArrayBox = null;
     defer if (gs_box_opt) |gb| gb.release();
-    if (deviceBoxFromArr("mxfpQuantizedMatmul", global_scale)) |gsb| {
-        if (gsb.storage != .empty) {
-            if (mode != .nvfp4) {
-                return failErr("[quantized_matmul] Global scale is only supported for 'nvfp4' quantization mode.");
-            }
-            if (gsb.meta().dtype != .float32) {
-                return failErr("[quantized_matmul] Global scale must have dtype float32.");
-            }
-            if (gsb.meta().elemCount() != 1) {
-                return failErr("[quantized_matmul] Global scale must be a scalar.");
-            }
-            gs_box_opt = ensureContiguousBox(gsb) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales, global_scale });
+    if (isGiven(global_scale)) {
+        if (mode != .nvfp4) {
+            return failErr("[quantized_matmul] Global scale is only supported for 'nvfp4' quantization mode.");
         }
+        const gsb = deviceBoxFromArr("mxfpQuantizedMatmul", global_scale) orelse return failErr("[quantized_matmul] Global scale must have dtype float32.");
+        if (gsb.meta().dtype != .float32) {
+            return failErr("[quantized_matmul] Global scale must have dtype float32.");
+        }
+        if (gsb.meta().elemCount() != 1) {
+            return failErr("[quantized_matmul] Global scale must be a scalar.");
+        }
+        gs_box_opt = ensureContiguousBox(gsb) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales, global_scale });
     }
 
     const xb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", x) orelse return failErr("mlx_quantized_matmul: null x");

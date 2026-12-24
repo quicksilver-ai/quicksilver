@@ -2889,6 +2889,7 @@ test "gpu: a = mlx_slice_update(a, ...) writes in place, and copies while anythi
             else => upd,
         };
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&a, a, u, if (whole) &zero else &start, 4, if (whole) &sh else &stop, 4, &step, 4, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(a)); // a held source is updated at the eval
         const after = m.arrayTensorForTest(a).?.mtlBuf().?;
         // mlx_copy wrote its own buffer, so it does not hold a's.
         try std.testing.expectEqual(holder == .none or holder == .copy, before == after);

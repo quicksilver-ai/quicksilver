@@ -1717,7 +1717,8 @@ pub fn mlx_einsum(
                 mm &= mm - 1;
             }
             // Insertion sort by dim_map[c]
-            for (1..olen) |k| {
+            // `@max`: a scalar intermediate has no letters, and `1..0` runs past the buffer in release builds.
+            for (1..@max(olen, 1)) |k| {
                 const key_c = obuf[k];
                 const key_d = dim_map[charBit(key_c).?];
                 var j = k;
