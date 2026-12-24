@@ -3,7 +3,11 @@
 // Quickdraft Public C ABI v3 — Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (`libquickdraft`).
 // 100% deterministic, zero-UB, pinned struct layouts usable from C, C++, Zig, Rust, Python (ctypes/cffi), and Swift.
 //
-// Handle & Error Contract:
+// ABI & Handle/Error Contract:
+// - ABI v3 (`QD_ABI_VERSION == 3`, package 0.3.0) is a hard breaking change with no v2
+//   compatibility shims. Every dynamically loaded or FFI caller MUST call
+//   `qd_check_abi(QD_ABI_VERSION)` and verify `QD_OK` before passing any struct
+//   (`QdPlannerConfig`, `QdSlotConfig`, `QdVerifyResult`, ...) or calling any other `qd_*` function.
 // - Pool slot handles are opaque generation-tagged `uint64_t` values (`QD_HANDLE_INVALID` = invalid sentinel;
 //   generation 0 is always invalid).
 // - Every failing C call records a non-empty thread-local diagnostic readable via `qd_last_error()`;
@@ -169,6 +173,8 @@ static_assert(sizeof(QdSlotKvOp)           == 1056, "QdSlotKvOp ABI size mismatc
 const char* qd_last_error(void);
 uint32_t    qd_version(void);
 uint32_t    qd_abi_version(void);
+// Required first call for FFI/dynamic callers: pass `QD_ABI_VERSION` and require `QD_OK` before
+// invoking any other `qd_*` entrypoint or passing ABI-versioned structs (ABI v3 is a hard break).
 int32_t     qd_check_abi(uint32_t caller_abi_version);
 const char* qd_version_string(void);
 

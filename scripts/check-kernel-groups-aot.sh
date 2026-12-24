@@ -157,9 +157,9 @@ validate_manifest_math_modes_list() {
 validate_backends_tsv_row() {
     local rel_path="$1"
     local backends="$2"
-    local math_mode="$3"
+    local math_modes="$3"
     local extra="$4"
-    if [ -n "${extra:-}" ] || [ -z "${backends:-}" ] || [ -z "${math_mode:-}" ]; then
+    if [ -n "${extra:-}" ] || [ -z "${backends:-}" ] || [ -z "${math_modes:-}" ]; then
         echo "ERROR: malformed backends.tsv row (expected 3 tab-separated columns <rel_path><TAB><backends><TAB><math_mode>): ${rel_path}" >&2
         return 1
     fi
@@ -167,17 +167,40 @@ validate_backends_tsv_row() {
         echo "ERROR: invalid backend token for ${rel_path}: '${backends}'" >&2
         return 1
     fi
-    case "$math_mode" in
-        precise|mlx_safe|mlx_stock) ;;
-        *)
-            echo "ERROR: invalid math_mode for ${rel_path}: '${math_mode}' (expected precise|mlx_safe|mlx_stock)" >&2
+    case ",${math_modes}," in
+        *",,"*)
+            echo "ERROR: invalid math_mode list for ${rel_path}: '${math_modes}'" >&2
             return 1
             ;;
     esac
-    if [ "$math_mode" != "precise" ] && [ "$backends" != "metal" ]; then
-        echo "ERROR: math_mode=${math_mode} for ${rel_path} is Metal-only (got backends='${backends}')" >&2
-        return 1
-    fi
+    local seen=","
+    local old_ifs="$IFS"
+    local tok
+    IFS=','
+    for tok in $math_modes; do
+        case "$tok" in
+            fast|precise|mlx_safe|mlx_stock) ;;
+            *)
+                IFS="$old_ifs"
+                echo "ERROR: invalid math_mode for ${rel_path}: '${tok}' (expected fast|precise|mlx_safe|mlx_stock)" >&2
+                return 1
+                ;;
+        esac
+        case "$seen" in
+            *",${tok},"*)
+                IFS="$old_ifs"
+                echo "ERROR: duplicate math_mode for ${rel_path}: '${tok}'" >&2
+                return 1
+                ;;
+        esac
+        seen="${seen}${tok},"
+        if { [ "$tok" = "mlx_safe" ] || [ "$tok" = "mlx_stock" ]; } && [ "$backends" != "metal" ]; then
+            IFS="$old_ifs"
+            echo "ERROR: math_mode=${tok} for ${rel_path} is Metal-only (got backends='${backends}')" >&2
+            return 1
+        fi
+    done
+    IFS="$old_ifs"
     return 0
 }
 
@@ -208,9 +231,9 @@ while IFS= read -r ufile; do
             modes) modes="$val" ;;
         esac
     done < "$ufile"
-    math_mode="$(printf '%s' "${modes%%,*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    math_modes="$(printf '%s' "$modes" | sed 's/[[:space:]]*,[[:space:]]*/,/g; s/^[[:space:]]*//; s/[[:space:]]*$//')"
     rel_path="${full_qk#"${ROOT_DIR}/packages/groups/"}"
-    if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_mode:-}" ""; then
+    if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_modes:-}" ""; then
         echo "ERROR: failed to parse ${ufile}" >&2
         exit 1
     fi
@@ -222,7 +245,7 @@ while IFS= read -r ufile; do
     done
     DECL_QK_PATHS+=("$full_qk")
     DECL_QK_BACKENDS+=("$backends")
-    DECL_QK_MATH_MODES+=("$math_mode")
+    DECL_QK_MATH_MODES+=("$math_modes")
 done < <(find "${ROOT_DIR}/packages/groups" -path '*/kernels/*' -type f -name '*.unit' | sort)
 
 lookup_qk_backends() {
@@ -559,15 +582,37 @@ if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "" "" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (2-column backends.tsv row) unexpectedly passed!" >&2
     exit 1
 fi
-if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "fast" "" 2>/dev/null; then
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "bogus" "" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (invalid math_mode token) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "precise,bogus" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (invalid second math_mode token) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "precise,precise" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (duplicate math_mode token) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "precise," "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (trailing comma math_mode list) unexpectedly passed!" >&2
     exit 1
 fi
 if validate_backends_tsv_row "kernels/a.qk.hpp" "metal,cuda" "mlx_safe" "" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (non-Metal mlx_safe) unexpectedly passed!" >&2
     exit 1
 fi
-echo "[kg-aot] negative fixture PASS: malformed 2-column / invalid math_mode / non-Metal mlx_safe backends.tsv rows rejected"
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal,cuda" "precise,mlx_stock" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (non-Metal second-token mlx_stock) unexpectedly passed!" >&2
+    exit 1
+fi
+if ! validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "precise,mlx_stock" "" || \
+   ! validate_backends_tsv_row "kernels/a.metal" "metal" "mlx_stock,fast" "" || \
+   ! validate_backends_tsv_row "kernels/a.qk.hpp" "metal,cuda" "precise,fast" ""; then
+    echo "[kg-aot] ERROR: valid multi-mode unit declaration unexpectedly rejected!" >&2
+    exit 1
+fi
+echo "[kg-aot] negative fixture PASS: malformed 2-column / invalid or duplicate math_mode / non-Metal mlx_safe|mlx_stock unit rows rejected"
 
 if validate_manifest_math_modes_list "" "metal" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (empty manifest math_modes) unexpectedly passed!" >&2
@@ -627,15 +672,15 @@ metal_mm_flags_for_mode() {
 }
 
 # Portable (CUDA / NVPTX / NVRTC) modes: strictly a superset of main's baseline (`precise`)
-# unioned with every non-`mlx_safe` runtime mode declared for the unit/header (`mlx_safe`
-# is Metal-only and maps to `precise` on non-Metal).
+# unioned with every non-Metal-only runtime mode declared for the unit/header (`mlx_safe`
+# and `mlx_stock` are Metal-only and map to `precise` on non-Metal).
 resolve_non_metal_modes() {
     local mode_list="$1"
     local out="precise"
     local old_ifs="$IFS"
     IFS=','
     for mm in $mode_list; do
-        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "precise" ]; then
+        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "mlx_stock" ] || [ "$mm" = "precise" ]; then
             continue
         fi
         case ",${out}," in
@@ -648,14 +693,14 @@ resolve_non_metal_modes() {
 }
 
 # AMDGPU modes: strictly a superset of main's baseline (`precise` + `fast` for Wave32/Wave64)
-# unioned with every non-`mlx_safe` runtime mode declared for the unit/header.
+# unioned with every non-Metal-only runtime mode declared for the unit/header.
 resolve_amdgpu_modes() {
     local mode_list="$1"
     local out="precise,fast"
     local old_ifs="$IFS"
     IFS=','
     for mm in $mode_list; do
-        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "precise" ] || [ "$mm" = "fast" ]; then
+        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "mlx_stock" ] || [ "$mm" = "precise" ] || [ "$mm" = "fast" ]; then
             continue
         fi
         case ",${out}," in
@@ -669,11 +714,15 @@ resolve_amdgpu_modes() {
 
 if [ "$(resolve_non_metal_modes "fast")" != "precise,fast" ] || \
    [ "$(resolve_non_metal_modes "fast,mlx_safe")" != "precise,fast" ] || \
+   [ "$(resolve_non_metal_modes "fast,mlx_stock")" != "precise,fast" ] || \
    [ "$(resolve_non_metal_modes "mlx_safe")" != "precise" ] || \
+   [ "$(resolve_non_metal_modes "mlx_stock")" != "precise" ] || \
    [ "$(resolve_non_metal_modes "precise")" != "precise" ] || \
    [ "$(resolve_amdgpu_modes "precise")" != "precise,fast" ] || \
    [ "$(resolve_amdgpu_modes "mlx_safe")" != "precise,fast" ] || \
-   [ "$(resolve_amdgpu_modes "fast,mlx_safe")" != "precise,fast" ]; then
+   [ "$(resolve_amdgpu_modes "mlx_stock")" != "precise,fast" ] || \
+   [ "$(resolve_amdgpu_modes "fast,mlx_safe")" != "precise,fast" ] || \
+   [ "$(resolve_amdgpu_modes "fast,mlx_stock")" != "precise,fast" ]; then
     echo "[kg-aot] ERROR: non-Metal mode union self-check failed" >&2
     exit 1
 fi
@@ -717,6 +766,18 @@ EOF
 #endif
 #if defined(QS_FAST_MATH)
 #error "mlx_safe AOT compile must not define QS_FAST_MATH"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+            ;;
+        mlx_stock)
+            cat > "$probe_file" <<'EOF'
+#include "qs_kernel.h"
+#if !defined(QS_REQUIRE_PRECISE) || (QS_REQUIRE_PRECISE != 1) || !defined(QS_FP_CONTRACT_ON) || (QS_FP_CONTRACT_ON != 1)
+#error "mlx_stock AOT compile must pass -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1"
+#endif
+#if defined(QS_FAST_MATH)
+#error "mlx_stock AOT compile must not define QS_FAST_MATH"
 #endif
 QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
 EOF
@@ -776,7 +837,7 @@ if [ "$MODE" = "metal" ]; then
     for i in "${!KERNEL_SRCS[@]}"; do
         KSRC="${KERNEL_SRCS[$i]}"
         KBE="${KERNEL_BACKENDS[$i]}"
-        KMM="${KERNEL_MATH_MODES[$i]}"
+        KMMS="${KERNEL_MATH_MODES[$i]}"
         KDIR="$(dirname "$KSRC")"
         KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
         if ! backends_has "$KBE" metal; then
@@ -784,26 +845,30 @@ if [ "$MODE" = "metal" ]; then
             continue
         fi
         MSL_FILE="${TMP_DIR}/${KTAG}.metal"
-        AIR_FILE="${TMP_DIR}/${KTAG}.air"
-        LIB_FILE="${TMP_DIR}/${KTAG}.metallib"
         cp "$KSRC" "$MSL_FILE"
-        metal_mm_flags_for_mode "$KMM"
-        "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
-            -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
-        "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
-        test -s "$LIB_FILE"
-        # Prove the declared math_mode actually reached the Metal compile for this unit.
-        verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
-        # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
-        # MLX-order bf16 max/min kernel re-introduces runtime float->bfloat fptrunc on NaN
-        # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
-        case "$(basename "$KSRC")" in
-            qs_ops_norm_reduce.qk.hpp)
-                LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
-                metal_mm_flags_for_mode "$KMM"
-                "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
-                    -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
-                qs_run_python_block python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
+        OLD_IFS="$IFS"
+        IFS=','
+        for KMM in $KMMS; do
+            IFS="$OLD_IFS"
+            AIR_FILE="${TMP_DIR}/${KTAG}_${KMM}.air"
+            LIB_FILE="${TMP_DIR}/${KTAG}_${KMM}.metallib"
+            metal_mm_flags_for_mode "$KMM"
+            "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+                -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
+            "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
+            test -s "$LIB_FILE"
+            # Prove the declared math_mode actually reached the Metal compile for this unit.
+            verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
+            # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
+            # MLX-order bf16 max/min kernel re-introduces runtime float->bfloat fptrunc on NaN
+            # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
+            case "$(basename "$KSRC")" in
+                qs_ops_norm_reduce.qk.hpp)
+                    LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
+                    metal_mm_flags_for_mode "$KMM"
+                    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+                        -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
+                    qs_run_python_block python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
 import re, sys
 ir = open(sys.argv[1], "r", encoding="utf-8").read()
 src = sys.argv[2]
@@ -858,13 +923,16 @@ for name, req in rules:
         f"(0x7FC0_refs={qnan_hits}, ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits})"
     )
 PY
-                ;;
-        esac
+                    ;;
+            esac
+            echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
+        done
+        IFS="$OLD_IFS"
         METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
-        echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
     done
 
     METAL_QKH_COUNT=0
+    PROBED_QKH_MODES=","
     for i in "${!QKH_PATHS[@]}"; do
         QSRC="${QKH_PATHS[$i]}"
         QBE="${QKH_BACKENDS[$i]}"
@@ -888,6 +956,13 @@ PY
                 -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -I"$QDIR" -c "$MSL_FILE" -o "$AIR_FILE"
             "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
             test -s "$LIB_FILE"
+            case "$PROBED_QKH_MODES" in
+                *",${MSTD}:${QMM},"*) ;;
+                *)
+                    verify_metal_math_mode_probe "$METAL_BIN" "$MSTD" "$QMM" "${QTAG}" -I"$INC_DIR"
+                    PROBED_QKH_MODES="${PROBED_QKH_MODES}${MSTD}:${QMM},"
+                    ;;
+            esac
             echo "[kg-aot] compiled target=metal std=${MSTD} qkh=${QTAG} math_mode=${QMM} (verified)"
         done
         IFS="$OLD_IFS"
