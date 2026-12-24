@@ -59,6 +59,8 @@ PR_FULL_GPU_JOB_SETS = (
     ("macOS library, GPU & parity",),
 )
 CI_PLAN_JOB_NAME = "Plan CI parts from changed paths"
+MACOS_CPU_JOB_NAME = "macOS CPU tests & macOS Quickpack"
+MACOS_HEAVY_DYLIB_STEP_PREFIX = "Heavy macOS `.dylib` Quickpack suites"
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 GENERIC_DOC_BASENAMES = frozenset({"README.md", "SKILL.md", "NOTICE"})
 SMOKE_GPU_FILTER = "gpu_tests.device_nax.test."
@@ -1649,6 +1651,15 @@ def match_verified_full_pr_run(
         if not all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS):
             continue
         if not any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS):
+            continue
+        cpu_job = next((j for j in jobs if j.get("name") == MACOS_CPU_JOB_NAME), None)
+        cpu_steps = cpu_job.get("steps") if isinstance(cpu_job, dict) else None
+        if not isinstance(cpu_steps, list) or not any(
+            isinstance(st, dict)
+            and str(st.get("name") or "").startswith(MACOS_HEAVY_DYLIB_STEP_PREFIX)
+            and st.get("conclusion") == "success"
+            for st in cpu_steps
+        ):
             continue
         plan_job_id = next((j.get("id") for j in jobs if j.get("name") == CI_PLAN_JOB_NAME and isinstance(j.get("id"), int)), None)
         if plan_job_id is None:

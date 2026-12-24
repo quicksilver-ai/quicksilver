@@ -1036,6 +1036,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("macos-parity macos_arm64 xcode-27", ci_text)
         self.assertIn("zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true", ci_text)
         self.assertIn("scripts/test-mg1-core-graph.sh --macos-only", ci_text)
+        self.assertIn("packages/quickpack/src/store_policy_test.sh", ci_text)
         self.assertIn("check_jit_alive", ci_text)
         self.assertIn("trap cleanup_jit EXIT", ci_text)
 
@@ -1053,12 +1054,27 @@ class CiPathRouterTests(unittest.TestCase):
         repo_name = "quicksilver-ai/quicksilver"
         good_receipt = mod.format_plan_receipt("pull_request", tree, "full", "full", True)
 
-        def make_jobs(gpu_names=("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"), overrides=None):
+        def make_jobs(
+            gpu_names=("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
+            overrides=None,
+            heavy_dylib_conclusion="success",
+        ):
             overrides = overrides or {}
             names = list(mod.PR_FULL_COMMON_JOBS) + list(gpu_names)
             out = []
             for idx, n in enumerate(names, start=100):
-                out.append({"id": idx, "name": n, "conclusion": overrides.get(n, "success")})
+                job = {"id": idx, "name": n, "conclusion": overrides.get(n, "success")}
+                if n == mod.MACOS_CPU_JOB_NAME:
+                    if heavy_dylib_conclusion is None:
+                        job["steps"] = []
+                    else:
+                        job["steps"] = [
+                            {
+                                "name": f"{mod.MACOS_HEAVY_DYLIB_STEP_PREFIX} (push or full-scope PR; full Linux suites run on every PR)",
+                                "conclusion": heavy_dylib_conclusion,
+                            }
+                        ]
+                out.append(job)
             return {"jobs": out}
 
         def make_runs(repo_full=repo_name, conclusion="success", event="pull_request"):
@@ -1103,6 +1119,8 @@ class CiPathRouterTests(unittest.TestCase):
             ("skipped tsan-linux", make_runs(), make_jobs(overrides={"TSan & ReleaseSafe race tests (Linux)": "skipped"}), good_receipt),
             ("skipped package-graph", make_runs(), make_jobs(overrides={"Package graph E1-E4 (macOS)": "skipped"}), good_receipt),
             ("skipped macos-parity", make_runs(), make_jobs(overrides={"macOS MLX ABI & parity": "skipped"}), good_receipt),
+            ("skipped heavy macos dylib step", make_runs(), make_jobs(heavy_dylib_conclusion="skipped"), good_receipt),
+            ("missing heavy macos dylib step", make_runs(), make_jobs(heavy_dylib_conclusion=None), good_receipt),
             ("fork PR", make_runs(repo_full="attacker/quicksilver"), make_jobs(), good_receipt),
             ("failed PR run", make_runs(conclusion="failure"), make_jobs(), good_receipt),
             ("missing job log", make_runs(), make_jobs(), None),
