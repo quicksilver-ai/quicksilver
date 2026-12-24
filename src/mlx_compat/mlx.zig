@@ -30698,22 +30698,13 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
     const N_i32: i32 = if (b_was_1d) 1 else @intCast(r[r.len - 1]);
     if (K_i32 != K_b or M_i32 < 0 or K_i32 < 0 or N_i32 < 0) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
 
-    // Broadcast batch dims across a, b, and all supplied masks.
+    // Broadcast batch dims across a and b only (ops.cpp:6363-6366); each mask must then broadcast
+    // into `batch + [rows, cols]` the way `broadcast_to` does (ops.cpp:6399-6410), so a mask never
+    // adds batch axes.
     const a_b_nd = if (a_was_1d) 0 else l.len - 2;
     const b_b_nd = if (b_was_1d) 0 else r.len - 2;
     var batch_shape: [ext.types.MAX_DIMS]i32 = @splat(1);
-    var batch_nd: usize = @max(a_b_nd, b_b_nd);
-    const mask_opts = [_]?*ArrayBox{ om_opt, lm_opt, rm_opt };
-    const mask_1d_drop = [_]usize{
-        @as(usize, @intFromBool(!a_was_1d)) + @as(usize, @intFromBool(!b_was_1d)),
-        @as(usize, @intFromBool(!a_was_1d)) + 1,
-        1 + @as(usize, @intFromBool(!b_was_1d)),
-    };
-    for (mask_opts, mask_1d_drop) |m_opt, mat_nd| {
-        if (m_opt) |mb| {
-            if (mb.meta().ndim > mat_nd) batch_nd = @max(batch_nd, mb.meta().ndim - mat_nd);
-        }
-    }
+    const batch_nd: usize = @max(a_b_nd, b_b_nd);
     if (batch_nd + 2 > ext.types.MAX_DIMS) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
 
     const mergeBatch = struct {
@@ -30733,12 +30724,6 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
 
     if (!mergeBatch(&batch_shape, batch_nd, x.meta().shape[0..a_b_nd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
     if (!mergeBatch(&batch_shape, batch_nd, w.meta().shape[0..b_b_nd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
-    for (mask_opts, mask_1d_drop) |m_opt, mat_nd| {
-        if (m_opt) |mb| {
-            const mb_bnd = if (mb.meta().ndim > mat_nd) mb.meta().ndim - mat_nd else 0;
-            if (!mergeBatch(&batch_shape, batch_nd, mb.meta().shape[0..mb_bnd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
-        }
-    }
 
     var batch_size_u64: u64 = 1;
     for (0..batch_nd) |i| batch_size_u64 *= @as(u64, @intCast(batch_shape[i]));
@@ -30831,6 +30816,8 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
                 return .{ .box = sb, .bstrides = bstr, .mat_strides = .{ 0, 0 } };
             }
             const raw = opt.?;
+            const max_mask_nd = bnd + @as(usize, @intFromBool(!drop_r)) + @as(usize, @intFromBool(!drop_c));
+            if (raw.meta().ndim > max_mask_nd) return ext.Error.InvalidShape;
             const cast_b: *ArrayBox = if (raw.meta().dtype == target_dt) blk: {
                 raw.retain();
                 break :blk raw;
@@ -30840,9 +30827,18 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
             var op = MatmulOperand.init(cast_b);
             if (drop_r) op.expand(op.nd -| 1);
             if (drop_c) op.expand(op.nd);
+            // `broadcast_to` right-aligns a mask of rank < 2 (a scalar or `[cols]` mask).
+            while (op.nd < 2) op.expand(0);
             const r_in = op.shape[op.nd - 2];
             const c_in = op.shape[op.nd - 1];
             if ((r_in != 1 and r_in != want_r) or (c_in != 1 and c_in != want_c)) return ext.Error.InvalidShape;
+            // Batch axes broadcast into `bsh` only: no extra leading axes, each 1 or equal.
+            const m_bnd = op.nd - 2;
+            if (m_bnd > bnd) return ext.Error.InvalidShape;
+            for (0..m_bnd) |j| {
+                const md = op.shape[j];
+                if (md != 1 and md != bsh[bnd - m_bnd + j]) return ext.Error.InvalidShape;
+            }
             const sr: i64 = if (r_in == 1) 0 else op.strides[op.nd - 2];
             const sc: i64 = if (c_in == 1) 0 else op.strides[op.nd - 1];
             op.broadcastBatch(bsh[0..bnd]);
