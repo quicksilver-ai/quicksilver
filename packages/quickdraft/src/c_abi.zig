@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v2 for `quickdraft` (`libquickdraft`).
+//! Pinned C ABI v3 for `quickdraft` (`libquickdraft`).
 //!
 //! Exports deterministic `extern struct` layouts and `callconv(.c)` entrypoints routed through
 //! `cabi_error.Slot` so failing calls always leave a non-empty diagnostic readable via
 //! `qd_last_error()`, and succeeding calls clear it:
-//! - `qd_last_error`, `qd_version`, `qd_abi_version`, `qd_version_string`
+//! - `qd_last_error`, `qd_version`, `qd_abi_version`, `qd_check_abi`, `qd_version_string`
 //! - `qd_tree_*` (512-node speculative tree builder, causal masks, paths)
-//! - `qd_verify_*` (greedy, stochastic precomputed, full-vocab SpecInfer, Philox PRNG, residual sampler)
+//! - `qd_verify_*` (target-match greedy/sample-and-compare, full-vocab SpecInfer with `QdProposalKind`, Philox PRNG)
 //! - `qd_planner_*` (EV width optimizer, IRLS VerifyBudget, StepCosts, Splash-Tree allocator, Handle-keyed stats)
 //! - `qd_ngram_*` (O(1) rolling-hash suffix prompt-lookup drafter)
 //! - `qd_batch_pool_*` (`B=1..64` generation-tagged handle + round pack/commit/abort/KV-rewind coordinator)
@@ -25,9 +25,12 @@ const Handle = lifecycle.Handle;
 const QuickdraftErrorTag = struct {};
 const Err = cabi_error.Slot(QuickdraftErrorTag, 1024);
 
-pub const QD_ABI_VERSION: u32 = 2;
-pub const QD_VERSION_PACKED: u32 = (0 << 16) | (2 << 8) | 0; // 0.2.0
-pub const QD_VERSION_STR: [:0]const u8 = "0.2.0";
+pub const QD_ABI_VERSION: u32 = 3;
+pub const QD_VERSION_PACKED: u32 = (0 << 16) | (3 << 8) | 0; // 0.3.0
+pub const QD_VERSION_STR: [:0]const u8 = "0.3.0";
+
+pub const QD_PROPOSAL_POINT_MASS: u32 = @backingInt(verify_mod.ProposalKind.point_mass);
+pub const QD_PROPOSAL_Q_ROWS: u32 = @backingInt(verify_mod.ProposalKind.q_rows);
 
 pub const QD_HANDLE_INVALID: u64 = Handle.invalid.toU64();
 
@@ -46,6 +49,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qd_last_error",
     "qd_version",
     "qd_abi_version",
+    "qd_check_abi",
     "qd_version_string",
     "qd_tree_create",
     "qd_tree_destroy",
@@ -60,9 +64,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qd_tree_build_mask_bitset",
     "qd_tree_extract_path",
     "qd_verify_philox_uniform",
-    "qd_verify_residual_sample",
     "qd_verify_greedy",
-    "qd_verify_stochastic_precomputed",
     "qd_verify_stochastic_vocab",
     "qd_planner_create",
     "qd_planner_destroy",
@@ -129,6 +131,8 @@ pub const QdPlannerConfig = extern struct {
     max_pooled_width: u8 = planner_defaults.knee.max_pooled_width,
     max_solo_width: u8 = planner_defaults.knee.max_solo_width,
     _pad: [2]u8 = @splat(0),
+    /// Must equal `QD_ABI_VERSION` (3); older or zero versions are refused.
+    abi_version: u32 = QD_ABI_VERSION,
 };
 
 pub const QdWidthDecision = extern struct {
@@ -159,8 +163,10 @@ pub const QdSlotConfig = extern struct {
     initial_kv_pos: u32 = 0,
     max_new_tokens: u32 = 0,
     anchor_token: i32 = 0,
-    drafter_kind: u8 = @intFromEnum(drafters_mod.DrafterKind.ngram),
+    drafter_kind: u8 = @backingInt(drafters_mod.DrafterKind.ngram),
     _pad: [3]u8 = @splat(0),
+    /// Must equal `QD_ABI_VERSION` (3); older or zero versions are refused.
+    abi_version: u32 = QD_ABI_VERSION,
 };
 
 pub const QdPackedBatchInfo = extern struct {
@@ -196,9 +202,10 @@ comptime {
     if (@offsetOf(QdVerifyResult, "slot_handle") != 3088) @compileError("QdVerifyResult.slot_handle offset drift");
     if (@offsetOf(QdVerifyResult, "round") != 3096) @compileError("QdVerifyResult.round offset drift");
 
-    if (@sizeOf(QdPlannerConfig) != 28) @compileError("QdPlannerConfig ABI size drift");
+    if (@sizeOf(QdPlannerConfig) != 32) @compileError("QdPlannerConfig ABI size drift");
     if (@offsetOf(QdPlannerConfig, "max_batch_tokens_knee") != 16) @compileError("QdPlannerConfig offset drift");
     if (@offsetOf(QdPlannerConfig, "max_pooled_width") != 24) @compileError("QdPlannerConfig offset drift");
+    if (@offsetOf(QdPlannerConfig, "abi_version") != 28) @compileError("QdPlannerConfig.abi_version offset drift");
 
     if (@sizeOf(QdWidthDecision) != 24) @compileError("QdWidthDecision ABI size drift");
     if (@offsetOf(QdWidthDecision, "best_score") != 8) @compileError("QdWidthDecision.best_score offset drift");
@@ -208,8 +215,9 @@ comptime {
     if (@offsetOf(QdSplashBudgetResult, "parents") != 40) @compileError("QdSplashBudgetResult.parents offset drift");
     if (@offsetOf(QdSplashBudgetResult, "reach_prob") != 4136) @compileError("QdSplashBudgetResult.reach_prob offset drift");
 
-    if (@sizeOf(QdSlotConfig) != 16) @compileError("QdSlotConfig ABI size drift");
+    if (@sizeOf(QdSlotConfig) != 20) @compileError("QdSlotConfig ABI size drift");
     if (@offsetOf(QdSlotConfig, "drafter_kind") != 12) @compileError("QdSlotConfig.drafter_kind offset drift");
+    if (@offsetOf(QdSlotConfig, "abi_version") != 16) @compileError("QdSlotConfig.abi_version offset drift");
 
     if (@sizeOf(QdPackedBatchInfo) != 784) @compileError("QdPackedBatchInfo ABI size drift");
     if (@offsetOf(QdPackedBatchInfo, "slot_rounds") != 512) @compileError("QdPackedBatchInfo.slot_rounds offset drift");
@@ -266,8 +274,24 @@ fn fromTreeErr(err: tree_mod.TreeError) ApiError {
 fn fromVerifyErr(err: verify_mod.VerifyError) ApiError {
     return switch (err) {
         error.EmptyTree => error.Empty,
+        error.InvalidProposal, error.InvalidSeed => error.InvalidArg,
         error.InvalidShape, error.EmptyVocab, error.BatchTooLarge, error.ScratchTooSmall, error.TokenOutOfVocab => error.InvalidShape,
     };
+}
+
+fn checkCallerAbi(fn_name: []const u8, caller_abi_version: u32) ApiError!void {
+    if (caller_abi_version != QD_ABI_VERSION) {
+        Err.setFmt(
+            "{s}: ABI version mismatch (got {d}, expected QD_ABI_VERSION={d}; rebuild caller against quickdraft.h v{d})",
+            .{ fn_name, caller_abi_version, QD_ABI_VERSION, QD_ABI_VERSION },
+        );
+        return error.InvalidArg;
+    }
+}
+
+fn checkAbiImpl(caller_abi_version: u32) ApiError!c_int {
+    try checkCallerAbi("qd_check_abi", caller_abi_version);
+    return QD_OK;
 }
 
 fn fromDrafterErr(err: drafters_mod.DrafterError) ApiError {
@@ -441,30 +465,6 @@ fn verifyPhiloxUniformImpl(request_id: u64, round_id: u64, sub_index: u32) f32 {
     return rng.uniformF32(sub_index);
 }
 
-fn verifyResidualSampleImpl(
-    target_probs: ?[*]const f32,
-    draft_probs: ?[*]const f32,
-    vocab_size: usize,
-    request_id: u64,
-    round_id: u64,
-    draw_idx: u32,
-    out_token: ?*i32,
-) ApiError!c_int {
-    const tp = target_probs orelse return error.InvalidArg;
-    const dp = draft_probs orelse return error.InvalidArg;
-    const ot = out_token orelse return error.InvalidArg;
-    if (vocab_size == 0) return error.InvalidShape;
-
-    const rng = verify_mod.Philox4x32.init(.{ .request_id = request_id, .round_id = round_id });
-    const tok = verify_mod.sampleResidual(
-        tp[0..vocab_size],
-        dp[0..vocab_size],
-        rng.uniformF32(draw_idx),
-    ) catch |err| return fromVerifyErr(err);
-    ot.* = tok;
-    return QD_OK;
-}
-
 fn verifyGreedyImpl(
     raw_tree: ?*const QdTree,
     target_argmax: ?[*]const i32,
@@ -494,53 +494,12 @@ fn verifyGreedyImpl(
     return QD_OK;
 }
 
-fn verifyStochasticPrecomputedImpl(
-    raw_tree: ?*const QdTree,
-    target_child_probs: ?[*]const f32,
-    fallback_tokens: ?[*]const i32,
-    request_id: u64,
-    round_id: u64,
-    eos_tokens: ?[*]const i32,
-    eos_len: usize,
-    max_emit: usize,
-    out_res: ?*QdVerifyResult,
-) ApiError!c_int {
-    const t: *const tree_mod.TreeDraft = @ptrCast(@alignCast(raw_tree orelse return error.InvalidArg));
-    const tcp = target_child_probs orelse return error.InvalidArg;
-    const fb = fallback_tokens orelse return error.InvalidArg;
-    const dst = out_res orelse return error.InvalidArg;
-
-    const n: usize = t.len;
-    if (n == 0) return error.Empty;
-
-    const eos_slice: []const i32 = if (eos_len == 0)
-        &.{}
-    else if (eos_tokens) |ep|
-        ep[0..eos_len]
-    else
-        return error.InvalidArg;
-
-    const opts = verify_mod.VerifyOptions{
-        .eos_tokens = eos_slice,
-        .max_emit_tokens = if (max_emit > 0) max_emit else null,
-    };
-    const res = verify_mod.verifyStochasticPrecomputed(
-        t,
-        tcp[0..n],
-        fb[0..n],
-        null,
-        .{ .request_id = request_id, .round_id = round_id },
-        opts,
-    ) catch |err| return fromVerifyErr(err);
-    copyVerifyResultToC(&res, dst);
-    return QD_OK;
-}
-
 fn verifyStochasticVocabImpl(
     raw_tree: ?*const QdTree,
     vocab_size: usize,
     target_probs: ?[*]const f32,
     draft_probs: ?[*]const f32,
+    raw_proposal_kind: u32,
     request_id: u64,
     round_id: u64,
     eos_tokens: ?[*]const i32,
@@ -551,6 +510,13 @@ fn verifyStochasticVocabImpl(
     const t: *const tree_mod.TreeDraft = @ptrCast(@alignCast(raw_tree orelse return error.InvalidArg));
     const tp = target_probs orelse return error.InvalidArg;
     const dst = out_res orelse return error.InvalidArg;
+    const proposal_kind = verify_mod.ProposalKind.fromRaw(raw_proposal_kind) orelse {
+        Err.setFmt(
+            "qd_verify_stochastic_vocab: unknown proposal_kind ({d}); expected QD_PROPOSAL_POINT_MASS (0) or QD_PROPOSAL_Q_ROWS (1)",
+            .{raw_proposal_kind},
+        );
+        return error.InvalidArg;
+    };
     const n: usize = t.len;
     if (n == 0) return error.Empty;
     if (vocab_size == 0) return error.InvalidShape;
@@ -579,6 +545,7 @@ fn verifyStochasticVocabImpl(
         vocab_size,
         tp[0..total],
         dp_slice,
+        proposal_kind,
         .{ .request_id = request_id, .round_id = round_id },
         opts,
         heap_scratch,
@@ -588,6 +555,9 @@ fn verifyStochasticVocabImpl(
 }
 
 fn plannerCreateImpl(cfg_opt: ?*const QdPlannerConfig) ApiError!*QdPlanner {
+    if (cfg_opt) |c| {
+        try checkCallerAbi("qd_planner_create", c.abi_version);
+    }
     const p = std.heap.c_allocator.create(planner_mod.SpecPlanner) catch return error.Alloc;
     const cfg: planner_mod.SpecPlannerConfig = if (cfg_opt) |c| .{
         .ema_alpha = c.ema_alpha,
@@ -771,6 +741,7 @@ fn batchPoolRegisterSlotImpl(
     const pool: *drafters_mod.BatchDraftPool = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
     const c = cfg orelse return error.InvalidArg;
     const out = out_handle orelse return error.InvalidArg;
+    try checkCallerAbi("qd_batch_pool_register_slot", c.abi_version);
     const kind: drafters_mod.DrafterKind = switch (c.drafter_kind) {
         0 => .dflash2,
         1 => .mtp,
@@ -914,6 +885,10 @@ pub export fn qd_abi_version() callconv(.c) u32 {
     return Err.callValue(u32, abiVersionImpl, .{});
 }
 
+pub export fn qd_check_abi(caller_abi_version: u32) callconv(.c) c_int {
+    return Err.callStatus("qd_check_abi", mapApiErr, checkAbiImpl, .{caller_abi_version});
+}
+
 pub export fn qd_version_string() callconv(.c) [*:0]const u8 {
     return Err.callValue([*:0]const u8, versionStringImpl, .{});
 }
@@ -1046,26 +1021,6 @@ pub export fn qd_verify_philox_uniform(request_id: u64, round_id: u64, sub_index
     return Err.callValue(f32, verifyPhiloxUniformImpl, .{ request_id, round_id, sub_index });
 }
 
-pub export fn qd_verify_residual_sample(
-    target_probs: ?[*]const f32,
-    draft_probs: ?[*]const f32,
-    vocab_size: usize,
-    request_id: u64,
-    round_id: u64,
-    draw_idx: u32,
-    out_token: ?*i32,
-) callconv(.c) c_int {
-    return Err.callStatus("qd_verify_residual_sample", mapApiErr, verifyResidualSampleImpl, .{
-        target_probs,
-        draft_probs,
-        vocab_size,
-        request_id,
-        round_id,
-        draw_idx,
-        out_token,
-    });
-}
-
 pub export fn qd_verify_greedy(
     raw_tree: ?*const QdTree,
     target_argmax: ?[*]const i32,
@@ -1086,35 +1041,12 @@ pub export fn qd_verify_greedy(
     });
 }
 
-pub export fn qd_verify_stochastic_precomputed(
-    raw_tree: ?*const QdTree,
-    target_child_probs: ?[*]const f32,
-    fallback_tokens: ?[*]const i32,
-    request_id: u64,
-    round_id: u64,
-    eos_tokens: ?[*]const i32,
-    eos_len: usize,
-    max_emit: usize,
-    out_res: ?*QdVerifyResult,
-) callconv(.c) c_int {
-    return Err.callStatus("qd_verify_stochastic_precomputed", mapApiErr, verifyStochasticPrecomputedImpl, .{
-        raw_tree,
-        target_child_probs,
-        fallback_tokens,
-        request_id,
-        round_id,
-        eos_tokens,
-        eos_len,
-        max_emit,
-        out_res,
-    });
-}
-
 pub export fn qd_verify_stochastic_vocab(
     raw_tree: ?*const QdTree,
     vocab_size: usize,
     target_probs: ?[*]const f32,
     draft_probs: ?[*]const f32,
+    proposal_kind: u32,
     request_id: u64,
     round_id: u64,
     eos_tokens: ?[*]const i32,
@@ -1127,6 +1059,7 @@ pub export fn qd_verify_stochastic_vocab(
         vocab_size,
         target_probs,
         draft_probs,
+        proposal_kind,
         request_id,
         round_id,
         eos_tokens,
