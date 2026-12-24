@@ -89,9 +89,11 @@ extern "C" inline int getbuffer(PyObject* obj, Py_buffer* view, int flags) {
   auto a = nb::cast<mx::array>(nb::handle(obj));
 
   // Exceptions can not propagate through the buffer protocol.
+  void* data = nullptr;
   try {
     nb::gil_scoped_release nogil;
     a.eval();
+    data = mx::writable_data(a); // mlx-c binding: waits for GPU readers too
   } catch (const std::exception& e) {
     PyErr_SetString(PyExc_RuntimeError, e.what());
     return -1;
@@ -108,7 +110,7 @@ extern "C" inline int getbuffer(PyObject* obj, Py_buffer* view, int flags) {
   view->obj = obj;
   view->ndim = a.ndim();
   view->internal = info;
-  view->buf = const_cast<void*>(a.data<void>()); // mlx-c binding: mlx-c returns const
+  view->buf = data;
   view->itemsize = a.itemsize();
   view->len = a.nbytes();
   view->readonly = false;

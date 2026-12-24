@@ -497,6 +497,20 @@ def writes_through_views(mx, np):
                 out[f"{sn} {vn}"] = x * 2
             except Exception as e:  # noqa: BLE001 - the type is the result
                 out[f"{sn} {vn}"] = type(e).__name__
+    # Quicksilver runs each call at once, so an earlier result keeps the old values, also while the
+    # GPU is still reading them. On stock a write before eval changes a pending result, so this part
+    # compares nothing there.
+    if "quicksilver" in mx.__version__:
+        n = 2048
+        ws = [mx.random.normal((n, n), key=mx.random.key(k)) for k in range(6)]
+        mx.eval(ws)
+        for vn in ("memoryview", "asarray"):  # numpy makes a DLPack import read-only
+            for r in range(3):
+                x = mx.random.normal((n, n), key=mx.random.key(10 + r))
+                want = [np.array(mx.array(np.array(x)) @ w) for w in ws]
+                got = [x @ w for w in ws]
+                np.asarray(views[vn](x))[:] = 0
+                assert all(np.array_equal(np.array(g), h) for g, h in zip(got, want)), f"{vn} changed a running result"
     with open(p, "rb") as f:
         x = mx.zeros((2,))
         f.seek(-8, os.SEEK_END)

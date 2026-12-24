@@ -279,18 +279,19 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
   }
 
   auto arr = a;
-  const void* data = nullptr;
+  void* data = nullptr;
   uint64_t byte_offset = 0;
   {
     nb::gil_scoped_release nogil;
     arr.eval();
+    // mlx-c binding: host pointer of the first element, once no GPU work uses it
+    data = mx::writable_data(arr);
   }
-  data = arr.data<void>(); // mlx-c binding: host pointer of the first element
 
   std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());
   auto owner = nb::cast(arr);
   return nb::ndarray<NDParams...>(
-      const_cast<void*>(data), // mlx-c binding: mlx-c returns const
+      data,
       arr.ndim(),
       shape.data(),
       /* owner= */ owner,
