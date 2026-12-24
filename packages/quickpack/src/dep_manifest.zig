@@ -2,6 +2,7 @@
 //! (store.Dir for lock packages, or an open source directory for installs).
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const adapter = @import("adapter.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
@@ -118,6 +119,24 @@ pub fn loadDepManifestAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?manife
     return loadDepManifest(a, io, &dir);
 }
 
+/// Inspects a local `path` dependency's `quickpack.yaml` when `dep_dir` is an existing
+/// directory and returns its declared `package.kind`, or `null` when `dep_dir` is absent,
+/// not a directory (e.g. a single file asset), or declares no `package.kind`.
+pub fn probeLocalPackageKindAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?manifest.DepKind {
+    const trimmed = std.mem.trimEnd(u8, dep_dir, "/");
+    const use_path = if (trimmed.len == 0) "/" else trimmed;
+    const st_opt = try fsopen.statAnyOptional(a, fsopen.CWD, use_path, .{
+        .source = .typed,
+        .max_bytes = 0,
+    });
+    const st = st_opt orelse return null;
+    if (st.kind != .directory) return null;
+    var pm_opt = try loadDepManifestAt(a, io, use_path);
+    defer if (pm_opt) |*pm| pm.deinit();
+    if (pm_opt) |pm| return pm.package_kind;
+    return null;
+}
+
 /// Resolves an entrypoint for a dependency on `endpoint` using the canonical
 /// `manifest.resolveDepEntrypoint` precedence:
 /// 1. Consumer-side specific match (exact or prefix, excluding fallback `default`)
@@ -162,7 +181,7 @@ pub fn loadDepEntrypointAt(
     return loadDepEntrypoint(allocator, io, dep_opt, &dir, endpoint, os_name, adapter_kind);
 }
 
-test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt" {
+test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt, probeLocalPackageKindAt" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -239,4 +258,15 @@ test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt" {
         }
     }.runEp, .{ io, root });
     try std.testing.expect(runs_ep >= 2);
+
+    const missing_dir = try std.fmt.allocPrint(gpa, "{s}/does-not-exist", .{root});
+    defer gpa.free(missing_dir);
+    try std.testing.expectEqual(@as(?manifest.DepKind, null), try probeLocalPackageKindAt(gpa, io, missing_dir));
+
+    const runs_probe = try qsgate.run(struct {
+        fn runProbe(a: Allocator, io_h: std.Io, path: []const u8) !void {
+            _ = try probeLocalPackageKindAt(a, io_h, path);
+        }
+    }.runProbe, .{ io, root });
+    try std.testing.expect(runs_probe >= 1);
 }

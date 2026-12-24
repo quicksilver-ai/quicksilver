@@ -271,6 +271,21 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         existing_lock.deinit();
     }
 
+    // When `--kind` was not specified on a `path` spec, inspect its `quickpack.yaml`
+    // directly (zero network, works both with and without `--no-install`).
+    if (explicit_kind == null and dep.source == .path) {
+        if (dep.path) |raw_path| {
+            const probe_dir = if (dep.subdir) |sd|
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ raw_path, sd })
+            else
+                try allocator.dupe(u8, raw_path);
+            defer allocator.free(probe_dir);
+            if (try dep_manifest.probeLocalPackageKindAt(allocator, io, probe_dir)) |declared_kind| {
+                dep.kind = declared_kind;
+            }
+        }
+    }
+
     // When `--kind` was not specified on a `git`/`github` spec (excluding `backend:*`),
     // inspect the fetched package's `package.kind` in a disposable staging dir before
     // writing `quickpack.yaml` (#1399).
@@ -679,6 +694,18 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
+            if (dep.source == .path) {
+                if (dep.path) |raw_path| {
+                    const probe_dir = if (dep.subdir) |sd|
+                        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ raw_path, sd })
+                    else
+                        try allocator.dupe(u8, raw_path);
+                    defer allocator.free(probe_dir);
+                    if (try dep_manifest.probeLocalPackageKindAt(allocator, io, probe_dir)) |declared_kind| {
+                        dep.kind = declared_kind;
+                    }
+                }
+            }
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
             _ = m.removeDep(dep.name);
