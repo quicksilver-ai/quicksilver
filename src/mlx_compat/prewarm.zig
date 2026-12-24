@@ -6,13 +6,15 @@
 //! `precompiled_metallibs.zig` by `scripts/qs_aot.zig`).
 //!
 //! Design invariants:
-//! - Never runs in CPU-only CLI tools (triggered only on first `mlx_compat` Metal GPU runtime init).
+//! - Never runs in CPU-only CLI tools or library-only processes (triggered lazily on the first
+//!   real Metal GPU command-buffer commit on `ActiveStream`, never at runtime creation or CPU ops).
 //! - Opt-out via `QS_NO_PREWARM=1` (`qsenv` single owner -> `Device.env.no_prewarm`).
 //! - Production auto-prewarm only launches when `precompiled_metallibs.precompile_enabled` is true
 //!   so `-Dprecompile-metal=false` builds never trigger background Clang MSL JIT.
 //! - Runs on one detached `QOS_CLASS_UTILITY` worker thread; checks generation cancellation before
-//!   every item and pauses outside any `RuntimeLease` whenever `PipelineCache.foregroundCompilingCount() > 0`
-//!   so a foreground request is never delayed or contended inside `MTLCompilerService`.
+//!   every item and pauses outside any `RuntimeLease` whenever `PipelineCache.foregroundCompilingCount() > 0`.
+//!   Any overlap with a foreground request arriving mid-item is bounded to at most the single
+//!   in-flight PSO compile inside `MTLCompilerService`.
 //! - Never holds `PipelineCache.mu` or `g_lib_cache_mu` across Metal library open / PSO creation.
 
 const std = @import("std");
