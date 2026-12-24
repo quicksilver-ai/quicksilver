@@ -415,7 +415,6 @@ pub fn decideScatterAxisComplex64(
     if (src.dtype != .uint64 or op != .sum) return ext.Error.UnsupportedOperation;
     if (src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim or upd.ndim != src.ndim)
         return ext.Error.InvalidShape;
-    if (!isIntegralIndexDType(idx.dtype)) return ext.Error.UnsupportedOperation;
 
     const large = exceeds_int32(idx) or src.size > std.math.maxInt(i32) or exceeds_int32(upd);
     const loc_str: []const u8 = if (large) "int64_t" else "int";
@@ -450,7 +449,7 @@ pub fn decideScatterAxisComplex64(
         .grid_dims = .{ gx, idx_ax_size, gz },
         .group_dims = group_dims,
         .kernel_name = kname,
-        .backing = if (!large) .{ .precompiled = .kg_ops_mlx_indexing_scatter_axis_sum } else .jit_tail,
+        .backing = if (!large and isIntegralIndexDType(idx.dtype)) .{ .precompiled = .kg_ops_mlx_indexing_scatter_axis_sum } else .jit_tail,
     };
 }
 
@@ -467,7 +466,6 @@ pub fn decideScatterAxis(
     if (op != .none and op != .sum) return ext.Error.UnsupportedOperation;
     if (src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim or upd.ndim != src.ndim)
         return ext.Error.InvalidShape;
-    if (!isIntegralIndexDType(idx.dtype)) return ext.Error.UnsupportedOperation;
 
     const large = exceeds_int32(idx) or src.size > std.math.maxInt(i32) or exceeds_int32(upd);
     const loc_str: []const u8 = if (large) "int64_t" else "int";
@@ -507,7 +505,9 @@ pub fn decideScatterAxis(
         .grid_dims = .{ gx, idx_ax_size, gz },
         .group_dims = group_dims,
         .kernel_name = kname,
-        .backing = if (!large) .{ .precompiled = unit } else .jit_tail,
+        // Stock instantiates any index type (indexing.cpp:509-639); the precompiled unit has the
+        // integer ones, so other index types (float, bool) go through the JIT, as gather_axis does.
+        .backing = if (!large and isIntegralIndexDType(idx.dtype)) .{ .precompiled = unit } else .jit_tail,
     };
 }
 

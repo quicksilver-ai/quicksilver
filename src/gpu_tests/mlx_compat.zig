@@ -14749,3 +14749,189 @@ test "gpu: #1457 repro: f64 [1, 2, 3, 4] reversed by a step -1 slice, then mlx_p
     try hvOk(m.mlx_array_eval(out));
     try std.testing.expectEqualSlices(f64, &.{ 0, 4, 3, 2, 1, 0 }, m.mlx_array_data_float64(out).?[0..6]);
 }
+
+test "gpu: 0-D slice_update and slice_update_add/prod/max/min return the update or src op update, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x511c_0d00_0001 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const src = (try case.mlxScalar("src", .float32, .{ .literal_f32 = &.{2.0} })).mlx_arr.?;
+    const upd = (try case.mlxScalar("upd", .float32, .{ .literal_f32 = &.{3.0} })).mlx_arr.?;
+    // A valid pointer with count 0, as mlx-c builds the empty Shape for a 0-D slice.
+    const none = [_]c_int{0};
+
+    const cases = .{
+        .{ m.mlx_slice_update, 3.0 },
+        .{ m.mlx_slice_update_add, 5.0 },
+        .{ m.mlx_slice_update_prod, 6.0 },
+        .{ m.mlx_slice_update_max, 3.0 },
+        .{ m.mlx_slice_update_min, 2.0 },
+    };
+    inline for (cases) |c| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), c[0](&out, src, upd, &none, 0, &none, 0, &none, 0, s));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(out));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+        var v: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, out));
+        try std.testing.expectEqual(@as(f32, c[1]), v);
+    }
+
+    // The update is cast to the source dtype; an update that is not 0-D does not broadcast to ().
+    const upd_i = (try case.mlxScalar("upd_i", .int32, .{ .literal_i32 = &.{7} })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, upd_i, &none, 0, &none, 0, &none, 0, s));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+        var v: f32 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, out));
+        try std.testing.expectEqual(@as(f32, 7.0), v);
+    }
+    const upd_1d = (try case.mlxInput("upd_1d", .float32, &.{1}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &.{4.0} },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_slice_update(&out, src, upd_1d, &none, 0, &none, 0, &none, 0, s) != 0);
+        try std.testing.expect(m.mlx_slice_update_add(&out, src, upd_1d, &none, 0, &none, 0, &none, 0, s) != 0);
+    }
+    try case.finish();
+}
+
+test "gpu: take/put_along_axis and scatter_add_axis take float indices on the GPU stream and refuse them on the CPU stream, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1d0f_10a7_0001 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+    const m = qs.mlx;
+    const gpu = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(gpu);
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    const a_data = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const a = (try case.mlxInput("a", .float32, &.{ 4, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_data },
+    })).mlx_arr.?;
+    const idx_data = [_]f32{ 1.0, 2.0, 0.0 };
+    const idx = (try case.mlxInput("idx", .float32, &.{ 1, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &idx_data },
+    })).mlx_arr.?;
+    const v_data = [_]f32{ 70, 80, 90 };
+    const vals = (try case.mlxInput("vals", .float32, &.{ 1, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &v_data },
+    })).mlx_arr.?;
+
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_along_axis(&out, a, idx, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 4, 8, 3 }, got[0..3]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&out, a, idx, vals, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 90, 70, 5, 6, 7, 80, 9, 10, 11, 12 }, got[0..12]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out, a, idx, vals, 0, gpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 93, 74, 5, 6, 7, 88, 9, 10, 11, 12 }, got[0..12]);
+    }
+    // Stock's CPU kernels take integer indices only (cpu/indexing.cpp GatherAxis/ScatterAxis eval_cpu).
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expect(m.mlx_take_along_axis(&out, a, idx, 0, cpu) != 0);
+    try std.testing.expect(m.mlx_put_along_axis(&out, a, idx, vals, 0, cpu) != 0);
+    try std.testing.expect(m.mlx_scatter_add_axis(&out, a, idx, vals, 0, cpu) != 0);
+    try case.finish();
+}
+
+test "gpu: linalg cholesky of a non positive definite matrix returns rc 0 and solve refuses rank-mismatched b, as MLX" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xc401_501e_0001 });
+    defer case.deinit();
+
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    // potrf info > 0: Stock keeps what LAPACK left, with the other triangle zeroed (cpu/cholesky.cpp:50-58).
+    const np_data = [_]f32{ 1, 2, 2, 1 };
+    const np = (try case.mlxInput("np", .float32, &.{ 2, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &np_data },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_cholesky(&out, np, false, cpu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        try std.testing.expectEqual(@as(f32, 0.0), got[1]);
+        try std.testing.expectEqual(@as(f32, 1.0), got[0]);
+    }
+
+    var eye2: [2 * 4 * 4]f32 = @splat(0);
+    for (0..2) |bi| for (0..4) |i| {
+        eye2[bi * 16 + i * 4 + i] = 1;
+    };
+    const a3 = (try case.mlxInput("a3", .float32, &.{ 2, 4, 4 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &eye2 },
+    })).mlx_arr.?;
+    const a2 = (try case.mlxInput("a2", .float32, &.{ 4, 4 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = eye2[0..16] },
+    })).mlx_arr.?;
+    var ones: [2 * 4 * 2]f32 = @splat(1);
+    const b42 = (try case.mlxInput("b42", .float32, &.{ 4, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = ones[0..8] },
+    })).mlx_arr.?;
+    const b242 = (try case.mlxInput("b242", .float32, &.{ 2, 4, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &ones },
+    })).mlx_arr.?;
+    const b4 = (try case.mlxInput("b4", .float32, &.{4}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = ones[0..4] },
+    })).mlx_arr.?;
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    // take_along_axis(b, perm) needs perm.ndim == b.ndim (ops.cpp:4027-4031).
+    try std.testing.expect(m.mlx_linalg_solve(&out, a3, b42, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, a3, b4, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, a2, b242, cpu) != 0);
+    // Matching ranks still solve.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a3, b242, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(@as(usize, 3), m.mlx_array_ndim(out));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a2, b4, cpu));
+    try case.finish();
+}

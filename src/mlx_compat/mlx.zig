@@ -344,7 +344,9 @@ pub fn clearRecoveredError() void {
 /// MLX's own error text: "[op] ..." from MLX, "expected a non-empty mlx_..." from mlx-c. Callers compare it,
 /// so it reaches the error handler as written.
 fn isMlxText(msg: []const u8) bool {
-    return std.mem.startsWith(u8, msg, "[") or std.mem.startsWith(u8, msg, "expected a non-empty mlx_");
+    return std.mem.startsWith(u8, msg, "[") or
+        std.mem.startsWith(u8, msg, "expected a non-empty mlx_") or
+        std.mem.eql(u8, msg, "mlx_closure returned a non-zero value");
 }
 
 /// True when this call already recorded MLX's text. As with a C++ throw, the first error is the one reported:
@@ -10690,18 +10692,43 @@ pub fn mlx_closure_free(cls: mlx_closure) callconv(.c) c_int {
 }
 
 pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) callconv(.c) c_int {
-    const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse return failOp("mlx_closure_apply", "invalid argument", &.{})));
+    const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse {
+        _ = failErr("expected a non-empty mlx_closure");
+        return 1;
+    }));
+    // Stock mlx-c (`closure.cpp:100`, `private/vector.h:48-53`) validates `input` before entering
+    // the callback so a null `mlx_vector_array` handle never reaches user code.
+    const in_vec: *VecArrayBox = @ptrCast(@alignCast(input.ctx orelse {
+        _ = failErr("expected a non-empty mlx_vector_array");
+        return 1;
+    }));
     const inner = cb.compiled_inner orelse {
+        // Stock mlx-c (`closure.cpp:45,78-79`) hands the callback a fresh empty vector (`mlx_vector_array_new_`).
+        var call_res = mlx_vector_array_new();
+        if (call_res.ctx == null) {
+            _ = failErr("expected a non-empty mlx_vector_array");
+            return 1;
+        }
         const seq_before = tls_err_commit_seq;
         const rc = blk: {
             const susp = SuspendedErrFrame.enter();
             defer susp.exit();
-            break :blk cb.fun(res, input, cb.payload);
+            break :blk cb.fun(&call_res, input, cb.payload);
         };
-        if (rc != 0 and tls_err_commit_seq == seq_before) {
-            _ = failErrFmt("mlx_closure_apply: closure returned {d}", .{rc});
+        if (rc != 0) {
+            if (call_res.ctx != null) _ = mlx_vector_array_free(call_res);
+            if (tls_err_commit_seq == seq_before) {
+                _ = failErr("mlx_closure returned a non-zero value");
+            }
+            return 1;
         }
-        return rc;
+        if (call_res.ctx == null) {
+            _ = failErr("expected a non-empty mlx_vector_array");
+            return 1;
+        }
+        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+        res.* = call_res;
+        return 0;
     };
 
     // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
@@ -10714,46 +10741,41 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     var in_boxes: [MAX_CACHED_ARGS]*ArrayBox = undefined;
     var n_in: usize = 0;
     var maybe_key: ?CompileCacheKey = null;
-    if (input.ctx) |vctx| {
-        const vec: *VecArrayBox = @ptrCast(@alignCast(vctx));
-        if (vec.items.items.len <= MAX_CACHED_ARGS) {
-            var key: CompileCacheKey = .{ .n_args = @intCast(vec.items.items.len) };
-            var key_ok = true;
-            for (vec.items.items, 0..) |item, i| {
-                const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
-                    key_ok = false;
-                    break;
-                }));
-                const ab = lb.asAnyBox();
-                if (ab.storage == .empty) {
-                    key_ok = false;
-                    break;
-                }
-                const dt = toQsDType(ab.logical_dtype) catch {
-                    key_ok = false;
-                    break;
-                };
-                in_boxes[i] = ab;
-                key.dtypes[i] = dt;
-                key.ndims[i] = ab.meta().ndim;
-                if (!cb.shapeless) {
-                    for (0..ab.meta().ndim) |d| key.shapes[i][d] = ab.meta().shape[d];
-                }
+    if (in_vec.items.items.len <= MAX_CACHED_ARGS) {
+        var key: CompileCacheKey = .{ .n_args = @intCast(in_vec.items.items.len) };
+        var key_ok = true;
+        for (in_vec.items.items, 0..) |item, i| {
+            const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
+                key_ok = false;
+                break;
+            }));
+            const ab = lb.asAnyBox();
+            if (ab.storage == .empty) {
+                key_ok = false;
+                break;
             }
-            if (key_ok) {
-                n_in = vec.items.items.len;
-                maybe_key = key;
+            const dt = toQsDType(ab.logical_dtype) catch {
+                key_ok = false;
+                break;
+            };
+            in_boxes[i] = ab;
+            key.dtypes[i] = dt;
+            key.ndims[i] = ab.meta().ndim;
+            if (!cb.shapeless) {
+                for (0..ab.meta().ndim) |d| key.shapes[i][d] = ab.meta().shape[d];
             }
         }
-    } else {
-        maybe_key = .{ .n_args = 0 };
+        if (key_ok) {
+            n_in = in_vec.items.items.len;
+            maybe_key = key;
+        }
     }
 
     // Trace-once fast path: reuse cached plan without re-invoking the user closure.
     if (maybe_key) |key| {
         if (cb.lookupPlan(key)) |plan| {
             if (executeCachedPlan(plan, in_boxes[0..n_in], res)) |cached_rc| {
-                return cached_rc;
+                return if (cached_rc == 0) 0 else 1;
             }
         }
     }
@@ -10800,11 +10822,10 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
         } else {
             tape.escaped = true;
         }
-    } else if (input.ctx) |vctx| {
-        const vec: *VecArrayBox = @ptrCast(@alignCast(vctx));
-        const n = @min(vec.items.items.len, MAX_CLOSURE_ARGS);
+    } else {
+        const n = @min(in_vec.items.items.len, MAX_CLOSURE_ARGS);
         for (0..n) |i| {
-            tape.closure_arg_ptrs[i] = @intFromPtr(vec.items.items[i].ctx);
+            tape.closure_arg_ptrs[i] = @intFromPtr(in_vec.items.items[i].ctx);
         }
         tape.closure_arg_len = n;
         tape.escaped = true;
@@ -10813,7 +10834,8 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     tls_compile_scope = tape;
     const rc = mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, call_input);
     tls_compile_scope = null;
-    return finishCompileTape(cb, tape, rc, res, maybe_key);
+    const fin_rc = finishCompileTape(cb, tape, rc, res, maybe_key);
+    return if (fin_rc == 0) 0 else 1;
 }
 
 pub fn mlx_disable_compile() callconv(.c) c_int {
@@ -10903,9 +10925,12 @@ pub fn mlx_map_string_to_array_insert(map: mlx_map_string_to_array, key: [*:0]co
 }
 
 pub fn mlx_map_string_to_array_get(value: *mlx_array, map: mlx_map_string_to_array, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_array_get", "null handle", &.{})));
-    const found = m.entries.get(std.mem.span(key)) orelse return failOp("mlx_map_string_to_array_get", "not found", &.{});
-    return mlx_array_set(value, found);
+    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse {
+        _ = failErr("expected a non-empty mlx_map_string_to_array");
+        return 1;
+    }));
+    const found = m.entries.get(std.mem.span(key)) orelse return 2;
+    return if (mlx_array_set(value, found) == 0) 0 else 1;
 }
 
 pub fn mlx_map_string_to_string_new() callconv(.c) mlx_map_string_to_string {
@@ -10953,8 +10978,11 @@ pub fn mlx_map_string_to_string_insert(map: mlx_map_string_to_string, key: [*:0]
 }
 
 pub fn mlx_map_string_to_string_get(value: *[*:0]const u8, map: mlx_map_string_to_string, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return failOp("mlx_map_string_to_string_get", "null handle", &.{})));
-    const found = m.entries.get(std.mem.span(key)) orelse return failOp("mlx_map_string_to_string_get", "not found", &.{});
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse {
+        _ = failErr("expected a non-empty mlx_map_string_to_string");
+        return 1;
+    }));
+    const found = m.entries.get(std.mem.span(key)) orelse return 2;
     value.* = found.ptr;
     return 0;
 }
@@ -13767,6 +13795,7 @@ pub fn mlx_slice_update(
     const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
     if (src.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update", "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
+    if (nd == 0 and start_num == 0 and stop_num == 0 and strides_num == 0) return sliceUpdate0D("mlx_slice_update", res, src_arr, update_arr, null, s);
     if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
     const st_p = start orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
     const sp_p = stop orelse return failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr });
@@ -13897,6 +13926,33 @@ pub fn mlx_slice_update(
     return 0;
 }
 
+/// Slice update of a 0-D source (ops.cpp:895-913, 988-1000): the empty slice covers the whole
+/// array, the update must broadcast to shape () (so it is 0-D too), and the result is the update
+/// cast to the source dtype, or `src op update` for the reducing modes.
+fn sliceUpdate0D(
+    comptime op_name: []const u8,
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    comptime op: ?stock_indexing.ScatterOp,
+    s: mlx_stream,
+) c_int {
+    if (mlx_array_ndim(update_arr) != 0) return failErr("[broadcast_to] Cannot broadcast the update into the shape () of a 0-D array.");
+    var upd = mlx_array_new();
+    defer _ = mlx_array_free(upd);
+    if (mlx_astype(&upd, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+    const o = op orelse return mlx_array_set(res, upd);
+    const rc = switch (o) {
+        .sum => mlx_add(res, src_arr, upd, s),
+        .prod => mlx_multiply(res, src_arr, upd, s),
+        .max => mlx_maximum(res, src_arr, upd, s),
+        .min => mlx_minimum(res, src_arr, upd, s),
+        else => return failOp(op_name, "invalid argument", &.{ src_arr, update_arr }),
+    };
+    if (rc != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+    return 0;
+}
+
 fn runSliceUpdateOp(
     comptime op_name: []const u8,
     res: *mlx_array,
@@ -13915,6 +13971,7 @@ fn runSliceUpdateOp(
     const upd_raw = deviceBoxFromArr(op_name, update_arr) orelse return failDeviceBox(op_name, update_arr);
     if (src.storage == .empty or upd_raw.storage == .empty) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
     const nd: usize = src.meta().ndim;
+    if (nd == 0 and start_num == 0 and stop_num == 0 and strides_num == 0) return sliceUpdate0D(op_name, res, src_arr, update_arr, op, s);
     if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp(op_name, "invalid argument", &.{ src_arr, update_arr });
     const st_p = start orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });
     const sp_p = stop orelse return failOp(op_name, "null slice pointer", &.{ src_arr, update_arr });
@@ -15023,6 +15080,11 @@ pub fn mlx_median_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axe
 
 /// Stock's split(key, num) (random.cpp): bits of shape (num, 2), 4 bytes wide, from key.
 pub fn mlx_random_split_num(res: *mlx_array, key: mlx_array, num: c_int, s: mlx_stream) callconv(.c) c_int {
+    // Stock mlx-c (`random.cpp:327`) calls `mlx_array_get_(key)` unconditionally; an empty key
+    // handle fails rather than falling back to the default random sequence.
+    if (optionalDeviceBox("random_split", key)) |opt| {
+        if (opt == null) return failErr("expected a non-empty mlx_array");
+    } else |_| {}
     if (num < 0) return failErr("[random.split] num must not be negative");
     return mlx_random_bits(res, &[_]c_int{ num, 2 }, 2, 4, key, s);
 }
@@ -20593,6 +20655,8 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
     }
 
     if (isCpuStream(s)) {
+        if (!stock_indexing.isIntegralIndexDType(idx_box.meta().dtype))
+            return failErr("[GatherAxis::eval_cpu] Cannot gather with indices type.");
         src_box.ensureHostReadable() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         ensureHostReadable(idx_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         const src_v = hostViewOf(src_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
@@ -20685,6 +20749,10 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
         assignResult(res, out_empty);
         return 0;
     }
+    // ops.cpp:4019-4050 takes indices of any type; Stock's GPU kernel instantiates the index type
+    // (indexing.cpp:428-507) while its CPU path accepts only integer indices (cpu/indexing.cpp:288).
+    if (!stock_indexing.isIntegralIndexDType(idx_box.meta().dtype) and isCpuStream(s))
+        return failErr("[GatherAxis::eval_cpu] Cannot gather with indices type.");
 
     const src_meta = buildStockIndexingMeta(src_box.meta());
     const idx_meta = buildStockIndexingMeta(idx_box.meta());
@@ -20736,8 +20804,6 @@ fn runScatterAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, va
     const nd: usize = src_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[scatter_axis] axis out of bounds");
     if (idx_raw.meta().ndim != nd) return failErr("[scatter_axis] Indices dimension does not match array dimension.");
-    if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype))
-        return failErr("[scatter_axis] Indices must be integral.");
     if (!isCpuStream(s) and op != .sum)
         return failErr("[ScatterAxis::eval_gpu] Does not support complex64");
 
@@ -20824,6 +20890,8 @@ fn runScatterAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, va
     const out_l = complexOrDeviceBoxFromArr(out_arr) orelse return failDeviceBox("runStockScatterAxis", out_arr);
 
     if (isCpuStream(s)) {
+        if (!stock_indexing.isIntegralIndexDType(idx_box.meta().dtype))
+            return failErr("[ScatterAxis::eval_cpu] Cannot scatter with indices type.");
         out_l.ensureHostReadable() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         upd_box.ensureHostReadable() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         ensureHostReadable(idx_box) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
@@ -21045,8 +21113,8 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
         return 0;
     }
 
-    if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype))
-        return failErr("[scatter_axis] Indices must be integral.");
+    if (!stock_indexing.isIntegralIndexDType(idx_raw.meta().dtype) and isCpuStream(s))
+        return failErr("[ScatterAxis::eval_cpu] Cannot scatter with indices type.");
     if (src_raw.meta().dtype.byteSize() == 8) {
         if (!isCpuStream(s))
             return failErr("[scatter_axis] Does not support 64-bit output dtype on GPU.");
@@ -30698,22 +30766,13 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
     const N_i32: i32 = if (b_was_1d) 1 else @intCast(r[r.len - 1]);
     if (K_i32 != K_b or M_i32 < 0 or K_i32 < 0 or N_i32 < 0) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
 
-    // Broadcast batch dims across a, b, and all supplied masks.
+    // Broadcast batch dims across a and b only (ops.cpp:6363-6366); each mask must then broadcast
+    // into `batch + [rows, cols]` the way `broadcast_to` does (ops.cpp:6399-6410), so a mask never
+    // adds batch axes.
     const a_b_nd = if (a_was_1d) 0 else l.len - 2;
     const b_b_nd = if (b_was_1d) 0 else r.len - 2;
     var batch_shape: [ext.types.MAX_DIMS]i32 = @splat(1);
-    var batch_nd: usize = @max(a_b_nd, b_b_nd);
-    const mask_opts = [_]?*ArrayBox{ om_opt, lm_opt, rm_opt };
-    const mask_1d_drop = [_]usize{
-        @as(usize, @intFromBool(!a_was_1d)) + @as(usize, @intFromBool(!b_was_1d)),
-        @as(usize, @intFromBool(!a_was_1d)) + 1,
-        1 + @as(usize, @intFromBool(!b_was_1d)),
-    };
-    for (mask_opts, mask_1d_drop) |m_opt, mat_nd| {
-        if (m_opt) |mb| {
-            if (mb.meta().ndim > mat_nd) batch_nd = @max(batch_nd, mb.meta().ndim - mat_nd);
-        }
-    }
+    const batch_nd: usize = @max(a_b_nd, b_b_nd);
     if (batch_nd + 2 > ext.types.MAX_DIMS) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
 
     const mergeBatch = struct {
@@ -30733,12 +30792,6 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
 
     if (!mergeBatch(&batch_shape, batch_nd, x.meta().shape[0..a_b_nd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
     if (!mergeBatch(&batch_shape, batch_nd, w.meta().shape[0..b_b_nd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
-    for (mask_opts, mask_1d_drop) |m_opt, mat_nd| {
-        if (m_opt) |mb| {
-            const mb_bnd = if (mb.meta().ndim > mat_nd) mb.meta().ndim - mat_nd else 0;
-            if (!mergeBatch(&batch_shape, batch_nd, mb.meta().shape[0..mb_bnd])) return failOp("mlx_block_masked_mm", "invalid argument", &.{ a, b, om, lm, rm });
-        }
-    }
 
     var batch_size_u64: u64 = 1;
     for (0..batch_nd) |i| batch_size_u64 *= @as(u64, @intCast(batch_shape[i]));
@@ -30831,6 +30884,8 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
                 return .{ .box = sb, .bstrides = bstr, .mat_strides = .{ 0, 0 } };
             }
             const raw = opt.?;
+            const max_mask_nd = bnd + @as(usize, @intFromBool(!drop_r)) + @as(usize, @intFromBool(!drop_c));
+            if (raw.meta().ndim > max_mask_nd) return ext.Error.InvalidShape;
             const cast_b: *ArrayBox = if (raw.meta().dtype == target_dt) blk: {
                 raw.retain();
                 break :blk raw;
@@ -30840,9 +30895,18 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
             var op = MatmulOperand.init(cast_b);
             if (drop_r) op.expand(op.nd -| 1);
             if (drop_c) op.expand(op.nd);
+            // `broadcast_to` right-aligns a mask of rank < 2 (a scalar or `[cols]` mask).
+            while (op.nd < 2) op.expand(0);
             const r_in = op.shape[op.nd - 2];
             const c_in = op.shape[op.nd - 1];
             if ((r_in != 1 and r_in != want_r) or (c_in != 1 and c_in != want_c)) return ext.Error.InvalidShape;
+            // Batch axes broadcast into `bsh` only: no extra leading axes, each 1 or equal.
+            const m_bnd = op.nd - 2;
+            if (m_bnd > bnd) return ext.Error.InvalidShape;
+            for (0..m_bnd) |j| {
+                const md = op.shape[j];
+                if (md != 1 and md != bsh[bnd - m_bnd + j]) return ext.Error.InvalidShape;
+            }
             const sr: i64 = if (r_in == 1) 0 else op.strides[op.nd - 2];
             const sc: i64 = if (c_in == 1) 0 else op.strides[op.nd - 1];
             op.broadcastBatch(bsh[0..bnd]);

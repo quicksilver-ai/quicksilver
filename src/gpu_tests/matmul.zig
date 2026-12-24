@@ -1895,6 +1895,106 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
     }
 }
 
+test "gpu: block_masked_mm masks broadcast like MLX broadcast_to: rank < 2 masks run, extra batch axes refused" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xb10c_3a5c_0000_0001 });
+    defer case.deinit();
+    _ = try case.dimsAllow(
+        .{ .A = 1, .B = 1, .C = 1 },
+        .{ .one = &.{ .A, .B, .C }, .equal = &.{ .{ .A, .B }, .{ .A, .C }, .{ .B, .C } } },
+    );
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const n: usize = 32;
+    const sh2 = [_]c_int{ n, n };
+    const a_op = try case.mlxInput("a", .float32, &.{ n, n }, .{ .layout = .packed_no_contract });
+    const b_op = try case.mlxInput("b", .float32, &.{ n, n }, .{ .layout = .packed_no_contract });
+    const a = a_op.mlx_arr.?;
+    const b = b_op.mlx_arr.?;
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    const one_true = [_]bool{true};
+    const om_2d = (try case.mlxInput("om_2d", .bool_, &.{ 1, 1 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_bool = &one_true },
+    })).mlx_arr.?;
+    var ref = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ref);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&ref, a, b, 32, om_2d, none, none, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ref));
+    const ref_ptr = m.mlx_array_data_float32(ref).?;
+    // Sanity-check the [1, 1] masked output against a direct CPU dot product.
+    const a_host = try a_op.logical(f32);
+    const b_host = try b_op.logical(f32);
+    for (0..n) |r| {
+        for (0..n) |c| {
+            var acc: f32 = 0.0;
+            for (0..n) |k| acc += a_host[r * n + k] * b_host[k * n + c];
+            try std.testing.expectApproxEqAbs(acc, ref_ptr[r * n + c], 1e-3);
+        }
+    }
+
+    // A `[1]` lhs mask (MLX: broadcast_to([1], [1, 1])) and a 0-D out mask, both true: bit-identical to `[1, 1]`.
+    const lm_1d = (try case.mlxInput("lm_1d", .bool_, &.{1}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_bool = &one_true },
+    })).mlx_arr.?;
+    const om_0d = (try case.mlxScalar("om_0d", .bool_, .{ .literal_bool = &one_true })).mlx_arr.?;
+    const cases = [_]struct { om: m.mlx_array, lm: m.mlx_array }{
+        .{ .om = none, .lm = lm_1d },
+        .{ .om = om_0d, .lm = none },
+        .{ .om = om_0d, .lm = lm_1d },
+    };
+    for (cases) |c| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a, b, 32, c.om, c.lm, none, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh2);
+        const got = m.mlx_array_data_float32(out).?;
+        for (0..n * n) |i| try std.testing.expectEqual(@as(u32, @bitCast(ref_ptr[i])), @as(u32, @bitCast(got[i])));
+    }
+
+    // A false `[1]` out mask zeroes every block.
+    const one_false = [_]bool{false};
+    const om_false = (try case.mlxInput("om_false", .bool_, &.{1}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_bool = &one_false },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a, b, 32, om_false, none, none, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        const got = m.mlx_array_data_float32(out).?;
+        for (0..n * n) |i| try std.testing.expectEqual(@as(f32, 0.0), got[i]);
+    }
+
+    // Masks with more batch axes than a and b (2-D, so batch shape []) do not broadcast into
+    // [tm, tn]: MLX's broadcast_to throws, even for leading axes of size 1.
+    const two_true = [_]bool{ true, true };
+    const lm_211 = (try case.mlxInput("lm_211", .bool_, &.{ 2, 1, 1 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_bool = &two_true },
+    })).mlx_arr.?;
+    const om_111 = (try case.mlxInput("om_111", .bool_, &.{ 1, 1, 1 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_bool = &one_true },
+    })).mlx_arr.?;
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_block_masked_mm(&out, a, b, 32, none, lm_211, none, s) != 0);
+        try std.testing.expect(m.mlx_block_masked_mm(&out, a, b, 32, om_111, none, none, s) != 0);
+    }
+    try case.finish();
+}
+
 test "gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
