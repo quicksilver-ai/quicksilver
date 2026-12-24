@@ -2006,6 +2006,40 @@ fn runMain(init: std.process.Init) !void {
         return runDumpUnitsMode(gpa, io, args.items[2]);
     }
 
+    // Canonical identity+probe digest: --identity-hash <base_record_in> <probe_record_in>
+    if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--identity-hash")) {
+        if (args.items.len != 4) {
+            std.debug.print("usage: qs-aot --identity-hash <base_record_in> <probe_record_in>\n", .{});
+            return error.UsageFailure;
+        }
+        const id_bytes = std.Io.Dir.cwd().readFileAlloc(io, args.items[2], gpa, .limited(256 * 1024)) catch {
+            std.debug.print("[qs-aot] ERROR: failed to read identity record '{s}'\n", .{args.items[2]});
+            return error.ReportedFailure;
+        };
+        defer gpa.free(id_bytes);
+        const id = parseIdentityRecord(gpa, id_bytes) catch {
+            std.debug.print("[qs-aot] ERROR: malformed identity record '{s}'\n", .{args.items[2]});
+            return error.ReportedFailure;
+        };
+        defer id.deinit(gpa);
+        const pr_bytes = std.Io.Dir.cwd().readFileAlloc(io, args.items[3], gpa, .limited(256 * 1024)) catch {
+            std.debug.print("[qs-aot] ERROR: failed to read probe record '{s}'\n", .{args.items[3]});
+            return error.ReportedFailure;
+        };
+        defer gpa.free(pr_bytes);
+        const pr = parseProbeRecord(gpa, pr_bytes) catch {
+            std.debug.print("[qs-aot] ERROR: malformed probe record '{s}'\n", .{args.items[3]});
+            return error.ReportedFailure;
+        };
+        defer pr.deinit(gpa);
+        const digest_hex = computeIdentityProbeSha256Hex(id_bytes, pr_bytes);
+        var stdout_buf: [128]u8 = undefined;
+        var stdout_w = std.Io.File.stdout().writer(io, &stdout_buf);
+        try stdout_w.interface.print("{s}\n", .{digest_hex});
+        try stdout_w.interface.flush();
+        return;
+    }
+
     // Step 1: --identity <base_record_out> <fetch_pinned_sh> [--hash-cache <cache_file>]
     if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--identity")) {
         if (args.items.len < 4) {
@@ -2296,6 +2330,7 @@ fn runMain(init: std.process.Init) !void {
     }
 
     // Generate precompiled_metallibs.zig atomically.
+    const identity_probe_hex = computeIdentityProbeSha256Hex(id_bytes, pr_bytes);
     var zig_out: std.ArrayListUnmanaged(u8) = .empty;
     defer zig_out.deinit(gpa);
     try zig_out.appendSlice(gpa,
@@ -2308,9 +2343,16 @@ fn runMain(init: std.process.Init) !void {
         \\    metallib: []const u8,
         \\};
         \\pub const precompile_enabled: bool = true;
-        \\pub const entries = [_]Entry{
         \\
     );
+    const id_line = try std.fmt.allocPrint(
+        gpa,
+        "pub const toolchain_identity_sha256: [64]u8 = \"{s}\".*;\n",
+        .{identity_probe_hex},
+    );
+    defer gpa.free(id_line);
+    try zig_out.appendSlice(gpa, id_line);
+    try zig_out.appendSlice(gpa, "pub const entries = [_]Entry{\n");
     for (jobs.items) |job| {
         const header = try std.fmt.allocPrint(gpa, "    .{{\n        .name = \"{s}\",\n        .source_sha256 = .{{ ", .{job.name});
         defer gpa.free(header);
@@ -2337,6 +2379,15 @@ fn runMain(init: std.process.Init) !void {
         try f.writeStreamingAll(io, zig_out.items);
     }
     try out_dir.rename(tmp_zig_name, out_dir, "precompiled_metallibs.zig", io);
+}
+
+fn computeIdentityProbeSha256Hex(id_bytes: []const u8, pr_bytes: []const u8) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("qs-aot-identity-probe-v1\n");
+    h.update(id_bytes);
+    h.update("\n---\n");
+    h.update(pr_bytes);
+    return std.fmt.bytesToHex(h.finalResult(), .lower);
 }
 
 test "qs_aot: parseVerifyStdout conforms to metal_verify_record single-owner rules" {

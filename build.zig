@@ -731,6 +731,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             \\    metallib: []const u8,
             \\};
             \\pub const precompile_enabled: bool = false;
+            \\pub const toolchain_identity_sha256: [64]u8 = @splat('0');
             \\pub const entries: []const Entry = &.{};
             \\
         );
@@ -1338,6 +1339,32 @@ fn addQsTest(
         .root_module = root_module,
         .filters = filters,
     });
+    linkQsTestMacosRuntime(b, t, root_module);
+    return t;
+}
+
+fn addQsFilteredTest(
+    b: *std.Build,
+    name: []const u8,
+    root_module: *std.Build.Module,
+) *std.Build.Step.Compile {
+    const t = b.addTest(.{
+        .name = name,
+        .root_module = root_module,
+        .test_runner = .{
+            .path = b.path("scripts/ci/filtered_test_runner.zig"),
+            .mode = .simple,
+        },
+    });
+    linkQsTestMacosRuntime(b, t, root_module);
+    return t;
+}
+
+fn linkQsTestMacosRuntime(
+    b: *std.Build,
+    t: *std.Build.Step.Compile,
+    root_module: *std.Build.Module,
+) void {
     if (root_module.resolved_target) |rt| {
         if (rt.result.os.tag == .macos) {
             t.bundle_compiler_rt = false;
@@ -1357,7 +1384,6 @@ fn addQsTest(
             }
         }
     }
-    return t;
 }
 
 pub fn addZigCheck(
@@ -1851,7 +1877,13 @@ pub fn build(b: *std.Build) void {
     };
 
     // Headless CPU unit tests (never call MTLCreateSystemDefaultDevice).
-    const test_step = b.step("test", "Run headless CPU unit tests for core and packages");
+    // `test` is the exact disjoint union of `test-portable` (strictly zero macOS/Metal branches
+    // in either the tests or transitive code under them) and `test-macos` (everything else).
+    const test_all_step = b.step("test", "Run headless CPU unit tests for core and packages");
+    const test_portable_step = b.step("test-portable", "Run strictly OS/backend-independent headless CPU unit tests (zero macOS/Metal branches)");
+    const test_step = b.step("test-macos", "Run macOS/Metal-capable and core headless CPU unit tests (complement of test-portable)");
+    test_all_step.dependOn(test_portable_step);
+    test_all_step.dependOn(test_step);
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -1893,7 +1925,7 @@ pub fn build(b: *std.Build) void {
 
     const qslifecycle_tests = addQsTest(b, "qslifecycle-unit-test", qslifecycle_mod, filters);
     const run_qslifecycle = b.addRunArtifact(qslifecycle_tests);
-    test_step.dependOn(&run_qslifecycle.step);
+    test_portable_step.dependOn(&run_qslifecycle.step);
     b.step("qslifecycle-test", "Run qslifecycle (Handle, SlotTable, Issuer, KillableRef) unit tests").dependOn(&run_qslifecycle.step);
 
     const quickcache_suite_mod = b.createModule(.{
@@ -1907,12 +1939,12 @@ pub fn build(b: *std.Build) void {
     });
     const quickcache_tests = addQsTest(b, "quickcache-test", quickcache_suite_mod, filters);
     const run_quickcache = b.addRunArtifact(quickcache_tests);
-    test_step.dependOn(&run_quickcache.step);
+    test_portable_step.dependOn(&run_quickcache.step);
     b.step("quickcache-test", "Run quickcache (Ledger, RecurrentStateSlot, restorePoint) unit tests").dependOn(&run_quickcache.step);
 
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
-    test_step.dependOn(&run_op_contract_unit.step);
+    test_portable_step.dependOn(&run_op_contract_unit.step);
 
     const math_mode_unit_tests = addQsTest(b, "math-mode-unit-test", core.math_mode, filters);
     const run_math_mode_unit = b.addRunArtifact(math_mode_unit_tests);
@@ -1992,7 +2024,7 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize, core.metal_units_host.?, core_host.qsenv, core_host.qsgate, filters);
+    const zc_handles = addZigCheckHandles(b, test_portable_step, optimize, core.metal_units_host.?, core_host.qsenv, core_host.qsgate, filters);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -2045,9 +2077,36 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_registry.step);
     b.step("registry-test", "Run Registry lifecycle & backend write-once tests").dependOn(&run_registry.step);
 
+    // Focused headless verification under `-Dverify-readonly-inputs=true` (#1066, #1427):
+    // runs ONLY the core headless test suites that import `quicksilver` (which owns the 5 files
+    // reading `build_options.verify_readonly_inputs`: backend/metal.zig, custom_kernel.zig,
+    // device.zig, encoder.zig, replay.zig), failing closed if invoked without the flag.
+    const verify_ro_headless_step = b.step(
+        "verify-readonly-headless-test",
+        "Run core headless unit tests exercising -Dverify-readonly-inputs=true (fails closed unless flag is enabled)",
+    );
+    if (!verify_readonly_inputs) {
+        verify_ro_headless_step.dependOn(&b.addFail("verify-readonly-headless-test requires -Dverify-readonly-inputs=true").step);
+    } else {
+        verify_ro_headless_step.dependOn(&run_cpu.step);
+        verify_ro_headless_step.dependOn(&run_core_unit.step);
+        verify_ro_headless_step.dependOn(&run_op_contract.step);
+        verify_ro_headless_step.dependOn(&run_residency_hold.step);
+        verify_ro_headless_step.dependOn(&run_slice_a.step);
+        verify_ro_headless_step.dependOn(&run_registry.step);
+    }
+
     // Isolated fresh-process tests for the single-owner write-once QS_EAGER_V2 toggle
-    // (T-TOGGLE-1 and T-TOGGLE-2; zero fork(), each case runs in its own exec()ed process).
+    // (T-TOGGLE-1 and T-TOGGLE-2; zero fork(), compiled ONCE and each case runs in its own exec()ed process).
     const toggle_test_step = b.step("eager-v2-toggle-test", "Run isolated fresh-process QS_EAGER_V2 write-once toggle tests");
+    const toggle_mod = b.createModule(.{
+        .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+    });
+    const toggle_exe = addQsFilteredTest(b, "eager-v2-toggle-test", toggle_mod);
     const toggle_cases = [_]struct {
         name: []const u8,
         filter: []const u8,
@@ -2072,15 +2131,9 @@ pub fn build(b: *std.Build) void {
             }) catch @panic("OOM");
             continue;
         }
-        const tmod = b.createModule(.{
-            .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
-        });
-        const texe = addQsTest(b, tc.name, tmod, &.{tc.filter});
-        const trun = b.addRunArtifact(texe);
+        const trun = b.addRunArtifact(toggle_exe);
+        trun.setName(b.fmt("run test {s}", .{tc.name}));
+        trun.addArgs(&.{ "--qs-test-filter", tc.filter });
         if (tc.env_val) |ev| {
             trun.setEnvironmentVariable("QS_EAGER_V2", ev);
         }
@@ -2095,22 +2148,11 @@ pub fn build(b: *std.Build) void {
         const bad_dir = b.addWriteFiles();
         const bad_lib = if (target.result.os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
         _ = bad_dir.add(bad_lib, "not a real shared library");
-        const env_o_mod = b.createModule(.{
-            .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
-        });
-        const env_o_exe = addQsTest(b, "env-o-backend-path-fresh-proc", env_o_mod, &.{"ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH"});
-        const run_env_o = b.addSystemCommand(&.{
-            "sh",
-            "-c",
-            "QUICKSILVER_BACKEND_PATH=\"$1\" exec \"$2\"",
-            "_",
-        });
-        run_env_o.addDirectoryArg(bad_dir.getDirectory());
-        run_env_o.addArtifactArg(env_o_exe);
+        const run_env_o = b.addSystemCommand(&.{"/usr/bin/env"});
+        run_env_o.setName("run test env-o-backend-path-fresh-proc");
+        run_env_o.addPrefixedDirectoryArg("QUICKSILVER_BACKEND_PATH=", bad_dir.getDirectory());
+        run_env_o.addArtifactArg(toggle_exe);
+        run_env_o.addArgs(&.{ "--qs-test-filter", "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH" });
         run_env_o.has_side_effects = true;
         toggle_test_step.dependOn(&run_env_o.step);
         test_step.dependOn(&run_env_o.step);
@@ -2182,7 +2224,7 @@ pub fn build(b: *std.Build) void {
     });
     const qd_tests = addQsTest(b, "quickdraft-test", qd_test_mod, filters);
     const run_qd_tests = b.addRunArtifact(qd_tests);
-    test_step.dependOn(&run_qd_tests.step);
+    test_portable_step.dependOn(&run_qd_tests.step);
     b.step("quickdraft-test", "Run quickdraft headless CPU unit tests").dependOn(&run_qd_tests.step);
 
     const qb_test_mod = b.createModule(.{
@@ -2202,7 +2244,7 @@ pub fn build(b: *std.Build) void {
     });
     const qb_tests = addQsTest(b, "quickbatch-test", qb_test_mod, filters);
     const run_qb_tests = b.addRunArtifact(qb_tests);
-    test_step.dependOn(&run_qb_tests.step);
+    test_portable_step.dependOn(&run_qb_tests.step);
     b.step("quickbatch-test", "Run quickbatch headless CPU unit tests").dependOn(&run_qb_tests.step);
 
     const c_backend_h = b.addTranslateC(.{
@@ -2329,8 +2371,8 @@ pub fn build(b: *std.Build) void {
     });
     const qf_tests = addQsTest(b, "quickformats-test", qf_test_mod, filters);
     const run_formats = b.addRunArtifact(qf_tests);
-    test_step.dependOn(&run_formats_unit.step);
-    test_step.dependOn(&run_formats.step);
+    test_portable_step.dependOn(&run_formats_unit.step);
+    test_portable_step.dependOn(&run_formats.step);
     const qf_test_step = b.step("quickformats-test", "Run Quickformats headless tests");
     qf_test_step.dependOn(&run_formats_unit.step);
     qf_test_step.dependOn(&run_formats.step);
@@ -2364,7 +2406,7 @@ pub fn build(b: *std.Build) void {
     qsgate_test_step.dependOn(&b.addRunArtifact(qsgate_unit_tests).step);
     qsgate_test_step.dependOn(&run_qsgate_df.step);
     qsgate_test_step.dependOn(&run_qsgate_cap.step);
-    test_step.dependOn(qsgate_test_step);
+    test_portable_step.dependOn(qsgate_test_step);
 
     const qq_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/tests.zig"),
@@ -2500,7 +2542,11 @@ pub fn build(b: *std.Build) void {
     qsyaml_test_step.dependOn(&run_qsyaml_suite.step);
     qsyaml_test_step.dependOn(&run_qsyaml_doc_parity.step);
     qsyaml_test_step.dependOn(&run_qsyaml_json_cli_tests.step);
-    test_step.dependOn(qsyaml_test_step);
+    // qsyaml core/suite/json_cli have zero OS/Metal branches; doc_parity imports fsopen so it stays on test-macos.
+    test_portable_step.dependOn(&run_qsyaml_unit.step);
+    test_portable_step.dependOn(&run_qsyaml_suite.step);
+    test_portable_step.dependOn(&run_qsyaml_json_cli_tests.step);
+    test_step.dependOn(&run_qsyaml_doc_parity.step);
 
     const qsyaml_oracle_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsyaml/src/oracle_runner.zig"),
@@ -2521,7 +2567,7 @@ pub fn build(b: *std.Build) void {
     const qsyaml_oracle_step = b.step("qsyaml-oracle", "Run 10k-case Ruby Psych event and ScalarScanner oracle against qsyaml");
     qsyaml_oracle_step.dependOn(&run_qsyaml_oracle_self_test.step);
     qsyaml_oracle_step.dependOn(&run_qsyaml_oracle.step);
-    test_step.dependOn(qsyaml_oracle_step);
+    test_portable_step.dependOn(qsyaml_oracle_step);
 
     const qpk_test_step = b.step("quickpack-test", "Run Quickpack headless tests");
     const qpk_lookup_test_step = b.step("quickpack-lookup-test", "Run isolated quickpack_lookup read-only unit tests");
@@ -2578,7 +2624,7 @@ pub fn build(b: *std.Build) void {
     const qe_test_step = b.step("quickengine-test", "Run headless CPU unit and end-to-end contract tests for quickengine");
     qe_test_step.dependOn(&b.addRunArtifact(qe_unit_tests).step);
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
-    test_step.dependOn(qe_test_step);
+    test_portable_step.dependOn(qe_test_step);
 
     const cabi_error_unit_tests = addQsTest(b, "cabi-error-unit-test", cabi_error_mod, filters);
     const qe_tsan_mod = b.createModule(.{
@@ -2946,7 +2992,7 @@ pub fn build(b: *std.Build) void {
     const qf_containers_tests = addQsTest(b, "quickformats-containers-test", qf_containers_test_mod, filters);
     const qf_containers_test_step = b.step("quickformats-containers-test", "Run headless container and config parser tests for quickformats");
     qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
-    test_step.dependOn(qf_containers_test_step);
+    test_portable_step.dependOn(qf_containers_test_step);
 
     // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
     const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
@@ -3174,7 +3220,7 @@ pub fn build(b: *std.Build) void {
             "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), and package graph (A1/A2)",
         );
         kg_check_step.dependOn(pkg_deps_step);
-        test_step.dependOn(pkg_deps_step);
+        test_portable_step.dependOn(pkg_deps_step);
     }
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -4749,15 +4795,15 @@ pub fn build(b: *std.Build) void {
                 .env_val = "1",
             },
         };
+        const lo_mod = b.createModule(.{
+            .root_source_file = b.path("src/env_load_order_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+        });
+        const lo_exe = addQsFilteredTest(b, "env-load-order-test", lo_mod);
         for (lo_cases) |lc| {
-            const lmod = b.createModule(.{
-                .root_source_file = b.path("src/env_load_order_test.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
-            });
-            const lexe = addQsTest(b, lc.name, lmod, &.{lc.filter});
             const lrun = b.addSystemCommand(&.{
                 "/usr/bin/env",
                 "-u",
@@ -4775,7 +4821,8 @@ pub fn build(b: *std.Build) void {
             if (lc.env_name) |k| {
                 lrun.addArg(b.fmt("{s}={s}", .{ k, lc.env_val.? }));
             }
-            lrun.addArtifactArg(lexe);
+            lrun.addArtifactArg(lo_exe);
+            lrun.addArgs(&.{ "--qs-test-filter", lc.filter });
             env_load_order_step.dependOn(&lrun.step);
             test_step.dependOn(&lrun.step);
         }

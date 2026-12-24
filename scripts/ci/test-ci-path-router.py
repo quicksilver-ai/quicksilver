@@ -251,11 +251,7 @@ class CiPathRouterTests(unittest.TestCase):
             {
                 "route": "RES_ROUTE",
                 "seed-mlx-wheel": "RES_SEED",
-                "macos-cpu": "RES_CPU",
-                "macos-gpu": "RES_GPU",
-                "macos-parity": "RES_PARITY",
-                "route-package-graph": "RES_ROUTE_PKG",
-                "package-graph": "RES_PKG_GRAPH",
+                "macos-ci": "RES_MACOS_CI",
             },
         )
         macos_body = extract_job_block("build-and-test-macos")
@@ -303,28 +299,20 @@ class CiPathRouterTests(unittest.TestCase):
             "GPU_TEST_SCOPE": "scoped",
             "RES_ROUTE": "success",
             "RES_SEED": "success",
-            "RES_CPU": "success",
-            "RES_GPU": "success",
-            "RES_PARITY": "success",
+            "RES_MACOS_CI": "success",
             "RES_FAST_GATE": "success",
             "RUN_E_CHECKS": "true",
-            "RES_ROUTE_PKG": "success",
-            "RES_PKG_GRAPH": "success",
         }
         pr_skip_pkg_mac = {
             **base_mac,
             "RUN_E_CHECKS": "false",
-            "RES_ROUTE_PKG": "skipped",
-            "RES_PKG_GRAPH": "skipped",
         }
         docs_mac = {
             **pr_skip_pkg_mac,
             "RUN_BUILDS": "false",
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
-            "RES_CPU": "skipped",
-            "RES_GPU": "skipped",
-            "RES_PARITY": "skipped",
+            "RES_MACOS_CI": "skipped",
         }
         push_mac = {
             **base_mac,
@@ -340,11 +328,7 @@ class CiPathRouterTests(unittest.TestCase):
             "BATCH_TREE_VERIFIED": "true",
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
-            "RES_CPU": "skipped",
-            "RES_GPU": "skipped",
-            "RES_PARITY": "skipped",
-            "RES_ROUTE_PKG": "skipped",
-            "RES_PKG_GRAPH": "skipped",
+            "RES_MACOS_CI": "skipped",
         }
         pr_batch_verified_mac = {
             **base_mac,
@@ -354,11 +338,7 @@ class CiPathRouterTests(unittest.TestCase):
             "GPU_TEST_SCOPE": "full",
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
-            "RES_CPU": "skipped",
-            "RES_GPU": "skipped",
-            "RES_PARITY": "skipped",
-            "RES_ROUTE_PKG": "skipped",
-            "RES_PKG_GRAPH": "skipped",
+            "RES_MACOS_CI": "skipped",
         }
         merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
 
@@ -384,7 +364,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "BATCH_TREE_VERIFIED": "false"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": "true"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_FAST_GATE": "skipped"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_CPU": "failure"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_MACOS_CI": "failure"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": ""}), 0)
 
         # ci-plan / macOS build parts fail-closed checks.
@@ -392,11 +372,14 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PLAN": "failure"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_CPU": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_PARITY": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_ROUTE": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_SEED": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_MACOS_CI": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_MACOS_CI": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "RES_MACOS_CI": bad}), 0)
         for bad in ("failure", "cancelled", "success", ""):
-            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_GPU": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PARITY": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_ROUTE": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_MACOS_CI": bad}), 0)
 
         # pr-fast-gate fail-closed checks (PR must succeed; non-PR must be skipped).
         for bad in ("failure", "cancelled", "skipped", ""):
@@ -406,20 +389,6 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_E_CHECKS": bad}), 0)
         for bad in ("failure", "cancelled", "success", ""):
             self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_FAST_GATE": bad}), 0)
-
-        # route-package-graph & package-graph fail-closed checks:
-        # - trigger=run (PR RUN_E_CHECKS=true, push, merge_group): only `success` passes.
-        for bad in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_ROUTE_PKG": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_PKG_GRAPH": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_ROUTE_PKG": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_PKG_GRAPH": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "RES_PKG_GRAPH": bad}), 0)
-        # - trigger=skip (PR RUN_E_CHECKS=false): only `skipped` passes (red, cancelled, missing, or unexpected success fail).
-        for bad in ("failure", "cancelled", "success", ""):
-            self.assertNotEqual(run_agg(macos_script, {**pr_skip_pkg_mac, "RES_ROUTE_PKG": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**pr_skip_pkg_mac, "RES_PKG_GRAPH": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PKG_GRAPH": bad}), 0)
 
         base_lin = {
             "EVENT_NAME": "pull_request",
@@ -491,9 +460,7 @@ class CiPathRouterTests(unittest.TestCase):
         skippable = (
             "route",
             "seed-mlx-wheel",
-            "macos-cpu",
-            "macos-gpu",
-            "macos-parity",
+            "macos-ci",
             "static-checks-linux",
             "tsan-linux",
             "fsopen-core-linux",
@@ -1071,7 +1038,7 @@ class CiPathRouterTests(unittest.TestCase):
         ci_text = CI_YML.read_text(encoding="utf-8")
         self.assertIn("schedule:", ci_text)
         self.assertIn("--all-arms", ci_text)
-        self.assertIn("macos-parity macos_arm64 xcode-27", ci_text)
+        self.assertIn("macos-ci macos_arm64 xcode-27", ci_text)
         self.assertIn("zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true", ci_text)
         self.assertIn("scripts/test-mg1-core-graph.sh --macos-only", ci_text)
         self.assertIn("packages/quickpack/src/store_policy_test.sh", ci_text)
@@ -1127,6 +1094,48 @@ class CiPathRouterTests(unittest.TestCase):
                     }
                 ]
             }
+
+        def make_consolidated_jobs(
+            overrides=None,
+            heavy_dylib_conclusion="success",
+            mac_pkg_conclusion="success",
+        ):
+            overrides = overrides or {}
+            names = list(mod.PR_FULL_SHARED_JOBS) + [mod.MACOS_CI_JOB_NAME]
+            out = []
+            for idx, n in enumerate(names, start=200):
+                job = {"id": idx, "name": n, "conclusion": overrides.get(n, "success")}
+                if n == mod.MACOS_CI_JOB_NAME:
+                    steps = []
+                    if heavy_dylib_conclusion is not None:
+                        steps.append({"name": f"{mod.MACOS_HEAVY_DYLIB_STEP_PREFIX} (push or full-scope PR)", "conclusion": heavy_dylib_conclusion})
+                    if mac_pkg_conclusion is not None:
+                        steps.append({"name": f"{mod.MACOS_PKG_GRAPH_STEP_PREFIX} (`scripts/check-package-graph.sh --e-only`)", "conclusion": mac_pkg_conclusion})
+                    job["steps"] = steps
+                out.append(job)
+            return {"jobs": out}
+
+        # Happy path 0: consolidated single-Mac-job layout (#1427).
+        ok0, reason0 = mod.match_verified_full_pr_run(
+            tree,
+            repo_name,
+            make_runs(),
+            lambda rid: make_consolidated_jobs(),
+            lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
+        )
+        self.assertTrue(ok0, reason0)
+
+        # Consolidated negative mutants MUST fail closed.
+        for label, jp in (
+            ("consolidated skipped macos-ci", make_consolidated_jobs(overrides={mod.MACOS_CI_JOB_NAME: "skipped"})),
+            ("consolidated skipped heavy dylib step", make_consolidated_jobs(heavy_dylib_conclusion="skipped")),
+            ("consolidated skipped mac package-graph step", make_consolidated_jobs(mac_pkg_conclusion="skipped")),
+        ):
+            with self.subTest(mutant=label):
+                mok, _ = mod.match_verified_full_pr_run(
+                    tree, repo_name, make_runs(), lambda rid, p=jp: p, lambda jid: good_receipt
+                )
+                self.assertFalse(mok, f"mutant {label!r} unexpectedly matched")
 
         # Happy path 1: split macOS GPU + parity jobs, all full-suite jobs green, exact receipt.
         ok, reason = mod.match_verified_full_pr_run(

@@ -11,6 +11,23 @@ source "$ROOT/scripts/ci/test-lib.sh"
 
 FETCH_PINNED="$ROOT/scripts/ci/fetch-pinned.sh"
 ZIG_BIN="$(command -v zig)"
+REUSE_METALLIBS_DIR=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --reuse-metallibs-dir)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "usage: $0 [--reuse-metallibs-dir <dir>]" >&2
+        exit 2
+      fi
+      REUSE_METALLIBS_DIR="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: $0 [--reuse-metallibs-dir <dir>]" >&2
+      exit 2
+      ;;
+  esac
+done
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-tc-id.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -542,68 +559,115 @@ if [ -z "$k9_err" ]; then
     done
 
     if [ -z "$k9_err" ]; then
-      k9_prefix="$k9_dir/prefix"
-      if ! (cd "$ROOT" && "$ZIG_BIN" build precompile-metallibs --cache-dir "$k9_cache" --prefix "$k9_prefix") >"$k9_dir/build.out" 2>"$k9_dir/build.err"; then
-        k9_err="zig build precompile-metallibs failed: $(cat "$k9_dir/build.err")"
-      else
-        k9_out_dir="$k9_prefix/precompiled_metallibs"
+      # Compute live expected identity+probe digest from the real verified toolchain (Condition 5).
+      k9_id_file="$k9_dir/live_id.txt"
+      k9_pr_file="$k9_dir/live_probe.txt"
+      k9_live_hash=""
+      if ! DEVELOPER_DIR="$k9_dev" "$QS_AOT" --identity "$k9_id_file" "$FETCH_PINNED" >"$k9_dir/live_id.out" 2>"$k9_dir/live_id.err"; then
+        k9_err="qs-aot --identity failed for K9 live digest: $(cat "$k9_dir/live_id.err")"
+      elif ! "$QS_AOT" --probe "$k9_pr_file" "$k9_id_file" "$FETCH_PINNED" --need-metal4=1 >"$k9_dir/live_pr.out" 2>"$k9_dir/live_pr.err"; then
+        k9_err="qs-aot --probe failed for K9 live digest: $(cat "$k9_dir/live_pr.err")"
+      elif ! k9_live_hash="$("$QS_AOT" --identity-hash "$k9_id_file" "$k9_pr_file" 2>"$k9_dir/live_hash.err")"; then
+        k9_err="qs-aot --identity-hash failed: $(cat "$k9_dir/live_hash.err")"
+      elif [ "${#k9_live_hash}" -ne 64 ]; then
+        k9_err="qs-aot --identity-hash returned invalid digest '$k9_live_hash'"
+      fi
+    fi
+
+    k9_check_manifest_identity() {
+      local manifest="$1" expected="$2"
+      [ -f "$manifest" ] || return 1
+      grep -Fq "pub const precompile_enabled: bool = true;" "$manifest" || return 1
+      grep -Fq "pub const toolchain_identity_sha256: [64]u8 = \"${expected}\".*;" "$manifest" || return 1
+      return 0
+    }
+
+    if [ -z "$k9_err" ]; then
+      if [ -n "$REUSE_METALLIBS_DIR" ]; then
+        k9_out_dir="$REUSE_METALLIBS_DIR"
         k9_manifest="$k9_out_dir/precompiled_metallibs.zig"
-        if [ ! -f "$k9_manifest" ]; then
-          k9_err="precompiled_metallibs.zig not found at $k9_manifest"
-        elif ! grep -Fq "pub const precompile_enabled: bool = true;" "$k9_manifest"; then
-          k9_err="precompiled_metallibs.zig at $k9_manifest has precompile_enabled != true (stub manifest)"
+        if ! k9_check_manifest_identity "$k9_manifest" "$k9_live_hash"; then
+          k9_err="reused metallibs at '$k9_out_dir' missing, stub, or toolchain_identity_sha256 mismatch vs live digest '$k9_live_hash' (fail-closed)"
+        fi
+      else
+        k9_prefix="$k9_dir/prefix"
+        if ! (cd "$ROOT" && "$ZIG_BIN" build precompile-metallibs --cache-dir "$k9_cache" --prefix "$k9_prefix") >"$k9_dir/build.out" 2>"$k9_dir/build.err"; then
+          k9_err="zig build precompile-metallibs failed: $(cat "$k9_dir/build.err")"
         else
-          k9_checked=0
-          k9_cur_name=""
-          k9_cur_lang=""
-          while IFS= read -r line; do
-            case "$line" in
-              *".name = \""*)
-                k9_cur_name="${line#*\"}"
-                k9_cur_name="${k9_cur_name%%\"*}"
-                ;;
-              *".lang_ver = 0x"*)
-                k9_cur_lang="${line#*.lang_ver = }"
-                k9_cur_lang="${k9_cur_lang%%,*}"
-                ;;
-              *"@embedFile(\""*)
-                k9_lib_file="${line#*@embedFile(\"}"
-                k9_lib_file="${k9_lib_file%%\"*}"
-                k9_lib_path="$k9_out_dir/$k9_lib_file"
-                if [ ! -s "$k9_lib_path" ]; then
-                  k9_err="missing metallib '$k9_lib_file' for unit '$k9_cur_name'"
-                  break
-                fi
-                case "$k9_cur_lang" in
-                  0x00030002)
-                    exp_triple="$ref_triple_32"
-                    exp_minver="$ref_minver_32"
-                    ;;
-                  0x00040000)
-                    exp_triple="$ref_triple_40"
-                    exp_minver="$ref_minver_40"
-                    ;;
-                  *)
-                    k9_err="unknown lang_ver '$k9_cur_lang' for unit '$k9_cur_name'"
-                    break
-                    ;;
-                esac
-                act_triple="$(grep -aoE 'air64_v[0-9]+-apple-macosx[0-9]+\.[0-9]+\.[0-9]+' "$k9_lib_path" | sort -u | tr '\n' ',' | sed 's/,$//' || true)"
-                act_minver="$("$k9_readobj" --metallib-version-min "$k9_lib_path" | awk '/Version:/{print $2}' | tr '\n' ',' | sed 's/,$//' || true)"
-                if [ "$act_triple" != "$exp_triple" ] || [ "$act_minver" != "$exp_minver" ]; then
-                  k9_err="unit '$k9_cur_name' ($k9_lib_file, lang_ver=$k9_cur_lang) AIR mismatch: got triple='$act_triple' minver='$act_minver', expected triple='$exp_triple' minver='$exp_minver'"
-                  break
-                fi
-                k9_checked=$((k9_checked + 1))
-                k9_cur_name=""
-                k9_cur_lang=""
-                ;;
-            esac
-          done < "$k9_manifest"
-          k9_disk_count="$(find "$k9_out_dir" -maxdepth 1 -name '*.metallib' | wc -l | tr -d ' ')"
-          if [ -z "$k9_err" ] && { [ "$k9_checked" -eq 0 ] || [ "$k9_checked" -ne "$k9_disk_count" ]; }; then
-            k9_err="unit count mismatch: checked=$k9_checked disk_metallibs=$k9_disk_count"
+          k9_out_dir="$k9_prefix/precompiled_metallibs"
+          k9_manifest="$k9_out_dir/precompiled_metallibs.zig"
+          if ! k9_check_manifest_identity "$k9_manifest" "$k9_live_hash"; then
+            k9_err="fresh precompiled_metallibs.zig at '$k9_manifest' missing expected toolchain_identity_sha256 '$k9_live_hash'"
           fi
+        fi
+      fi
+    fi
+
+    # Negative check (always runs): mutating one hex char of toolchain_identity_sha256 must fail K9 identity verification.
+    if [ -z "$k9_err" ]; then
+      k9_bad_manifest="$k9_dir/tampered_manifest.zig"
+      sed "s/${k9_live_hash}/0000000000000000000000000000000000000000000000000000000000000000/" "$k9_manifest" > "$k9_bad_manifest"
+      if k9_check_manifest_identity "$k9_bad_manifest" "$k9_live_hash"; then
+        k9_err="K9 identity verifier accepted tampered toolchain_identity_sha256"
+      fi
+    fi
+
+    if [ -z "$k9_err" ]; then
+      if [ ! -f "$k9_manifest" ]; then
+        k9_err="precompiled_metallibs.zig not found at $k9_manifest"
+      elif ! grep -Fq "pub const precompile_enabled: bool = true;" "$k9_manifest"; then
+        k9_err="precompiled_metallibs.zig at $k9_manifest has precompile_enabled != true (stub manifest)"
+      else
+        k9_checked=0
+        k9_cur_name=""
+        k9_cur_lang=""
+        while IFS= read -r line; do
+          case "$line" in
+            *".name = \""*)
+              k9_cur_name="${line#*\"}"
+              k9_cur_name="${k9_cur_name%%\"*}"
+              ;;
+            *".lang_ver = 0x"*)
+              k9_cur_lang="${line#*.lang_ver = }"
+              k9_cur_lang="${k9_cur_lang%%,*}"
+              ;;
+            *"@embedFile(\""*)
+              k9_lib_file="${line#*@embedFile(\"}"
+              k9_lib_file="${k9_lib_file%%\"*}"
+              k9_lib_path="$k9_out_dir/$k9_lib_file"
+              if [ ! -s "$k9_lib_path" ]; then
+                k9_err="missing metallib '$k9_lib_file' for unit '$k9_cur_name'"
+                break
+              fi
+              case "$k9_cur_lang" in
+                0x00030002)
+                  exp_triple="$ref_triple_32"
+                  exp_minver="$ref_minver_32"
+                  ;;
+                0x00040000)
+                  exp_triple="$ref_triple_40"
+                  exp_minver="$ref_minver_40"
+                  ;;
+                *)
+                  k9_err="unknown lang_ver '$k9_cur_lang' for unit '$k9_cur_name'"
+                  break
+                  ;;
+              esac
+              act_triple="$(grep -aoE 'air64_v[0-9]+-apple-macosx[0-9]+\.[0-9]+\.[0-9]+' "$k9_lib_path" | sort -u | tr '\n' ',' | sed 's/,$//' || true)"
+              act_minver="$("$k9_readobj" --metallib-version-min "$k9_lib_path" | awk '/Version:/{print $2}' | tr '\n' ',' | sed 's/,$//' || true)"
+              if [ "$act_triple" != "$exp_triple" ] || [ "$act_minver" != "$exp_minver" ]; then
+                k9_err="unit '$k9_cur_name' ($k9_lib_file, lang_ver=$k9_cur_lang) AIR mismatch: got triple='$act_triple' minver='$act_minver', expected triple='$exp_triple' minver='$exp_minver'"
+                break
+              fi
+              k9_checked=$((k9_checked + 1))
+              k9_cur_name=""
+              k9_cur_lang=""
+              ;;
+          esac
+        done < "$k9_manifest"
+        k9_disk_count="$(find "$k9_out_dir" -maxdepth 1 -name '*.metallib' | wc -l | tr -d ' ')"
+        if [ -z "$k9_err" ] && { [ "$k9_checked" -eq 0 ] || [ "$k9_checked" -ne "$k9_disk_count" ]; }; then
+          k9_err="unit count mismatch: checked=$k9_checked disk_metallibs=$k9_disk_count"
         fi
       fi
     fi

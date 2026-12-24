@@ -81,7 +81,7 @@ if [ "$os_name" = "Darwin" ]; then
       echo "metal-plugin-abi-guard unexpectedly triggered ambient discovery: $guard_out" >&2
       exit 1
     fi
-  elif [ "${GITHUB_JOB:-}" = "macos-cpu" ]; then
+  elif [ "${GITHUB_JOB:-}" = "macos-cpu" ] || [ "${GITHUB_JOB:-}" = "macos-ci" ]; then
     echo "FAIL T10: pinned Metal toolchain missing in ${GITHUB_JOB}" >&2
     exit 1
   else

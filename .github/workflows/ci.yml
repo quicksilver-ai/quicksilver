@@ -78,9 +78,7 @@ jobs:
     with:
       require-darkbloom: false
       lanes: |
-        macos-cpu macos_arm64 xcode-27
-        macos-gpu macos_arm64 xcode-27
-        macos-parity macos_arm64 xcode-27
+        macos-ci macos_arm64 xcode-27
 
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
@@ -201,82 +199,14 @@ jobs:
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:pr-fast-gate --event "${{ github.event_name }}"
 
-  route-package-graph:
-    needs: [ci-plan, pr-fast-gate]
-    if: ${{ !cancelled() && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
-    uses: ./.github/workflows/darkbloom-route.yml
-    permissions: {}
-    with:
-      require-darkbloom: false
-      lanes: |
-        package-graph macos_arm64 xcode-27
-
-  package-graph:
-    name: Package graph E1-E4 (macOS)
-    needs: [ci-plan, route-package-graph, pr-fast-gate]
-    if: ${{ !cancelled() && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
-    timeout-minutes: 60
-    runs-on: ${{ (needs.route-package-graph.result == 'success' && fromJSON(needs.route-package-graph.outputs.routes)['package-graph']) || 'ubuntu-24.04' }}
+  macos-ci:
+    name: macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)
+    needs: [ci-plan, route, seed-mlx-wheel, pr-fast-gate]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || needs.pr-fast-gate.result == 'success') }}
+    timeout-minutes: 90
+    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-ci']) || 'ubuntu-24.04' }}
     env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-package-graph.tsv
-    steps:
-      - name: Verify route-package-graph succeeded
-        env:
-          ROUTE_RESULT: ${{ needs.route-package-graph.result }}
-        run: |
-          if [ "$ROUTE_RESULT" != "success" ]; then
-            echo "::error::Prerequisite route-package-graph job failed (route=$ROUTE_RESULT)"
-            exit 1
-          fi
-
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Resolve pinned Zig cache key (Darwin-arm64)
-        id: zig-pin
-        run: |
-          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
-          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
-          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
-          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache pinned Zig download (Darwin-arm64)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
-          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
-
-      - name: Install Zig 0.17.1 and pinned Metal toolchain
-        timeout-minutes: 10
-        run: |
-          bash scripts/ci/macos-host-info.sh
-          ZIG_VER="0.17.1"
-          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
-          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
-          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
-
-      - name: Materialize pinned quicktok vendor adapter via qpk
-        run: |
-          zig build qpk -Doptimize=ReleaseFast
-          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
-
-      - name: Run package-graph E1-E4 checks (`scripts/check-package-graph.sh --e-only`)
-        run: scripts/ci/run-test scripts/check-package-graph.sh --e-only
-
-      - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:package-graph --event "${{ github.event_name }}"
-
-  macos-cpu:
-    name: macOS CPU tests & macOS Quickpack
-    needs: [ci-plan, route]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
-    timeout-minutes: 60
-    runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-cpu']) || 'ubuntu-24.04' }}
-    env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-cpu.tsv
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-ci.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -297,86 +227,7 @@ jobs:
           key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install Zig 0.17.1 and pinned Metal toolchain
-        timeout-minutes: 10
-        run: |
-          bash scripts/ci/macos-host-info.sh
-          ZIG_VER="0.17.1"
-          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
-          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
-          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
-
-      - name: Materialize pinned quicktok vendor adapter via qpk
-        run: |
-          zig build qpk quickdevice -Doptimize=ReleaseFast -Dtarget=aarch64-macos.15.0
-          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
-
-      - name: Headless unit tests (`-Dprecompile-metal=false`, `QS_EAGER_V2=0` and `QS_EAGER_V2=1`)
-        run: |
-          zig build test -Dprecompile-metal=false
-          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test -Dprecompile-metal=false
-
-      - name: Headless unit tests & zigcheck (`-Dverify-readonly-inputs=true`, #1066)
-        run: zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true
-
-      - name: MG-1 macOS-only checker self-tests (C4b/C9; full suites run in mg1-selftests on Linux)
-        run: scripts/ci/run-test scripts/test-mg1-core-graph.sh --macos-only
-
-      - name: macOS/Metal Quickpack checks
-        run: |
-          scripts/ci/run-test scripts/test-package-qpk.sh
-          scripts/ci/run-test scripts/test-package-qpk.sh --native
-          (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" && python3 test-selection.py)
-          scripts/ci/run-test scripts/test-qpk-device-profile.sh
-          scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test scripts/test-qpk-metal.sh
-          skill_out=$(./zig-out/bin/qpk skill print)
-          test -n "$skill_out"
-          printf '%s\n' "$skill_out" | sed -n '1,5p'
-          ./zig-out/bin/qpk scan src/
-          ./zig-out/bin/qpk scan packages/quickformats
-          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
-          (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
-
-      - name: Heavy macOS `.dylib` Quickpack suites (push or full-scope PR; full Linux suites run on every PR)
-        if: ${{ github.event_name == 'push' || (needs.ci-plan.outputs.parity_scope == 'full' && needs.ci-plan.outputs.gpu_test_scope == 'full' && needs.ci-plan.outputs.run_linux_quickpack == 'true') }}
-        run: |
-          scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test scripts/check-qpk-recovery.sh
-
-      - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-cpu --event "${{ github.event_name }}"
-
-  macos-gpu:
-    name: macOS GPU tests, bindings & backends
-    needs: [ci-plan, route]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
-    timeout-minutes: 60
-    runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-gpu']) || 'ubuntu-24.04' }}
-    env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-gpu.tsv
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Resolve pinned Zig cache key (Darwin-arm64)
-        id: zig-pin
-        run: |
-          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
-          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
-          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
-          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache pinned Zig download (Darwin-arm64)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
-          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
-
-      - name: Install Zig 0.17.1 and pinned Metal toolchain
+        id: toolchain
         timeout-minutes: 10
         run: |
           ZIG_VER="0.17.1"
@@ -387,18 +238,67 @@ jobs:
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
       - name: Print macOS host hardware and GPU FP32 subnormal mode
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: bash scripts/ci/macos-host-info.sh --probe-gpu
 
-      - name: Build `libquicksilver` (ext-only C ABI)
+      - name: Resolve pinned stock MLX wheel cache path
+        id: mlx-wheel-pin
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
+          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Download seeded stock MLX wheel artifact
+        id: download-mlx-wheel
+        if: ${{ !cancelled() && steps.mlx-wheel-pin.outcome == 'success' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
+          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
+
+      - name: Verify pinned stock MLX wheel offline
+        id: verify-mlx-wheel
+        if: ${{ !cancelled() && steps.download-mlx-wheel.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.parity
+        run: |
+          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          scripts/ci/run-test scripts/sync-mlx-stock-metal.py --check-only "$RUNNER_TEMP/mlx_metal.whl"
+          rm -f "$RUNNER_TEMP/mlx_metal.whl"
+          echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
+
+      - name: Materialize pinned quicktok vendor adapter via qpk
+        id: build-qpk
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          zig build qpk quickdevice -Doptimize=ReleaseFast -Dtarget=aarch64-macos.15.0
+          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
+
+      # ---- Phase 1: Shared AOT libquicksilver, bindings, backends, toolchain & Metal GPU tests ----
+      - name: Build MLX ABI `libquicksilver` (AOT and precompiled metallibs)
+        id: build-lib-mlx
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          mkdir -p "$RUNNER_TEMP/lib-mlx"
+          cp zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/lib-mlx/libquicksilver.dylib"
+
+      - name: Build `libquicksilver` (ext-only C ABI, reuses precompiled metallibs)
+        id: build-lib-ext
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: zig build lib -Doptimize=ReleaseFast
 
       - name: Verify C ABI header, Python & SwiftPM bindings (`quicksilver.h`, `bindings/python`, `bindings/swift`)
+        if: ${{ !cancelled() && steps.build-lib-ext.outcome == 'success' }}
         run: |
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c - <<< '#include "quicksilver.h"'
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" swift test --package-path bindings/swift
 
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build backends -Doptimize=ReleaseFast
           for lib in zig-out/lib/libquickmetal.dylib zig-out/lib/libquickcuda.dylib zig-out/lib/libquickrdna4.dylib zig-out/lib/libquickhip.dylib; do
@@ -407,6 +307,7 @@ jobs:
           done
 
       - name: Build and smoke-test Quickquant (`qquant`) CLI (reuses ReleaseFast runtime cache)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build qquant -Doptimize=ReleaseFast
           ./zig-out/bin/qquant --version
@@ -414,17 +315,31 @@ jobs:
           ./zig-out/bin/qquant plans
           ./zig-out/bin/qquant bench
 
-      - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`)
+      - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`, `scripts/test-toolchain-identity.sh`)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
+          HAS_PRECOMPILED: ${{ steps.build-lib-mlx.outcome == 'success' && '1' || '0' }}
         run: |
           scripts/ci/run-test scripts/test-vl-d-c-gates.sh
-          scripts/ci/run-test scripts/test-toolchain-identity.sh
+          if [ "$HAS_PRECOMPILED" = "1" ]; then
+            scripts/ci/run-test scripts/test-toolchain-identity.sh --reuse-metallibs-dir "$PWD/zig-out/precompiled_metallibs"
+          else
+            scripts/ci/run-test scripts/test-toolchain-identity.sh
+          fi
 
       - name: Darwin pinned-toolchain & bash-3.2 run-test checks
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
         run: |
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
       - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
         run: |
           zig build qs-fusion-gen qs-kg-validate
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
@@ -433,6 +348,8 @@ jobs:
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
+        id: build-gpu-tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           GPU_TEST_SCOPE: ${{ needs.ci-plan.outputs.gpu_test_scope }}
@@ -455,6 +372,9 @@ jobs:
           zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true "${filter_args[@]+"${filter_args[@]}"}"
 
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
+        if: ${{ !cancelled() && steps.build-gpu-tests.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
         run: |
           zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
           QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" scripts/ci/run-test --isolated scripts/ci/test-run-gpu-tests.py -v
@@ -466,6 +386,7 @@ jobs:
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
       - name: Run Metal GPU read-only input verification tests (`-Dverify-readonly-inputs=true`, #1066)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build gpu-test-build \
             -Doptimize=ReleaseFast \
@@ -493,7 +414,7 @@ jobs:
             --log-out "$RUNNER_TEMP/gpu-verify-readonly.log"
 
       - name: Upload GPU test summary artifact
-        if: always() && needs.route.result == 'success'
+        if: ${{ always() && steps.toolchain.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gpu-test-summary-macos
@@ -504,89 +425,29 @@ jobs:
             ${{ runner.temp }}/gpu-verify-readonly.log
 
       - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           zig build metal-plugin-gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
           plugin_dir=$(mktemp -d "$RUNNER_TEMP/metal-plugin.XXXXXX")
           cp zig-out/lib/libquickmetal.dylib "$plugin_dir/libquickmetal.dylib"
           QUICKSILVER_BACKEND_PATH="$plugin_dir" ./zig-out/bin/metal-plugin-e2e-test
 
-      - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-gpu --event "${{ github.event_name }}"
+      - name: Verify GPU & toolchain gate-runner receipts
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.gpu" --runner ci:ci.yml:macos-ci:gpu --event "${{ github.event_name }}"
 
-  macos-parity:
-    name: macOS MLX ABI & parity
-    needs: [ci-plan, route, seed-mlx-wheel]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
-    timeout-minutes: 60
-    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-parity']) || 'ubuntu-24.04' }}
-    env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-parity.tsv
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Resolve pinned Zig cache key (Darwin-arm64)
-        id: zig-pin
-        run: |
-          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
-          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
-          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
-          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache pinned Zig download (Darwin-arm64)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
-          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
-
-      - name: Install Zig 0.17.1 and pinned Metal toolchain
-        timeout-minutes: 10
-        run: |
-          ZIG_VER="0.17.1"
-          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
-          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
-          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
-
-      - name: Print macOS host hardware and GPU FP32 subnormal mode
-        run: bash scripts/ci/macos-host-info.sh --probe-gpu
-
-      - name: Resolve pinned stock MLX wheel cache path
-        id: mlx-wheel-pin
-        run: |
-          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
-          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
-          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
-          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
-
-      - name: Download seeded stock MLX wheel artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
-          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
-
-      - name: Verify pinned stock MLX wheel offline
-        run: |
-          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
-          scripts/ci/run-test scripts/sync-mlx-stock-metal.py --check-only "$RUNNER_TEMP/mlx_metal.whl"
-          rm -f "$RUNNER_TEMP/mlx_metal.whl"
-          echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
-
-      - name: Build MLX ABI `libquicksilver` (AOT and precompiled metallibs)
-        run: zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true
-
-      # Overlap the JIT `libquicksilver` build behind ABI checks, oracle build, and AIR disassembly
-      # (~218s CPU work). A failed background JIT build prints its log and aborts at the next check
-      # point (and on any foreground failure via trap) rather than waiting silently until parity.
+      # ---- Phase 2: MLX ABI & parity (reuses built MLX-ABI libquicksilver) ----
+      # Overlap the JIT `libquicksilver` build behind ABI checks, oracle build, and AIR disassembly.
       - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
+        if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
         env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.parity
           EVENT_NAME: ${{ github.event_name }}
           PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
           PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
           PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
         run: |
+          cp "$RUNNER_TEMP/lib-mlx/libquicksilver.dylib" zig-out/lib/libquicksilver.dylib
           jit_log="$RUNNER_TEMP/qs-jit-build.log"
           jit_rc_file="$RUNNER_TEMP/qs-jit-build.rc"
           rm -f "$jit_log" "$jit_rc_file" "${jit_rc_file}.tmp"
@@ -679,11 +540,74 @@ jobs:
           python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
 
-      - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-parity --event "${{ github.event_name }}"
+      - name: Verify MLX parity gate-runner receipts
+        if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
+        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.parity" --runner ci:ci.yml:macos-ci:parity --event "${{ github.event_name }}"
+
+      # ---- Phase 3: macOS headless CPU unit tests & macOS Quickpack ----
+      - name: Headless unit tests (`-Dprecompile-metal=false`, `QS_EAGER_V2=0` and `QS_EAGER_V2=1`)
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
+        run: |
+          zig build test -Dprecompile-metal=false
+          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test -Dprecompile-metal=false
+
+      - name: Core headless read-only input verification tests (`verify-readonly-headless-test`, `-Dverify-readonly-inputs=true`, #1066)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true
+
+      - name: MG-1 macOS-only checker self-tests (C4b/C9; full suites run in mg1-selftests on Linux)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
+        run: scripts/ci/run-test scripts/test-mg1-core-graph.sh --macos-only
+
+      - name: macOS/Metal Quickpack checks
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
+        run: |
+          scripts/ci/run-test scripts/test-package-qpk.sh
+          scripts/ci/run-test scripts/test-package-qpk.sh --native
+          (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" && python3 test-selection.py)
+          scripts/ci/run-test scripts/test-qpk-device-profile.sh
+          scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test scripts/test-qpk-metal.sh
+          skill_out=$(./zig-out/bin/qpk skill print)
+          test -n "$skill_out"
+          printf '%s\n' "$skill_out" | sed -n '1,5p'
+          ./zig-out/bin/qpk scan src/
+          ./zig-out/bin/qpk scan packages/quickformats
+          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
+          (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
+
+      - name: Heavy macOS `.dylib` Quickpack suites (push or full-scope PR; full Linux suites run on every PR)
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name == 'push' || (needs.ci-plan.outputs.parity_scope == 'full' && needs.ci-plan.outputs.gpu_test_scope == 'full' && needs.ci-plan.outputs.run_linux_quickpack == 'true')) }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
+        run: |
+          scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test scripts/check-qpk-recovery.sh
+
+      - name: Verify macOS CPU & Quickpack gate-runner receipts
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
+        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.cpu" --runner ci:ci.yml:macos-ci:cpu --event "${{ github.event_name }}"
+
+      # ---- Phase 4: macOS package-graph E1-E4 ----
+      - name: Run package-graph E1-E4 checks (`scripts/check-package-graph.sh --e-only`)
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true') }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.package-graph
+        run: scripts/ci/run-test scripts/check-package-graph.sh --e-only
+
+      - name: Verify package-graph gate-runner receipts
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name != 'pull_request' || needs.pr-fast-gate.outputs.run_e_checks == 'true') }}
+        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.package-graph" --runner ci:ci.yml:macos-ci:package-graph --event "${{ github.event_name }}"
 
   build-and-test-macos:
-    needs: [ci-plan, route, seed-mlx-wheel, macos-cpu, macos-gpu, macos-parity, pr-fast-gate, route-package-graph, package-graph]
+    needs: [ci-plan, route, seed-mlx-wheel, macos-ci, pr-fast-gate]
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -698,13 +622,9 @@ jobs:
           GPU_TEST_SCOPE: ${{ needs.ci-plan.outputs.gpu_test_scope }}
           RES_ROUTE: ${{ needs.route.result }}
           RES_SEED: ${{ needs.seed-mlx-wheel.result }}
-          RES_CPU: ${{ needs.macos-cpu.result }}
-          RES_GPU: ${{ needs.macos-gpu.result }}
-          RES_PARITY: ${{ needs.macos-parity.result }}
+          RES_MACOS_CI: ${{ needs.macos-ci.result }}
           RES_FAST_GATE: ${{ needs.pr-fast-gate.result }}
           RUN_E_CHECKS: ${{ needs.pr-fast-gate.outputs.run_e_checks }}
-          RES_ROUTE_PKG: ${{ needs.route-package-graph.result }}
-          RES_PKG_GRAPH: ${{ needs.package-graph.result }}
         run: |
           failed=0
           echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, batch_tree_verified=${BATCH_TREE_VERIFIED:-missing}, parity=${PARITY_SCOPE:-missing}, gpu=${GPU_TEST_SCOPE:-missing})"
@@ -747,9 +667,7 @@ jobs:
           for entry in \
             "route:${RES_ROUTE}" \
             "seed-mlx-wheel:${RES_SEED}" \
-            "macos-cpu:${RES_CPU}" \
-            "macos-gpu:${RES_GPU}" \
-            "macos-parity:${RES_PARITY}"; do
+            "macos-ci:${RES_MACOS_CI}"; do
             name="${entry%%:*}"
             res="${entry#*:}"
             echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
@@ -762,7 +680,6 @@ jobs:
             fi
           done
           echo "  pr-fast-gate: event=${EVENT_NAME:-missing} result=${RES_FAST_GATE:-missing} run_e_checks=${RUN_E_CHECKS:-missing}"
-          expect_pkg_graph=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if [ "$RES_FAST_GATE" != "success" ]; then
               echo "::error::PR prerequisite pr-fast-gate did not succeed (result=${RES_FAST_GATE:-missing})"
@@ -771,43 +688,13 @@ jobs:
             if [ "$RUN_E_CHECKS" != "true" ] && [ "$RUN_E_CHECKS" != "false" ]; then
               echo "::error::Invalid pr-fast-gate run_e_checks flag (${RUN_E_CHECKS:-missing})"
               failed=1
-            elif [ "$RUN_BUILDS" = "false" ]; then
-              expect_pkg_graph="false"
-            else
-              expect_pkg_graph="$RUN_E_CHECKS"
             fi
           else
             if [ "$RES_FAST_GATE" != "skipped" ]; then
               echo "::error::Non-PR event '${EVENT_NAME}' expected pr-fast-gate skipped (result=${RES_FAST_GATE:-missing})"
               failed=1
             fi
-            if [ "$RUN_BUILDS" = "true" ]; then
-              expect_pkg_graph="true"
-            elif [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-              expect_pkg_graph="false"
-            fi
           fi
-          for entry in \
-            "route-package-graph:${RES_ROUTE_PKG}" \
-            "package-graph:${RES_PKG_GRAPH}"; do
-            name="${entry%%:*}"
-            res="${entry#*:}"
-            echo "  ${name}: expect_pkg_graph=${expect_pkg_graph:-missing} result=${res:-missing}"
-            if [ "$expect_pkg_graph" = "true" ]; then
-              if [ "$res" != "success" ]; then
-                echo "::error::Package-graph CI part '${name}' did not succeed (result=${res:-missing})"
-                failed=1
-              fi
-            elif [ "$expect_pkg_graph" = "false" ]; then
-              if [ "$res" != "skipped" ]; then
-                echo "::error::Skipped package-graph CI part '${name}' had unexpected result (result=${res:-missing})"
-                failed=1
-              fi
-            else
-              echo "::error::Cannot verify '${name}' without valid trigger state (result=${res:-missing})"
-              failed=1
-            fi
-          done
           exit "$failed"
 
   # Runs on both PR and push/merge_group so host static checks (which pr-fast-gate runs only on PRs)

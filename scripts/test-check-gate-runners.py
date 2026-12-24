@@ -490,6 +490,61 @@ class GateRunnersTests(unittest.TestCase):
             "check-gate-runners.py must parse workflows via qsyaml-to-json, not PyYAML",
         )
 
+    def test_11_scoped_group_runner_validation(self) -> None:
+        scoped_wf = (
+            'name: CI\n'
+            '"on": push\n'
+            'jobs:\n'
+            '  macos-ci:\n'
+            '    runs-on: ubuntu-24.04\n'
+            '    env:\n'
+            '      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-ci.tsv\n'
+            '    steps:\n'
+            '      - env:\n'
+            '          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu\n'
+            '        run: scripts/ci/run-test scripts/test-a.sh\n'
+            '      - name: Verify CPU receipts\n'
+            '        if: ${{ !cancelled() }}\n'
+            '        run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.cpu" '
+            '--runner ci:ci.yml:macos-ci:cpu --event "${{ github.event_name }}"\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            r_good = make_fixture(
+                pathlib.Path(td) / "good",
+                workflow_text=scoped_wf,
+                table_rows=["scripts/test-a.sh\tci:ci.yml:macos-ci:cpu\talways\tci\t-"],
+                scripts={"scripts/test-a.sh": "#!/usr/bin/env bash\n"},
+            )
+            res = self.run_static(r_good)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            for name, bad_wf, needle in (
+                (
+                    "missing_group_verifier",
+                    scoped_wf.replace("ci:ci.yml:macos-ci:cpu", "ci:ci.yml:macos-ci:other"),
+                    "missing verifier step",
+                ),
+                (
+                    "group_verifier_disabled",
+                    scoped_wf.replace("if: ${{ !cancelled() }}", "if: false"),
+                    "disabled by constant-false if:",
+                ),
+                (
+                    "group_verifier_coe",
+                    scoped_wf.replace("if: ${{ !cancelled() }}", "continue-on-error: true"),
+                    "must not set continue-on-error",
+                ),
+            ):
+                r_bad = make_fixture(
+                    pathlib.Path(td) / name,
+                    workflow_text=bad_wf,
+                    table_rows=["scripts/test-a.sh\tci:ci.yml:macos-ci:cpu\talways\tci\t-"],
+                    scripts={"scripts/test-a.sh": "#!/usr/bin/env bash\n"},
+                )
+                bres = self.run_static(r_bad)
+                self.assertNotEqual(bres.returncode, 0, f"{name} unexpectedly passed")
+                self.assertIn(needle, bres.stderr, f"{name}: {bres.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

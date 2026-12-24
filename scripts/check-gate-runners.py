@@ -168,46 +168,68 @@ def parse_table(table_path: pathlib.Path, errs: list[str]) -> list[tuple[int, st
     return rows
 
 
-def check_final_verifier_step(step: object, runner: str, ctx: str, errs: list[str]) -> None:
+def check_verifier_step_cmd(
+    step: object,
+    runner: str,
+    expected_receipt_arg: str,
+    ctx: str,
+    errs: list[str],
+    *,
+    require_unconditional: bool,
+) -> bool:
     if not isinstance(step, dict):
-        errs.append(f"{ctx}: last step must be a mapping")
-        return
-    if "if" in step:
-        errs.append(f"{ctx}: final receipt-verification step must be unconditional (no if:)")
-    if is_continue_on_error(step.get("continue-on-error")):
-        errs.append(f"{ctx}: final receipt-verification step must not set continue-on-error")
+        if require_unconditional:
+            errs.append(f"{ctx}: verifier step must be a mapping")
+        return False
     run_val = step.get("run")
     if not isinstance(run_val, str):
-        errs.append(f"{ctx}: final step must be a run: step invoking check-gate-runners.py --verify-receipts")
-        return
+        if require_unconditional:
+            errs.append(f"{ctx}: final step must be a run: step invoking check-gate-runners.py --verify-receipts")
+        return False
 
     lines = [ln.strip() for ln in run_val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if len(lines) != 1:
-        errs.append(f"{ctx}: final receipt-verification step must contain exactly one command line")
-        return
+        if require_unconditional:
+            errs.append(f"{ctx}: final receipt-verification step must contain exactly one command line")
+        return False
 
     try:
         tokens = shlex.split(lines[0])
     except ValueError as exc:
-        errs.append(f"{ctx}: final receipt-verification command failed to parse: {exc}")
-        return
+        if require_unconditional:
+            errs.append(f"{ctx}: final receipt-verification command failed to parse: {exc}")
+        return False
 
     expected = [
         "python3",
         "scripts/check-gate-runners.py",
         "--verify-receipts",
-        "$QS_GATE_RECEIPT_FILE",
+        expected_receipt_arg,
         "--runner",
         runner,
         "--event",
         "${{ github.event_name }}",
     ]
     if tokens != expected:
-        errs.append(
-            f"{ctx}: final step command must be exact "
-            f"`python3 scripts/check-gate-runners.py --verify-receipts \"$QS_GATE_RECEIPT_FILE\" "
-            f"--runner {runner} --event \"${{{{ github.event_name }}}}\"`, got {lines[0]!r}"
-        )
+        if require_unconditional:
+            errs.append(
+                f"{ctx}: final step command must be exact "
+                f"`python3 scripts/check-gate-runners.py --verify-receipts \"{expected_receipt_arg}\" "
+                f"--runner {runner} --event \"${{{{ github.event_name }}}}\"`, got {lines[0]!r}"
+            )
+        return False
+
+    if require_unconditional and "if" in step:
+        errs.append(f"{ctx}: final receipt-verification step must be unconditional (no if:)")
+    elif is_disabled_by_if(step.get("if")):
+        errs.append(f"{ctx}: receipt-verification step is disabled by constant-false if:")
+    if is_continue_on_error(step.get("continue-on-error")):
+        errs.append(f"{ctx}: receipt-verification step must not set continue-on-error")
+    return True
+
+
+def check_final_verifier_step(step: object, runner: str, ctx: str, errs: list[str]) -> None:
+    check_verifier_step_cmd(step, runner, "$QS_GATE_RECEIPT_FILE", ctx, errs, require_unconditional=True)
 
 
 def check_static(
@@ -254,8 +276,11 @@ def check_static(
 
         for r in runner_list:
             parts = r.split(":")
-            if len(parts) != 3 or parts[0] != "ci" or not parts[1] or not parts[2]:
-                errs.append(f"{ctx}: malformed runner {r!r} (expected ci:<workflow>:<job>, box-queue, or manual)")
+            if len(parts) not in (3, 4) or parts[0] != "ci" or any(not p for p in parts[1:]):
+                errs.append(
+                    f"{ctx}: malformed runner {r!r} "
+                    "(expected ci:<workflow>:<job>[:<group>], box-queue, or manual)"
+                )
             else:
                 ci_runners.add(r)
 
@@ -272,7 +297,10 @@ def check_static(
 
     wf_cache: dict[str, dict | None] = {}
     for runner in sorted(ci_runners):
-        _, wf_name, job_id = runner.split(":", 2)
+        parts = runner.split(":")
+        wf_name = parts[1]
+        job_id = parts[2]
+        group_id = parts[3] if len(parts) == 4 else None
         ctx = f"{runner} (.github/workflows/{wf_name})"
         if wf_name not in wf_cache:
             wf_path = repo_root / ".github" / "workflows" / wf_name
@@ -312,7 +340,21 @@ def check_static(
         if not isinstance(steps, list) or not steps:
             errs.append(f"{ctx}: job {job_id!r} has no steps")
             continue
-        check_final_verifier_step(steps[-1], runner, ctx, errs)
+        if group_id is None:
+            check_final_verifier_step(steps[-1], runner, ctx, errs)
+        else:
+            expected_file = f"${{QS_GATE_RECEIPT_FILE}}.{group_id}"
+            matched = False
+            for step in steps:
+                if check_verifier_step_cmd(step, runner, expected_file, ctx, errs, require_unconditional=False):
+                    matched = True
+                    break
+            if not matched:
+                errs.append(
+                    f"{ctx}: job {job_id!r} missing verifier step invoking "
+                    f"`python3 scripts/check-gate-runners.py --verify-receipts \"{expected_file}\" "
+                    f"--runner {runner} --event \"${{{{ github.event_name }}}}\"`"
+                )
 
     return errs, len(by_script)
 

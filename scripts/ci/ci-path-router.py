@@ -40,12 +40,10 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BATCH_BRANCH_PREFIX = "ci-batch/"
 BATCH_NAX_CONTEXT = "quicksilver/gpu-nax-batch"
 BATCH_REQUIRED_JOBS = ("build-and-test-macos", "fsopen Linux tests")
-PR_FULL_COMMON_JOBS = (
+PR_FULL_SHARED_JOBS = (
     "Plan CI parts from changed paths",
     "Fast host gate (Linux)",
     "Host static checks (Linux)",
-    "macOS CPU tests & macOS Quickpack",
-    "Package graph E1-E4 (macOS)",
     "TSan & ReleaseSafe race tests (Linux)",
     "fsopen & ShellCheck (Linux)",
     "Quickpack core & recovery (Linux)",
@@ -54,10 +52,18 @@ PR_FULL_COMMON_JOBS = (
     "build-and-test-macos",
     "fsopen Linux tests",
 )
+# Legacy 4-Mac-job / 3-Mac-job layouts (in-flight PRs before #1427 single-Mac consolidation).
+PR_FULL_COMMON_JOBS = PR_FULL_SHARED_JOBS + (
+    "macOS CPU tests & macOS Quickpack",
+    "Package graph E1-E4 (macOS)",
+)
 PR_FULL_GPU_JOB_SETS = (
     ("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"),
     ("macOS library, GPU & parity",),
 )
+# Consolidated single-Mac-job layout (#1427).
+MACOS_CI_JOB_NAME = "macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)"
+MACOS_PKG_GRAPH_STEP_PREFIX = "Run package-graph E1-E4 checks"
 CI_PLAN_JOB_NAME = "Plan CI parts from changed paths"
 MACOS_CPU_JOB_NAME = "macOS CPU tests & macOS Quickpack"
 MACOS_HEAVY_DYLIB_STEP_PREFIX = "Heavy macOS `.dylib` Quickpack suites"
@@ -1710,18 +1716,32 @@ def match_verified_full_pr_run(
             continue
         jobs = [j for j in jobs_payload["jobs"] if isinstance(j, dict)]
         conclusions = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs}
-        if not all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS):
+        if not all(conclusions.get(req) == "success" for req in PR_FULL_SHARED_JOBS):
             continue
-        if not any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS):
-            continue
-        cpu_job = next((j for j in jobs if j.get("name") == MACOS_CPU_JOB_NAME), None)
-        cpu_steps = cpu_job.get("steps") if isinstance(cpu_job, dict) else None
-        if not isinstance(cpu_steps, list) or not any(
-            isinstance(st, dict)
-            and str(st.get("name") or "").startswith(MACOS_HEAVY_DYLIB_STEP_PREFIX)
-            and st.get("conclusion") == "success"
-            for st in cpu_steps
-        ):
+
+        def has_green_step(job_name: str, prefix: str) -> bool:
+            job = next((j for j in jobs if j.get("name") == job_name), None)
+            steps = job.get("steps") if isinstance(job, dict) else None
+            return isinstance(steps, list) and any(
+                isinstance(st, dict)
+                and str(st.get("name") or "").startswith(prefix)
+                and st.get("conclusion") == "success"
+                for st in steps
+            )
+
+        # Accept either the consolidated single-Mac-job layout (#1427)
+        # or the legacy split Mac job layouts (for in-flight PRs before merge).
+        consolidated_ok = (
+            conclusions.get(MACOS_CI_JOB_NAME) == "success"
+            and has_green_step(MACOS_CI_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
+            and has_green_step(MACOS_CI_JOB_NAME, MACOS_PKG_GRAPH_STEP_PREFIX)
+        )
+        legacy_ok = (
+            all(conclusions.get(req) == "success" for req in PR_FULL_COMMON_JOBS)
+            and any(all(conclusions.get(req) == "success" for req in grp) for grp in PR_FULL_GPU_JOB_SETS)
+            and has_green_step(MACOS_CPU_JOB_NAME, MACOS_HEAVY_DYLIB_STEP_PREFIX)
+        )
+        if not (consolidated_ok or legacy_ok):
             continue
         plan_job_id = next((j.get("id") for j in jobs if j.get("name") == CI_PLAN_JOB_NAME and isinstance(j.get("id"), int)), None)
         if plan_job_id is None:
