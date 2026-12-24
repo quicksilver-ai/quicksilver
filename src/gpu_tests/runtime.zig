@@ -2914,4 +2914,29 @@ test "gpu: #1514 qs_mlx_empty_exact allocates page-exact exact-marked GPU arrays
     defer _ = m.mlx_array_free(bad_arr);
     try std.testing.expect(m.qs_mlx_empty_exact(&bad_arr, &bad_shape, 1, .float32) != 0);
     try std.testing.expect(m.qs_mlx_empty_exact(&bad_arr, null, 1, .float32) != 0);
+
+    // #1514 B1 regression test: concatenating two qs_mlx_empty_exact arrays (>= 64 KiB output,
+    // no active session) MUST NOT be misclassified as `all_exact_weights` (which would route to
+    // Mach VM `allocExactHostBox` -> `.standalone_buf` where `arrayBackingCapacityForTest == 0`).
+    const cat_in_shape = [_]c_int{ 1, 8, 64, 128 }; // 128 KiB each -> 256 KiB output
+    var cat_a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cat_a);
+    var cat_b = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cat_b);
+    try std.testing.expectEqual(@as(c_int, 0), m.qs_mlx_empty_exact(&cat_a, &cat_in_shape, cat_in_shape.len, .float16));
+    try std.testing.expectEqual(@as(c_int, 0), m.qs_mlx_empty_exact(&cat_b, &cat_in_shape, cat_in_shape.len, .float16));
+    const cat_a_raw = m.arrayDataRaw(cat_a, true) orelse return error.TestExpectedEqual;
+    const cat_b_raw = m.arrayDataRaw(cat_b, true) orelse return error.TestExpectedEqual;
+    @memset(cat_a_raw[0 .. 128 * 1024], 0);
+    @memset(cat_b_raw[0 .. 128 * 1024], 0);
+
+    const cat_inputs = [_]m.mlx_array{ cat_a, cat_b };
+    const cat_vec = m.mlx_vector_array_new_data(&cat_inputs, cat_inputs.len);
+    defer _ = m.mlx_vector_array_free(cat_vec);
+    var cat_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cat_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&cat_out, cat_vec, 2, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cat_out));
+    // Must stay on SlabPool (`.pooled_buf`, non-zero backing capacity), NOT Mach VM weight path.
+    try std.testing.expect(m.arrayBackingCapacityForTest(cat_out) >= 256 * 1024);
 }

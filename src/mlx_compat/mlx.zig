@@ -14537,7 +14537,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 const is_exact_weight = switch (rb.storage) {
                     .managed_payload => true,
                     .borrowed => |bw| bw.read_only,
-                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS,
+                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS and !p.pb.exact,
                     .standalone_buf => |sb| sb.tracked_bytes > 0,
                     else => false,
                 };
@@ -15324,20 +15324,12 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
     return allocFillBoxScalar(dims, dt, dt, bits);
 }
 
-/// Allocate an uninitialized pooled array with zero GPU fill dispatch.
-/// Callers MUST overwrite every read element before exposing slices to consumers
-/// (e.g. KV cache growth where `[0..stored]` is copied immediately and `[stored..cap]` is never read).
-///
-/// Option 0 host-writable staging contract (Epic #464 Rev 2.8 §4.5):
-/// Outside a Zig `tls_session`, `mlx_empty` acquires a GPU-idle pooled slab (condition (b):
-/// `open_holds == 0 and gpu_holds == 0`). Host scatter callers MUST obtain the writable pointer
-/// via `mlx_array_data_raw` (which calls `ensureHostWritable` -> `Hold.waitForReuse()`) and MUST
-/// NEVER cast a read-only typed accessor such as `mlx_array_data_uint8`. Warm bucket hits return
-/// previous bytes verbatim (unspecified contents); callers must write every byte later read by GPU.
 /// Explicit page-exact GPU array allocation (`#1514`): allocates an uninitialized GPU array
 /// backed by `SlabPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
 /// 16 KiB page-rounded, full ledger admission + backpressure + residency, freed on release).
+/// Refuses calls inside an active `NativeDirectSession` / capture session (`UnsupportedOperation`).
 pub fn qs_mlx_empty_exact(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype) callconv(.c) c_int {
+    if (tls_session != null) return failOpErr("qs_mlx_empty_exact", ext.Error.UnsupportedOperation, &.{});
     if (shape_num > ext.types.MAX_DIMS) return failOp("qs_mlx_empty_exact", "ndim exceeds MAX_DIMS", &.{});
     const dt = toQsDType(dtype) catch |err_val| return failOpErr("qs_mlx_empty_exact", err_val, &.{});
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
@@ -15385,6 +15377,16 @@ pub fn arrayBackingCapacityForTest(arr: mlx_array) usize {
     };
 }
 
+/// Allocate an uninitialized pooled array with zero GPU fill dispatch.
+/// Callers MUST overwrite every read element before exposing slices to consumers
+/// (e.g. KV cache growth where `[0..stored]` is copied immediately and `[stored..cap]` is never read).
+///
+/// Option 0 host-writable staging contract (Epic #464 Rev 2.8 §4.5):
+/// Outside a Zig `tls_session`, `mlx_empty` acquires a GPU-idle pooled slab (condition (b):
+/// `open_holds == 0 and gpu_holds == 0`). Host scatter callers MUST obtain the writable pointer
+/// via `mlx_array_data_raw` (which calls `ensureHostWritable` -> `Hold.waitForReuse()`) and MUST
+/// NEVER cast a read-only typed accessor such as `mlx_array_data_uint8`. Warm bucket hits return
+/// previous bytes verbatim (unspecified contents); callers must write every byte later read by GPU.
 pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     if (shape_num > ext.types.MAX_DIMS) return failOp("mlx_empty", "ndim exceeds MAX_DIMS", &.{});
     if (dtype == .complex64) {

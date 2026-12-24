@@ -18576,7 +18576,10 @@ test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residen
             _ = flushes.fetchAdd(1, .acq_rel);
         }
 
+        var fail_alloc: std.atomic.Value(bool) = .init(false);
+
         fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            if (fail_alloc.load(.acquire)) return qs.Error.OutOfMemory;
             // Allocate metadata-only slice capped at 64 KiB backing while reporting logical `len`
             // so 16+ MiB backpressure tests do not burn host RAM in headless unit tests.
             const host_len = @min(len, 64 * 1024);
@@ -18668,9 +18671,9 @@ test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residen
     var prof: qs.quickdevice.DeviceProfile = .{};
     defer prof.deinit(std.testing.allocator);
     try prof.setField(std.testing.allocator, .page_size, 16 * 1024, .host);
-    try prof.setField(std.testing.allocator, .total_memory_bytes, 2 * 1024 * 1024 * 1024, .host);
-    try prof.setField(std.testing.allocator, .max_buffer_bytes, 1024 * 1024 * 1024, .host);
-    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .total_memory_bytes, 4 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 2 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 2 * 1024 * 1024 * 1024, .host);
     try prof.setField(std.testing.allocator, .unified_memory, true, .host);
     const facts = try qs.device_facts.initForTest(&prof);
     defer qs.device_facts.deinitForTest(facts);
@@ -18758,6 +18761,40 @@ test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residen
     try std.testing.expectEqual(@as(usize, 1024 * 1024 + 16 * 1024), pb_no_wide.capacity);
     pool.release(pb_no_wide);
     _ = pool.wideReserveSet(0, &.{});
+
+    // 5. Edge sizes (0, 16384, 16385, 32768), > 1 GiB request, alignUpChecked overflow, and failed alloc.
+    memory_limit.store(2 * 1024 * 1024 * 1024, .release);
+    const edge_cases = [_]struct { req: usize, want: usize }{
+        .{ .req = 0, .want = 16 * 1024 },
+        .{ .req = 16 * 1024, .want = 16 * 1024 },
+        .{ .req = 16 * 1024 + 1, .want = 32 * 1024 },
+        .{ .req = 32 * 1024, .want = 32 * 1024 },
+        .{ .req = 1024 * 1024 * 1024 + 4096, .want = 1024 * 1024 * 1024 + 16 * 1024 },
+    };
+    for (edge_cases) |ec| {
+        const pb = try pool.acquireExact(ec.req, .idle);
+        try std.testing.expect(pb.exact);
+        try std.testing.expectEqual(ec.want, pb.capacity);
+        try std.testing.expectEqual(ec.want, pool.kv_usage.kv_bytes.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 1), pool.kv_usage.kv_buffers.load(.monotonic));
+        pool.release(pb);
+        try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    }
+
+    // Overflow in alignUpChecked returns OutOfMemory with zero ledger/kv_usage leak.
+    try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(std.math.maxInt(usize), .idle));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
+
+    // Failed backend allocation returns OutOfMemory and leaves kv_usage & ledger at 0.
+    FakeExact.fail_alloc.store(true, .release);
+    defer FakeExact.fail_alloc.store(false, .release);
+    try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(64 * 1024, .idle));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
 }
 
 test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and passes inline-scalar patches to encReplayBatch" {
