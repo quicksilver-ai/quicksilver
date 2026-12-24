@@ -1035,6 +1035,103 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("--all-arms", ci_text)
         self.assertIn("macos-parity macos_arm64 xcode-27", ci_text)
         self.assertIn("zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true", ci_text)
+        self.assertIn("scripts/test-mg1-core-graph.sh --macos-only", ci_text)
+        self.assertIn("check_jit_alive", ci_text)
+        self.assertIn("trap cleanup_jit EXIT", ci_text)
+
+    def test_22_verified_full_pr_reuse_on_ci_batch_and_fail_closed(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("ci_path_router_mod22", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        tree = "a" * 40
+        other_tree = "b" * 40
+        pr_sha = "c" * 40
+        repo_name = "quicksilver-ai/quicksilver"
+        good_receipt = mod.format_plan_receipt("pull_request", tree, "full", "full", True)
+
+        def make_jobs(gpu_names=("macOS GPU tests, bindings & backends", "macOS MLX ABI & parity"), overrides=None):
+            overrides = overrides or {}
+            names = list(mod.PR_FULL_COMMON_JOBS) + list(gpu_names)
+            out = []
+            for idx, n in enumerate(names, start=100):
+                out.append({"id": idx, "name": n, "conclusion": overrides.get(n, "success")})
+            return {"jobs": out}
+
+        def make_runs(repo_full=repo_name, conclusion="success", event="pull_request"):
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 9001,
+                        "event": event,
+                        "conclusion": conclusion,
+                        "head_sha": pr_sha,
+                        "head_repository": {"full_name": repo_full},
+                    }
+                ]
+            }
+
+        # Happy path 1: split macOS GPU + parity jobs, all full-suite jobs green, exact receipt.
+        ok, reason = mod.match_verified_full_pr_run(
+            tree,
+            repo_name,
+            make_runs(),
+            lambda rid: make_jobs(),
+            lambda jid: f"2026-12-24T00:00:00Z {good_receipt}\n",
+        )
+        self.assertTrue(ok, reason)
+
+        # Happy path 2: legacy combined macOS GPU & parity job name also accepted.
+        ok2, reason2 = mod.match_verified_full_pr_run(
+            tree,
+            repo_name,
+            make_runs(),
+            lambda rid: make_jobs(gpu_names=("macOS library, GPU & parity",)),
+            lambda jid: good_receipt,
+        )
+        self.assertTrue(ok2, reason2)
+
+        # Negative mutants: every single one MUST fail closed.
+        negatives = [
+            ("wrong tree in receipt", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", other_tree, "full", "full", True)),
+            ("scoped parity", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "scoped", "full", True)),
+            ("scoped gpu", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "full", "scoped", True)),
+            ("run_builds=false", make_runs(), make_jobs(), mod.format_plan_receipt("pull_request", tree, "full", "full", False)),
+            ("skipped tsan-linux", make_runs(), make_jobs(overrides={"TSan & ReleaseSafe race tests (Linux)": "skipped"}), good_receipt),
+            ("skipped package-graph", make_runs(), make_jobs(overrides={"Package graph E1-E4 (macOS)": "skipped"}), good_receipt),
+            ("skipped macos-parity", make_runs(), make_jobs(overrides={"macOS MLX ABI & parity": "skipped"}), good_receipt),
+            ("fork PR", make_runs(repo_full="attacker/quicksilver"), make_jobs(), good_receipt),
+            ("failed PR run", make_runs(conclusion="failure"), make_jobs(), good_receipt),
+            ("missing job log", make_runs(), make_jobs(), None),
+        ]
+        for label, runs_p, jobs_p, log_p in negatives:
+            with self.subTest(mutant=label):
+                mok, _ = mod.match_verified_full_pr_run(
+                    tree, repo_name, runs_p, lambda rid, jp=jobs_p: jp, lambda jid, lp=log_p: lp
+                )
+                self.assertFalse(mok, f"mutant {label!r} unexpectedly matched")
+
+        # Main push still requires gpu-nax-batch=success (require_nax=True); ci-batch push can reuse green ci-batch without waiting on NAX.
+        batch_runs = {
+            "workflow_runs": [
+                {
+                    "id": 777,
+                    "event": "push",
+                    "conclusion": "success",
+                    "head_branch": "ci-batch/test-1",
+                    "head_sha": "d" * 40,
+                    "head_commit": {"tree_id": tree},
+                }
+            ]
+        }
+        batch_jobs = {"jobs": [{"name": n, "conclusion": "success"} for n in mod.BATCH_REQUIRED_JOBS]}
+        ok_main_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=True)
+        self.assertFalse(ok_main_no_nax)
+        ok_batch_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=False)
+        self.assertTrue(ok_batch_no_nax)
 
 
 if __name__ == "__main__":

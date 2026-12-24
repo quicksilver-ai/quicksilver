@@ -28,6 +28,23 @@
 #     C22: control — CLI `-Dqs-filter=ENV-O` does not falsely trigger fixed-filter `T-REACH` failure.
 set -euo pipefail
 
+MACOS_ONLY=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --macos-only) MACOS_ONLY=1 ;;
+    *)
+      echo "usage: $0 [--macos-only]" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+if [ "$MACOS_ONLY" -eq 1 ] && [ "$(uname -s)" != "Darwin" ]; then
+  echo "FAIL: --macos-only requires Darwin (got $(uname -s))" >&2
+  exit 1
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/ci/test-lib.sh
 source "$ROOT/scripts/ci/test-lib.sh"
@@ -101,6 +118,7 @@ run_case() {
 }
 
 # C0a & C0b: clean baseline under both precompile-metal settings.
+if [ "$MACOS_ONLY" -eq 0 ]; then
 run_case "C0a: clean baseline (-Dprecompile-metal=false)" pass "" mg1-graph-audit -Dprecompile-metal=false
 run_case "C0b: clean baseline (-Dprecompile-metal=true)" pass "" mg1-graph-audit -Dprecompile-metal=true
 
@@ -126,6 +144,7 @@ run_case "C3: duplicate package-owned leaf (qsyaml)" fail "MG-1:" mg1-graph-audi
 restore_work
 inject_before_core_audit '    _ = b.addModule("rogue_aot", .{ .root_source_file = b.path("scripts/qs_aot.zig"), .target = target, .optimize = optimize });'
 run_case "C4a: duplicate scripts/qs_aot.zig module" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+fi
 
 # C4b (macOS): duplicate C/ObjC compile of src/c/qs_metal.m outside quicksilverModules.
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -134,6 +153,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   run_case "C4b: duplicate src/c/qs_metal.m compile" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
 fi
 
+if [ "$MACOS_ONLY" -eq 0 ]; then
 # C5: WriteFiles copy of src/root.zig compiled as a module outside quicksilverModules.
 restore_work
 inject_before_core_audit '    const rogue_wf = b.addWriteFiles(); const rogue_cp = rogue_wf.addCopyFile(b.path("src/root.zig"), "copied_root.zig"); _ = b.addModule("rogue_wf_mod", .{ .root_source_file = rogue_cp, .target = target, .optimize = optimize });'
@@ -153,6 +173,7 @@ run_case "C7: createModule reached only through b.addTest step" fail "MG-1:" mg1
 restore_work
 printf '\npub const mg1_pg_q_probe = [_][]const u8{"scripts/qs_aot.zig"};\n' >> "$WORK/packages/quickpack/src/manifest.zig"
 run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck" pass "" zigcheck -Dprecompile-metal=false
+fi
 
 # C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -168,6 +189,7 @@ PY
   run_case "C9: dropping -include qs_no_env.h from quicksilverModules qs_metal.m" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
 fi
 
+if [ "$MACOS_ONLY" -eq 0 ]; then
 # C10: unresolved src_path fails closed (`INCOMPLETE:`).
 restore_work
 inject_before_core_audit '    _ = b.addModule("rogue_missing", .{ .root_source_file = b.path("src/does_not_exist_mg1.zig"), .target = target, .optimize = optimize });'
@@ -262,6 +284,11 @@ run_case "C21: control wired test root passes T-REACH" pass "" mg1-graph-audit -
 # C22 (#1196): control — developer CLI -Dqs-filter does not falsely trigger fixed-filter T-REACH failures.
 restore_work
 run_case "C22: control -Dqs-filter=ENV-O passes mg1-graph-audit" pass "" mg1-graph-audit -Dprecompile-metal=false -Dqs-filter=ENV-O
+fi
 
 restore_work
-echo "PASS MG-1 + T-REACH core resolved-graph suite: all cases verified (C0a-C22)"
+if [ "$MACOS_ONLY" -eq 1 ]; then
+  echo "PASS MG-1 macOS-only suite: C4b + C9 verified"
+else
+  echo "PASS MG-1 + T-REACH core resolved-graph suite: all cases verified (C0a-C22)"
+fi

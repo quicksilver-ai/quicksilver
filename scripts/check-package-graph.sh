@@ -85,17 +85,14 @@ run_standalone_pkg() {
   local slug
   slug="$(printf '%s' "$label" | tr '/ ' '__')"
   local out_dir="$TMP/out-$slug"
-  mkdir -p "$out_dir"
-  local had_cache=0
-  [ -d "$pkg_dir/.zig-cache" ] && had_cache=1
+  local cache_dir="$TMP/cache-$slug"
+  mkdir -p "$out_dir" "$cache_dir"
   local rc=0
   (
     cd "$pkg_dir"
-    "$ZIG" build --prefix "$out_dir" && "$ZIG" build test --prefix "$out_dir"
+    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build --cache-dir "$cache_dir" --prefix "$out_dir" &&
+    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build test --cache-dir "$cache_dir" --prefix "$out_dir"
   ) || rc=$?
-  if [ "$had_cache" -eq 0 ]; then
-    rm -rf "$pkg_dir/.zig-cache"
-  fi
   return "$rc"
 }
 
@@ -269,10 +266,47 @@ run_timed() {
 }
 
 [ "$RUN_STATIC" -eq 1 ] && run_timed "A1+A2" run_static
-[ "$RUN_E1" -eq 1 ] && run_timed "E1" run_e1
-[ "$RUN_E2" -eq 1 ] && run_timed "E2" run_e2
-[ "$RUN_E3" -eq 1 ] && run_timed "E3" run_e3
-[ "$RUN_E4" -eq 1 ] && run_timed "E4" run_e4
+
+# When both lanes have work (e.g. --e-only / --all), run Lane A (E1+E4) and Lane B (E2+E3)
+# concurrently: E1 uses per-package $TMP caches, E2/E3 use isolated $TMP dirs, and E4 is the
+# only consumer of root .zig-cache. Receipt files are isolated per lane and merged on completion.
+LANE_A_WORK=$((RUN_E1 + RUN_E4))
+LANE_B_WORK=$((RUN_E2 + RUN_E3))
+if [ "$LANE_A_WORK" -gt 0 ] && [ "$LANE_B_WORK" -gt 0 ]; then
+  LANE_A_LOG="$TMP/lane-a.log"
+  LANE_B_LOG="$TMP/lane-b.log"
+  LANE_A_RCPT="$TMP/receipts-a.tsv"
+  LANE_B_RCPT="$TMP/receipts-b.tsv"
+  (
+    export QS_GATE_RECEIPT_FILE="$LANE_A_RCPT"
+    [ "$RUN_E1" -eq 1 ] && run_timed "E1" run_e1
+    [ "$RUN_E4" -eq 1 ] && run_timed "E4" run_e4
+  ) >"$LANE_A_LOG" 2>&1 &
+  PID_A=$!
+  (
+    export QS_GATE_RECEIPT_FILE="$LANE_B_RCPT"
+    [ "$RUN_E2" -eq 1 ] && run_timed "E2" run_e2
+    [ "$RUN_E3" -eq 1 ] && run_timed "E3" run_e3
+  ) >"$LANE_B_LOG" 2>&1 &
+  PID_B=$!
+  RC_A=0; wait "$PID_A" || RC_A=$?
+  RC_B=0; wait "$PID_B" || RC_B=$?
+  cat "$LANE_A_LOG"
+  cat "$LANE_B_LOG"
+  if [ -n "${QS_GATE_RECEIPT_FILE:-}" ]; then
+    [ -f "$LANE_A_RCPT" ] && cat "$LANE_A_RCPT" >> "$QS_GATE_RECEIPT_FILE"
+    [ -f "$LANE_B_RCPT" ] && cat "$LANE_B_RCPT" >> "$QS_GATE_RECEIPT_FILE"
+  fi
+  if [ "$RC_A" -ne 0 ] || [ "$RC_B" -ne 0 ]; then
+    echo "FAIL check-package-graph (lane_a_rc=$RC_A lane_b_rc=$RC_B)" >&2
+    exit 1
+  fi
+else
+  [ "$RUN_E1" -eq 1 ] && run_timed "E1" run_e1
+  [ "$RUN_E2" -eq 1 ] && run_timed "E2" run_e2
+  [ "$RUN_E3" -eq 1 ] && run_timed "E3" run_e3
+  [ "$RUN_E4" -eq 1 ] && run_timed "E4" run_e4
+fi
 
 END_TS="$(date +%s)"
 echo "PASS check-package-graph (elapsed $((END_TS - START_TS))s)"

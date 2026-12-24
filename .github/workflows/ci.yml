@@ -314,11 +314,8 @@ jobs:
       - name: Headless unit tests & zigcheck (`-Dverify-readonly-inputs=true`, #1066)
         run: zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true
 
-      - name: MG-1 checker self-test suites (main push only; macOS C4b/C9 — full suites run on every PR in mg1-selftests)
-        if: github.event_name == 'push'
-        run: |
-          scripts/ci/run-test scripts/test-mg1-core-graph.sh
-          scripts/ci/run-test scripts/test-mg1-resolved-graph.sh
+      - name: MG-1 macOS-only checker self-tests (C4b/C9; full suites run in mg1-selftests on Linux)
+        run: scripts/ci/run-test scripts/test-mg1-core-graph.sh --macos-only
 
       - name: macOS/Metal Quickpack checks
         run: |
@@ -327,8 +324,6 @@ jobs:
           (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" && python3 test-selection.py)
           scripts/ci/run-test scripts/test-qpk-device-profile.sh
           scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test scripts/test-qpk-selection.sh
           scripts/ci/run-test scripts/test-qpk-metal.sh
           skill_out=$(./zig-out/bin/qpk skill print)
           test -n "$skill_out"
@@ -566,17 +561,62 @@ jobs:
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
           echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
-      - name: Build MLX ABI `libquicksilver` (AOT, precompiled metallibs, and JIT)
-        run: |
-          zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true
-          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$RUNNER_TEMP/qs-jit"
+      - name: Build MLX ABI `libquicksilver` (AOT and precompiled metallibs)
+        run: zig build lib precompile-metallibs -Doptimize=ReleaseFast -Dexport-mlx-abi=true
 
-      - name: Check partial MLX ABI `libquicksilver`
+      # Overlap the JIT `libquicksilver` build behind ABI checks, oracle build, and AIR disassembly
+      # (~218s CPU work). A failed background JIT build prints its log and aborts at the next check
+      # point (and on any foreground failure via trap) rather than waiting silently until parity.
+      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
+          PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
+          PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
         run: |
+          jit_log="$RUNNER_TEMP/qs-jit-build.log"
+          jit_rc_file="$RUNNER_TEMP/qs-jit-build.rc"
+          rm -f "$jit_log" "$jit_rc_file" "${jit_rc_file}.tmp"
+          jit_pid=""
+          jit_reaped=0
+          cleanup_jit() {
+            local exit_rc=$?
+            if [ "$jit_reaped" -eq 0 ] && [ -n "$jit_pid" ]; then
+              kill "$jit_pid" 2>/dev/null || true
+              wait "$jit_pid" 2>/dev/null || true
+            fi
+            if [ "$exit_rc" -ne 0 ] && [ -f "$jit_log" ]; then
+              echo "=== Background JIT libquicksilver build log (on exit rc=$exit_rc) ==="
+              cat "$jit_log"
+            fi
+          }
+          trap cleanup_jit EXIT
+          check_jit_alive() {
+            if [ "$jit_reaped" -eq 0 ] && [ -f "$jit_rc_file" ]; then
+              jit_reaped=1
+              if ! wait "$jit_pid"; then
+                echo "::error::Background JIT libquicksilver build failed early"
+                cat "$jit_log"
+                exit 1
+              fi
+            fi
+          }
+          (
+            rc=0
+            ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/qs-jit-cache" \
+              zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false \
+                --cache-dir "$RUNNER_TEMP/qs-jit-cache" --prefix "$RUNNER_TEMP/qs-jit" || rc=$?
+            printf '%s\n' "$rc" > "${jit_rc_file}.tmp"
+            mv -f "${jit_rc_file}.tmp" "$jit_rc_file"
+            exit "$rc"
+          ) >"$jit_log" 2>&1 &
+          jit_pid=$!
+
           git init -q "$RUNNER_TEMP/mlx-c"
           git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
           git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
           scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
+          check_jit_alive
           clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
           python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
           scripts/ci/run-test scripts/abi/test-check-model.py -v
@@ -585,21 +625,26 @@ jobs:
           scripts/ci/run-test scripts/abi/test-callscan.py -v
           clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
           scripts/ci/run-test scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
+          check_jit_alive
 
-      # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
-      # providers must report the same Metal device.
-      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
-          PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
-          PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
-        run: |
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
+          check_jit_alive
           scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
+          check_jit_alive
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
           python3 -I bindings/mlx/tools/unexported.py --check
           python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"
+
+          if [ "$jit_reaped" -eq 0 ]; then
+            jit_reaped=1
+            if ! wait "$jit_pid"; then
+              echo "::error::Background JIT libquicksilver build failed"
+              cat "$jit_log"
+              exit 1
+            fi
+          fi
+          test -f "$RUNNER_TEMP/qs-jit/lib/libquicksilver.dylib"
+
           parity_args=()
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PARITY_SCOPE" = "scoped" ]; then
             parity_args+=(--scoped)
