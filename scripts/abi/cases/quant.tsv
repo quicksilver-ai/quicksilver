@@ -528,3 +528,6 @@ omlx_suite.qmm_affine_5d5d_t_f32	mlx_quantize+mlx_quantized_matmul+mlx_vector_ar
 omlx_suite.qmm_mxfp8_4d3d_t_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	4	-	-	-
 omlx_suite.qmm_mxfp4_4d3d_t_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	5	-	-	-
 omlx_suite.qmm_mxfp8_4d3d_n_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	6	-	-	-
+omlx_suite.qmm_affine_b1_splitk_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	7	-	-	-
+omlx_suite.qmm_affine_2dx3d_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	8	-	-	-
+omlx_suite.qmm_affine_1dx2d_bf16	mlx_quantize+mlx_quantized_matmul+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free	omlx_suite_qmm_1369	9	-	-	-

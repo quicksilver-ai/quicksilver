@@ -19238,10 +19238,9 @@ pub fn mlx_quantized_matmul_global_scale(
     const bb_in = deviceBoxFromArr("quantized_matmul", biases).?;
     const out_last = if (transpose) qd.n_dim else qd.k_dim;
 
-    // Stock MLX ops.cpp:5098-5104: 1-D x is expanded to [1, K] and its -2 axis squeezed from output;
-    // whenever w.ndim > 2 (even with 1-D or 2-D x), broadcast leading batch dims.
-    const x_is_1d = (xb_in.meta().ndim == 1);
-    const broadcast_nd = (wb_in.meta().ndim > 2);
+    // Stock MLX ops.cpp:5097-5105: broadcast leading batch dims only when BOTH x.ndim > 2 and w.ndim > 2;
+    // otherwise out_shape = x.shape with last dim replaced by out_last, and B = out.size / M / N = 1.
+    const broadcast_nd = (xb_in.meta().ndim > 2 and wb_in.meta().ndim > 2);
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_nd: usize = 0;
     var batch_size_u32: u32 = 1;
@@ -19252,14 +19251,8 @@ pub fn mlx_quantized_matmul_global_scale(
     var sb_b: *ArrayBox = undefined;
     var bb_b: *ArrayBox = undefined;
     if (broadcast_nd) {
-        var x_exp_arr = mlx_array_new();
-        defer _ = mlx_array_free(x_exp_arr);
-        const xb_2d: *ArrayBox = if (x_is_1d) blk_x1d: {
-            if (mlx_expand_dims(&x_exp_arr, x, 0, s) != 0) return failOp("mlx_quantized_matmul", "failed to expand 1-D x", &.{ x, w, scales, biases });
-            break :blk_x1d deviceBoxFromArr("quantized_matmul", x_exp_arr) orelse return failOp("mlx_quantized_matmul", "invalid expanded x", &.{ x, w, scales, biases });
-        } else xb_in;
         const bs = broadcastBatchShapes(&.{
-            xb_2d.meta().shapeSlice(),
+            xb_in.meta().shapeSlice(),
             wb_in.meta().shapeSlice(),
             sb_in.meta().shapeSlice(),
             bb_in.meta().shapeSlice(),
@@ -19272,22 +19265,17 @@ pub fn mlx_quantized_matmul_global_scale(
             b_prod = std.math.mul(u64, b_prod, @intCast(bd)) catch return failOp("mlx_quantized_matmul", "batch size overflow", &.{ x, w, scales, biases });
         }
         batch_size_u32 = std.math.cast(u32, b_prod) orelse return failOp("mlx_quantized_matmul", "batch size overflow", &.{ x, w, scales, biases });
-        m_dim = xb_2d.meta().shape[xb_2d.meta().ndim - 2];
+        m_dim = xb_in.meta().shape[xb_in.meta().ndim - 2];
         m_rows = @intCast(m_dim);
-        if (x_is_1d) {
-            out_dims[bsl.len] = out_last;
-            out_nd = bsl.len + 1;
-        } else {
-            out_dims[bsl.len] = m_dim;
-            out_dims[bsl.len + 1] = out_last;
-            out_nd = bsl.len + 2;
-        }
+        out_dims[bsl.len] = m_dim;
+        out_dims[bsl.len + 1] = out_last;
+        out_nd = bsl.len + 2;
         if (batch_size_u32 == 0 or m_rows == 0 or out_last == 0) {
             var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
             for (0..out_nd) |i| sh[i] = @intCast(out_dims[i]);
             return mlx_zeros(res, &sh, out_nd, out_c_dt, s);
         }
-        xb_b = broadcastBoxToBatch(xb_2d, bsl, s) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
+        xb_b = broadcastBoxToBatch(xb_in, bsl, s) catch |err_val| return failOpErr("mlx_quantized_matmul", err_val, &.{ x, w, scales, biases });
         errdefer xb_b.release();
         wb_b = broadcastBoxToBatch(wb_in, bsl, s) catch |err_val| {
             xb_b.release();
@@ -19308,7 +19296,11 @@ pub fn mlx_quantized_matmul_global_scale(
         out_nd = xb_in.meta().ndim;
         @memcpy(out_dims[0..out_nd], xb_in.meta().shape[0..out_nd]);
         out_dims[out_nd - 1] = out_last;
-        if (qd.x_rows == 0 or out_last == 0) {
+        if (wb_in.meta().ndim > 2) {
+            m_dim = if (out_nd >= 2) xb_in.meta().shape[out_nd - 2] else 1;
+            m_rows = @intCast(m_dim);
+        }
+        if (m_rows == 0 or out_last == 0) {
             var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
             for (0..out_nd) |i| sh[i] = @intCast(out_dims[i]);
             return mlx_zeros(res, &sh, out_nd, out_c_dt, s);
@@ -26709,11 +26701,12 @@ fn prepareNvfp4GlobalScale(
         return .{ .err = failErr(op_name ++ ": global_scale is only supported for nvfp4") };
     }
     if (gs_box.meta().elemCount() != 1) {
-        return .{ .err = failErr(op_name ++ ": global_scale must be a scalar") };
+        return .{ .err = failErr(op_name ++ ": Global scale must be a scalar.") };
     }
-    const gs_f32 = castBox(gs_box, .float32) catch |e| return .{ .err = failOpErr(op_name, e, &.{global_scale}) };
-    defer gs_f32.release();
-    const gs_c = ensureContiguousBox(gs_f32) catch |e| return .{ .err = failOpErr(op_name, e, &.{global_scale}) };
+    if (gs_box.meta().dtype != .float32) {
+        return .{ .err = failErr(op_name ++ ": Global scale must have dtype float32.") };
+    }
+    const gs_c = ensureContiguousBox(gs_box) catch |e| return .{ .err = failOpErr(op_name, e, &.{global_scale}) };
     return .{ .box = gs_c };
 }
 
@@ -26978,18 +26971,12 @@ fn mxfpQuantizedMatmul(
         }
     }
 
-    const xb_in = deviceBoxFromArr("mxfpQuantizedMatmul", x) orelse return failErr("mlx_quantized_matmul: null x");
+    const xb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", x) orelse return failErr("mlx_quantized_matmul: null x");
     const wb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", w) orelse return failErr("mlx_quantized_matmul: null w");
     const sb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", scales) orelse return failErr("mlx_quantized_matmul: null scales");
-    if (xb_in.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return failErr("mlx_quantized_matmul: empty input");
+    if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return failErr("mlx_quantized_matmul: empty input");
+    if (!isFloatDType(xb_raw.meta().dtype)) return failErr("[quantized_matmul] Only real floating types are supported.");
     if (sb_raw.meta().dtype != .uint8) return failErr("mlx_quantized_matmul: invalid x/scales dtype");
-    var x_cast_owned: ?*ArrayBox = null;
-    defer if (x_cast_owned) |xc| xc.release();
-    const xb_raw = if (isFloatDType(xb_in.meta().dtype)) xb_in else blk: {
-        const xc = castBox(xb_in, .float32) catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales });
-        x_cast_owned = xc;
-        break :blk xc;
-    };
 
     const stock_fp_mode: stock_route.QuantMode = switch (mode) {
         .mxfp8 => .mxfp8,
@@ -27015,10 +27002,9 @@ fn mxfpQuantizedMatmul(
     const N: u32 = if (transpose) @intCast(w_rows_dim) else q_axis;
     if (xb_raw.meta().shape[x_nd - 1] != @as(i32, @intCast(K))) return failErr("mlx_quantized_matmul: K dimension mismatch");
 
-    // Stock MLX ops.cpp:5098-5104: 1-D x is expanded to [1, K] and its -2 axis squeezed from output;
-    // whenever w.ndim > 2 (even with 1-D or 2-D x), broadcast leading batch dims.
-    const x_is_1d = (x_nd == 1);
-    const broadcast_nd = (w_nd > 2);
+    // Stock MLX ops.cpp:5097-5105: broadcast leading batch dims only when BOTH x.ndim > 2 and w.ndim > 2;
+    // otherwise out_shape = x.shape with last dim replaced by N, and B = out.size / M / N = 1.
+    const broadcast_nd = (x_nd > 2 and w_nd > 2);
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_nd: usize = 0;
     var B: u32 = 1;
@@ -27028,14 +27014,8 @@ fn mxfpQuantizedMatmul(
     var sb_b: *ArrayBox = undefined;
 
     if (broadcast_nd) {
-        var x_exp_arr = mlx_array_new();
-        defer _ = mlx_array_free(x_exp_arr);
-        const xb_2d: *ArrayBox = if (x_is_1d) blk_x1d: {
-            if (mlx_expand_dims(&x_exp_arr, arrFromBox(xb_raw), 0, s) != 0) return failErr("mlx_quantized_matmul: failed to expand 1-D x");
-            break :blk_x1d deviceBoxFromArr("mxfpQuantizedMatmul", x_exp_arr) orelse return failErr("mlx_quantized_matmul: invalid expanded x");
-        } else xb_raw;
         const bs = broadcastBatchShapes(&.{
-            xb_2d.meta().shapeSlice(),
+            xb_raw.meta().shapeSlice(),
             wb_raw.meta().shapeSlice(),
             sb_raw.meta().shapeSlice(),
         }, 2) orelse return failErr("mlx_quantized_matmul: batch shapes cannot be broadcast");
@@ -27047,23 +27027,18 @@ fn mxfpQuantizedMatmul(
             b_prod = std.math.mul(u64, b_prod, @intCast(bd)) catch return failErr("mlx_quantized_matmul: batch size overflow");
         }
         B = std.math.cast(u32, b_prod) orelse return failErr("mlx_quantized_matmul: batch size overflow");
-        const m_i32 = xb_2d.meta().shape[xb_2d.meta().ndim - 2];
+        const m_i32 = xb_raw.meta().shape[x_nd - 2];
         if (m_i32 < 0) return failErr("mlx_quantized_matmul: negative M");
         M = @intCast(m_i32);
-        if (x_is_1d) {
-            out_dims[bsl.len] = @intCast(N);
-            out_nd = bsl.len + 1;
-        } else {
-            out_dims[bsl.len] = m_i32;
-            out_dims[bsl.len + 1] = @intCast(N);
-            out_nd = bsl.len + 2;
-        }
+        out_dims[bsl.len] = m_i32;
+        out_dims[bsl.len + 1] = @intCast(N);
+        out_nd = bsl.len + 2;
         if (B == 0 or M == 0 or N == 0 or K == 0) {
             var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
             for (0..out_nd) |i| sh[i] = @intCast(out_dims[i]);
             return mlx_zeros(res, &sh, out_nd, fromQsDType(xb_raw.meta().dtype), s);
         }
-        xb_b = broadcastBoxToBatch(xb_2d, bsl, s) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
+        xb_b = broadcastBoxToBatch(xb_raw, bsl, s) catch |e| return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
         wb_b = broadcastBoxToBatch(wb_raw, bsl, s) catch |e| {
             xb_b.release();
             return failOpErr("mxfpQuantizedMatmul", e, &.{ x, w, scales });
@@ -27077,7 +27052,13 @@ fn mxfpQuantizedMatmul(
         out_nd = x_nd;
         @memcpy(out_dims[0..out_nd], xb_raw.meta().shape[0..out_nd]);
         out_dims[out_nd - 1] = @intCast(N);
-        M = if (K > 0) (std.math.cast(u32, xb_raw.meta().elemCount() / K) orelse return failErr("mlx_quantized_matmul: M overflow")) else 0;
+        if (w_nd > 2) {
+            const m_i32 = if (x_nd >= 2) xb_raw.meta().shape[x_nd - 2] else 1;
+            if (m_i32 < 0) return failErr("mlx_quantized_matmul: negative M");
+            M = @intCast(m_i32);
+        } else {
+            M = if (K > 0) (std.math.cast(u32, xb_raw.meta().elemCount() / K) orelse return failErr("mlx_quantized_matmul: M overflow")) else 0;
+        }
         if (M == 0 or N == 0 or K == 0) {
             var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
             for (0..out_nd) |i| sh[i] = @intCast(out_dims[i]);

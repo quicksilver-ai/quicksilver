@@ -17402,4 +17402,45 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
             try std.testing.expect(std.meta.activeTag(sr.chooseQmm(c_non_nax)) != .qmv_mma);
         }
     }
+
+    // 4. Batch product `b == 1` with `non_batched = false` (e.g. `w[1, N, K']`):
+    //    `M >= vector_limit` must still take split-K (`qmm_t_splitk` / `qmm_t_nax_splitk`)
+    //    and non-split-K routes must keep `batched = false` (`_batch_0`), matching `quantized.cpp:2539`.
+    {
+        var c_sk: sr.QmmCall = .{
+            .mode = .affine,
+            .dtype = .bfloat16,
+            .bits = 4,
+            .group_size = 64,
+            .transpose = true,
+            .b = 1,
+            .non_batched = false,
+            .m = 64,
+            .n = 256,
+            .k = 4096,
+            .x_offset = 0,
+            .w_offset = 0,
+            .supports_nax = false,
+            .arch_gen = 16,
+            .arch_size = 's',
+            .gpu_cores = 40,
+        };
+        const ch_plain = sr.chooseQmm(c_sk);
+        try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_t_splitk, std.meta.activeTag(ch_plain));
+        try std.testing.expectEqual(@as(u32, 32), ch_plain.qmm_t_splitk.split_k);
+        try std.testing.expect(!sr.routeQmm(c_sk).stock.batched);
+
+        c_sk.supports_nax = true;
+        c_sk.arch_gen = 17;
+        const ch_nax = sr.chooseQmm(c_sk);
+        try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_t_nax_splitk, std.meta.activeTag(ch_nax));
+        try std.testing.expectEqual(@as(u32, 4), ch_nax.qmm_t_nax_splitk.split_k);
+        try std.testing.expect(!sr.routeQmm(c_sk).stock.batched);
+
+        // Non-split-K case with `b == 1, non_batched = false` keeps `batched = false` (`batch_0`).
+        c_sk.k = 256;
+        const p_b0 = sr.routeQmm(c_sk).stock;
+        try std.testing.expect(!p_b0.batched);
+        try std.testing.expect(std.mem.containsAtLeast(u8, p_b0.kernel_name.slice(), 1, "_batch_0_"));
+    }
 }

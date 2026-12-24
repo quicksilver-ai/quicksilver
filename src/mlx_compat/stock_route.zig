@@ -1903,12 +1903,14 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
     }
 
     const vector_limit = getQmvBatchLimit(call.k, call.n, call.arch_gen, call.arch_size);
-    const nax_splitk = call.non_batched and call.b == 1 and useQmmNaxSplitK(use_nax, call.m, call.n, call.k, call.group_size);
-    // quantized.cpp:2399-2403: mid-row NAX split-K route.
-    const mid_rows = call.m >= 8 and call.m < vector_limit and @as(u64, call.m) * call.n >= 16384 and nax_splitk;
+    const can_nax_splitk = call.b == 1 and useQmmNaxSplitK(use_nax, call.m, call.n, call.k, call.group_size);
+    // quantized.cpp:2518-2520: mid-row NAX split-K route requires `non_batched`.
+    const mid_rows = call.non_batched and call.m >= 8 and call.m < vector_limit and @as(u64, call.m) * call.n >= 16384 and can_nax_splitk;
     if (call.m < vector_limit and !mid_rows) return chooseQmv(call);
 
-    if (nax_splitk) {
+    // quantized.cpp:2539: in the `M >= vector_limit` branch, `qmm_splitk` (which tries NAX split-K
+    // first, then non-NAX split-K) keys on `out.size() / M / N == 1` (`call.b == 1`), not `non_batched`.
+    if (can_nax_splitk) {
         // quantized.cpp:1512-1645: qmm_splitk_nax; non-f32 copies x when x_offset % 8 != 0.
         const split_k = qmmNaxKPartitions(call.gpu_cores, call.m, call.n, call.k, call.group_size);
         const staged = useQmmTNaxStaged(call, true);
@@ -1917,8 +1919,8 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
         return .{ .qmm_t_nax_splitk = .{ .split_k = split_k, .staged = staged, .bm = bm, .copy_x = copy_x } };
     }
 
-    // quantized.cpp:1646-1755: non-NAX split-K when non-batched and it picks more than one partition.
-    if (call.non_batched and call.b == 1) {
+    // quantized.cpp:1646-1755: non-NAX split-K when `B == 1` and it picks more than one partition.
+    if (call.b == 1) {
         const split_k = qmmSplitKPartitions(call.m, call.n, call.k, call.group_size);
         if (split_k > 1) return .{ .qmm_t_splitk = .{ .split_k = split_k, .aligned_n = call.n % 32 == 0 } };
     }
@@ -1942,7 +1944,7 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
 ///   routes via `.kg_ops_mlx_all_fp_quantized{,_nax}` (no legacy fallback).
 pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
     if (choice == .unsupported or choice == .qmm_int_nax) return .legacy_fallback;
-    const batched = !call.non_batched or call.b > 1;
+    const batched = call.b > 1;
     const batch_int: u32 = @intFromBool(batched);
     if (call.mode.isFp()) {
         const hgs: u32 = @intFromBool(call.has_global_scale);
@@ -2415,7 +2417,7 @@ fn qmvMmaPlan(call: QmmCall, bn: u32, tm: u32) QmmPlan {
 
 /// `qmm` (`transpose = true`) without the tensor units (`quantized.cpp:1442-1522`).
 fn qmmPlainPlan(call: QmmCall, aligned_n: bool) QmmPlan {
-    const batched = !call.non_batched or call.b > 1;
+    const batched = call.b > 1;
     const use_all = batched or call.bits == 1;
     return .{
         .unit = if (use_all) .kg_ops_mlx_all_quantized else qmmPlainUnit(call.dtype),
@@ -2436,7 +2438,7 @@ fn qmmPlainPlan(call: QmmCall, aligned_n: bool) QmmPlan {
 
 /// `qmm_n_nax` (`transpose = false`, `M >= 4`, NAX) (`quantized.cpp:1043-1131`).
 fn qmmNNaxPlan(call: QmmCall) QmmPlan {
-    const batched = !call.non_batched or call.b > 1;
+    const batched = call.b > 1;
     const use_all = batched or call.bits == 1;
     return .{
         .unit = if (use_all) .kg_ops_mlx_all_quantized_nax else qmmNaxUnit(call.dtype),
@@ -2458,7 +2460,7 @@ fn qmmNNaxPlan(call: QmmCall) QmmPlan {
 
 /// `qmm_n` (`transpose = false`, `M >= 4`, non-NAX) (`quantized.cpp:1442-1522`).
 fn qmmNPlainPlan(call: QmmCall) QmmPlan {
-    const batched = !call.non_batched or call.b > 1;
+    const batched = call.b > 1;
     const use_all = batched or call.bits == 1;
     return .{
         .unit = if (use_all) .kg_ops_mlx_all_quantized else qmmPlainUnit(call.dtype),
@@ -2480,7 +2482,7 @@ fn qmmNPlainPlan(call: QmmCall) QmmPlan {
 
 /// `qvm` (`transpose = false`, `M < 4`, `K < 1024`) (`quantized.cpp:948-1019`).
 fn qvmPlan(call: QmmCall) QmmPlan {
-    const batched = !call.non_batched or call.b > 1;
+    const batched = call.b > 1;
     const use_all = batched or call.bits == 1;
     const bn: u32 = @as(u32, @min(call.group_size, 32)) * 2;
     return .{
@@ -2504,7 +2506,7 @@ fn qvmPlan(call: QmmCall) QmmPlan {
 
 /// `qvm_splitk` (`transpose = false`, `M < 4`, `K >= 1024`) (`quantized.cpp:811-946`).
 fn qvmSplitKPlan(call: QmmCall, split_k: u32) QmmPlan {
-    const batched = !call.non_batched or call.b > 1;
+    const batched = call.b > 1;
     const use_all = batched or call.bits == 1;
     const bn: u32 = @as(u32, @min(call.group_size, 32)) * 2;
     return .{
@@ -2528,7 +2530,7 @@ fn qvmSplitKPlan(call: QmmCall, split_k: u32) QmmPlan {
 
 /// Kernel plan of `qmm_nax` (`quantized.cpp:1043-1098`) and `qmm_splitk_nax` (`:1594-1610, 1635-1652`).
 fn qmmNaxPlanFromChoice(call: QmmCall, split_k: u32, staged: bool, bm: u32, aligned_n: bool, copy_x: bool) QmmPlan {
-    const batched = split_k == 1 and (!call.non_batched or call.b > 1);
+    const batched = split_k == 1 and call.b > 1;
     const use_all = batched or call.bits == 1;
     const wm: u32 = if (staged) 4 else 2;
     const wn: u32 = if (staged) 1 else 2;
@@ -3300,7 +3302,8 @@ fn stockArg(comptime Kernel: type, role: op_contract.OperandRole, dtypes: op_con
         .dtypes = dtypes,
         .dtype_as = null,
         .layout = .initFill(.row_contiguous),
-        .extent = .exact,
+        // Inputs may carry extra leading batch slices when x.ndim <= 2 and w.ndim > 2 (ops.cpp:5097).
+        .extent = if (role == .buffer_wo) .exact else .at_least,
         .in_place_with = null,
     };
 }

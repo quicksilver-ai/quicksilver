@@ -9514,6 +9514,37 @@ test "gpu: #1369 part3 Class B2 quantized_matmul N-D batch broadcast and 1-bit a
             for (0..(28 * 32)) |j| try std.testing.expectEqual(want, y4d[b * 28 * 32 + j]);
         }
 
+        // Stock ops.cpp:5097: when x.ndim <= 2 and w.ndim > 2, do not broadcast batch dims;
+        // output keeps x's shape with last dim N and computes against w[0] (`B == 1`).
+        var x2d = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x2d);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x2d, &[_]c_int{ 5, 64 }, 2, .bfloat16, s));
+        var y2d = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y2d);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&y2d, x2d, wq, sc, bi, true, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", s));
+        try std.testing.expectEqual(@as(usize, 2), m.mlx_array_ndim(y2d));
+        try std.testing.expectEqual(@as(c_int, 5), m.mlx_array_dim(y2d, 0));
+        try std.testing.expectEqual(@as(c_int, 32), m.mlx_array_dim(y2d, 1));
+        var y2df = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y2df);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&y2df, y2d, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y2df));
+        for (m.mlx_array_data_float32(y2df).?[0 .. 5 * 32]) |v| try std.testing.expectEqual(@as(f32, 64.0), v);
+
+        var x1d = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x1d);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x1d, &[_]c_int{64}, 1, .bfloat16, s));
+        var y1d = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y1d);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&y1d, x1d, wq, sc, bi, true, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", s));
+        try std.testing.expectEqual(@as(usize, 1), m.mlx_array_ndim(y1d));
+        try std.testing.expectEqual(@as(c_int, 32), m.mlx_array_dim(y1d, 0));
+        var y1df = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y1df);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&y1df, y1d, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y1df));
+        for (m.mlx_array_data_float32(y1df).?[0..32]) |v| try std.testing.expectEqual(@as(f32, 64.0), v);
+
         // Batched `transpose=false`: `bfloat16[1,1,6,32] x uint32[4,32,8]` -> `[1,4,6,64]`
         var x4n = m.mlx_array_new();
         defer _ = m.mlx_array_free(x4n);
@@ -9811,7 +9842,7 @@ test "gpu: #1468 class C mlx_compile binds lazy same-dtype astype, broadcast one
     }
 }
 
-test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and mxfp4 int32 x qmm" {
+test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and FP qmm refusals" {
     const m = qs.mlx;
     const s = m.gpuStream();
     const none = m.mlx_array_new();
@@ -9822,7 +9853,7 @@ test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and mxfp4 int32
     const w_f32 = test_operands.mlxValues(&wvals, &[_]c_int{ 16, 32 }, .float32);
     defer _ = m.mlx_array_free(w_f32);
 
-    // 1. nvfp4 quantize + dequantize with float32 and bfloat16 scalar global_scale
+    // 1. nvfp4 quantize + dequantize with float32 scalar global_scale; non-float32 global_scale refused (ops.cpp:5043)
     for ([_]m.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
         var w = m.mlx_array_new();
         defer _ = m.mlx_array_free(w);
@@ -9834,9 +9865,19 @@ test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and mxfp4 int32
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_abs(&aw, w, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_max(&amax, aw, false, s));
 
+        if (dt != .float32) {
+            var q_bad = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(q_bad);
+            try std.testing.expect(m.mlx_quantize(&q_bad, w, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", amax, s) != 0);
+        }
+
+        var amax_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(amax_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&amax_f32, amax, .float32, s));
+
         var q_gs = m.mlx_vector_array_new();
         defer _ = m.mlx_vector_array_free(q_gs);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&q_gs, w, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", amax, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&q_gs, w, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", amax_f32, s));
         var wq = m.mlx_array_new();
         defer _ = m.mlx_array_free(wq);
         var sc = m.mlx_array_new();
@@ -9844,10 +9885,16 @@ test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and mxfp4 int32
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq, q_gs, 0));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc, q_gs, 1));
 
-        // Round-trip dequantize with same global_scale stays close to w.
+        if (dt != .float32) {
+            var dq_bad = m.mlx_array_new();
+            defer _ = m.mlx_array_free(dq_bad);
+            try std.testing.expect(m.mlx_dequantize(&dq_bad, wq, sc, none, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", amax, m.mlx_optional_dtype.some(.float32), s) != 0);
+        }
+
+        // Round-trip dequantize with same float32 global_scale stays close to w.
         var dq = m.mlx_array_new();
         defer _ = m.mlx_array_free(dq);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_dequantize(&dq, wq, sc, none, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", amax, m.mlx_optional_dtype.some(.float32), s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_dequantize(&dq, wq, sc, none, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", amax_f32, m.mlx_optional_dtype.some(.float32), s));
         const dq_p = m.mlx_array_data_float32(dq).?[0 .. 16 * 32];
         for (dq_p, wvals) |got, want| {
             try std.testing.expect(@abs(got - want) < 0.12);
@@ -9890,7 +9937,7 @@ test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and mxfp4 int32
         try std.testing.expect(m.mlx_quantize(&qv, w_f32, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", gs_vec, s) != 0);
     }
 
-    // 4. mxfp4 quantized_matmul promotes int32 x to float32
+    // 4. mxfp4 quantized_matmul refuses integer x (Stock ops.cpp:5076-5085)
     {
         var qv = m.mlx_vector_array_new();
         defer _ = m.mlx_vector_array_free(qv);
@@ -9912,11 +9959,7 @@ test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and mxfp4 int32
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&x_i32, x_f32, .int32, s));
         var yi = m.mlx_array_new();
         defer _ = m.mlx_array_free(yi);
-        var yf = m.mlx_array_new();
-        defer _ = m.mlx_array_free(yf);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&yi, x_i32, wq, sc, none, true, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "mxfp4", s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&yf, x_f32, wq, sc, none, true, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "mxfp4", s));
-        try std.testing.expectEqualSlices(f32, m.mlx_array_data_float32(yf).?[0..16], m.mlx_array_data_float32(yi).?[0..16]);
+        try std.testing.expect(m.mlx_quantized_matmul(&yi, x_i32, wq, sc, none, true, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "mxfp4", s) != 0);
     }
 }
 

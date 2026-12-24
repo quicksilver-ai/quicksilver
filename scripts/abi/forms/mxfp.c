@@ -32,22 +32,28 @@ static void mxfp_quantize_pair(const row *r,int m,mlx_array *packed,mlx_array *s
     mxfp_quantize_pair_with(r,m,ramp_value,packed,scales);
 }
 
-// FORM: mxfp_quantize seeds=1 rank=2..2 param=0..9
+// FORM: mxfp_quantize seeds=1 rank=2..2 param=0..8
 static void f_mxfp_quantize(const row *r) {
+    if(r->param==8) {
+        mlx_array w=make_with(r->dt,r->dims,r->rank,r->seeds[0],ramp_value);
+        note_input(r,r->dt);
+        mlx_array aw=mlx_array_new(), gs_arr=mlx_array_new();
+        OK(mlx_abs(&aw,w,s));
+        OK(mlx_max(&gs_arr,aw,false,s));
+        release(aw);
+        mlx_vector_array parts=mlx_vector_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        REFUSAL(mlx_quantize(&parts,w,mxfp_group(2),mxfp_bits(2),"nvfp4",gs_arr,s));
+        mlx_set_error_handler(report_error,NULL,NULL);
+        OK(mlx_vector_array_free(parts));
+        release(gs_arr); release(w);
+        return;
+    }
     mlx_array part[2];
     if(r->param>=6) {
         mlx_array w=make_with(r->dt,r->dims,r->rank,r->seeds[0],ramp_value);
         note_input(r,r->dt);
-        mlx_array gs_arr;
-        if(r->param<8) {
-            gs_arr=mlx_array_new_float(1.75f);
-        } else {
-            gs_arr=mlx_array_new();
-            mlx_array aw=mlx_array_new();
-            OK(mlx_abs(&aw,w,s));
-            OK(mlx_max(&gs_arr,aw,false,s));
-            release(aw);
-        }
+        mlx_array gs_arr=mlx_array_new_float(1.75f);
         mlx_vector_array parts=mlx_vector_array_new();
         OK(mlx_quantize(&parts,w,mxfp_group(2),mxfp_bits(2),"nvfp4",gs_arr,s));
         part[0]=mlx_array_new(); part[1]=mlx_array_new();
@@ -98,7 +104,9 @@ static void f_mxfp_qmm(const row *r) {
         mlx_array x=mlx_array_new_data(iv,(int[]){1,xk},2,MLX_INT32);
         free(iv);
         mxfp_quantize_pair_with(r,1,ramp_value,&packed,&scales);
-        RUN(mlx_quantized_matmul(&y,x,packed,scales,none,true,mxfp_group(1),mxfp_bits(1),"mxfp4",s));
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        REFUSAL(mlx_quantized_matmul(&y,x,packed,scales,none,true,mxfp_group(1),mxfp_bits(1),"mxfp4",s));
+        mlx_set_error_handler(report_error,NULL,NULL);
         release(x); release(packed); release(scales);
         return;
     }

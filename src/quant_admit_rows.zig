@@ -501,7 +501,7 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
             try ref_shape.append(alloc, cs.K);
             for (0..p.rows) |r| for (0..p.K) |k| try ref.append(alloc, p.weight(r, k));
         },
-        .qmm => if (cs.lead.len > 1)
+        .qmm => if (x_shape.len > 2 and cs.lead.len > 1)
             try gatherReference(cs, p, x_shape, x_vals, &ref_shape, &ref)
         else {
             const inner: usize = @intCast(x_shape[x_shape.len - 1]);
