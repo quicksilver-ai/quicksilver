@@ -11597,3 +11597,197 @@ test "gpu: #1468 nvfp4 quantized_matmul odd scales byte offset declines qmv_mma/
 
     try case.finish();
 }
+
+test "gpu: #1484 fast metal_kernel math_mode (safe vs fast with reused name)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const in_names_raw = [_][*:0]const u8{"inp"};
+    const out_names_raw = [_][*:0]const u8{"out"};
+    const in_names = m.mlx_vector_string_new_data(&in_names_raw, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(&out_names_raw, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+
+    const src: [*:0]const u8 =
+        \\uint elem = thread_position_in_grid.x;
+        \\#if defined(__FAST_MATH__) && __FAST_MATH__
+        \\out[elem] = 1.0f;
+        \\#else
+        \\out[elem] = 0.0f;
+        \\#endif
+    ;
+
+    const a = test_operands.mlxValues(&[_]f32{ 0.0, 0.0, 0.0, 0.0 }, &[_]c_int{4}, .float32);
+    defer _ = m.mlx_array_free(a);
+    const in_vec = m.mlx_vector_array_new_value(a);
+    defer _ = m.mlx_vector_array_free(in_vec);
+
+    const modes = [_]struct { mode: c_int, expected: f32 }{
+        .{ .mode = 0, .expected = 0.0 },
+        .{ .mode = 2, .expected = 1.0 },
+    };
+    for (modes) |tc| {
+        const k = m.mlx_fast_metal_kernel_new("qs_test_math_mode_1484", in_names, out_names, src, "", true, false);
+        try std.testing.expect(k.ctx != null);
+        defer _ = m.mlx_fast_metal_kernel_free(k);
+
+        // Relaxed (1) and unknown (9) must fail closed before apply.
+        try std.testing.expectError(error.UnsupportedOperation, m.setFastMetalKernelMathMode(k.ctx, 1));
+        try std.testing.expectError(error.UnsupportedOperation, m.setFastMetalKernelMathMode(k.ctx, 9));
+        try m.setFastMetalKernelMathMode(k.ctx, tc.mode);
+
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        const out_shape = [_]c_int{4};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 1, .float32));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 4, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4, 1, 1));
+
+        var res = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(res);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&res, k, in_vec, cfg, s));
+        // Post-apply mutation must be refused.
+        try std.testing.expectError(error.UnsupportedOperation, m.setFastMetalKernelMathMode(k.ctx, tc.mode));
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&out, res, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        const got = m.mlx_array_data_float32(out).?[0..4];
+        for (got) |v| try std.testing.expectEqual(tc.expected, v);
+    }
+}
+
+test "gpu: #1484 fast gated_delta_update intermediate_states and state_at" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+
+    const Cases = [_]struct { B: i32, T: i32, Hk: i32, Hv: i32, Dk: i32, Dv: i32, c: c_int }{
+        // Metal seq_gated_delta kernel path (Dk=Dv=128, Hk=Hv=16)
+        .{ .B = 2, .T = 3, .Hk = 16, .Hv = 16, .Dk = 128, .Dv = 128, .c = 2 },
+        // Fallback path (Dk=Dv=64, Hk=4, Hv=8)
+        .{ .B = 2, .T = 4, .Hk = 4, .Hv = 8, .Dk = 64, .Dv = 64, .c = 2 },
+    };
+
+    for (Cases, 0..) |tc, ci| {
+        var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1484_0010 +% ci });
+        defer case.deinit();
+
+        const q = (try case.mlxInput("q", .float32, &.{ tc.B, tc.T, tc.Hk, tc.Dk }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+        const k = (try case.mlxInput("k", .float32, &.{ tc.B, tc.T, tc.Hk, tc.Dk }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+        const v = (try case.mlxInput("v", .float32, &.{ tc.B, tc.T, tc.Hv, tc.Dv }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+        const g_raw = (try case.mlxInput("g", .float32, &.{ tc.B, tc.T, tc.Hv }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+        const b_raw = (try case.mlxInput("b", .float32, &.{ tc.B, tc.T, tc.Hv }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+        const h0 = (try case.mlxInput("h0", .float32, &.{ tc.B, tc.Hv, tc.Dv, tc.Dk }, .{ .layout = .packed_no_contract, .set = .seeded })).mlx_arr.?;
+
+        var g = m.mlx_array_new();
+        var b = m.mlx_array_new();
+        defer _ = m.mlx_array_free(g);
+        defer _ = m.mlx_array_free(b);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&g, g_raw, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&b, b_raw, s));
+
+        const no_mask = m.mlx_array_new();
+        defer _ = m.mlx_array_free(no_mask);
+
+        // Per-step reference via mlx_fast_gated_delta_update.
+        const ys_ref = m.mlx_vector_array_new();
+        const hs_ref = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(ys_ref);
+        defer _ = m.mlx_vector_array_free(hs_ref);
+        var h_cur = m.mlx_array_new();
+        defer _ = m.mlx_array_free(h_cur);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&h_cur, h0));
+
+        var t: c_int = 0;
+        while (t < tc.T) : (t += 1) {
+            var qt = m.mlx_array_new();
+            var kt = m.mlx_array_new();
+            var vt = m.mlx_array_new();
+            var gt = m.mlx_array_new();
+            var bt = m.mlx_array_new();
+            defer _ = m.mlx_array_free(qt);
+            defer _ = m.mlx_array_free(kt);
+            defer _ = m.mlx_array_free(vt);
+            defer _ = m.mlx_array_free(gt);
+            defer _ = m.mlx_array_free(bt);
+            const ones4 = [_]c_int{ 1, 1, 1, 1 };
+            const ones3 = [_]c_int{ 1, 1, 1 };
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&qt, q, &[_]c_int{ 0, t, 0, 0 }, 4, &[_]c_int{ tc.B, t + 1, tc.Hk, tc.Dk }, 4, &ones4, 4, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&kt, k, &[_]c_int{ 0, t, 0, 0 }, 4, &[_]c_int{ tc.B, t + 1, tc.Hk, tc.Dk }, 4, &ones4, 4, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&vt, v, &[_]c_int{ 0, t, 0, 0 }, 4, &[_]c_int{ tc.B, t + 1, tc.Hv, tc.Dv }, 4, &ones4, 4, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&gt, g, &[_]c_int{ 0, t, 0 }, 3, &[_]c_int{ tc.B, t + 1, tc.Hv }, 3, &ones3, 3, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&bt, b, &[_]c_int{ 0, t, 0 }, 3, &[_]c_int{ tc.B, t + 1, tc.Hv }, 3, &ones3, 3, s));
+
+            var step_out = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(step_out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_gated_delta_update(&step_out, qt, kt, vt, gt, bt, h_cur, no_mask, s));
+            var yt = m.mlx_array_new();
+            var ht = m.mlx_array_new();
+            defer _ = m.mlx_array_free(yt);
+            defer _ = m.mlx_array_free(ht);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&yt, step_out, 0));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&ht, step_out, 1));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_append_value(ys_ref, yt));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_append_value(hs_ref, ht));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&h_cur, ht));
+        }
+
+        var y_ref = m.mlx_array_new();
+        var h_ref = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_ref);
+        defer _ = m.mlx_array_free(h_ref);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&y_ref, ys_ref, 1, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&h_ref, hs_ref, 0, s));
+
+        // 1. intermediate_states = true -> [T, B, Hv, Dv, Dk] bit-exact match.
+        var res_all = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(res_all);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_gated_delta_update_states(&res_all, q, k, v, g, b, h0, no_mask, false, 0, true, s));
+        var y_all = m.mlx_array_new();
+        var h_all = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_all);
+        defer _ = m.mlx_array_free(h_all);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_all, res_all, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&h_all, res_all, 1));
+        try std.testing.expectEqual(@as(usize, 5), m.mlx_array_ndim(h_all));
+        try std.testing.expectEqualSlices(c_int, &.{ tc.T, tc.B, tc.Hv, tc.Dv, tc.Dk }, m.mlx_array_shape(h_all)[0..5]);
+
+        // 2. state_at = tc.c -> [2, B, Hv, Dv, Dk] bit-exact match with [c-1, T-1].
+        var res_at = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(res_at);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_gated_delta_update_states(&res_at, q, k, v, g, b, h0, no_mask, true, tc.c, false, s));
+        var y_at = m.mlx_array_new();
+        var h_at = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_at);
+        defer _ = m.mlx_array_free(h_at);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_at, res_at, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&h_at, res_at, 1));
+        try std.testing.expectEqual(@as(usize, 5), m.mlx_array_ndim(h_at));
+        try std.testing.expectEqualSlices(c_int, &.{ 2, tc.B, tc.Hv, tc.Dv, tc.Dk }, m.mlx_array_shape(h_at)[0..5]);
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        const y_n = m.mlx_array_size(y_ref);
+        const h_n = m.mlx_array_size(h_ref);
+        const state_n: usize = @intCast(tc.B * tc.Hv * tc.Dv * tc.Dk);
+        const yr_f = m.mlx_array_data_float32(y_ref).?[0..y_n];
+        const ya_f = m.mlx_array_data_float32(y_all).?[0..y_n];
+        const yc_f = m.mlx_array_data_float32(y_at).?[0..y_n];
+        const hr_f = m.mlx_array_data_float32(h_ref).?[0..h_n];
+        const ha_f = m.mlx_array_data_float32(h_all).?[0..h_n];
+        const hc_f = m.mlx_array_data_float32(h_at).?[0 .. 2 * state_n];
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(yr_f)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(ya_f)));
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(yr_f)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(yc_f)));
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(hr_f)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(ha_f)));
+        const idx0: usize = @intCast(tc.c - 1);
+        const idx1: usize = @intCast(tc.T - 1);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(hr_f[idx0 * state_n .. (idx0 + 1) * state_n])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(hc_f[0..state_n])));
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(hr_f[idx1 * state_n .. (idx1 + 1) * state_n])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(hc_f[state_n .. 2 * state_n])));
+
+        try case.finish();
+    }
+}

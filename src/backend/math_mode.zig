@@ -40,6 +40,17 @@ pub const MathMode = enum(c_int) {
         return std.enums.fromInt(MathMode, v);
     }
 
+    /// Map MLX 0.33.0 `fast::MathMode` C enum values (`0` = Safe -> `.mlx_safe`,
+    /// `2` = Fast -> `.fast`) for user-supplied `mx.fast.metal_kernel` `compile_options`.
+    /// Returns `null` for unsupported values (including `1` = Relaxed, removed under #520 D3).
+    pub fn fromMlxCustomKernelMode(v: c_int) ?MathMode {
+        return switch (v) {
+            0 => .mlx_safe,
+            2 => .fast,
+            else => null,
+        };
+    }
+
     pub fn isMetalOnly(self: MathMode) bool {
         return self == .mlx_safe or self == .mlx_stock;
     }

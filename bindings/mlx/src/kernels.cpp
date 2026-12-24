@@ -83,7 +83,9 @@ CustomKernelFunction metal_kernel(
     bool ensure_row_contiguous,
     bool atomic_outputs,
     const CompileOptions& compile_options) {
-  if (!(compile_options == CompileOptions{})) {
+  const bool non_default_compile_options = !(compile_options == CompileOptions{});
+  if (non_default_compile_options &&
+      !bridge::exported("qs_mlx_fast_metal_kernel_set_math_mode")) {
     bridge::not_in_abi("metal_kernel", "compile_options");
   }
   Strings in(input_names), out(output_names);
@@ -96,6 +98,24 @@ CustomKernelFunction metal_kernel(
   std::shared_ptr<void> kernel(k.ctx, [](void* p) {
     MLXC_FN(mlx_fast_metal_kernel_free)(mlx_fast_metal_kernel{p});
   });
+  if (non_default_compile_options) {
+    using SetMathModeFn = int (*)(void*, int);
+    static SetMathModeFn set_mm = reinterpret_cast<SetMathModeFn>(
+        bridge::require("qs_mlx_fast_metal_kernel_set_math_mode"));
+    int rc = set_mm(kernel.get(), static_cast<int>(compile_options.math_mode));
+    if (rc != 0) {
+      if (bridge::exported("qs_ext_last_error")) {
+        using LastErrFn = const char* (*)();
+        static LastErrFn last_err = reinterpret_cast<LastErrFn>(
+            bridge::require("qs_ext_last_error"));
+        const char* msg = last_err();
+        if (msg != nullptr && msg[0] != '\0') {
+          throw std::invalid_argument(msg);
+        }
+      }
+      bridge::raise("qs_mlx_fast_metal_kernel_set_math_mode");
+    }
+  }
   return [kernel](
              const std::vector<array>& inputs,
              const std::vector<Shape>& output_shapes,

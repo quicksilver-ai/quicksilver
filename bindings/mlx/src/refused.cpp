@@ -5,13 +5,10 @@
 
 #include "mlx/distributed/distributed.h"
 #include "mlx/distributed/ops.h"
-#include "mlx/einsum.h"
 #include "mlx/export.h"
 #include "mlx/fast.h"
-#include "mlx/fft.h"
 #include "mlx/graph_utils.h"
 #include "mlx/io.h"
-#include "mlx/linalg.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
@@ -190,23 +187,8 @@ array sum_scatter(const array&, std::optional<Group>, StreamOrDevice) {
 } // namespace distributed
 
 // MLX 0.33.0 functions with no mlx-c function at the pin.
-array signbit(const array&, StreamOrDevice) {
-  not_in_pin("signbit");
-}
-
-std::tuple<array, array>
-minmax(const array&, const std::vector<int>&, bool, StreamOrDevice) {
-  not_in_pin("minmax");
-}
-
 array grouped_mm(array, array, array, StreamOrDevice) {
   not_in_pin("grouped_mm");
-}
-
-std::pair<std::vector<std::vector<int>>, std::string> einsum_path(
-    const std::string&,
-    const std::vector<array>&) {
-  not_in_pin("einsum_path");
 }
 
 array searchsorted(
@@ -217,55 +199,6 @@ array searchsorted(
     StreamOrDevice) {
   not_in_pin("searchsorted with sorter");
 }
-
-array moveaxis(
-    const array&,
-    const std::vector<int>&,
-    const std::vector<int>&,
-    StreamOrDevice) {
-  not_in_pin("moveaxis with several axes");
-}
-
-namespace linalg {
-array vector_norm(
-    const array&,
-    double,
-    const std::optional<std::vector<int>>&,
-    bool,
-    StreamOrDevice) {
-  not_in_pin("vector_norm");
-}
-} // namespace linalg
-
-namespace fft {
-array stft(
-    const array&,
-    int,
-    const std::optional<int>&,
-    const std::optional<int>&,
-    const std::optional<array>&,
-    bool,
-    const std::string&,
-    FFTNorm,
-    const std::optional<bool>&,
-    StreamOrDevice) {
-  not_in_pin("stft");
-}
-
-array istft(
-    const array&,
-    const std::optional<int>&,
-    const std::optional<int>&,
-    const std::optional<int>&,
-    const std::optional<array>&,
-    bool,
-    FFTNorm,
-    const std::optional<bool>&,
-    const std::optional<int>&,
-    StreamOrDevice) {
-  not_in_pin("istft");
-}
-} // namespace fft
 
 namespace fast {
 std::vector<array> precompiled_cuda_kernel(
