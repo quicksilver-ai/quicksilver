@@ -12,11 +12,26 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const qslifecycle_dep = b.dependency("qslifecycle", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qslifecycle_mod = qslifecycle_dep.module("qslifecycle");
+    const tsan_qslifecycle_mod = b.createModule(.{
+        .root_source_file = qslifecycle_dep.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+
     const qe_mod = b.addModule("quickengine", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+        },
     });
 
     const shared_lib = b.addLibrary(.{
@@ -80,6 +95,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = tsan_qslifecycle_mod },
+        },
     });
     const tsan_e2e_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
