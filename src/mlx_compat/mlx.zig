@@ -4092,9 +4092,12 @@ pub const ArrayBox = struct {
         }
         const nd: usize = target_box._tensor_raw.ndim;
         const same_layout = (real_box_in.data_size == target_box.data_size and
+            real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
             real_box_in._tensor_raw.ndim == nd and
+            std.mem.eql(i32, real_box_in._tensor_raw.shape[0..nd], target_box._tensor_raw.shape[0..nd]) and
             std.mem.eql(i64, real_box_in._tensor_raw.strides[0..nd], target_box._tensor_raw.strides[0..nd]));
         const both_row_contig = (target_box.layout_flags.row_contiguous and
+            real_box_in._tensor_raw.dtype == target_box._tensor_raw.dtype and
             real_box_in.meta().isRowContiguous() and
             real_box_in.data_size >= target_box.meta().elemCount());
         if (!same_layout and !both_row_contig) {
