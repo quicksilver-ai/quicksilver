@@ -1379,7 +1379,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost.openDynamic" },
+                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost.openDynamicWithTiming" },
                 .name = "typed",
                 .count = 1,
                 .reason = "CLI / host explicit dynamic engine plugin library path",
