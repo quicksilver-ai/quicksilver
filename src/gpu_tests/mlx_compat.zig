@@ -1270,6 +1270,44 @@ test "gpu: #1484 a view at an unaligned byte offset, bf16 prod on the CPU stream
     try std.testing.expectEqualStrings("array([1-1j, 0.5+2j, -3+-0j], dtype=complex64)", std.mem.span(m.mlx_string_data(str)));
 }
 
+test "gpu: #1484 a slice update writes in place into an array made lazily, unless something else holds it" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    const ones = test_operands.mlxValues(&.{ 7, 7, 7, 7 }, &.{ 1, 4 }, .float32);
+    defer _ = m.mlx_array_free(ones);
+    const Holder = enum { none, handle, view };
+    for ([_]bool{ false, true }) |random| for (std.enums.values(Holder)) |holder| {
+        var a = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a);
+        const sh = [_]c_int{ 3, 4 };
+        if (random) {
+            try ok(@as(c_int, 0), m.mlx_random_normal(&a, &sh, 2, .float32, 0, 1, .{ .ctx = null }, s));
+        } else try ok(@as(c_int, 0), m.mlx_zeros(&a, &sh, 2, .float32, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(a));
+        const before = m.mlx_array_data_float32(a) orelse return error.NoData;
+        const old = before[4];
+
+        var other = m.mlx_array_new();
+        defer _ = m.mlx_array_free(other);
+        switch (holder) {
+            .none => {},
+            .handle => try ok(@as(c_int, 0), m.mlx_array_set(&other, a)),
+            .view => try ok(@as(c_int, 0), m.mlx_slice(&other, a, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s)),
+        }
+        try ok(@as(c_int, 0), m.mlx_slice_update(&a, a, ones, &[_]c_int{ 1, 0 }, 2, &[_]c_int{ 2, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(a));
+        const after = m.mlx_array_data_float32(a) orelse return error.NoData;
+        try ok(@as(f32, 7), after[4]);
+        try ok(holder == .none, before == after);
+        if (holder != .none) {
+            // The other holder still sees the old value.
+            try ok(@as(c_int, 0), m.mlx_array_eval(other));
+            try ok(old, (m.mlx_array_data_float32(other) orelse return error.NoData)[4]);
+        }
+    };
+}
+
 test "gpu: #1484 einsum contracts through a scalar intermediate" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;

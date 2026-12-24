@@ -13927,9 +13927,21 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     return 0;
 }
 
+/// True when `box` is the only handle on all of one pooled buffer. A lazy array (`zeros`, `random`)
+/// becomes a view of the buffer it was filled into, so a whole view of a buffer nobody else holds counts too.
+fn ownsPooledBufferAlone(box: *ArrayBox) bool {
+    if (box.mat_state.load(.acquire) != 0 or box.refCount() != 1) return false;
+    return switch (box.storage) {
+        .pooled_buf => true,
+        .view_of => |v| v.rel_byte_offset == 0 and v.parent.storage == .pooled_buf and v.parent.refCount() == 1 and
+            v.parent.meta().nbytes() == box.meta().nbytes(),
+        else => false,
+    };
+}
+
 /// Writes the update into `src_arr`'s own buffer and returns true when nothing else can see the
-/// old value: `src_arr` is the only owner (`refCount == 1`, so no view and no second handle) of a
-/// row-contiguous `.pooled_buf` with no foreign holds, and `update_arr` does not alias it.
+/// old value: `src_arr` alone owns a row-contiguous pooled buffer (`ownsPooledBufferAlone`) with no
+/// foreign holds, and `update_arr` does not alias it.
 /// Otherwise writes nothing and returns false.
 fn sliceUpdateDonated(
     src_arr: mlx_array,
@@ -13944,9 +13956,9 @@ fn sliceUpdateDonated(
 ) bool {
     const src = deviceBoxFromArr("slice_update", src_arr) orelse return false;
     const upd = deviceBoxFromArr("slice_update", update_arr) orelse return false;
-    if (src.storage != .pooled_buf or src.refCount() != 1 or !src.meta().isRowContiguous()) return false;
+    if (!ownsPooledBufferAlone(src) or !src.meta().isRowContiguous()) return false;
     const st = src.outputTensor();
-    if (upd.rootBox() == src) return false;
+    if (upd.rootBox() == src.rootBox()) return false;
     if (!upd.isLazy() and st.mtlBuf() != null and upd.outputTensor().mtlBuf() == st.mtlBuf()) return false;
     if (st.owner) |own| if (own.foreignCount() > 0) return false;
     if (mlx_slice_update_inplace(
