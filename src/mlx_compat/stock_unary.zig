@@ -13,12 +13,58 @@ const stock_binary = @import("stock_binary.zig");
 
 /// The tag is stock's primitive name, which is also the kernel's name part.
 pub const UnaryOp = enum {
-    Abs, ArcCos, ArcCosh, ArcSin, ArcSinh, ArcTan, ArcTanh, BitwiseInvert, Ceil, Cos, Cosh, Erf, ErfInv, Exp, Expm1,
-    Floor, Log, Log10, Log1p, Log2, LogicalNot, Negative, Round, Rsqrt, Sigmoid, Sign, Sin, Sinh, Sqrt, Square, Tan, Tanh,
+    Abs,
+    ArcCos,
+    ArcCosh,
+    ArcSin,
+    ArcSinh,
+    ArcTan,
+    ArcTanh,
+    BitwiseInvert,
+    Ceil,
+    Cos,
+    Cosh,
+    Erf,
+    ErfInv,
+    Exp,
+    Expm1,
+    Floor,
+    Log,
+    Log10,
+    Log1p,
+    Log2,
+    LogicalNot,
+    Negative,
+    Round,
+    Rsqrt,
+    Sigmoid,
+    Sign,
+    Sin,
+    Sinh,
+    Sqrt,
+    Square,
+    Tan,
+    Tanh,
+    ToFP8,
+    FromFP8,
     // Chains of `mlx_compile` fused into one kernel (`qs_mlx_compiled_act.metal`, #1351), run by the same rules.
-    FusedSilu, FusedGelu, FusedGeluApprox, FusedGeluApproxPlain, FusedGeluFastApprox,
+    FusedSilu,
+    FusedGelu,
+    FusedGeluApprox,
+    FusedGeluApproxPlain,
+    FusedGeluFastApprox,
     // (`qs_mlx_compiled_extra.metal`)
-    FusedRelu, FusedRelu2, FusedRelu6, FusedSoftplus, FusedLogSigmoid, FusedSoftsign, FusedMish, FusedHardswish, FusedHardTanh, FusedCelu1, FusedHcAct,
+    FusedRelu,
+    FusedRelu2,
+    FusedRelu6,
+    FusedSoftplus,
+    FusedLogSigmoid,
+    FusedSoftsign,
+    FusedMish,
+    FusedHardswish,
+    FusedHardTanh,
+    FusedCelu1,
+    FusedHcAct,
 
     pub fn isFusedCompiled(op: UnaryOp) bool {
         return switch (op) {
@@ -34,14 +80,23 @@ pub const UnaryOp = enum {
         };
     }
 
-    /// The dtypes stock instantiates (`mlx/backend/metal/kernels/unary.metal:49-109`).
+    /// The dtypes stock instantiates (`mlx/backend/metal/kernels/unary.metal:49-116`).
     pub fn supports(op: UnaryOp, dt: ext.DType) bool {
         const float = dt == .float16 or dt == .bfloat16 or dt == .float32;
         return switch (op) {
             .Abs, .Ceil, .Floor, .Negative, .Sign, .Square => true,
             .BitwiseInvert => !float and dt != .bool_,
             .LogicalNot => dt == .bool_,
+            .ToFP8, .FromFP8 => false,
             else => float,
+        };
+    }
+
+    pub fn supportsPair(op: UnaryOp, in_dt: ext.DType, out_dt: ext.DType) bool {
+        return switch (op) {
+            .ToFP8 => (in_dt == .float16 or in_dt == .bfloat16 or in_dt == .float32) and out_dt == .uint8,
+            .FromFP8 => in_dt == .uint8 and (out_dt == .float16 or out_dt == .bfloat16 or out_dt == .float32),
+            else => in_dt == out_dt and op.supports(in_dt),
         };
     }
 };
@@ -49,6 +104,7 @@ pub const UnaryOp = enum {
 pub const UnaryPlan = struct {
     op: UnaryOp,
     dt: ext.DType,
+    out_dt: ext.DType,
     contiguous: bool,
     large: bool,
     /// Elements the kernel covers: `data_size` for a contiguous input, `size` otherwise.
@@ -76,11 +132,27 @@ pub fn planUnary(
     data_size: u64,
     contiguous: bool,
 ) ext.Error!UnaryPlan {
-    if (!op.supports(dt)) return ext.Error.InvalidDType;
+    return planUnaryPair(op, dt, dt, shape, strides, size, data_size, contiguous);
+}
+
+/// Stock's `unary_op_gpu_inplace` (`mlx/backend/metal/unary.cpp:16-96`) for ops whose output dtype
+/// differs from the input dtype (`ToFP8`, `FromFP8`). `work_per_thread` follows `in_dt`.
+pub fn planUnaryPair(
+    op: UnaryOp,
+    in_dt: ext.DType,
+    out_dt: ext.DType,
+    shape: []const i32,
+    strides: []const i64,
+    size: u64,
+    data_size: u64,
+    contiguous: bool,
+) ext.Error!UnaryPlan {
+    if (!op.supportsPair(in_dt, out_dt)) return ext.Error.InvalidDType;
     if (shape.len > ext.types.MAX_DIMS or size == 0 or data_size == 0) return ext.Error.InvalidShape;
     var plan: UnaryPlan = .{
         .op = op,
-        .dt = dt,
+        .dt = in_dt,
+        .out_dt = out_dt,
         .contiguous = contiguous,
         .large = false,
         .total = if (contiguous) data_size else size,
@@ -90,7 +162,7 @@ pub fn planUnary(
     var prefix: []const u8 = undefined;
     if (contiguous) {
         plan.large = data_size > std.math.maxInt(u32);
-        plan.wpt = if (data_size < 1 << 16) 1 else @max(1, 8 / @as(u32, @intCast(dt.byteSize())));
+        plan.wpt = if (data_size < 1 << 16) 1 else @max(1, 8 / @as(u32, @intCast(in_dt.byteSize())));
         prefix = if (plan.large) "v2" else if (plan.wpt > 1) "vn" else "v";
         if (plan.large) {
             const g = computeUnaryV2Grid(shape, strides, plan.wpt) orelse return ext.Error.InvalidShape;
@@ -118,8 +190,9 @@ pub fn planUnary(
         @memcpy(plan.shape[pad..][0..nd], c.shape[0..nd]);
         @memcpy(plan.strides[pad..][0..nd], c.a_strides[0..nd]);
     }
-    const t = stock_binary.type_to_name(dt);
-    const name = std.fmt.bufPrint(plan.fn_buf[0..47], "{s}_{s}{s}{s}", .{ prefix, @tagName(op), t, t }) catch
+    const ti = stock_binary.type_to_name(in_dt);
+    const to = stock_binary.type_to_name(out_dt);
+    const name = std.fmt.bufPrint(plan.fn_buf[0..47], "{s}_{s}{s}{s}", .{ prefix, @tagName(op), ti, to }) catch
         return ext.Error.InvalidShape;
     plan.fn_len = @intCast(name.len);
     return plan;
@@ -209,43 +282,76 @@ fn dims(_: *const op_contract.Facts(Arg), d: Dims) op_contract.Error!op_contract
     return .{ .dims = d, .elems = .init(.{ .in = 1, .out = 1 }) };
 }
 
-fn kernelNames(comptime op: UnaryOp, comptime dt: ext.DType) []const [:0]const u8 {
+fn kernelNamesPair(comptime op: UnaryOp, comptime in_dt: ext.DType, comptime out_dt: ext.DType) []const [:0]const u8 {
     comptime {
-        const t = stock_binary.type_to_name(dt);
+        const ti = stock_binary.type_to_name(in_dt);
+        const to = stock_binary.type_to_name(out_dt);
         var list: []const [:0]const u8 = &.{};
-        for ([_][]const u8{ "v", "v2", "gn1", "gn4large" }) |p| list = list ++ &[_][:0]const u8{p ++ "_" ++ @tagName(op) ++ t ++ t};
-        if (dt.byteSize() < 8) list = list ++ &[_][:0]const u8{"vn_" ++ @tagName(op) ++ t ++ t};
+        for ([_][]const u8{ "v", "v2", "gn1", "gn4large" }) |p| list = list ++ &[_][:0]const u8{p ++ "_" ++ @tagName(op) ++ ti ++ to};
+        if (in_dt.byteSize() < 8) list = list ++ &[_][:0]const u8{"vn_" ++ @tagName(op) ++ ti ++ to};
         return list;
     }
 }
 
-fn contractFor(comptime op: UnaryOp, comptime dt: ext.DType) op_contract.OpContract(Arg, Route, Dims, Dims) {
-    const arg: op_contract.ArgContract(Route) = .{
+fn contractForPair(comptime op: UnaryOp, comptime in_dt: ext.DType, comptime out_dt: ext.DType) op_contract.OpContract(Arg, Route, Dims, Dims) {
+    const arg_in: op_contract.ArgContract(Route) = .{
         .role = .buffer_ro,
         .required = true,
         .rank = op_contract.Rank.any,
-        .dtypes = op_contract.DTypeSet.only(dt),
+        .dtypes = op_contract.DTypeSet.only(in_dt),
         .dtype_as = null,
         .layout = .init(.{ .stock = .strided }),
         .extent = .at_least,
         .in_place_with = null,
     };
-    var out = arg;
-    out.role = .buffer_wo;
+    const arg_out: op_contract.ArgContract(Route) = .{
+        .role = .buffer_wo,
+        .required = true,
+        .rank = op_contract.Rank.any,
+        .dtypes = op_contract.DTypeSet.only(out_dt),
+        .dtype_as = null,
+        .layout = .init(.{ .stock = .strided }),
+        .extent = .at_least,
+        .in_place_with = null,
+    };
     return .{
-        .args = .init(.{ .in = arg, .out = out }),
-        .kernels = .init(.{ .stock = kernelNames(op, dt) }),
+        .args = .init(.{ .in = arg_in, .out = arg_out }),
+        .kernels = .init(.{ .stock = kernelNamesPair(op, in_dt, out_dt) }),
         .dims = dims,
     };
 }
 
 pub fn encodeUnary(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: ext.Tensor, plan: *const UnaryPlan) ext.Error!void {
     switch (plan.op) {
+        .ToFP8 => {
+            if (plan.out_dt != .uint8) return ext.Error.InvalidDType;
+            switch (plan.dt) {
+                inline .float16, .bfloat16, .float32 => |dt| {
+                    const contract = comptime contractForPair(.ToFP8, dt, .uint8);
+                    const facts: op_contract.Facts(Arg) = .init(.{ .in = in.facts(), .out = out.facts() });
+                    const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
+                    return dispatch(ctx, enc, in, out, plan, v.ticket());
+                },
+                else => return ext.Error.InvalidDType,
+            }
+        },
+        .FromFP8 => {
+            if (plan.dt != .uint8) return ext.Error.InvalidDType;
+            switch (plan.out_dt) {
+                inline .float16, .bfloat16, .float32 => |dt| {
+                    const contract = comptime contractForPair(.FromFP8, .uint8, dt);
+                    const facts: op_contract.Facts(Arg) = .init(.{ .in = in.facts(), .out = out.facts() });
+                    const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
+                    return dispatch(ctx, enc, in, out, plan, v.ticket());
+                },
+                else => return ext.Error.InvalidDType,
+            }
+        },
         inline else => |op| switch (plan.dt) {
             inline else => |dt| {
                 if (comptime !op.supports(dt)) return ext.Error.InvalidDType;
                 @setEvalBranchQuota(100_000);
-                const contract = comptime contractFor(op, dt);
+                const contract = comptime contractForPair(op, dt, dt);
                 const facts: op_contract.Facts(Arg) = .init(.{ .in = in.facts(), .out = out.facts() });
                 const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
                 return dispatch(ctx, enc, in, out, plan, v.ticket());
