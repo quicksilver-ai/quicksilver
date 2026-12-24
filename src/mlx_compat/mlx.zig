@@ -10671,12 +10671,13 @@ pub fn mlx_map_string_to_string_iterator_free(it: mlx_map_string_to_string_itera
 //      open `O_RDONLY` descriptor (`SharedLoadFile`). Never `mmap`s a file as GPU memory.
 //   2. On materialization (`mlx_eval`, `mlx_async_eval`, multi-input ops, `save`, or single-tensor
 //      `materializeIfLazy`), each pending tensor allocates a real device buffer (`allocExactHostBox`
-//      for >= 64 KiB, `allocHostBox` for < 64 KiB) and reads its bytes via parallel `pread` across
-//      `FileLoadPool` (`clamp(ncpu/2, 4, 16)` threads, 4 MiB chunks) before publishing `mat_state = 0`.
+//      for >= 64 KiB, `allocHostBox` for < 64 KiB) and reads its bytes via whole-tensor parallel
+//      `pread` across `FileLoadPool` (`clamp(ncpu/2, 4, 16)` threads, largest tensors first, no
+//      per-tensor splitting to avoid per-buffer VM fault lock contention) before publishing
+//      `mat_state = 0`.
 //   3. When the last pending tensor from a shard materializes or is freed, `SharedLoadFile` closes
 //      its file descriptor immediately so zero shard fds remain open after `mx.eval`.
 
-const FILE_LOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const FILE_LOAD_INLINE_MAX_BYTES: usize = 256 * 1024;
 
 /// Opens an MLX-C caller-supplied input file read-only through `fsopen`.
@@ -10878,47 +10879,12 @@ const FileLoadPool = struct {
 
 var g_file_load_pool: FileLoadPool = .{};
 
-fn appendFileLoadTasks(
-    alloc: std.mem.Allocator,
-    tasks: *std.ArrayListUnmanaged(FileLoadTask),
-    fd: fsopen.Fd,
-    file_offset: u64,
-    dst: [*]u8,
-    nbytes: usize,
-    byte_swap: bool,
-    item_size: u8,
-    failed: *std.atomic.Value(bool),
-) ext.Error!void {
-    if (nbytes <= FILE_LOAD_CHUNK_BYTES) {
-        tasks.append(alloc, .{
-            .fd = fd,
-            .file_offset = file_offset,
-            .dst = dst,
-            .len = nbytes,
-            .byte_swap = byte_swap,
-            .item_size = item_size,
-            .failed = failed,
-        }) catch return ext.Error.OutOfMemory;
-        return;
-    }
-    var off: usize = 0;
-    while (off < nbytes) {
-        const chunk = @min(FILE_LOAD_CHUNK_BYTES, nbytes - off);
-        tasks.append(alloc, .{
-            .fd = fd,
-            .file_offset = file_offset + @as(u64, @intCast(off)),
-            .dst = dst + off,
-            .len = chunk,
-            .byte_swap = byte_swap,
-            .item_size = item_size,
-            .failed = failed,
-        }) catch return ext.Error.OutOfMemory;
-        off += chunk;
-    }
+fn fileLoadTaskDesc(_: void, a: FileLoadTask, b: FileLoadTask) bool {
+    return a.len > b.len;
 }
 
 /// Single-tensor `.file_load` materialization called from `materializeLazySpec` (single owner).
-/// Still splits tensors > 4 MiB across `g_file_load_pool` for parallel `pread`.
+/// Reads the whole tensor on the calling thread without splitting so only one thread faults its buffer.
 fn materializeOneFileLoad(dims: []const i32, dt: ext.DType, fl: FileLoadSpec) ext.Error!*ArrayBox {
     const real_box = if (fl.nbytes >= 64 * 1024)
         try allocExactHostBox(dims, dt)
@@ -10928,12 +10894,16 @@ fn materializeOneFileLoad(dims: []const i32, dt: ext.DType, fl: FileLoadSpec) ex
     if (fl.nbytes == 0) return real_box;
     const dst = real_box.hostPtrForFileLoad() orelse return ext.Error.NoBackingBuffer;
 
-    const alloc = std.heap.c_allocator;
-    var tasks: std.ArrayListUnmanaged(FileLoadTask) = .empty;
-    defer tasks.deinit(alloc);
     var failed: std.atomic.Value(bool) = .init(false);
-    try appendFileLoadTasks(alloc, &tasks, fl.file.file.fd, fl.file_offset, dst, fl.nbytes, fl.byte_swap, @intCast(dt.byteSize()), &failed);
-    g_file_load_pool.runBatch(tasks.items, fl.nbytes);
+    executeFileLoadTask(.{
+        .fd = fl.file.file.fd,
+        .file_offset = fl.file_offset,
+        .dst = dst,
+        .len = fl.nbytes,
+        .byte_swap = fl.byte_swap,
+        .item_size = @intCast(dt.byteSize()),
+        .failed = &failed,
+    });
     if (failed.load(.acquire)) {
         writeFrameError("[read] Unable to read from file.", null);
         return ext.Error.InvalidShape;
@@ -11025,13 +10995,21 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
     };
     defer rt_lease.release();
 
-    // Suspend any active capture session so weights materialize into real pooled/exact buffers.
-    const saved_sess = tls_session;
-    tls_session = null;
-    defer tls_session = saved_sess;
+    // Suspend any active capture session and compile tape via the single-owner `LazyFillScope`
+    // (`#1478`, `#1422`) so weights materialize into real pooled/exact buffers off-tape.
+    const fill_scope = LazyFillScope.enter();
+    defer fill_scope.exit();
 
     var tasks: std.ArrayListUnmanaged(FileLoadTask) = .empty;
     defer tasks.deinit(alloc);
+    tasks.ensureTotalCapacity(alloc, claimed.items.len) catch |err| {
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+        for (claimed.items) |*c| c.spec.in_progress = false;
+        _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
+        _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        for (claimed.items) |*c| c.root.release();
+        return err;
+    };
     var total_bytes: usize = 0;
 
     var prep_err: ?ext.Error = null;
@@ -11049,10 +11027,15 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
             prep_err = ext.Error.NoBackingBuffer;
             break;
         };
-        appendFileLoadTasks(alloc, &tasks, c.fl.file.file.fd, c.fl.file_offset, dst, c.fl.nbytes, c.fl.byte_swap, @intCast(c.dt.byteSize()), &c.failed) catch |err| {
-            prep_err = err;
-            break;
-        };
+        tasks.appendAssumeCapacity(.{
+            .fd = c.fl.file.file.fd,
+            .file_offset = c.fl.file_offset,
+            .dst = dst,
+            .len = c.fl.nbytes,
+            .byte_swap = c.fl.byte_swap,
+            .item_size = @intCast(c.dt.byteSize()),
+            .failed = &c.failed,
+        });
         total_bytes +|= c.fl.nbytes;
     }
 
@@ -11068,6 +11051,11 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
         return err;
     }
 
+    // Schedule largest tensors first (one thread per tensor, no splitting) so large tensors
+    // start immediately and never contend on per-buffer VM fault locks (#1422).
+    if (tasks.items.len > 1) {
+        std.mem.sort(FileLoadTask, tasks.items, {}, fileLoadTaskDesc);
+    }
     g_file_load_pool.runBatch(tasks.items, total_bytes);
 
     var any_read_failed = false;

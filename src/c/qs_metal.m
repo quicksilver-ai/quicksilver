@@ -10,10 +10,13 @@
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "qs_metal.h"
 #include "qd_observe.h"
@@ -831,19 +834,38 @@ QS_HIDDEN void qs_queue_release(void* queue) {
     free(st);
 }
 
+// Back page-aligned (>= 1 page) and >= 64 KiB Metal buffers with `mach_vm_allocate` +
+// `newBufferWithBytesNoCopy:deallocator:` (`mach_vm_deallocate`). On macOS 15+/26,
+// `newBufferWithLength:` buffers committed to an `MTLResidencySet` keep their backing pages
+// resident in IOGPU after removal, commit, and dealloc (#1422). VM-backed NoCopy buffers stay
+// hazard-tracked, report exact `currentAllocatedSize`, and return 100% of physical pages to the
+// OS immediately on release. Keep the comment above `qs_buffer_alloc` (`residency_hold_tests` T0).
+static void qs_vm_dealloc(void* p, NSUInteger n) {
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)p, (mach_vm_size_t)n);
+}
+
+static id<MTLBuffer> qs_alloc_vm_shared(id<MTLDevice> d, size_t length) {
+    size_t ps = (size_t)getpagesize();
+    if (ps == 0 || length > (SIZE_MAX - ps)) return nil;
+    if (length < 65536ULL && !(length >= ps && (length % ps) == 0)) return nil;
+    size_t al = (length + ps - 1) & ~(ps - 1);
+    mach_vm_address_t va = 0;
+    if (mach_vm_allocate(mach_task_self(), &va, (mach_vm_size_t)al, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return nil;
+    id<MTLBuffer> b = [d newBufferWithBytesNoCopy:(void*)va length:(NSUInteger)al
+        options:MTLResourceStorageModeShared
+        deallocator:^(void* p, NSUInteger n) { qs_vm_dealloc(p, n); }];
+    if (b == nil) qs_vm_dealloc((void*)va, (NSUInteger)al);
+    return b;
+}
+
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length) {
-    if (dev == NULL) {
-        set_err("qs_buffer_alloc: null device");
-        return NULL;
-    }
+    if (dev == NULL) { set_err("qs_buffer_alloc: null device"); return NULL; }
     if (length == 0) length = QS_METAL_MIN_BUFFER_LEN;
     @autoreleasepool {
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        id<MTLBuffer> b = [d newBufferWithLength:(NSUInteger)length options:MTLResourceStorageModeShared];
-        if (b == nil) {
-            set_err("newBufferWithLength returned nil");
-            return NULL;
-        }
+        id<MTLBuffer> b = qs_alloc_vm_shared(d, length);
+        if (b == nil) b = [d newBufferWithLength:(NSUInteger)length options:MTLResourceStorageModeShared];
+        if (b == nil) { set_err("newBufferWithLength returned nil"); return NULL; }
         return (void*)CFBridgingRetain(b);
     }
 }
