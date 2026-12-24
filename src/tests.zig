@@ -17120,6 +17120,250 @@ test "#1231: concurrent mlx_set_error_handler dtor waits until in-flight error h
     try std.testing.expect(!S.dtor_during.load(.acquire));
 }
 
+test "#1450: fallible handle constructors, closure rc, re-entrant handler, long messages, nested handoff, and error-union entry points" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+    };
+
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    // Item 1: fallible handle constructors report errors via ErrFrame & handler.
+    {
+        cap.reset();
+        const a1 = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expect(a1.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_array_new_data") != null);
+        try std.testing.expect(m.errorPending());
+        try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+
+        cap.reset();
+        const a2 = m.mlx_array_new_data(null, null, 1, .float32);
+        try std.testing.expect(a2.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "null shape") != null);
+
+        cap.reset();
+        const neg_shape = [_]c_int{-2};
+        const a3 = m.mlx_array_new_data(null, &neg_shape, 1, .float32);
+        try std.testing.expect(a3.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "negative") != null);
+
+        cap.reset();
+        const pos_shape = [_]c_int{4};
+        const a4 = m.mlx_array_new_data(null, &pos_shape, 1, .float32);
+        try std.testing.expect(a4.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "null data") != null);
+
+        cap.reset();
+        const m1 = m.mlx_array_new_data_managed_payload(null, &pos_shape, 1, .float64, null, null);
+        try std.testing.expect(m1.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_array_new_data_managed_payload") != null);
+
+        cap.reset();
+        const hm = m.qsArrayFromHostMmap(null, null, -1, .float32, null, null);
+        try std.testing.expect(hm.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "qsArrayFromHostMmap") != null);
+
+        cap.reset();
+        const ua = m.qsArrayAllocUninitialized(null, 1, .float32);
+        try std.testing.expect(ua.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "qsArrayAllocUninitialized") != null);
+
+        cap.reset();
+        const va = m.mlx_vector_array_new_data(null, 1);
+        try std.testing.expect(va.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_vector_array_new_data") != null);
+
+        cap.reset();
+        const vs = m.mlx_vector_string_new_data(null, 1);
+        try std.testing.expect(vs.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_vector_string_new_data") != null);
+
+        cap.reset();
+        const mk = m.mlx_fast_metal_kernel_new("k", .{}, .{}, "", null, false, false);
+        try std.testing.expect(mk.ctx == null);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_fast_metal_kernel_new") != null);
+    }
+
+    // Item 2: runApiErrorUnion (used by syncAll/waitForEpoch) records both plain errors and caused errors.
+    {
+        cap.reset();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, m.slice_a_test.runErrorUnionForTest("syncAll", ""));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("syncAll: CommandBufferExecutionFailed", cap.msg());
+
+        cap.reset();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, m.slice_a_test.runErrorUnionForTest("waitForEpoch", "gpu timeout"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("CommandBufferExecutionFailed: gpu timeout", cap.msg());
+    }
+
+    // Item 3: mlx_closure_apply records non-zero closure rc when closure made no failing MLX call.
+    {
+        const PureFailClosure = struct {
+            fn fun(_: *m.mlx_vector_array, _: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+                const code: *const c_int = @ptrCast(@alignCast(payload.?));
+                return code.*;
+            }
+        };
+        const empty_in = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(empty_in);
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+
+        var code_direct: c_int = -7;
+        const cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &code_direct, null);
+        defer _ = m.mlx_closure_free(cls);
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -7), m.mlx_closure_apply(&out_v, cls, empty_in));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("mlx_closure_apply: closure returned -7", cap.msg());
+        try std.testing.expect(m.errorPending());
+
+        var code_comp: c_int = -5;
+        const raw_cls = m.mlx_closure_new_func_payload(&PureFailClosure.fun, &code_comp, null);
+        defer _ = m.mlx_closure_free(raw_cls);
+        var comp_cls: m.mlx_closure = .{};
+        defer _ = m.mlx_closure_free(comp_cls);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp_cls, raw_cls, false));
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -5), m.mlx_closure_apply(&out_v, comp_cls, empty_in));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("mlx_closure_apply: closure returned -5", cap.msg());
+    }
+
+    // Item 5: long inner message (>512 bytes) keeps outer op prefix and truncates cleanly at 1023 bytes.
+    {
+        var long_700: [700]u8 = @splat('x');
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runLongMsgForTest("op_long_test", &long_700));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "op_long_test: "));
+        try std.testing.expectEqual("op_long_test: ".len + 700, cap.msg().len);
+
+        var long_1020: [1020]u8 = @splat('y');
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runLongMsgForTest("op_long_cap", &long_1020));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "op_long_cap: "));
+        try std.testing.expectEqual(@as(usize, 1023), cap.msg().len);
+    }
+
+    // Item 6: NativeGraph.replayAsync / replayAndWait record plain ext.Error via ErrFrame.
+    {
+        var g = m.NativeGraph.init(std.testing.allocator);
+        defer g.deinit();
+
+        cap.reset();
+        try std.testing.expectError(error.UnsupportedOperation, g.replayAsync(&.{}, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("NativeGraph.replayAsync: UnsupportedOperation", cap.msg());
+        try std.testing.expect(m.errorPending());
+
+        cap.reset();
+        try std.testing.expectError(error.UnsupportedOperation, g.replayAndWait(&.{}, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("NativeGraph.replayAndWait: UnsupportedOperation", cap.msg());
+        try std.testing.expect(m.errorPending());
+    }
+
+    // Nested ErrFrame hand-off mutant check: inner wrapped call failing inside outer wrapped call fires handler ONCE.
+    {
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runNestedErrFrameForTest("outer_op", "inner_op", "boom"));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("outer_op: boom", cap.msg());
+        try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+    }
+
+    // Item 4: re-entrant failing MLX call AND re-entrant mlx_set_error_handler inside error handler do not deadlock or UAF.
+    {
+        const Reentrant = struct {
+            depth: usize = 0,
+            total_calls: usize = 0,
+            dtor_ran: bool = false,
+            dtor_during_handler: bool = false,
+            replacement_calls: usize = 0,
+
+            fn onErrReentrantCall(_: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.total_calls += 1;
+                if (self.depth == 0) {
+                    self.depth += 1;
+                    defer self.depth -= 1;
+                    // Re-entrant failing MLX call inside the error handler must not deadlock g_err_mu.
+                    _ = m.mlx_array_new_data(null, null, -1, .float32);
+                }
+            }
+
+            fn onErrSwapHandler(_: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.total_calls += 1;
+                // Re-entrant mlx_set_error_handler on the same thread must not deadlock or run old dtor mid-handler.
+                m.mlx_set_error_handler(&onReplacement, self, null);
+                if (self.dtor_ran) self.dtor_during_handler = true;
+            }
+
+            fn onDtor(data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.dtor_ran = true;
+            }
+
+            fn onReplacement(_: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                self.replacement_calls += 1;
+            }
+        };
+
+        var r1: Reentrant = .{};
+        m.mlx_set_error_handler(&Reentrant.onErrReentrantCall, &r1, null);
+        _ = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expectEqual(@as(usize, 2), r1.total_calls);
+
+        var r2: Reentrant = .{};
+        m.mlx_set_error_handler(&Reentrant.onErrSwapHandler, &r2, &Reentrant.onDtor);
+        _ = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expectEqual(@as(usize, 1), r2.total_calls);
+        try std.testing.expect(!r2.dtor_during_handler);
+        try std.testing.expect(r2.dtor_ran);
+        _ = m.mlx_array_new_data(null, null, -1, .float32);
+        try std.testing.expectEqual(@as(usize, 1), r2.replacement_calls);
+    }
+}
+
 test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");
