@@ -1935,6 +1935,23 @@ pub fn cpuErfF64(x: f64) f64 {
     return host_libm.erfF64(x);
 }
 
+pub fn cpuLogF64(x: f64) f64 {
+    return host_libm.logF64(x);
+}
+
+pub fn cpuLog1pF64(x: f64) f64 {
+    return host_libm.log1pF64(x);
+}
+
+/// Stock MLX `detail::LogAddExp` (`mlx/backend/cpu/binary_ops.h:72-80`) for `double`.
+pub fn cpuLogAddExpF64(a: f64, b: f64) f64 {
+    @setFloatMode(.strict);
+    const maxval = if (std.math.isNan(b)) b else if (std.math.isNan(a)) a else if (a < b) b else a;
+    const minval = if (std.math.isNan(b)) b else if (std.math.isNan(a)) a else if (a > b) b else a;
+    if (minval == -std.math.inf(f64) or maxval == std.math.inf(f64)) return maxval;
+    return maxval + host_libm.log1pF64(host_libm.expF64(minval - maxval));
+}
+
 inline fn erfinvJuffaPoly(a: f32, t: f32) f64 {
     @setFloatMode(.strict);
     const p: f32 = if (@abs(t) > 6.125) blk_l: {
@@ -2033,6 +2050,31 @@ pub fn cpuLogSlice(comptime T: type, dst: []T, src: []const T) void {
         }
     }
     while (i < src.len) : (i += 1) dst[i] = cLog(T, src[i]);
+}
+
+/// Exact Stock MLX CPU `simd::exp<float>` (`mlx/backend/cpu/simd/math.h:51-76`):
+/// Cody-Waite range reduction with `1.442695f + 1.925963e-8f`, 6-term Horner FMA polynomial,
+/// and `2**ipart` via `ipart + 12582912.0f` integer bit-shift.
+pub fn cpuExpF32Scalar(x_init: f32) f32 {
+    @setFloatMode(.strict);
+    const ipart: f32 = @floor(x_init * 1.442695 + 0.5);
+    var fpart: f32 = @mulAdd(f32, x_init, 1.442695, -ipart);
+    fpart = @mulAdd(f32, x_init, 1.925963e-8, fpart);
+    var x: f32 = 1.535336188319500e-4;
+    x = @mulAdd(f32, x, fpart, 1.339887440266574e-3);
+    x = @mulAdd(f32, x, fpart, 9.618437357674640e-3);
+    x = @mulAdd(f32, x, fpart, 5.550332471162809e-2);
+    x = @mulAdd(f32, x, fpart, 2.402264791363012e-1);
+    x = @mulAdd(f32, x, fpart, 6.931472028550421e-1);
+    x = @mulAdd(f32, x, fpart, 1.000000000000000);
+    const ibits: u32 = @bitCast(ipart + 12582912.0);
+    const bias: u32 = @as(u32, 127) -% 0x4B400000;
+    const epart: u32 = (ibits +% bias) << 23;
+    const efloat: f32 = @bitCast(epart);
+    var result: f32 = if (std.math.isNan(x_init)) x_init else efloat * x;
+    if (x_init > 88.0) result = std.math.inf(f32);
+    if (x_init < -88.0) result = 0.0;
+    return result;
 }
 
 /// Match Stock MLX CPU `simd::sum` reduction order (`max_size<float>=8`, `max_size<double>=4`,

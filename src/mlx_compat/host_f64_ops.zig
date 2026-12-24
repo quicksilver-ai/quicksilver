@@ -54,7 +54,12 @@ test "host_f64_ops: table parses and gates listed vs unlisted ops" {
     try std.testing.expect(comptime !contains("mlx_isfinite"));
     try std.testing.expect(comptime contains("mlx_isnan"));
     try std.testing.expect(comptime !contains("mlx_bitwise_invert"));
-    try std.testing.expect(comptime !contains("mlx_sum"));
+    try std.testing.expect(comptime contains("mlx_sum"));
+    try std.testing.expect(comptime contains("mlx_max_axes"));
+    try std.testing.expect(comptime contains("mlx_logsumexp_axes"));
+    try std.testing.expect(comptime contains("mlx_cumsum_axis"));
+    try std.testing.expect(comptime contains("mlx_sort_axis"));
+    try std.testing.expect(comptime contains("mlx_median_axes"));
     try std.testing.expect(comptime contains("mlx_matmul"));
     try std.testing.expect(comptime contains("mlx_gather"));
     try std.testing.expect(comptime contains("mlx_concatenate_axis"));
@@ -170,12 +175,22 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
     try std.testing.expect(ErrState.saw_f64_msg);
 
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_sum(&out, f64_arr, false, cpu) != 0);
+    try std.testing.expect(mlx.mlx_bitwise_invert(&out, empty_f64, cpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
+    // Newly admitted CPU-stream float64 reductions succeed on CPU and refuse on GPU.
+    var sum_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_out);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_sum(&sum_out, f64_arr, false, cpu));
+    try std.testing.expectEqual(mlx.mlx_dtype.float64, mlx.mlx_array_dtype(sum_out));
+    try std.testing.expectEqual(@as(f64, 12.0), mlx.mlx_array_data_float64(sum_out).?[0]);
     ErrState.reset();
-    try std.testing.expect(mlx.mlx_sum(&out, empty_f64, false, cpu) != 0);
+    try std.testing.expect(mlx.mlx_sum(&out, f64_arr, false, gpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
+    var sum_empty = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_empty);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_sum(&sum_empty, empty_f64, false, cpu));
+    try std.testing.expectEqual(@as(f64, 0.0), mlx.mlx_array_data_float64(sum_empty).?[0]);
 
     // Newly admitted CPU-stream float64 ops succeed on CPU and refuse GPU: matmul, exp, sin, cos, erf, where, conv2d.
     var mm_out = mlx.mlx_array_new();
