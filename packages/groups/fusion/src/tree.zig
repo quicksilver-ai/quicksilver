@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const c = @import("contract.zig");
+const mlx_references = @import("mlx_references.zig");
 
 /// Runtime execution context passed through composed `cpu_ref` composition-order runners.
 pub const CpuRefContext = struct {
@@ -1004,15 +1005,15 @@ fn checkNodeSelf(
     nc: c.NodeContract,
     order: c.MathOrder,
 ) ?ValidationFailure {
-    // Single structural .mlx refusal: reads no node flags. Until OpContract unfused output
-    // dtypes and ledger-recorded parity evidence exist, every .mlx request fails closed.
-    if (order == .mlx) {
+    // Single structural .mlx refusal: reads no node flags. Only a root that names its MLX kernels in `mlx_references`,
+    // and so has a bit test against them, may ask for MLX's bits. A chained node's parent is not a root, so it is refused.
+    if (order == .mlx and mlx_references.find(parent_id) == null) {
         return .{
             .parent = parent_id,
             .child = node_id,
             .slot = slot_kind,
             .rule = .rule6_schedule_and_math_order,
-            .reason = "mlx math order refused until OpContract unfused output dtypes and ledger evidence exist",
+            .reason = "mlx math order refused: the graph names no MLX reference kernels in mlx_references.zig",
         };
     }
     if (!c.isValidCppIdent(node_id)) {

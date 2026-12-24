@@ -9772,9 +9772,12 @@ const WindowLog = struct {
     /// Encodes operation `id` through the encoder's own table, as every `mlx_*` operation does.
     fn op(self: *WindowLog, id: u8, declared: []const wave.BufferRef, bound: []const usize) void {
         self.window.beginOp(&self.enc, declared);
+        self.commands(id, bound);
+    }
+    fn commands(self: *WindowLog, id: usize, bound: []const usize) void {
         self.enc.vt.encSetKernel(&raw, @ptrFromInt(id));
         for (bound, 0..) |b, slot| self.enc.vt.encSetBuffer(&raw, @ptrFromInt(b), 0, @intCast(slot));
-        const v = id; // gone after this call: the window must have copied it
+        const v: u8 = @truncate(id); // gone after this call: the window must have copied it
         self.enc.vt.encSetBytes(&raw, &v, 1, 9);
         self.enc.vt.encLaunchThreads(&raw, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     }
@@ -9895,6 +9898,276 @@ test "order window: random programs keep every conflicting pair in order with a 
         moved += t.window.n_moved;
     }
     try std.testing.expect(moved > 1000 and spilled > 100); // the check above is empty if nothing moves
+}
+
+/// Random programs over arrays that are freed, kept, overwritten in place and reused, run by a simulated GPU that executes
+/// what the window sends. Every array that is still alive must hold the value that program order gives it.
+const FusionSim = struct {
+    const L = WindowLog;
+    const ow = qs.mlx.order_window;
+    const BUFS = 14;
+    /// Buffers 1 and 2 hold weights; the program never writes to them.
+    const FIRST = 3;
+    const Kind = enum { other, matmul, act, alt, gelu, mul, gelu_mul };
+    const Meta = struct { kind: Kind, in: [3]usize = @splat(0), out: usize };
+    const Value = struct { buf: usize, hash: u64, tag: u32 = 0 };
+
+    t: L = .{},
+    rnd: std.Random,
+    metas: std.ArrayListUnmanaged(Meta) = .empty,
+    mem: [BUFS + 1]u64 = undefined,
+    ran: usize = 0,
+    live: std.ArrayListUnmanaged(Value) = .empty,
+    acts: u64 = 0,
+
+    fn hash(tag: u64, a: u64, b: u64) u64 {
+        return std.hash.Wyhash.hash(tag, std.mem.asBytes(&[2]u64{ a, b }));
+    }
+
+    fn encode(self: *FusionSim, m: Meta) void {
+        self.metas.append(std.testing.allocator, m) catch unreachable;
+        var bound: [4]usize = undefined;
+        var n: usize = 0;
+        for ([_]usize{ m.in[0], m.in[1], m.in[2], m.out }) |b| if (b != 0) {
+            bound[n] = 16 * b;
+            n += 1;
+        };
+        self.t.commands(self.metas.items.len, bound[0..n]);
+    }
+
+    /// `reads` are the arrays the operation reads.
+    fn op(self: *FusionSim, kind: Kind, in: [3]usize, out: usize, reads: []const *Value) void {
+        // As `noteAccesses` in `mlx.zig`: only while something is tagged.
+        const watched = self.t.window.n_tagged > 0;
+        for (reads) |v| if (watched and v.tag != 0) self.t.window.noteRead(v.tag);
+        var refs: [4]L.wave.BufferRef = undefined;
+        var n: usize = 0;
+        for (in) |b| if (b != 0) {
+            refs[n] = L.r(16 * b);
+            n += 1;
+        };
+        refs[n] = L.w(16 * out);
+        self.t.window.beginOp(&self.t.enc, refs[0 .. n + 1]);
+        self.encode(.{ .kind = kind, .in = in, .out = out });
+    }
+
+    fn alloc(self: *FusionSim) ?usize {
+        const start = self.rnd.uintLessThan(usize, 3);
+        next: for (0..BUFS - FIRST + 1) |i| {
+            const b = FIRST + (i + start) % (BUFS - FIRST + 1);
+            for (self.live.items) |v| if (v.buf == b) continue :next;
+            return b;
+        }
+        return null;
+    }
+
+    fn add(self: *FusionSim, v: Value) void {
+        self.live.appendAssumeCapacity(v);
+    }
+
+    fn pick(self: *FusionSim) *Value {
+        return &self.live.items[self.rnd.uintLessThan(usize, self.live.items.len)];
+    }
+
+    fn free(self: *FusionSim, buf: usize) void {
+        for (self.live.items, 0..) |v, i| if (v.buf == buf) {
+            if (v.tag != 0) ow.noteFreed(v.tag);
+            _ = self.live.orderedRemove(i);
+            return;
+        };
+    }
+
+    fn chance(self: *FusionSim, percent: u8) bool {
+        return self.rnd.uintLessThan(u8, 100) < percent;
+    }
+
+    fn other(self: *FusionSim) void {
+        const a = self.pick();
+        if (self.chance(25)) { // in place: a new value in the same array
+            self.op(.other, .{ a.buf, 0, 0 }, a.buf, &.{a});
+            a.tag = 0;
+            a.hash = hash(7, a.hash, 0);
+            return;
+        }
+        const b = self.pick();
+        const out = self.alloc() orelse return;
+        self.op(.other, .{ a.buf, b.buf, 0 }, out, &.{ a, b });
+        self.add(.{ .buf = out, .hash = hash(7, a.hash, b.hash) });
+    }
+
+    fn matmul(self: *FusionSim, x: *Value, w: usize) ?usize {
+        const out = self.alloc() orelse return null;
+        self.op(.matmul, .{ x.buf, w, 0 }, out, &.{x});
+        const tag = self.t.window.tagValue();
+        self.add(.{ .buf = out, .hash = hash(1, x.hash, w), .tag = tag });
+        return out;
+    }
+
+    fn find(self: *FusionSim, buf: usize) ?*Value {
+        for (self.live.items) |*v| if (v.buf == buf) return v;
+        return null;
+    }
+
+    fn mlp(self: *FusionSim) void {
+        if (self.live.items.len > BUFS - FIRST - 5) return;
+        const x = self.pick().buf;
+        const first = self.matmul(self.find(x).?, 1) orelse return;
+        while (self.chance(25)) self.other();
+        const second = self.matmul(self.find(x).?, 2) orelse return;
+        const gate_first = self.chance(50);
+        const g = if (gate_first) first else second;
+        const u = if (gate_first) second else first;
+        while (self.chance(25)) self.other();
+        if (self.chance(20)) self.free(x);
+        const gv = self.find(g).?;
+        const uv = self.find(u).?;
+        const out = self.alloc() orelse return;
+        const tags = [2]u32{ gv.tag, uv.tag };
+        self.op(.act, .{ g, u, 0 }, out, &.{ gv, uv }); // out can be the buffer of an x that is gone
+        self.acts += 1;
+        // As in `fusion_match.noteSwiglu`, x is known by its buffer. An operation in between can have written to it.
+        if (tags[0] != 0 and tags[1] != 0 and self.t.window.beginAlt(&self.t.enc, &tags)) {
+            self.encode(.{ .kind = .alt, .in = if (gate_first) .{ x, 1, 2 } else .{ x, 2, 1 }, .out = out });
+            self.t.window.endAlt(&self.t.enc, true);
+        }
+        self.add(.{ .buf = out, .hash = hash(2, gv.hash, uv.hash) });
+        if (self.chance(10)) self.other();
+        if (self.chance(85)) self.free(g);
+        if (self.chance(10)) self.other();
+        if (self.chance(85)) self.free(u);
+    }
+
+    /// `gelu(a) * b`, with the calls in the order of Gemma's MLP: b can be made after the gelu.
+    fn geluMul(self: *FusionSim) void {
+        if (self.live.items.len > BUFS - FIRST - 5) return;
+        const a = self.pick();
+        const a_buf = a.buf;
+        const gelu = self.alloc() orelse return;
+        self.op(.gelu, .{ a_buf, 0, 0 }, gelu, &.{a});
+        self.add(.{ .buf = gelu, .hash = hash(3, a.hash, 0), .tag = self.t.window.tagValue() });
+        if (self.chance(50)) self.free(a_buf);
+        while (self.chance(35)) self.other();
+        const gv = self.find(gelu).?;
+        const b = self.pick();
+        const b_buf = b.buf;
+        const tag = gv.tag;
+        const out = if (self.chance(15)) b_buf else self.alloc() orelse return; // sometimes in place
+        self.op(.mul, .{ gelu, b_buf, 0 }, out, &.{ gv, b });
+        self.acts += 1;
+        if (tag != 0 and b_buf != gelu and self.t.window.beginAlt(&self.t.enc, &.{tag})) {
+            self.encode(.{ .kind = .gelu_mul, .in = .{ a_buf, b_buf, 0 }, .out = out });
+            self.t.window.endAlt(&self.t.enc, true);
+        }
+        const value: Value = .{ .buf = out, .hash = hash(4, gv.hash, b.hash) };
+        if (out == b_buf) b.* = value else self.add(value);
+        if (self.chance(85) and out != gelu) self.free(gelu);
+    }
+
+    /// Runs what was sent since the last call, and compares the arrays that are alive. Two operations between barriers
+    /// must not touch the same buffer if one of them writes it.
+    fn runAndCompare(self: *FusionSim) !void {
+        self.t.window.flush();
+        var wrote: [BUFS + 1]bool = @splat(false);
+        var read: [BUFS + 1]bool = @splat(false);
+        for (L.log.items[self.ran..]) |e| switch (e) {
+            .barrier => {
+                wrote = @splat(false);
+                read = @splat(false);
+            },
+            .kernel => |k| {
+                const m = self.metas.items[k - 1];
+                for (m.in) |b| if (b != 0) {
+                    if (wrote[b]) return error.MissingBarrier;
+                };
+                if (wrote[m.out] or read[m.out]) return error.MissingBarrier;
+                // A fused matmul writes its output while it still reads its inputs.
+                if (m.kind == .alt) for (m.in) |b| if (b == m.out) return error.OverwritesInput;
+                for (m.in) |b| read[b] = read[b] or b != 0;
+                wrote[m.out] = true;
+                const a = self.mem[m.in[0]];
+                const b = self.mem[m.in[1]];
+                self.mem[m.out] = switch (m.kind) {
+                    .other => hash(7, a, if (m.in[1] == 0) 0 else b),
+                    .matmul => hash(1, a, b),
+                    .act => hash(2, a, b),
+                    .alt => hash(2, hash(1, a, b), hash(1, a, self.mem[m.in[2]])),
+                    .gelu => hash(3, a, 0),
+                    .mul => hash(4, a, b),
+                    .gelu_mul => hash(4, hash(3, a, 0), b),
+                };
+            },
+            else => {},
+        };
+        self.ran = L.log.items.len;
+        for (self.live.items) |v| if (self.mem[v.buf] != v.hash) return error.WrongValue;
+        self.t.window.fenceForTest();
+    }
+
+    fn program(seed: u64) !struct { acts: u64, fused: u64 } {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const a = std.testing.allocator;
+        var self: FusionSim = .{ .rnd = prng.random() };
+        for (&self.mem, 0..) |*m, i| m.* = i;
+        try self.live.ensureTotalCapacity(a, BUFS);
+        defer self.live.deinit(a);
+        defer self.metas.deinit(a);
+        self.t.start(16);
+        defer self.t.stop();
+        for (0..2) |_| self.add(.{ .buf = self.alloc().?, .hash = 0 });
+        for (self.live.items) |*v| v.hash = v.buf;
+        for (0..60) |_| {
+            switch (self.rnd.uintLessThan(u8, 10)) {
+                0...2 => self.mlp(),
+                3...5 => self.geluMul(),
+                6...8 => self.other(),
+                else => {},
+            }
+            while (self.live.items.len > 6 or (self.live.items.len > 1 and self.chance(15))) self.free(self.pick().buf);
+            if (self.chance(4)) try self.runAndCompare();
+        }
+        try self.runAndCompare();
+        return .{ .acts = self.acts, .fused = self.t.window.n_fused };
+    }
+};
+
+test "order window: fusion never changes a value that can still be read, in random programs" {
+    var acts: u64 = 0;
+    var fused: u64 = 0;
+    for (0..20_000) |seed| {
+        const r = FusionSim.program(seed) catch |e| {
+            std.debug.print("seed {d}\n", .{seed});
+            return e;
+        };
+        acts += r.acts;
+        fused += r.fused;
+    }
+    // Both ways must be common, or the comparison above says nothing about one of them.
+    try std.testing.expect(fused * 5 > acts and fused * 10 < acts * 9);
+}
+
+test "order window: the usual program order of an MLP fuses" {
+    const L = WindowLog;
+    const ow = qs.mlx.order_window;
+    var t: L = .{};
+    t.start(16);
+    defer t.stop();
+    t.op(1, &.{ L.r(16), L.w(32) }, &.{}); // norm
+    t.op(2, &.{ L.r(32), L.w(48) }, &.{}); // gate
+    const g = t.window.tagValue();
+    t.op(3, &.{ L.r(32), L.w(64) }, &.{}); // up
+    const u = t.window.tagValue();
+    t.window.noteRead(g);
+    t.window.noteRead(u);
+    t.op(4, &.{ L.r(48), L.r(64), L.w(80) }, &.{}); // act
+    try std.testing.expect(t.window.beginAlt(&t.enc, &.{ g, u }));
+    t.enc.vt.encSetKernel(&L.raw, @ptrFromInt(9));
+    t.window.endAlt(&t.enc, true);
+    ow.noteFreed(g);
+    ow.noteFreed(u);
+    t.op(5, &.{ L.r(80), L.w(48) }, &.{}); // down, into the buffer that gate had
+    t.close();
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 9, 0, 5 }, L.order(&buf));
 }
 
 test "order window: size 0 leaves the encoder alone, size 1 is program order" {
