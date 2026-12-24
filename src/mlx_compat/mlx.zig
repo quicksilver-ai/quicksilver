@@ -3675,6 +3675,9 @@ const LazyInitSpec = struct {
         /// The result of a call that runs in shape-only mode.
         shape_only,
         file_load: FileLoadSpec,
+        /// A loaded weight in another dtype. The file is read at the first use, so a model that casts its weights and then
+        /// quantizes them one by one never holds all of them.
+        file_cast: *ArrayBox,
         slice_update: LazySliceUpdate,
     },
 
@@ -3700,6 +3703,7 @@ const LazyInitSpec = struct {
             .traced => |t| t.trace.release(),
             .shape_only => {},
             .file_load => |fl| fl.file.release(),
+            .file_cast => |src| src.release(),
             .slice_update => |u| u.release(),
         }
     }
@@ -5655,6 +5659,7 @@ fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ex
         .traced => |t| t.trace.evaluate(t.id),
         .shape_only => ext.Error.NoBackingBuffer,
         .file_load => |fl| materializeOneFileLoad(dims, dt, fl),
+        .file_cast => |src| castBox(src, dt),
         .slice_update => |*u| materializeSliceUpdate(u),
     };
 }
@@ -11627,7 +11632,7 @@ pub fn isPendingFileLoadForTest(arr: mlx_array) bool {
     var cur = box;
     while (cur.storage == .view_of) cur = cur.storage.view_of.parent;
     return switch (cur.storage) {
-        .lazy_init => |spec| spec.op == .file_load,
+        .lazy_init => |spec| spec.op == .file_load or spec.op == .file_cast,
         else => false,
     };
 }
@@ -14190,6 +14195,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
         defer kv_alloc.leave(kv_scope);
         var all_exact_weights = (!is_kv and tls_session == null and out_tmp.nbytes() >= 64 * 1024);
         if (all_exact_weights) {
+            var n_exact: usize = 0;
             for (in_boxes[0..n_active]) |ib| {
                 const rb = ib.rootBox();
                 const is_exact_weight = switch (rb.storage) {
@@ -14199,11 +14205,15 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                     .standalone_buf => |sb| sb.tracked_bytes > 0,
                     else => false,
                 };
-                if (!is_exact_weight) {
+                if (is_exact_weight) {
+                    n_exact += 1;
+                } else if (rb.storage != .pooled_buf or rb.meta().nbytes() >= 64 * 1024) {
+                    // Loaded weights below 64 KiB live in the pool, so they say nothing about the others.
                     all_exact_weights = false;
                     break;
                 }
             }
+            if (n_exact == 0) all_exact_weights = false;
         }
         const encodeConcatWave = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ot: ext.Tensor, nd_u: usize, ax_u: usize) ext.Error!void {
@@ -16863,9 +16873,27 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
     }
     const dev = ab.asDevice("astype") orelse return failDeviceBox("mlx_astype", ab.toArray());
     const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-    const out = castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+    const out = (castUnreadWeight(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a})) orelse
+        castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     assignResult(res, out);
     return 0;
+}
+
+/// The cast of a weight whose file has not been read yet, left for its first use. Null for any other array.
+fn castUnreadWeight(src: *ArrayBox, dt: ext.DType) ext.Error!?*ArrayBox {
+    if (src.mat_state.load(.acquire) == 0 or tls_session != null or compile_trace.shape_only != null or src.meta().dtype == dt) return null;
+    {
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        if (src.storage != .lazy_init) return null;
+        const op = src.storage.lazy_init.op;
+        if (op != .file_load and op != .file_cast) return null;
+    }
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
+    src.retain();
+    spec.* = .{ .op = .{ .file_cast = src } };
+    errdefer spec.deinit();
+    return try makeLazyInitBox(src.meta().shapeSlice(), dt, spec);
 }
 
 // ── Stock MLX Unary Ops (`qs_mlx_unary.metal`, all dtypes) ───────────────────

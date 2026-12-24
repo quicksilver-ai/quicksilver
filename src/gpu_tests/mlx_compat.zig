@@ -1407,6 +1407,46 @@ test "gpu: #1484 slice updates of a held array make one copy at the eval, or non
     }
 }
 
+test "gpu: #1484 joining loaded weights keeps an exact buffer when one of them is small" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = 1088 * 1024;
+    const small = 8 * 1024;
+    const json = "{\"big\":{\"dtype\":\"U8\",\"shape\":[1088,1024],\"data_offsets\":[0,1114112]}," ++
+        "\"small\":{\"dtype\":\"U8\",\"shape\":[8,1024],\"data_offsets\":[1114112,1122304]}}";
+    const len = u64Le(json.len);
+    const bytes = try alloc.alloc(u8, big + small);
+    defer alloc.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @truncate(i / 1024);
+    try writeTmpFile(tmp, "bank.safetensors", &.{ &len, json, bytes });
+    const path = try loadTmpPath(tmp, "bank.safetensors");
+    defer alloc.free(path);
+    var arrays: m.mlx_map_string_to_array = .{};
+    var meta: m.mlx_map_string_to_string = .{};
+    try ok(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
+    defer _ = m.mlx_map_string_to_array_free(arrays);
+    defer _ = m.mlx_map_string_to_string_free(meta);
+    var parts: [2]m.mlx_array = .{ m.mlx_array_new(), m.mlx_array_new() };
+    defer for (parts) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    try ok(@as(c_int, 0), m.mlx_map_string_to_array_get(&parts[0], arrays, "big"));
+    try ok(@as(c_int, 0), m.mlx_map_string_to_array_get(&parts[1], arrays, "small"));
+    const v = m.mlx_vector_array_new_data(&parts, 2);
+    defer _ = m.mlx_vector_array_free(v);
+    var bank = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bank);
+    try ok(@as(c_int, 0), m.mlx_concatenate_axis(&bank, v, 0, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(bank));
+    // The pool class would be 1.5 MiB.
+    try ok(bytes.len, m.arrayBackingCapacityForTest(bank));
+    try std.testing.expectEqualSlices(u8, bytes, m.mlx_array_data_uint8(bank).?[0..bytes.len]);
+}
+
 test "gpu: #1484 an operation with nothing to do returns its input, float64 on a GPU stream included" {
     const m = qs.mlx;
     const ok = std.testing.expectEqual;
@@ -4839,6 +4879,20 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
     try std.testing.expect(m.isPendingFileLoadForTest(a_t));
     try std.testing.expect(m.isPendingFileLoadForTest(b));
     try std.testing.expect(m.isPendingFileLoadForTest(b_sl));
+
+    // A cast waits with its weight, also after another cast, and gives the weight's values.
+    {
+        var half = m.mlx_array_new();
+        defer _ = m.mlx_array_free(half);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&half, odd, .float16, s));
+        var wide = m.mlx_array_new();
+        defer _ = m.mlx_array_free(wide);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&wide, half, .float32, s));
+        try std.testing.expect(m.isPendingFileLoadForTest(odd) and m.isPendingFileLoadForTest(half) and m.isPendingFileLoadForTest(wide));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(wide));
+        try std.testing.expect(!m.isPendingFileLoadForTest(odd) and !m.isPendingFileLoadForTest(half) and !m.isPendingFileLoadForTest(wide));
+        try std.testing.expectEqualSlices(f32, &.{ -7, 300 }, m.mlx_array_data_float32(wide).?[0..2]);
+    }
 
     // Batch eval (`mlx_eval`) materializes `a_t` (root `a`) and `odd` together, leaving `b` pending.
     const ev_vec = m.mlx_vector_array_new();
