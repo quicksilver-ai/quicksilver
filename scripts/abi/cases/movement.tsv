@@ -591,7 +591,7 @@ c64_shape.concat_stack_roll	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_s
 c64_shape.fftshift	mlx_fft_fftshift	c64_shape_1468	29	-	-	-
 c64_shape.ifftshift	mlx_fft_ifftshift	c64_shape_1468	30	-	-	-
 c64_shape.pad_const	mlx_pad	c64_shape_1468	31	-	-	-
-c64_shape.pad_edge	mlx_pad	c64_shape_1468	32	-	-	-
+c64_shape.pad_edge	mlx_array_new_float+mlx_pad	c64_shape_1468	32	-	-	-
 omlx_suite.lazy_compile_astype_take	mlx_ones+mlx_closure_new_func_payload+mlx_compile+mlx_closure_free+mlx_closure_apply+mlx_vector_array_new_value+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free+mlx_astype+mlx_zeros+mlx_take_axis	omlx_suite_edges_1369	0	-	-	-
 omlx_suite.lazy_compile_sg_chain	mlx_ones+mlx_closure_new_func_payload+mlx_compile+mlx_closure_free+mlx_closure_apply+mlx_vector_array_new_value+mlx_vector_array_new_data+mlx_vector_array_new+mlx_vector_array_get+mlx_vector_array_free+mlx_stop_gradient+mlx_reshape+mlx_abs+mlx_add+mlx_fast_rms_norm+mlx_slice+mlx_concatenate_axis	omlx_suite_edges_1369	1	-	-	-
 omlx_suite.empty_views	mlx_zeros+mlx_reshape+mlx_broadcast_to	omlx_suite_edges_1369	2	-	-	-

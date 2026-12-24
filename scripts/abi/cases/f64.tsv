@@ -107,6 +107,6 @@ f64.views.roll_axes.4x5	mlx_roll_axes	f64_views	31	float64	4x5	11,17
 f64.views.fftshift.4x5	mlx_fft_fftshift	f64_views	32	float64	4x5	11,17
 f64.views.ifftshift.4x5	mlx_fft_ifftshift	f64_views	33	float64	4x5	11,17
 f64.views.pad_const.4x5	mlx_array_new_double+mlx_pad	f64_views	34	float64	4x5	11,17
-f64.views.pad_edge.4x5	mlx_pad	f64_views	35	float64	4x5	11,17
+f64.views.pad_edge.4x5	mlx_array_new_double+mlx_pad	f64_views	35	float64	4x5	11,17
 f64.fft.padded_fftn.4x5	mlx_fft_fftn	f64_views	36	float64	4x5	11,17
 f64.fft.padded_rfftn.4x5	mlx_fft_rfftn	f64_views	37	float64	4x5	11,17

@@ -18670,6 +18670,12 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
 
     if (src_box.meta().shape[ax] == 0 and idx_box.meta().elemCount() != 0)
         return failErr("[scatter_axis] Cannot do a non-empty scatter into an empty axis.");
+    // Stock ops.cpp:4087: `if (a.size() == 0) return a;` (unbroadcast `a`, not `inputs[0]`).
+    if (src_raw.meta().elemCount() == 0) {
+        const out_empty = allocOutputBox(src_raw.meta().shapeSlice(), src_raw.meta().dtype) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
+        assignResult(res, out_empty);
+        return 0;
+    }
     if (src_box.meta().elemCount() == 0) {
         const out_empty = allocOutputBox(src_box.meta().shapeSlice(), src_box.meta().dtype) catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
         assignResult(res, out_empty);

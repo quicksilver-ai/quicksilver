@@ -264,7 +264,7 @@ static void f_f64_views(const row *r) {
             break;
         }
         case 35: {
-            mlx_array pv=mlx_array_new();
+            mlx_array pv=mlx_array_new_double(0.0);
             RUN(mlx_pad(&y,a,(int[]){0,1},2,(int[]){1,2},2,(int[]){2,1},2,pv,"edge",cpu_s));
             release(pv);
             break;

@@ -1035,7 +1035,9 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
         // lhs [1] broadcasts against the default rhs [3], so the dtype is the only reason to refuse.
         .{ .name = "bool lhs [1]", .a_shape = &.{ T, 1, K }, .lhs = &.{1}, .lhs_shape = &.{1}, .lhs_dtype = .bool_ },
         .{ .name = "float lhs [1]", .a_shape = &.{ T, 1, K }, .lhs = &.{1}, .lhs_shape = &.{1}, .lhs_dtype = .float32 },
-        // No indices: stock returns matmul / quantized_matmul instead of gathering.
+        // No indices: stock forwards gather_mm -> matmul (broadcasts 2-D a with 3-D b to [E,2,N])
+        // and gather_qmm -> quantized_matmul (ops.cpp:5097 broadcasts only when x.ndim > 2 && w.ndim > 2,
+        // so 2-D a with 3-D w produces [2,N] using w[0]).
         .{ .name = "a [3,1,K], no indices", .a_shape = &.{ E, 1, K }, .want_lhs = &.{ 0, 1, 2 }, .want_rhs = &.{ 0, 1, 2 }, .want_shape = &.{ E, 1, N } },
         .{ .name = "a [3,2,K], no indices", .a_shape = &.{ E, 2, K }, .want_lhs = &.{ 0, 1, 2, 3, 4, 5 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N } },
         .{ .name = "a [2,K], no indices", .a_shape = &.{ 2, K }, .want_lhs = &.{ 0, 1, 0, 1, 0, 1 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N } },
@@ -1044,6 +1046,10 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     var failed: usize = 0;
     inline for (.{ false, true }) |quantized| {
         cases: for (cases) |c| {
+            const is_qmm_2dx3d = quantized and c.lhs == null and c.rhs == null and c.a_shape.len == 2;
+            const eff_want_lhs: ?[]const u32 = if (is_qmm_2dx3d) &.{ 0, 1 } else c.want_lhs;
+            const eff_want_rhs: []const u32 = if (is_qmm_2dx3d) &.{ 0, 0 } else c.want_rhs;
+            const eff_want_shape: []const c_int = if (is_qmm_2dx3d) &.{ 2, N } else c.want_shape;
             var a_sh_i32: [4]i32 = undefined;
             var a_elems: usize = 1;
             for (c.a_shape, 0..) |dim, di| {
@@ -1061,7 +1067,7 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
                 m.mlx_gather_qmm(&out, a_arr, wq, sc, bi, lhs, rhs, true, m.mlx_optional_int.some(GS), m.mlx_optional_int.some(4), "affine", no_scale, false, s)
             else
                 m.mlx_gather_mm(&out, a_arr, if (c.lhs == null and c.rhs == null) b_strided else b_arr, lhs, rhs, false, s);
-            const want_lhs = c.want_lhs orelse {
+            const want_lhs = eff_want_lhs orelse {
                 if (rc == 0) {
                     std.debug.print("[quicksilver] gather quantized={} '{s}': want an error, got rc=0\n", .{ quantized, c.name });
                     failed += 1;
@@ -1074,13 +1080,13 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
                 continue;
             }
             const got_shape = m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)];
-            if (!std.mem.eql(c_int, c.want_shape, got_shape)) {
-                std.debug.print("[quicksilver] gather quantized={} '{s}': shape {any}, want {any}\n", .{ quantized, c.name, got_shape, c.want_shape });
+            if (!std.mem.eql(c_int, eff_want_shape, got_shape)) {
+                std.debug.print("[quicksilver] gather quantized={} '{s}': shape {any}, want {any}\n", .{ quantized, c.name, got_shape, eff_want_shape });
                 failed += 1;
                 continue;
             }
             const got = m.mlx_array_data_bfloat16(out).?[0 .. want_lhs.len * N];
-            for (want_lhs, c.want_rhs, 0..) |xr, e, p| for (0..N) |n| {
+            for (want_lhs, eff_want_rhs, 0..) |xr, e, p| for (0..N) |n| {
                 var acc: f32 = 0;
                 for (0..K) |k| acc += qs.bf16ToF32(x_host[xr * K + k]) * deq[(e * N + n) * K + k];
                 const want = qs.f32ToBf16(acc);
@@ -9904,12 +9910,12 @@ test "gpu: #1369 part3 Class B3 take_along_axis and put_along_axis zero-dim broa
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out, 1));
     try std.testing.expectEqual(@as(c_int, 2), m.mlx_array_dim(out, 2));
 
-    // put_along_axis with (0, 1) broadcast produces broadcasted shape [2, 0, 4]
+    // put_along_axis with empty `a` (`ops.cpp:4087`) returns `a`'s unbroadcast shape [1, 0, 4]
     var val_one = m.mlx_array_new();
     defer _ = m.mlx_array_free(val_one);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&val_one, &[_]c_int{ 2, 1, 2 }, 3, .float32, s));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&out, a_zero, idx_one, val_one, 2, s));
-    try std.testing.expectEqual(@as(c_int, 2), m.mlx_array_dim(out, 0));
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_array_dim(out, 0));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out, 1));
     try std.testing.expectEqual(@as(c_int, 4), m.mlx_array_dim(out, 2));
 }

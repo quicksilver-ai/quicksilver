@@ -1315,7 +1315,7 @@ static void f_c64_shape_1468(const row *r) {
         release(pv); release(a);
     } else {
         mlx_array a=mlx_array_new_data(c12,(int[]){2,3},2,MLX_COMPLEX64);
-        mlx_array pv=mlx_array_new();
+        mlx_array pv=mlx_array_new_float(0.0f);
         RUN(mlx_pad(&y,a,(int[]){0,1},2,(int[]){1,1},2,(int[]){1,1},2,pv,"edge",s));
         release(pv); release(a);
     }
