@@ -426,12 +426,12 @@ static void f_qqmm_empty_1468(const row *r) {
     if(r->param==0) {
         mlx_array x=mlx_array_new_data(NULL,(int[]){0,64},2,r->dt);
         mlx_array w=make_mixed_float(r->dt,(int[]){32,64},2,r->seeds[0]);
-        RUN(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
+        RUN_EMPTY(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
         release(x); release(w);
     } else if(r->param==1) {
         mlx_array x=make_mixed_float(r->dt,(int[]){4,64},2,r->seeds[0]);
         mlx_array w=mlx_array_new_data(NULL,(int[]){0,64},2,r->dt);
-        RUN(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
+        RUN_EMPTY(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
         release(x); release(w);
     } else if(r->param==2) {
         mlx_array x=mlx_array_new_data(NULL,(int[]){4,0},2,r->dt);
@@ -444,13 +444,13 @@ static void f_qqmm_empty_1468(const row *r) {
         uint32_t ld[2]={0,1}, rd[2]={2,0};
         mlx_array li=mlx_array_new_data(ld,(int[]){2},1,MLX_UINT32);
         mlx_array ri=mlx_array_new_data(rd,(int[]){2},1,MLX_UINT32);
-        RUN(mlx_gather_qqmm(&y,x,w,none,li,ri,def,def,"mxfp4",none,none,false,s));
+        RUN_EMPTY(mlx_gather_qqmm(&y,x,w,none,li,ri,def,def,"mxfp4",none,none,false,s));
         release(x); release(w); release(li); release(ri);
     } else {
         mlx_array x=make_mixed_float(r->dt,(int[]){2,2,64},3,r->seeds[0]);
         mlx_array w=make_mixed_float(r->dt,(int[]){3,32,64},3,r->seeds[0]+1);
         mlx_array ei=mlx_array_new_data(NULL,(int[]){0},1,MLX_UINT32);
-        RUN(mlx_gather_qqmm(&y,x,w,none,ei,ei,def,def,"mxfp4",none,none,false,s));
+        RUN_EMPTY(mlx_gather_qqmm(&y,x,w,none,ei,ei,def,def,"mxfp4",none,none,false,s));
         release(x); release(w); release(ei);
     }
 }
