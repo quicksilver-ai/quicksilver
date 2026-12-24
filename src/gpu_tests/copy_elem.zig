@@ -4525,3 +4525,133 @@ test "gpu: #1369 part2 #14 isfinite/pad-edge/tile/sdpa-d48 dispatch 0 quickgroup
 
     try case.finish();
 }
+
+test "gpu: #667 quickgroup-ops qs_copy_strided_2d_vec16 and qs_kv_append_bf16 bit-exact vs CPU ref" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // 1. qs_copy_strided_2d_vec16: 2D strided views with innermost stride == 1 and row_bytes % 16 == 0
+    //    (non-packed outer row stride forces `.vec16_2d` without collapsing or taking non-unit-inner fallback).
+    const LS = test_operands.LayoutSpec;
+    {
+        const cases_bf16 = [_]struct { rows: i32, cols: i32, row_stride: i32 }{
+            .{ .rows = 5, .cols = 24, .row_stride = 32 }, // 48B = 3 vec16, 64B row stride
+            .{ .rows = 3, .cols = 8, .row_stride = 16 }, // exact 16B = 1 vec16 edge
+        };
+        for (cases_bf16, 0..) |c, ci| {
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_2100 + ci });
+            defer case.deinit();
+            const R: usize = @intCast(c.rows);
+            const C: usize = @intCast(c.cols);
+            const RS: usize = @intCast(c.row_stride);
+            const bak_vals = try std.testing.allocator.alloc(u16, R * RS);
+            defer std.testing.allocator.free(bak_vals);
+            for (bak_vals, 0..) |*v, i| v.* = @truncate(0x3C00 +% i *% 37);
+            const want = try std.testing.allocator.alloc(u16, R * C);
+            defer std.testing.allocator.free(want);
+            for (0..R) |r| @memcpy(want[r * C ..][0..C], bak_vals[r * RS ..][0..C]);
+
+            const bak = try case.input("src_bak", .bfloat16, &.{ c.rows, c.row_stride }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = bak_vals },
+            });
+            var src_ten = bak.tensor;
+            src_ten.ndim = 2;
+            src_ten.shape = .{ c.rows, c.cols, 0, 0, 0, 0, 0, 0 };
+            src_ten.strides = .{ c.row_stride, 1, 0, 0, 0, 0, 0, 0 };
+            const dst = try case.output("dst", .bfloat16, &.{ c.rows, c.cols }, .{
+                .layout = LS.fromContract(qs.ops.copy_strided_contract, .dst, .vec16_2d),
+            });
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_ten, dst.tensor);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try dst.expectEqual(u16, want);
+            try case.finish();
+        }
+
+        // f32 [7, 12] with row stride 16 (48B row = 3 vec16, 64B row stride)
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_2102 });
+        defer case.deinit();
+        var bak_fvals: [7 * 16]f32 = undefined;
+        for (&bak_fvals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 40)) * 0.125;
+        var want_fvals: [7 * 12]f32 = undefined;
+        for (0..7) |r| @memcpy(want_fvals[r * 12 ..][0..12], bak_fvals[r * 16 ..][0..12]);
+        const bak_f = try case.input("src_f_bak", .float32, &.{ 7, 16 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &bak_fvals },
+        });
+        var src_f_ten = bak_f.tensor;
+        src_f_ten.ndim = 2;
+        src_f_ten.shape = .{ 7, 12, 0, 0, 0, 0, 0, 0 };
+        src_f_ten.strides = .{ 16, 1, 0, 0, 0, 0, 0, 0 };
+        const dst_f = try case.output("dst_f", .float32, &.{ 7, 12 }, .{
+            .layout = LS.fromContract(qs.ops.copy_strided_contract, .dst, .vec16_2d),
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_f_ten, dst_f.tensor);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try dst_f.expectEqual(f32, &want_fvals);
+        try case.finish();
+    }
+
+    // 2. qs_kv_append_bf16: [B=2, H=3, S_new=5, D=72] into Cap=16 at step=7, plus tail-D edge D=19 (D%8 != 0).
+    //    Verifies exact append AND untouched cache prefix/suffix.
+    {
+        const kv_cases = [_]struct { b: i32, h: i32, s_new: i32, cap: i32, d: i32, step: u32 }{
+            .{ .b = 2, .h = 3, .s_new = 5, .cap = 16, .d = 72, .step = 7 },
+            .{ .b = 2, .h = 3, .s_new = 3, .cap = 8, .d = 19, .step = 2 },
+        };
+        for (kv_cases, 0..) |kc, ci| {
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_2200 + ci });
+            defer case.deinit();
+            const B: usize = @intCast(kc.b);
+            const H: usize = @intCast(kc.h);
+            const SN: usize = @intCast(kc.s_new);
+            const CAP: usize = @intCast(kc.cap);
+            const D: usize = @intCast(kc.d);
+
+            const src_vals = try std.testing.allocator.alloc(u16, B * H * SN * D);
+            defer std.testing.allocator.free(src_vals);
+            for (src_vals, 0..) |*v, i| v.* = @truncate(0x3F80 +% i *% 13);
+
+            const cache_init = try std.testing.allocator.alloc(u16, B * H * CAP * D);
+            defer std.testing.allocator.free(cache_init);
+            for (cache_init, 0..) |*v, i| v.* = @truncate(0x4100 +% (i % 97));
+
+            const want = try std.testing.allocator.dupe(u16, cache_init);
+            defer std.testing.allocator.free(want);
+            for (0..B) |bi| {
+                for (0..H) |hi| {
+                    for (0..SN) |si| {
+                        const src_off = ((bi * H + hi) * SN + si) * D;
+                        const dst_off = ((bi * H + hi) * CAP + kc.step + si) * D;
+                        @memcpy(want[dst_off .. dst_off + D], src_vals[src_off .. src_off + D]);
+                    }
+                }
+            }
+
+            const src = try case.input("src", .bfloat16, &.{ kc.b, kc.h, kc.s_new, kc.d }, .{
+                .layout = LS.fromContract(qs.ops.kv_append_bf16_contract, .src, .metal),
+                .set = .{ .literal_u16 = src_vals },
+            });
+            const dst = try case.inout("dst", .bfloat16, &.{ kc.b, kc.h, kc.cap, kc.d }, .{
+                .layout = LS.fromContract(qs.ops.kv_append_bf16_contract, .dst, .metal),
+                .set = .{ .literal_u16 = cache_init },
+            });
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.kvAppendBf16(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, kc.step);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try dst.expectEqual(u16, want);
+            try case.finish();
+        }
+    }
+}
