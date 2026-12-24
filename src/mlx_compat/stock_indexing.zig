@@ -396,11 +396,63 @@ pub const ScatterAxisPlan = struct {
     large: bool,
     upd_contiguous: bool,
     idx_contiguous: bool,
+    is_complex64: bool = false,
     grid_dims: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
     backing: KernelBacking,
 };
+
+/// Stock MLX v0.33.0 `ScatterAxis::eval_gpu` (`mlx/backend/metal/indexing.cpp:506-629`) for
+/// `complex64` (`Sum` only; `None`/`Prod`/`Max`/`Min` are refused on GPU as in Stock).
+pub fn decideScatterAxisComplex64(
+    src: ArrayMeta,
+    idx: ArrayMeta,
+    upd: ArrayMeta,
+    axis: usize,
+    op: ScatterOp,
+) ext.Error!ScatterAxisPlan {
+    if (src.dtype != .uint64 or op != .sum) return ext.Error.UnsupportedOperation;
+    if (src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim or upd.ndim != src.ndim)
+        return ext.Error.InvalidShape;
+    if (!isIntegralIndexDType(idx.dtype)) return ext.Error.UnsupportedOperation;
+
+    const large = exceeds_int32(idx) or src.size > std.math.maxInt(i32) or exceeds_int32(upd);
+    const loc_str: []const u8 = if (large) "int64_t" else "int";
+    const uc: []const u8 = if (upd.row_contiguous) "c" else "nc";
+    const ic: []const u8 = if (idx.row_contiguous) "c" else "nc";
+    const kname = KernelName.print("scatter_axiscomplex64{s}_{s}_{s}{s}{s}", .{
+        type_to_name(idx.dtype),
+        op.opName(),
+        loc_str,
+        uc,
+        ic,
+    });
+
+    var size_pre: u64 = 1;
+    var size_post: u64 = 1;
+    for (0..axis) |i| size_pre *= @intCast(idx.shape[i]);
+    for (axis + 1..idx.ndim) |i| size_post *= @intCast(idx.shape[i]);
+    const idx_ax_size = std.math.cast(u32, idx.shape[axis]) orelse return ext.Error.InvalidShape;
+    const gx = std.math.cast(u32, size_post) orelse return ext.Error.InvalidShape;
+    const gz = std.math.cast(u32, size_pre) orelse return ext.Error.InvalidShape;
+    const group_dims = stock_binary.get_block_dims_common(gx, idx_ax_size, gz, 10);
+
+    return .{
+        .out_dtype = .uint64,
+        .idx_dtype = idx.dtype,
+        .op = op,
+        .axis = axis,
+        .large = large,
+        .upd_contiguous = upd.row_contiguous,
+        .idx_contiguous = idx.row_contiguous,
+        .is_complex64 = true,
+        .grid_dims = .{ gx, idx_ax_size, gz },
+        .group_dims = group_dims,
+        .kernel_name = kname,
+        .backing = if (!large) .{ .precompiled = .kg_ops_mlx_indexing_scatter_axis_sum } else .jit_tail,
+    };
+}
 
 /// Stock MLX v0.33.0 `ScatterAxis::eval_gpu` (`mlx/backend/metal/indexing.cpp:506-629`).
 pub fn decideScatterAxis(
@@ -470,11 +522,90 @@ pub const ScatterPlan = struct {
     upd_contiguous: bool,
     nwork: u32,
     large: bool,
+    is_complex64: bool = false,
     grid_dims: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
     backing: KernelBacking,
 };
+
+/// Stock MLX v0.33.0 `Scatter::eval_gpu` (`mlx/backend/metal/indexing.cpp:239-425`) for
+/// `complex64` (`Sum` only; `None`/`Prod`/`Max`/`Min` are refused on GPU as in Stock).
+pub fn decideScatterComplex64(
+    out: ArrayMeta,
+    indices: []const ArrayMeta,
+    upd: ArrayMeta,
+    axes: []const i32,
+    op: ScatterOp,
+) ext.Error!ScatterPlan {
+    if (out.dtype != .uint64 or op != .sum) return ext.Error.UnsupportedOperation;
+    const nidx = axes.len;
+    if (nidx > METAL_MAX_INDEX_ARRAYS) return ext.Error.UnsupportedOperation;
+    if (indices.len != nidx) return ext.Error.InvalidShape;
+
+    var large_idx = false;
+    for (indices) |idx| {
+        if (!isIntegralIndexDType(idx.dtype)) return ext.Error.UnsupportedOperation;
+        large_idx = large_idx or exceeds_int32(idx);
+    }
+
+    const idx_ndim: i32 = if (nidx > 0) @intCast(indices[0].ndim) else 0;
+    const idx_size: u64 = if (nidx > 0) indices[0].size else 1;
+    const idx_ndim_u: usize = @intCast(idx_ndim);
+    if (upd.ndim < idx_ndim_u) return ext.Error.InvalidShape;
+
+    const idx_to_out: u64 = if (out.size > 0) idx_size / out.size else 0;
+    const nwork: u32 = if (idx_ndim <= 1 or idx_to_out < 1)
+        1
+    else if (idx_to_out <= 4)
+        4
+    else if (idx_to_out < 16)
+        8
+    else if (idx_to_out < 32)
+        16
+    else
+        32;
+
+    const large = out.size > std.math.maxInt(i32) or large_idx or exceeds_int32(upd);
+    const idx_dt: ?ext.DType = if (nidx > 0) indices[0].dtype else null;
+    const idx_type_name: []const u8 = if (idx_dt) |dt| type_to_name(dt) else "";
+    const kname = KernelName.print("scattercomplex64{s}_{s}_{d}_{s}_nwork{d}_{s}", .{
+        idx_type_name,
+        op.opName(),
+        nidx,
+        if (upd.row_contiguous) "updc_true" else "updc_false",
+        nwork,
+        if (large) "int64_t" else "int",
+    });
+
+    var upd_size: u64 = 1;
+    for (idx_ndim_u..upd.ndim) |i| upd_size *= @intCast(upd.shape[i]);
+    const grid_x = std.math.cast(u32, upd_size) orelse return ext.Error.InvalidShape;
+    const grid_y_u64 = if (upd_size > 0) ((upd.size / upd_size) + nwork - 1) / nwork else 0;
+    const grid_y = std.math.cast(u32, grid_y_u64) orelse return ext.Error.InvalidShape;
+    const group_dims = stock_binary.get_block_dims_common(grid_x, grid_y, 1, 10);
+
+    return .{
+        .out_dtype = .uint64,
+        .idx_dtype = idx_dt,
+        .op = op,
+        .nidx = nidx,
+        .idx_ndim = idx_ndim,
+        .idx_size = idx_size,
+        .upd_size = upd_size,
+        .upd_contiguous = upd.row_contiguous,
+        .nwork = nwork,
+        .large = large,
+        .is_complex64 = true,
+        .grid_dims = .{ grid_x, grid_y, 1 },
+        .group_dims = group_dims,
+        .kernel_name = kname,
+        .backing = if (isScatterPrecompiled(nidx, idx_dt, nwork, large))
+            .{ .precompiled = .kg_ops_mlx_indexing_scatter_reduce }
+        else
+            .jit_tail,
+    };
+}
 
 fn isScatterPrecompiled(nidx: usize, idx_dt: ?ext.DType, nwork: u32, large: bool) bool {
     if (large) return false;
@@ -795,7 +926,7 @@ fn buildScatterAxisJitSource(alloc: std.mem.Allocator, plan: *const ScatterAxisP
     errdefer aw.deinit();
     const w = &aw.writer;
     try w.writeAll(metal_units.INDEXING_JIT_PREAMBLE_MSL);
-    const out_t = get_type_string(plan.out_dtype);
+    const out_t: []const u8 = if (plan.is_complex64) "complex64_t" else get_type_string(plan.out_dtype);
     const idx_t = get_type_string(plan.idx_dtype);
     const loc_str: []const u8 = if (plan.large) "int64_t" else "int";
     var op_buf: [32]u8 = undefined;
@@ -814,7 +945,7 @@ fn buildScatterJitSource(alloc: std.mem.Allocator, plan: *const ScatterPlan) ![]
     errdefer aw.deinit();
     const w = &aw.writer;
     try w.writeAll(metal_units.INDEXING_JIT_PREAMBLE_MSL);
-    const out_t = get_type_string(plan.out_dtype);
+    const out_t: []const u8 = if (plan.is_complex64) "complex64_t" else get_type_string(plan.out_dtype);
     const idx_t = if (plan.idx_dtype) |dt| get_type_string(dt) else "bool";
     var op_buf: [32]u8 = undefined;
     const op_t = plan.op.makeOpType(&op_buf, out_t);
@@ -975,10 +1106,9 @@ fn comptimeGatherGeneralKernelList(comptime dt: ext.DType) []const [:0]const u8 
     }
 }
 
-fn comptimeScatterAxisKernelList(comptime op: ScatterOp, comptime dt: ext.DType) []const [:0]const u8 {
+fn comptimeScatterAxisNamedKernelList(comptime op: ScatterOp, comptime tname: []const u8) []const [:0]const u8 {
     comptime {
         @setEvalBranchQuota(100_000);
-        const tname = type_to_name(dt);
         const opname = op.opName();
         const tags = [_][:0]const u8{ "cc", "cnc", "ncc", "ncnc" };
         var list: [ALL_IDX_DTYPES.len * 4][:0]const u8 = undefined;
@@ -995,10 +1125,13 @@ fn comptimeScatterAxisKernelList(comptime op: ScatterOp, comptime dt: ext.DType)
     }
 }
 
-fn comptimeScatterKernelList(comptime op: ScatterOp, comptime dt: ext.DType) []const [:0]const u8 {
+fn comptimeScatterAxisKernelList(comptime op: ScatterOp, comptime dt: ext.DType) []const [:0]const u8 {
+    return comptimeScatterAxisNamedKernelList(op, type_to_name(dt));
+}
+
+fn comptimeScatterNamedKernelList(comptime op: ScatterOp, comptime tname: []const u8) []const [:0]const u8 {
     comptime {
         @setEvalBranchQuota(100_000);
-        const tname = type_to_name(dt);
         const opname = op.opName();
         const updcs = [_][:0]const u8{ "true", "false" };
         const nws = [_][:0]const u8{ "1", "4" };
@@ -1028,6 +1161,10 @@ fn comptimeScatterKernelList(comptime op: ScatterOp, comptime dt: ext.DType) []c
         const final = list;
         return &final;
     }
+}
+
+fn comptimeScatterKernelList(comptime op: ScatterOp, comptime dt: ext.DType) []const [:0]const u8 {
+    return comptimeScatterNamedKernelList(op, type_to_name(dt));
 }
 
 fn comptimeMaskedScatterKernelList(comptime dt: ext.DType) []const [:0]const u8 {
@@ -1442,6 +1579,12 @@ pub fn encodeScatterAxis(
     );
     const facts: op_contract.Facts(SrcOutArg) = .init(.{ .src = upd_t.facts(), .out = out_t.facts() });
     const out_elems = out_t.elemCount();
+    if (plan.is_complex64) {
+        if (plan.op != .sum or plan.out_dtype != .uint64) return ext.Error.UnsupportedOperation;
+        const contract = comptime srcOutContract(.uint64, comptimeScatterAxisNamedKernelList(.sum, "complex64"), .strided);
+        const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
+        return bindAndLaunchScatterAxisWithTicket(enc, v.ticket(), pso, upd_t, idx_t, out_t, upd_meta, idx_meta, out_axis_size, plan);
+    }
     switch (plan.op) {
         .none => switch (plan.out_dtype) {
             .int64, .uint64 => return ext.Error.UnsupportedOperation,
@@ -1574,6 +1717,12 @@ pub fn encodeScatter(
     );
     const facts: op_contract.Facts(SrcOutArg) = .init(.{ .src = upd_t.facts(), .out = out_t.facts() });
     const out_elems = out_t.elemCount();
+    if (plan.is_complex64) {
+        if (plan.op != .sum or plan.out_dtype != .uint64) return ext.Error.UnsupportedOperation;
+        const contract = comptime srcOutContract(.uint64, comptimeScatterNamedKernelList(.sum, "complex64"), .strided);
+        const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
+        return bindAndLaunchScatterWithTicket(enc, v.ticket(), pso, upd_t, idx_tensors, out_t, upd_meta, out_meta, idx_metas, axes, plan);
+    }
     switch (plan.op) {
         inline else => |op| switch (plan.out_dtype) {
             .int64, .uint64 => return ext.Error.UnsupportedOperation,

@@ -686,3 +686,40 @@ static void f_load_npy(const row *r) {
     RUN(mlx_load(&y,path,load_s));
     OK(remove(path));
 }
+
+// FORM: complex64_io_1484 seeds=0 rank=0..0 param=0..1
+static void f_complex64_io_1484(const row *r) {
+    static const float cv[8]={1.5f,-2.25f, 3.0f,4.5f, -0.5f,0.25f, 7.0f,-8.0f};
+    mlx_array a=mlx_array_new_data(cv,(int[]){2,2},2,MLX_COMPLEX64);
+    if(r->param==0) {
+        static mem_io m; memset(&m,0,sizeof m);
+        mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+        OK(mlx_save_writer(w,a));
+        OK(mlx_io_writer_free(w));
+        m.pos=0;
+        mlx_io_reader rd=mlx_io_reader_new(&m,mem_vtable);
+        RUN(mlx_load_reader(&y,rd,load_s));
+        OK(mlx_io_reader_free(rd));
+        release(a);
+        return;
+    }
+    static mem_io m; memset(&m,0,sizeof m);
+    mlx_map_string_to_array sm=mlx_map_string_to_array_new();
+    mlx_map_string_to_string mm=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(sm,"z",a));
+    mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+    OK(mlx_save_safetensors_writer(w,sm,mm));
+    OK(mlx_io_writer_free(w));
+    m.pos=0;
+    mlx_io_reader rd=mlx_io_reader_new(&m,mem_vtable);
+    mlx_map_string_to_array lm=mlx_map_string_to_array_new();
+    mlx_map_string_to_string lmm=mlx_map_string_to_string_new();
+    OK(mlx_load_safetensors_reader(&lm,&lmm,rd,load_s));
+    OK(mlx_io_reader_free(rd));
+    RUN(mlx_map_string_to_array_get(&y,lm,"z"));
+    OK(mlx_map_string_to_array_free(lm));
+    OK(mlx_map_string_to_string_free(lmm));
+    OK(mlx_map_string_to_array_free(sm));
+    OK(mlx_map_string_to_string_free(mm));
+    release(a);
+}

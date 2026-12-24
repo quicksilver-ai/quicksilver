@@ -42,7 +42,7 @@ pub const WeightPlan = struct {
             .float32 => .f32_le,
             .float16 => .{ .blocks = .fp16 },
             .bfloat16 => .{ .blocks = .bf16 },
-            .f8_e4m3, .f8_e5m2, .f8_e8m0, .float64 => error.UnsupportedDType,
+            .f8_e4m3, .f8_e5m2, .f8_e8m0, .float64, .complex64 => error.UnsupportedDType,
             .bool_, .uint8, .int8, .uint16, .int16, .uint32, .int32, .uint64, .int64 => error.AmbiguousFormat,
         };
     }

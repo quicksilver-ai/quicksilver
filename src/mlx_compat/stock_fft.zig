@@ -19,6 +19,7 @@ const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const mlx = @import("mlx.zig");
+const linalg = @import("linalg.zig");
 const stock_binary = @import("stock_binary.zig");
 const stock_copy = @import("stock_copy.zig");
 const stock_unary = @import("stock_unary.zig");
@@ -970,7 +971,14 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
         };
         for (0..total) |i| {
             const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(shp, str, i);
-            writeRealFromF32(dp, i, dst_dt, readRealAsF32(sp, .complex64, off));
+            if (dst_dt == .bool_) {
+                const p: [*]const u8 = if (off >= 0) sp + @as(usize, @intCast(off)) * 8 else sp - @as(usize, @intCast(-off)) * 8;
+                const re: f32 = @bitCast(std.mem.readInt(u32, p[0..4], .little));
+                const im: f32 = @bitCast(std.mem.readInt(u32, p[4..8], .little));
+                dp[i] = if (re != 0.0 or im != 0.0) 1 else 0;
+            } else {
+                writeRealFromF32(dp, i, dst_dt, readRealAsF32(sp, .complex64, off));
+            }
         }
     }
     mlx.assignLogicalResultPub(res, out);
@@ -980,14 +988,61 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
 // -- Complex64 unary (`Conjugate`, `Real`, `Imag`) via `kg_ops_mlx_all_unary` -
 
 pub const ComplexUnaryOp = enum {
-    Conjugate,
     Abs,
+    ArcCos,
+    ArcSin,
+    ArcTan,
+    Conjugate,
+    Cos,
+    Cosh,
+    Exp,
+    Log,
+    Log1p,
+    Log2,
+    Log10,
     Negative,
+    Sign,
+    Sin,
+    Sinh,
+    Square,
+    Sqrt,
+    Rsqrt,
+    Tan,
+    Tanh,
+    Round,
     Real,
     Imag,
 
     fn keepsComplex(op: ComplexUnaryOp) bool {
-        return op == .Conjugate or op == .Abs or op == .Negative;
+        return op != .Real and op != .Imag;
+    }
+
+    fn toCpuOp(op: ComplexUnaryOp) linalg.CpuComplexUnaryOp {
+        return switch (op) {
+            .Abs => .Abs,
+            .ArcCos => .ArcCos,
+            .ArcSin => .ArcSin,
+            .ArcTan => .ArcTan,
+            .Conjugate => .Conjugate,
+            .Cos => .Cos,
+            .Cosh => .Cosh,
+            .Exp => .Exp,
+            .Log => .Log,
+            .Log1p => .Log1p,
+            .Log2 => .Log2,
+            .Log10 => .Log10,
+            .Negative => .Negative,
+            .Sign => .Sign,
+            .Sin => .Sin,
+            .Sinh => .Sinh,
+            .Square => .Square,
+            .Sqrt => .Sqrt,
+            .Rsqrt => .Rsqrt,
+            .Tan => .Tan,
+            .Tanh => .Tanh,
+            .Round => .Round,
+            .Real, .Imag => unreachable,
+        };
     }
 };
 
@@ -1177,12 +1232,8 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
                 for (0..total) |i| {
                     const off: i64 = if (sm.flags.row_contiguous) @intCast(i) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i);
                     const elem = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
-                    dp[i] = switch (op) {
-                        .Conjugate => .{ .r = elem.r, .i = -elem.i },
-                        .Abs => .{ .r = libm.hypotf(elem.r, elem.i), .i = 0 },
-                        .Negative => .{ .r = -elem.r, .i = -elem.i },
-                        else => unreachable,
-                    };
+                    const res_c = linalg.evalComplexUnaryCpu(comptime op.toCpuOp(), .{ .re = elem.r, .im = elem.i });
+                    dp[i] = .{ .r = res_c.re, .i = res_c.im };
                 }
             } else {
                 const dp: [*]f32 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));

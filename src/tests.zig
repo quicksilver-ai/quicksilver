@@ -18092,3 +18092,63 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
         try std.testing.expect(std.mem.containsAtLeast(u8, p_b0.kernel_name.slice(), 1, "_batch_0_"));
     }
 }
+
+test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)" {
+    const sr = qs.mlx.stock_route;
+
+    // 1. Even when supports_nax = true, complex64 never routes to NAX; small device ('g') uses bm64_bn32_bk8_wm4_wn1.
+    const r_small = sr.routeMatmul(.{
+        .dtype = .float32,
+        .is_complex64 = true,
+        .m = 64,
+        .n = 64,
+        .k = 64,
+        .ldb = 64,
+        .batch_size_out = 1,
+        .transpose_a = false,
+        .transpose_b = false,
+        .supports_nax = true,
+        .enable_tf32 = true,
+        .arch_size = 'g',
+    });
+    try std.testing.expectEqual(std.meta.Tag(sr.MatmulRoute).fused, std.meta.activeTag(r_small));
+    try std.testing.expect(r_small.fused.is_complex64);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_fused, r_small.fused.unit);
+    try std.testing.expectEqualStrings("steel_gemm_fused_nn_complex64_complex64_bm64_bn32_bk8_wm4_wn1", r_small.fused.kernel_name.slice());
+
+    // 2. Large K split-K uses complex64 partial buffer & kg_ops_mlx_all_steel_gemm_splitk.
+    const r_splitk = sr.routeMatmul(.{
+        .dtype = .float32,
+        .is_complex64 = true,
+        .m = 16,
+        .n = 16,
+        .k = 512,
+        .ldb = 16,
+        .batch_size_out = 1,
+        .transpose_a = false,
+        .transpose_b = false,
+        .supports_nax = true,
+        .enable_tf32 = true,
+        .arch_size = 'd',
+    });
+    try std.testing.expectEqual(std.meta.Tag(sr.MatmulRoute).splitk, std.meta.activeTag(r_splitk));
+    try std.testing.expect(r_splitk.splitk.is_complex64);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_splitk, r_splitk.splitk.unit);
+    try std.testing.expect(std.mem.startsWith(u8, r_splitk.splitk.kernel_name.slice(), "steel_gemm_splitk_nn_complex64_complex64_"));
+
+    // 3. GEMV uses kg_ops_mlx_all_gemv with complex64 kernel names.
+    const g = sr.routeGemv(.{
+        .dtype = .float32,
+        .is_complex64 = true,
+        .m = 1,
+        .n = 16,
+        .k = 64,
+        .batch_size = 1,
+        .transpose_a = false,
+        .transpose_b = false,
+        .has_c = false,
+    }).?;
+    try std.testing.expect(g.is_complex64);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_gemv, g.unit);
+    try std.testing.expect(std.mem.startsWith(u8, g.kernel_name.slice(), "gemv_t_complex64_"));
+}
