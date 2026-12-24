@@ -1168,7 +1168,7 @@ static void f_f64_softmax_sdpa_1484(const row *r) {
     }
 }
 
-// FORM: f64_reduce_1295 seeds=0 rank=1..1 param=0..69
+// FORM: f64_reduce_1295 seeds=0 rank=1..1 param=0..75
 static void f_f64_reduce_1295(const row *r) {
     note_input(r,MLX_FLOAT64);
     mlx_optional_dtype no_dt={0};

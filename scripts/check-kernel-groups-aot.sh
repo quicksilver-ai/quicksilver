@@ -602,7 +602,7 @@ fi
 lookup_math_mode_flags() {
     local want_target="$1"
     local want_mode="$2"
-    local line t m flags
+    local t m flags
     while IFS=$'\t' read -r t m flags; do
         case "$t" in
             ""|\#*) continue ;;
